@@ -145,9 +145,10 @@ fn binding_data() -> Value {
                 "oneOf": [
                     {
                         "title": "Response keys",
-                        "description": "Response keys in OpenAPI Responses syntax, other than default: a final non-2xx whose status matches one succeeds with its content's value.",
+                        "description": "Response keys in OpenAPI Responses syntax for 3xx, 4xx and 5xx, other than default: a final non-2xx whose status matches one succeeds with its content's value.",
                         "type": "array",
-                        "items": {"type": "string", "pattern": "^[1-5]([0-9]{2}|XX)$"}
+                        "items": {"type": "string", "pattern": "^[345]([0-9]{2}|XX)$"},
+                        "uniqueItems": true
                     },
                     expression("A JSONata expression from a final non-2xx response to an output value; producing nothing leaves the call unsuccessful.")
                 ]

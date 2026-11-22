@@ -90,11 +90,15 @@ impl<'a> BindingData<'a> {
                     JsonKind::String => expression = true,
                     JsonKind::Array => {
                         for key in value.elements().ok_or(Unacted::Invalid)? {
-                            failure.push(
-                                key.as_str()
-                                    .and_then(Selector::parse)
-                                    .ok_or(Unacted::Invalid)?,
-                            );
+                            let key = key
+                                .as_str()
+                                .and_then(Selector::parse)
+                                .ok_or(Unacted::Invalid)?;
+                            // The keys are distinct.
+                            if failure.contains(&key) {
+                                return Err(Unacted::Invalid);
+                            }
+                            failure.push(key);
                         }
                     }
                     _ => return Err(Unacted::Invalid),
@@ -181,8 +185,8 @@ fn member_map(map: JsonRef<'_>) -> Result<(), Unacted> {
     Ok(())
 }
 
-/// A response key in OpenAPI Responses syntax, other than `default`: a status code or a
-/// class such as `4XX`.
+/// A response key in OpenAPI Responses syntax for a non-2xx status, other than `default`:
+/// a 3xx, 4xx or 5xx status code, or a class such as `4XX`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Selector {
     Code(u16),
@@ -191,7 +195,7 @@ pub(crate) enum Selector {
 impl Selector {
     fn parse(key: &str) -> Option<Self> {
         let bytes = key.as_bytes();
-        if bytes.len() != 3 || !(b'1'..=b'5').contains(&bytes[0]) {
+        if bytes.len() != 3 || !(b'3'..=b'5').contains(&bytes[0]) {
             return None;
         }
         let class = u16::from(bytes[0] - b'0');
@@ -244,6 +248,9 @@ mod tests {
             r#"{"path":"/a","method":"get","failure":["default"]}"#,
             r#"{"path":"/a","method":"get","failure":["4xx"]}"#,
             r#"{"path":"/a","method":"get","failure":["600"]}"#,
+            r#"{"path":"/a","method":"get","failure":["200"]}"#,
+            r#"{"path":"/a","method":"get","failure":["1XX"]}"#,
+            r#"{"path":"/a","method":"get","failure":["404","404"]}"#,
             r#"{"path":"/a","method":"get","input":{"other":{}}}"#,
             r#"{"path":"/a","method":"get","input":{"query":{"a":1}}}"#,
             r#"{"path":"/a","method":"get","input":{"query":{"a":{"const":1,"x":2}}}}"#,
