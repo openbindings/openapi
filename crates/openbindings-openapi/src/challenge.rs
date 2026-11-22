@@ -159,7 +159,10 @@ impl Bounded {
     fn value(&mut self, v: &Value) -> Result<(), InvocationError> {
         serde_json_compat::to_writer(self, v).map_err(|_| InvocationError::refused())
     }
-    fn list<'a>(&mut self, items: impl IntoIterator<Item = &'a str>) -> Result<(), InvocationError> {
+    fn list<'a>(
+        &mut self,
+        items: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), InvocationError> {
         self.raw("[")?;
         for (i, item) in items.into_iter().enumerate() {
             if i > 0 {
@@ -189,7 +192,11 @@ impl Bounded {
         self.raw("}")
     }
     /// `"configuration"`, holding the security point with what this branch needs there.
-    fn configuration(&mut self, point: &str, security: Security<'_>) -> Result<(), InvocationError> {
+    fn configuration(
+        &mut self,
+        point: &str,
+        security: Security<'_>,
+    ) -> Result<(), InvocationError> {
         self.raw("\"configuration\":{\"type\":\"object\",\"properties\":{")?;
         self.string(point)?;
         self.raw(":{\"type\":\"object\",\"properties\":{")?;
@@ -248,7 +255,12 @@ mod tests {
     use super::*;
     fn challenge(limit: usize) -> Result<InvocationError, InvocationError> {
         let mut c = Challenge::new("Supply a token.", 1, limit)?;
-        c.branch("Token", &[("Token", "A bearer token.")], "point", Security::Nothing)?;
+        c.branch(
+            "Token",
+            &[("Token", "A bearer token.")],
+            "point",
+            Security::Nothing,
+        )?;
         c.finish()
     }
     #[test]
@@ -277,13 +289,19 @@ mod tests {
         let schema: Value =
             serde_json_compat::from_str(data.value().value().get("schema").unwrap().text())
                 .unwrap();
-        let point = |i: usize| schema["oneOf"][i]["properties"]["configuration"]["properties"]["p"].clone();
+        let point =
+            |i: usize| schema["oneOf"][i]["properties"]["configuration"]["properties"]["p"].clone();
         assert_eq!(schema["oneOf"][0]["title"], "A");
-        assert_eq!(point(0)["properties"]["schemes"]["items"]["enum"], json!(["A"]));
+        assert_eq!(
+            point(0)["properties"]["schemes"]["items"]["enum"],
+            json!(["A"])
+        );
         assert_eq!(point(1)["properties"]["schemes"], json!({"const": []}));
         // A challenge whose branches were not all written is never offered.
         let mut short = Challenge::new("Choose.", 2, 4096).unwrap();
-        short.branch("A", &[], "p", Security::Schemes(&["A"])).unwrap();
+        short
+            .branch("A", &[], "p", Security::Schemes(&["A"]))
+            .unwrap();
         assert!(short.finish().is_err());
     }
 }

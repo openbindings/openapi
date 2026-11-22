@@ -393,10 +393,14 @@ async fn the_proposed_input_contract_describes_the_native_request() {
     ];
     for (kind, version) in EDITIONS {
         let src = source(kind, version);
-        let (_, document) = sdk::pull(&OpenApi::default(), sdk::empty(kind, &src.data), sdk::SOURCE)
-            .await
-            .ok()
-            .unwrap();
+        let (_, document) = sdk::pull(
+            &OpenApi::default(),
+            sdk::empty(kind, &src.data),
+            sdk::SOURCE,
+        )
+        .await
+        .ok()
+        .unwrap();
         let key = |path: &str, method: &str| {
             document
                 .bindings()

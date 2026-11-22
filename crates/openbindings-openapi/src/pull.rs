@@ -23,8 +23,10 @@ use std::{
 const PROFILE_UNSUPPORTED: &str = "This implementation cannot faithfully represent the declared operation profile; the target is not declared invalid or excluded by a kind rule";
 const KEY_UNRESOLVED: &str = "No generated operation key is unique for this target; the target is not declared invalid or excluded by a kind rule";
 const KEY_OCCUPIED: &str = "The document already has a binding under this target's generated key.";
-const COMPARISON: &str = "The operation's schemas could not be compared with what the source offers.";
-const CONFLICT: &str = "The document already identifies an operation by this key, with other schemas.";
+const COMPARISON: &str =
+    "The operation's schemas could not be compared with what the source offers.";
+const CONFLICT: &str =
+    "The document already identifies an operation by this key, with other schemas.";
 const LOSSY: &str = "The input schema describes the native request; source value constraints and response schemas are not fully projected";
 const INVENTORY: &str = "The supplied resources and implemented interaction profile do not establish every source unit; no empty/full inventory claim is made";
 
@@ -182,7 +184,11 @@ impl<'a> Pull<'a> {
         let (Some(path), Some(method)) = (target("path"), target("method")) else {
             return Bound::Unrecognized;
         };
-        if analysis::object(data.view(), &["path", "method", "input", "output", "failure"]).is_err()
+        if analysis::object(
+            data.view(),
+            &["path", "method", "input", "output", "failure"],
+        )
+        .is_err()
         {
             return Bound::Unrecognized;
         }
@@ -230,7 +236,9 @@ impl<'a> Pull<'a> {
                     ("proposal", proposal),
                     (
                         "message",
-                        text("The operation's input differs from the native request the source now describes.")?,
+                        text(
+                            "The operation's input differs from the native request the source now describes.",
+                        )?,
                     ),
                 ]))
             }
@@ -240,7 +248,9 @@ impl<'a> Pull<'a> {
     /// How the existing operation's input compares with the offered native request.
     fn input(&self, operation: &openbindings::Operation, offered: &JsonValue) -> Slot {
         let offered = SchemaInput::new(offered.clone(), offered.clone());
-        let existing = operation.input().map(|schema| self.original.schema(schema.json()));
+        let existing = operation
+            .input()
+            .map(|schema| self.original.schema(schema.json()));
         self.slot(Some(&offered), existing.as_ref())
     }
     fn slot(&self, offered: Option<&SchemaInput>, existing: Option<&SchemaInput>) -> Slot {
@@ -249,7 +259,13 @@ impl<'a> Pull<'a> {
             context.base().is_none() && self.accounted.contains(context.spelling())
         };
         let compare = |accounted: &dyn Fn(ReferenceContext<'_>) -> bool| {
-            identical_with_references_and_control(offered, existing, accounted, &limits, self.control)
+            identical_with_references_and_control(
+                offered,
+                existing,
+                accounted,
+                &limits,
+                self.control,
+            )
         };
         match (compare(&accounted), compare(&|_| true)) {
             (Ok(true), _) => Slot::Same,
@@ -333,7 +349,10 @@ impl<'a> Pull<'a> {
             ("message", text(CONFLICT)?),
             ("item", text(&format!("operations/{key}"))?),
             ("existing", text(&format!("operations/{}", existing.key()))?),
-            ("offered", object(BTreeMap::from([("input", input.clone())]))?),
+            (
+                "offered",
+                object(BTreeMap::from([("input", input.clone())]))?,
+            ),
         ]);
         self.omitted.push(object(entry)?);
         Ok(())
@@ -412,16 +431,10 @@ fn limitation(prepared: &analysis::Prepared) -> Result<JsonValue, Error> {
         "details": {"inventory": {"requiredResources": resources}}
     }))
 }
-fn unmatched(
-    reason: &str,
-    message: &str,
-) -> Result<BTreeMap<&'static str, JsonValue>, Error> {
+fn unmatched(reason: &str, message: &str) -> Result<BTreeMap<&'static str, JsonValue>, Error> {
     labelled("unmatched", reason, message)
 }
-fn unassessed(
-    reason: &str,
-    message: &str,
-) -> Result<BTreeMap<&'static str, JsonValue>, Error> {
+fn unassessed(reason: &str, message: &str) -> Result<BTreeMap<&'static str, JsonValue>, Error> {
     labelled("unassessed", reason, message)
 }
 fn labelled(

@@ -1,0 +1,408 @@
+//! Pull: what one source offers, as additions to the original document and a report of
+//! what was added, what is already there and what was left out.
+#[path = "support/sdk.rs"]
+mod sdk;
+use openbindings::JsonValue;
+use openbindings_openapi::{ErrorKind, KIND_31, OpenApi, Options, ResourceInput};
+use openbindings_source_pull::{PullError, PullRequest, SourcePullerExt};
+use sdk::Pulled;
+use serde_json_compat::{Value, json};
+
+const LOCATION: &str = "https://descriptions.example.invalid/root.json";
+fn data(text: &str) -> String {
+    json!({"document": text, "location": LOCATION}).to_string()
+}
+async fn pulled(provider: &OpenApi, text: &str) -> Pulled {
+    sdk::pull_new(provider, KIND_31, &data(text))
+        .await
+        .ok()
+        .unwrap()
+}
+async fn pull_error(provider: &OpenApi, data: &str) -> openbindings_openapi::Error {
+    sdk::pull(provider, sdk::empty(KIND_31, data), sdk::SOURCE)
+        .await
+        .err()
+        .map(sdk::operational)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_pull_adds_to_the_document_and_leaves_its_source_unchanged() {
+    let provider = OpenApi::default();
+    let input = data(include_str!("fixtures/parcels/parcels.json"));
+    let document = sdk::conformant(&format!(
+        r#"{{"openbindings":"0.2.0","name":"Parcels","operations":{{}},"sources":{{"user_source":{{"kind":"{KIND_31}","data":{input},"x-kept":true}}}}}}"#
+    ));
+    let result = sdk::pull_document(&provider, document.clone(), "user_source")
+        .await
+        .ok()
+        .unwrap();
+    assert!(result.complete());
+    assert!(!result.lossless());
+    let source = result.document.source("user_source").unwrap();
+    assert_eq!(source.data().unwrap().text(), input);
+    assert_eq!(
+        source.value().text(),
+        document.source("user_source").unwrap().value().text()
+    );
+    assert_eq!(result.document.name(), Some("Parcels"));
+    // Every added binding names the pulled source, and the original stays as it was.
+    for binding in result.document.bindings().unwrap() {
+        assert_eq!(binding.source_key(), "user_source");
+    }
+    assert!(document.bindings().is_none());
+    // A cancelled pull adds nothing.
+    let cancelled = openbindings_source_pull::CancellationToken::new();
+    cancelled.cancel();
+    let failure = provider
+        .pull_source(PullRequest::new(document.clone(), "user_source"), cancelled)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(failure, PullError::Cancelled));
+    // A key naming no source fails before the provider reads anything.
+    assert!(
+        provider
+            .pull_source(
+                PullRequest::new(document, "elsewhere"),
+                openbindings_source_pull::CancellationToken::new()
+            )
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn missing_resource_remains_unknown_and_known_gaps_are_not_exclusions() {
+    let provider = OpenApi::default();
+    let result = pulled(&provider, include_str!("fixtures/parcels/mounted.json")).await;
+    assert!(!result.exhaustive());
+    let report = sdk::result_json(&result.result)["report"].clone();
+    assert_eq!(
+        report["limitation"]["code"],
+        "openbindings.openapi.inventory-incomplete"
+    );
+    assert!(!result.complete());
+    let mut api: Value =
+        serde_json_compat::from_str(include_str!("fixtures/parcels/parcels.json")).unwrap();
+    api["paths"]["/parcels"]["post"]["requestBody"]["content"] =
+        json!({"multipart/form-data":{"schema":{"type":"object"}}});
+    let result = pulled(&provider, &api.to_string()).await;
+    assert!(result.exhaustive());
+    assert!(!result.complete());
+    let omitted = sdk::omissions(&result.result);
+    assert!(
+        omitted
+            .iter()
+            .any(|(_, status, _)| status == "implementation-unsupported")
+    );
+    assert!(omitted.iter().all(|(_, status, _)| status != "excluded"));
+    assert!(!sdk::added(&result.result).is_empty());
+}
+
+#[tokio::test]
+async fn fresh_nested_resources_preserve_mounts_and_reference_bases() {
+    let mut options = Options::default();
+    options.resources = vec![
+        ResourceInput::at(
+            "https://descriptions.example.invalid/fragments/parts.json",
+            include_bytes!("fixtures/parcels/nested-parts.json").as_slice(),
+        )
+        .unwrap(),
+        ResourceInput::at(
+            "https://descriptions.example.invalid/fragments/parameters.json",
+            include_bytes!("fixtures/parcels/nested-parameters.json").as_slice(),
+        )
+        .unwrap(),
+    ];
+    let provider = OpenApi::new(options).unwrap();
+    let result = pulled(
+        &provider,
+        include_str!("fixtures/parcels/nested-entry.json"),
+    )
+    .await;
+    assert!(result.exhaustive());
+    assert_eq!(result.targets(), 2);
+    assert!(result.complete());
+    let paths: std::collections::BTreeSet<_> = result
+        .document
+        .bindings()
+        .unwrap()
+        .into_iter()
+        .map(|b| {
+            b.data()
+                .unwrap()
+                .get("path")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        paths,
+        std::collections::BTreeSet::from([
+            "/mounted/{parcelId}".into(),
+            "/alternate/{parcelId}".into()
+        ])
+    );
+}
+
+#[tokio::test]
+async fn exact_kind_patch_admission_and_carrier_boundaries() {
+    let provider = OpenApi::default();
+    for patch in ["3.1.0", "3.1.1", "3.1.2", "3.1.999"] {
+        let text = include_str!("fixtures/parcels/parcels.json").replace("3.1.2", patch);
+        assert_eq!(pulled(&provider, &text).await.targets(), 3);
+    }
+    for data in [
+        "null",
+        "{}",
+        r#"{"document":{}}"#,
+        r#"{"document":null}"#,
+        r#"{"document":"{}","surprise":true}"#,
+    ] {
+        sdk::rejection(&provider, KIND_31, data).await;
+        assert!(
+            sdk::pull(&provider, sdk::empty(KIND_31, data), sdk::SOURCE)
+                .await
+                .is_err()
+        );
+    }
+    // Data that repeats a member name is rejected; no conformant document carries it.
+    let repeated = r#"{"document":"{}","document":"{}"}"#;
+    sdk::rejection(&provider, KIND_31, repeated).await;
+    assert!(!sdk::is_conformant(&format!(
+        r#"{{"openbindings":"0.2.0","operations":{{}},"sources":{{"api":{{"kind":"{KIND_31}","data":{repeated}}}}}}}"#
+    )));
+    let input = data(include_str!("fixtures/parcels/parcels.json"));
+    let error = sdk::pull(
+        &provider,
+        sdk::empty("some-other-kind", &input),
+        sdk::SOURCE,
+    )
+    .await
+    .err()
+    .map(sdk::operational)
+    .unwrap();
+    assert_eq!(error.code(), "unsupported-kind");
+    let absent = sdk::conformant(&format!(
+        r#"{{"openbindings":"0.2.0","operations":{{}},"sources":{{"api":{{"kind":"{KIND_31}"}}}}}}"#
+    ));
+    let error = sdk::pull(&provider, absent, sdk::SOURCE)
+        .await
+        .err()
+        .map(sdk::operational)
+        .unwrap();
+    assert_eq!(error.code(), "missing-source-data");
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+}
+
+#[tokio::test]
+async fn inherited_metadata_is_charged_and_source_limit_has_an_exact_boundary() {
+    let url = format!("https://example.invalid/{}", "x".repeat(8192));
+    let paths: serde_json_compat::Map<_, _> = (0..8)
+        .map(|n| {
+            (
+                format!("/n{n}"),
+                json!({"get":{"responses":{"204":{"description":"empty"}}}}),
+            )
+        })
+        .collect();
+    let text = json!({"openapi":"3.1.2","info":{"title":"Budget","version":"1"},"servers":[{"url":url}],"paths":paths}).to_string();
+    // The inherited list is charged once, not once for each of the eight operations
+    // inheriting it, which would spend this budget twice over.
+    let mut options = Options::default();
+    options.result_bytes = 32768;
+    pulled(&OpenApi::new(options.clone()).unwrap(), &text).await;
+    // A budget below what the one list retains still stops the analysis.
+    options.result_bytes = 8192;
+    let failure = pull_error(&OpenApi::new(options).unwrap(), &data(&text)).await;
+    assert_eq!(failure.code(), "result-limit");
+    let bytes = data(&text).len();
+    for (limit, accepted) in [(bytes, true), (bytes - 1, false)] {
+        let mut options = Options::default();
+        options.source_bytes = limit;
+        let provider = OpenApi::new(options).unwrap();
+        assert_eq!(
+            sdk::pull_new(&provider, KIND_31, &data(&text))
+                .await
+                .is_ok(),
+            accepted
+        );
+    }
+}
+
+#[tokio::test]
+async fn response_profiles_and_ambiguous_mounts_have_truthful_reports() {
+    /// Each target's report status: `represented`, followed by `lossy` when the addition
+    /// discloses a loss, or the omission's status.
+    async fn statuses(api: Value) -> Vec<String> {
+        let result = pulled(&OpenApi::default(), &api.to_string()).await;
+        let mut statuses = vec![];
+        for added in sdk::added(&result.result) {
+            statuses.push("represented".to_owned());
+            if added.get("lossy").is_some() {
+                statuses.push("lossy".to_owned());
+            }
+        }
+        statuses.extend(
+            sdk::omissions(&result.result)
+                .into_iter()
+                .map(|(_, status, _)| status),
+        );
+        statuses
+    }
+    let base = json!({"openapi":"3.1.2","info":{"title":"Profiles","version":"1"},"servers":[{"url":"https://example.invalid"}],"paths":{"/x":{"get":{"responses":{"204":{"description":"empty"}}}}}});
+    let mut empty = base.clone();
+    empty["paths"]["/x"]["get"]["responses"] = json!({"201":{"description":"created"}});
+    assert_eq!(statuses(empty).await, ["represented"]);
+    let mut errors = base.clone();
+    errors["paths"]["/x"]["get"]["responses"]["404"] =
+        json!({"description":"problem","content":{"application/problem+json":{}}});
+    assert_eq!(statuses(errors).await, ["represented", "lossy"]);
+    // Success declarations never exclude an operation. Headers never become values, so
+    // declared success headers are disclosed as projection loss; a success media type
+    // without a schema loses nothing.
+    let mut headers = base.clone();
+    headers["paths"]["/x"]["get"]["responses"] = json!({"200":{"description":"listed","headers":{"X-Total-Count":{"schema":{"type":"integer"}}},"content":{"text/csv":{}}}});
+    assert_eq!(statuses(headers).await, ["represented", "lossy"]);
+    let mut media = base.clone();
+    media["paths"]["/x"]["get"]["responses"] = json!({"200":{"description":"image","content":{"image/png":{}}},"default":{"description":"problem","content":{"application/problem+json":{}}}});
+    assert_eq!(statuses(media).await, ["represented"]);
+    let mut ambiguous = base.clone();
+    ambiguous["components"] = json!({"pathItems":{"Shared":base["paths"]["/x"].clone()}});
+    ambiguous["paths"]["/x"]["$ref"] = json!("#/components/pathItems/Shared");
+    assert!(
+        statuses(ambiguous)
+            .await
+            .contains(&"implementation-unsupported".to_owned())
+    );
+    let mut unicode = base;
+    let route = unicode["paths"]
+        .as_object_mut()
+        .unwrap()
+        .remove("/x")
+        .unwrap();
+    unicode["paths"]["/雪~s"] = route;
+    assert_eq!(statuses(unicode).await, ["implementation-unsupported"]);
+}
+
+#[tokio::test]
+async fn absent_and_repeated_operation_ids_are_not_binding_identity_or_effects() {
+    use std::{cell::Cell, rc::Rc};
+    let mut api: Value =
+        serde_json_compat::from_str(include_str!("fixtures/parcels/parcels.json")).unwrap();
+    for path in api["paths"].as_object_mut().unwrap().values_mut() {
+        for method in ["get", "post"] {
+            if let Some(op) = path.get_mut(method) {
+                op["operationId"] = json!("same");
+            }
+        }
+    }
+    let entries = Rc::new(Cell::new(0));
+    let recorded = entries.clone();
+    let provider = OpenApi::default().with_transport(
+        move |_: dynamic_openapi_client::transport::PreparedRequest,
+              _: dynamic_openapi_client::Cancellation| {
+            recorded.set(recorded.get() + 1);
+            std::future::pending::<dynamic_openapi_client::Outcome>()
+        },
+    );
+    let result = sdk::pull_new(&provider, KIND_31, &data(&api.to_string()))
+        .await
+        .ok()
+        .unwrap();
+    assert_eq!(result.targets(), 3);
+    assert_eq!(result.document.operations().len(), 3);
+    assert_eq!(result.document.bindings().unwrap().len(), 3);
+    assert_eq!(entries.get(), 0);
+    // This is robustness evidence only. Duplicate operationId violates upstream
+    // uniqueness; the pull does not assert source conformance.
+}
+
+#[tokio::test]
+async fn proposed_contracts_keep_verdicts_with_explicit_diagnostics() {
+    use openbindings::{ExternalSchemas, ValueOutcome};
+    use openbindings_json_schema_evaluator::DefaultEvaluator;
+
+    // Source schema references are disclosed as projection loss, never copied
+    // into the proposed input contract, even when statically defective.
+    for (version, kind) in [("3.0.4", openbindings_openapi::KIND_30), ("3.1.2", KIND_31)] {
+        let api = json!({
+            "openapi": version,
+            "servers": [{"url": "https://example.invalid"}],
+            "paths": {"/items": {"post": {
+                "requestBody": {"required": true, "content": {"application/json": {
+                    "schema": {"$ref": "#/missing"}
+                }}},
+                "responses": {"204": {"description": "empty"}}
+            }}}
+        });
+        let result = sdk::pull_new(&OpenApi::default(), kind, &data(&api.to_string()))
+            .await
+            .ok()
+            .unwrap();
+        assert!(sdk::added(&result.result)[0].get("lossy").is_some());
+        let operations = result.document.operations();
+        let contract = operations[0]
+            .input()
+            .expect("proposed operations declare an input contract")
+            .prepare(&DefaultEvaluator::new(), &ExternalSchemas::default())
+            .expect("the proposed input contract prepares");
+        // One prepared contract answers both the cheap check and an explanation.
+        for explain in [false, true] {
+            let check = |value: &str| {
+                let value = JsonValue::parse(value).unwrap();
+                if explain {
+                    contract.explain(&value)
+                } else {
+                    contract.evaluate(&value)
+                }
+            };
+            assert!(matches!(check(r#"{"body":null}"#), ValueOutcome::Satisfies));
+            let ValueOutcome::Fails {
+                message,
+                problems,
+                problems_complete,
+            } = check("{}")
+            else {
+                panic!("missing body must fail");
+            };
+            // The SDK's fixed, value-free wording; an explanation is complete here.
+            assert_eq!(message, "value does not satisfy the schema");
+            assert_eq!(problems_complete, explain);
+            if explain {
+                assert_eq!(problems.len(), 1);
+            } else {
+                assert!(problems.is_empty());
+            }
+        }
+    }
+}
+
+// The encoded additions are bounded by `Options.result_bytes`, as analysis is. A long
+// source key repeats in every added binding, so it can exceed the bound alone.
+#[tokio::test]
+async fn additions_beyond_the_result_budget_fail() {
+    let text = json!({"openapi":"3.1.2","info":{"title":"Keys","version":"1"},
+        "servers":[{"url":"https://keys.example.invalid"}],
+        "paths":(0..8).map(|n| (format!("/k{n}"), json!({"get":{"responses":{"204":{"description":"empty"}}}}))).collect::<serde_json_compat::Map<_, _>>()})
+    .to_string();
+    let key = "k".repeat(16 << 10);
+    let document = sdk::conformant(&format!(
+        r#"{{"openbindings":"0.2.0","operations":{{}},"sources":{{"{key}":{{"kind":"{KIND_31}","data":{}}}}}}}"#,
+        data(&text)
+    ));
+    let mut options = Options::default();
+    options.result_bytes = 128 << 10;
+    let provider = OpenApi::new(options).unwrap();
+    let error = sdk::pull(&provider, document.clone(), &key)
+        .await
+        .err()
+        .map(sdk::operational)
+        .unwrap();
+    assert_eq!(error.code(), "pull-result-limit");
+    assert_eq!(error.kind(), ErrorKind::Limit);
+    assert!(sdk::pull(&OpenApi::default(), document, &key).await.is_ok());
+}

@@ -249,7 +249,12 @@ async fn with_nothing_satisfied_or_anonymous_the_missing_credentials_are_challen
         let token = &offered[0]["properties"]["credentials"]["properties"]["Token"];
         assert_eq!(token["type"], "string");
         assert_eq!(token["writeOnly"], true);
-        assert!(token["description"].as_str().unwrap().contains("bearer token"));
+        assert!(
+            token["description"]
+                .as_str()
+                .unwrap()
+                .contains("bearer token")
+        );
         // Several alternatives: any one of them would do.
         for context in [None, Some(context(point, &["Second"]))] {
             let error = send(&src, "/either", context.as_ref()).await.unwrap_err();
@@ -264,15 +269,18 @@ async fn with_nothing_satisfied_or_anonymous_the_missing_credentials_are_challen
                 asked,
                 [
                     (json!("Key"), vec!["Key".to_owned()], vec!["Key".to_owned()]),
-                    (json!("Token"), vec!["Token".to_owned()], vec!["Token".to_owned()])
+                    (
+                        json!("Token"),
+                        vec!["Token".to_owned()],
+                        vec!["Token".to_owned()]
+                    )
                 ]
             );
             let key = &offered[0]["properties"]["credentials"]["properties"]["Key"];
             assert!(key["description"].as_str().unwrap().contains("API key"));
             // The destination's origin is the grant's example, never a granted value.
             assert_eq!(
-                at_point(&offered[1], point)["properties"]["origins"]["properties"]["Token"]
-                    ["examples"],
+                at_point(&offered[1], point)["properties"]["origins"]["properties"]["Token"]["examples"],
                 json!([["https://secure.example.test:443"]])
             );
         }

@@ -124,16 +124,15 @@ async fn caller_close_and_cardinality_precede_effects() {
     );
     assert_eq!(count.get(), 0);
     input.close();
-    assert!(matches!(terminal(&mut output).await, Some(OutputEvent::Complete)));
+    assert!(matches!(
+        terminal(&mut output).await,
+        Some(OutputEvent::Complete)
+    ));
     assert_eq!(count.get(), 1);
     // Input that closes without a value still makes the one request, carrying nothing.
     assert!(invoke(&provider, &[], None).await.unwrap().is_empty());
     assert_eq!(count.get(), 2);
-    for inputs in [
-        &["{}", "{}"][..],
-        &["null"],
-        &[r#"{"query":{"typo":"x"}}"#],
-    ] {
+    for inputs in [&["{}", "{}"][..], &["null"], &[r#"{"query":{"typo":"x"}}"#]] {
         assert_eq!(
             invoke(&provider, inputs, None).await.unwrap_err().code(),
             "ERR_REFUSED"
@@ -567,7 +566,10 @@ async fn defective_author_references_withhold_values_and_preserve_unresolved_err
         };
         assert_eq!(detail.reason, NoVerdictReason::ResourceUnavailable);
         assert_eq!(
-            detail.location.as_ref().map(|o| o.pointer.as_str().unwrap()),
+            detail
+                .location
+                .as_ref()
+                .map(|o| o.pointer.as_str().unwrap()),
             Some(format!("/operations/create/{direction}/$ref").as_str())
         );
         assert_eq!(calls.get(), usize::from(direction == "output"));

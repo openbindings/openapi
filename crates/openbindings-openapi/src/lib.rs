@@ -272,7 +272,8 @@ impl<T> OpenApi<T> {
         check(control)?;
         let kind = Kind::from_label(kind)
             .ok_or_else(|| Error::new(ErrorKind::Unsupported, "unsupported-kind"))?;
-        let data = data.ok_or_else(|| Error::new(ErrorKind::InvalidInput, "missing-source-data"))?;
+        let data =
+            data.ok_or_else(|| Error::new(ErrorKind::InvalidInput, "missing-source-data"))?;
         if data.bytes().len() > self.options.source_bytes {
             return Err(Error::new(ErrorKind::Limit, "source-limit"));
         }

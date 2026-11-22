@@ -37,10 +37,8 @@ pub(crate) struct Target<'a> {
 }
 
 const MISSING: &str = "Supply the credentials of one of the operation's security alternatives, with the origins each may be sent to.";
-const SELECT: &str =
-    "The supplied credentials satisfy several of the operation's security alternatives; choose one.";
-const CHOSEN: &str =
-    "Supply the credentials of the chosen security alternative, with the origins each may be sent to.";
+const SELECT: &str = "The supplied credentials satisfy several of the operation's security alternatives; choose one.";
+const CHOSEN: &str = "Supply the credentials of the chosen security alternative, with the origins each may be sent to.";
 
 /// A branch title naming an alternative's schemes.
 fn title(names: &[&str]) -> String {

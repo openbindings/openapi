@@ -134,7 +134,10 @@ async fn an_embedded_document_reaches_the_client_as_its_exact_json_text() {
         let src = source(kind, &content);
         // `location` is the base for the relative Path Item reference.
         let provider = OpenApi::new(options(version)).unwrap();
-        let pulled = sdk::pull_new(&provider, kind, &src.data).await.ok().unwrap();
+        let pulled = sdk::pull_new(&provider, kind, &src.data)
+            .await
+            .ok()
+            .unwrap();
         assert!(pulled.exhaustive());
         assert_eq!(pulled.targets(), 2);
         // The pull leaves the source data unchanged, embedded object included.
@@ -285,21 +288,9 @@ async fn data_members_and_forms_outside_the_kind_are_refused() {
     let text = serde_json_compat::to_string(&embedded("3.1.2")).unwrap();
     let object = embedded("3.1.2");
     for (content, kind, code) in [
-        (
-            "null".to_owned(),
-            "invalid",
-            "expected-object",
-        ),
-        (
-            r#""text""#.to_owned(),
-            "invalid",
-            "expected-object",
-        ),
-        (
-            "{}".to_owned(),
-            "invalid",
-            "document-required",
-        ),
+        ("null".to_owned(), "invalid", "expected-object"),
+        (r#""text""#.to_owned(), "invalid", "expected-object"),
+        ("{}".to_owned(), "invalid", "document-required"),
         (
             r#"{"document":7}"#.to_owned(),
             "invalid",
@@ -408,7 +399,11 @@ async fn data_members_and_forms_outside_the_kind_are_refused() {
             r#"{{"openbindings":"0.2.0","operations":{{"t":{{}}}},"sources":{{"api":{{"kind":"{KIND_31}","data":{content}}}}},"bindings":{{"t":{{"operation":"t","source":"api","data":{{"path":"/items/{{id}}","method":"get"}}}}}}}}"#
         );
         if !sdk::is_conformant(&document) {
-            assert!(JsonValue::parse(&content).is_ok_and(|v| v.has_duplicate_names()) || content.contains("\\ud800"), "{content}");
+            assert!(
+                JsonValue::parse(&content).is_ok_and(|v| v.has_duplicate_names())
+                    || content.contains("\\ud800"),
+                "{content}"
+            );
             continue;
         }
         let src = source(KIND_31, &content);

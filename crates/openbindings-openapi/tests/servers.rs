@@ -10,8 +10,8 @@ use openbindings_openapi::{
     KIND_30, KIND_31, OpenApi, SECURITY_POINT_30, SECURITY_POINT_31, SERVER_POINT_30,
     SERVER_POINT_31,
 };
-use serde_json_compat::{Value, json};
 use sdk::at_point;
+use serde_json_compat::{Value, json};
 use wire::{Seen, Source, call, challenge, host, source};
 
 const KINDS: [(&str, &str, &str, &str); 2] = [

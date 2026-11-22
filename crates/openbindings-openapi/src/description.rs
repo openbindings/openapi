@@ -208,7 +208,8 @@ fn failure(error: Error) -> CheckFailure<Error> {
     match error.kind() {
         ErrorKind::Cancelled => CheckFailure::Cancelled,
         ErrorKind::InvalidInput | ErrorKind::Unsupported => {
-            let rejection = json!({"code": error.qualified(), "message": rejection_message(&error)});
+            let rejection =
+                json!({"code": error.qualified(), "message": rejection_message(&error)});
             match crate::json(&rejection).map(CheckRejection::from_json) {
                 Ok(Ok(rejection)) => CheckFailure::Rejected(rejection),
                 _ => CheckFailure::Operational(error),

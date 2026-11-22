@@ -302,9 +302,12 @@ async fn parameter_types_require_a_supported_lexical_schema_dialect() {
                 "https://version.example.invalid/ping?limit=abc"
             );
         } else {
-            assert!(sdk::omissions(&report.result).iter().any(|(_, status, reason)| status
-                == "implementation-unsupported"
-                && reason == "openbindings.openapi.parameter-schema-dialect-unimplemented"));
+            assert!(
+                sdk::omissions(&report.result)
+                    .iter()
+                    .any(|(_, status, reason)| status == "implementation-unsupported"
+                        && reason == "openbindings.openapi.parameter-schema-dialect-unimplemented")
+            );
             for input in [r#"{"query":{"limit":5}}"#, r#"{"query":{"limit":"abc"}}"#] {
                 assert_eq!(
                     invoke(&provider, &src, "/ping", "get", &[input], None)
@@ -726,7 +729,10 @@ async fn contexts_statuses_and_finite_boundaries_are_scoped_to_each_kind() {
         for (limit, ok) in [(bytes, true), (bytes - 1, false)] {
             let mut options = Options::default();
             options.source_bytes = limit;
-            assert_eq!(synth(OpenApi::new(options).unwrap(), &src).await.is_ok(), ok);
+            assert_eq!(
+                synth(OpenApi::new(options).unwrap(), &src).await.is_ok(),
+                ok
+            );
         }
         let mut options = Options::default();
         options.result_bytes = 1;
@@ -833,7 +839,13 @@ async fn get_request_body_uses_the_source_edition_semantics() {
         );
         let result = synth(&provider, &src).await.ok().unwrap();
         assert!(result.complete());
-        let input = result.document.operations().remove(0).input().unwrap().json();
+        let input = result
+            .document
+            .operations()
+            .remove(0)
+            .input()
+            .unwrap()
+            .json();
         assert_eq!(
             input.get("properties").unwrap().get("body").is_some(),
             has_body

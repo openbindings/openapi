@@ -52,12 +52,7 @@ pub fn source_data(document: &Value, location: Option<&str>) -> String {
 }
 
 /// The request for [`document`]'s binding, with optional context.
-pub fn request(
-    kind: &str,
-    data: &str,
-    binding: &Value,
-    context: Option<&Value>,
-) -> BindingRequest {
+pub fn request(kind: &str, data: &str, binding: &Value, context: Option<&Value>) -> BindingRequest {
     let request = BindingRequest::new(
         document(kind, Some(data), Some(&binding.to_string())),
         BINDING,
@@ -100,7 +95,10 @@ pub async fn run<F: Future<Output = Result<(), InvocationError>>>(
     inputs: &[&str],
 ) -> (Vec<String>, Result<(), InvocationError>) {
     let (mut input, mut output) = call.split();
-    let inputs: Vec<JsonValue> = inputs.iter().map(|i| JsonValue::parse(i).unwrap()).collect();
+    let inputs: Vec<JsonValue> = inputs
+        .iter()
+        .map(|i| JsonValue::parse(i).unwrap())
+        .collect();
     let sending = async move {
         for value in inputs {
             if input.send(value).await.is_err() {
@@ -249,7 +247,10 @@ pub fn omissions(result: &PullResult) -> Vec<(String, String, String)> {
         .flatten()
         .map(|entry| {
             (
-                entry["details"]["target"].as_str().unwrap_or_default().to_owned(),
+                entry["details"]["target"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
                 entry["status"].as_str().unwrap().to_owned(),
                 entry["reasonCode"].as_str().unwrap().to_owned(),
             )
@@ -363,7 +364,10 @@ pub async fn rejection<C: openbindings_kind_description::SourceChecker>(
     let data = JsonValue::parse(data).unwrap();
     let request =
         openbindings_kind_description::CheckSourceRequest::new(kind, Some(data), None).unwrap();
-    match checker.check_source(request, CancellationToken::new()).await {
+    match checker
+        .check_source(request, CancellationToken::new())
+        .await
+    {
         Err(KindError::Provider(CheckFailure::Rejected(rejection))) => {
             rejection.code().as_str().unwrap().to_owned()
         }
