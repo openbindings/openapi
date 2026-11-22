@@ -204,27 +204,67 @@ async fn media_applies_the_most_specific_declared_key() {
 }
 
 #[tokio::test]
-async fn one_type_and_subtype_declared_twice_makes_the_body_unusable() {
+async fn one_media_type_declared_twice_makes_the_body_unusable() {
     for (kind, version) in KINDS {
         let src = source(kind, &document(version), None);
-        // Parameters take no part, so neither key applies more than the other, and no body
-        // is sent with or without `media`.
-        for (path, media) in [
-            ("/json-spellings", None),
-            ("/json-spellings", Some("application/json")),
-            ("/profiles", None),
-            ("/profiles", Some("application/ld+json")),
-        ] {
+        // `application/json` and `Application/JSON` are one media type, so neither key
+        // applies more than the other, and no body is sent with or without `media`.
+        for media in [None, Some("application/json")] {
             assert_eq!(
-                send(&src, path, "post", media, r#"{"body":{}}"#)
+                send(&src, "/json-spellings", "post", media, r#"{"body":{}}"#)
                     .await
                     .unwrap_err()
                     .code(),
                 "ERR_REFUSED",
-                "{version} {path} {media:?}"
+                "{version} {media:?}"
             );
             // A call without content does not depend on the request body.
-            assert!(send(&src, path, "post", media, "{}").await.is_ok());
+            assert!(
+                send(&src, "/json-spellings", "post", media, "{}")
+                    .await
+                    .is_ok()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn declared_media_parameters_take_part_in_matching() {
+    for (kind, version) in KINDS {
+        let src = source(kind, &document(version), None);
+        // Two keys that differ in a parameter are two media types. Without `media` neither
+        // is the one concrete JSON type, so no body is sent.
+        assert_eq!(
+            send(&src, "/profiles", "post", None, r#"{"body":{}}"#)
+                .await
+                .unwrap_err()
+                .code(),
+            "ERR_REFUSED",
+            "{version}"
+        );
+        // `media` carrying one key's parameter applies that key, and is sent as written.
+        let media = "application/ld+json; profile=\"https://p.example/a\"";
+        let wire = send(&src, "/profiles", "post", Some(media), r#"{"body":{}}"#)
+            .await
+            .unwrap();
+        assert_eq!(wire.header("content-type"), Some(media), "{version}");
+        // `media` carrying neither parameter matches neither key: the binding is unusable,
+        // with or without content.
+        for input in [r#"{"body":{}}"#, "{}"] {
+            assert_eq!(
+                send(
+                    &src,
+                    "/profiles",
+                    "post",
+                    Some("application/ld+json"),
+                    input
+                )
+                .await
+                .unwrap_err()
+                .code(),
+                "ERR_REFUSED",
+                "{version} {input}"
+            );
         }
     }
 }

@@ -113,8 +113,8 @@ pub(crate) struct Profile {
     pub body: Option<crate::media::RequestMedia>,
     /// Whether the declared request body is required.
     pub body_required: bool,
-    /// The `Accept` field: the distinct media keys of the Response Objects in document
-    /// order of first occurrence, joined by `, `; `None` when none are declared.
+    /// The `Accept` field: the distinct media ranges of the Response Objects in their one
+    /// canonical spelling, in ascending order, joined by `, `; `None` when none are declared.
     pub accept: Option<String>,
     pub input_schema: JsonValue,
     /// Whether the input schema leaves out source value constraints.
@@ -717,10 +717,8 @@ fn profile(
         })
         .transpose()?;
     // The received response alone decides how it is read, so response declarations only
-    // inform coverage and `Accept`. A media key that is not a media range makes the target
-    // unusable, since `Accept` lists every declared key.
-    let mut accept = String::new();
-    let mut listed = BTreeSet::new();
+    // inform coverage and `Accept`. A media key that is not a media range, or that carries
+    // `q`, makes the target unusable, since `Accept` lists every declared key.
     for response in &d.responses {
         let declared_keys = response
             .declaration
@@ -731,19 +729,16 @@ fn profile(
         if declared_keys != response.media.len() {
             return Err("response-media-key-unusable".into());
         }
-        for media in &response.media {
-            if listed.insert(media.media_type.as_str()) {
-                if !accept.is_empty() {
-                    accept.push_str(", ");
-                }
-                accept.push_str(&media.media_type);
-            }
-        }
     }
-    if !field_value(&accept) {
+    let accept = crate::media::accept(
+        d.responses
+            .iter()
+            .flat_map(|r| r.media.iter().map(|m| m.media_type.as_str())),
+    )
+    .map_err(|()| "response-media-key-unusable")?;
+    if accept.as_deref().is_some_and(|a| !field_value(a)) {
         return Err("response-media-key-unusable".into());
     }
-    let accept = (!accept.is_empty()).then_some(accept);
     for response in &d.responses {
         let declared = &response.declaration.target;
         output_loss |= if response.status.starts_with('2') || response.status == "default" {

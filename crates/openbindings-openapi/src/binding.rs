@@ -66,7 +66,14 @@ impl<'a> BindingData<'a> {
                             .ok_or(Unacted::Invalid)?,
                     );
                 }
-                "media" => media = Some(value.as_str().ok_or(Unacted::Invalid)?),
+                "media" => {
+                    media = Some(
+                        value
+                            .as_str()
+                            .filter(|m| crate::media::valid(m))
+                            .ok_or(Unacted::Invalid)?,
+                    );
+                }
                 "input" => match value.kind() {
                     JsonKind::String => expression = true,
                     JsonKind::Object => {

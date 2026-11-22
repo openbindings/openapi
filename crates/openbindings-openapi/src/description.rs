@@ -115,7 +115,7 @@ fn binding_data() -> Value {
             },
             "media": {
                 "title": "Request media",
-                "description": "The concrete media type the request content is sent as, matched to the most specific declared key. Needed only when the declarations do not decide it.",
+                "description": "The concrete media type the request content is sent as, with no boundary parameter, matched to the most specific declared key. Needed only when the declarations do not decide it.",
                 "type": "string"
             },
             "input": {

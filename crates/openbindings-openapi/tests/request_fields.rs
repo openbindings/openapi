@@ -57,14 +57,16 @@ async fn send(src: &Source, path: &str, method: &str, input: &str) -> Result<Wir
 }
 
 #[tokio::test]
-async fn accept_lists_the_declared_response_media_in_document_order() {
+async fn accept_lists_the_declared_response_media_in_one_spelling_and_order() {
     for (kind, version) in KINDS {
         let src = source(kind, &document(version), None);
+        // Each range in its canonical spelling, equal spellings once, in ascending order,
+        // whatever order the responses declare them in.
         let wire = send(&src, "/many", "get", "{}").await.unwrap();
         assert_eq!(
             wire.header("accept"),
             Some(
-                "application/json, text/csv; header=present, application/problem+json, text/plain, */*"
+                "*/*, application/json, application/problem+json, text/csv; header=present, text/plain"
             ),
             "{version}"
         );
