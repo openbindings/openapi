@@ -1,6 +1,6 @@
 use crate::{Error, ErrorKind, Kind, Options, check, json};
 use dynamic_openapi_client::{
-    Diagnostic, Document, Operation, ParameterLocation,
+    Cancellation, Diagnostic, Document, Operation, ParameterLocation,
     diagnostics::Code,
     exact::{Value, ValueKind},
     graph::{DocumentBuilder, ResourceInput},
@@ -207,11 +207,14 @@ fn document_text(document: JsonRef<'_>) -> Result<&str, Error> {
         _ => Err(invalid()),
     }
 }
+/// Analyze one source. `control` is checked between the adapter's own steps;
+/// `cancellation` follows it into the client's parsing, graph building and description.
 pub(crate) fn prepare(
     kind: Kind,
     data: &JsonValue,
     options: &Options,
     control: &dyn WorkControl,
+    cancellation: &Cancellation,
 ) -> Result<Prepared, Error> {
     object(data.view(), &["document", "location"])?;
     // The kinds say `location` is an absolute URI: a scheme and no fragment (RFC 3986
@@ -250,19 +253,27 @@ pub(crate) fn prepare(
     let mut limits = options.limits.clone();
     limits.redirects = limits.redirects.min(crate::redirect::MAX);
     let mut builder = DocumentBuilder::new(limits, options.graph_limits.clone());
-    let entry = builder.add(input).map_err(|diagnostic| {
-        limited(&diagnostic, "document-limit")
-            .unwrap_or_else(|| Error::new(ErrorKind::InvalidInput, "document-admission"))
-    })?;
+    let entry = builder
+        .add_with_cancellation(input, cancellation)
+        .map_err(|diagnostic| {
+            stopped(&diagnostic, "document-limit")
+                .unwrap_or_else(|| Error::new(ErrorKind::InvalidInput, "document-admission"))
+        })?;
     for resource in &options.resources {
         check(control)?;
         builder
-            .add(resource.clone())
-            .map_err(|_| Error::new(ErrorKind::Unreadable, "resource-admission"))?;
+            .add_with_cancellation(resource.clone(), cancellation)
+            .map_err(|diagnostic| {
+                cancelled(&diagnostic)
+                    .unwrap_or_else(|| Error::new(ErrorKind::Unreadable, "resource-admission"))
+            })?;
     }
     let document = builder
-        .build(entry)
-        .map_err(|_| Error::new(ErrorKind::Unreadable, "graph-admission"))?;
+        .build_with_cancellation(entry, cancellation)
+        .map_err(|diagnostic| {
+            cancelled(&diagnostic)
+                .unwrap_or_else(|| Error::new(ErrorKind::Unreadable, "graph-admission"))
+        })?;
     if document.format() == SourceFormat::Yaml {
         // YAML is within both kinds' domain; this implementation reads JSON only.
         return Err(Error::new(
@@ -350,7 +361,10 @@ pub(crate) fn prepare(
                 kind,
                 &mut servers,
                 &mut remaining,
-                control,
+                Stop {
+                    control,
+                    cancellation,
+                },
             ) {
                 Ok(profile) => Ok(profile),
                 Err(NoProfile::Unsupported(reason)) => Err(reason),
@@ -440,10 +454,18 @@ fn restricts_nothing(kind: Kind, keyword: &str, value: &Value) -> bool {
     ) || keyword.starts_with("x-")
         || (kind == Kind::OpenApi30 && keyword == "nullable" && value.as_bool() == Some(false))
 }
-/// A client diagnostic of an exhausted budget, as this adapter's operational failure with
-/// the fixed `code`: a budget is not a verdict on the source. `None` for any other.
-fn limited(diagnostic: &Diagnostic, code: &'static str) -> Option<Error> {
-    (diagnostic.code() == Code::Limit).then(|| Error::new(ErrorKind::Limit, code))
+/// A client diagnostic that stops the analysis rather than judging the source: an
+/// exhausted budget, as this adapter's operational failure with the fixed `code`, or the
+/// caller's cancellation. `None` for any other.
+fn stopped(diagnostic: &Diagnostic, code: &'static str) -> Option<Error> {
+    match diagnostic.code() {
+        Code::Limit => Some(Error::new(ErrorKind::Limit, code)),
+        _ => cancelled(diagnostic),
+    }
+}
+/// A client diagnostic of the caller's cancellation, as this adapter's.
+fn cancelled(diagnostic: &Diagnostic) -> Option<Error> {
+    (diagnostic.code() == Code::Cancelled).then(|| Error::new(ErrorKind::Cancelled, "cancelled"))
 }
 /// The source data as the prepared source keeps it: a value holding its own exact text
 /// alone. Data taken from a larger value shares that value's storage (a source check
@@ -461,6 +483,13 @@ fn detached(data: &JsonValue) -> Result<JsonValue, Error> {
     };
     JsonValue::parse_with_limits(data.bytes(), unbounded)
         .map_err(|_| Error::new(ErrorKind::Limit, "source-limit"))
+}
+/// The caller's cancellation in the two forms an analysis observes: checked between the
+/// adapter's own steps, and the client token that follows it into the client's stages.
+#[derive(Clone, Copy)]
+struct Stop<'a> {
+    control: &'a dyn WorkControl,
+    cancellation: &'a Cancellation,
 }
 /// Why [`profile`] has no profile for an operation.
 enum NoProfile {
@@ -481,7 +510,7 @@ fn profile(
     kind: Kind,
     servers: &mut crate::server::Lists,
     budget: &mut usize,
-    control: &dyn WorkControl,
+    stop: Stop<'_>,
 ) -> Result<Profile, NoProfile> {
     if !operation.path().is_ascii() {
         return Err("literal-unicode-path-unimplemented".into());
@@ -509,12 +538,14 @@ fn profile(
     {
         return Err("callbacks-unimplemented".into());
     }
-    let d = operation.describe().map_err(|diagnostic| {
-        limited(&diagnostic, "description-limit").map_or(
-            NoProfile::Unsupported("operation-description-unavailable"),
-            NoProfile::Stopped,
-        )
-    })?;
+    let d = operation
+        .describe_with_cancellation(stop.cancellation)
+        .map_err(|diagnostic| {
+            stopped(&diagnostic, "description-limit").map_or(
+                NoProfile::Unsupported("operation-description-unavailable"),
+                NoProfile::Stopped,
+            )
+        })?;
     let security = d
         .security
         .iter()
@@ -567,7 +598,14 @@ fn profile(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let servers = servers
-        .effective(document, operation, path_item, d.servers, budget, control)
+        .effective(
+            document,
+            operation,
+            path_item,
+            d.servers,
+            budget,
+            stop.control,
+        )
         .map_err(NoProfile::Stopped)??;
     let mut locations =
         BTreeMap::<&str, serde_json_compat::Map<String, serde_json_compat::Value>>::from([
@@ -725,7 +763,14 @@ mod tests {
         });
         let data = json(&serde_json_compat::json!({"document": document.to_string()})).unwrap();
         let control = std::sync::atomic::AtomicBool::new(false);
-        let prepared = prepare(Kind::OpenApi31, &data, &Options::default(), &control).unwrap();
+        let prepared = prepare(
+            Kind::OpenApi31,
+            &data,
+            &Options::default(),
+            &control,
+            &Cancellation::default(),
+        )
+        .unwrap();
         for n in [0, OPERATIONS / 2, OPERATIONS - 1] {
             let path = format!("/p{n}");
             let before = prepared.targets_examined.load(Ordering::Relaxed);

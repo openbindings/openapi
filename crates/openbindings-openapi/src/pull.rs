@@ -51,7 +51,11 @@ impl<T> SourcePuller for OpenApi<T> {
 }
 
 impl<T> OpenApi<T> {
-    fn pull(&self, request: &PullRequest, control: &dyn WorkControl) -> Result<PullResult, Error> {
+    fn pull(
+        &self,
+        request: &PullRequest,
+        control: &CancellationToken,
+    ) -> Result<PullResult, Error> {
         let interface = request.interface();
         let source = interface
             .source(request.source())

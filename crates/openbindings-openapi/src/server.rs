@@ -650,7 +650,13 @@ mod tests {
     }
     fn prepare(document: &Json, control: &Asked) -> Result<analysis::Prepared, crate::Error> {
         let content = JsonValue::parse(json!({"document": document}).to_string()).unwrap();
-        analysis::prepare(Kind::OpenApi31, &content, &Options::default(), control)
+        analysis::prepare(
+            Kind::OpenApi31,
+            &content,
+            &Options::default(),
+            control,
+            &dynamic_openapi_client::Cancellation::default(),
+        )
     }
     fn get() -> Json {
         json!({"get": {"responses": {"204": {"description": "empty"}}}})

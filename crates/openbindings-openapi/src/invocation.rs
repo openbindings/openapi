@@ -283,7 +283,7 @@ fn prepare_request<T>(
     provider: &OpenApi<T>,
     request: &BindingRequest,
     value: Option<&JsonValue>,
-    control: &dyn WorkControl,
+    control: &CancellationToken,
     cancellation: &Cancellation,
 ) -> Result<PreparedRequest, InvocationError> {
     let refused = || InvocationError::refused();

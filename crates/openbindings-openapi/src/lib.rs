@@ -27,6 +27,7 @@ pub use dynamic_openapi_client::{
 };
 pub use invocation::{InvocationFuture, Transport};
 use openbindings::{JsonValue, WorkControl};
+use openbindings_invocation::CancellationToken;
 use std::sync::{Arc, Mutex};
 
 /// The private kind for OpenAPI 3.1 descriptions: sources whose document's `openapi`
@@ -264,18 +265,24 @@ impl<T> OpenApi<T> {
         &self,
         kind: &str,
         data: Option<&JsonValue>,
-        control: &dyn WorkControl,
+        control: &CancellationToken,
     ) -> Result<Arc<analysis::Prepared>, Error> {
-        self.prepare_with(kind, data, control, |kind, data| {
-            analysis::prepare(kind, data, &self.options, control)
+        self.prepare_with(kind, data, control, |kind, data, cancellation| {
+            analysis::prepare(kind, data, &self.options, control, cancellation)
         })
     }
+    /// The cached analysis of a source, or a new one from `analyze`, which receives a
+    /// client cancellation that follows `control` for the client's own stages.
     fn prepare_with(
         &self,
         kind: &str,
         data: Option<&JsonValue>,
-        control: &dyn WorkControl,
-        analyze: impl FnOnce(Kind, &JsonValue) -> Result<analysis::Prepared, Error>,
+        control: &CancellationToken,
+        analyze: impl FnOnce(
+            Kind,
+            &JsonValue,
+            &dynamic_openapi_client::Cancellation,
+        ) -> Result<analysis::Prepared, Error>,
     ) -> Result<Arc<analysis::Prepared>, Error> {
         check(control)?;
         let kind = Kind::from_label(kind)
@@ -301,7 +308,9 @@ impl<T> OpenApi<T> {
         };
         // Drop the old graph and analyze the new source without the cache mutex.
         drop(evicted);
-        let prepared = Arc::new(analyze(kind, data)?);
+        let (cancellation, relay) = relay(control);
+        let prepared = Arc::new(analyze(kind, data, &cancellation)?);
+        drop(relay);
         #[cfg(test)]
         self.preparations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -313,6 +322,38 @@ impl<T> OpenApi<T> {
         *cache = Some(prepared.clone());
         Ok(prepared)
     }
+}
+/// A client cancellation that follows the caller's: cancelling `control`, from any thread,
+/// cancels it at once, so the client's own checkpoints inside parsing, graph building and
+/// operation description observe it, not only the adapter's checks between them. The link
+/// holds until the returned registration is dropped, and runs only from caller to client.
+fn relay(
+    control: &CancellationToken,
+) -> (
+    dynamic_openapi_client::Cancellation,
+    openbindings_invocation::Cancellation,
+) {
+    struct Cancel(dynamic_openapi_client::Cancellation);
+    impl std::task::Wake for Cancel {
+        fn wake(self: Arc<Self>) {
+            self.0.cancel();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.cancel();
+        }
+    }
+    let client = dynamic_openapi_client::Cancellation::default();
+    let waker = std::task::Waker::from(Arc::new(Cancel(client.clone())));
+    let mut registration = control.cancelled();
+    if std::future::Future::poll(
+        std::pin::Pin::new(&mut registration),
+        &mut std::task::Context::from_waker(&waker),
+    )
+    .is_ready()
+    {
+        client.cancel();
+    }
+    (client, registration)
 }
 fn check(control: &dyn WorkControl) -> Result<(), Error> {
     if control.is_cancelled() {
@@ -443,7 +484,7 @@ mod cache_tests {
         let analyze = |data: &JsonValue, started: Option<std::sync::mpsc::Sender<()>>| {
             let control = CancellationToken::new();
             provider
-                .prepare_with(KIND_31, Some(data), &control, |kind, data| {
+                .prepare_with(KIND_31, Some(data), &control, |kind, data, cancellation| {
                     // No other thread can be in cache lookup at this checkpoint.
                     // Fail before the barrier if analysis holds the mutex.
                     assert!(provider.cached.try_lock().is_ok());
@@ -452,7 +493,7 @@ mod cache_tests {
                     }
                     // Neither analysis can finish until both have entered.
                     analyzing.wait();
-                    analysis::prepare(kind, data, &provider.options, &control)
+                    analysis::prepare(kind, data, &provider.options, &control, cancellation)
                 })
                 .unwrap()
         };
@@ -472,6 +513,7 @@ mod cache_tests {
                 data,
                 &provider.options,
                 &CancellationToken::new(),
+                &dynamic_openapi_client::Cancellation::default(),
             )
             .unwrap();
             assert_eq!(prepared.summary(), expected.summary());
@@ -480,6 +522,32 @@ mod cache_tests {
         drop(prepared);
         // Exactly one result is retained, whichever computation completed last.
         assert_eq!(weak.iter().filter(|p| p.upgrade().is_some()).count(), 1);
+    }
+
+    #[test]
+    fn cancellation_reaches_the_clients_own_analysis_stages() {
+        let provider = OpenApi::default();
+        let control = CancellationToken::new();
+        // Only the client's parse can reject this entry: a rejection would show that the
+        // parse ran after the caller had cancelled.
+        let malformed = json(&serde_json_compat::json!({"document": "{"})).unwrap();
+        let error = provider
+            .prepare_with(
+                KIND_31,
+                Some(&malformed),
+                &control,
+                |kind, data, cancellation| {
+                    // The caller cancels once the adapter's own checks have passed.
+                    control.cancel();
+                    analysis::prepare(kind, data, &provider.options, &control, cancellation)
+                },
+            )
+            .err()
+            .unwrap();
+        assert_eq!(
+            (error.kind(), error.code()),
+            (ErrorKind::Cancelled, "cancelled")
+        );
     }
 
     #[test]

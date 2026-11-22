@@ -553,7 +553,8 @@ any request, and returns `{kind, data}` with the data exactly as proposed and no
 description. It never copies the request's context. Data outside the kind, such as a
 document of another OpenAPI version, and forms this implementation does not support are
 rejected with `openbindings.openapi.<code>` and a fixed message that tells the two apart; an exhausted budget or unreadable supplied resources are operational
-failures, and cancellation stops it. A client budget exhausted while admitting the entry
+failures, and cancellation stops it, inside the client's own parsing, graph building and
+operation description as well as between the adapter's steps. A client budget exhausted while admitting the entry
 (`document-limit`) or describing an operation (`description-limit`) stops the analysis
 as such a failure; it is not a verdict on the source or the operation.
 
