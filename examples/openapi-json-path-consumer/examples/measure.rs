@@ -73,7 +73,12 @@ fn authored(source: &Source, document: &client::Document) -> ConformantDocument 
         let binding = serde_json::json!({"operation":key,"source":"api","data":{"path":op.path(),"method":"get"}});
         bindings.insert(key, JsonValue::parse(binding.to_string()).unwrap());
     }
-    let document = Document::parse(source.alone("api").value().text()).unwrap();
+    // One parse, one edit and one validation, as a document built from scratch takes.
+    let document = Document::parse(format!(
+        r#"{{"openbindings":"0.2.0","operations":{{}},"sources":{{"api":{}}}}}"#,
+        source.entry().text()
+    ))
+    .unwrap();
     document
         .edit(&[
             Edit::set(

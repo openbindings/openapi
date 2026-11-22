@@ -104,11 +104,11 @@ struct Pull<'a> {
     /// Each enumerated target's index by its binding data's path and lowercase method, so
     /// matching existing bindings stays linear in the bindings.
     targets: BTreeMap<(&'a str, &'a str), usize>,
-    operations: BTreeMap<String, JsonValue>,
-    bindings: BTreeMap<String, JsonValue>,
-    added: Vec<JsonValue>,
-    existing: Vec<JsonValue>,
-    omitted: Vec<JsonValue>,
+    operations: BTreeMap<String, Json>,
+    bindings: BTreeMap<String, Json>,
+    added: Vec<Json>,
+    existing: Vec<Json>,
+    omitted: Vec<Json>,
 }
 impl<'a> Pull<'a> {
     fn new(
@@ -211,7 +211,7 @@ impl<'a> Pull<'a> {
         &self,
         operation: &openbindings::Operation,
         unit: &analysis::Unit,
-    ) -> Result<BTreeMap<&'static str, JsonValue>, Error> {
+    ) -> Result<BTreeMap<&'static str, Json>, Error> {
         let profile = match &unit.profile {
             Ok(profile) => profile,
             Err(reason) => return unassessed(reason, PROFILE_UNSUPPORTED),
@@ -233,7 +233,10 @@ impl<'a> Pull<'a> {
                 "The operation's input differs from the native request this implementation projects, which does not carry every source constraint.",
             ),
             Slot::Different => {
-                let proposal = object(BTreeMap::from([("input", profile.input_schema.clone())]))?;
+                let proposal = object(BTreeMap::from([(
+                    "input",
+                    Json::exact(&profile.input_schema),
+                )]))?;
                 Ok(BTreeMap::from([
                     ("status", text("stale")?),
                     ("change", text("dangerous")?),
@@ -294,7 +297,7 @@ impl<'a> Pull<'a> {
         }
         let (realized, reused) = match self.interface.resolve_operation(key) {
             None => {
-                let operation = unit.metadata.operation(profile)?;
+                let operation = operation(&unit.metadata, profile)?;
                 self.operations.insert(key.to_owned(), operation);
                 (key.to_owned(), false)
             }
@@ -309,18 +312,18 @@ impl<'a> Pull<'a> {
         let binding = object(BTreeMap::from([
             ("operation", text(&realized)?),
             ("source", text(self.source)?),
-            ("data", unit.binding.clone()),
+            ("data", Json::exact(&unit.binding)),
         ]))?;
         self.bindings.insert(key.to_owned(), binding);
         let mut entry = BTreeMap::from([("binding", text(key)?), ("operation", text(&realized)?)]);
         if reused {
-            entry.insert("reused", JsonValue::boolean(true));
+            entry.insert("reused", Json::boolean(true));
         }
         if profile.schema_loss() {
-            let loss = crate::json(&serde_json_compat::json!({
+            let loss = Json::serde(&serde_json_compat::json!({
                 "reasonCode": crate::qualified("schema-contract-not-projected"),
                 "message": LOSSY
-            }))?;
+            }));
             entry.insert("lossy", array(vec![loss])?);
         }
         self.added.push(object(entry)?);
@@ -355,7 +358,7 @@ impl<'a> Pull<'a> {
             ("existing", text(&format!("operations/{}", existing.key()))?),
             (
                 "offered",
-                object(BTreeMap::from([("input", input.clone())]))?,
+                object(BTreeMap::from([("input", Json::exact(input))]))?,
             ),
         ]);
         self.omitted.push(object(entry)?);
@@ -397,12 +400,12 @@ impl<'a> Pull<'a> {
             additions.insert("bindings", map(&self.bindings)?);
         }
         let additions = object(additions)?;
-        if additions.bytes().len() > limit {
+        if additions.0.len() > limit {
             return Err(Error::new(ErrorKind::Limit, "pull-result-limit"));
         }
         let exhaustive = self.prepared.complete();
         let mut report = BTreeMap::from([
-            ("exhaustive", JsonValue::boolean(exhaustive)),
+            ("exhaustive", Json::boolean(exhaustive)),
             ("added", array(self.added)?),
             ("existing", array(self.existing)?),
             ("omitted", array(self.omitted)?),
@@ -414,7 +417,11 @@ impl<'a> Pull<'a> {
             ("additions", additions),
             ("report", object(report)?),
         ]))?;
-        PullResult::from_json(result).map_err(|_| Error::new(ErrorKind::Limit, "result-limit"))
+        // The only parse of the result; every part above was encoded once.
+        JsonValue::parse(result.0)
+            .ok()
+            .and_then(|result| PullResult::from_json(result).ok())
+            .ok_or_else(|| Error::new(ErrorKind::Limit, "result-limit"))
     }
 }
 
@@ -431,7 +438,7 @@ fn targets(prepared: &analysis::Prepared) -> BTreeMap<(&str, &str), usize> {
         .collect()
 }
 /// Why the report is not exhaustive, naming the resources that would establish more.
-fn limitation(prepared: &analysis::Prepared) -> Result<JsonValue, Error> {
+fn limitation(prepared: &analysis::Prepared) -> Result<Json, Error> {
     let resources: Vec<_> = prepared
         .document
         .graph_issues()
@@ -441,23 +448,23 @@ fn limitation(prepared: &analysis::Prepared) -> Result<JsonValue, Error> {
                 .map(str::to_owned)
         })
         .collect();
-    crate::json(&serde_json_compat::json!({
+    Ok(Json::serde(&serde_json_compat::json!({
         "code": crate::qualified("inventory-incomplete"),
         "message": INVENTORY,
         "details": {"inventory": {"requiredResources": resources}}
-    }))
+    })))
 }
-fn unmatched(reason: &str, message: &str) -> Result<BTreeMap<&'static str, JsonValue>, Error> {
+fn unmatched(reason: &str, message: &str) -> Result<BTreeMap<&'static str, Json>, Error> {
     labelled("unmatched", reason, message)
 }
-fn unassessed(reason: &str, message: &str) -> Result<BTreeMap<&'static str, JsonValue>, Error> {
+fn unassessed(reason: &str, message: &str) -> Result<BTreeMap<&'static str, Json>, Error> {
     labelled("unassessed", reason, message)
 }
 fn labelled(
     status: &str,
     reason: &str,
     message: &str,
-) -> Result<BTreeMap<&'static str, JsonValue>, Error> {
+) -> Result<BTreeMap<&'static str, Json>, Error> {
     Ok(BTreeMap::from([
         ("status", text(status)?),
         ("reasonCode", text(&crate::qualified(reason))?),
@@ -471,15 +478,74 @@ fn pointer_token(key: &str) -> String {
 fn limit<E>(_: E) -> Error {
     Error::new(ErrorKind::Limit, "result-limit")
 }
-fn text(value: &str) -> Result<JsonValue, Error> {
-    JsonValue::string(value).map_err(limit)
+/// The operation a pull offers for a target: the Operation Object's documentation and
+/// the native request as its input schema. No output schema is projected.
+fn operation(metadata: &analysis::Metadata, profile: &analysis::Profile) -> Result<Json, Error> {
+    let mut fields = BTreeMap::new();
+    if let Some(description) = &metadata.description {
+        fields.insert("description", text(description)?);
+    }
+    if metadata.deprecated == Some(true) {
+        fields.insert("deprecated", Json::boolean(true));
+    }
+    if let Some(tags) = &metadata.tags {
+        fields.insert(
+            "tags",
+            array(tags.iter().map(|t| text(t)).collect::<Result<_, _>>()?)?,
+        );
+    }
+    fields.insert("input", Json::exact(&profile.input_schema));
+    object(fields)
 }
-fn object(fields: BTreeMap<&str, JsonValue>) -> Result<JsonValue, Error> {
-    JsonValue::from_serializable(&fields).map_err(limit)
+
+/// The exact JSON text of one part of a pull result. Parts are encoded once and composed
+/// by copying text, so the result is parsed once, when the pull finishes; composing
+/// [`JsonValue`]s would re-parse every nested part at each level.
+struct Json(String);
+impl Json {
+    /// A value's own exact text.
+    fn exact(value: &JsonValue) -> Self {
+        Self(value.text().to_owned())
+    }
+    fn boolean(value: bool) -> Self {
+        Self(if value { "true" } else { "false" }.to_owned())
+    }
+    fn serde(value: &serde_json_compat::Value) -> Self {
+        Self(value.to_string())
+    }
 }
-fn map(entries: &BTreeMap<String, JsonValue>) -> Result<JsonValue, Error> {
-    JsonValue::from_serializable(entries).map_err(limit)
+/// A string, spelled as [`JsonValue::string`] spells it.
+fn text(value: &str) -> Result<Json, Error> {
+    serde_json_compat::to_string(value).map(Json).map_err(limit)
 }
-fn array(values: Vec<JsonValue>) -> Result<JsonValue, Error> {
-    JsonValue::from_serializable(&values).map_err(limit)
+/// An object of the given members, in key order.
+fn object(fields: BTreeMap<&str, Json>) -> Result<Json, Error> {
+    members(fields.iter().map(|(k, v)| (*k, v)))
+}
+fn map(entries: &BTreeMap<String, Json>) -> Result<Json, Error> {
+    members(entries.iter().map(|(k, v)| (k.as_str(), v)))
+}
+fn members<'v>(fields: impl Iterator<Item = (&'v str, &'v Json)>) -> Result<Json, Error> {
+    let mut out = String::from("{");
+    for (index, (name, value)) in fields.enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(&text(name)?.0);
+        out.push(':');
+        out.push_str(&value.0);
+    }
+    out.push('}');
+    Ok(Json(out))
+}
+fn array(values: Vec<Json>) -> Result<Json, Error> {
+    let mut out = String::from("[");
+    for (index, value) in values.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(&value.0);
+    }
+    out.push(']');
+    Ok(Json(out))
 }

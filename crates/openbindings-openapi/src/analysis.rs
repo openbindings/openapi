@@ -40,9 +40,9 @@ pub(crate) struct Unit {
 /// Documentation carried from the Operation Object's own fields, never the Path Item's.
 #[derive(Default)]
 pub(crate) struct Metadata {
-    description: Option<String>,
-    deprecated: Option<bool>,
-    tags: Option<Vec<String>>,
+    pub description: Option<String>,
+    pub deprecated: Option<bool>,
+    pub tags: Option<Vec<String>>,
 }
 impl Metadata {
     /// A non-empty `summary` and `description` join with a blank line; either alone
@@ -86,27 +86,6 @@ impl Metadata {
             self.description.as_ref().map_or(0, String::len),
             |n, tag| n.saturating_add(tag.len()).saturating_add(32),
         )
-    }
-    /// The operation a pull offers for this target: its documentation and the native
-    /// request as its input schema. No output schema is projected.
-    pub fn operation(&self, profile: &Profile) -> Result<JsonValue, Error> {
-        let limit = || Error::new(ErrorKind::Limit, "result-limit");
-        let text = |value: &str| JsonValue::string(value).map_err(|_| limit());
-        let mut fields = BTreeMap::new();
-        if let Some(description) = &self.description {
-            fields.insert("description", text(description)?);
-        }
-        if self.deprecated == Some(true) {
-            fields.insert("deprecated", JsonValue::boolean(true));
-        }
-        if let Some(tags) = &self.tags {
-            fields.insert(
-                "tags",
-                JsonValue::from_serializable(tags).map_err(|_| limit())?,
-            );
-        }
-        fields.insert("input", profile.input_schema.clone());
-        JsonValue::from_serializable(&fields).map_err(|_| limit())
     }
 }
 pub(crate) struct Profile {
