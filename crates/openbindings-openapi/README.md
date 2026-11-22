@@ -375,8 +375,9 @@ step that challenges needs: a server `url`, a request media key, or one security
 alternative. A security alternative requires its exact `schemes` set, every credential it
 names and an origin grant for each, whether or not some were supplied already; the
 anonymous alternative requires `schemes: []` alone. Alternatives are titled `oneOf`
-branches, told apart by their scheme sets, so an answer to one never satisfies another; a
-single alternative is the schema itself. Credentials are `writeOnly` strings whose
+branches, told apart by their scheme sets, so an answer to one never satisfies another;
+the points already used are required once, beside the `oneOf`, so a caller answers with
+them and one branch. A single alternative is the schema itself. Credentials are `writeOnly` strings whose
 `description` says whether a bearer token or an API key is meant. An origin grant is an
 array of origins whose `examples` holds the request's destination origin, which is never a
 granted value. The message is fixed text and repeats no source value. Every challenge is
@@ -602,12 +603,11 @@ target by its data, never by position:
 | A `path` and `method` naming no target the source enumerates | `unmatched`, `target-absent` |
 | Any other data | `unmatched`, `binding-data-unrecognized` |
 
-Comparisons follow the comparison profile with the source puller's reference rule: the
-input and output slots of operations that recognized existing bindings of the source or
-added bindings realize, reused operations included, are accounted for, and a difference
-only behind another reference makes the entry unassessed, as does a comparison that
-cannot finish. Offered schemas carry no references, so no accounted slot changes a
-comparison this implementation makes. Annotations an author adds never make
+Comparisons follow the comparison profile's identical mode with the source puller's
+reference rule. That rule keeps a reference unexpanded only when both sides spell it at
+the same place; the offered schemas carry no references and a pull offers no `schemas`
+entries, so every reference is followed. A comparison that cannot finish, such as one
+through a reference cycle, makes the entry unassessed. Annotations an author adds never make
 an entry stale.
 
 A target no existing binding of the source accounts for is offered. When its key already
