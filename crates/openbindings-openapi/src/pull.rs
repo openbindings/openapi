@@ -101,6 +101,9 @@ struct Pull<'a> {
     original: ComparisonContext,
     /// Operation slots the report accounts for, as same-document reference spellings.
     accounted: BTreeSet<String>,
+    /// Each enumerated target's index by its binding data's path and lowercase method, so
+    /// matching existing bindings stays linear in the bindings.
+    targets: BTreeMap<(&'a str, &'a str), usize>,
     operations: BTreeMap<String, JsonValue>,
     bindings: BTreeMap<String, JsonValue>,
     added: Vec<JsonValue>,
@@ -121,6 +124,7 @@ impl<'a> Pull<'a> {
             control,
             original: ComparisonContext::new(interface.document().value().clone()),
             accounted: BTreeSet::new(),
+            targets: targets(prepared),
             operations: BTreeMap::new(),
             bindings: BTreeMap::new(),
             added: Vec::new(),
@@ -192,12 +196,12 @@ impl<'a> Pull<'a> {
         {
             return Bound::Unrecognized;
         }
-        match self.prepared.unit(path, method) {
+        match self.targets.get(&(path, method)) {
             None => Bound::Absent,
-            Some((index, unit)) if analysis::object(data.view(), &["path", "method"]).is_ok() => {
-                Bound::Target(index, unit)
+            Some(&index) if analysis::object(data.view(), &["path", "method"]).is_ok() => {
+                Bound::Target(index, &self.prepared.units[index])
             }
-            Some((index, _)) => Bound::Adapted(index),
+            Some(&index) => Bound::Adapted(index),
         }
     }
 
@@ -414,6 +418,18 @@ impl<'a> Pull<'a> {
     }
 }
 
+/// Each target's index by the path and method of the binding data that names it.
+fn targets(prepared: &analysis::Prepared) -> BTreeMap<(&str, &str), usize> {
+    prepared
+        .units
+        .iter()
+        .enumerate()
+        .filter_map(|(index, unit)| {
+            let member = |name| unit.binding.get(name).and_then(|v| v.as_str());
+            Some(((member("path")?, member("method")?), index))
+        })
+        .collect()
+}
 /// Why the report is not exhaustive, naming the resources that would establish more.
 fn limitation(prepared: &analysis::Prepared) -> Result<JsonValue, Error> {
     let resources: Vec<_> = prepared
