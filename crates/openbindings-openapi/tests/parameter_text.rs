@@ -204,3 +204,36 @@ async fn a_json_body_keeps_its_number_text_exactly() {
         );
     }
 }
+
+#[tokio::test]
+async fn strings_are_percent_encoded_outside_the_unreserved_set_and_tilde_stays() {
+    // Every octet outside RFC 3986's unreserved set is percent-encoded in uppercase, in
+    // the path and in query names and values; `~` is unreserved and stays as it is, and
+    // `=` in a query name or value is encoded.
+    for (kind, version) in EDITIONS {
+        let document = json!({
+            "openapi": version,
+            "info": {"title": "Parameter text", "version": "1"},
+            "servers": [{"url": "https://text.example.test"}],
+            "paths": {"/items/{p}": {"get": {
+                "parameters": [
+                    {"name": "p", "in": "path", "required": true, "schema": {"type": "string"}},
+                    {"name": "x~=y", "in": "query", "schema": {"type": "string"}}
+                ],
+                "responses": {"204": {"description": "empty"}}
+            }}}
+        });
+        let src = source(kind, &document, None);
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        let input = json!({"path": {"p": "a~b/é"}, "query": {"x~=y": "c~d=e f+"}}).to_string();
+        call(&provider, &src, "/items/{p}", "get", &[&input], None)
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.borrow()[0].target,
+            "https://text.example.test/items/a~b%2F%C3%A9?x~%3Dy=c~d%3De%20f%2B",
+            "{version}"
+        );
+    }
+}
