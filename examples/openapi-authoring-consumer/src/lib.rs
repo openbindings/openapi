@@ -43,27 +43,53 @@ pub async fn offered(
     Ok(result)
 }
 
-/// The offered binding data for the target `pointer` names (`/paths/<path>/<method>`).
+/// Binding data for the target `pointer` names (`/paths/<path>/<method>`): the data the
+/// pull offers for it, or, for a target the pull reports but this implementation does
+/// not represent, the kind's `{path, method}` form, which the author writes by hand.
 pub fn target(result: &PullResult, pointer: &str) -> Result<JsonValue, Box<dyn Error>> {
     let (path, method) = pointer
         .strip_prefix("/paths/")
         .and_then(|rest| rest.rsplit_once('/'))
         .ok_or("not an operation pointer")?;
     let path = path.replace("~1", "/").replace("~0", "~");
-    let bindings = result.additions().bindings().ok_or("nothing is offered")?;
-    let data = bindings
-        .value()
-        .view()
-        .members()
+    let offered = result.additions().bindings().and_then(|bindings| {
+        bindings
+            .value()
+            .view()
+            .members()
+            .into_iter()
+            .flatten()
+            .filter_map(|member| member.value.get("data"))
+            .find(|data| {
+                data.get("path").and_then(|v| v.as_str()) == Some(&path)
+                    && data.get("method").and_then(|v| v.as_str()) == Some(method)
+            })
+            .map(|data| data.to_owned())
+    });
+    if let Some(data) = offered {
+        return Ok(data);
+    }
+    let reported = result
+        .report()
+        .omitted()
         .into_iter()
         .flatten()
-        .filter_map(|member| member.value.get("data"))
-        .find(|data| {
-            data.get("path").and_then(|v| v.as_str()) == Some(&path)
-                && data.get("method").and_then(|v| v.as_str()) == Some(method)
-        })
-        .ok_or("selected target is not offered")?;
-    Ok(data.to_owned())
+        .any(|entry| {
+            entry
+                .value()
+                .value()
+                .at("/details/target")
+                .and_then(|v| v.as_str())
+                == Some(pointer)
+        });
+    if !reported {
+        return Err("selected target is not reported".into());
+    }
+    let data = BTreeMap::from([
+        ("path", JsonValue::string(&path)?),
+        ("method", JsonValue::string(method)?),
+    ]);
+    Ok(JsonValue::from_serializable(&data)?)
 }
 
 /// An OBI holding the checked source entry and one binding with `data`, under the
