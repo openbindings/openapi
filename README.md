@@ -16,17 +16,23 @@ checks a source, reads what it offers through a pull and authors an OBI with its
 from either document carrier, including supplied-resource recovery, and the
 [minimal consumer](examples/openapi-invocation-only/) guards dependency isolation.
 
-The adapter implements the private `local.openapi-3.1.r2` and `local.openapi-3.0.r2`
-kinds; the earlier `local.openapi-json-probe.r1` and `local.openapi30-json-probe.r1`
-labels are retired and refused. Source data carries the entry `document`, embedded as a
-JSON object or as JSON text, and an optional `location`; binding data carries `path` and
-lowercase `method`, and an operation's input is the native request. The kinds read a
-call's credentials at context `credentials[<scheme name>]` and its server, security and
-request-media choices at `configuration[<kind>.<point>]`; a missing value is asked for
-with a `{message, schema}` challenge. A pull proposes one operation and one binding per
-operation it can represent and reports the source's existing bindings. Reloaded
-documents must pass SDK validation before invocation. It implements no published
-OpenAPI binding standard.
+The adapter implements the private `local.openapi-3.1.r3` and `local.openapi-3.0.r3`
+kinds; the earlier `local.openapi-json-probe.r1`, `local.openapi30-json-probe.r1`,
+`local.openapi-3.1.r2` and `local.openapi-3.0.r2` labels are retired and refused. Source
+data carries the entry `document`, embedded as a JSON object or as JSON text, and an
+optional `location`; binding data carries `path`, lowercase `method` and, where the
+declarations do not decide it, the request `media`. Both are closed but for `x-` members.
+An operation's input is the native request, or a member map in the binding names the
+input member that fills each slot. A call reads context `server` and `security`, and
+credentials at `credentials[<destination origin>][<scheme name>]`, keyed by the canonical
+origin of the request's actual destination; a missing value is asked for with a
+`{message, schema}` challenge. A final non-2xx completes with
+`openbindings.openapi.status` unless the binding's `failure` keys map it, and a response
+that cannot become a value with `openbindings.openapi.response`; a 401 to the first
+request asks for the destination's credentials again. A pull proposes one operation and
+one binding per operation it can represent and reports the source's existing bindings.
+Reloaded documents must pass SDK validation before invocation. It implements no
+published OpenAPI binding standard.
 
 The finite profile admits GET, POST, PUT, PATCH and DELETE for OpenAPI 3.0 and 3.1,
 supplied references, declared servers with variables, scalar path/query parameters,
@@ -34,7 +40,7 @@ finite JSON request bodies, finite responses read by their received media, follo
 redirects, and caller-supplied bearer and header API-key credentials.
 No schema-constraint translation, security acquisition, implicit fetching, automatic
 retry or full OpenAPI coverage is claimed. YAML documents and bindings carrying JSONata
-adaptation members are refused for now. HEAD/OPTIONS/TRACE, richer encodings, streaming
+expressions are refused for now. HEAD/OPTIONS/TRACE, richer encodings, streaming
 delivery and literal Unicode path templates remain outside the invocation profile. See the
 [complete package guide](crates/openbindings-openapi/README.md) for the kind contract,
 each role, what is refused for now, budgets, security policy and pull reports.
