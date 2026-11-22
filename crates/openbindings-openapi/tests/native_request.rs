@@ -1,6 +1,8 @@
 //! The native request: with no `input` adaptation, the operation's input value is an
 //! object with optional `path`, `query`, `header`, `cookie` and `body` members, and the
-//! synthesized input contract describes exactly that shape.
+//! input contract a pull proposes describes exactly that shape.
+#[path = "support/sdk.rs"]
+mod sdk;
 use dynamic_openapi_client::{
     Cancellation, Outcome,
     transport::{
@@ -8,9 +10,8 @@ use dynamic_openapi_client::{
         TransportResult, UploadState,
     },
 };
-use openbindings::{Document, JsonValue, Source, ValueOutcome};
-use openbindings_interface_synthesis::{SynthesisRequest, SynthesisSource, Synthesizer};
-use openbindings_invocation::{BindingRequest, BindingValue, binding};
+use openbindings::{ExternalSchemas, JsonValue, ValueOutcome};
+use openbindings_invocation::BindingInvoker;
 use openbindings_json_schema_evaluator::DefaultEvaluator;
 use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
 use serde_json_compat::{Value, json};
@@ -43,13 +44,15 @@ fn description(version: &str) -> String {
     })
     .to_string()
 }
-fn source(kind: &str, version: &str) -> Source {
+/// A source of `kind`: its label and its data's JSON text.
+struct Source {
+    kind: &'static str,
+    data: String,
+}
+fn source(kind: &'static str, version: &str) -> Source {
     Source {
-        kind: kind.into(),
-        content: Some(
-            JsonValue::parse(json!({"document": description(version)}).to_string()).unwrap(),
-        ),
-        ..Default::default()
+        kind,
+        data: json!({"document": description(version)}).to_string(),
     }
 }
 #[derive(Debug, PartialEq)]
@@ -100,7 +103,7 @@ fn host(
         })
     }
 }
-async fn call<P: binding::BindingInvoker>(
+async fn call<P: BindingInvoker>(
     provider: P,
     source: &Source,
     path: &str,
@@ -109,34 +112,18 @@ async fn call<P: binding::BindingInvoker>(
 ) -> Result<(), openbindings_invocation::InvocationError> {
     call_with(provider, source, path, method, &[input]).await
 }
-async fn call_with<P: binding::BindingInvoker>(
+async fn call_with<P: BindingInvoker>(
     provider: P,
     source: &Source,
     path: &str,
     method: &str,
     inputs: &[&str],
 ) -> Result<(), openbindings_invocation::InvocationError> {
-    let binding = BindingValue {
-        content: Some(
-            JsonValue::parse(json!({"path": path, "method": method}).to_string()).unwrap(),
-        ),
-        ..Default::default()
-    };
-    let invoker = binding::Invoker::new(provider);
-    let mut job = invoker.invoke(BindingRequest {
-        source,
-        binding: &binding,
-        context: None,
-    });
-    for input in inputs {
-        let _ = job.write(JsonValue::parse(input).unwrap()).await;
-    }
-    job.close();
-    if let Some(value) = job.next().await {
-        value?;
-        panic!("an empty response emits no value");
-    }
-    job.outcome().expect("terminal")
+    let binding = json!({"path": path, "method": method});
+    let request = sdk::request(source.kind, &source.data, &binding, None);
+    let values = sdk::values(&provider, request, inputs).await?;
+    assert!(values.is_empty(), "an empty response emits no value");
+    Ok(())
 }
 fn query_pairs(target: &str) -> BTreeSet<&str> {
     target
@@ -362,7 +349,7 @@ async fn an_absent_body_sends_no_content_and_a_null_body_sends_json_null() {
 }
 
 #[tokio::test]
-async fn the_synthesized_input_contract_describes_the_native_request() {
+async fn the_proposed_input_contract_describes_the_native_request() {
     let location = |properties: Value, required: Value| json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false});
     let none = || location(json!({}), json!([]));
     let expected = [
@@ -406,57 +393,37 @@ async fn the_synthesized_input_contract_describes_the_native_request() {
     ];
     for (kind, version) in EDITIONS {
         let src = source(kind, version);
-        let sources = [SynthesisSource {
-            name: Some("api"),
-            source: &src,
-        }];
-        let synthesized = Synthesizer::new(OpenApi::default())
-            .synthesize(&SynthesisRequest {
-                sources: &sources,
-                ..Default::default()
-            })
+        let (_, document) = sdk::pull(&OpenApi::default(), sdk::empty(kind, &src.data), sdk::SOURCE)
             .await
+            .ok()
             .unwrap();
-        let document = Document::parse(synthesized.as_document().value().text()).unwrap();
         let key = |path: &str, method: &str| {
             document
                 .bindings()
                 .unwrap()
-                .unwrap()
                 .into_iter()
                 .find(|b| {
-                    let content = b.content().unwrap();
-                    content.get("path").unwrap().as_str() == Some(path)
-                        && content.get("method").unwrap().as_str() == Some(method)
+                    let data = b.data().unwrap();
+                    data.get("path").unwrap().as_str() == Some(path)
+                        && data.get("method").unwrap().as_str() == Some(method)
                 })
                 .unwrap()
-                .operation()
-                .unwrap()
+                .operation_key()
                 .to_owned()
         };
         for (path, method, schema) in &expected {
-            let key = key(path, method);
-            let operation = document
-                .operations()
-                .unwrap()
-                .into_iter()
-                .find(|o| o.key() == key)
-                .unwrap();
+            let operation = document.operation(&key(path, method)).unwrap();
             let actual: Value =
-                serde_json_compat::from_str(operation.input().unwrap().text()).unwrap();
+                serde_json_compat::from_str(operation.input().unwrap().json().text()).unwrap();
             assert_eq!(&actual, schema, "{version} {method} {path}");
         }
         // The contract's verdicts agree with what the request accepts.
-        let put_key = key("/items/{id}", "put");
-        let conformant = document.clone().validate().unwrap().conformant().unwrap();
-        let put = conformant
-            .operations()
-            .into_iter()
-            .find(|o| o.key() == put_key)
+        let put = document
+            .operation(&key("/items/{id}", "put"))
             .unwrap()
             .input()
             .unwrap()
-            .prepare(&DefaultEvaluator::new())
+            .prepare(&DefaultEvaluator::new(), &ExternalSchemas::default())
             .unwrap();
         for (input, satisfies) in [
             (r#"{"path":{"id":"a"},"query":{"q":"x"},"body":{}}"#, true),
@@ -481,7 +448,7 @@ async fn the_synthesized_input_contract_describes_the_native_request() {
                 false,
             ),
         ] {
-            let outcome = put.validate(&JsonValue::parse(input).unwrap());
+            let outcome = put.evaluate(&JsonValue::parse(input).unwrap());
             assert_eq!(
                 matches!(outcome, ValueOutcome::Satisfies),
                 satisfies,

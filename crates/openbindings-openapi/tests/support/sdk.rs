@@ -1,0 +1,292 @@
+//! Calls through the SDK's checked roles: one-binding documents, a call driver that
+//! sends input while it drains output, and checked pulls.
+#![allow(dead_code)]
+use openbindings::{ConformantDocument, Document, JsonValue};
+use openbindings_invocation::{
+    BindingInvoker, BindingInvokerExt, BindingRequest, CancellationToken, Context,
+    DefaultOperationInvoker, Invocation, InvocationError, InvocationSupport, OperationRequest,
+    OutputEvent,
+};
+use openbindings_source_pull::{PullError, PullRequest, PullResult, SourcePuller, SourcePullerExt};
+use serde_json_compat::{Value, json};
+
+/// The source key of [`document`].
+pub const SOURCE: &str = "api";
+/// The operation and binding key of [`document`].
+pub const BINDING: &str = "target";
+
+/// Exact JSON for a serde value.
+pub fn value(v: &Value) -> JsonValue {
+    JsonValue::parse(v.to_string()).unwrap()
+}
+
+/// A conformant document from its JSON text.
+pub fn conformant(text: &str) -> ConformantDocument {
+    Document::parse(text)
+        .unwrap()
+        .validate()
+        .unwrap()
+        .conformant()
+        .expect("conformant document")
+}
+
+/// One source of `kind` with `data`, one operation and one binding with `binding` data.
+/// Absent data stays absent. Both data are spliced in as written.
+pub fn document(kind: &str, data: Option<&str>, binding: Option<&str>) -> ConformantDocument {
+    let member = |data: Option<&str>| data.map_or(String::new(), |d| format!(r#","data":{d}"#));
+    conformant(&format!(
+        r#"{{"openbindings":"0.2.0","operations":{{"{BINDING}":{{}}}},"sources":{{"{SOURCE}":{{"kind":{kind}{source}}}}},"bindings":{{"{BINDING}":{{"operation":"{BINDING}","source":"{SOURCE}"{binding}}}}}}}"#,
+        kind = json!(kind),
+        source = member(data),
+        binding = member(binding),
+    ))
+}
+
+/// A source's data embedding `document` as JSON text, at `location` when one is given.
+pub fn source_data(document: &Value, location: Option<&str>) -> String {
+    let mut data = json!({"document": document});
+    if let Some(location) = location {
+        data["location"] = json!(location);
+    }
+    data.to_string()
+}
+
+/// The request for [`document`]'s binding, with optional context.
+pub fn request(
+    kind: &str,
+    data: &str,
+    binding: &Value,
+    context: Option<&Value>,
+) -> BindingRequest {
+    let request = BindingRequest::new(
+        document(kind, Some(data), Some(&binding.to_string())),
+        BINDING,
+    );
+    match context {
+        Some(context) => request.with_context(self::context(context)),
+        None => request,
+    }
+}
+
+/// An admitted context object.
+pub fn context(v: &Value) -> Context {
+    Context::try_from(value(v)).expect("admitted context")
+}
+
+/// Every value one checked invocation emits, and its terminal. The inputs are sent while
+/// output drains, then input closes; a send refused by an ended call stops sending.
+pub async fn drive<P: BindingInvoker>(
+    provider: &P,
+    request: BindingRequest,
+    inputs: &[&str],
+) -> (Vec<String>, Result<(), InvocationError>) {
+    drive_with(provider, request, inputs, CancellationToken::new()).await
+}
+
+/// [`drive`] under the caller's cancellation token.
+pub async fn drive_with<P: BindingInvoker>(
+    provider: &P,
+    request: BindingRequest,
+    inputs: &[&str],
+    control: CancellationToken,
+) -> (Vec<String>, Result<(), InvocationError>) {
+    let call = provider.invoke(request, control).expect("admitted request");
+    run(call, inputs).await
+}
+
+/// Drive any invocation as [`drive`] does.
+pub async fn run<F: Future<Output = Result<(), InvocationError>>>(
+    call: Invocation<F>,
+    inputs: &[&str],
+) -> (Vec<String>, Result<(), InvocationError>) {
+    let (mut input, mut output) = call.split();
+    let inputs: Vec<JsonValue> = inputs.iter().map(|i| JsonValue::parse(i).unwrap()).collect();
+    let sending = async move {
+        for value in inputs {
+            if input.send(value).await.is_err() {
+                break;
+            }
+        }
+        input.close();
+    };
+    let receiving = async {
+        let mut values = vec![];
+        while let Some(event) = output.next().await {
+            match event {
+                OutputEvent::Output(value) => values.push(value.text().to_owned()),
+                OutputEvent::Complete => return (values, Ok(())),
+                OutputEvent::Error(error) => return (values, Err(error)),
+                _ => {}
+            }
+        }
+        (values, Err(InvocationError::transport_closed()))
+    };
+    tokio::join!(sending, receiving).1
+}
+
+/// The default operation invoker over `provider`, with the default evaluator.
+pub fn operations<P: BindingInvoker>(
+    provider: P,
+) -> DefaultOperationInvoker<P, openbindings_json_schema_evaluator::DefaultEvaluator> {
+    DefaultOperationInvoker::new(
+        provider,
+        openbindings_json_schema_evaluator::DefaultEvaluator::new(),
+        openbindings::ExternalSchemas::default(),
+    )
+}
+
+/// Invoke an operation of `document` by name, as [`drive`] does.
+pub async fn operate<P: BindingInvoker + InvocationSupport>(
+    invoker: &DefaultOperationInvoker<P, openbindings_json_schema_evaluator::DefaultEvaluator>,
+    request: OperationRequest,
+    inputs: &[&str],
+) -> (Vec<String>, Result<(), InvocationError>) {
+    let call = invoker
+        .invoke(request, CancellationToken::new())
+        .expect("admitted request");
+    run(call, inputs).await
+}
+
+/// The values of a successful call, or its terminal error.
+pub async fn values<P: BindingInvoker>(
+    provider: &P,
+    request: BindingRequest,
+    inputs: &[&str],
+) -> Result<Vec<String>, InvocationError> {
+    let (values, terminal) = drive(provider, request, inputs).await;
+    terminal.map(|()| values)
+}
+
+/// A checked pull of `source` from `document`.
+pub async fn pull<P: SourcePuller>(
+    provider: &P,
+    document: ConformantDocument,
+    source: &str,
+) -> Result<(PullResult, ConformantDocument), PullError<P::Error>> {
+    provider
+        .pull_source(PullRequest::new(document, source), CancellationToken::new())
+        .await
+}
+
+/// A document holding only `source`, of `kind` with `data`, for a pull to add to.
+pub fn empty(kind: &str, data: &str) -> ConformantDocument {
+    conformant(&format!(
+        r#"{{"openbindings":"0.2.0","operations":{{}},"sources":{{"{SOURCE}":{{"kind":{},"data":{data}}}}}}}"#,
+        json!(kind)
+    ))
+}
+
+/// A whole result's JSON, for assertions.
+pub fn result_json(result: &PullResult) -> Value {
+    serde_json_compat::from_str(result.value().value().text()).unwrap()
+}
+
+/// The challenge carried by a `CONTEXT_REQUIRED` error, as plain JSON.
+pub fn challenge(error: &InvocationError) -> Value {
+    assert_eq!(error.code(), "CONTEXT_REQUIRED");
+    serde_json_compat::from_str(error.data().expect("challenge data").text()).unwrap()
+}
+
+/// The schema of each alternative a challenge offers: its `oneOf` branches, or the
+/// schema itself when it offers one.
+pub fn alternatives(challenge: &Value) -> Vec<Value> {
+    let schema = &challenge["schema"];
+    match schema.get("oneOf") {
+        Some(branches) => branches.as_array().unwrap().clone(),
+        None => vec![schema.clone()],
+    }
+}
+
+/// What an alternative asks for at the configuration point `point`.
+pub fn at_point<'a>(alternative: &'a Value, point: &str) -> &'a Value {
+    &alternative["properties"]["configuration"]["properties"][point]
+}
+
+/// The credential names an alternative requires.
+pub fn credentials(alternative: &Value) -> Vec<String> {
+    names(&alternative["properties"]["credentials"]["required"])
+}
+
+/// The scheme names an alternative asks to grant origins for at `point`.
+pub fn grants(alternative: &Value, point: &str) -> Vec<String> {
+    names(&at_point(alternative, point)["properties"]["origins"]["required"])
+}
+
+/// The exact scheme set an alternative selects at `point`.
+pub fn selected(alternative: &Value, point: &str) -> Vec<String> {
+    let schemes = &at_point(alternative, point)["properties"]["schemes"];
+    if schemes.get("const").is_some() {
+        return vec![];
+    }
+    names(&schemes["items"]["enum"])
+}
+
+fn names(list: &Value) -> Vec<String> {
+    list.as_array()
+        .map(|names| {
+            names
+                .iter()
+                .map(|n| n.as_str().unwrap().to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The result of pulling a source of `kind` with `data` into a document holding only it.
+pub async fn pulled<P: SourcePuller>(provider: &P, kind: &str, data: &str) -> PullResult {
+    match pull(provider, empty(kind, data), SOURCE).await {
+        Ok((result, _)) => result,
+        Err(_) => panic!("the pull fails"),
+    }
+}
+
+/// Each omission's target pointer, status and reason code, from its details.
+pub fn omissions(result: &PullResult) -> Vec<(String, String, String)> {
+    let report = result_json(result)["report"].clone();
+    report["omitted"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|entry| {
+            (
+                entry["details"]["target"].as_str().unwrap_or_default().to_owned(),
+                entry["status"].as_str().unwrap().to_owned(),
+                entry["reasonCode"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// The operations a pull adds, by key.
+pub fn added_operations(result: &PullResult) -> serde_json_compat::Map<String, Value> {
+    result_json(result)["additions"]["operations"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The report's `added` entries.
+pub fn added(result: &PullResult) -> Vec<Value> {
+    result_json(result)["report"]["added"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The provider's own error of a pull it could not complete.
+pub fn operational<E>(error: PullError<E>) -> E {
+    match error {
+        PullError::Provider(openbindings_source_pull::PullFailure::Operational(error)) => error,
+        _ => panic!("not an operational pull failure"),
+    }
+}
+
+/// The key of the binding a pull adds for the target at `path` and `method`.
+pub fn binding_for(result: &PullResult, path: &str, method: &str) -> Option<String> {
+    let target = json!({"path": path, "method": method});
+    result_json(result)["additions"]["bindings"]
+        .as_object()?
+        .iter()
+        .find(|(_, binding)| binding["data"] == target)
+        .map(|(key, _)| key.clone())
+}

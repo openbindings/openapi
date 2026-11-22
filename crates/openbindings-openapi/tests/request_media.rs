@@ -4,17 +4,15 @@
 //! it; otherwise the caller names a declared key at `<kind>.requestMedia`. In the 3.0 kind
 //! a GET, HEAD or DELETE request body has no meaning; in the 3.1 kind it is sent when
 //! declared.
+#[path = "support/sdk.rs"]
+mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
-use openbindings::Document;
-use openbindings_interface_synthesis::{
-    CoverageStatus, SynthesisRequest, SynthesisSource, Synthesizer,
-};
 use openbindings_openapi::{
     KIND_30, KIND_31, OpenApi, REQUEST_MEDIA_POINT_30, REQUEST_MEDIA_POINT_31,
 };
 use serde_json_compat::{Value, json};
-use wire::{Seen, Wire, call, challenge, host, source};
+use wire::{Seen, Source, Wire, call, challenge, host, source};
 
 const KINDS: [(&str, &str, &str); 2] = [
     (KIND_31, "3.1.2", REQUEST_MEDIA_POINT_31),
@@ -57,7 +55,7 @@ fn choose(point: &str, key: Value) -> Value {
     json!({"configuration": {point: key}})
 }
 async fn send(
-    src: &openbindings::Source,
+    src: &Source,
     path: &str,
     method: &str,
     input: &str,
@@ -116,16 +114,18 @@ async fn otherwise_the_caller_names_a_declared_key() {
             .unwrap_err();
             let challenge = challenge(&error);
             assert_eq!(
-                challenge["alternatives"],
-                json!([{"requirements": [{
-                    "type": "config.value",
-                    "point": point,
-                    "path": "",
-                    "schema": {"type": "string", "enum": ["application/json", "application/merge-patch+json"]}
-                }]}]),
+                challenge["schema"],
+                json!({
+                    "type": "object",
+                    "properties": {"configuration": {
+                        "type": "object",
+                        "properties": {point: {"type": "string", "enum": ["application/json", "application/merge-patch+json"]}},
+                        "required": [point]
+                    }},
+                    "required": ["configuration"]
+                }),
                 "{version}"
             );
-            assert!(challenge["target"].as_str().unwrap().contains("/two-json"));
         }
         for key in ["application/merge-patch+json", "application/json"] {
             let wire = send(
@@ -196,13 +196,8 @@ async fn a_range_beside_other_keys_is_sent_only_when_chosen() {
                 .await
                 .unwrap_err();
             assert_eq!(
-                challenge(&error)["alternatives"],
-                json!([{"requirements": [{
-                    "type": "config.value",
-                    "point": point,
-                    "path": "",
-                    "schema": {"type": "string", "enum": choices}
-                }]}]),
+                sdk::at_point(&challenge(&error)["schema"], point),
+                &json!({"type": "string", "enum": choices}),
                 "{version} {path}"
             );
             // Chosen, a range is sent as `application/json`.
@@ -277,28 +272,16 @@ async fn one_json_type_spelled_twice_counts_once() {
 async fn request_bodies_without_json_media_are_implementation_unsupported() {
     for (kind, version, point) in KINDS {
         let src = source(kind, &document(version), None);
-        let sources = [SynthesisSource {
-            name: None,
-            source: &src,
-        }];
-        let result = Synthesizer::new(OpenApi::default())
-            .synthesize_with_coverage(&SynthesisRequest {
-                sources: &sources,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+        let result = sdk::pulled(&OpenApi::default(), kind, &src.data).await;
+        let omitted = sdk::omissions(&result);
         for path in ["/text-range", "/text"] {
             let reference = format!("/paths/{}/post", path.replace('/', "~1"));
             assert!(
-                result
-                    .coverage()
-                    .entries()
-                    .iter()
-                    .any(|e| e.source_ref == reference
-                        && e.status == CoverageStatus::ImplementationUnsupported
-                        && e.reason_code.as_deref()
-                            == Some("openbindings.openapi.request-media-unimplemented")),
+                omitted.contains(&(
+                    reference,
+                    "implementation-unsupported".to_owned(),
+                    "openbindings.openapi.request-media-unimplemented".to_owned()
+                )),
                 "{version} {path}"
             );
             for context in [None, Some(choose(point, json!("text/plain")))] {
@@ -329,27 +312,15 @@ async fn a_get_or_delete_request_body_has_meaning_only_in_the_31_kind() {
             }}
         });
         let src = source(kind, &document, None);
-        let sources = [SynthesisSource {
-            name: Some("api"),
-            source: &src,
-        }];
-        let synthesized = Synthesizer::new(OpenApi::default())
-            .synthesize(&SynthesisRequest {
-                sources: &sources,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        let synthesized = Document::parse(synthesized.as_document().value().text()).unwrap();
+        let pulled = sdk::pulled(&OpenApi::default(), kind, &src.data).await;
         let meaningful = kind == KIND_31;
-        for operation in synthesized.operations().unwrap() {
-            let input: Value =
-                serde_json_compat::from_str(operation.input().unwrap().text()).unwrap();
+        let operations = sdk::added_operations(&pulled);
+        assert_eq!(operations.len(), 2);
+        for (key, operation) in operations {
             assert_eq!(
-                input["properties"].get("body").is_some(),
+                operation["input"]["properties"].get("body").is_some(),
                 meaningful,
-                "{version} {}",
-                operation.key()
+                "{version} {key}"
             );
         }
         for method in ["get", "delete"] {

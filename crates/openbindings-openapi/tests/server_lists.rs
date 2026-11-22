@@ -1,9 +1,10 @@
 //! Server lists at scale: a list that many operations inherit is analyzed and charged to
 //! `result_bytes` once, and a large list or a template with many variables stays usable.
+#[path = "support/sdk.rs"]
+mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
 use openbindings_openapi::{KIND_30, KIND_31, OpenApi, Options, SERVER_POINT_30, SERVER_POINT_31};
-use openbindings_source_inspection::Inspector;
 use serde_json_compat::{Value, json};
 use wire::{Seen, call, host, source};
 
@@ -48,23 +49,21 @@ async fn a_large_list_that_many_operations_inherit_is_charged_once() {
         // it would spend this budget twice over.
         let mut options = Options::default();
         options.result_bytes = 2 << 20;
-        let inspection = Inspector::new(OpenApi::new(options.clone()).unwrap())
-            .inspect(&src)
-            .await
-            .unwrap();
-        assert_eq!(inspection.targets.len(), 8);
-        assert!(inspection.targets.iter().all(|t| t.operation.is_some()));
+        let pulled = sdk::pulled(&OpenApi::new(options.clone()).unwrap(), kind, &src.data).await;
+        assert_eq!(sdk::added(&pulled).len(), 8);
+        assert!(sdk::omissions(&pulled).is_empty());
         // Charged once, it still counts against a budget smaller than itself.
         options.result_bytes = 256 << 10;
-        let error = Inspector::new(OpenApi::new(options).unwrap())
-            .inspect(&src)
-            .await
-            .unwrap_err();
-        assert_eq!(
-            error.code(),
-            "openbindings.openapi.result-limit",
-            "{version}"
-        );
+        let error = sdk::pull(
+            &OpenApi::new(options).unwrap(),
+            sdk::empty(kind, &src.data),
+            sdk::SOURCE,
+        )
+        .await
+        .err()
+        .map(sdk::operational)
+        .unwrap();
+        assert_eq!(error.code(), "result-limit", "{version}");
         // Any declared URL can be chosen, except the one declared with other variables.
         let seen = Seen::default();
         let provider = OpenApi::default().with_transport(host(seen.clone()));
@@ -110,14 +109,8 @@ async fn a_template_with_many_variables_is_analyzed_in_one_pass() {
         }
         let servers = json!([{"url": url, "variables": variables}]);
         let src = source(kind, &document(version, servers, 4), None);
-        let inspection = Inspector::new(OpenApi::default())
-            .inspect(&src)
-            .await
-            .unwrap();
-        assert_eq!(inspection.targets.len(), 4);
-        assert!(
-            inspection.targets.iter().all(|t| t.operation.is_some()),
-            "{version}"
-        );
+        let pulled = sdk::pulled(&OpenApi::default(), kind, &src.data).await;
+        assert_eq!(sdk::added(&pulled).len(), 4, "{version}");
+        assert!(sdk::omissions(&pulled).is_empty(), "{version}");
     }
 }

@@ -1,6 +1,8 @@
 //! Parameter text: a boolean is written `true` or `false`, and a number as the plain
 //! decimal numeral of its exact value, bounded by the client's numeral limit. A JSON body
 //! keeps its JSON text exactly.
+#[path = "support/sdk.rs"]
+mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
 use openbindings_openapi::{KIND_30, KIND_31, OpenApi, Options};

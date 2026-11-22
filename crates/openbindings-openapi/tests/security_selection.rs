@@ -2,11 +2,16 @@
 //! whose every scheme has a credential in context, a single one that needs credentials is
 //! used; with none, the anonymous alternative; with several, the caller chooses. When
 //! nothing is satisfied and nothing is anonymous, the missing credentials are challenged.
+//! A scheme's credential is read at context `credentials[<scheme name>]`; no other
+//! context member supplies one.
+#[path = "support/sdk.rs"]
+mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
 use openbindings_openapi::{KIND_30, KIND_31, OpenApi, SECURITY_POINT_30, SECURITY_POINT_31};
+use sdk::{alternatives, at_point, grants, selected};
 use serde_json_compat::{Value, json};
-use wire::{Seen, Wire, call, challenge, host, source};
+use wire::{Seen, Source, Wire, call, challenge, host, source};
 
 const KINDS: [(&str, &str, &str); 2] = [
     (KIND_31, "3.1.2", SECURITY_POINT_31),
@@ -46,7 +51,7 @@ fn context(point: &str, names: &[&str]) -> Value {
     context
 }
 async fn send(
-    src: &openbindings::Source,
+    src: &Source,
     path: &str,
     context: Option<&Value>,
 ) -> Result<Wire, openbindings_invocation::InvocationError> {
@@ -144,29 +149,23 @@ async fn the_one_alternative_the_credentials_satisfy_is_used() {
                 "{version} {path} {names:?}"
             );
         }
-        // The interface's conveniences count as credentials for their schemes.
-        for (convenience, value, expected) in [
-            (
-                "bearerToken",
-                json!("flat-token"),
-                ("authorization", "Bearer flat-token"),
-            ),
-            ("apiKey", json!("flat-key"), ("x-key", "flat-key")),
-            (
-                "apiKeys",
-                json!({"Key": "named-key"}),
-                ("x-key", "named-key"),
-            ),
+        // Members the kinds do not define supply no credential: the earlier interface's
+        // `bearerToken`, `apiKey` and `apiKeys` conveniences leave the choice unsatisfied.
+        for (convenience, value) in [
+            ("bearerToken", json!("flat-token")),
+            ("apiKey", json!("flat-key")),
+            ("apiKeys", json!({"Key": "named-key"})),
         ] {
             let mut context = context(point, &[]);
             context[convenience] = value;
             context["configuration"][point]["origins"] =
                 json!({"Token": [ORIGIN], "Key": [ORIGIN]});
-            assert_eq!(
-                credentials(&send(&src, "/either", Some(&context)).await.unwrap()),
-                [expected],
-                "{version} {convenience}"
-            );
+            let error = send(&src, "/either", Some(&context)).await.unwrap_err();
+            let offered: Vec<_> = alternatives(&challenge(&error))
+                .iter()
+                .map(sdk::credentials)
+                .collect();
+            assert_eq!(offered, [["Key"], ["Token"]], "{version} {convenience}");
         }
     }
 }
@@ -213,24 +212,15 @@ async fn credentials_satisfying_several_alternatives_leave_the_choice_to_the_cal
             let error = send(&src, path, Some(&context(point, &names)))
                 .await
                 .unwrap_err();
-            let challenge = challenge(&error);
-            let offered: Vec<Value> = challenge["alternatives"]
-                .as_array()
-                .unwrap()
+            let offered: Vec<Value> = alternatives(&challenge(&error))
                 .iter()
                 .map(|alternative| {
-                    let requirements = alternative["requirements"].as_array().unwrap();
-                    assert_eq!(requirements.len(), 1);
-                    let requirement = &requirements[0];
-                    assert_eq!(requirement["type"], "config.value");
-                    assert_eq!(requirement["point"], point);
-                    assert_eq!(requirement["path"], "/schemes");
-                    let schema = &requirement["schema"];
-                    if schema.get("const").is_some() {
-                        schema["const"].clone()
-                    } else {
-                        schema["items"]["enum"].clone()
-                    }
+                    // Each alternative asks for one exact scheme set at the security point
+                    // and for nothing else.
+                    assert_eq!(alternative["required"], json!(["configuration"]));
+                    assert!(alternative["properties"].get("credentials").is_none());
+                    assert_eq!(at_point(alternative, point)["required"], json!(["schemes"]));
+                    json!(selected(alternative, point))
                 })
                 .collect();
             assert_eq!(Value::Array(offered), choices, "{version} {path}");
@@ -250,72 +240,50 @@ async fn credentials_satisfying_several_alternatives_leave_the_choice_to_the_cal
 async fn with_nothing_satisfied_or_anonymous_the_missing_credentials_are_challenged() {
     for (kind, version, point) in KINDS {
         let src = source(kind, &document(version), None);
-        // One alternative: its credential and grant.
+        // One alternative: its credential, a secret, and its grant.
         let error = send(&src, "/one", None).await.unwrap_err();
-        assert_eq!(
-            challenge(&error)["alternatives"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|a| a["requirements"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|r| (r["type"].clone(), r["name"].clone(), r["path"].clone()))
-                    .collect::<Vec<_>>())
-                .collect::<Vec<_>>(),
-            [[
-                (json!("auth.bearer"), json!("Token"), Value::Null),
-                (json!("config.value"), Value::Null, json!("/origins/Token"))
-            ]]
-        );
+        let offered = alternatives(&challenge(&error));
+        assert_eq!(offered.len(), 1);
+        assert_eq!(sdk::credentials(&offered[0]), ["Token"]);
+        assert_eq!(grants(&offered[0], point), ["Token"]);
+        let token = &offered[0]["properties"]["credentials"]["properties"]["Token"];
+        assert_eq!(token["type"], "string");
+        assert_eq!(token["writeOnly"], true);
+        assert!(token["description"].as_str().unwrap().contains("bearer token"));
         // Several alternatives: any one of them would do.
         for context in [None, Some(context(point, &["Second"]))] {
             let error = send(&src, "/either", context.as_ref()).await.unwrap_err();
             let challenge = challenge(&error);
-            let alternatives = challenge["alternatives"].as_array().unwrap();
-            assert_eq!(alternatives.len(), 2);
-            let types: Vec<Vec<&str>> = alternatives
+            let offered = alternatives(&challenge);
+            assert_eq!(challenge["schema"]["oneOf"].as_array().unwrap().len(), 2);
+            let asked: Vec<_> = offered
                 .iter()
-                .map(|a| {
-                    a["requirements"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|r| r["type"].as_str().unwrap())
-                        .collect()
-                })
+                .map(|a| (a["title"].clone(), sdk::credentials(a), grants(a, point)))
                 .collect();
             assert_eq!(
-                types,
+                asked,
                 [
-                    ["auth.apiKey", "config.value"],
-                    ["auth.bearer", "config.value"]
+                    (json!("Key"), vec!["Key".to_owned()], vec!["Key".to_owned()]),
+                    (json!("Token"), vec!["Token".to_owned()], vec!["Token".to_owned()])
                 ]
             );
-            assert!(
-                challenge["target"]
-                    .as_str()
-                    .unwrap()
-                    .contains("https://secure.example.test:443")
+            let key = &offered[0]["properties"]["credentials"]["properties"]["Key"];
+            assert!(key["description"].as_str().unwrap().contains("API key"));
+            // The destination's origin is the grant's example, never a granted value.
+            assert_eq!(
+                at_point(&offered[1], point)["properties"]["origins"]["properties"]["Token"]
+                    ["examples"],
+                json!([["https://secure.example.test:443"]])
             );
         }
         // A grant already supplied is not asked for again.
         let mut granted = context(point, &[]);
         granted["configuration"][point]["origins"] = json!({"Key": [ORIGIN]});
         let error = send(&src, "/either", Some(&granted)).await.unwrap_err();
-        let challenge = challenge(&error);
-        assert_eq!(
-            challenge["alternatives"][0]["requirements"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(
-            challenge["alternatives"][0]["requirements"][0]["name"],
-            "Key"
-        );
+        let offered = alternatives(&challenge(&error));
+        assert_eq!(sdk::credentials(&offered[0]), ["Key"]);
+        assert!(grants(&offered[0], point).is_empty());
+        assert_eq!(offered[0]["required"], json!(["credentials"]));
         // Supplying one alternative's credentials then selects it.
         assert_eq!(
             credentials(
@@ -340,20 +308,25 @@ async fn origins_and_the_earlier_refusals_stay_in_force() {
             .remove("origins");
         let error = send(&src, "/either", Some(&ungranted)).await.unwrap_err();
         let challenge = challenge(&error);
+        assert!(challenge["schema"].get("oneOf").is_none());
+        assert_eq!(challenge["schema"]["required"], json!(["configuration"]));
         assert_eq!(
-            challenge["alternatives"][0]["requirements"],
-            json!([{
-                "type": "config.value",
-                "point": point,
-                "path": "/origins/Token",
-                "schema": {
-                    "type": "array",
-                    "minItems": 1,
-                    "items": {"type": "string"},
-                    "description": "Caller-approved credential origins; target identifies the destination",
-                    "examples": [["https://secure.example.test:443"]]
-                }
-            }])
+            at_point(&challenge["schema"], point),
+            &json!({
+                "type": "object",
+                "properties": {"origins": {
+                    "type": "object",
+                    "properties": {"Token": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {"type": "string"},
+                        "description": "Origins approved to receive this credential, as scheme://host:port. The example is this request's destination; approving it is the caller's decision.",
+                        "examples": [["https://secure.example.test:443"]]
+                    }},
+                    "required": ["Token"]
+                }},
+                "required": ["origins"]
+            })
         );
         for (mutate, label) in [
             (
@@ -362,10 +335,6 @@ async fn origins_and_the_earlier_refusals_stay_in_force() {
                         json!(["https://elsewhere.test"]);
                 }) as Box<dyn Fn(&mut Value, &str)>,
                 "nonmatching grant",
-            ),
-            (
-                Box::new(|c: &mut Value, _: &str| c["bearerToken"] = json!("conflicting")),
-                "conflicting convenience",
             ),
             (
                 Box::new(|c: &mut Value, _: &str| c["credentials"]["Token"] = json!(7)),
@@ -393,6 +362,13 @@ async fn origins_and_the_earlier_refusals_stay_in_force() {
                 "{version} {label}"
             );
         }
+        // A member the kinds do not define changes nothing, even beside the credential.
+        let mut unrelated = context(point, &["Token"]);
+        unrelated["bearerToken"] = json!("conflicting");
+        assert_eq!(
+            credentials(&send(&src, "/either", Some(&unrelated)).await.unwrap()),
+            [("authorization", "Bearer fixture-Token")]
+        );
         // An unsecured operation ignores authentication context entirely.
         let wire = send(
             &src,

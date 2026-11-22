@@ -2,17 +2,17 @@
 //! document's, and none means `/`. Relative URLs resolve against `location`; variables
 //! take a supplied value, else their default; several servers are chosen at
 //! `<kind>.server` by a declared URL.
+#[path = "support/sdk.rs"]
+mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
-use openbindings_interface_synthesis::{
-    CoverageStatus, SynthesisRequest, SynthesisSource, Synthesizer,
-};
 use openbindings_openapi::{
     KIND_30, KIND_31, OpenApi, SECURITY_POINT_30, SECURITY_POINT_31, SERVER_POINT_30,
     SERVER_POINT_31,
 };
 use serde_json_compat::{Value, json};
-use wire::{Seen, call, challenge, host, source};
+use sdk::at_point;
+use wire::{Seen, Source, call, challenge, host, source};
 
 const KINDS: [(&str, &str, &str, &str); 2] = [
     (KIND_31, "3.1.2", SERVER_POINT_31, SECURITY_POINT_31),
@@ -39,7 +39,7 @@ fn configured(point: &str, value: Value) -> Value {
     json!({"configuration": {point: value}})
 }
 async fn targets(
-    src: &openbindings::Source,
+    src: &Source,
     path: &str,
     method: &str,
     context: Option<&Value>,
@@ -56,27 +56,13 @@ async fn targets(
         }
     }
 }
-async fn unsupported(src: &openbindings::Source, reason: &str) {
-    let sources = [SynthesisSource {
-        name: None,
-        source: src,
-    }];
-    let result = Synthesizer::new(OpenApi::default())
-        .synthesize_with_coverage(&SynthesisRequest {
-            sources: &sources,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert!(
-        result
-            .coverage()
-            .entries()
-            .iter()
-            .any(|e| e.source_ref == "/paths/~1ping/get"
-                && e.status == CoverageStatus::ImplementationUnsupported
-                && e.reason_code.as_deref() == Some(&format!("openbindings.openapi.{reason}")))
-    );
+async fn unsupported(src: &Source, reason: &str) {
+    let result = sdk::pulled(&OpenApi::default(), &src.kind, &src.data).await;
+    assert!(sdk::omissions(&result).contains(&(
+        "/paths/~1ping/get".to_owned(),
+        "implementation-unsupported".to_owned(),
+        format!("openbindings.openapi.{reason}")
+    )));
     assert_eq!(
         targets(src, "/ping", "get", None).await.unwrap_err().code(),
         "ERR_REFUSED"
@@ -143,7 +129,6 @@ async fn no_servers_mean_one_server_at_the_location_root() {
 async fn an_implied_root_resolves_against_the_document_declaring_the_empty_list() {
     use dynamic_openapi_client::{graph::ReferenceKind, inspect::Edition};
     use openbindings_openapi::{Options, ResourceInput, ResourceLayout};
-    use openbindings_source_inspection::Inspector;
     const PIECES: &str = "https://pieces.example.test/shared/routes.json";
     let get = |servers: Option<Value>| {
         let mut operation = json!({"responses": empty()});
@@ -193,10 +178,8 @@ async fn an_implied_root_resolves_against_the_document_declaring_the_empty_list(
             }
             for location in [Some(LOCATION), None] {
                 let src = source(kind, &document, location);
-                let inspection = Inspector::new(OpenApi::new(options.clone()).unwrap())
-                    .inspect(&src)
-                    .await
-                    .unwrap();
+                let pulled =
+                    sdk::pulled(&OpenApi::new(options.clone()).unwrap(), kind, &src.data).await;
                 for (path, declared_elsewhere) in [
                     ("/document", false),
                     ("/operation", false),
@@ -213,13 +196,11 @@ async fn an_implied_root_resolves_against_the_document_declaring_the_empty_list(
                         location.map(|_| "https://descriptions.example.test")
                     };
                     let case = format!("{version} {path} {location:?} {document_servers:?}");
-                    let source_ref = format!("/paths/{}/get", path.replace('/', "~1"));
-                    let target = inspection
-                        .targets
-                        .iter()
-                        .find(|t| t.source_ref == source_ref)
-                        .unwrap();
-                    assert_eq!(target.operation.is_some(), origin.is_some(), "{case}");
+                    assert_eq!(
+                        sdk::binding_for(&pulled, path, "get").is_some(),
+                        origin.is_some(),
+                        "{case}"
+                    );
                     let seen = Seen::default();
                     let provider = OpenApi::new(options.clone())
                         .unwrap()
@@ -284,9 +265,8 @@ async fn relative_server_urls_resolve_against_the_location() {
         );
         let src = source(kind, &document, None);
         let error = targets(&src, "/ping", "get", None).await.unwrap_err();
-        let requirement = &challenge(&error)["alternatives"][0]["requirements"][0];
         assert_eq!(
-            requirement["schema"]["enum"],
+            at_point(&challenge(&error)["schema"], point)["properties"]["url"]["enum"],
             json!(["https://absolute.example.test"])
         );
         assert_eq!(
@@ -478,20 +458,11 @@ async fn a_templated_destination_is_the_origin_its_credentials_are_granted_for()
             .await
             .unwrap_err();
         let challenge = challenge(&error);
-        assert!(
-            challenge["target"]
-                .as_str()
-                .unwrap()
-                .contains("https://us.example.test:443")
-        );
-        assert_eq!(
-            challenge["alternatives"][0]["requirements"][0]["examples"],
-            Value::Null
-        );
-        assert_eq!(
-            challenge["alternatives"][0]["requirements"][0]["schema"]["examples"],
-            json!([["https://us.example.test:443"]])
-        );
+        // The grant's example is the chosen destination's origin; no value is granted.
+        let grant = &at_point(&challenge["schema"], security)["properties"]["origins"]["properties"]
+            ["Token"];
+        assert_eq!(grant["examples"], json!([["https://us.example.test:443"]]));
+        assert!(grant.get("default").is_none());
     }
 }
 
@@ -518,16 +489,22 @@ async fn several_servers_are_chosen_by_url_at_the_server_point() {
                 .unwrap_err();
             let challenge = challenge(&error);
             assert_eq!(
-                challenge["alternatives"],
-                json!([{"requirements": [{
-                    "type": "config.value",
-                    "point": point,
-                    "path": "/url",
-                    "schema": {"type": "string", "enum": ["https://a.example.test/v1", "https://b.example.test"]}
-                }]}]),
+                challenge["schema"],
+                json!({
+                    "type": "object",
+                    "properties": {"configuration": {
+                        "type": "object",
+                        "properties": {point: {
+                            "type": "object",
+                            "properties": {"url": {"type": "string", "enum": ["https://a.example.test/v1", "https://b.example.test"]}},
+                            "required": ["url"]
+                        }},
+                        "required": [point]
+                    }},
+                    "required": ["configuration"]
+                }),
                 "{version} {context:?}"
             );
-            assert!(challenge["target"].as_str().unwrap().contains(kind));
         }
         for (url, target) in [
             (
@@ -667,7 +644,7 @@ async fn server_declarations_this_implementation_cannot_send_to_are_refused() {
         let src = source(kind, &document, None);
         let error = targets(&src, "/ping", "get", None).await.unwrap_err();
         assert_eq!(
-            challenge(&error)["alternatives"][0]["requirements"][0]["schema"]["enum"],
+            at_point(&challenge(&error)["schema"], point)["properties"]["url"]["enum"],
             json!(["https://plain.example.test"])
         );
         assert_eq!(

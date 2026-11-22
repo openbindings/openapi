@@ -1,18 +1,22 @@
 //! Context admission: whenever the adapter reads the context, at `<kind>.server`,
 //! `<kind>.requestMedia` or `<kind>.security`, a context with a member name repeated at
-//! any depth, or one over `Options.context_bytes`, refuses before any request. Secured
-//! and unsecured operations agree. Every invocation reads a supplied context, since
-//! `<kind>.server` applies even with one server; without a context nothing is checked.
+//! any depth, or one over `Options.context_bytes`, refuses before any request. The SDK
+//! admits no context that repeats a member name, so such a context never reaches an
+//! attempt; the size limit is the adapter's own. Secured and unsecured operations agree.
+//! Every invocation reads a supplied context, since `<kind>.server` applies even with
+//! one server; without a context nothing is checked.
+#[path = "support/sdk.rs"]
+mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
-use openbindings::{JsonValue, Source};
-use openbindings_invocation::{BindingRequest, BindingValue, InvocationError, binding};
+use openbindings::JsonValue;
+use openbindings_invocation::{Context, ContextShapeError, InvocationError};
 use openbindings_openapi::{
     KIND_30, KIND_31, OpenApi, Options, REQUEST_MEDIA_POINT_30, REQUEST_MEDIA_POINT_31,
     SECURITY_POINT_30, SECURITY_POINT_31, SERVER_POINT_30, SERVER_POINT_31,
 };
 use serde_json_compat::{Value, json};
-use wire::{Seen, Wire, host, source, value};
+use wire::{Seen, Source, Wire, host, source};
 
 /// A kind with its version and its server, request media and security points.
 struct Case {
@@ -67,8 +71,8 @@ fn document(version: &str) -> Value {
     })
 }
 
-/// Invoke one binding with one input value and a context given as JSON text, which may
-/// repeat member names. Returns what reached the host.
+/// Invoke one binding with one input value and a context given as JSON text. Returns
+/// what reached the host.
 async fn send(
     options: Options,
     src: &Source,
@@ -81,24 +85,17 @@ async fn send(
     let provider = OpenApi::new(options)
         .unwrap()
         .with_transport(host(seen.clone()));
-    let binding = BindingValue {
-        content: Some(value(&json!({"path": path, "method": method}))),
-        ..Default::default()
-    };
-    let context = context.map(|text| JsonValue::parse(text).unwrap());
-    let invoker = binding::Invoker::new(&provider);
-    let mut job = invoker.invoke(BindingRequest {
-        source: src,
-        binding: &binding,
-        context: context.as_ref(),
-    });
-    let _ = job.write(JsonValue::parse(input).unwrap()).await;
-    job.close();
-    let outcome = match job.next().await {
-        Some(Ok(_)) => panic!("an empty response emits no value"),
-        Some(Err(error)) => Err(error),
-        None => job.outcome().expect("terminal"),
-    };
+    let mut request = sdk::request(
+        &src.kind,
+        &src.data,
+        &json!({"path": path, "method": method}),
+        None,
+    );
+    if let Some(text) = context {
+        request = request.with_context(Context::try_from(JsonValue::parse(text).unwrap()).unwrap());
+    }
+    let (values, outcome) = sdk::drive(&provider, request, &[input]).await;
+    assert!(values.is_empty(), "an empty response emits no value");
     let seen = seen.borrow().clone();
     match outcome {
         Ok(()) => Ok(seen),
@@ -108,11 +105,15 @@ async fn send(
         }
     }
 }
-async fn refused(src: &Source, path: &str, method: &str, input: &str, context: &str) {
-    let error = send(Options::default(), src, path, method, input, Some(context))
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), "ERR_REFUSED", "{path} {context}");
+/// A context that repeats a member name at any depth never becomes an attempt's context:
+/// the SDK refuses to admit it, so no request can carry it to the host.
+fn unadmitted(context: &str) {
+    let parsed = JsonValue::parse(context).unwrap();
+    assert!(parsed.has_duplicate_names(), "{context}");
+    assert!(matches!(
+        Context::try_from(parsed),
+        Err(ContextShapeError::DuplicateMember)
+    ));
 }
 /// What `/secured` needs to send to `A`: the server, a credential and its grant.
 fn secured(case: &Case) -> String {
@@ -136,14 +137,14 @@ async fn a_repeated_server_point_refuses() {
                 r#"{{"configuration":{{"{point}":{{"url":"{first}"}},"{point}":{{"url":"{second}"}}}}}}"#,
                 point = case.server
             );
-            refused(&src, "/open", "get", "{}", &context).await;
+            unadmitted(&context);
         }
         // With one server too: its variables are read from the same point.
         let context = format!(
             r#"{{"configuration":{{"{point}":{{}},"{point}":{{}}}}}}"#,
             point = case.server
         );
-        refused(&src, "/one", "get", "{}", &context).await;
+        unadmitted(&context);
         // Named once, the point decides.
         let context = json!({"configuration": {case.server: {"url": B}}}).to_string();
         let wires = send(
@@ -168,7 +169,7 @@ async fn a_repeated_request_media_point_refuses() {
             r#"{{"configuration":{{"{point}":"application/json","{point}":"application/merge-patch+json"}}}}"#,
             point = case.media
         );
-        refused(&src, "/body", "post", r#"{"body":{}}"#, &context).await;
+        unadmitted(&context);
         let context =
             json!({"configuration": {case.media: "application/merge-patch+json"}}).to_string();
         let wires = send(
@@ -198,7 +199,7 @@ async fn a_repeated_security_point_refuses() {
             server = case.server,
             point = case.security
         );
-        refused(&src, "/secured", "get", "{}", &context).await;
+        unadmitted(&context);
         let wires = send(
             Options::default(),
             &src,
@@ -235,9 +236,7 @@ async fn secured_and_unsecured_operations_agree() {
             1,
         );
         for context in [&configuration, &unrelated, &credential] {
-            for path in ["/open", "/secured", "/one"] {
-                refused(&src, path, "get", "{}", context).await;
-            }
+            unadmitted(context);
         }
         // Without the defect both operations send.
         for path in ["/open", "/secured"] {
