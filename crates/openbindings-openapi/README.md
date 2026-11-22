@@ -655,7 +655,9 @@ with variables and relative URLs, scalar path and query parameters, finite reque
 bodies in JSON media, finite responses in any media, and supplied references. Forms,
 security acquisition, streaming delivery, richer parameter locations, callbacks,
 webhook services, ambiguous Path Item merges, and literal non-ASCII path templates
-are not implemented. HEAD, OPTIONS and TRACE operations remain outside this
+are not implemented. A Paths key with a literal `.` or `..` segment, such as `/a/../b`,
+is implementation-unsupported (`path-dot-segment-unusable`): the client refuses such a
+path on every call. HEAD, OPTIONS and TRACE operations remain outside this
 implementation's invocation profile. Percent-encoded Unicode paths preserve their
 spelling; the client gap for literal Unicode is tracked separately. Response
 declarations, `default` included, never make an operation unsupported, whatever media

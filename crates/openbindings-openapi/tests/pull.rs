@@ -406,3 +406,68 @@ async fn additions_beyond_the_result_budget_fail() {
     assert_eq!(error.kind(), ErrorKind::Limit);
     assert!(sdk::pull(&OpenApi::default(), document, &key).await.is_ok());
 }
+
+#[tokio::test]
+async fn a_path_with_a_literal_dot_segment_is_left_out_and_its_binding_refused() {
+    let get = json!({"get": {"responses": {"204": {"description": "empty"}}}});
+    let document = json!({
+        "openapi": "3.1.2",
+        "info": {"title": "Dot segments", "version": "1"},
+        "servers": [{"url": "https://api.example.test"}],
+        "paths": {
+            "/a/../b": get,
+            "/./x": get,
+            "/items/..": get,
+            "/{id}/../c": {"get": {
+                "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                "responses": {"204": {"description": "empty"}}
+            }},
+            // Dots inside a segment, or beside a template, are not dot segments.
+            "/v1.2/..x/.{id}": {"get": {
+                "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                "responses": {"204": {"description": "empty"}}
+            }},
+            "/ok": get
+        }
+    })
+    .to_string();
+    let result = pulled(&OpenApi::default(), &document).await;
+    let reason = "openbindings.openapi.path-dot-segment-unusable".to_owned();
+    let mut omitted = sdk::omissions(&result.result);
+    omitted.sort();
+    assert_eq!(
+        omitted,
+        [
+            "/paths/~1.~1x/get",
+            "/paths/~1a~1..~1b/get",
+            "/paths/~1items~1../get",
+            "/paths/~1{id}~1..~1c/get",
+        ]
+        .map(|target| (
+            target.to_owned(),
+            "implementation-unsupported".to_owned(),
+            reason.clone()
+        ))
+    );
+    assert!(sdk::binding_for(&result.result, "/ok", "get").is_some());
+    assert!(sdk::binding_for(&result.result, "/v1.2/..x/.{id}", "get").is_some());
+    // Every call of such a binding refuses before any request.
+    let entered = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = entered.clone();
+    let provider = OpenApi::default().with_transport(
+        move |_: dynamic_openapi_client::transport::PreparedRequest,
+              _: dynamic_openapi_client::Cancellation| {
+            count.set(count.get() + 1);
+            std::future::pending::<dynamic_openapi_client::Outcome>()
+        },
+    );
+    let request = sdk::request(
+        KIND_31,
+        &data(&document),
+        &json!({"path": "/a/../b", "method": "get"}),
+        None,
+    );
+    let (_, terminal) = sdk::drive(&provider, request, &["{}"]).await;
+    assert_eq!(terminal.unwrap_err().code(), "ERR_REFUSED");
+    assert_eq!(entered.get(), 0);
+}

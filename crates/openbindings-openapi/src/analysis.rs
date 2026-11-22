@@ -414,6 +414,16 @@ fn profile(
     if !operation.path().is_ascii() {
         return Err("literal-unicode-path-unimplemented".into());
     }
+    // The client refuses a completed path holding a literal `.` or `..` segment. A segment
+    // that is exactly one in the Paths key stays one whatever is substituted, so every
+    // call would be refused; a segment formed by substitution is the client's to refuse.
+    if operation
+        .path()
+        .split('/')
+        .any(|segment| matches!(segment, "." | ".."))
+    {
+        return Err("path-dot-segment-unusable".into());
+    }
     if !matches!(
         operation.method(),
         Method::Get | Method::Post | Method::Put | Method::Patch | Method::Delete
