@@ -1,4 +1,9 @@
-use crate::{Kind, OpenApi, analysis, challenge, redirect, response, sealed::Slot};
+use crate::{
+    Kind, OpenApi, analysis,
+    challenge::{self, Point},
+    redirect, response,
+    sealed::Slot,
+};
 use dynamic_openapi_client::{
     Cancellation, Outcome, ParameterLocation, RequestBuilder, exact::Value, inspect::Method,
     transport::PreparedRequest,
@@ -326,9 +331,12 @@ fn prepare_request<T>(
         .transpose()?;
     let configuration = context.and_then(|c| c.get("configuration"));
     let point = |name: &str| configuration.and_then(|c| c.get(name));
-    let Some((server, choice)) =
-        crate::server::choose(&profile.servers, point(p.kind.server_point()))?
-    else {
+    let limit = provider.options.result_bytes;
+    // Each point a step read and applied; a later challenge asks for it again, unchanged,
+    // since its schema is the whole context of the next attempt.
+    let mut used = Vec::new();
+    let server_point = point(p.kind.server_point());
+    let Some((server, choice)) = crate::server::choose(&profile.servers, server_point)? else {
         // Several effective servers and no choice: the caller chooses among the declared
         // URLs this implementation can use.
         let choices: Vec<&str> = profile
@@ -339,29 +347,28 @@ fn prepare_request<T>(
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        return Err(challenge::choice(
-            SERVER,
-            p.kind.server_point(),
-            Some("url"),
-            &choices,
-        ));
+        let points = [(p.kind.server_point(), Point::Server(&choices))];
+        return Err(challenge::configuration(SERVER, &points, limit));
     };
+    used.extend(server_point.map(|value| (p.kind.server_point(), value)));
     input = crate::server::apply(server, &choice, input);
     if let Some(body) = value.and_then(|v| v.get("body")) {
         let media = profile.body.as_ref().ok_or_else(refused)?;
-        let Some(elected) = media.elect(point(p.kind.request_media_point()))? else {
+        let media_point = point(p.kind.request_media_point());
+        let Some(elected) = media.elect(media_point)? else {
             let choices: Vec<&str> = media
                 .choices()
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            return Err(challenge::choice(
-                MEDIA,
-                p.kind.request_media_point(),
-                None,
-                &choices,
-            ));
+            let mut points: Vec<_> = used
+                .iter()
+                .map(|(point, value)| (*point, Point::Same(*value)))
+                .collect();
+            points.push((p.kind.request_media_point(), Point::Media(&choices)));
+            return Err(challenge::configuration(MEDIA, &points, limit));
         };
+        used.extend(media_point.map(|value| (p.kind.request_media_point(), value)));
         input = input.media(elected).json_exact(
             &Value::parse(body.text(), provider.options.limits.clone()).map_err(|_| refused())?,
         );
@@ -379,6 +386,7 @@ fn prepare_request<T>(
         crate::security::Target {
             kind: p.kind,
             origin: &origin,
+            used: &used,
         },
         &provider.options,
         control,

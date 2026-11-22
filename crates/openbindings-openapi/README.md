@@ -201,11 +201,10 @@ every scheme has a credential in context:
 
 - exactly one that needs credentials is used;
 - with none, the anonymous alternative is used when one is declared;
-- with several, the caller chooses: the challenge offers each alternative's `schemes`.
+- with several, the caller chooses: the challenge offers each alternative.
 
-When nothing is satisfied and nothing is anonymous, the challenge asks for the missing
-credentials, one challenge alternative per security alternative, any one of which would
-do. A scheme has a credential when `credentials[name]` is present; no other context
+When nothing is satisfied and nothing is anonymous, the challenge offers each security
+alternative, any one of which would do. A scheme has a credential when `credentials[name]` is present; no other context
 member supplies one. Equal alternatives count once. [Authenticated calls](#authenticated-calls) describes the
 credentials, origin grants and refusals that apply to the alternative used.
 
@@ -369,15 +368,20 @@ Context applies to the one attempt it is passed with: supply corrected context i
 deliberate new invocation. The adapter neither stores choices nor retries.
 
 A challenge is the context interface's `{message, schema}`. Its `schema` describes the
-context object to supply next: it requires exactly the members still missing, nested
-under `credentials` and `configuration` as above, and leaves every other member open, so
-a caller adds them to the context it already supplied. Alternatives are titled `oneOf`
-branches; a single alternative is the schema itself. Credentials are `writeOnly` strings
-whose `description` says whether a bearer token or an API key is meant. An origin grant
-is an array of origins whose `examples` holds the request's destination origin, which is
-never a granted value. The message is fixed text and repeats no source value. Security
-challenges are written incrementally within `Options.result_bytes`; one that would not fit
-refuses with `ERR_REFUSED` and is never offered truncated.
+whole context object to supply on the next attempt, nested under `credentials` and
+`configuration` as above, and nothing outside it should be supplied. It requires each
+point this attempt already used, as a `const` of the value supplied there, then what the
+step that challenges needs: a server `url`, a request media key, or one security
+alternative. A security alternative requires its exact `schemes` set, every credential it
+names and an origin grant for each, whether or not some were supplied already; the
+anonymous alternative requires `schemes: []` alone. Alternatives are titled `oneOf`
+branches, told apart by their scheme sets, so an answer to one never satisfies another; a
+single alternative is the schema itself. Credentials are `writeOnly` strings whose
+`description` says whether a bearer token or an API key is meant. An origin grant is an
+array of origins whose `examples` holds the request's destination origin, which is never a
+granted value. The message is fixed text and repeats no source value. Every challenge is
+written incrementally within `Options.result_bytes`; one that would not fit refuses with
+`ERR_REFUSED` and is never offered truncated.
 
 ### Content codings on the native host
 

@@ -2,14 +2,14 @@
 //! agree with what the kinds admit, and checked sources returned as they were proposed.
 #[path = "support/sdk.rs"]
 mod sdk;
-use openbindings::{ExternalSchema, ExternalSchemas, JsonValue, ValueOutcome};
+use openbindings::JsonValue;
 use openbindings_invocation::CancellationToken;
-use openbindings_json_schema_evaluator::DefaultEvaluator;
 use openbindings_kind_description::{
     CheckFailure, CheckSourceRequest, DescribeKindRequest, KindDescription, KindDescriptorExt,
     KindError, SourceCheckerExt,
 };
 use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
+use sdk::satisfies;
 use serde_json_compat::json;
 
 const KINDS: [(&str, &str); 2] = [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")];
@@ -24,21 +24,6 @@ async fn describe(provider: &OpenApi, kind: &str) -> KindDescription {
         .await
         .ok()
         .unwrap()
-}
-/// Whether `value` satisfies the description's schema `schema`.
-fn satisfies(schema: &JsonValue, value: &str) -> bool {
-    let uri = "https://schemas.example.invalid/data";
-    let resources = ExternalSchemas::new([ExternalSchema {
-        uri: uri.into(),
-        document: schema.clone(),
-    }])
-    .unwrap();
-    let prepared = resources.prepare(uri, &DefaultEvaluator::new()).unwrap();
-    match prepared.evaluate(&JsonValue::parse(value).unwrap()) {
-        ValueOutcome::Satisfies => true,
-        ValueOutcome::Fails { .. } => false,
-        _ => panic!("no verdict for {value}"),
-    }
 }
 fn document(version: &str) -> String {
     json!({

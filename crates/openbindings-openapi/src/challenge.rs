@@ -1,61 +1,32 @@
-//! Context challenges: the `{message, schema}` carrier of the pinned context interface,
-//! whose schema describes the context object the next attempt supplies.
+//! Context challenges: the `{message, schema}` carrier of the pinned context interface.
 //!
-//! The kinds read two context members: `credentials`, keyed by security scheme name, and
-//! `configuration`, keyed by configuration point. A challenge's schema asks for exactly
-//! the members still missing and leaves every other member open, so a caller adds them
-//! to the context it already supplied. Alternatives are titled `oneOf` branches.
+//! A challenge's schema describes the whole context object the next attempt supplies,
+//! since nothing outside it should be supplied: each configuration point this attempt
+//! already used, unchanged, and everything the step that challenges needs. The kinds read
+//! two context members: `credentials`, keyed by security scheme name, and
+//! `configuration`, keyed by configuration point. Alternatives are titled `oneOf`
+//! branches, and each requires its own exact scheme set, so no answer satisfies two.
 //!
-//! Security challenges are written incrementally through a writer bounded by
+//! Every challenge is written incrementally through a writer bounded by
 //! `Options.result_bytes`: no repeated-origin tree is built first, and no truncated
 //! challenge is ever returned as a usable alternative.
-use openbindings::JsonValue;
+use openbindings::{JsonRef, JsonValue};
 use openbindings_invocation::{ContextChallenge, InvocationError};
-use serde_json_compat::{Value, json};
 
-/// A challenge for one configuration point whose value, or whose `member`, is one of
-/// `choices`.
-pub(crate) fn choice(
-    message: &str,
-    point: &str,
-    member: Option<&str>,
-    choices: &[&str],
-) -> InvocationError {
-    let mut value = json!({"type": "string", "enum": choices});
-    if let Some(member) = member {
-        value = json!({"type": "object", "properties": {member: value}, "required": [member]});
-    }
-    let schema = json!({
-        "type": "object",
-        "properties": {"configuration": {
-            "type": "object",
-            "properties": {point: value},
-            "required": [point]
-        }},
-        "required": ["configuration"]
-    });
-    finish(&json!({"message": message, "schema": schema}).to_string())
+/// What a challenge asks for at one configuration point.
+pub(crate) enum Point<'a> {
+    /// The value this attempt read there, supplied again unchanged.
+    Same(JsonRef<'a>),
+    /// An object whose `url` is one of these declared server URLs.
+    Server(&'a [&'a str]),
+    /// One of these declared request media keys.
+    Media(&'a [&'a str]),
+    /// This exact set of scheme names, empty for the anonymous alternative, and a grant
+    /// for each scheme, exemplified by the destination origin.
+    Security(&'a [&'a str], &'a str),
 }
 
-fn finish(text: &str) -> InvocationError {
-    JsonValue::parse(text)
-        .ok()
-        .and_then(|v| ContextChallenge::try_from(v).ok())
-        .map(InvocationError::challenge)
-        .unwrap_or_else(InvocationError::refused)
-}
-
-/// What one branch asks for at the security point.
-pub(crate) enum Security<'a> {
-    /// Nothing at the point.
-    Nothing,
-    /// The exact set of scheme names at `schemes`; empty selects the anonymous alternative.
-    Schemes(&'a [&'a str]),
-    /// A grant at `origins` for each named scheme, exemplified by the destination origin.
-    Origins(&'a [&'a str], &'a str),
-}
-
-/// A security challenge under construction: one titled branch per alternative.
+/// A challenge under construction: one titled branch per alternative.
 pub(crate) struct Challenge {
     writer: Bounded,
     branches: usize,
@@ -77,33 +48,36 @@ impl Challenge {
             written: 0,
         })
     }
-    /// One alternative: the credentials it still needs, each with its description, and
-    /// what it needs at the security `point`.
+    /// One alternative: the credentials it needs, each with its description, and what it
+    /// needs at each configuration point, all required.
     pub fn branch(
         &mut self,
-        title: &str,
+        title: Option<&str>,
         credentials: &[(&str, &str)],
-        point: &str,
-        security: Security<'_>,
+        points: &[(&str, Point<'_>)],
     ) -> Result<(), InvocationError> {
         if self.written > 0 {
             self.writer.raw(",")?;
         }
         self.written += 1;
         let w = &mut self.writer;
-        w.raw("{\"title\":")?;
-        w.string(title)?;
-        w.raw(",\"type\":\"object\",\"properties\":{")?;
+        w.raw("{")?;
+        if let Some(title) = title {
+            w.raw("\"title\":")?;
+            w.string(title)?;
+            w.raw(",")?;
+        }
+        w.raw("\"type\":\"object\",\"properties\":{")?;
         let mut required = Vec::with_capacity(2);
         if !credentials.is_empty() {
             w.credentials(credentials)?;
             required.push("credentials");
         }
-        if !matches!(security, Security::Nothing) {
+        if !points.is_empty() {
             if !required.is_empty() {
                 w.raw(",")?;
             }
-            w.configuration(point, security)?;
+            w.configuration(points)?;
             required.push("configuration");
         }
         w.raw("},\"required\":")?;
@@ -123,6 +97,22 @@ impl Challenge {
         ContextChallenge::try_from(v)
             .map(InvocationError::challenge)
             .map_err(|_| InvocationError::refused())
+    }
+}
+
+/// A challenge with one alternative that asks for configuration alone: the points already
+/// used, then the choice this attempt needs.
+pub(crate) fn configuration(
+    message: &str,
+    points: &[(&str, Point<'_>)],
+    limit: usize,
+) -> InvocationError {
+    let built = Challenge::new(message, 1, limit).and_then(|mut challenge| {
+        challenge.branch(None, &[], points)?;
+        challenge.finish()
+    });
+    match built {
+        Ok(challenge) | Err(challenge) => challenge,
     }
 }
 
@@ -156,9 +146,6 @@ impl Bounded {
     fn string(&mut self, s: &str) -> Result<(), InvocationError> {
         serde_json_compat::to_writer(self, s).map_err(|_| InvocationError::refused())
     }
-    fn value(&mut self, v: &Value) -> Result<(), InvocationError> {
-        serde_json_compat::to_writer(self, v).map_err(|_| InvocationError::refused())
-    }
     fn list<'a>(
         &mut self,
         items: impl IntoIterator<Item = &'a str>,
@@ -191,31 +178,50 @@ impl Bounded {
         self.list(credentials.iter().map(|(name, _)| *name))?;
         self.raw("}")
     }
-    /// `"configuration"`, holding the security point with what this branch needs there.
-    fn configuration(
-        &mut self,
-        point: &str,
-        security: Security<'_>,
-    ) -> Result<(), InvocationError> {
+    /// `"configuration"`: each point with what it needs there, all required.
+    fn configuration(&mut self, points: &[(&str, Point<'_>)]) -> Result<(), InvocationError> {
         self.raw("\"configuration\":{\"type\":\"object\",\"properties\":{")?;
-        self.string(point)?;
-        self.raw(":{\"type\":\"object\",\"properties\":{")?;
-        let member = match security {
-            Security::Schemes(names) => {
-                self.raw("\"schemes\":")?;
-                self.schemes(names)?;
-                "schemes"
+        for (i, (name, point)) in points.iter().enumerate() {
+            if i > 0 {
+                self.raw(",")?;
             }
-            Security::Origins(names, origin) => {
-                self.origins(names, origin)?;
-                "origins"
-            }
-            Security::Nothing => return Err(InvocationError::refused()),
-        };
+            self.string(name)?;
+            self.raw(":")?;
+            self.point(point)?;
+        }
         self.raw("},\"required\":")?;
-        self.list([member])?;
-        self.raw("}},\"required\":")?;
-        self.list([point])?;
+        self.list(points.iter().map(|(name, _)| *name))?;
+        self.raw("}")
+    }
+    fn point(&mut self, point: &Point<'_>) -> Result<(), InvocationError> {
+        match point {
+            Point::Same(value) => {
+                self.raw("{\"const\":")?;
+                self.raw(value.text())?;
+                self.raw("}")
+            }
+            Point::Server(urls) => {
+                self.raw("{\"type\":\"object\",\"properties\":{\"url\":")?;
+                self.choice(urls)?;
+                self.raw("},\"required\":[\"url\"]}")
+            }
+            Point::Media(keys) => self.choice(keys),
+            Point::Security(names, origin) => {
+                self.raw("{\"type\":\"object\",\"properties\":{\"schemes\":")?;
+                self.schemes(names)?;
+                if names.is_empty() {
+                    return self.raw("},\"required\":[\"schemes\"]}");
+                }
+                self.raw(",")?;
+                self.origins(names, origin)?;
+                self.raw("},\"required\":[\"schemes\",\"origins\"]}")
+            }
+        }
+    }
+    /// A string that is one of `choices`.
+    fn choice(&mut self, choices: &[&str]) -> Result<(), InvocationError> {
+        self.raw("{\"type\":\"string\",\"enum\":")?;
+        self.list(choices.iter().copied())?;
         self.raw("}")
     }
     /// The schema of an exact set of scheme names.
@@ -240,9 +246,9 @@ impl Bounded {
                 self.raw(",")?;
             }
             self.string(name)?;
-            self.raw(":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"string\"},\"description\":\"Origins approved to receive this credential, as scheme://host:port. The example is this request's destination; approving it is the caller's decision.\",\"examples\":[")?;
-            self.value(&json!([origin]))?;
-            self.raw("]}")?;
+            self.raw(":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"string\"},\"description\":\"Origins approved to receive this credential, as scheme://host:port. The example is this request's destination; approving it is the caller's decision.\",\"examples\":[[")?;
+            self.string(origin)?;
+            self.raw("]]}")?;
         }
         self.raw("},\"required\":")?;
         self.list(names.iter().copied())?;
@@ -253,13 +259,17 @@ impl Bounded {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json_compat::{Value, json};
+    fn schema(error: InvocationError) -> Value {
+        let data = error.context_required().unwrap();
+        serde_json_compat::from_str(data.value().value().get("schema").unwrap().text()).unwrap()
+    }
     fn challenge(limit: usize) -> Result<InvocationError, InvocationError> {
         let mut c = Challenge::new("Supply a token.", 1, limit)?;
         c.branch(
-            "Token",
+            Some("Token"),
             &[("Token", "A bearer token.")],
-            "point",
-            Security::Nothing,
+            &[("point", Point::Security(&["Token"], "https://a.test:443"))],
         )?;
         c.finish()
     }
@@ -272,6 +282,16 @@ mod tests {
         assert_eq!(challenge(n - 1).unwrap_err().code(), "ERR_REFUSED");
     }
     #[test]
+    fn configuration_challenges_are_bounded_too() {
+        let urls = ["https://one.test", "https://two.test"];
+        let points = [("server", Point::Server(&urls))];
+        assert_eq!(
+            configuration("Choose.", &points, 4096).code(),
+            "CONTEXT_REQUIRED"
+        );
+        assert_eq!(configuration("Choose.", &points, 64).code(), "ERR_REFUSED");
+    }
+    #[test]
     fn repeated_origins_stop_at_the_incremental_limit() {
         let origin = format!("https://{}.test", "a".repeat(32000));
         let mut w = Bounded::new(65536);
@@ -280,28 +300,43 @@ mod tests {
         assert!(w.bytes.len() <= 65536);
     }
     #[test]
-    fn branches_are_titled_alternatives_of_the_context_to_supply() {
+    fn branches_require_their_exact_scheme_sets_after_the_points_already_used() {
+        let used = JsonValue::parse(r#"{"url":"https://two.test"}"#).unwrap();
         let mut c = Challenge::new("Choose.", 2, 4096).unwrap();
-        c.branch("A", &[], "p", Security::Schemes(&["A"])).unwrap();
-        c.branch("No credentials", &[], "p", Security::Schemes(&[]))
-            .unwrap();
-        let data = c.finish().unwrap().context_required().unwrap();
-        let schema: Value =
-            serde_json_compat::from_str(data.value().value().get("schema").unwrap().text())
-                .unwrap();
-        let point =
-            |i: usize| schema["oneOf"][i]["properties"]["configuration"]["properties"]["p"].clone();
-        assert_eq!(schema["oneOf"][0]["title"], "A");
+        for names in [&["A"][..], &[]] {
+            let points = [
+                ("server", Point::Same(used.view())),
+                ("security", Point::Security(names, "https://two.test:443")),
+            ];
+            let credentials: Vec<_> = names.iter().map(|n| (*n, "A key.")).collect();
+            c.branch(Some("title"), &credentials, &points).unwrap();
+        }
+        let schema = schema(c.finish().unwrap());
+        let configuration = |i: usize| schema["oneOf"][i]["properties"]["configuration"].clone();
+        assert_eq!(configuration(0)["required"], json!(["server", "security"]));
         assert_eq!(
-            point(0)["properties"]["schemes"]["items"]["enum"],
+            configuration(0)["properties"]["server"],
+            json!({"const": {"url": "https://two.test"}})
+        );
+        let security = configuration(0)["properties"]["security"].clone();
+        assert_eq!(security["required"], json!(["schemes", "origins"]));
+        assert_eq!(
+            security["properties"]["schemes"]["items"]["enum"],
             json!(["A"])
         );
-        assert_eq!(point(1)["properties"]["schemes"], json!({"const": []}));
+        assert_eq!(
+            schema["oneOf"][0]["required"],
+            json!(["credentials", "configuration"])
+        );
+        let anonymous = configuration(1)["properties"]["security"].clone();
+        assert_eq!(
+            anonymous,
+            json!({"type": "object", "properties": {"schemes": {"const": []}}, "required": ["schemes"]})
+        );
+        assert_eq!(schema["oneOf"][1]["required"], json!(["configuration"]));
         // A challenge whose branches were not all written is never offered.
         let mut short = Challenge::new("Choose.", 2, 4096).unwrap();
-        short
-            .branch("A", &[], "p", Security::Schemes(&["A"]))
-            .unwrap();
+        short.branch(Some("A"), &[], &[]).unwrap();
         assert!(short.finish().is_err());
     }
 }

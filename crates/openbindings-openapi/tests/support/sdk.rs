@@ -1,12 +1,15 @@
 //! Calls through the SDK's checked roles: one-binding documents, a call driver that
 //! sends input while it drains output, and checked pulls.
 #![allow(dead_code)]
-use openbindings::{ConformantDocument, Document, JsonValue};
+use openbindings::{
+    ConformantDocument, Document, ExternalSchema, ExternalSchemas, JsonValue, ValueOutcome,
+};
 use openbindings_invocation::{
     BindingInvoker, BindingInvokerExt, BindingRequest, CancellationToken, Context,
     DefaultOperationInvoker, Invocation, InvocationError, InvocationSupport, OperationRequest,
     OutputEvent,
 };
+use openbindings_json_schema_evaluator::DefaultEvaluator;
 use openbindings_source_pull::{PullError, PullRequest, PullResult, SourcePuller, SourcePullerExt};
 use serde_json_compat::{Value, json};
 
@@ -382,4 +385,20 @@ pub fn is_conformant(text: &str) -> bool {
         .ok()
         .and_then(|document| document.validate().ok())
         .is_some_and(|checked| checked.conformant().is_some())
+}
+
+/// Whether the JSON text `value` satisfies `schema`, under the default evaluator.
+pub fn satisfies(schema: &JsonValue, value: &str) -> bool {
+    let uri = "https://schemas.example.invalid/data";
+    let resources = ExternalSchemas::new([ExternalSchema {
+        uri: uri.into(),
+        document: schema.clone(),
+    }])
+    .unwrap();
+    let prepared = resources.prepare(uri, &DefaultEvaluator::new()).unwrap();
+    match prepared.evaluate(&JsonValue::parse(value).unwrap()) {
+        ValueOutcome::Satisfies => true,
+        ValueOutcome::Fails { .. } => false,
+        _ => panic!("no verdict for {value}"),
+    }
 }

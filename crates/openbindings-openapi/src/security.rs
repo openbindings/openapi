@@ -5,7 +5,7 @@
 use crate::{
     Kind, Options,
     analysis::Profile,
-    challenge::{Challenge, Security},
+    challenge::{Challenge, Point},
 };
 use dynamic_openapi_client::{Credential, RequestBuilder};
 use openbindings::{JsonRef, JsonValue, WorkControl};
@@ -34,6 +34,9 @@ pub(crate) struct Target<'a> {
     pub kind: Kind,
     /// The origin of the chosen destination, which credential grants must name.
     pub origin: &'a str,
+    /// The configuration points this attempt already used, with the values it read there.
+    /// A challenge asks for them again, unchanged.
+    pub used: &'a [(&'a str, JsonRef<'a>)],
 }
 
 const MISSING: &str = "Supply the credentials of one of the operation's security alternatives, with the origins each may be sent to.";
@@ -155,59 +158,44 @@ pub(crate) fn apply(
         }
         if several {
             // The caller's own credentials leave the choice open: the caller chooses.
-            let mut challenge = Challenge::new(SELECT, choices().len(), options.result_bytes)?;
-            for names in choices().keys() {
-                if work.is_cancelled() {
-                    return Err(InvocationError::cancelled());
-                }
-                challenge.branch(
-                    &title(names),
-                    &[],
-                    kind.security_point(),
-                    Security::Schemes(names),
-                )?;
-            }
-            return Err(challenge.finish()?);
+            return Err(challenge(
+                SELECT,
+                choices(),
+                profile,
+                &target,
+                options,
+                work,
+            )?);
         }
         match satisfied.or_else(|| profile.security.iter().position(Alternative::is_empty)) {
             Some(index) => index,
             None => {
-                // Nothing is satisfied and nothing is anonymous: ask for the missing
-                // credentials of each alternative, any one of which would do.
-                let mut challenge = Challenge::new(MISSING, choices().len(), options.result_bytes)?;
-                for (names, &index) in choices() {
-                    let alternative = &profile.security[index];
-                    let mut credentials = Vec::new();
-                    let mut ungranted = Vec::new();
-                    for (name, family) in alternative {
-                        if work.is_cancelled() {
-                            return Err(InvocationError::cancelled());
-                        }
-                        if !has(name) {
-                            credentials.push((name.as_str(), family.description()));
-                        }
-                        if grant(name)?.is_none() {
-                            ungranted.push(name.as_str());
-                        }
+                // Nothing is satisfied and nothing is anonymous: any one alternative would
+                // do. Supplied grants are still checked against the destination first.
+                for name in choices().values().flat_map(|&i| profile.security[i].keys()) {
+                    if work.is_cancelled() {
+                        return Err(InvocationError::cancelled());
                     }
-                    challenge.branch(
-                        &title(names),
-                        &credentials,
-                        kind.security_point(),
-                        origins_needed(&ungranted, origin),
-                    )?;
+                    grant(name)?;
                 }
-                return Err(challenge.finish()?);
+                return Err(challenge(
+                    MISSING,
+                    choices(),
+                    profile,
+                    &target,
+                    options,
+                    work,
+                )?);
             }
         }
     };
     input = input.security(selected);
+    let index = selected;
     let selected = &profile.security[selected];
     if selected.is_empty() {
         return Ok(input);
     }
-    let mut missing = Vec::new();
-    let mut ungranted = Vec::new();
+    let mut complete = true;
     for (name, family) in selected {
         if work.is_cancelled() {
             return Err(InvocationError::cancelled());
@@ -217,12 +205,7 @@ pub(crate) fn apply(
             .map(|v| v.as_str().ok_or_else(fail))
             .transpose()?;
         let grant = grant(name)?;
-        if material.is_none() {
-            missing.push((name.as_str(), family.description()));
-        }
-        if grant.is_none() {
-            ungranted.push(name.as_str());
-        }
+        complete &= material.is_some() && grant.is_some();
         if let (Some(value), Some(origins)) = (material, grant) {
             let value = match family {
                 Family::Bearer => Credential::bearer(value, origins),
@@ -231,26 +214,46 @@ pub(crate) fn apply(
             input = input.credential(name, value);
         }
     }
-    if !missing.is_empty() || !ungranted.is_empty() {
+    if !complete {
         let names: Vec<&str> = selected.keys().map(String::as_str).collect();
-        let mut challenge = Challenge::new(CHOSEN, 1, options.result_bytes)?;
-        challenge.branch(
-            &title(&names),
-            &missing,
-            kind.security_point(),
-            origins_needed(&ungranted, origin),
-        )?;
-        return Err(challenge.finish()?);
+        let chosen = BTreeMap::from([(names, index)]);
+        return Err(challenge(CHOSEN, &chosen, profile, &target, options, work)?);
     }
     Ok(input)
 }
-/// What a branch asks for at the security point: grants for the ungranted schemes.
-fn origins_needed<'a>(ungranted: &'a [&'a str], origin: &'a str) -> Security<'a> {
-    if ungranted.is_empty() {
-        Security::Nothing
-    } else {
-        Security::Origins(ungranted, origin)
+/// A challenge offering `alternatives`, each with everything the next attempt needs to
+/// use it: every credential it names and, at the security point, its exact scheme set and
+/// a grant for each scheme, after the points this attempt already used. Each branch
+/// requires its own scheme set, so an answer to one never satisfies another.
+fn challenge(
+    message: &str,
+    alternatives: &BTreeMap<Vec<&str>, usize>,
+    profile: &Profile,
+    target: &Target<'_>,
+    options: &Options,
+    work: &dyn WorkControl,
+) -> Result<InvocationError, InvocationError> {
+    let mut challenge = Challenge::new(message, alternatives.len(), options.result_bytes)?;
+    for (names, &index) in alternatives {
+        if work.is_cancelled() {
+            return Err(InvocationError::cancelled());
+        }
+        let credentials: Vec<_> = profile.security[index]
+            .iter()
+            .map(|(name, family)| (name.as_str(), family.description()))
+            .collect();
+        let mut points: Vec<_> = target
+            .used
+            .iter()
+            .map(|(point, value)| (*point, Point::Same(*value)))
+            .collect();
+        points.push((
+            target.kind.security_point(),
+            Point::Security(names, target.origin),
+        ));
+        challenge.branch(Some(&title(names)), &credentials, &points)?;
     }
+    challenge.finish()
 }
 fn member_object<'a>(
     parent: Option<JsonRef<'a>>,

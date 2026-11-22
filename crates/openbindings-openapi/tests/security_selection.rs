@@ -215,12 +215,23 @@ async fn credentials_satisfying_several_alternatives_leave_the_choice_to_the_cal
             let offered: Vec<Value> = alternatives(&challenge(&error))
                 .iter()
                 .map(|alternative| {
-                    // Each alternative asks for one exact scheme set at the security point
-                    // and for nothing else.
-                    assert_eq!(alternative["required"], json!(["configuration"]));
-                    assert!(alternative["properties"].get("credentials").is_none());
-                    assert_eq!(at_point(alternative, point)["required"], json!(["schemes"]));
-                    json!(selected(alternative, point))
+                    // Each alternative asks for everything the next attempt needs to use
+                    // it: its exact scheme set, every credential it names and a grant for
+                    // each. The anonymous alternative needs its empty set alone.
+                    let names = selected(alternative, point);
+                    assert_eq!(sdk::credentials(alternative), names);
+                    assert_eq!(grants(alternative, point), names);
+                    let (required, at) = if names.is_empty() {
+                        (json!(["configuration"]), json!(["schemes"]))
+                    } else {
+                        (
+                            json!(["credentials", "configuration"]),
+                            json!(["schemes", "origins"]),
+                        )
+                    };
+                    assert_eq!(alternative["required"], required);
+                    assert_eq!(at_point(alternative, point)["required"], at);
+                    json!(names)
                 })
                 .collect();
             assert_eq!(Value::Array(offered), choices, "{version} {path}");
@@ -284,14 +295,19 @@ async fn with_nothing_satisfied_or_anonymous_the_missing_credentials_are_challen
                 json!([["https://secure.example.test:443"]])
             );
         }
-        // A grant already supplied is not asked for again.
+        // The schema is the whole next context: a grant already supplied is asked for
+        // again, beside the credential and the scheme set it goes with.
         let mut granted = context(point, &[]);
         granted["configuration"][point]["origins"] = json!({"Key": [ORIGIN]});
         let error = send(&src, "/either", Some(&granted)).await.unwrap_err();
         let offered = alternatives(&challenge(&error));
         assert_eq!(sdk::credentials(&offered[0]), ["Key"]);
-        assert!(grants(&offered[0], point).is_empty());
-        assert_eq!(offered[0]["required"], json!(["credentials"]));
+        assert_eq!(grants(&offered[0], point), ["Key"]);
+        assert_eq!(selected(&offered[0], point), ["Key"]);
+        assert_eq!(
+            offered[0]["required"],
+            json!(["credentials", "configuration"])
+        );
         // Supplying one alternative's credentials then selects it.
         assert_eq!(
             credentials(
@@ -308,7 +324,9 @@ async fn with_nothing_satisfied_or_anonymous_the_missing_credentials_are_challen
 async fn origins_and_the_earlier_refusals_stay_in_force() {
     for (kind, version, point) in KINDS {
         let src = source(kind, &document(version), None);
-        // The satisfied alternative still needs a grant for this destination.
+        // The satisfied alternative still needs a grant for this destination. The
+        // challenge asks for the whole next context of that alternative: its credential,
+        // its scheme set and the grant.
         let mut ungranted = context(point, &["Token"]);
         ungranted["configuration"][point]
             .as_object_mut()
@@ -317,23 +335,36 @@ async fn origins_and_the_earlier_refusals_stay_in_force() {
         let error = send(&src, "/either", Some(&ungranted)).await.unwrap_err();
         let challenge = challenge(&error);
         assert!(challenge["schema"].get("oneOf").is_none());
-        assert_eq!(challenge["schema"]["required"], json!(["configuration"]));
+        assert_eq!(
+            challenge["schema"]["required"],
+            json!(["credentials", "configuration"])
+        );
+        assert_eq!(sdk::credentials(&challenge["schema"]), ["Token"]);
         assert_eq!(
             at_point(&challenge["schema"], point),
             &json!({
                 "type": "object",
-                "properties": {"origins": {
-                    "type": "object",
-                    "properties": {"Token": {
+                "properties": {
+                    "schemes": {
                         "type": "array",
+                        "uniqueItems": true,
                         "minItems": 1,
-                        "items": {"type": "string"},
-                        "description": "Origins approved to receive this credential, as scheme://host:port. The example is this request's destination; approving it is the caller's decision.",
-                        "examples": [["https://secure.example.test:443"]]
-                    }},
-                    "required": ["Token"]
-                }},
-                "required": ["origins"]
+                        "maxItems": 1,
+                        "items": {"enum": ["Token"]}
+                    },
+                    "origins": {
+                        "type": "object",
+                        "properties": {"Token": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {"type": "string"},
+                            "description": "Origins approved to receive this credential, as scheme://host:port. The example is this request's destination; approving it is the caller's decision.",
+                            "examples": [["https://secure.example.test:443"]]
+                        }},
+                        "required": ["Token"]
+                    }
+                },
+                "required": ["schemes", "origins"]
             })
         );
         for (mutate, label) in [
