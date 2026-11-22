@@ -1,0 +1,235 @@
+//! Kind description and source checking: what each role discloses, data schemas that
+//! agree with what the kinds admit, and checked sources returned as they were proposed.
+#[path = "support/sdk.rs"]
+mod sdk;
+use openbindings::{ExternalSchema, ExternalSchemas, JsonValue, ValueOutcome};
+use openbindings_invocation::CancellationToken;
+use openbindings_json_schema_evaluator::DefaultEvaluator;
+use openbindings_kind_description::{
+    CheckFailure, CheckSourceRequest, DescribeKindRequest, KindDescription, KindDescriptorExt,
+    KindError, SourceCheckerExt,
+};
+use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
+use serde_json_compat::json;
+
+const KINDS: [(&str, &str); 2] = [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")];
+const LOCATION: &str = "https://descriptions.example.invalid/api.json";
+
+async fn describe(provider: &OpenApi, kind: &str) -> KindDescription {
+    provider
+        .describe_kind(
+            DescribeKindRequest::new(kind).unwrap(),
+            CancellationToken::new(),
+        )
+        .await
+        .ok()
+        .unwrap()
+}
+/// Whether `value` satisfies the description's schema `schema`.
+fn satisfies(schema: &JsonValue, value: &str) -> bool {
+    let uri = "https://schemas.example.invalid/data";
+    let resources = ExternalSchemas::new([ExternalSchema {
+        uri: uri.into(),
+        document: schema.clone(),
+    }])
+    .unwrap();
+    let prepared = resources.prepare(uri, &DefaultEvaluator::new()).unwrap();
+    match prepared.evaluate(&JsonValue::parse(value).unwrap()) {
+        ValueOutcome::Satisfies => true,
+        ValueOutcome::Fails { .. } => false,
+        _ => panic!("no verdict for {value}"),
+    }
+}
+fn document(version: &str) -> String {
+    json!({
+        "openapi": version,
+        "info": {"title": "Described", "version": "1"},
+        "servers": [{"url": "https://described.example.test"}],
+        "paths": {"/ping": {"get": {"responses": {"204": {"description": "empty"}}}}}
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn descriptions_disclose_each_role_and_nothing_executes() {
+    let provider = OpenApi::default();
+    for (kind, version) in KINDS {
+        let description = describe(&provider, kind).await;
+        assert_eq!(description.kind().as_str(), Some(kind));
+        let text = description.description().as_str().unwrap().to_owned();
+        assert!(text.contains(&version[..3]), "{text}");
+        assert!(text.contains("not a published standard"), "{text}");
+        let check = description.check().unwrap();
+        let pull = description.pull().unwrap();
+        assert!(!check.executes());
+        assert!(!pull.executes());
+        assert!(
+            check
+                .description()
+                .as_str()
+                .unwrap()
+                .contains("fetches nothing")
+        );
+        assert!(description.invoke().is_none());
+        assert!(description.source_data().is_some());
+        assert!(description.binding_data().is_some());
+    }
+    let invoker = OpenApi::default().with_transport(
+        |_: dynamic_openapi_client::transport::PreparedRequest, _| async {
+            unreachable!("describing performs nothing") as dynamic_openapi_client::Outcome
+        },
+    );
+    let invoke = invoker
+        .describe_kind(
+            DescribeKindRequest::new(KIND_31).unwrap(),
+            CancellationToken::new(),
+        )
+        .await
+        .ok()
+        .unwrap()
+        .invoke()
+        .unwrap();
+    assert!(!invoke.executes());
+}
+
+#[tokio::test]
+async fn the_source_data_schema_agrees_with_what_the_kinds_admit() {
+    let provider = OpenApi::default();
+    for (kind, version) in KINDS {
+        let schema = describe(&provider, kind).await.source_data().unwrap();
+        let text = document(version);
+        let object = &text;
+        let other = if version.starts_with("3.1") {
+            "3.0.4"
+        } else {
+            "3.1.2"
+        };
+        // Forms of the kind: each satisfies the schema, whether this implementation
+        // accepts it or refuses it as unimplemented.
+        for (data, accepted) in [
+            (json!({"document": text}).to_string(), true),
+            (format!(r#"{{"document":{object}}}"#), true),
+            (
+                format!(r#"{{"document":{object},"location":"{LOCATION}"}}"#),
+                true,
+            ),
+            (json!({"location": LOCATION}).to_string(), false),
+            (
+                json!({"document": format!("openapi: {version}\ninfo: {{title: Y, version: '1'}}\npaths: {{}}\n")})
+                    .to_string(),
+                false,
+            ),
+        ] {
+            assert!(satisfies(&schema, &data), "{kind} {data}");
+            if accepted {
+                let request =
+                    CheckSourceRequest::new(kind, Some(JsonValue::parse(&data).unwrap()), None)
+                        .unwrap();
+                assert!(
+                    provider
+                        .check_source(request, CancellationToken::new())
+                        .await
+                        .is_ok(),
+                    "{kind} {data}"
+                );
+            } else {
+                let code = sdk::rejection(&provider, kind, &data).await;
+                assert!(code.ends_with("-unimplemented"), "{code}");
+            }
+        }
+        // Data the schema refuses is refused by the check as well.
+        for data in [
+            "null".to_owned(),
+            "{}".to_owned(),
+            r#"{"document":7}"#.to_owned(),
+            json!({"document": text, "surprise": true}).to_string(),
+            json!({"document": text, "location": "relative/api.json"}).to_string(),
+            json!({"document": text, "location": format!("{LOCATION}#top")}).to_string(),
+            r#"{"document":{"info":{}}}"#.to_owned(),
+            format!(r#"{{"document":{}}}"#, document(other)),
+        ] {
+            assert!(!satisfies(&schema, &data), "{kind} {data}");
+            sdk::rejection(&provider, kind, &data).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_binding_data_schema_agrees_with_what_invocation_admits() {
+    let provider = OpenApi::default();
+    let schema = describe(&provider, KIND_31).await.binding_data().unwrap();
+    let target = json!({"path": "/ping", "method": "get"});
+    assert!(satisfies(&schema, &target.to_string()));
+    // The adaptation members are the kinds' own; this implementation refuses them.
+    for member in ["input", "output", "failure"] {
+        let mut adapted = target.clone();
+        adapted[member] = json!("$");
+        assert!(satisfies(&schema, &adapted.to_string()), "{member}");
+    }
+    for data in [
+        json!(null),
+        json!({"path": "/ping"}),
+        json!({"path": "/ping", "method": "GET"}),
+        json!({"path": "ping", "method": "get"}),
+        json!({"path": "/ping", "method": "get", "operationId": "ping"}),
+        json!({"path": "/ping", "method": "get", "input": 7}),
+    ] {
+        assert!(!satisfies(&schema, &data.to_string()), "{data}");
+        let host = OpenApi::default().with_transport(
+            |_: dynamic_openapi_client::transport::PreparedRequest, _| async {
+                unreachable!("refused before any request") as dynamic_openapi_client::Outcome
+            },
+        );
+        let request = sdk::request(
+            KIND_31,
+            &json!({"document": document("3.1.2")}).to_string(),
+            &data,
+            None,
+        );
+        let error = sdk::values(&host, request, &["{}"]).await.unwrap_err();
+        assert_eq!(error.code(), "ERR_REFUSED", "{data}");
+    }
+}
+
+#[tokio::test]
+async fn a_checked_source_is_the_proposed_entry_unchanged() {
+    let provider = OpenApi::default();
+    for (kind, version) in KINDS {
+        let text = document(version);
+        // Spacing and number spellings survive, and context is never copied back.
+        let data = format!(r#"{{ "location" : "{LOCATION}", "document" : {text} }}"#);
+        let context = openbindings_invocation::Context::try_from(
+            JsonValue::parse(r#"{"credentials":{"Token":"fixture-token"}}"#).unwrap(),
+        )
+        .unwrap();
+        let request =
+            CheckSourceRequest::new(kind, Some(JsonValue::parse(&data).unwrap()), Some(context))
+                .unwrap();
+        let checked = provider
+            .check_source(request, CancellationToken::new())
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(checked.data().unwrap().text(), data);
+        assert!(checked.description().is_none());
+        assert!(!checked.value().value().text().contains("fixture-token"));
+        // Absent data is not a source of either kind.
+        let absent = CheckSourceRequest::new(kind, None, None).unwrap();
+        match provider
+            .check_source(absent, CancellationToken::new())
+            .await
+        {
+            Err(KindError::Provider(CheckFailure::Rejected(rejection))) => assert_eq!(
+                rejection.code().as_str(),
+                Some("openbindings.openapi.missing-source-data")
+            ),
+            _ => panic!("absent data is accepted"),
+        }
+        // A cancelled check stands behind nothing.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let request =
+            CheckSourceRequest::new(kind, Some(JsonValue::parse(&data).unwrap()), None).unwrap();
+        assert!(provider.check_source(request, cancelled).await.is_err());
+    }
+}
