@@ -362,3 +362,40 @@ async fn a_401_whose_credentials_could_not_go_to_the_destination_asks_for_nothin
         assert!(seen.is_empty());
     }
 }
+
+#[tokio::test]
+async fn a_401_challenge_beyond_the_budget_ends_the_exchange_without_a_refusal() {
+    for (kind, version) in KINDS {
+        // A templated server whose supplied value the challenge repeats as a constant: the
+        // request fits every budget, the challenge only a large one.
+        let mut document = document(version);
+        document["servers"] = json!([{
+            "url": format!("{ORIGIN}/{{prefix}}"),
+            "variables": {"prefix": {"default": "v1"}}
+        }]);
+        let data = json!({"document": document}).to_string();
+        let binding = json!({"path": "/secured", "method": "get"});
+        let prefix = "p".repeat(32 << 10);
+        let supplied = json!({
+            "server": {"variables": {"prefix": prefix}},
+            "credentials": {ORIGIN: {"Token": "fixture-token"}}
+        });
+        for (limit, expected) in [
+            (1 << 20, "CONTEXT_REQUIRED"),
+            (16 << 10, "ERR_EXECUTION_FAILED"),
+        ] {
+            let mut options = openbindings_openapi::Options::default();
+            options.result_bytes = limit;
+            options.context_bytes = 1 << 20;
+            let seen = Seen::default();
+            let provider = OpenApi::new(options)
+                .unwrap()
+                .with_transport(host(vec![reply(401, "")], seen.clone()));
+            let request = sdk::request(kind, &data, &binding, Some(&supplied));
+            let result = sdk::values(&provider, request, &["{}"]).await;
+            // The request was sent either way.
+            assert_eq!(seen.borrow().len(), 1, "{version} {limit}");
+            assert_eq!(code(&result), expected, "{version} {limit}");
+        }
+    }
+}

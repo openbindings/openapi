@@ -191,14 +191,21 @@ impl<T: Transport> InvocationFuture<'_, T> {
             let profile = unit
                 .profile
                 .as_ref()
-                .map_err(|_| InvocationError::refused())?;
-            return Err(security::rejected(
+                .map_err(|_| InvocationError::execution_failed())?;
+            let challenge = security::rejected(
                 profile,
                 &again.destination,
                 again.server.as_deref(),
                 options,
                 &self.work,
-            ));
+            );
+            // A request was sent, so a challenge that cannot be written within the budget
+            // is no refusal: it ends the exchange unsuccessfully.
+            return Err(if challenge.code() == "ERR_REFUSED" {
+                InvocationError::execution_failed()
+            } else {
+                challenge
+            });
         }
         // A 407 comes from a proxy, not the API, and is never mapped.
         if status != 407 && plan.maps(status) {
