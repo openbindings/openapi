@@ -596,6 +596,10 @@ body is. The schema describes only the locations an operation can carry here, so
 no `header` or `cookie` member. No output schema is projected. An added entry whose
 source declares value constraints, response schemas or response headers this projection
 leaves out carries one `lossy` disclosure, `openbindings.openapi.schema-contract-not-projected`.
+A parameter schema member that restricts no value is not such a constraint: the JSON
+Schema annotations (`title`, `description`, `$comment`, `default`, `examples`,
+`deprecated`, `readOnly`, `writeOnly`), OpenAPI's `example`, `externalDocs` and `xml`,
+specification extensions, and 3.0's `nullable: false`.
 
 The report accounts for every existing binding naming the pulled source, matched to a
 target by its data, never by position:

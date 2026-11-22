@@ -335,3 +335,77 @@ async fn an_occupied_binding_key_is_disclosed_not_renamed() {
         "other"
     );
 }
+
+#[tokio::test]
+async fn annotations_on_a_parameter_schema_are_not_lost_constraints() {
+    use openbindings_openapi::KIND_30;
+    for (kind, version, annotations) in [
+        (
+            KIND_31,
+            "3.1.2",
+            json!({"title": "Query", "description": "Search text", "$comment": "free text",
+                   "examples": ["parcel"], "default": "a", "deprecated": false,
+                   "readOnly": false, "writeOnly": false, "example": "parcel",
+                   "externalDocs": {"url": "https://docs.example.test"}}),
+        ),
+        (
+            KIND_30,
+            "3.0.4",
+            json!({"title": "Query", "description": "Search text", "example": "parcel",
+                   "default": "a", "deprecated": false, "readOnly": false,
+                   "writeOnly": false, "nullable": false,
+                   "externalDocs": {"url": "https://docs.example.test"}}),
+        ),
+    ] {
+        let source = |schema: Value| {
+            data(
+                &json!({
+                    "openapi": version,
+                    "info": {"title": "Annotations", "version": "1"},
+                    "servers": [{"url": "https://api.example.test"}],
+                    "paths": {"/items": {"get": {
+                        "parameters": [{"name": "q", "in": "query", "schema": schema}],
+                        "responses": {"204": {"description": "empty"}}
+                    }}}
+                })
+                .to_string(),
+            )
+        };
+        let mut annotated = annotations.clone();
+        annotated["type"] = json!("string");
+        let mut constrained = annotated.clone();
+        constrained["maxLength"] = json!(3);
+        for (schema, exact) in [(annotated, true), (constrained, false)] {
+            let first = sdk::pull_new(&OpenApi::default(), kind, &source(schema.clone()))
+                .await
+                .ok()
+                .unwrap();
+            // An annotation restricts no value, so the offered operation discloses no loss.
+            let added = sdk::added(&first.result);
+            assert_eq!(added[0].get("lossy").is_none(), exact, "{version} {schema}");
+            // An author's input that differs from the projection is stale when the
+            // projection is exact, and unassessed when it leaves a constraint out.
+            let changed = edit(
+                &first.document,
+                &[Edit::set(
+                    &["operations", "get_items", "input"],
+                    value(&json!({"type": "object"})),
+                )],
+            );
+            let (result, _) = report(changed).await;
+            let (_, status, reason) = existing(&result).remove(0);
+            if exact {
+                assert_eq!((status.as_str(), reason), ("stale", None), "{version}");
+            } else {
+                assert_eq!(
+                    (status.as_str(), reason.as_deref()),
+                    (
+                        "unassessed",
+                        Some("openbindings.openapi.schema-contract-not-projected")
+                    ),
+                    "{version}"
+                );
+            }
+        }
+    }
+}

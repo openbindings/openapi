@@ -390,6 +390,28 @@ pub(crate) fn prepare(
         servers_examined: servers.examined,
     })
 }
+/// Whether a parameter schema member restricts no value, so leaving it out of the native
+/// request projection loses no constraint: `type`, which is projected; the JSON Schema
+/// annotations and OpenAPI's own annotation keywords; specification extensions; and 3.0's
+/// `nullable: false`, its default. Any other member counts as a constraint left out.
+fn restricts_nothing(kind: Kind, keyword: &str, value: &Value) -> bool {
+    matches!(
+        keyword,
+        "type"
+            | "title"
+            | "description"
+            | "$comment"
+            | "default"
+            | "examples"
+            | "deprecated"
+            | "readOnly"
+            | "writeOnly"
+            | "example"
+            | "externalDocs"
+            | "xml"
+    ) || keyword.starts_with("x-")
+        || (kind == Kind::OpenApi30 && keyword == "nullable" && value.as_bool() == Some(false))
+}
 /// Why [`profile`] has no profile for an operation.
 enum NoProfile {
     /// The operation is unsupported, for this reason.
@@ -533,6 +555,11 @@ fn profile(
             return Err("parameter-schema-dialect-unimplemented".into());
         }
         let schema = description.value;
+        // The projection carries the type alone; any member that restricts a value is a
+        // source constraint it leaves out.
+        let constrained = schema
+            .members()
+            .is_none_or(|mut m| m.any(|(k, v)| !restricts_nothing(kind, k, &v)));
         if kind == Kind::OpenApi30 {
             // A 3.0 Schema Reference Object's siblings do not establish a type.
             // Resolving/translating schema contracts remains outside this profile.
@@ -569,9 +596,7 @@ fn profile(
                 .or_default()
                 .push(param.name().into());
         }
-        input_loss |= schema
-            .members()
-            .is_none_or(|mut m| m.any(|(k, _)| k != "type"));
+        input_loss |= constrained;
     }
     let body = d
         .request_body
