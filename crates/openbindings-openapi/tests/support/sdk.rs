@@ -290,3 +290,92 @@ pub fn binding_for(result: &PullResult, path: &str, method: &str) -> Option<Stri
         .find(|(_, binding)| binding["data"] == target)
         .map(|(key, _)| key.clone())
 }
+
+/// A pull's result with the prospective document holding every addition.
+pub struct Pulled {
+    pub result: PullResult,
+    pub document: ConformantDocument,
+}
+impl Pulled {
+    /// Exhaustive, with nothing implementation-unsupported and nothing unassessed.
+    pub fn complete(&self) -> bool {
+        self.result.report().is_complete()
+    }
+    /// Complete, and no addition discloses a loss.
+    pub fn lossless(&self) -> bool {
+        self.complete() && added(&self.result).iter().all(|a| a.get("lossy").is_none())
+    }
+    pub fn exhaustive(&self) -> bool {
+        self.result.report().exhaustive()
+    }
+    /// Every target the pull reports: added, omitted or already bound.
+    pub fn targets(&self) -> usize {
+        let report = result_json(&self.result)["report"].clone();
+        ["added", "omitted", "existing"]
+            .iter()
+            .map(|list| report[*list].as_array().map_or(0, Vec::len))
+            .sum()
+    }
+    /// The prospective document's exact text.
+    pub fn text(&self) -> String {
+        self.document.value().text().to_owned()
+    }
+}
+
+/// A checked pull of `source` from `document`, keeping the prospective document.
+pub async fn pull_document<P: SourcePuller>(
+    provider: &P,
+    document: ConformantDocument,
+    source: &str,
+) -> Result<Pulled, PullError<P::Error>> {
+    pull(provider, document, source)
+        .await
+        .map(|(result, document)| Pulled { result, document })
+}
+
+/// [`pull_document`] of a document holding only a source of `kind` with `data`.
+pub async fn pull_new<P: SourcePuller>(
+    provider: &P,
+    kind: &str,
+    data: &str,
+) -> Result<Pulled, PullError<P::Error>> {
+    pull_document(provider, empty(kind, data), SOURCE).await
+}
+
+/// A document holding only the source entry `key` of the document `text`, exactly as
+/// written there, under the same key.
+pub fn only_source(text: &str, key: &str) -> ConformantDocument {
+    let document = JsonValue::parse(text).unwrap();
+    let entry = document.at(&format!("/sources/{key}")).unwrap().text();
+    conformant(&format!(
+        r#"{{"openbindings":"0.2.0","operations":{{}},"sources":{{{}:{entry}}}}}"#,
+        json!(key)
+    ))
+}
+
+/// The code of a checked source the provider rejects; panics on any other outcome.
+pub async fn rejection<C: openbindings_kind_description::SourceChecker>(
+    checker: &C,
+    kind: &str,
+    data: &str,
+) -> String {
+    use openbindings_kind_description::{CheckFailure, KindError, SourceCheckerExt};
+    let data = JsonValue::parse(data).unwrap();
+    let request =
+        openbindings_kind_description::CheckSourceRequest::new(kind, Some(data), None).unwrap();
+    match checker.check_source(request, CancellationToken::new()).await {
+        Err(KindError::Provider(CheckFailure::Rejected(rejection))) => {
+            rejection.code().as_str().unwrap().to_owned()
+        }
+        Ok(_) => panic!("the source is accepted"),
+        Err(_) => panic!("the check fails without a rejection"),
+    }
+}
+
+/// Whether a document whose JSON text is `text` is conformant.
+pub fn is_conformant(text: &str) -> bool {
+    Document::parse(text)
+        .ok()
+        .and_then(|document| document.validate().ok())
+        .is_some_and(|checked| checked.conformant().is_some())
+}

@@ -1,71 +1,46 @@
 //! Second-edition acceptance: author-owned fixtures and literal wire expectations.
-#[path = "support/source.rs"]
-mod source_support;
-use openbindings::{Document, JsonValue, Source};
-use openbindings_interface_synthesis::{
-    CoverageStatus, SynthesisRequest, SynthesisSource, Synthesizer,
-};
-use openbindings_openapi::{KIND_30, KIND_31, OpenApi, Options, ResourceInput};
-use openbindings_source_inspection::Inspector;
+#[path = "support/sdk.rs"]
+mod sdk;
+use openbindings::{Document, JsonValue};
+use openbindings_openapi::{Error, KIND_30, KIND_31, OpenApi, Options, ResourceInput};
+use openbindings_source_pull::{PullError, SourcePuller};
+use sdk::Pulled;
 const SIMPLE: &str = r#"{"openapi":"3.0.4","info":{"title":"Version test","version":"1"},"servers":[{"url":"https://version.example.invalid"}],"paths":{"/ping":{"get":{"responses":{"204":{"description":"No entity"}}}}}}"#;
 fn json(t: &str) -> JsonValue {
     JsonValue::parse(t).unwrap()
 }
+/// A source of `kind`: its label and its data's JSON text.
+#[derive(Clone)]
+struct Source {
+    kind: String,
+    data: String,
+}
 fn source(kind: &str, text: &str) -> Source {
     Source {
         kind: kind.into(),
-        content: Some(json(
-            &serde_json_compat::json!({"document":text}).to_string(),
-        )),
-        ..Default::default()
+        data: serde_json_compat::json!({"document":text}).to_string(),
     }
 }
-async fn synth<P: openbindings_interface_synthesis::InterfaceSynthesizer>(
+/// Pull `src` into a document holding only it.
+async fn synth<P: SourcePuller<Error = Error>>(
     provider: P,
     src: &Source,
-) -> Result<
-    openbindings_interface_synthesis::Synthesis,
-    openbindings_interface_synthesis::SynthesisError,
-> {
-    let inputs = [SynthesisSource {
-        name: Some("archive"),
-        source: src,
-    }];
-    Synthesizer::new(provider)
-        .synthesize_with_coverage(&SynthesisRequest {
-            sources: &inputs,
-            ..Default::default()
-        })
-        .await
+) -> Result<Pulled, PullError<Error>> {
+    sdk::pull_new(&provider, &src.kind, &src.data).await
 }
 #[tokio::test]
 async fn correct_editions_and_kind_sensitive_cache() {
     let provider = OpenApi::default();
     for (kind, version, other) in [(KIND_30, "3.0.4", KIND_31), (KIND_31, "3.1.2", KIND_30)] {
         let src = source(kind, &SIMPLE.replace("3.0.4", version));
-        assert_eq!(
-            Inspector::new(&provider)
-                .inspect(&src)
-                .await
-                .unwrap()
-                .targets
-                .len(),
-            1
-        );
-        assert!(
-            synth(&provider, &src)
-                .await
-                .unwrap()
-                .coverage()
-                .strict_eligible()
-        );
+        assert_eq!(synth(&provider, &src).await.ok().unwrap().targets(), 1);
+        assert!(synth(&provider, &src).await.ok().unwrap().complete());
         let wrong = Source {
             kind: other.into(),
             ..src.clone()
-        }; // Identical JsonValue owner.
-        assert!(Inspector::new(&provider).inspect(&wrong).await.is_err());
+        }; // Identical data text.
         assert!(synth(&provider, &wrong).await.is_err());
-        assert!(Inspector::new(&provider).inspect(&src).await.is_ok());
+        assert!(synth(&provider, &src).await.is_ok());
     }
 }
 
@@ -76,7 +51,10 @@ use dynamic_openapi_client::{
         TransportResult, UploadState,
     },
 };
-use openbindings_invocation::{BindingRequest, BindingValue, InvocationError, binding, operation};
+use openbindings_invocation::{
+    BindingInvoker, BindingInvokerExt, BindingRequest, CancellationToken, Context, InvocationError,
+    OperationRequest,
+};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -119,7 +97,16 @@ fn transport(
         })
     }
 }
-async fn invoke<P: binding::BindingInvoker>(
+fn request(src: &Source, path: &str, method: &str, context: Option<&JsonValue>) -> BindingRequest {
+    let binding = serde_json_compat::json!({"path":path,"method":method}).to_string();
+    let document = sdk::document(&src.kind, Some(&src.data), Some(&binding));
+    let request = BindingRequest::new(document, sdk::BINDING);
+    match context {
+        Some(context) => request.with_context(Context::try_from(context.clone()).unwrap()),
+        None => request,
+    }
+}
+async fn invoke<P: BindingInvoker>(
     provider: P,
     src: &Source,
     path: &str,
@@ -127,34 +114,13 @@ async fn invoke<P: binding::BindingInvoker>(
     inputs: &[&str],
     context: Option<&JsonValue>,
 ) -> Result<Vec<JsonValue>, InvocationError> {
-    let facade = binding::Invoker::new(provider);
-    let value = BindingValue {
-        content: Some(json(
-            &serde_json_compat::json!({"path":path,"method":method}).to_string(),
-        )),
-        ..Default::default()
-    };
-    let mut job = facade.invoke(BindingRequest {
-        source: src,
-        binding: &value,
-        context,
-    });
-    for input in inputs {
-        let _ = job.write(json(input)).await;
+    let request = request(src, path, method, context);
+    let (values, outcome) = sdk::drive(&provider, request, inputs).await;
+    if outcome.is_err() {
+        assert!(values.is_empty(), "failure emitted output");
     }
-    job.close();
-    let mut values = vec![];
-    while let Some(value) = job.next().await {
-        match value {
-            Ok(value) => values.push(value),
-            Err(error) => {
-                assert!(values.is_empty(), "failure emitted output");
-                return Err(error);
-            }
-        }
-    }
-    job.outcome().unwrap()?;
-    Ok(values)
+    outcome?;
+    Ok(values.iter().map(|v| json(v)).collect())
 }
 #[tokio::test]
 async fn preflight_makes_no_prediction_without_dispatch() {
@@ -169,26 +135,19 @@ async fn preflight_makes_no_prediction_without_dispatch() {
         "",
         BodyState::Complete,
     ));
-    let facade = binding::Invoker::new(&provider);
     let src = source(KIND_30, SIMPLE);
-    let value = BindingValue {
-        content: Some(json(r#"{"path":"/ping","method":"get"}"#)),
-        ..Default::default()
-    };
-    let request = BindingRequest {
-        source: &src,
-        binding: &value,
-        context: None,
-    };
-    assert!(facade.preflight(request).await.unwrap().is_none());
-    let control = openbindings_source_inspection::CancellationToken::new();
+    let preflight = |control| provider.preflight(request(&src, "/ping", "get", None), control);
+    assert!(
+        preflight(CancellationToken::new())
+            .unwrap()
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let control = CancellationToken::new();
     control.cancel();
     assert_eq!(
-        facade
-            .preflight_with_control(request, &control)
-            .await
-            .unwrap_err()
-            .code(),
+        preflight(control).unwrap().await.unwrap_err().code(),
         "ERR_CANCELLED"
     );
     assert_eq!(count.get(), 0);
@@ -205,28 +164,10 @@ async fn kinds_are_advertised_and_crossed_editions_never_dispatch() {
         "",
         BodyState::Complete,
     ));
-    let expected = vec![KIND_31.to_owned(), KIND_30.to_owned()];
-    assert_eq!(
-        openbindings_source_inspection::SourceInspector::supported_kinds(&provider)
-            .into_iter()
-            .map(|k| k.kind)
-            .collect::<Vec<_>>(),
-        expected
-    );
-    assert_eq!(
-        openbindings_interface_synthesis::InterfaceSynthesizer::supported_kinds(&provider)
-            .into_iter()
-            .map(|k| k.kind)
-            .collect::<Vec<_>>(),
-        expected
-    );
-    assert_eq!(
-        binding::BindingInvoker::supported_kinds(&provider)
-            .into_iter()
-            .map(|k| k.kind)
-            .collect::<Vec<_>>(),
-        expected
-    );
+    use openbindings_kind_description::KindDescriptorExt;
+    let listed = provider.list_kinds(CancellationToken::new()).await.unwrap();
+    let kinds: Vec<_> = listed.iter().map(|k| k.kind().as_str().unwrap()).collect();
+    assert_eq!(kinds, [KIND_31, KIND_30]);
     for (kind, version, other) in [(KIND_30, "3.0.4", KIND_31), (KIND_31, "3.1.2", KIND_30)] {
         let src = source(kind, &SIMPLE.replace("3.0.4", version));
         invoke(&provider, &src, "/ping", "get", &["{}"], None)
@@ -253,7 +194,6 @@ async fn kinds_are_advertised_and_crossed_editions_never_dispatch() {
         for version in ["2.0", "3.2.0"] {
             let src = source(kind, &SIMPLE.replace("3.0.4", version));
             let before = count.get();
-            assert!(Inspector::new(&provider).inspect(&src).await.is_err());
             assert!(synth(&provider, &src).await.is_err());
             assert!(
                 invoke(&provider, &src, "/ping", "get", &["{}"], None)
@@ -265,13 +205,7 @@ async fn kinds_are_advertised_and_crossed_editions_never_dispatch() {
     }
     for version in ["3.0.0", "3.0.3"] {
         let src = source(KIND_30, &SIMPLE.replace("3.0.4", version));
-        assert!(
-            synth(&provider, &src)
-                .await
-                .unwrap()
-                .coverage()
-                .strict_eligible()
-        );
+        assert!(synth(&provider, &src).await.ok().unwrap().complete());
         invoke(&provider, &src, "/ping", "get", &["{}"], None)
             .await
             .unwrap();
@@ -321,29 +255,22 @@ async fn parameter_types_require_a_supported_lexical_schema_dialect() {
             "",
             BodyState::Complete,
         ));
-        let inventory = Inspector::new(&provider).inspect(&src).await.unwrap();
-        assert_eq!(inventory.targets.len(), 1);
+        let report = synth(&provider, &src).await.ok().unwrap();
+        assert_eq!(report.targets(), 1);
         assert_eq!(
-            inventory.targets[0].operation.is_some(),
-            represented,
+            sdk::added(&report.result).len(),
+            usize::from(represented),
             "default={default:?}, local={local:?}"
         );
-        let report = synth(&provider, &src).await.unwrap();
-        assert_eq!(report.coverage().strict_eligible(), represented);
-        let draft = report.document().as_document();
-        assert_eq!(draft.operations().unwrap().len(), usize::from(represented));
+        assert_eq!(report.complete(), represented);
+        let draft = &report.document;
+        assert_eq!(draft.operations().len(), usize::from(represented));
         assert_eq!(calls.get(), 0, "authoring must not dispatch");
         if represented {
             // Only the explicit modern type is projected; the unresolved reference
             // remains disclosed loss, not an effective schema-validation claim.
-            assert!(!report.coverage().fully_represented());
-            let input = draft
-                .operations()
-                .unwrap()
-                .remove(0)
-                .input()
-                .unwrap()
-                .to_owned();
+            assert!(!report.lossless());
+            let input = draft.operations().remove(0).input().unwrap().json();
             assert_eq!(
                 input
                     .get("properties")
@@ -375,10 +302,9 @@ async fn parameter_types_require_a_supported_lexical_schema_dialect() {
                 "https://version.example.invalid/ping?limit=abc"
             );
         } else {
-            assert!(report.coverage().entries().iter().any(|entry| entry.status
-                == CoverageStatus::ImplementationUnsupported
-                && entry.reason_code.as_deref()
-                    == Some("openbindings.openapi.parameter-schema-dialect-unimplemented")));
+            assert!(sdk::omissions(&report.result).iter().any(|(_, status, reason)| status
+                == "implementation-unsupported"
+                && reason == "openbindings.openapi.parameter-schema-dialect-unimplemented"));
             for input in [r#"{"query":{"limit":5}}"#, r#"{"query":{"limit":"abc"}}"#] {
                 assert_eq!(
                     invoke(&provider, &src, "/ping", "get", &[input], None)
@@ -438,32 +364,17 @@ async fn schema_dialect_boundaries_do_not_invent_a_caller_contract() {
             "",
             BodyState::Complete,
         ));
-        let inventory = Inspector::new(&provider).inspect(&src).await.unwrap();
-        assert_eq!(inventory.targets.len(), 1);
-        let generated = synth(&provider, &src).await.unwrap();
-        assert_eq!(
-            generated.coverage().strict_eligible(),
-            represented,
-            "{kind} {schema}"
-        );
+        let generated = synth(&provider, &src).await.ok().unwrap();
+        assert_eq!(generated.targets(), 1);
+        assert_eq!(generated.complete(), represented, "{kind} {schema}");
         assert_eq!(count.get(), 0);
         if !represented {
             assert!(
-                generated
-                    .coverage()
-                    .entries()
+                sdk::omissions(&generated.result)
                     .iter()
-                    .any(|e| e.status == CoverageStatus::ImplementationUnsupported)
+                    .any(|(_, status, _)| status == "implementation-unsupported")
             );
-            assert!(
-                generated
-                    .document()
-                    .as_document()
-                    .clone()
-                    .operations()
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(generated.document.operations().is_empty());
             assert_eq!(
                 invoke(&provider, &src, "/ping", "get", &["{}"], None)
                     .await
@@ -486,15 +397,15 @@ async fn schema_dialect_boundaries_do_not_invent_a_caller_contract() {
         "null",
         BodyState::Complete,
     ));
-    let report = synth(&provider, &src).await.unwrap();
-    assert!(report.coverage().strict_eligible());
-    assert!(!report.coverage().fully_represented());
-    let draft = report.document().as_document();
-    let op = draft.operations().unwrap().remove(0);
+    let report = synth(&provider, &src).await.ok().unwrap();
+    assert!(report.complete());
+    assert!(!report.lossless());
+    let op = report.document.operations().remove(0);
     assert!(op.output().is_none());
     assert_eq!(
         op.input()
             .unwrap()
+            .json()
             .get("properties")
             .unwrap()
             .get("body")
@@ -620,9 +531,9 @@ async fn independent_manual_and_synthesized_reloaded_consumers_use_real_http() {
     let manual = include_str!("fixtures/v30/manual.obi.json")
         .replace("https://archive.example.invalid", &origin);
     let saved = {
-        let document = Document::parse(&manual).unwrap();
-        let draft = &document;
-        let src = &source_support::source(draft.source("archive").unwrap().unwrap());
+        let original = Document::parse(&manual).unwrap().validate().unwrap();
+        let original = original.conformant().unwrap();
+        let entry = original.source("archive").unwrap();
         let count = Rc::new(Cell::new(0));
         let provider = OpenApi::new(resources()).unwrap().with_transport(transport(
             count.clone(),
@@ -631,50 +542,24 @@ async fn independent_manual_and_synthesized_reloaded_consumers_use_real_http() {
             "null",
             BodyState::Complete,
         ));
-        assert_eq!(
-            Inspector::new(&provider)
-                .inspect(src)
+        let generated =
+            sdk::pull_document(&provider, sdk::only_source(&manual, "archive"), "archive")
                 .await
-                .unwrap()
-                .targets
-                .len(),
-            2
-        );
-        let generated = synth(&provider, src).await.unwrap();
-        assert!(generated.coverage().strict_eligible());
-        assert!(!generated.coverage().fully_represented());
+                .ok()
+                .unwrap();
+        assert_eq!(generated.targets(), 2);
+        assert!(generated.complete());
+        assert!(!generated.lossless());
         assert_eq!(count.get(), 0);
-        let new = generated.document().as_document();
+        // The pull adds to the document and leaves its source entry exactly as it was.
+        let new = generated.document.source("archive").unwrap();
+        assert_eq!(new.value().text(), entry.value().text());
+        assert_eq!(new.kind(), KIND_30);
         assert_eq!(
-            new.source("archive")
-                .unwrap()
-                .unwrap()
-                .content()
-                .unwrap()
-                .text(),
-            src.content.as_ref().unwrap().text()
+            new.value().get("x-owner").unwrap().text(),
+            entry.value().get("x-owner").unwrap().text()
         );
-        assert_eq!(
-            new.source("archive")
-                .unwrap()
-                .unwrap()
-                .kind()
-                .unwrap()
-                .as_str()
-                .unwrap(),
-            KIND_30
-        );
-        assert_eq!(
-            new.source("archive")
-                .unwrap()
-                .unwrap()
-                .value()
-                .get("x-owner")
-                .unwrap()
-                .text(),
-            src.additional_fields["x-owner"].text()
-        );
-        generated.document().as_document().value().text().to_owned()
+        generated.text()
     };
     for text in [&manual, &saved] {
         let document = Document::parse(text).unwrap();
@@ -689,50 +574,45 @@ async fn independent_manual_and_synthesized_reloaded_consumers_use_real_http() {
                 }
             },
         );
-        let invoker = operation::Invoker::new(
-            document
-                .validate()
-                .unwrap()
-                .conformant()
-                .expect("conformant invocation document"),
-            provider,
-        )
-        .with_evaluator(
-            Arc::new(openbindings_json_schema_evaluator::DefaultEvaluator::new()),
-            openbindings::ResourceSet::default(),
-        );
+        let interface = draft
+            .clone()
+            .validate()
+            .unwrap()
+            .conformant()
+            .expect("conformant invocation document");
+        let invoker = sdk::operations(provider);
         for row in &exchanges {
             let method = row["method"].as_str().unwrap().to_ascii_lowercase();
-            let name = &draft
+            let name = interface
                 .bindings()
                 .unwrap()
-                .unwrap()
                 .into_iter()
-                .find(|b| b.content().unwrap().get("method").unwrap().as_str() == Some(&method))
+                .find(|b| b.data().unwrap().get("method").unwrap().as_str() == Some(&method))
                 .unwrap()
-                .operation()
-                .unwrap()
+                .operation_key()
                 .to_owned();
-            let mut job = invoker.invoke(operation::Request::operation(name));
-            let _ = job.write(json(row["input"].as_str().unwrap())).await;
-            job.close();
+            let request = OperationRequest::operation(interface.clone(), name);
+            let (values, outcome) =
+                sdk::operate(&invoker, request, &[row["input"].as_str().unwrap()]).await;
             if let Some(error) = row.get("error") {
-                let error_actual = job.next().await.unwrap().unwrap_err();
+                let error_actual = outcome.unwrap_err();
                 assert_eq!(error_actual.code(), error.as_str().unwrap());
                 assert!(error_actual.data().is_none());
-                assert!(job.next().await.is_none());
+                assert!(values.is_empty());
             } else {
-                if let Some(expected) = row["output"].as_str() {
-                    assert_eq!(job.next().await.unwrap().unwrap().text(), expected);
-                }
-                assert!(job.next().await.is_none());
-                assert!(job.outcome().unwrap().is_ok());
+                let expected: Vec<&str> = row["output"].as_str().into_iter().collect();
+                assert_eq!(values, expected);
+                assert!(outcome.is_ok());
             }
         }
     }
     wire.join().unwrap();
-    let draft = Document::parse(saved).unwrap();
-    let src = &source_support::source(draft.source("archive").unwrap().unwrap());
+    let draft = sdk::conformant(&saved);
+    let entry = draft.source("archive").unwrap();
+    let src = &Source {
+        kind: entry.kind().to_owned(),
+        data: entry.data().unwrap().text().to_owned(),
+    };
     let count = Rc::new(Cell::new(0));
     let missing = OpenApi::default().with_transport(transport(
         count.clone(),
@@ -741,7 +621,7 @@ async fn independent_manual_and_synthesized_reloaded_consumers_use_real_http() {
         "null",
         BodyState::Complete,
     ));
-    assert!(!synth(&missing, src).await.unwrap().coverage().exhaustive());
+    assert!(!synth(&missing, src).await.ok().unwrap().exhaustive());
     assert!(
         invoke(
             &missing,
@@ -842,17 +722,11 @@ async fn contexts_statuses_and_finite_boundaries_are_scoped_to_each_kind() {
             "ERR_EXECUTION_FAILED"
         );
         assert_eq!(count.get(), 2);
-        let bytes = src.content.as_ref().unwrap().bytes().len();
+        let bytes = src.data.len();
         for (limit, ok) in [(bytes, true), (bytes - 1, false)] {
             let mut options = Options::default();
             options.source_bytes = limit;
-            assert_eq!(
-                Inspector::new(OpenApi::new(options).unwrap())
-                    .inspect(&src)
-                    .await
-                    .is_ok(),
-                ok
-            );
+            assert_eq!(synth(OpenApi::new(options).unwrap(), &src).await.is_ok(), ok);
         }
         let mut options = Options::default();
         options.result_bytes = 1;
@@ -957,16 +831,9 @@ async fn get_request_body_uses_the_source_edition_semantics() {
                 }
             },
         );
-        let result = synth(&provider, &src).await.unwrap();
-        assert!(result.coverage().strict_eligible());
-        let draft = result.document().as_document();
-        let input = draft
-            .operations()
-            .unwrap()
-            .remove(0)
-            .input()
-            .unwrap()
-            .to_owned();
+        let result = synth(&provider, &src).await.ok().unwrap();
+        assert!(result.complete());
+        let input = result.document.operations().remove(0).input().unwrap().json();
         assert_eq!(
             input.get("properties").unwrap().get("body").is_some(),
             has_body

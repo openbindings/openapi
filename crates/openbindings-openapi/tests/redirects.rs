@@ -5,6 +5,8 @@
 //! followed, and that 3xx is the final response. More redirects than the limit, an
 //! unusable `Location`, incomplete header evidence and an opaque redirect complete
 //! unsuccessfully.
+#[path = "support/sdk.rs"]
+mod sdk;
 use dynamic_openapi_client::{
     Cancellation, Diagnostic, Header, Outcome,
     diagnostics::Code,
@@ -13,12 +15,13 @@ use dynamic_openapi_client::{
         TransportResult, UploadState,
     },
 };
-use openbindings::{JsonValue, Source};
-use openbindings_invocation::{BindingRequest, BindingValue, InvocationError, binding};
+use openbindings::JsonValue;
+use openbindings_invocation::{
+    BindingInvoker, BindingInvokerExt, CancellationToken, InvocationError, OutputEvent,
+};
 use openbindings_openapi::{
     KIND_30, KIND_31, OpenApi, Options, SECURITY_POINT_30, SECURITY_POINT_31,
 };
-use openbindings_source_inspection::CancellationToken;
 use serde_json_compat::{Value, json};
 use std::{
     cell::{Cell, RefCell},
@@ -37,7 +40,12 @@ const ORIGIN: &str = "https://api.example.test";
 const FAILED: &str = "ERR_EXECUTION_FAILED";
 const OK: &str = r#"{"ok":true}"#;
 
-fn source(kind: &str, version: &str) -> Source {
+/// A source of `kind`: its label and its data's JSON text.
+struct Source {
+    kind: &'static str,
+    data: String,
+}
+fn source(kind: &'static str, version: &str) -> Source {
     let ok = json!({"200": {"description": "ok"}});
     let body = json!({"content": {"application/json": {}}});
     let document = json!({
@@ -61,11 +69,8 @@ fn source(kind: &str, version: &str) -> Source {
         }
     });
     Source {
-        kind: kind.into(),
-        content: Some(
-            JsonValue::parse(json!({"document": document.to_string()}).to_string()).unwrap(),
-        ),
-        ..Default::default()
+        kind,
+        data: json!({"document": document.to_string()}).to_string(),
     }
 }
 
@@ -204,7 +209,7 @@ fn host(log: &Rc<Log>, replies: Vec<Reply>) -> Host {
 }
 
 /// Invoke one binding with one input value and return its output text, if any.
-async fn call<P: binding::BindingInvoker>(
+async fn call<P: BindingInvoker>(
     provider: &P,
     source: &Source,
     path: &str,
@@ -213,32 +218,12 @@ async fn call<P: binding::BindingInvoker>(
     context: Option<&Value>,
     control: &CancellationToken,
 ) -> Result<Option<String>, InvocationError> {
-    let binding = BindingValue {
-        content: Some(
-            JsonValue::parse(json!({"path": path, "method": method}).to_string()).unwrap(),
-        ),
-        ..Default::default()
-    };
-    let context = context.map(|c| JsonValue::parse(c.to_string()).unwrap());
-    let invoker = binding::Invoker::new(provider);
-    let mut job = invoker.invoke_with_control(
-        BindingRequest {
-            source,
-            binding: &binding,
-            context: context.as_ref(),
-        },
-        control,
-    );
-    let _ = job.write(JsonValue::parse(input).unwrap()).await;
-    job.close();
-    let mut output = None;
-    while let Some(value) = job.next().await {
-        let value = value?;
-        assert!(output.is_none(), "at most one value");
-        output = Some(value.text().to_owned());
-    }
-    job.outcome().expect("terminal")?;
-    Ok(output)
+    let binding = json!({"path": path, "method": method});
+    let request = sdk::request(source.kind, &source.data, &binding, context);
+    let (values, outcome) = sdk::drive_with(provider, request, &[input], control.clone()).await;
+    assert!(values.len() <= 1, "at most one value");
+    outcome?;
+    Ok(values.into_iter().next())
 }
 
 /// Run one invocation against scripted replies, returning its result and the log.
@@ -728,27 +713,32 @@ async fn dropping_the_invocation_cancels_a_pending_hop() {
                 }) as Pin<Box<dyn Future<Output = Outcome>>>
             },
         );
-        let binding = BindingValue {
-            content: Some(JsonValue::parse(r#"{"path":"/items","method":"get"}"#).unwrap()),
-            ..Default::default()
+        let binding = json!({"path": "/items", "method": "get"});
+        let request = sdk::request(src.kind, &src.data, &binding, None);
+        let (mut input, mut output) = provider
+            .invoke(request, CancellationToken::new())
+            .unwrap()
+            .split();
+        input.send(JsonValue::parse("{}").unwrap()).await.unwrap();
+        input.close();
+        // Input closure is reported, but no terminal arrives while the hop is pending.
+        let terminal = async {
+            loop {
+                match output.next().await {
+                    Some(OutputEvent::InputClosed) => continue,
+                    other => break other.is_some(),
+                }
+            }
         };
-        let invoker = binding::Invoker::new(&provider);
-        let mut job = invoker.invoke(BindingRequest {
-            source: &src,
-            binding: &binding,
-            context: None,
-        });
-        job.write(JsonValue::parse("{}").unwrap()).await.unwrap();
-        job.close();
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(30), job.next())
+            tokio::time::timeout(std::time::Duration::from_millis(30), terminal)
                 .await
                 .is_err(),
             "{version}"
         );
         assert_eq!(hops.get(), 2);
         assert!(!dropped.get());
-        drop(job);
+        drop(output);
         assert!(dropped.get(), "{version}: the pending hop is dropped");
         assert!(token.borrow().as_ref().unwrap().is_cancelled());
     }

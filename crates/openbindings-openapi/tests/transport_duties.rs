@@ -1,3 +1,5 @@
+#[path = "support/sdk.rs"]
+mod sdk;
 use dynamic_openapi_client::{
     Cancellation, Header,
     transport::{
@@ -5,8 +7,8 @@ use dynamic_openapi_client::{
         TransportResult, UploadState,
     },
 };
-use openbindings::{JsonValue, Source};
-use openbindings_invocation::{BindingRequest, BindingValue, InvocationError, binding};
+use openbindings::JsonValue;
+use openbindings_invocation::{BindingInvoker, BindingRequest, Context, InvocationError};
 use openbindings_openapi::{KIND_30, KIND_31, OpenApi, Options, SERVER_POINT_30, SERVER_POINT_31};
 use serde_json_compat::json;
 use std::{cell::Cell, rc::Rc, sync::Arc};
@@ -20,6 +22,11 @@ fn value(text: &str) -> JsonValue {
     JsonValue::parse(text).unwrap()
 }
 
+/// A source of `kind`: its label and its data's JSON text.
+struct Source {
+    kind: String,
+    data: String,
+}
 fn source(version: &str, kind: &str, servers: &[&str]) -> Source {
     let document = json!({
         "openapi": version,
@@ -32,10 +39,7 @@ fn source(version: &str, kind: &str, servers: &[&str]) -> Source {
     });
     Source {
         kind: kind.into(),
-        content: Some(value(
-            &json!({"document": document.to_string()}).to_string(),
-        )),
-        ..Default::default()
+        data: json!({"document": document.to_string()}).to_string(),
     }
 }
 
@@ -55,29 +59,21 @@ fn response(status: u16, headers: Vec<Header>) -> TransportResult {
     }
 }
 
-async fn call<P: binding::BindingInvoker>(
+async fn call<P: BindingInvoker>(
     provider: &P,
     source: &Source,
     input: &str,
     context: Option<&JsonValue>,
 ) -> Result<(), InvocationError> {
-    let binding = BindingValue {
-        content: Some(value(r#"{"path":"/request","method":"post"}"#)),
-        ..Default::default()
-    };
-    let invoker = binding::Invoker::new(provider);
-    let mut job = invoker.invoke(BindingRequest {
-        source,
-        binding: &binding,
-        context,
-    });
-    let _ = job.write(value(input)).await;
-    job.close();
-    if let Some(output) = job.next().await {
-        output?;
-        panic!("this profile produces no output");
+    let binding = r#"{"path":"/request","method":"post"}"#;
+    let document = sdk::document(&source.kind, Some(&source.data), Some(binding));
+    let mut request = BindingRequest::new(document, sdk::BINDING);
+    if let Some(context) = context {
+        request = request.with_context(Context::try_from(context.clone()).unwrap());
     }
-    job.outcome().expect("terminal")
+    let values = sdk::values(provider, request, &[input]).await?;
+    assert!(values.is_empty(), "this profile produces no output");
+    Ok(())
 }
 
 #[tokio::test]

@@ -1,5 +1,8 @@
-#[path = "support/source.rs"]
-mod source_support;
+//! How the adapter composes with the checked binding and operation invokers: closure
+//! and cardinality before effects, terminal outcomes, cancellation, and the operation
+//! layer's own selection and contracts.
+#[path = "support/sdk.rs"]
+mod sdk;
 use dynamic_openapi_client::{
     Cancellation, Header, Outcome,
     transport::{
@@ -7,16 +10,42 @@ use dynamic_openapi_client::{
         TransportResult, UploadState,
     },
 };
-use openbindings::{Document, JsonValue};
-use openbindings_invocation::{BindingRequest, BindingValue, InvocationError, binding, operation};
+use openbindings::{ConformantDocument, Document, Edit, JsonValue};
+use openbindings_invocation::{
+    BindingInvoker, BindingRequest, CancellationToken, InvocationError, InvocationOutput,
+    OperationRequest, OutputEvent,
+};
 use openbindings_openapi::{OpenApi, SERVER_POINT_31};
-use openbindings_source_inspection::CancellationToken;
+use serde_json_compat::Value;
 use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 fn json(t: &str) -> JsonValue {
     JsonValue::parse(t).unwrap()
 }
-fn document() -> Document {
-    Document::parse(include_str!("fixtures/parcels/parcels.obi.json")).unwrap()
+const PARCELS: &str = include_str!("fixtures/parcels/parcels.obi.json");
+fn document() -> ConformantDocument {
+    sdk::conformant(PARCELS)
+}
+/// The parcels document with one edit applied.
+fn edited(path: &[&str], value: JsonValue) -> ConformantDocument {
+    Document::parse(PARCELS)
+        .unwrap()
+        .edit(&[Edit::set(path, value)])
+        .unwrap()
+        .validate()
+        .unwrap()
+        .conformant()
+        .expect("conformant edited document")
+}
+/// The next terminal event, passing over the provider's input closure.
+async fn terminal<F: Future<Output = Result<(), InvocationError>>>(
+    output: &mut InvocationOutput<F>,
+) -> Option<OutputEvent> {
+    loop {
+        match output.next().await {
+            Some(OutputEvent::InputClosed) => continue,
+            other => return other,
+        }
+    }
 }
 fn outcome_input(status: u16, body: &str, state: BodyState) -> TransportResult {
     let mut response = ResponseInput::new(
@@ -59,71 +88,51 @@ fn host(
         })
     }
 }
-async fn invoke<P: binding::BindingInvoker>(
+async fn invoke<P: BindingInvoker>(
     provider: P,
-    input: Vec<JsonValue>,
-    context: Option<&JsonValue>,
-) -> Result<Vec<JsonValue>, InvocationError> {
-    let draft = document();
-    let source = &source_support::source(draft.source("authoredApi").unwrap().unwrap());
-    let binding =
-        BindingValue::from_json_ref(draft.binding("healthBinding").unwrap().unwrap().value())
-            .unwrap();
-    let facade = binding::Invoker::new(provider);
-    let mut job = facade.invoke(BindingRequest {
-        source,
-        binding: &binding,
-        context,
-    });
-    for value in input {
-        let _ = job.write(value).await;
+    input: &[&str],
+    context: Option<&Value>,
+) -> Result<Vec<String>, InvocationError> {
+    let mut request = BindingRequest::new(document(), "healthBinding");
+    if let Some(context) = context {
+        request = request.with_context(sdk::context(context));
     }
-    job.close();
-    let mut values = vec![];
-    while let Some(value) = job.next().await {
-        match value {
-            Ok(v) => values.push(v),
-            Err(error) => {
-                assert!(values.is_empty(), "error must precede every output");
-                return Err(error);
-            }
-        }
+    let (values, outcome) = sdk::drive(&provider, request, input).await;
+    if outcome.is_err() {
+        assert!(values.is_empty(), "error must precede every output");
     }
-    job.outcome().unwrap()?;
-    Ok(values)
+    outcome.map(|()| values)
 }
 #[tokio::test]
 async fn caller_close_and_cardinality_precede_effects() {
     let count = Rc::new(Cell::new(0));
     let provider =
         OpenApi::default().with_transport(host(count.clone(), 204, "", BodyState::Complete));
-    let invoker = operation::Invoker::new(
-        document()
-            .validate()
-            .unwrap()
-            .conformant()
-            .expect("conformant invocation document"),
-        &provider,
-    );
-    let mut job = invoker.invoke(operation::Request::operation("health"));
-    job.write(json("{}")).await.unwrap();
+    let invoker = sdk::operations(&provider);
+    let call = invoker
+        .invoke(
+            OperationRequest::operation(document(), "health"),
+            CancellationToken::new(),
+        )
+        .unwrap();
+    let (mut input, mut output) = call.split();
+    input.send(json("{}")).await.unwrap();
     assert!(
-        tokio::time::timeout(Duration::from_millis(5), job.next())
+        tokio::time::timeout(Duration::from_millis(5), terminal(&mut output))
             .await
             .is_err()
     );
     assert_eq!(count.get(), 0);
-    job.close();
-    assert!(job.next().await.is_none());
-    assert!(job.outcome().unwrap().is_ok());
+    input.close();
+    assert!(matches!(terminal(&mut output).await, Some(OutputEvent::Complete)));
     assert_eq!(count.get(), 1);
     // Input that closes without a value still makes the one request, carrying nothing.
-    assert!(invoke(&provider, vec![], None).await.unwrap().is_empty());
+    assert!(invoke(&provider, &[], None).await.unwrap().is_empty());
     assert_eq!(count.get(), 2);
     for inputs in [
-        vec![json("{}"), json("{}")],
-        vec![json("null")],
-        vec![json(r#"{"query":{"typo":"x"}}"#)],
+        &["{}", "{}"][..],
+        &["null"],
+        &[r#"{"query":{"typo":"x"}}"#],
     ] {
         assert_eq!(
             invoke(&provider, inputs, None).await.unwrap_err().code(),
@@ -148,6 +157,18 @@ async fn pending_input_wakes_on_write_close_refusal_and_cancellation() {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
     }
+    /// Poll until an event other than input closure, or pending.
+    fn event<S: Stream<Item = OutputEvent> + Unpin>(
+        output: &mut S,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<OutputEvent>> {
+        loop {
+            match Pin::new(&mut *output).poll_next(cx) {
+                Poll::Ready(Some(OutputEvent::InputClosed)) => continue,
+                other => return other,
+            }
+        }
+    }
 
     for first_value in [false, true] {
         for finish in ["close", "cancel", "drop", "second-value"] {
@@ -161,22 +182,24 @@ async fn pending_input_wakes_on_write_close_refusal_and_cancellation() {
                 "",
                 BodyState::Complete,
             ));
-            let invoker = operation::Invoker::new(
-                document().validate().unwrap().conformant().unwrap(),
-                provider,
-            );
-            let job = invoker.invoke(operation::Request::operation("health"));
-            let control = job.control();
-            let (mut input, mut output) = job.split();
+            let invoker = sdk::operations(provider);
+            let call = invoker
+                .invoke(
+                    OperationRequest::operation(document(), "health"),
+                    CancellationToken::new(),
+                )
+                .unwrap();
+            let control = call.control();
+            let (mut input, mut output) = call.split();
             let wakes = Arc::new(Wakes::default());
             let waker = Waker::from(wakes.clone());
             let mut cx = Context::from_waker(&waker);
-            assert!(Pin::new(&mut output).poll_next(&mut cx).is_pending());
+            assert!(event(&mut output, &mut cx).is_pending());
             if first_value {
                 wakes.0.store(0, Ordering::SeqCst);
-                input.write(json("{}")).await.unwrap();
+                input.send(json("{}")).await.unwrap();
                 assert!(wakes.0.load(Ordering::SeqCst) > 0);
-                assert!(Pin::new(&mut output).poll_next(&mut cx).is_pending());
+                assert!(event(&mut output, &mut cx).is_pending());
             }
             assert_eq!(count.get(), 0);
             assert!(!input.is_closed());
@@ -184,7 +207,7 @@ async fn pending_input_wakes_on_write_close_refusal_and_cancellation() {
             match finish {
                 "close" => input.close(),
                 "cancel" => control.cancel(),
-                "second-value" => input.write(json("{}")).await.unwrap(),
+                "second-value" => input.send(json("{}")).await.unwrap(),
                 "drop" => {
                     drop(output);
                     assert!(input.is_closed());
@@ -198,14 +221,14 @@ async fn pending_input_wakes_on_write_close_refusal_and_cancellation() {
                 _ => unreachable!(),
             }
             assert!(wakes.0.load(Ordering::SeqCst) > 0);
-            let result = Pin::new(&mut output).poll_next(&mut cx);
+            let result = event(&mut output, &mut cx);
             // Closing makes the request, from the value or from none.
             if finish == "close" {
-                assert!(matches!(result, Poll::Ready(None)));
+                assert!(matches!(result, Poll::Ready(Some(OutputEvent::Complete))));
                 assert!(control.outcome().unwrap().is_ok());
                 assert_eq!(count.get(), 1);
             } else {
-                let Poll::Ready(Some(Err(error))) = result else {
+                let Poll::Ready(Some(OutputEvent::Error(error))) = result else {
                     panic!("expected terminal error, got {result:?}");
                 };
                 assert_eq!(
@@ -217,11 +240,8 @@ async fn pending_input_wakes_on_write_close_refusal_and_cancellation() {
                     }
                 );
                 assert_eq!(count.get(), 0);
-                assert!(matches!(
-                    Pin::new(&mut output).poll_next(&mut cx),
-                    Poll::Ready(None)
-                ));
             }
+            assert!(matches!(event(&mut output, &mut cx), Poll::Ready(None)));
             assert!(input.is_closed());
         }
     }
@@ -256,7 +276,7 @@ async fn failed_or_incomplete_responses_never_emit_success() {
         let count = Rc::new(Cell::new(0));
         let provider = OpenApi::default().with_transport(host(count.clone(), status, body, state));
         assert_eq!(
-            invoke(provider, vec![json("{}")], None)
+            invoke(provider, &["{}"], None)
                 .await
                 .map(|values| values.len())
                 .map_err(|e| e.code().to_owned()),
@@ -285,34 +305,27 @@ async fn non_2xx_responses_complete_unsuccessfully_without_data() {
             body,
             BodyState::Complete,
         ));
-        let error = invoke(&provider, vec![json("{}")], None).await.unwrap_err();
+        let error = invoke(&provider, &["{}"], None).await.unwrap_err();
         assert_eq!(error.code(), "ERR_EXECUTION_FAILED", "{status}");
         assert!(error.data().is_none());
         assert!(error.context_required().is_none());
         assert!(!error.to_json().unwrap().text().contains("status"));
         assert_eq!(count.get(), 1);
         // `lookup` declares a JSON 404 body; the declaration changes nothing.
-        let invoker = operation::Invoker::new(
-            document()
-                .validate()
-                .unwrap()
-                .conformant()
-                .expect("conformant invocation document"),
-            &provider,
-        );
-        let mut job = invoker.invoke(operation::Request::operation("lookup"));
-        let _ = job.write(json(r#"{"path":{"parcelId":"missing"}}"#)).await;
-        job.close();
-        let error = job.next().await.unwrap().unwrap_err();
+        let invoker = sdk::operations(&provider);
+        let request = OperationRequest::operation(document(), "lookup");
+        let (values, outcome) =
+            sdk::operate(&invoker, request, &[r#"{"path":{"parcelId":"missing"}}"#]).await;
+        assert!(values.is_empty());
+        let error = outcome.unwrap_err();
         assert_eq!(error.code(), "ERR_EXECUTION_FAILED");
         assert!(error.data().is_none());
-        assert!(job.next().await.is_none());
         assert_eq!(count.get(), 2);
     }
 }
 #[tokio::test]
 async fn destination_context_is_membership_and_new_attempt() {
-    let doc = Document::parse(include_str!("fixtures/parcels/destinations.obi.json")).unwrap();
+    let doc = sdk::conformant(include_str!("fixtures/parcels/destinations.obi.json"));
     let count = Rc::new(Cell::new(0));
     let observed = Rc::new(std::cell::RefCell::new(Vec::new()));
     let host_observed = observed.clone();
@@ -335,50 +348,36 @@ async fn destination_context_is_membership_and_new_attempt() {
                     .await
             }
         });
-    let invoker = operation::Invoker::new(
-        doc.validate()
-            .unwrap()
-            .conformant()
-            .expect("conformant invocation document"),
-        provider,
-    );
+    let invoker = sdk::operations(provider);
+    let health = |context: &Value| {
+        OperationRequest::operation(doc.clone(), "health").with_context(sdk::context(context))
+    };
     for (context, code) in [
-        (json("{}"), "CONTEXT_REQUIRED"),
+        (serde_json_compat::json!({}), "CONTEXT_REQUIRED"),
         (
-            json(&format!(
-                r#"{{"configuration":{{"{SERVER_POINT_31}":17}}}}"#
-            )),
+            serde_json_compat::json!({"configuration": {SERVER_POINT_31: 17}}),
             "ERR_REFUSED",
         ),
         (
-            json(&format!(
-                r#"{{"configuration":{{"{SERVER_POINT_31}":"https://beta.example.invalid/api"}}}}"#
-            )),
+            serde_json_compat::json!({"configuration": {SERVER_POINT_31: "https://beta.example.invalid/api"}}),
             "ERR_REFUSED",
         ),
         (
-            json(&format!(
-                r#"{{"configuration":{{"{SERVER_POINT_31}":{{"url":"https://evil.invalid"}}}}}}"#
-            )),
+            serde_json_compat::json!({"configuration": {SERVER_POINT_31: {"url": "https://evil.invalid"}}}),
             "ERR_REFUSED",
         ),
     ] {
-        let mut job =
-            invoker.invoke(operation::Request::operation("health").with_context(&context));
-        job.write(json("{}")).await.unwrap();
-        job.close();
-        let err = job.next().await.unwrap().unwrap_err();
+        let (values, outcome) = sdk::operate(&invoker, health(&context), &["{}"]).await;
+        assert!(values.is_empty());
+        let err = outcome.unwrap_err();
         assert_eq!(err.code(), code);
         assert_eq!(err.context_required().is_some(), code == "CONTEXT_REQUIRED");
         assert_eq!(count.get(), 0);
     }
-    let context = json(&format!(
-        r#"{{"configuration":{{"{SERVER_POINT_31}":{{"url":"https://beta.example.invalid/api"}}}}}}"#
-    ));
-    let mut job = invoker.invoke(operation::Request::operation("health").with_context(&context));
-    job.write(json("{}")).await.unwrap();
-    job.close();
-    assert!(job.next().await.is_none());
+    let context = serde_json_compat::json!({"configuration": {SERVER_POINT_31: {"url": "https://beta.example.invalid/api"}}});
+    let (values, outcome) = sdk::operate(&invoker, health(&context), &["{}"]).await;
+    assert!(values.is_empty());
+    outcome.unwrap();
     assert_eq!(count.get(), 1);
     assert_eq!(
         observed.borrow()[0],
@@ -409,33 +408,31 @@ async fn pending_local_host_cancellation_and_drop_release_owners() {
                 }
             },
         );
-        let invoker = operation::Invoker::new(
-            document()
-                .validate()
-                .unwrap()
-                .conformant()
-                .expect("conformant invocation document"),
-            provider,
-        );
+        let invoker = sdk::operations(provider);
         let control = CancellationToken::new();
-        let mut job =
-            invoker.invoke_with_control(operation::Request::operation("health"), &control);
-        job.write(json("{}")).await.unwrap();
-        job.close();
+        let (mut input, mut output) = invoker
+            .invoke(
+                OperationRequest::operation(document(), "health"),
+                control.clone(),
+            )
+            .unwrap()
+            .split();
+        input.send(json("{}")).await.unwrap();
+        input.close();
         assert!(
-            tokio::time::timeout(Duration::from_millis(5), job.next())
+            tokio::time::timeout(Duration::from_millis(5), terminal(&mut output))
                 .await
                 .is_err()
         );
         assert_eq!(pending.get(), 1);
         if !abandon {
             control.cancel();
-            assert_eq!(
-                job.next().await.unwrap().unwrap_err().code(),
-                "ERR_CANCELLED"
-            );
+            let Some(OutputEvent::Error(error)) = terminal(&mut output).await else {
+                panic!("cancellation ends the attempt");
+            };
+            assert_eq!(error.code(), "ERR_CANCELLED");
         }
-        drop(job);
+        drop(output);
         assert_eq!(pending.get(), 0);
         assert!(tokens.borrow()[0].is_cancelled());
     }
@@ -443,43 +440,19 @@ async fn pending_local_host_cancellation_and_drop_release_owners() {
 
 #[tokio::test]
 async fn exact_integer_parameters_agree_with_the_operation_schema() {
-    use openbindings::{ResourceSet, Source};
-    use openbindings_interface_synthesis::{SynthesisRequest, SynthesisSource, Synthesizer};
-    use openbindings_json_schema_evaluator::DefaultEvaluator;
-    let source = Source {kind:openbindings_openapi::KIND_31.into(), content:Some(json(&serde_json_compat::json!({"document":r#"{"openapi":"3.1.2","info":{"title":"Numbers","version":"1"},"servers":[{"url":"https://numbers.invalid"}],"paths":{"/n":{"get":{"parameters":[{"name":"n","in":"query","schema":{"type":"integer"}}],"responses":{"204":{"description":"empty"}}}}}}"#}).to_string())),..Default::default()};
+    let data = serde_json_compat::json!({"document":r#"{"openapi":"3.1.2","info":{"title":"Numbers","version":"1"},"servers":[{"url":"https://numbers.invalid"}],"paths":{"/n":{"get":{"parameters":[{"name":"n","in":"query","schema":{"type":"integer"}}],"responses":{"204":{"description":"empty"}}}}}}"#}).to_string();
     let calls = Rc::new(Cell::new(0));
     let provider =
         OpenApi::default().with_transport(host(calls.clone(), 204, "", BodyState::Complete));
-    let inputs = [SynthesisSource {
-        name: None,
-        source: &source,
-    }];
-    let generated = Synthesizer::new(&provider)
-        .synthesize(&SynthesisRequest {
-            sources: &inputs,
-            ..Default::default()
-        })
+    let pulled = sdk::pull_new(&provider, openbindings_openapi::KIND_31, &data)
         .await
+        .ok()
         .unwrap();
-    let document = Document::parse(generated.as_document().value().text()).unwrap();
-    let draft = &document;
-    let binding = draft.bindings().unwrap().unwrap().remove(0);
-    let name = binding.key();
-    let value = BindingValue::from_json_ref(binding.value()).unwrap();
-    let direct = binding::Invoker::new(&provider);
-    let operations = operation::Invoker::new(
-        document
-            .clone()
-            .validate()
-            .unwrap()
-            .conformant()
-            .expect("conformant invocation document"),
-        &provider,
-    )
-    .with_evaluator(
-        Arc::new(DefaultEvaluator::default()),
-        ResourceSet::default(),
-    );
+    let document = pulled.document;
+    let binding = document.bindings().unwrap().remove(0);
+    let name = binding.operation_key().to_owned();
+    let key = binding.key().to_owned();
+    let operations = sdk::operations(&provider);
     for (token, accepted) in [
         ("10e-1", true),
         ("10.0e-1", true),
@@ -490,26 +463,14 @@ async fn exact_integer_parameters_agree_with_the_operation_schema() {
         ("100.1e-2", false),
         ("10.1e-1", false),
     ] {
-        let input = json(&format!(r#"{{"query":{{"n":{token}}}}}"#));
+        let input = format!(r#"{{"query":{{"n":{token}}}}}"#);
         let before = calls.get();
-        let mut call = direct.invoke(BindingRequest {
-            source: &source,
-            binding: &value,
-            context: None,
-        });
-        let _ = call.write(input.clone()).await;
-        call.close();
-        while call.next().await.is_some() {}
-        assert_eq!(call.outcome().unwrap().is_ok(), accepted, "binding {token}");
-        let mut call = operations.invoke(operation::Request::operation(name));
-        let _ = call.write(input).await;
-        call.close();
-        while call.next().await.is_some() {}
-        assert_eq!(
-            call.outcome().unwrap().is_ok(),
-            accepted,
-            "operation {token}"
-        );
+        let direct = BindingRequest::new(document.clone(), &key);
+        let (_, outcome) = sdk::drive(&provider, direct, &[&input]).await;
+        assert_eq!(outcome.is_ok(), accepted, "binding {token}");
+        let request = OperationRequest::operation(document.clone(), &name);
+        let (_, outcome) = sdk::operate(&operations, request, &[&input]).await;
+        assert_eq!(outcome.is_ok(), accepted, "operation {token}");
         assert_eq!(calls.get() - before, if accepted { 2 } else { 0 });
     }
 }
@@ -548,48 +509,34 @@ async fn incomplete_headers_and_pre_cancel_are_not_success() {
             },
         );
         assert_eq!(
-            invoke(provider, vec![json("{}")], None)
-                .await
-                .unwrap_err()
-                .code(),
+            invoke(provider, &["{}"], None).await.unwrap_err().code(),
             "ERR_EXECUTION_FAILED"
         );
     }
     let calls = Rc::new(Cell::new(0));
     let provider =
         OpenApi::default().with_transport(host(calls.clone(), 204, "", BodyState::Complete));
-    let facade = operation::Invoker::new(
-        document()
-            .validate()
-            .unwrap()
-            .conformant()
-            .expect("conformant invocation document"),
-        provider,
-    );
+    let facade = sdk::operations(provider);
     let control = CancellationToken::new();
     control.cancel();
-    let mut job = facade.invoke_with_control(operation::Request::operation("health"), &control);
-    let _ = job.write(json("{}")).await;
-    job.close();
-    while job.next().await.is_some() {}
-    assert_eq!(
-        job.outcome().unwrap().as_ref().unwrap_err().code(),
-        "ERR_CANCELLED"
-    );
+    let call = facade
+        .invoke(OperationRequest::operation(document(), "health"), control)
+        .unwrap();
+    let (_, outcome) = sdk::run(call, &["{}"]).await;
+    assert_eq!(outcome.unwrap_err().code(), "ERR_CANCELLED");
     assert_eq!(calls.get(), 0);
 }
 
-// An author contract whose reference identifies no schema refuses preparation,
-// naming the schema that holds the reference. Plain invocation prepares on the
-// first value, so an input refusal precedes the provider call and an output
-// refusal follows it; either way the value is withheld as unresolved.
+// An author contract whose reference the supplied resources cannot resolve establishes
+// no verdict, naming the schema that holds the reference. Plain invocation checks on the
+// first value, so an input refusal precedes the provider call and an output refusal
+// follows it; either way the value is withheld as unresolved. (A same-document reference
+// that identifies no schema makes no conformant document under core OBI-12.)
 #[tokio::test]
 async fn defective_author_references_withhold_values_and_preserve_unresolved_errors() {
-    use openbindings::{NoVerdictReason, ResourceSet, SchemaLocation, ValueOutcome};
-    use openbindings_json_schema_evaluator::DefaultEvaluator;
-    use operation::Direction;
-
-    for direction in [Direction::Input, Direction::Output] {
+    use openbindings::{NoVerdictReason, ValueOutcome};
+    use openbindings_invocation::operation::ValidationEvidence;
+    for direction in ["input", "output"] {
         let calls = Rc::new(Cell::new(0));
         let provider = OpenApi::default().with_transport(host(
             calls.clone(),
@@ -597,121 +544,62 @@ async fn defective_author_references_withhold_values_and_preserve_unresolved_err
             "null",
             BodyState::Complete,
         ));
-        let mut draft = document();
-        let schema = json(r##"{"$id":"https://contracts.invalid/root","$ref":"#missing"}"##);
-        match direction {
-            Direction::Input => draft.set_operation_input("create", &schema).unwrap(),
-            Direction::Output => draft.set_operation_output("create", &schema).unwrap(),
-        }
-        let facade = operation::Invoker::new(
-            draft
-                .validate()
-                .unwrap()
-                .conformant()
-                .expect("conformant invocation document"),
-            provider,
-        )
-        .with_evaluator(Arc::new(DefaultEvaluator::new()), ResourceSet::default());
-        let mut job = facade.invoke(operation::Request::operation("create"));
-        let _ = job.write(json("{}")).await;
-        job.close();
-        assert_eq!(
-            job.next().await.unwrap().unwrap_err().code(),
-            "ERR_SCHEMA_UNRESOLVED"
-        );
-        assert!(job.next().await.is_none());
-        assert_eq!(
-            job.outcome().unwrap().as_ref().unwrap_err().code(),
-            "ERR_SCHEMA_UNRESOLVED"
-        );
-        let failure = job.validation_failure().unwrap();
-        assert_eq!(failure.direction(), direction);
-        assert_eq!(failure.stage(), operation::ValidationStage::Preparation);
-        let ValueOutcome::NoVerdict { detail } = failure.outcome() else {
-            panic!("preparation refusal evidence lost");
+        let schema = json(r#"{"$ref":"https://contracts.invalid/missing"}"#);
+        let interface = edited(&["operations", "create", direction], schema);
+        let facade = sdk::operations(provider);
+        let call = facade
+            .invoke(
+                OperationRequest::operation(interface, "create"),
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let control = call.control();
+        let (values, outcome) = sdk::run(call, &["{}"]).await;
+        assert!(values.is_empty());
+        assert_eq!(outcome.unwrap_err().code(), "ERR_SCHEMA_UNRESOLVED");
+        let failure = control.validation_failure().unwrap();
+        assert_eq!(failure.direction().as_str(), direction);
+        // The evaluator prepares lazily and reports the reference it could not resolve
+        // at the slot that holds it, with no value verdict.
+        let ValidationEvidence::Evaluation(ValueOutcome::NoVerdict { detail }) = failure.evidence()
+        else {
+            panic!("unresolved-reference evidence lost");
         };
-        assert_eq!(detail.reason, NoVerdictReason::ConservativePreparation);
-        assert_eq!(detail.code, "anchor-missing");
+        assert_eq!(detail.reason, NoVerdictReason::ResourceUnavailable);
         assert_eq!(
-            detail.location,
-            Some(SchemaLocation::new(
-                None,
-                format!("/operations/create/{}", direction.as_str())
-                    .parse()
-                    .unwrap()
-            ))
+            detail.location.as_ref().map(|o| o.pointer.as_str().unwrap()),
+            Some(format!("/operations/create/{direction}/$ref").as_str())
         );
-        assert_eq!(calls.get(), usize::from(direction == Direction::Output));
+        assert_eq!(calls.get(), usize::from(direction == "output"));
     }
 }
 
 #[tokio::test]
 async fn generic_selection_and_author_contracts_remain_in_the_operation_layer() {
-    use openbindings_json_schema_evaluator::DefaultEvaluator;
     let calls = Rc::new(Cell::new(0));
     let provider =
         OpenApi::default().with_transport(host(calls.clone(), 200, "null", BodyState::Complete));
-    let mut draft = document();
-    let b = draft
-        .binding("healthBinding")
-        .unwrap()
-        .unwrap()
+    let health = document()
         .value()
+        .at("/bindings/healthBinding")
+        .unwrap()
         .to_owned();
-    draft.set("/bindings/other_health", &b).unwrap();
-    let facade = operation::Invoker::new(
-        draft
-            .validate()
-            .unwrap()
-            .conformant()
-            .expect("conformant invocation document"),
-        &provider,
-    );
-    let mut job = facade.invoke(operation::Request::operation("health"));
-    let _ = job.write(json("{}")).await;
-    job.close();
-    while job.next().await.is_some() {}
-    assert!(job.outcome().unwrap().is_err());
+    let interface = edited(&["bindings", "other_health"], health);
+    let facade = sdk::operations(&provider);
+    let request = OperationRequest::operation(interface.clone(), "health");
+    let (_, outcome) = sdk::operate(&facade, request, &["{}"]).await;
+    assert!(outcome.is_err());
     assert_eq!(calls.get(), 0);
-    let mut job = facade.invoke(operation::Request::binding("other_health"));
-    job.write(json("{}")).await.unwrap();
-    job.close();
-    while job.next().await.is_some() {}
-    assert!(job.outcome().unwrap().is_ok());
+    let request = OperationRequest::binding(interface, "other_health");
+    let (_, outcome) = sdk::operate(&facade, request, &["{}"]).await;
+    assert!(outcome.is_ok());
     assert_eq!(calls.get(), 1);
-    drop(job);
     for (side, expected_calls) in [("input", 1), ("output", 2)] {
-        let mut draft = document();
-        if side == "input" {
-            draft.set_operation_input("health", &json("false")).unwrap();
-        } else {
-            draft
-                .set_operation_output("health", &json("false"))
-                .unwrap();
-        }
-        let facade = operation::Invoker::new(
-            draft
-                .validate()
-                .unwrap()
-                .conformant()
-                .expect("conformant invocation document"),
-            &provider,
-        )
-        .with_evaluator(
-            Arc::new(DefaultEvaluator::new()),
-            openbindings::ResourceSet::default(),
-        );
-        let mut job = facade.invoke(operation::Request::operation("health"));
-        let _ = job.write(json("{}")).await;
-        job.close();
-        let mut successes = 0;
-        while let Some(value) = job.next().await {
-            if value.is_ok() {
-                successes += 1;
-            }
-        }
-        assert!(job.outcome().unwrap().is_err());
-        assert_eq!(successes, 0);
+        let interface = edited(&["operations", "health", side], json("false"));
+        let request = OperationRequest::operation(interface, "health");
+        let (values, outcome) = sdk::operate(&facade, request, &["{}"]).await;
+        assert!(outcome.is_err());
+        assert!(values.is_empty());
         assert_eq!(calls.get(), expected_calls);
     }
 }
@@ -721,24 +609,13 @@ async fn required_values_duplicates_media_and_body_budget_are_checked() {
     let count = Rc::new(Cell::new(0));
     let provider =
         OpenApi::default().with_transport(host(count.clone(), 204, "", BodyState::Complete));
-    let draft = document();
-    let source = &source_support::source(draft.source("authoredApi").unwrap().unwrap());
-    let facade = binding::Invoker::new(&provider);
     for (key, input) in [
         ("lookupBinding", "{}"),
         ("createBinding", r#"{"body":{"x":1,"x":2}}"#),
     ] {
-        let value =
-            BindingValue::from_json_ref(draft.binding(key).unwrap().unwrap().value()).unwrap();
-        let mut job = facade.invoke(BindingRequest {
-            source,
-            binding: &value,
-            context: None,
-        });
-        let _ = job.write(json(input)).await;
-        job.close();
-        while job.next().await.is_some() {}
-        assert!(job.outcome().unwrap().is_err());
+        let request = BindingRequest::new(document(), key);
+        let (_, outcome) = sdk::drive(&provider, request, &[input]).await;
+        assert!(outcome.is_err());
     }
     assert_eq!(count.get(), 0);
     for (limit, accepted) in [(4, true), (3, false)] {
@@ -750,19 +627,9 @@ async fn required_values_duplicates_media_and_body_budget_are_checked() {
             "",
             BodyState::Complete,
         ));
-        let facade = binding::Invoker::new(provider);
-        let value =
-            BindingValue::from_json_ref(draft.binding("createBinding").unwrap().unwrap().value())
-                .unwrap();
-        let mut job = facade.invoke(BindingRequest {
-            source,
-            binding: &value,
-            context: None,
-        });
-        let _ = job.write(json(r#"{"body":null}"#)).await;
-        job.close();
-        while job.next().await.is_some() {}
-        assert_eq!(job.outcome().unwrap().is_ok(), accepted);
+        let request = BindingRequest::new(document(), "createBinding");
+        let (_, outcome) = sdk::drive(&provider, request, &[r#"{"body":null}"#]).await;
+        assert_eq!(outcome.is_ok(), accepted);
     }
     assert_eq!(count.get(), 1);
     let provider = OpenApi::default().with_transport(
@@ -783,7 +650,7 @@ async fn required_values_duplicates_media_and_body_budget_are_checked() {
     );
     // Text media become a string, whatever the body looks like.
     assert_eq!(
-        invoke(provider, vec![json("{}")], None).await.unwrap()[0].text(),
+        invoke(provider, &["{}"], None).await.unwrap()[0],
         r#""null""#
     );
 }
@@ -791,41 +658,26 @@ async fn required_values_duplicates_media_and_body_budget_are_checked() {
 #[tokio::test]
 async fn required_body_and_parameter_count_refuse_before_host_entry() {
     let text = r#"{"openapi":"3.1.2","info":{"title":"Required","version":"1"},"servers":[{"url":"https://required.invalid"}],"paths":{"/x":{"post":{"parameters":[{"name":"a","in":"query","schema":{"type":"string"}},{"name":"b","in":"query","schema":{"type":"string"}}],"requestBody":{"required":true,"content":{"application/json":{}}},"responses":{"204":{"description":"empty"}}}}}}"#;
-    let source = openbindings::Source {
-        kind: openbindings_openapi::KIND_31.into(),
-        content: Some(json(
-            &serde_json_compat::json!({"document":text}).to_string(),
-        )),
-        ..Default::default()
-    };
-    let value = BindingValue {
-        content: Some(json(r#"{"path":"/x","method":"post"}"#)),
-        ..Default::default()
-    };
+    let data = serde_json_compat::json!({"document":text}).to_string();
+    let target = serde_json_compat::json!({"path":"/x","method":"post"});
     let calls = Rc::new(Cell::new(0));
     let mut options = openbindings_openapi::Options::default();
     options.limits.reference_steps = 1;
-    let facade = binding::Invoker::new(OpenApi::new(options).unwrap().with_transport(host(
+    let provider = OpenApi::new(options).unwrap().with_transport(host(
         calls.clone(),
         204,
         "",
         BodyState::Complete,
-    )));
+    ));
     for (input, accepted) in [
         ("{}", false),
         (r#"{"body":null,"query":{"a":"one"}}"#, true),
         (r#"{"body":null,"query":{"a":"one","b":"two"}}"#, false),
     ] {
         let before = calls.get();
-        let mut job = facade.invoke(BindingRequest {
-            source: &source,
-            binding: &value,
-            context: None,
-        });
-        let _ = job.write(json(input)).await;
-        job.close();
-        while job.next().await.is_some() {}
-        assert_eq!(job.outcome().unwrap().is_ok(), accepted);
+        let request = sdk::request(openbindings_openapi::KIND_31, &data, &target, None);
+        let (_, outcome) = sdk::drive(&provider, request, &[input]).await;
+        assert_eq!(outcome.is_ok(), accepted);
         assert_eq!(calls.get() - before, usize::from(accepted));
     }
 }
@@ -890,10 +742,7 @@ async fn cancellation_keeps_adapter_priority_over_the_client_execution_diagnosti
         },
     );
     assert_eq!(
-        invoke(provider, vec![json("{}")], None)
-            .await
-            .unwrap_err()
-            .code(),
+        invoke(provider, &["{}"], None).await.unwrap_err().code(),
         "ERR_CANCELLED"
     );
 }

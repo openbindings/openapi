@@ -12,7 +12,7 @@
   "sources": {
     "recordsApi": {
       "kind": "local.openapi-3.1.r2",
-      "content": {
+      "data": {
         "document": "{\n  \"openapi\": \"3.1.2\",\n  \"info\": {\n    \"title\": \"Records CRUD\",\n    \"version\": \"1\"\n  },\n  \"servers\": [\n    {\n      \"url\": \"https://crud.example.test\"\n    }\n  ],\n  \"paths\": {\n    \"/records\": {\n      \"get\": {\n        \"responses\": {\n          \"200\": {\n            \"description\": \"JSON\",\n            \"content\": {\n              \"application/json\": {\n                \"schema\": {\n                  \"type\": \"object\"\n                }\n              }\n            }\n          }\n        }\n      },\n      \"post\": {\n        \"requestBody\": {\n          \"required\": true,\n          \"content\": {\n            \"application/json\": {\n              \"schema\": {\n                \"type\": \"object\"\n              }\n            }\n          }\n        },\n        \"responses\": {\n          \"201\": {\n            \"description\": \"JSON\",\n            \"content\": {\n              \"application/json\": {\n                \"schema\": {\n                  \"type\": \"object\"\n                }\n              }\n            }\n          }\n        }\n      }\n    },\n    \"/records/{id}\": {\n      \"parameters\": [\n        {\n          \"name\": \"id\",\n          \"in\": \"path\",\n          \"required\": true,\n          \"schema\": {\n            \"type\": \"string\"\n          }\n        }\n      ],\n      \"get\": {\n        \"responses\": {\n          \"200\": {\n            \"description\": \"JSON\",\n            \"content\": {\n              \"application/json\": {\n                \"schema\": {\n                  \"type\": \"object\"\n                }\n              }\n            }\n          }\n        }\n      },\n      \"put\": {\n        \"requestBody\": {\n          \"required\": true,\n          \"content\": {\n            \"application/json\": {\n              \"schema\": {\n                \"type\": \"object\"\n              }\n            }\n          }\n        },\n        \"responses\": {\n          \"200\": {\n            \"description\": \"JSON\",\n            \"content\": {\n              \"application/json\": {\n                \"schema\": {\n                  \"type\": \"object\"\n                }\n              }\n            }\n          }\n        }\n      },\n      \"patch\": {\n        \"security\": [\n          {\n            \"Token\": []\n          }\n        ],\n        \"requestBody\": {\n          \"required\": true,\n          \"content\": {\n            \"application/json\": {\n              \"schema\": {\n                \"type\": \"object\"\n              }\n            }\n          }\n        },\n        \"responses\": {\n          \"202\": {\n            \"$ref\": \"#/components/responses/Accepted\"\n          }\n        }\n      },\n      \"delete\": {\n        \"responses\": {\n          \"204\": {\n            \"description\": \"Removed\"\n          }\n        }\n      }\n    }\n  },\n  \"components\": {\n    \"responses\": {\n      \"Accepted\": {\n        \"description\": \"Accepted without representation\"\n      }\n    },\n    \"securitySchemes\": {\n      \"Token\": {\n        \"type\": \"http\",\n        \"scheme\": \"bearer\"\n      }\n    }\n  }\n}\n"
       }
     }
@@ -21,7 +21,7 @@
     "listBinding": {
       "operation": "list",
       "source": "recordsApi",
-      "content": {
+      "data": {
         "path": "/records",
         "method": "get"
       }
@@ -29,7 +29,7 @@
     "createBinding": {
       "operation": "create",
       "source": "recordsApi",
-      "content": {
+      "data": {
         "path": "/records",
         "method": "post"
       }
@@ -37,7 +37,7 @@
     "readBinding": {
       "operation": "read",
       "source": "recordsApi",
-      "content": {
+      "data": {
         "path": "/records/{id}",
         "method": "get"
       }
@@ -45,7 +45,7 @@
     "replaceBinding": {
       "operation": "replace",
       "source": "recordsApi",
-      "content": {
+      "data": {
         "path": "/records/{id}",
         "method": "put"
       }
@@ -53,7 +53,7 @@
     "editBinding": {
       "operation": "edit",
       "source": "recordsApi",
-      "content": {
+      "data": {
         "path": "/records/{id}",
         "method": "patch"
       }
@@ -61,7 +61,7 @@
     "removeBinding": {
       "operation": "remove",
       "source": "recordsApi",
-      "content": {
+      "data": {
         "path": "/records/{id}",
         "method": "delete"
       }

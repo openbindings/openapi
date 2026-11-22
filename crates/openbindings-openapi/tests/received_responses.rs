@@ -3,6 +3,8 @@
 //! emits no value; otherwise its `Content-Type` decides the one value: JSON media the JSON
 //! value, text a string, anything else (or no `Content-Type`) a Base64 string. Codings
 //! that remain on the body fail, and nothing from a header reaches the value.
+#[path = "support/sdk.rs"]
+mod sdk;
 use dynamic_openapi_client::{
     Cancellation, Header,
     transport::{
@@ -10,11 +12,6 @@ use dynamic_openapi_client::{
         TransportResult, UploadState,
     },
 };
-use openbindings::{JsonValue, Source};
-use openbindings_interface_synthesis::{
-    CoverageStatus, SynthesisRequest, SynthesisSource, Synthesizer,
-};
-use openbindings_invocation::{BindingRequest, BindingValue, binding};
 use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
 use serde_json_compat::json;
 use std::{cell::RefCell, rc::Rc, sync::Arc};
@@ -22,7 +19,12 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 const KINDS: [(&str, &str); 2] = [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")];
 const FAILED: &str = "ERR_EXECUTION_FAILED";
 
-fn source(kind: &str, version: &str) -> Source {
+/// A source of `kind`: its label and its data's JSON text.
+struct Source {
+    kind: &'static str,
+    data: String,
+}
+fn source(kind: &'static str, version: &str) -> Source {
     let document = json!({
         "openapi": version,
         "info": {"title": "Received responses", "version": "1"},
@@ -41,11 +43,8 @@ fn source(kind: &str, version: &str) -> Source {
         }
     });
     Source {
-        kind: kind.into(),
-        content: Some(
-            JsonValue::parse(json!({"document": document.to_string()}).to_string()).unwrap(),
-        ),
-        ..Default::default()
+        kind,
+        data: json!({"document": document.to_string()}).to_string(),
     }
 }
 
@@ -134,34 +133,20 @@ async fn respond(
                     .await
             }
         });
-    let binding = BindingValue {
-        content: Some(
-            JsonValue::parse(json!({"path": path, "method": "get"}).to_string()).unwrap(),
-        ),
-        ..Default::default()
-    };
-    let invoker = binding::Invoker::new(provider);
-    let mut job = invoker.invoke(BindingRequest {
-        source: src,
-        binding: &binding,
-        context: None,
-    });
-    let _ = job.write(JsonValue::parse("{}").unwrap()).await;
-    job.close();
-    let mut values = Vec::new();
-    while let Some(value) = job.next().await {
-        match value {
-            Ok(value) => values.push(value.text().to_owned()),
-            Err(error) => {
-                assert!(values.is_empty(), "an error precedes every value");
-                return Err(error.code().to_owned());
-            }
+    let request = sdk::request(
+        src.kind,
+        &src.data,
+        &json!({"path": path, "method": "get"}),
+        None,
+    );
+    let (values, outcome) = sdk::drive(&provider, request, &["{}"]).await;
+    match outcome {
+        Ok(()) => Ok(values),
+        Err(error) => {
+            assert!(values.is_empty(), "an error precedes every value");
+            Err(error.code().to_owned())
         }
     }
-    job.outcome()
-        .expect("terminal")
-        .map(|()| values)
-        .map_err(|e| e.code().to_owned())
 }
 
 /// Check each reply at `path` under both kinds: `Some(text)` is the one exact value, an
@@ -572,29 +557,10 @@ async fn every_2xx_succeeds_declared_or_not() {
         )],
     )
     .await;
-    let synthesized = Synthesizer::new(OpenApi::default())
-        .synthesize_with_coverage(&SynthesisRequest {
-            sources: &[SynthesisSource {
-                name: None,
-                source: &source(KIND_31, "3.1.2"),
-            }],
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    let entries = synthesized.coverage().entries();
-    assert!(
-        entries
-            .iter()
-            .all(|e| e.status != CoverageStatus::ImplementationUnsupported)
-    );
-    assert_eq!(
-        entries
-            .iter()
-            .filter(|e| e.status == CoverageStatus::Represented)
-            .count(),
-        5
-    );
+    let src = source(KIND_31, "3.1.2");
+    let pulled = sdk::pulled(&OpenApi::default(), src.kind, &src.data).await;
+    assert!(sdk::omissions(&pulled).is_empty());
+    assert_eq!(sdk::added(&pulled).len(), 5);
 }
 
 #[tokio::test]
