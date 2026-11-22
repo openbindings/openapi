@@ -59,13 +59,16 @@ impl<T> OpenApi<T> {
             .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "missing-source"))?;
         let prepared = self.prepare(source.kind(), source.data().as_ref(), control)?;
         let mut pull = Pull::new(interface, request.source(), &prepared, control);
-        let bound = pull.account_existing()?;
+        let existing = pull.existing();
+        let bound: BTreeSet<usize> = existing.iter().filter_map(|(_, b)| b.target()).collect();
         for (index, unit) in prepared.units.iter().enumerate() {
             check(control)?;
             if !bound.contains(&index) {
                 pull.offer(unit)?;
             }
         }
+        // Existing entries are judged once every added binding is accounted for.
+        pull.report_existing(&existing)?;
         pull.finish(self.options.result_bytes)
     }
 }
@@ -93,6 +96,15 @@ enum Bound<'p> {
     /// Exactly the target form for this operation.
     Target(usize, &'p analysis::Unit),
 }
+impl Bound<'_> {
+    /// The enumerated target the binding binds, if any.
+    fn target(&self) -> Option<usize> {
+        match self {
+            Self::Unrecognized | Self::Absent => None,
+            Self::Adapted(index) | Self::Undefined(index) | Self::Target(index, _) => Some(*index),
+        }
+    }
+}
 
 struct Pull<'a> {
     interface: &'a ConformantDocument,
@@ -101,7 +113,12 @@ struct Pull<'a> {
     control: &'a dyn WorkControl,
     /// The original document, for comparing its schemas under the reference rule.
     original: ComparisonContext,
-    /// Operation slots the report accounts for, as same-document reference spellings.
+    /// Operation slots the report accounts for, as same-document reference spellings: the
+    /// input and output of each operation that a recognized existing binding or an added
+    /// binding realizes, reused operations included. Offered schemas carry no references,
+    /// and a comparison keeps a reference as a leaf only when the same spelling sits at the
+    /// same place on both sides, so no accounted slot changes a comparison made here; the
+    /// set growing as offers are decided cannot make one decision depend on another.
     accounted: BTreeSet<String>,
     /// Each enumerated target's index by its binding data's path and lowercase method, so
     /// matching existing bindings stays linear in the bindings.
@@ -135,27 +152,41 @@ impl<'a> Pull<'a> {
         }
     }
 
-    /// Report every binding of the pulled source, and return the targets they bind.
-    fn account_existing(&mut self) -> Result<BTreeSet<usize>, Error> {
+    /// Every binding of the pulled source with what it binds, accounting for the operations
+    /// of those that name an enumerated target.
+    fn existing(&mut self) -> Vec<(openbindings::Binding, Bound<'a>)> {
         let bindings: Vec<_> = self
             .interface
             .bindings()
             .into_iter()
             .flatten()
             .filter(|b| b.source_key() == self.source)
+            .map(|b| {
+                let bound = self.bound(&b);
+                (b, bound)
+            })
             .collect();
-        // The slots of every operation a recognized binding realizes are accounted for.
-        for binding in &bindings {
-            if !matches!(self.bound(binding), Bound::Unrecognized | Bound::Absent) {
-                let key = pointer_token(binding.operation_key());
-                self.accounted.insert(format!("#/operations/{key}/input"));
-                self.accounted.insert(format!("#/operations/{key}/output"));
+        for (binding, bound) in &bindings {
+            if bound.target().is_some() {
+                self.account(binding.operation_key());
             }
         }
-        let mut bound = BTreeSet::new();
-        for binding in &bindings {
+        bindings
+    }
+    /// Account for the input and output of the operation under `key`.
+    fn account(&mut self, key: &str) {
+        let key = pointer_token(key);
+        self.accounted.insert(format!("#/operations/{key}/input"));
+        self.accounted.insert(format!("#/operations/{key}/output"));
+    }
+    /// Report every binding of the pulled source.
+    fn report_existing(
+        &mut self,
+        bindings: &[(openbindings::Binding, Bound<'a>)],
+    ) -> Result<(), Error> {
+        for (binding, bound) in bindings {
             check(self.control)?;
-            let mut entry = match self.bound(binding) {
+            let mut entry = match bound {
                 Bound::Unrecognized => unmatched(
                     "binding-data-unrecognized",
                     "The binding's data is not a target of this kind.",
@@ -164,29 +195,20 @@ impl<'a> Pull<'a> {
                     "target-absent",
                     "The source has no operation at the binding's path and method.",
                 )?,
-                Bound::Adapted(index) => {
-                    bound.insert(index);
-                    unassessed(
-                        "adaptation-unimplemented",
-                        "The binding carries value adaptation, which this implementation does not evaluate.",
-                    )?
-                }
-                Bound::Undefined(index) => {
-                    bound.insert(index);
-                    unassessed(
-                        "undefined-member",
-                        "The binding's data has members the kinds do not define, which this implementation does not accept.",
-                    )?
-                }
-                Bound::Target(index, unit) => {
-                    bound.insert(index);
-                    self.judge(&binding.operation(), unit)?
-                }
+                Bound::Adapted(_) => unassessed(
+                    "adaptation-unimplemented",
+                    "The binding carries value adaptation, which this implementation does not evaluate.",
+                )?,
+                Bound::Undefined(_) => unassessed(
+                    "undefined-member",
+                    "The binding's data has members the kinds do not define, which this implementation does not accept.",
+                )?,
+                Bound::Target(_, unit) => self.judge(&binding.operation(), unit)?,
             };
             entry.insert("binding", text(binding.key())?);
             self.existing.push(object(entry)?);
         }
-        Ok(bound)
+        Ok(())
     }
 
     fn bound(&self, binding: &openbindings::Binding) -> Bound<'a> {
@@ -314,6 +336,7 @@ impl<'a> Pull<'a> {
                 }
             },
         };
+        self.account(&realized);
         let binding = object(BTreeMap::from([
             ("operation", text(&realized)?),
             ("source", text(self.source)?),
