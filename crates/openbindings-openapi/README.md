@@ -768,12 +768,13 @@ oversized portable error becomes `ERR_EXECUTION_FAILED`, with zero host entries 
 path, under its existing behavior. No truncated challenge is offered as a usable subset.
 These are implementation policies, not requirements imposed on generic interfaces.
 
-Basic, OAuth/OIDC schemes, mTLS, query/cookie keys, nonempty bearer/key security requirement arrays,
-and statically unusable credential-header combinations remain unsupported. Any
-unsupported effective alternative excludes that operation as a whole in this profile.
-This includes case-insensitive collisions, invalid HTTP field names, header names an API
-key cannot use ([fields the kinds set](#fields-the-kinds-set)), and keys using
-Content-Type on an operation with a body. Other supported operations survive.
+Basic, OAuth/OIDC schemes, mTLS, query/cookie keys and nonempty bearer/key security
+requirement arrays remain unsupported, and an effective alternative using one excludes
+that operation as a whole in this profile. A defect a kind rule names disables only its
+alternative: two credentials in one header (compared ignoring case), an API key whose
+name is not an HTTP field name, or one at a header name an API key cannot use
+([fields the kinds set](#fields-the-kinds-set)). An operation whose every alternative has
+such a defect is not offered. Other supported operations survive.
 Missing runtime credentials are not schema loss or a reason to exclude an otherwise
 supported operation; a pull reports no runtime prerequisites, which the call's
 challenge describes.
