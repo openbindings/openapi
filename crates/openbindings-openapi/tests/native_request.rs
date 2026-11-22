@@ -260,9 +260,11 @@ async fn values_outside_the_native_request_are_refused_before_any_request() {
             // Compound values are outside this implementation's profile.
             r#"{"path":{"id":"a"},"query":{"q":["x"]},"body":{}}"#,
             r#"{"path":{"id":"a"},"query":{"q":{"x":1}},"body":{}}"#,
-            // Null parameter values and duplicate names stay refused.
+            // An undefined value for a path parameter, which is required, cannot be sent.
             r#"{"path":{"id":null},"query":{"q":"x"},"body":{}}"#,
-            r#"{"path":{"id":"a"},"query":{"q":"x","limit":null},"body":{}}"#,
+            r#"{"path":{"id":[]},"query":{"q":"x"},"body":{}}"#,
+            r#"{"path":{"id":{}},"query":{"q":"x"},"body":{}}"#,
+            // Duplicate names stay refused.
             r#"{"path":{"id":"a"},"query":{"q":"x","q":"y"},"body":{}}"#,
             r#"{"path":{"id":"a"},"path":{"id":"a"},"query":{"q":"x"},"body":{}}"#,
             r#"{"path":{"id":"a"},"query":{"q":"x"},"body":{"n":1,"n":2}}"#,
@@ -278,6 +280,35 @@ async fn values_outside_the_native_request_are_refused_before_any_request() {
             );
         }
         assert_eq!(seen.borrow().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn an_undefined_optional_parameter_contributes_nothing() {
+    // `null`, `[]` and `{}` are undefined values (RFC 6570 section 2.3): no query pair. The
+    // empty string is not undefined and is sent as written.
+    for (kind, version) in EDITIONS {
+        let src = source(kind, version);
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        for (limit, target) in [
+            ("null", "https://requests.example.test/items/a?q=x"),
+            ("[]", "https://requests.example.test/items/a?q=x"),
+            ("{}", "https://requests.example.test/items/a?q=x"),
+            (r#""""#, "https://requests.example.test/items/a?limit=&q=x"),
+        ] {
+            let input = format!(
+                r#"{{"path":{{"id":"a"}},"query":{{"q":"x","limit":{limit}}},"body":{{}}}}"#
+            );
+            call(&provider, &src, "/items/{id}", "put", &input)
+                .await
+                .unwrap();
+            assert_eq!(
+                seen.borrow().last().unwrap().target,
+                target,
+                "{version} {limit}"
+            );
+        }
     }
 }
 

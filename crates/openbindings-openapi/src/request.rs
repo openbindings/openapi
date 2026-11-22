@@ -167,11 +167,12 @@ pub(crate) fn usable(map: JsonRef<'_>, profile: &Profile) -> bool {
 }
 
 /// Give the native request's parameters to the builder, after the checks that need no
-/// context: each names a parameter the target declares in its location; each value is a
-/// string, number or boolean (null and compound values are outside this implementation's
+/// context: each names a parameter the target declares in its location; a null value, an
+/// empty array and an empty object are undefined and contribute nothing; any other value is
+/// a string, number or boolean (other arrays and objects are outside this implementation's
 /// profile, which the kinds allow); a path value that would be an empty segment cannot be
-/// sent; every required parameter is present; and a body is present exactly where the
-/// target declares one and requires it, or allows it.
+/// sent; every required parameter is present and defined; and a body is present exactly
+/// where the target declares one and requires it, or allows it.
 pub(crate) fn parameters(
     native: &Native<'_>,
     profile: &Profile,
@@ -183,6 +184,9 @@ pub(crate) fn parameters(
     if native.parameters.len() > limits.reference_steps {
         return Err(refused());
     }
+    // The parameters that contribute something: a null value, an empty array and an empty
+    // object are undefined (RFC 6570 section 2.3) and contribute nothing.
+    let mut defined = Vec::with_capacity(native.parameters.len());
     for (location, name, value) in &native.parameters {
         if control.is_cancelled() {
             return Err(InvocationError::cancelled());
@@ -190,6 +194,10 @@ pub(crate) fn parameters(
         if !profile.declares(location, name) {
             return Err(refused());
         }
+        if undefined(*value) {
+            continue;
+        }
+        defined.push((*location, *name));
         let text = match value.kind() {
             JsonKind::String if *location == "path" && value.as_str() == Some("") => {
                 return Err(refused());
@@ -213,12 +221,10 @@ pub(crate) fn parameters(
         };
         input = input.parameter_exact(location, name, &value);
     }
+    // An absent or undefined required parameter, every path parameter included, cannot be
+    // sent.
     for (location, name) in profile.required() {
-        if !native
-            .parameters
-            .iter()
-            .any(|(l, n, _)| *l == location && *n == name)
-        {
+        if !defined.iter().any(|(l, n)| *l == location && *n == name) {
             return Err(refused());
         }
     }
@@ -226,6 +232,16 @@ pub(crate) fn parameters(
         (Some(_), None) => Err(refused()),
         (None, Some(_)) if profile.body_required => Err(refused()),
         _ => Ok(input),
+    }
+}
+
+/// Whether a parameter value is undefined in RFC 6570's sense: `null`, `[]` or `{}`.
+fn undefined(value: JsonRef<'_>) -> bool {
+    match value.kind() {
+        JsonKind::Null => true,
+        JsonKind::Array => value.elements().is_some_and(|mut e| e.next().is_none()),
+        JsonKind::Object => value.members().is_some_and(|mut m| m.next().is_none()),
+        _ => false,
     }
 }
 
