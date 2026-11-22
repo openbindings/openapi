@@ -1,0 +1,456 @@
+//! Source pull: what one source of either kind offers, as additions and a report against
+//! the original document.
+//!
+//! Each operation this implementation can represent is offered as an operation and a
+//! binding whose key is the operation's generated key (see [`crate::naming`]). The
+//! offered operation carries the Operation Object's documentation and the native request
+//! as its input schema; no output schema is projected. Existing bindings of the source
+//! are matched to targets by their `{path, method}` data, never by position.
+use crate::{Error, ErrorKind, OpenApi, analysis, check};
+use openbindings::{ConformantDocument, JsonValue, WorkControl};
+use openbindings_schema_comparison::{
+    ComparisonContext, ComparisonLimits, ReferenceContext, SchemaInput,
+    identical_with_references_and_control,
+};
+use openbindings_source_pull::{
+    CancellationToken, PullFailure, PullRequest, PullResult, SourcePuller,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::{Ready, ready},
+};
+
+const PROFILE_UNSUPPORTED: &str = "This implementation cannot faithfully represent the declared operation profile; the target is not declared invalid or excluded by a kind rule";
+const KEY_UNRESOLVED: &str = "No generated operation key is unique for this target; the target is not declared invalid or excluded by a kind rule";
+const KEY_OCCUPIED: &str = "The document already has a binding under this target's generated key.";
+const COMPARISON: &str = "The operation's schemas could not be compared with what the source offers.";
+const CONFLICT: &str = "The document already identifies an operation by this key, with other schemas.";
+const LOSSY: &str = "The input schema describes the native request; source value constraints and response schemas are not fully projected";
+const INVENTORY: &str = "The supplied resources and implemented interaction profile do not establish every source unit; no empty/full inventory claim is made";
+
+impl<T> SourcePuller for OpenApi<T> {
+    type Error = Error;
+    type Pull<'a>
+        = Ready<Result<PullResult, PullFailure<Error>>>
+    where
+        Self: 'a;
+    fn handle_pull_source(
+        &self,
+        request: PullRequest,
+        control: CancellationToken,
+    ) -> Self::Pull<'_> {
+        ready(self.pull(&request, &control).map_err(|error| {
+            if error.kind() == ErrorKind::Cancelled {
+                PullFailure::Cancelled
+            } else {
+                PullFailure::Operational(error)
+            }
+        }))
+    }
+}
+
+impl<T> OpenApi<T> {
+    fn pull(&self, request: &PullRequest, control: &dyn WorkControl) -> Result<PullResult, Error> {
+        let interface = request.interface();
+        let source = interface
+            .source(request.source())
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "missing-source"))?;
+        let prepared = self.prepare(source.kind(), source.data().as_ref(), control)?;
+        let mut pull = Pull::new(interface, request.source(), &prepared, control);
+        let bound = pull.account_existing()?;
+        for (index, unit) in prepared.units.iter().enumerate() {
+            check(control)?;
+            if !bound.contains(&index) {
+                pull.offer(unit)?;
+            }
+        }
+        pull.finish(self.options.result_bytes)
+    }
+}
+
+/// How an offered schema slot compares with an existing one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    Same,
+    Different,
+    /// The slots differ only behind references the report does not account for, or the
+    /// comparison could not finish.
+    Unassessed,
+}
+
+/// What one existing binding of the pulled source binds.
+enum Bound<'p> {
+    /// Its data is not this kind's target form.
+    Unrecognized,
+    /// A target form naming no operation the source enumerates.
+    Absent,
+    /// A target with value adaptation members this implementation does not evaluate.
+    Adapted(usize),
+    /// Exactly the target form for this operation.
+    Target(usize, &'p analysis::Unit),
+}
+
+struct Pull<'a> {
+    interface: &'a ConformantDocument,
+    source: &'a str,
+    prepared: &'a analysis::Prepared,
+    control: &'a dyn WorkControl,
+    /// The original document, for comparing its schemas under the reference rule.
+    original: ComparisonContext,
+    /// Operation slots the report accounts for, as same-document reference spellings.
+    accounted: BTreeSet<String>,
+    operations: BTreeMap<String, JsonValue>,
+    bindings: BTreeMap<String, JsonValue>,
+    added: Vec<JsonValue>,
+    existing: Vec<JsonValue>,
+    omitted: Vec<JsonValue>,
+}
+impl<'a> Pull<'a> {
+    fn new(
+        interface: &'a ConformantDocument,
+        source: &'a str,
+        prepared: &'a analysis::Prepared,
+        control: &'a dyn WorkControl,
+    ) -> Self {
+        Self {
+            interface,
+            source,
+            prepared,
+            control,
+            original: ComparisonContext::new(interface.document().value().clone()),
+            accounted: BTreeSet::new(),
+            operations: BTreeMap::new(),
+            bindings: BTreeMap::new(),
+            added: Vec::new(),
+            existing: Vec::new(),
+            omitted: Vec::new(),
+        }
+    }
+
+    /// Report every binding of the pulled source, and return the targets they bind.
+    fn account_existing(&mut self) -> Result<BTreeSet<usize>, Error> {
+        let bindings: Vec<_> = self
+            .interface
+            .bindings()
+            .into_iter()
+            .flatten()
+            .filter(|b| b.source_key() == self.source)
+            .collect();
+        // The slots of every operation a recognized binding realizes are accounted for.
+        for binding in &bindings {
+            if !matches!(self.bound(binding), Bound::Unrecognized | Bound::Absent) {
+                let key = pointer_token(binding.operation_key());
+                self.accounted.insert(format!("#/operations/{key}/input"));
+                self.accounted.insert(format!("#/operations/{key}/output"));
+            }
+        }
+        let mut bound = BTreeSet::new();
+        for binding in &bindings {
+            check(self.control)?;
+            let mut entry = match self.bound(binding) {
+                Bound::Unrecognized => unmatched(
+                    "binding-data-unrecognized",
+                    "The binding's data is not a target of this kind.",
+                )?,
+                Bound::Absent => unmatched(
+                    "target-absent",
+                    "The source has no operation at the binding's path and method.",
+                )?,
+                Bound::Adapted(index) => {
+                    bound.insert(index);
+                    unassessed(
+                        "adaptation-unimplemented",
+                        "The binding carries value adaptation, which this implementation does not evaluate.",
+                    )?
+                }
+                Bound::Target(index, unit) => {
+                    bound.insert(index);
+                    self.judge(&binding.operation(), unit)?
+                }
+            };
+            entry.insert("binding", text(binding.key())?);
+            self.existing.push(object(entry)?);
+        }
+        Ok(bound)
+    }
+
+    fn bound(&self, binding: &openbindings::Binding) -> Bound<'a> {
+        let Some(data) = binding.data() else {
+            return Bound::Unrecognized;
+        };
+        let target = |name| data.get(name).and_then(|v| v.as_str());
+        let (Some(path), Some(method)) = (target("path"), target("method")) else {
+            return Bound::Unrecognized;
+        };
+        if analysis::object(data.view(), &["path", "method", "input", "output", "failure"]).is_err()
+        {
+            return Bound::Unrecognized;
+        }
+        match self.prepared.unit(path, method) {
+            None => Bound::Absent,
+            Some((index, unit)) if analysis::object(data.view(), &["path", "method"]).is_ok() => {
+                Bound::Target(index, unit)
+            }
+            Some((index, _)) => Bound::Adapted(index),
+        }
+    }
+
+    /// Compare an existing operation a target's binding realizes with what the source
+    /// offers for that target.
+    fn judge(
+        &self,
+        operation: &openbindings::Operation,
+        unit: &analysis::Unit,
+    ) -> Result<BTreeMap<&'static str, JsonValue>, Error> {
+        let profile = match &unit.profile {
+            Ok(profile) => profile,
+            Err(reason) => return unassessed(reason, PROFILE_UNSUPPORTED),
+        };
+        // No output schema is projected, so an author's output cannot be judged.
+        if operation.output().is_some() {
+            return unassessed(
+                "output-not-projected",
+                "The operation declares an output schema; this implementation projects none, so it cannot judge it.",
+            );
+        }
+        match self.input(operation, &profile.input_schema) {
+            Slot::Same => Ok(BTreeMap::from([("status", text("current")?)])),
+            Slot::Unassessed => unassessed("comparison-unavailable", COMPARISON),
+            // A projection that leaves out source constraints cannot judge an author's
+            // input that differs from it.
+            Slot::Different if profile.input_loss => unassessed(
+                "schema-contract-not-projected",
+                "The operation's input differs from the native request this implementation projects, which does not carry every source constraint.",
+            ),
+            Slot::Different => {
+                let proposal = object(BTreeMap::from([("input", profile.input_schema.clone())]))?;
+                Ok(BTreeMap::from([
+                    ("status", text("stale")?),
+                    ("change", text("dangerous")?),
+                    ("proposal", proposal),
+                    (
+                        "message",
+                        text("The operation's input differs from the native request the source now describes.")?,
+                    ),
+                ]))
+            }
+        }
+    }
+
+    /// How the existing operation's input compares with the offered native request.
+    fn input(&self, operation: &openbindings::Operation, offered: &JsonValue) -> Slot {
+        let offered = SchemaInput::new(offered.clone(), offered.clone());
+        let existing = operation.input().map(|schema| self.original.schema(schema.json()));
+        self.slot(Some(&offered), existing.as_ref())
+    }
+    fn slot(&self, offered: Option<&SchemaInput>, existing: Option<&SchemaInput>) -> Slot {
+        let limits = ComparisonLimits::default();
+        let accounted = |context: ReferenceContext<'_>| {
+            context.base().is_none() && self.accounted.contains(context.spelling())
+        };
+        let compare = |accounted: &dyn Fn(ReferenceContext<'_>) -> bool| {
+            identical_with_references_and_control(offered, existing, accounted, &limits, self.control)
+        };
+        match (compare(&accounted), compare(&|_| true)) {
+            (Ok(true), _) => Slot::Same,
+            (Ok(false), Ok(false)) => Slot::Different,
+            _ => Slot::Unassessed,
+        }
+    }
+
+    /// Offer one target no existing binding of the source binds.
+    fn offer(&mut self, unit: &analysis::Unit) -> Result<(), Error> {
+        let (profile, key) = match (&unit.profile, &unit.key) {
+            (Err(reason), key) => {
+                return self.omit(key.as_deref(), reason, PROFILE_UNSUPPORTED, unit);
+            }
+            (Ok(_), None) => {
+                return self.omit(None, "operation-key-unresolved", KEY_UNRESOLVED, unit);
+            }
+            (Ok(profile), Some(key)) => (profile, key.as_str()),
+        };
+        if self.interface.binding(key).is_some() {
+            return self.omit(Some(key), "binding-key-occupied", KEY_OCCUPIED, unit);
+        }
+        let (realized, reused) = match self.interface.resolve_operation(key) {
+            None => {
+                let operation = unit.metadata.operation(profile)?;
+                self.operations.insert(key.to_owned(), operation);
+                (key.to_owned(), false)
+            }
+            Some(existing) => match self.reuse(&existing, &profile.input_schema) {
+                Slot::Same => (existing.key().to_owned(), true),
+                Slot::Different => return self.conflict(key, &existing, &profile.input_schema),
+                Slot::Unassessed => {
+                    return self.omit(Some(key), "comparison-unavailable", COMPARISON, unit);
+                }
+            },
+        };
+        let binding = object(BTreeMap::from([
+            ("operation", text(&realized)?),
+            ("source", text(self.source)?),
+            ("data", unit.binding.clone()),
+        ]))?;
+        self.bindings.insert(key.to_owned(), binding);
+        let mut entry = BTreeMap::from([("binding", text(key)?), ("operation", text(&realized)?)]);
+        if reused {
+            entry.insert("reused", JsonValue::boolean(true));
+        }
+        if profile.schema_loss() {
+            let loss = crate::json(&serde_json_compat::json!({
+                "reasonCode": crate::qualified("schema-contract-not-projected"),
+                "message": LOSSY
+            }))?;
+            entry.insert("lossy", array(vec![loss])?);
+        }
+        self.added.push(object(entry)?);
+        Ok(())
+    }
+    /// Whether the offered operation, with the native request as input and no output,
+    /// equals the existing one it would realize.
+    fn reuse(&self, existing: &openbindings::Operation, input: &JsonValue) -> Slot {
+        let offered = SchemaInput::new(input.clone(), input.clone());
+        let existing_input = existing.input().map(|s| self.original.schema(s.json()));
+        let existing_output = existing.output().map(|s| self.original.schema(s.json()));
+        match (
+            self.slot(Some(&offered), existing_input.as_ref()),
+            self.slot(None, existing_output.as_ref()),
+        ) {
+            (Slot::Same, Slot::Same) => Slot::Same,
+            (Slot::Unassessed, _) | (_, Slot::Unassessed) => Slot::Unassessed,
+            _ => Slot::Different,
+        }
+    }
+    fn conflict(
+        &mut self,
+        key: &str,
+        existing: &openbindings::Operation,
+        input: &JsonValue,
+    ) -> Result<(), Error> {
+        let entry = BTreeMap::from([
+            ("status", text("conflict")?),
+            ("reasonCode", text(&crate::qualified("operation-conflict"))?),
+            ("message", text(CONFLICT)?),
+            ("item", text(&format!("operations/{key}"))?),
+            ("existing", text(&format!("operations/{}", existing.key()))?),
+            ("offered", object(BTreeMap::from([("input", input.clone())]))?),
+        ]);
+        self.omitted.push(object(entry)?);
+        Ok(())
+    }
+    /// An implementation-unsupported omission of one target.
+    fn omit(
+        &mut self,
+        key: Option<&str>,
+        reason: &str,
+        message: &str,
+        unit: &analysis::Unit,
+    ) -> Result<(), Error> {
+        let mut entry = BTreeMap::from([
+            ("status", text("implementation-unsupported")?),
+            ("reasonCode", text(&crate::qualified(reason))?),
+            ("message", text(message)?),
+            (
+                "details",
+                object(BTreeMap::from([("target", text(&unit.source_ref)?)]))?,
+            ),
+        ]);
+        if let Some(key) = key {
+            entry.insert("item", text(&format!("operations/{key}"))?);
+            if let Some(existing) = self.interface.resolve_operation(key) {
+                entry.insert("existing", text(&format!("operations/{}", existing.key()))?);
+            }
+        }
+        self.omitted.push(object(entry)?);
+        Ok(())
+    }
+
+    fn finish(self, limit: usize) -> Result<PullResult, Error> {
+        let mut additions = BTreeMap::new();
+        if !self.operations.is_empty() {
+            additions.insert("operations", map(&self.operations)?);
+        }
+        if !self.bindings.is_empty() {
+            additions.insert("bindings", map(&self.bindings)?);
+        }
+        let additions = object(additions)?;
+        if additions.bytes().len() > limit {
+            return Err(Error::new(ErrorKind::Limit, "pull-result-limit"));
+        }
+        let exhaustive = self.prepared.complete();
+        let mut report = BTreeMap::from([
+            ("exhaustive", JsonValue::boolean(exhaustive)),
+            ("added", array(self.added)?),
+            ("existing", array(self.existing)?),
+            ("omitted", array(self.omitted)?),
+        ]);
+        if !exhaustive {
+            report.insert("limitation", limitation(self.prepared)?);
+        }
+        let result = object(BTreeMap::from([
+            ("additions", additions),
+            ("report", object(report)?),
+        ]))?;
+        PullResult::from_json(result).map_err(|_| Error::new(ErrorKind::Limit, "result-limit"))
+    }
+}
+
+/// Why the report is not exhaustive, naming the resources that would establish more.
+fn limitation(prepared: &analysis::Prepared) -> Result<JsonValue, Error> {
+    let resources: Vec<_> = prepared
+        .document
+        .graph_issues()
+        .filter_map(|d| {
+            d.resource_need()
+                .and_then(|r| r.requested_uri())
+                .map(str::to_owned)
+        })
+        .collect();
+    crate::json(&serde_json_compat::json!({
+        "code": crate::qualified("inventory-incomplete"),
+        "message": INVENTORY,
+        "details": {"inventory": {"requiredResources": resources}}
+    }))
+}
+fn unmatched(
+    reason: &str,
+    message: &str,
+) -> Result<BTreeMap<&'static str, JsonValue>, Error> {
+    labelled("unmatched", reason, message)
+}
+fn unassessed(
+    reason: &str,
+    message: &str,
+) -> Result<BTreeMap<&'static str, JsonValue>, Error> {
+    labelled("unassessed", reason, message)
+}
+fn labelled(
+    status: &str,
+    reason: &str,
+    message: &str,
+) -> Result<BTreeMap<&'static str, JsonValue>, Error> {
+    Ok(BTreeMap::from([
+        ("status", text(status)?),
+        ("reasonCode", text(&crate::qualified(reason))?),
+        ("message", text(message)?),
+    ]))
+}
+/// A key as one JSON Pointer reference token.
+fn pointer_token(key: &str) -> String {
+    key.replace('~', "~0").replace('/', "~1")
+}
+fn limit<E>(_: E) -> Error {
+    Error::new(ErrorKind::Limit, "result-limit")
+}
+fn text(value: &str) -> Result<JsonValue, Error> {
+    JsonValue::string(value).map_err(limit)
+}
+fn object(fields: BTreeMap<&str, JsonValue>) -> Result<JsonValue, Error> {
+    JsonValue::from_serializable(&fields).map_err(limit)
+}
+fn map(entries: &BTreeMap<String, JsonValue>) -> Result<JsonValue, Error> {
+    JsonValue::from_serializable(entries).map_err(limit)
+}
+fn array(values: Vec<JsonValue>) -> Result<JsonValue, Error> {
+    JsonValue::from_serializable(&values).map_err(limit)
+}

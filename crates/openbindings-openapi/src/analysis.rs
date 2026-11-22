@@ -8,17 +8,14 @@ use dynamic_openapi_client::{
     source::SourceFormat,
 };
 use openbindings::{JsonKind, JsonRef, JsonValue, WorkControl};
-use openbindings_source_inspection::{
-    BindableTarget, BindingValue, InspectionLimitation, SourceInspection,
-};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 
 pub(crate) struct Prepared {
     pub kind: Kind,
-    pub content: JsonValue,
+    pub data: JsonValue,
     pub document: Document,
     pub units: Vec<Unit>,
     pub exhaustive: bool,
@@ -29,7 +26,9 @@ pub(crate) struct Prepared {
 }
 pub(crate) struct Unit {
     pub operation: Operation,
+    /// The JSON Pointer of the Operation Object in the entry document.
     pub source_ref: String,
+    /// The binding data that targets this operation: `{path, method}`.
     pub binding: JsonValue,
     pub profile: Result<Profile, &'static str>,
     /// Generated operation and binding key. `None` only for a suffixed key that
@@ -66,7 +65,7 @@ impl Metadata {
         let mut tags = Vec::new();
         let listed = operation.get("tags");
         if let Some(elements) = listed.as_ref().and_then(Value::elements) {
-            let mut seen = HashSet::new();
+            let mut seen = BTreeSet::new();
             for tag in elements {
                 if let Some(tag) = tag.as_str()
                     && !seen.contains(tag)
@@ -88,15 +87,26 @@ impl Metadata {
             |n, tag| n.saturating_add(tag.len()).saturating_add(32),
         )
     }
-    /// Operation framing shared by inspection and synthesis.
-    pub fn framing(&self, profile: &Profile) -> openbindings::Operation {
-        openbindings::Operation {
-            description: self.description.clone(),
-            deprecated: self.deprecated,
-            tags: self.tags.clone(),
-            input: Some(profile.input_schema.clone()),
-            ..Default::default()
+    /// The operation a pull offers for this target: its documentation and the native
+    /// request as its input schema. No output schema is projected.
+    pub fn operation(&self, profile: &Profile) -> Result<JsonValue, Error> {
+        let limit = || Error::new(ErrorKind::Limit, "result-limit");
+        let text = |value: &str| JsonValue::string(value).map_err(|_| limit());
+        let mut fields = BTreeMap::new();
+        if let Some(description) = &self.description {
+            fields.insert("description", text(description)?);
         }
+        if self.deprecated == Some(true) {
+            fields.insert("deprecated", JsonValue::boolean(true));
+        }
+        if let Some(tags) = &self.tags {
+            fields.insert(
+                "tags",
+                JsonValue::from_serializable(tags).map_err(|_| limit())?,
+            );
+        }
+        fields.insert("input", profile.input_schema.clone());
+        JsonValue::from_serializable(&fields).map_err(|_| limit())
     }
 }
 pub(crate) struct Profile {
@@ -107,10 +117,17 @@ pub(crate) struct Profile {
     /// The declared request body's media, when the operation has a request body.
     pub body: Option<crate::media::RequestMedia>,
     pub input_schema: JsonValue,
-    pub schema_loss: bool,
+    /// Whether the input schema leaves out source value constraints.
+    pub input_loss: bool,
+    /// Whether the responses declare schemas or headers that no output carries.
+    pub output_loss: bool,
     pub security: Vec<crate::security::Alternative>,
 }
 impl Profile {
+    /// Whether any source schema contract is left out of the projection.
+    pub fn schema_loss(&self) -> bool {
+        self.input_loss || self.output_loss
+    }
     /// What the operation retains of its own; its shared servers are charged with their list.
     fn retained_bytes(&self) -> usize {
         let media = self
@@ -133,41 +150,36 @@ impl Profile {
     }
 }
 impl Prepared {
-    pub fn inspection(&self) -> SourceInspection {
-        let targets = self
-            .units
+    /// The target a binding names by its exact Paths key and lowercase method.
+    pub fn unit(&self, path: &str, method: &str) -> Option<(usize, &Unit)> {
+        if method.bytes().any(|b| b.is_ascii_uppercase()) {
+            return None;
+        }
+        self.units.iter().enumerate().find(|(_, u)| {
+            u.operation.path() == path && u.operation.method().as_str().eq_ignore_ascii_case(method)
+        })
+    }
+    /// Whether the source's whole inventory was read and represented as targets.
+    pub fn complete(&self) -> bool {
+        self.exhaustive && !self.extra_interactions
+    }
+    /// Each target's pointer, key and input schema, for comparing two analyses.
+    #[cfg(test)]
+    pub fn summary(&self) -> Vec<(String, Option<String>, Result<String, &'static str>)> {
+        self.units
             .iter()
             .map(|u| {
-                let mut target = BindableTarget::new(
-                    u.source_ref.clone(),
-                    BindingValue {
-                        content: Some(u.binding.clone()),
-                        ..Default::default()
-                    },
-                );
-                target.operation_key = u.key.clone();
-                target.operation = u.profile.as_ref().ok().map(|p| u.metadata.framing(p));
-                target
+                let profile = u.profile.as_ref().map(|p| p.input_schema.text().to_owned());
+                (u.source_ref.clone(), u.key.clone(), profile.map_err(|e| *e))
             })
-            .collect();
-        if self.exhaustive && !self.extra_interactions {
-            SourceInspection::complete(targets)
-        } else {
-            SourceInspection::partial(
-                targets,
-                InspectionLimitation::new(
-                    "openbindings.openapi.inventory-incomplete",
-                    "Supplied resources or this implementation do not establish every interaction; omitted interactions are not declared invalid",
-                ),
-            )
-        }
+            .collect()
     }
 }
 pub(crate) fn object(value: JsonRef<'_>, allowed: &[&str]) -> Result<(), Error> {
     let members = value
         .members()
         .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "expected-object"))?;
-    let mut names = HashSet::new();
+    let mut names = BTreeSet::new();
     for member in members {
         let name = member
             .name
@@ -194,14 +206,14 @@ fn document_text(document: JsonRef<'_>) -> Result<&str, Error> {
 }
 pub(crate) fn prepare(
     kind: Kind,
-    content: &JsonValue,
+    data: &JsonValue,
     options: &Options,
     control: &dyn WorkControl,
 ) -> Result<Prepared, Error> {
-    object(content.view(), &["document", "location"])?;
+    object(data.view(), &["document", "location"])?;
     // The kinds say `location` is an absolute URI: a scheme and no fragment (RFC 3986
-    // section 4.3). Anything else is invalid content, not merely unsupported.
-    let location = content
+    // section 4.3). Anything else is invalid source data, not merely unsupported.
+    let location = data
         .get("location")
         .map(|v| {
             v.as_str()
@@ -212,7 +224,7 @@ pub(crate) fn prepare(
                 .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "location-invalid"))
         })
         .transpose()?;
-    let text = match content.get("document") {
+    let text = match data.get("document") {
         Some(document) => document_text(document)?,
         // The adapter never fetches: without `document`, nothing is analyzed.
         None if location.is_some() => {
@@ -266,7 +278,7 @@ pub(crate) fn prepare(
         .is_some_and(|v| v.members().is_none_or(|mut m| m.next().is_some()));
     let mut remaining = options.result_bytes;
     let mut servers = crate::server::Lists::default();
-    let mut seen = HashSet::new();
+    let mut seen = BTreeSet::new();
     let mut units = Vec::new();
     // Naming inputs per unit: lowercase method and the raw `operationId` value.
     let mut names = Vec::new();
@@ -382,7 +394,7 @@ pub(crate) fn prepare(
     }
     Ok(Prepared {
         kind,
-        content: content.clone(),
+        data: data.clone(),
         document,
         units,
         exhaustive,
@@ -435,7 +447,7 @@ fn profile(
         .security
         .iter()
         .map(|a| {
-            let mut headers = HashSet::new();
+            let mut headers = BTreeSet::new();
             a.requirements
                 .iter()
                 .map(|r| {
@@ -491,7 +503,8 @@ fn profile(
             ("query", Default::default()),
         ]);
     let mut required = BTreeMap::<&str, Vec<String>>::new();
-    let mut schema_loss = false;
+    let mut input_loss = false;
+    let mut output_loss = false;
     let mut parameters: BTreeMap<&'static str, BTreeMap<String, String>> = BTreeMap::new();
     for param in d.parameters.iter() {
         let location = match param.location() {
@@ -559,7 +572,7 @@ fn profile(
                 .or_default()
                 .push(param.name().into());
         }
-        schema_loss |= schema
+        input_loss |= schema
             .members()
             .is_none_or(|mut m| m.any(|(k, _)| k != "type"));
     }
@@ -567,7 +580,7 @@ fn profile(
         .request_body
         .as_ref()
         .map(|body| {
-            schema_loss |= body.media.iter().any(|m| m.schema.is_some());
+            input_loss |= body.media.iter().any(|m| m.schema.is_some());
             crate::media::RequestMedia::declared(body)
         })
         .transpose()?;
@@ -575,7 +588,7 @@ fn profile(
     // inform coverage; none makes the operation unsupported.
     for response in &d.responses {
         let declared = &response.declaration.target;
-        schema_loss |= if response.status.starts_with('2') || response.status == "default" {
+        output_loss |= if response.status.starts_with('2') || response.status == "default" {
             // Headers never become values, and no output schema is projected.
             declared
                 .get("headers")
@@ -610,6 +623,7 @@ fn profile(
         servers,
         parameters,
         input_schema,
-        schema_loss,
+        input_loss,
+        output_loss,
     })
 }

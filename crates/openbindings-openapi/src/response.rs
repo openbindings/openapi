@@ -13,7 +13,7 @@ use dynamic_openapi_client::{
 };
 use openbindings::{JsonKind, JsonLimits, JsonMember, JsonRef, JsonValue};
 use openbindings_invocation::InvocationError;
-use std::{borrow::Cow, collections::HashSet};
+use std::{borrow::Cow, collections::BTreeSet};
 
 const BYTE_ORDER_MARK: &[u8] = b"\xEF\xBB\xBF";
 
@@ -292,7 +292,7 @@ fn last_occurrences(value: &JsonValue, limits: JsonLimits) -> Option<JsonValue> 
             out.push(b'{');
             steps.push(Step::Text(b"}"));
             let members: Vec<JsonMember<'_>> = value.members()?.collect();
-            let mut seen = HashSet::with_capacity(members.len());
+            let mut seen = BTreeSet::new();
             // From the last member back: each name's first sighting is its last occurrence.
             let mut kept = Vec::with_capacity(members.len());
             for member in members.iter().rev() {

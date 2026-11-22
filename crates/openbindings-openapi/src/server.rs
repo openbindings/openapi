@@ -16,7 +16,7 @@ use openbindings::{JsonKind, JsonRef, WorkControl};
 use openbindings_invocation::InvocationError;
 use std::{
     borrow::Cow,
-    collections::{HashMap, hash_map::Entry},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     sync::Arc,
 };
 
@@ -27,7 +27,7 @@ pub(crate) struct Server {
     /// The declaration's position in the effective list, as the client elects it.
     index: usize,
     /// The declared variables by name.
-    variables: HashMap<String, Variable>,
+    variables: BTreeMap<String, Variable>,
     /// The base a relative URL resolves against: the location of the document declaring
     /// it, shared by every server of its list.
     base: Option<Arc<str>>,
@@ -90,7 +90,7 @@ pub(crate) type Analyzed = Result<Arc<[Server]>, &'static str>;
 #[derive(Default)]
 pub(crate) struct Lists {
     /// Each analyzed list by the [`identity`] of the value that identifies it.
-    analyzed: HashMap<(usize, usize), Analyzed>,
+    analyzed: BTreeMap<(usize, usize), Analyzed>,
     /// The entry document's own `servers` member, looked up once.
     document_servers: Option<Option<Value>>,
     /// Server declarations examined, the unit server analysis is linear in.
@@ -165,7 +165,7 @@ impl Lists {
         // The first declaration of each URL, and whether every later declaration of that
         // URL repeats its variables exactly. Later ones are dropped.
         let mut consistent: Vec<Option<bool>> = vec![None; described.len()];
-        let mut first = HashMap::with_capacity(described.len());
+        let mut first = BTreeMap::new();
         for (index, description) in described.iter().enumerate() {
             check(control)?;
             #[cfg(test)]
@@ -251,7 +251,7 @@ fn declare(
     let mut server = Server {
         url,
         index,
-        variables: HashMap::new(),
+        variables: BTreeMap::new(),
         base: None,
         origin: None,
         usable: false,
@@ -281,7 +281,7 @@ fn declare(
 /// variable the template uses is marked used; an undeclared one makes the URL unusable.
 fn with_defaults<'u>(
     url: &'u str,
-    declared: &mut HashMap<String, Variable>,
+    declared: &mut BTreeMap<String, Variable>,
 ) -> Option<(Cow<'u, str>, bool)> {
     if !url.contains(['{', '}']) {
         return Some((Cow::Borrowed(url), false));
@@ -304,14 +304,14 @@ fn with_defaults<'u>(
 fn declared_variables(
     variables: Option<&Value>,
     control: &dyn WorkControl,
-) -> Result<Option<HashMap<String, Variable>>, Error> {
+) -> Result<Option<BTreeMap<String, Variable>>, Error> {
     let Some(variables) = variables else {
-        return Ok(Some(HashMap::new()));
+        return Ok(Some(BTreeMap::new()));
     };
     let Some(members) = variables.members() else {
         return Ok(None);
     };
-    let mut declared = HashMap::with_capacity(members.len());
+    let mut declared = BTreeMap::new();
     for (name, declaration) in members {
         check(control)?;
         let Some(variable) = variable(&declaration) else {
@@ -421,7 +421,7 @@ pub(crate) fn choose<'s, 'c>(
     let variables = point.and_then(|p| p.get("variables"));
     if let Some(values) = variables {
         let members = values.members().ok_or_else(refused)?;
-        let mut names = std::collections::HashSet::new();
+        let mut names = BTreeSet::new();
         for member in members {
             let name = member.name.as_str().ok_or_else(refused)?;
             if member.value.kind() != JsonKind::String || !names.insert(name) {

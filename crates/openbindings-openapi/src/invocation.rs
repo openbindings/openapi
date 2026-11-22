@@ -1,4 +1,4 @@
-use crate::{Kind, OpenApi, analysis, json, redirect, response};
+use crate::{Kind, OpenApi, analysis, challenge, redirect, response, sealed::Slot};
 use dynamic_openapi_client::{
     Cancellation, Outcome, ParameterLocation, RequestBuilder, exact::Value, inspect::Method,
     transport::PreparedRequest,
@@ -6,13 +6,12 @@ use dynamic_openapi_client::{
 use futures_core::Stream;
 use openbindings::{JsonKind, JsonRef, JsonValue, WorkControl};
 use openbindings_invocation::{
-    BindingRequest, CancellationToken, ContextChallenge, InvocationError, ProviderInput,
-    ProviderIo, ProviderOutput,
-    binding::{BindingInvoker, SupportedKind},
+    BindingInvoker, BindingRequest, CancellationToken, ContextChallenge, InvocationError,
+    InvocationSupport, ProviderInput, ProviderIo, ProviderOutput,
 };
 use std::{
     borrow::Cow,
-    future::Future,
+    future::{Future, Ready, ready},
     pin::Pin,
     task::{Context, Poll},
 };
@@ -88,7 +87,7 @@ where
 
 type Emit = Pin<Box<dyn Future<Output = Result<(), InvocationError>> + Send>>;
 fn emit(mut output: ProviderOutput, value: JsonValue) -> Emit {
-    Box::pin(async move { output.emit(value).await })
+    Box::pin(async move { output.send(value).await })
 }
 
 /// Provider job preserving conditional Send: a local host stays local; a Sync
@@ -96,7 +95,7 @@ fn emit(mut output: ProviderOutput, value: JsonValue) -> Emit {
 /// Dropping it cancels its client token and drops pending host work.
 pub struct InvocationFuture<'a, T: Transport> {
     provider: &'a OpenApi<T>,
-    request: BindingRequest<'a>,
+    request: BindingRequest,
     input: Option<ProviderInput>,
     value: Option<JsonValue>,
     output: Option<ProviderOutput>,
@@ -159,7 +158,7 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                 let value = this.value.take();
                 let prepared = match prepare_request(
                     this.provider,
-                    this.request,
+                    &this.request,
                     value.as_ref(),
                     &this.work,
                     &this.cancellation,
@@ -223,29 +222,20 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
     }
 }
 impl<T: Transport> BindingInvoker for OpenApi<T> {
-    type Invocation<'a>
+    type Invoke<'a>
         = InvocationFuture<'a, T>
     where
         Self: 'a;
-    fn supports_kind(&self, kind: &str) -> bool {
-        Kind::from_label(kind).is_some()
-    }
-    fn supported_kinds(&self) -> Vec<SupportedKind> {
-        Kind::ALL
-            .into_iter()
-            .map(|kind| {
-                SupportedKind::new(kind.label()).with_description(
-                    "Private kind, not a published standard; no implicit retry or resource acquisition",
-                )
-            })
-            .collect()
-    }
-    fn invoke<'a>(
+    type Preflight<'a>
+        = Ready<Result<Option<ContextChallenge>, InvocationError>>
+    where
+        Self: 'a;
+    fn handle_invoke<'a>(
         &'a self,
-        request: BindingRequest<'a>,
+        request: BindingRequest,
         io: ProviderIo,
         work: CancellationToken,
-    ) -> Self::Invocation<'a> {
+    ) -> Self::Invoke<'a> {
         let (input, output) = io.split();
         InvocationFuture {
             provider: self,
@@ -263,45 +253,63 @@ impl<T: Transport> BindingInvoker for OpenApi<T> {
             done: false,
         }
     }
+    /// This implementation makes no prediction; the live invocation's challenge is
+    /// authoritative.
+    fn handle_preflight<'a>(
+        &'a self,
+        _: BindingRequest,
+        _: CancellationToken,
+    ) -> Self::Preflight<'a> {
+        ready(Ok(None))
+    }
 }
+impl<T: Slot> InvocationSupport for OpenApi<T> {
+    /// True exactly for the two kinds, and only once a transport is bound.
+    fn can_invoke(&self, kind: &str) -> bool {
+        T::INVOKES && Kind::from_label(kind).is_some()
+    }
+}
+const SERVER: &str = "The operation has several servers; choose the one to send the request to.";
+const MEDIA: &str =
+    "The operation declares several request media types; choose the one the body is sent as.";
+
 fn prepare_request<T>(
     provider: &OpenApi<T>,
-    request: BindingRequest<'_>,
+    request: &BindingRequest,
     value: Option<&JsonValue>,
     control: &dyn WorkControl,
     cancellation: &Cancellation,
 ) -> Result<PreparedRequest, InvocationError> {
     let refused = || InvocationError::refused();
-    let p = provider.prepare(request.source, control).map_err(|_| {
-        if control.is_cancelled() {
-            InvocationError::cancelled()
-        } else {
-            refused()
-        }
-    })?;
-    let binding = request.binding.content.as_ref().ok_or_else(refused)?;
+    let binding = request
+        .interface
+        .binding(&request.binding)
+        .ok_or_else(InvocationError::binding_not_found)?;
+    let source = binding.source();
+    // An unknown kind, retired labels included, is refused here before any work.
+    let p = provider
+        .prepare(source.kind(), source.data().as_ref(), control)
+        .map_err(|_| {
+            if control.is_cancelled() {
+                InvocationError::cancelled()
+            } else {
+                refused()
+            }
+        })?;
+    let data = binding.data().ok_or_else(refused)?;
     // `path` and `method` name the target. The kinds' value adaptation members, `input`,
     // `output` and `failure`, are refused here with any other member: no adaptation
     // evaluator is adopted yet.
-    analysis::object(binding.view(), &["path", "method"]).map_err(|_| refused())?;
-    let path = binding
+    analysis::object(data.view(), &["path", "method"]).map_err(|_| refused())?;
+    let path = data
         .get("path")
         .and_then(JsonRef::as_str)
         .ok_or_else(refused)?;
-    let method = binding
+    let method = data
         .get("method")
         .and_then(JsonRef::as_str)
         .ok_or_else(refused)?;
-    let unit = p
-        .units
-        .iter()
-        .find(|u| {
-            u.operation.path() == path && u.operation.method().as_str().eq_ignore_ascii_case(method)
-        })
-        .ok_or_else(refused)?;
-    if method != method.to_ascii_lowercase() {
-        return Err(refused());
-    }
+    let (_, unit) = p.unit(path, method).ok_or_else(refused)?;
     let profile = unit.profile.as_ref().map_err(|_| refused())?;
     let mut input = unit.operation.request().cancellation(cancellation.clone());
     // With no `input` adaptation, the operation's input value is the native request. No
@@ -313,26 +321,11 @@ fn prepare_request<T>(
     // applies even with one server. The context is admitted whole before any point is read.
     let context = request
         .context
-        .map(|c| admit_context(c, &provider.options))
+        .as_ref()
+        .map(|c| admit_context(c.value().value(), &provider.options))
         .transpose()?;
     let configuration = context.and_then(|c| c.get("configuration"));
     let point = |name: &str| configuration.and_then(|c| c.get(name));
-    // The challenge target distinguishes the kind, source location, operation and choices.
-    let identity = |choices: &[&str]| {
-        serde_json_compat::json!([
-            p.kind.label(),
-            request
-                .source
-                .content
-                .as_ref()
-                .and_then(|v| v.get("location"))
-                .and_then(JsonRef::as_str),
-            path,
-            method,
-            choices
-        ])
-        .to_string()
-    };
     let Some((server, choice)) =
         crate::server::choose(&profile.servers, point(p.kind.server_point()))?
     else {
@@ -346,10 +339,10 @@ fn prepare_request<T>(
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        return Err(config_challenge(
-            identity(&choices),
+        return Err(challenge::choice(
+            SERVER,
             p.kind.server_point(),
-            "/url",
+            Some("url"),
             &choices,
         ));
     };
@@ -362,10 +355,10 @@ fn prepare_request<T>(
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            return Err(config_challenge(
-                identity(&choices),
+            return Err(challenge::choice(
+                MEDIA,
                 p.kind.request_media_point(),
-                "",
+                None,
                 &choices,
             ));
         };
@@ -385,8 +378,6 @@ fn prepare_request<T>(
         context,
         crate::security::Target {
             kind: p.kind,
-            path,
-            method,
             origin: &origin,
         },
         &provider.options,
@@ -495,15 +486,4 @@ fn native_request<T>(
         return Err(refused());
     }
     Ok(input)
-}
-/// A `config.value` challenge for one configuration point, offering its usable values.
-fn config_challenge(target: String, point: &str, path: &str, choices: &[&str]) -> InvocationError {
-    let shape = json(
-        &serde_json_compat::json!({"target":target,"alternatives":[{"requirements":[{"type":"config.value","point":point,"path":path,"schema":{"type":"string","enum":choices}}]}]}),
-    );
-    shape
-        .ok()
-        .and_then(|v| ContextChallenge::new(v).ok())
-        .map(InvocationError::challenge)
-        .unwrap_or_else(InvocationError::refused)
 }

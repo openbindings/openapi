@@ -1,9 +1,15 @@
 //! Security policy for the private kinds. Source interpretation and HTTP encoding stay in the client.
-use crate::{Kind, Options, analysis::Profile};
+//!
+//! The kinds read a scheme's credential at context `credentials[<scheme name>]`, and the
+//! caller's choice and origin grants at `configuration[<kind>.security]`.
+use crate::{
+    Kind, Options,
+    analysis::Profile,
+    challenge::{Challenge, Security},
+};
 use dynamic_openapi_client::{Credential, RequestBuilder};
 use openbindings::{JsonRef, JsonValue, WorkControl};
-use openbindings_invocation::{ContextChallenge, InvocationError};
-use serde_json_compat::{Value, json as j};
+use openbindings_invocation::InvocationError;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -12,56 +18,36 @@ pub(crate) enum Family {
     Key,
 }
 impl Family {
-    fn requirement(self) -> &'static str {
+    /// What a challenge says the credential is.
+    fn description(self) -> &'static str {
         match self {
-            Self::Bearer => "auth.bearer",
-            Self::Key => "auth.apiKey",
-        }
-    }
-    /// The interface's flat convenience for this family.
-    fn flat_name(self) -> &'static str {
-        match self {
-            Self::Bearer => "bearerToken",
-            Self::Key => "apiKey",
+            Self::Bearer => "A bearer token, sent in the Authorization header.",
+            Self::Key => "An API key, sent in the header the scheme declares.",
         }
     }
 }
 pub(crate) type Alternative = BTreeMap<String, Family>;
 
-pub(crate) fn details(profile: &Profile) -> Value {
-    j!({"alternatives":profile.security.iter().map(|a|a.iter().map(|(n,f)|j!({"type":f.requirement(),"name":n})).collect::<Vec<_>>()).collect::<Vec<_>>()})
-}
-
 /// The operation and destination credentials are selected for. Unsecured operations read
 /// no credentials.
 pub(crate) struct Target<'a> {
     pub kind: Kind,
-    pub path: &'a str,
-    pub method: &'a str,
     /// The origin of the chosen destination, which credential grants must name.
     pub origin: &'a str,
 }
 
-/// The credential material a context supplies, as the interface defines it: named
-/// `credentials`, and the `apiKeys`, `bearerToken` and `apiKey` conveniences.
-struct Supplied<'a> {
-    root: Option<JsonRef<'a>>,
-    credentials: Option<JsonRef<'a>>,
-    keys: Option<JsonRef<'a>>,
-}
-impl Supplied<'_> {
-    /// Whether the context has a credential for one scheme of an alternative. A flat
-    /// convenience counts only for an alternative with exactly one scheme of its family.
-    fn has(&self, alternative: &Alternative, name: &str, family: Family) -> bool {
-        self.credentials.and_then(|c| c.get(name)).is_some()
-            || (family == Family::Key && self.keys.and_then(|k| k.get(name)).is_some())
-            || (self.root.and_then(|r| r.get(family.flat_name())).is_some()
-                && alternative.values().filter(|f| **f == family).count() == 1)
-    }
-    fn satisfies(&self, alternative: &Alternative) -> bool {
-        alternative
-            .iter()
-            .all(|(name, family)| self.has(alternative, name, *family))
+const MISSING: &str = "Supply the credentials of one of the operation's security alternatives, with the origins each may be sent to.";
+const SELECT: &str =
+    "The supplied credentials satisfy several of the operation's security alternatives; choose one.";
+const CHOSEN: &str =
+    "Supply the credentials of the chosen security alternative, with the origins each may be sent to.";
+
+/// A branch title naming an alternative's schemes.
+fn title(names: &[&str]) -> String {
+    if names.is_empty() {
+        "No credentials".to_owned()
+    } else {
+        names.join(" and ")
     }
 }
 
@@ -81,11 +67,6 @@ pub(crate) fn apply(
         }
         return Ok(input);
     }
-    // The invocation admitted the whole context before reading it; credentials need it
-    // to be an object as well.
-    if context.is_some_and(|c| c.view().members().is_none()) {
-        return Err(fail());
-    }
     let root = context.map(JsonValue::view);
     let configuration = member_object(root, "configuration")?;
     let point = member_object(configuration, kind.security_point())?;
@@ -93,11 +74,8 @@ pub(crate) fn apply(
         crate::analysis::object(p, &["schemes", "origins"]).map_err(|_| fail())?;
     }
     let origin = target.origin;
-    let supplied = Supplied {
-        root,
-        credentials: member_object(root, "credentials")?,
-        keys: member_object(root, "apiKeys")?,
-    };
+    let credentials = member_object(root, "credentials")?;
+    let has = |name: &str| credentials.and_then(|c| c.get(name)).is_some();
     let origins = member_object(point, "origins")?;
     // Only challenges need the sorted, deduplicated public choice inventory.
     // Successful attempts compare borrowed source keys without rebuilding it.
@@ -112,17 +90,6 @@ pub(crate) fn apply(
                 .map(|(i, a)| (a.keys().map(String::as_str).collect(), i))
                 .collect::<BTreeMap<Vec<&str>, usize>>()
         })
-    };
-    let challenge = || {
-        let mut identity = Bounded::new(options.result_bytes);
-        identity.value(&j!([
-            kind.label(),
-            target.path,
-            target.method,
-            origin,
-            choices().keys().collect::<Vec<_>>()
-        ]))?;
-        Challenge::new(&identity.text()?, options.result_bytes)
     };
     // A grant releases a credential only to caller-approved origins. Every supplied grant
     // is validated; one that does not name the destination refuses rather than prompting.
@@ -176,7 +143,7 @@ pub(crate) fn apply(
             if work.is_cancelled() {
                 return Err(InvocationError::cancelled());
             }
-            if a.is_empty() || !supplied.satisfies(a) {
+            if a.is_empty() || !a.keys().all(|name| has(name)) {
                 continue;
             }
             match satisfied {
@@ -190,14 +157,17 @@ pub(crate) fn apply(
         }
         if several {
             // The caller's own credentials leave the choice open: the caller chooses.
-            let mut challenge = challenge()?;
+            let mut challenge = Challenge::new(SELECT, choices().len(), options.result_bytes)?;
             for names in choices().keys() {
                 if work.is_cancelled() {
                     return Err(InvocationError::cancelled());
                 }
-                challenge.begin_alternative()?;
-                challenge.selector(kind.security_point(), names)?;
-                challenge.end_alternative()?;
+                challenge.branch(
+                    &title(names),
+                    &[],
+                    kind.security_point(),
+                    Security::Schemes(names),
+                )?;
             }
             return Err(challenge.finish()?);
         }
@@ -206,22 +176,28 @@ pub(crate) fn apply(
             None => {
                 // Nothing is satisfied and nothing is anonymous: ask for the missing
                 // credentials of each alternative, any one of which would do.
-                let mut challenge = challenge()?;
-                for &index in choices().values() {
+                let mut challenge = Challenge::new(MISSING, choices().len(), options.result_bytes)?;
+                for (names, &index) in choices() {
                     let alternative = &profile.security[index];
-                    challenge.begin_alternative()?;
+                    let mut credentials = Vec::new();
+                    let mut ungranted = Vec::new();
                     for (name, family) in alternative {
                         if work.is_cancelled() {
                             return Err(InvocationError::cancelled());
                         }
-                        if !supplied.has(alternative, name, *family) {
-                            challenge.auth(family.requirement(), name)?;
+                        if !has(name) {
+                            credentials.push((name.as_str(), family.description()));
                         }
                         if grant(name)?.is_none() {
-                            challenge.grant(kind.security_point(), name, origin)?;
+                            ungranted.push(name.as_str());
                         }
                     }
-                    challenge.end_alternative()?;
+                    challenge.branch(
+                        &title(names),
+                        &credentials,
+                        kind.security_point(),
+                        origins_needed(&ungranted, origin),
+                    )?;
                 }
                 return Err(challenge.finish()?);
             }
@@ -232,46 +208,22 @@ pub(crate) fn apply(
     if selected.is_empty() {
         return Ok(input);
     }
-    let mut missing = None;
-    let bearer_count = selected.values().filter(|f| **f == Family::Bearer).count();
-    let key_count = selected.len() - bearer_count;
+    let mut missing = Vec::new();
+    let mut ungranted = Vec::new();
     for (name, family) in selected {
         if work.is_cancelled() {
             return Err(InvocationError::cancelled());
         }
-        let flat = root.and_then(|r| r.get(family.flat_name()));
-        if flat.is_some()
-            && (if *family == Family::Bearer {
-                bearer_count
-            } else {
-                key_count
-            }) != 1
-        {
-            return Err(fail());
-        }
-        let material = consistent([
-            supplied.credentials.and_then(|c| c.get(name)),
-            if *family == Family::Key {
-                supplied.keys.and_then(|k| k.get(name))
-            } else {
-                None
-            },
-            flat,
-        ])?;
+        let material = credentials
+            .and_then(|c| c.get(name))
+            .map(|v| v.as_str().ok_or_else(fail))
+            .transpose()?;
         let grant = grant(name)?;
-        if material.is_none() || grant.is_none() {
-            if missing.is_none() {
-                let mut c = challenge()?;
-                c.begin_alternative()?;
-                missing = Some(c);
-            }
-            let c = missing.as_mut().expect("initialized");
-            if material.is_none() {
-                c.auth(family.requirement(), name)?;
-            }
-            if grant.is_none() {
-                c.grant(kind.security_point(), name, origin)?;
-            }
+        if material.is_none() {
+            missing.push((name.as_str(), family.description()));
+        }
+        if grant.is_none() {
+            ungranted.push(name.as_str());
         }
         if let (Some(value), Some(origins)) = (material, grant) {
             let value = match family {
@@ -281,11 +233,26 @@ pub(crate) fn apply(
             input = input.credential(name, value);
         }
     }
-    if let Some(mut challenge) = missing {
-        challenge.end_alternative()?;
+    if !missing.is_empty() || !ungranted.is_empty() {
+        let names: Vec<&str> = selected.keys().map(String::as_str).collect();
+        let mut challenge = Challenge::new(CHOSEN, 1, options.result_bytes)?;
+        challenge.branch(
+            &title(&names),
+            &missing,
+            kind.security_point(),
+            origins_needed(&ungranted, origin),
+        )?;
         return Err(challenge.finish()?);
     }
     Ok(input)
+}
+/// What a branch asks for at the security point: grants for the ungranted schemes.
+fn origins_needed<'a>(ungranted: &'a [&'a str], origin: &'a str) -> Security<'a> {
+    if ungranted.is_empty() {
+        Security::Nothing
+    } else {
+        Security::Origins(ungranted, origin)
+    }
 }
 fn member_object<'a>(
     parent: Option<JsonRef<'a>>,
@@ -296,170 +263,4 @@ fn member_object<'a>(
         return Err(InvocationError::refused());
     }
     Ok(v)
-}
-fn consistent<'a>(values: [Option<JsonRef<'a>>; 3]) -> Result<Option<&'a str>, InvocationError> {
-    let mut found = None;
-    for v in values.into_iter().flatten() {
-        let v = v.as_str().ok_or_else(InvocationError::refused)?;
-        if found.is_some_and(|old| old != v) {
-            return Err(InvocationError::refused());
-        }
-        found = Some(v);
-    }
-    Ok(found)
-}
-// Serialize incrementally through a bounded writer. No repeated-origin Value tree
-// is built first, and no truncated challenge is returned as a usable alternative.
-struct Bounded {
-    bytes: Vec<u8>,
-    limit: usize,
-}
-impl std::io::Write for Bounded {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if buf.len() > self.limit.saturating_sub(self.bytes.len()) {
-            return Err(std::io::Error::other("challenge limit"));
-        }
-        self.bytes.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-impl Bounded {
-    fn new(limit: usize) -> Self {
-        Self {
-            bytes: vec![],
-            limit,
-        }
-    }
-    fn raw(&mut self, s: &str) -> Result<(), InvocationError> {
-        std::io::Write::write_all(self, s.as_bytes()).map_err(|_| InvocationError::refused())
-    }
-    fn string(&mut self, s: &str) -> Result<(), InvocationError> {
-        serde_json_compat::to_writer(self, s).map_err(|_| InvocationError::refused())
-    }
-    fn value(&mut self, v: &Value) -> Result<(), InvocationError> {
-        serde_json_compat::to_writer(self, v).map_err(|_| InvocationError::refused())
-    }
-    fn text(self) -> Result<String, InvocationError> {
-        String::from_utf8(self.bytes).map_err(|_| InvocationError::refused())
-    }
-}
-struct Challenge {
-    writer: Bounded,
-    alternatives: usize,
-    requirements: usize,
-}
-impl Challenge {
-    fn new(target: &str, limit: usize) -> Result<Self, InvocationError> {
-        let mut writer = Bounded::new(limit);
-        writer.raw("{\"target\":")?;
-        writer.string(target)?;
-        writer.raw(",\"alternatives\":[")?;
-        Ok(Self {
-            writer,
-            alternatives: 0,
-            requirements: 0,
-        })
-    }
-    fn begin_alternative(&mut self) -> Result<(), InvocationError> {
-        if self.alternatives > 0 {
-            self.writer.raw(",")?;
-        }
-        self.alternatives += 1;
-        self.requirements = 0;
-        self.writer.raw("{\"requirements\":[")
-    }
-    fn begin_requirement(&mut self, family: &str) -> Result<(), InvocationError> {
-        if self.requirements > 0 {
-            self.writer.raw(",")?;
-        }
-        self.requirements += 1;
-        self.writer.raw("{\"type\":")?;
-        self.writer.string(family)
-    }
-    fn auth(&mut self, family: &str, name: &str) -> Result<(), InvocationError> {
-        self.begin_requirement(family)?;
-        self.writer.raw(",\"name\":")?;
-        self.writer.string(name)?;
-        self.writer.raw("}")
-    }
-    fn config(&mut self, point: &str, path: &str) -> Result<(), InvocationError> {
-        self.begin_requirement("config.value")?;
-        self.writer.raw(",\"point\":")?;
-        self.writer.string(point)?;
-        self.writer.raw(",\"path\":")?;
-        self.writer.string(path)?;
-        self.writer.raw(",\"schema\":")
-    }
-    fn selector(&mut self, point: &str, names: &[&str]) -> Result<(), InvocationError> {
-        self.config(point, "/schemes")?;
-        if names.is_empty() {
-            self.writer.raw("{\"const\":[]}")?;
-        } else {
-            self.writer
-                .raw("{\"type\":\"array\",\"uniqueItems\":true,\"minItems\":")?;
-            self.writer.raw(&names.len().to_string())?;
-            self.writer.raw(",\"maxItems\":")?;
-            self.writer.raw(&names.len().to_string())?;
-            self.writer.raw(",\"items\":{\"enum\":[")?;
-            for (i, n) in names.iter().enumerate() {
-                if i > 0 {
-                    self.writer.raw(",")?;
-                }
-                self.writer.string(n)?;
-            }
-            self.writer.raw("]}}")?;
-        }
-        self.writer.raw("}")
-    }
-    fn grant(&mut self, point: &str, name: &str, origin: &str) -> Result<(), InvocationError> {
-        self.config(
-            point,
-            &format!("/origins/{}", name.replace('~', "~0").replace('/', "~1")),
-        )?;
-        self.writer.raw("{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"string\"},\"description\":\"Caller-approved credential origins; target identifies the destination\",\"examples\":[[")?;
-        self.writer.string(origin)?;
-        self.writer.raw("]]}}")
-    }
-    fn end_alternative(&mut self) -> Result<(), InvocationError> {
-        self.writer.raw("]}")
-    }
-    fn finish(mut self) -> Result<InvocationError, InvocationError> {
-        self.writer.raw("]}")?;
-        let v = JsonValue::parse(self.writer.text()?).map_err(|_| InvocationError::refused())?;
-        ContextChallenge::new(v)
-            .map(InvocationError::challenge)
-            .map_err(|_| InvocationError::refused())
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn challenge(limit: usize) -> Result<InvocationError, InvocationError> {
-        let mut c = Challenge::new("target", limit)?;
-        c.begin_alternative()?;
-        c.auth("auth.bearer", "Token")?;
-        c.end_alternative()?;
-        c.finish()
-    }
-    #[test]
-    fn exact_challenge_budget_and_one_over() {
-        let e = challenge(4096).unwrap();
-        let full = e.to_json().unwrap();
-        let n = full.get("data").expect("challenge data").text().len();
-        assert!(challenge(n).is_ok());
-        assert_eq!(challenge(n - 1).unwrap_err().code(), "ERR_REFUSED");
-    }
-    #[test]
-    fn repeated_origins_stop_at_the_incremental_limit() {
-        let origin = format!("https://{}.test", "a".repeat(32000));
-        let mut c = Challenge::new("target", 65536).unwrap();
-        c.begin_alternative().unwrap();
-        c.grant("point", "One", &origin).unwrap();
-        c.grant("point", "Two", &origin).unwrap();
-        assert!(c.grant("point", "Three", &origin).is_err());
-        assert!(c.writer.bytes.len() <= 65536);
-    }
 }

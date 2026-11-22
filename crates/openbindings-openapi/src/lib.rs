@@ -1,4 +1,4 @@
-//! OpenAPI inspection, synthesis and finite invocation.
+//! OpenAPI kind description, source checking, source pull and finite invocation.
 //!
 //! This optional adapter implements two private kinds, [`KIND_31`] for OpenAPI 3.1
 //! descriptions and [`KIND_30`] for OpenAPI 3.0 descriptions. Their meaning is documented
@@ -8,15 +8,17 @@
 #![warn(missing_docs)]
 
 mod analysis;
+mod challenge;
+mod description;
 mod invocation;
 mod media;
 mod naming;
 mod number;
+mod pull;
 mod redirect;
 mod response;
 mod security;
 mod server;
-mod synthesis;
 
 use dynamic_openapi_client::graph::DocumentBuilder;
 pub use dynamic_openapi_client::{
@@ -24,15 +26,8 @@ pub use dynamic_openapi_client::{
     graph::{GraphLimits, ResourceInput, ResourceLayout},
 };
 pub use invocation::{InvocationFuture, Transport};
-use openbindings::{JsonValue, Source, WorkControl};
-use openbindings_source_inspection::{
-    CancellationToken, InspectionError, InspectionErrorKind, SourceInspection, SourceInspector,
-    SupportedKind,
-};
-use std::{
-    future::{Ready, ready},
-    sync::{Arc, Mutex},
-};
+use openbindings::{JsonValue, WorkControl};
+use std::sync::{Arc, Mutex};
 
 /// The private kind for OpenAPI 3.1 descriptions: sources whose document's `openapi`
 /// is 3.1.x. Defined by this project for its own use; not a published standard.
@@ -116,10 +111,11 @@ pub struct Options {
     pub graph_limits: GraphLimits,
     /// Explicit resource bytes and identities; no automatic acquisition occurs.
     pub resources: Vec<ResourceInput>,
-    /// Maximum encoded source content, including its document text.
+    /// Maximum encoded source data, including its document text.
     pub source_bytes: usize,
     /// Maximum charged adapter inventory bytes, including retained server/parameter metadata;
-    /// a server list shared by several operations is charged once.
+    /// a server list shared by several operations is charged once. It also bounds a pull's
+    /// encoded additions and every context challenge this adapter builds.
     /// This is a logical work budget, not an allocator or process RSS measurement.
     pub result_bytes: usize,
     /// Maximum encoded per-attempt context, admitted whole whenever an invocation reads the
@@ -153,7 +149,8 @@ pub enum ErrorKind {
     /// Cooperative cancellation.
     Cancelled,
 }
-/// Safe adapter admission error; interface facades map it into their own error vocabulary.
+/// Safe adapter admission error, the native error of description, source checking and
+/// pull. Interface failures map it into their own vocabulary.
 #[derive(Clone, Debug)]
 pub struct Error {
     kind: ErrorKind,
@@ -171,22 +168,9 @@ impl Error {
     pub(crate) fn new(kind: ErrorKind, code: &'static str) -> Self {
         Self { kind, code }
     }
-    pub(crate) fn inspection(&self) -> InspectionError {
-        let kind = match self.kind {
-            ErrorKind::InvalidInput => InspectionErrorKind::InvalidInput,
-            ErrorKind::Unsupported if self.code == "unsupported-kind" => {
-                InspectionErrorKind::UnsupportedKind
-            }
-            ErrorKind::Unsupported => InspectionErrorKind::UnreadableSource,
-            ErrorKind::Unreadable => InspectionErrorKind::UnreadableSource,
-            ErrorKind::Limit => InspectionErrorKind::ProviderFailure,
-            ErrorKind::Cancelled => InspectionErrorKind::Cancelled,
-        };
-        InspectionError::new(
-            kind,
-            format!("openbindings.openapi.{}", self.code),
-            self.to_string(),
-        )
+    /// The namespaced code reports and rejections carry.
+    pub(crate) fn qualified(&self) -> String {
+        qualified(self.code)
     }
 }
 impl std::fmt::Display for Error {
@@ -195,9 +179,28 @@ impl std::fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+/// This implementation's namespaced form of a diagnostic code.
+fn qualified(code: &str) -> String {
+    format!("openbindings.openapi.{code}")
+}
 
-/// Reusable adapter. Inspection and synthesis need no transport; bind one once
-/// with [`Self::with_transport`] to enable the existing BindingInvoker interface.
+mod sealed {
+    /// What a provider's transport slot can do: `()` holds no transport, and every
+    /// [`crate::Transport`] can invoke.
+    pub trait Slot {
+        /// Whether the provider can invoke bindings.
+        const INVOKES: bool;
+    }
+}
+impl sealed::Slot for () {
+    const INVOKES: bool = false;
+}
+impl<T: Transport> sealed::Slot for T {
+    const INVOKES: bool = true;
+}
+
+/// Reusable adapter. Description, source checking and pull need no transport; bind
+/// one once with [`Self::with_transport`] to invoke bindings.
 ///
 /// One immutable prepared source is cached. No mutex is held during source
 /// analysis or host I/O. Concurrent misses may compute duplicate results;
@@ -248,29 +251,29 @@ impl<T> OpenApi<T> {
             preparations: self.preparations,
         }
     }
+    /// The analysis of one source, given its kind label and optional data.
     fn prepare(
         &self,
-        source: &Source,
+        kind: &str,
+        data: Option<&JsonValue>,
         control: &dyn WorkControl,
     ) -> Result<Arc<analysis::Prepared>, Error> {
-        self.prepare_with(source, control, |kind, content| {
-            analysis::prepare(kind, content, &self.options, control)
+        self.prepare_with(kind, data, control, |kind, data| {
+            analysis::prepare(kind, data, &self.options, control)
         })
     }
     fn prepare_with(
         &self,
-        source: &Source,
+        kind: &str,
+        data: Option<&JsonValue>,
         control: &dyn WorkControl,
         analyze: impl FnOnce(Kind, &JsonValue) -> Result<analysis::Prepared, Error>,
     ) -> Result<Arc<analysis::Prepared>, Error> {
         check(control)?;
-        let kind = Kind::from_label(&source.kind)
+        let kind = Kind::from_label(kind)
             .ok_or_else(|| Error::new(ErrorKind::Unsupported, "unsupported-kind"))?;
-        let content = source
-            .content
-            .as_ref()
-            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "missing-source-content"))?;
-        if content.bytes().len() > self.options.source_bytes {
+        let data = data.ok_or_else(|| Error::new(ErrorKind::InvalidInput, "missing-source-data"))?;
+        if data.bytes().len() > self.options.source_bytes {
             return Err(Error::new(ErrorKind::Limit, "source-limit"));
         }
         let evicted = {
@@ -281,8 +284,7 @@ impl<T> OpenApi<T> {
             check(control)?;
             if let Some(prepared) = cache.as_ref().filter(|p| {
                 p.kind == kind
-                    && (std::ptr::eq(p.content.text(), content.text())
-                        || p.content.text() == content.text())
+                    && (std::ptr::eq(p.data.text(), data.text()) || p.data.text() == data.text())
             }) {
                 return Ok(prepared.clone());
             }
@@ -290,7 +292,7 @@ impl<T> OpenApi<T> {
         };
         // Drop the old graph and analyze the new source without the cache mutex.
         drop(evicted);
-        let prepared = Arc::new(analyze(kind, content)?);
+        let prepared = Arc::new(analyze(kind, data)?);
         #[cfg(test)]
         self.preparations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -301,36 +303,6 @@ impl<T> OpenApi<T> {
         check(control)?;
         *cache = Some(prepared.clone());
         Ok(prepared)
-    }
-}
-impl<T> SourceInspector for OpenApi<T> {
-    type Inspection<'a>
-        = Ready<Result<SourceInspection, InspectionError>>
-    where
-        Self: 'a;
-    fn supports_kind(&self, kind: &str) -> bool {
-        Kind::from_label(kind).is_some()
-    }
-    fn supported_kinds(&self) -> Vec<SupportedKind> {
-        Kind::ALL
-            .into_iter()
-            .map(|kind| {
-                SupportedKind::new(kind.label()).with_description(
-                    "Private kind, not a published standard; consult the adapter's capability profile",
-                )
-            })
-            .collect()
-    }
-    fn inspect<'a>(
-        &'a self,
-        source: &'a Source,
-        control: CancellationToken,
-    ) -> Self::Inspection<'a> {
-        ready(
-            self.prepare(source, &control)
-                .map(|p| p.inspection())
-                .map_err(|e| e.inspection()),
-        )
     }
 }
 fn check(control: &dyn WorkControl) -> Result<(), Error> {
@@ -347,69 +319,66 @@ fn json(value: &serde_json_compat::Value) -> Result<JsonValue, Error> {
 #[cfg(test)]
 mod cache_tests {
     use super::*;
+    use openbindings_invocation::CancellationToken;
     use std::sync::atomic::Ordering;
-    fn source(uri: &str) -> Source {
-        Source {kind:KIND_31.into(),content:Some(json(&serde_json_compat::json!({"document":include_str!("../tests/fixtures/parcels/parcels.json"),"location":uri})).unwrap()),..Default::default()}
+    fn data(uri: &str) -> JsonValue {
+        json(&serde_json_compat::json!({"document":include_str!("../tests/fixtures/parcels/parcels.json"),"location":uri})).unwrap()
+    }
+    fn prepare(
+        provider: &OpenApi,
+        data: &JsonValue,
+        control: &CancellationToken,
+    ) -> Result<Arc<analysis::Prepared>, Error> {
+        provider.prepare(KIND_31, Some(data), control)
     }
     #[test]
     fn one_source_cache_checks_content_base_and_fixed_options() {
         let provider = OpenApi::default();
         let control = CancellationToken::new();
-        let a = source("https://a.invalid/doc.json");
-        let first = provider.prepare(&a, &control).unwrap();
-        let same = provider.prepare(&a.clone(), &control).unwrap();
+        let a = data("https://a.invalid/doc.json");
+        let first = prepare(&provider, &a, &control).unwrap();
+        let same = prepare(&provider, &a.clone(), &control).unwrap();
         assert!(Arc::ptr_eq(&first, &same));
-        let equivalent = source("https://a.invalid/doc.json");
+        let equivalent = data("https://a.invalid/doc.json");
         assert!(Arc::ptr_eq(
             &first,
-            &provider.prepare(&equivalent, &control).unwrap()
+            &prepare(&provider, &equivalent, &control).unwrap()
         ));
         assert_eq!(provider.preparations.load(Ordering::Relaxed), 1);
-        let b = source("https://b.invalid/doc.json");
+        let b = data("https://b.invalid/doc.json");
         assert!(!Arc::ptr_eq(
             &first,
-            &provider.prepare(&b, &control).unwrap()
+            &prepare(&provider, &b, &control).unwrap()
         ));
         assert_eq!(provider.preparations.load(Ordering::Relaxed), 2);
         drop(same);
         drop(first);
         let weak = Arc::downgrade(provider.cached.lock().unwrap().as_ref().unwrap());
-        provider.prepare(&a, &control).unwrap();
+        prepare(&provider, &a, &control).unwrap();
         assert!(weak.upgrade().is_none());
         let options = Options {
             source_bytes: 0,
             ..Default::default()
         };
-        assert!(
-            OpenApi::new(options)
-                .unwrap()
-                .prepare(&a, &control)
-                .is_err()
-        );
+        assert!(prepare(&OpenApi::new(options).unwrap(), &a, &control).is_err());
     }
 
     #[test]
     fn different_documents_analyze_concurrently_without_the_cache_lock() {
         let provider = OpenApi::default();
         let sources = [
-            source("https://a.invalid/doc.json"),
-            Source {
-                kind: KIND_31.into(),
-                content: Some(
-                    json(&serde_json_compat::json!({
-                        "document": include_str!("../tests/fixtures/parcels/destinations.json")
-                    }))
-                    .unwrap(),
-                ),
-                ..Default::default()
-            },
+            data("https://a.invalid/doc.json"),
+            json(&serde_json_compat::json!({
+                "document": include_str!("../tests/fixtures/parcels/destinations.json")
+            }))
+            .unwrap(),
         ];
         let analyzing = std::sync::Barrier::new(2);
         let (started, entered) = std::sync::mpsc::channel();
-        let analyze = |source: &Source, started: Option<std::sync::mpsc::Sender<()>>| {
+        let analyze = |data: &JsonValue, started: Option<std::sync::mpsc::Sender<()>>| {
             let control = CancellationToken::new();
             provider
-                .prepare_with(source, &control, |kind, content| {
+                .prepare_with(KIND_31, Some(data), &control, |kind, data| {
                     // No other thread can be in cache lookup at this checkpoint.
                     // Fail before the barrier if analysis holds the mutex.
                     assert!(provider.cached.try_lock().is_ok());
@@ -418,7 +387,7 @@ mod cache_tests {
                     }
                     // Neither analysis can finish until both have entered.
                     analyzing.wait();
-                    analysis::prepare(kind, content, &provider.options, &control)
+                    analysis::prepare(kind, data, &provider.options, &control)
                 })
                 .unwrap()
         };
@@ -432,18 +401,15 @@ mod cache_tests {
             vec![first.join().unwrap(), second.join().unwrap()]
         });
         assert_eq!(provider.preparations.load(Ordering::Relaxed), 2);
-        for (source, prepared) in sources.iter().zip(&prepared) {
+        for (data, prepared) in sources.iter().zip(&prepared) {
             let expected = analysis::prepare(
                 Kind::OpenApi31,
-                source.content.as_ref().unwrap(),
+                data,
                 &provider.options,
                 &CancellationToken::new(),
             )
             .unwrap();
-            assert_eq!(
-                prepared.inspection().to_json().unwrap().text(),
-                expected.inspection().to_json().unwrap().text()
-            );
+            assert_eq!(prepared.summary(), expected.summary());
         }
         let weak: Vec<_> = prepared.iter().map(Arc::downgrade).collect();
         drop(prepared);
@@ -455,13 +421,10 @@ mod cache_tests {
     fn failed_analysis_evicts_previous_entry_and_preserves_result_budget() {
         let provider = OpenApi::default();
         let control = CancellationToken::new();
-        let valid = source("https://a.invalid/doc.json");
-        let weak = Arc::downgrade(&provider.prepare(&valid, &control).unwrap());
-        let malformed = Source {
-            content: Some(json(&serde_json_compat::json!({"document": "{"})).unwrap()),
-            ..valid.clone()
-        };
-        assert!(provider.prepare(&malformed, &control).is_err());
+        let valid = data("https://a.invalid/doc.json");
+        let weak = Arc::downgrade(&prepare(&provider, &valid, &control).unwrap());
+        let malformed = json(&serde_json_compat::json!({"document": "{"})).unwrap();
+        assert!(prepare(&provider, &malformed, &control).is_err());
         assert!(weak.upgrade().is_none());
         assert!(provider.cached.lock().unwrap().is_none());
 
@@ -470,7 +433,7 @@ mod cache_tests {
             ..Default::default()
         })
         .unwrap();
-        let error = bounded.prepare(&valid, &control).err().unwrap();
+        let error = prepare(&bounded, &valid, &control).err().unwrap();
         assert_eq!(error.kind(), ErrorKind::Limit);
         assert_eq!(error.code(), "result-limit");
         assert!(bounded.cached.lock().unwrap().is_none());
