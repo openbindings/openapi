@@ -108,9 +108,6 @@ struct Pull<'a> {
     control: &'a dyn WorkControl,
     /// The original document, against which its schemas' references resolve.
     original: ComparisonContext,
-    /// Each enumerated target's index by its binding data's path and lowercase method, so
-    /// matching existing bindings stays linear in the bindings.
-    targets: BTreeMap<(&'a str, &'a str), usize>,
     operations: BTreeMap<String, Json>,
     bindings: BTreeMap<String, Json>,
     added: Vec<Json>,
@@ -130,7 +127,6 @@ impl<'a> Pull<'a> {
             prepared,
             control,
             original: ComparisonContext::new(interface.document().value().clone()),
-            targets: targets(prepared),
             operations: BTreeMap::new(),
             bindings: BTreeMap::new(),
             added: Vec::new(),
@@ -185,7 +181,9 @@ impl<'a> Pull<'a> {
         let (Some(path), Some(method)) = (target("path"), target("method")) else {
             return Bound::Unrecognized;
         };
-        let Some(&index) = self.targets.get(&(path, method)) else {
+        // The prepared source's index finds the target, so matching existing bindings
+        // stays linear in the bindings.
+        let Some((index, _)) = self.prepared.unit(path, method) else {
             return Bound::Absent;
         };
         let only = |members: &[&str]| analysis::object(data.view(), members).is_ok();
@@ -414,18 +412,6 @@ impl<'a> Pull<'a> {
     }
 }
 
-/// Each target's index by the path and method of the binding data that names it.
-fn targets(prepared: &analysis::Prepared) -> BTreeMap<(&str, &str), usize> {
-    prepared
-        .units
-        .iter()
-        .enumerate()
-        .filter_map(|(index, unit)| {
-            let member = |name| unit.binding.get(name).and_then(|v| v.as_str());
-            Some(((member("path")?, member("method")?), index))
-        })
-        .collect()
-}
 /// Why the report is not exhaustive, naming the resources that would establish more.
 fn limitation(prepared: &analysis::Prepared) -> Result<Json, Error> {
     let resources: Vec<_> = prepared

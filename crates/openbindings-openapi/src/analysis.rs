@@ -20,11 +20,17 @@ pub(crate) struct Prepared {
     pub data: JsonValue,
     pub document: Document,
     pub units: Vec<Unit>,
+    /// Each unit's position, ordered by its binding data's path and method, so a target
+    /// is found by binary search however many operations the source has.
+    index: Vec<usize>,
     pub exhaustive: bool,
     pub extra_interactions: bool,
     /// Server declarations examined while preparing.
     #[cfg(test)]
     pub servers_examined: usize,
+    /// Targets examined by lookups.
+    #[cfg(test)]
+    pub targets_examined: std::sync::atomic::AtomicUsize,
 }
 pub(crate) struct Unit {
     pub operation: Operation,
@@ -38,6 +44,13 @@ pub(crate) struct Unit {
     pub key: Option<String>,
     /// Operation Object documentation, read only for a supported profile.
     pub metadata: Metadata,
+}
+impl Unit {
+    /// The path and lowercase method its binding data names.
+    fn target(&self) -> (&str, &str) {
+        let member = |name| self.binding.get(name).and_then(|v| v.as_str());
+        (member("path").unwrap_or(""), member("method").unwrap_or(""))
+    }
 }
 /// Documentation carried from the Operation Object's own fields, never the Path Item's.
 #[derive(Default)]
@@ -131,14 +144,20 @@ impl Profile {
     }
 }
 impl Prepared {
-    /// The target a binding names by its exact Paths key and lowercase method.
+    /// The target a binding names by its exact Paths key and lowercase method. A method
+    /// with an uppercase letter names none.
     pub fn unit(&self, path: &str, method: &str) -> Option<(usize, &Unit)> {
-        if method.bytes().any(|b| b.is_ascii_uppercase()) {
-            return None;
-        }
-        self.units.iter().enumerate().find(|(_, u)| {
-            u.operation.path() == path && u.operation.method().as_str().eq_ignore_ascii_case(method)
-        })
+        let at = self
+            .index
+            .binary_search_by(|&i| {
+                #[cfg(test)]
+                self.targets_examined
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.units[i].target().cmp(&(path, method))
+            })
+            .ok()?;
+        let i = self.index[at];
+        Some((i, &self.units[i]))
     }
     /// Whether the source's whole inventory was read and represented as targets.
     pub fn complete(&self) -> bool {
@@ -382,15 +401,21 @@ pub(crate) fn prepare(
             .ok_or_else(|| Error::new(ErrorKind::Limit, "result-limit"))?;
         unit.key = key;
     }
+    // Each target is enumerated once, so every path and method is in the index once.
+    let mut index: Vec<usize> = (0..units.len()).collect();
+    index.sort_unstable_by(|&a, &b| units[a].target().cmp(&units[b].target()));
     Ok(Prepared {
         kind,
         data: detached(data)?,
         document,
         units,
+        index,
         exhaustive,
         extra_interactions,
         #[cfg(test)]
         servers_examined: servers.examined,
+        #[cfg(test)]
+        targets_examined: Default::default(),
     })
 }
 /// Whether a parameter schema member restricts no value, so leaving it out of the native
@@ -677,4 +702,45 @@ fn profile(
         input_loss,
         output_loss,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn a_target_is_found_without_examining_every_operation() {
+        const OPERATIONS: usize = 2000;
+        let get =
+            serde_json_compat::json!({"get": {"responses": {"204": {"description": "empty"}}}});
+        let paths: serde_json_compat::Map<_, _> = (0..OPERATIONS)
+            .map(|n| (format!("/p{n}"), get.clone()))
+            .collect();
+        let document = serde_json_compat::json!({
+            "openapi": "3.1.2",
+            "info": {"title": "Many", "version": "1"},
+            "servers": [{"url": "https://api.example.test"}],
+            "paths": paths
+        });
+        let data = json(&serde_json_compat::json!({"document": document.to_string()})).unwrap();
+        let control = std::sync::atomic::AtomicBool::new(false);
+        let prepared = prepare(Kind::OpenApi31, &data, &Options::default(), &control).unwrap();
+        for n in [0, OPERATIONS / 2, OPERATIONS - 1] {
+            let path = format!("/p{n}");
+            let before = prepared.targets_examined.load(Ordering::Relaxed);
+            let (index, unit) = prepared.unit(&path, "get").unwrap();
+            assert_eq!(unit.operation.path(), path);
+            assert_eq!(prepared.units[index].operation.path(), path);
+            // A warm lookup examines a logarithmic number of targets, not every one.
+            let examined = prepared.targets_examined.load(Ordering::Relaxed) - before;
+            assert!(
+                examined <= 2 * 11 + 2,
+                "{examined} targets examined for {path}"
+            );
+        }
+        assert!(prepared.unit("/p0", "GET").is_none());
+        assert!(prepared.unit("/p0", "put").is_none());
+        assert!(prepared.unit("/absent", "get").is_none());
+    }
 }
