@@ -399,3 +399,109 @@ async fn a_401_challenge_beyond_the_budget_ends_the_exchange_without_a_refusal()
         }
     }
 }
+
+/// A host that declares it may resend requests itself, admitted with the caller's
+/// permission for host-managed resending, answering every request with `reply`.
+fn resending(
+    reply: Reply,
+) -> impl Fn(PreparedRequest, Cancellation) -> Pin<Box<dyn Future<Output = Outcome>>> {
+    use dynamic_openapi_client::transport::ReplayPolicy;
+    move |request, cancellation| {
+        let reply = reply.clone();
+        Box::pin(async move {
+            let host = HostCapabilities {
+                no_retries: false,
+                ..HostCapabilities::programmable()
+            };
+            request
+                .invoke_with_replay(
+                    cancellation,
+                    &host,
+                    ReplayPolicy::AllowHostManaged,
+                    move |_, _| async move {
+                        let mut response = ResponseInput::new(
+                            reply.status,
+                            vec![],
+                            Arc::from(reply.body.as_bytes()),
+                            BodyState::Complete,
+                            Provenance::Wire,
+                        );
+                        response.header_delivery = HeaderDelivery::Complete;
+                        TransportResult {
+                            upload: UploadState::Complete,
+                            response: Some(response),
+                            error_detail: None,
+                        }
+                    },
+                )
+                .await
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_401_after_a_host_that_may_resend_is_an_ordinary_non_2xx() {
+    // The 401 rule needs the invocation's only transmission. A host that manages its own
+    // resending may have sent the request twice, so its 401 asks for nothing and
+    // `failure` may map it.
+    for (kind, version) in KINDS {
+        let data = json!({"document": document(version).to_string()}).to_string();
+        let provider = OpenApi::default().with_transport(resending(reply(401, "")));
+        let binding = json!({"path": "/either-or-anonymous", "method": "get"});
+        let error = sdk::values(&provider, sdk::request(kind, &data, &binding, None), &[])
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), CODE_STATUS, "{version}");
+        let binding = json!({"path": "/either-or-anonymous", "method": "get", "failure": ["401"]});
+        let values = sdk::values(&provider, sdk::request(kind, &data, &binding, None), &[])
+            .await
+            .unwrap();
+        assert!(values.is_empty(), "{version}");
+    }
+}
+
+#[tokio::test]
+async fn a_request_the_host_never_dispatched_was_not_sent() {
+    use dynamic_openapi_client::{Diagnostic, diagnostics::Code};
+    // A host that refuses before any I/O, by its destination policy for example, sent
+    // nothing: the first request's refusal refuses the invocation.
+    for (kind, version) in KINDS {
+        let data = json!({"document": document(version).to_string()}).to_string();
+        let provider =
+            OpenApi::default().with_transport(|_: PreparedRequest, _: Cancellation| async {
+                Outcome::not_dispatched(Diagnostic::new(Code::TransportFailure), false, None)
+            });
+        let binding = json!({"path": "/open", "method": "get"});
+        let error = sdk::values(&provider, sdk::request(kind, &data, &binding, None), &[])
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "ERR_REFUSED", "{version}");
+        // After a redirect has been followed, the same refusal ends the exchange.
+        let seen = Seen::default();
+        let first = host(vec![redirect(302, "/elsewhere")], seen.clone());
+        let entries = std::cell::Cell::new(0);
+        let provider = OpenApi::default().with_transport(
+            move |request: PreparedRequest, cancellation: Cancellation| {
+                entries.set(entries.get() + 1);
+                let later = entries.get() > 1;
+                let sent = first(request, cancellation);
+                Box::pin(async move {
+                    if later {
+                        Outcome::not_dispatched(
+                            Diagnostic::new(Code::TransportFailure),
+                            false,
+                            None,
+                        )
+                    } else {
+                        sent.await
+                    }
+                }) as Pin<Box<dyn Future<Output = Outcome>>>
+            },
+        );
+        let error = sdk::values(&provider, sdk::request(kind, &data, &binding, None), &[])
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "ERR_EXECUTION_FAILED", "{version}");
+        assert_eq!(seen.borrow().len(), 1);
+    }
+}

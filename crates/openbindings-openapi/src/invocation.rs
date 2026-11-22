@@ -8,7 +8,10 @@ use crate::{
     security, server,
 };
 use dynamic_openapi_client::{
-    Cancellation, Header, Outcome, exact::Value, inspect::Method, transport::PreparedRequest,
+    Cancellation, Header, Outcome,
+    exact::Value,
+    inspect::Method,
+    transport::{DispatchEvidence, PreparedRequest, ReplayAssurance},
 };
 use futures_core::Stream;
 use openbindings::JsonValue;
@@ -181,10 +184,13 @@ impl<T: Transport> InvocationFuture<'_, T> {
         if (200..300).contains(&status) {
             return read();
         }
-        // A 401 to the first request, with no redirect followed, asks for credentials for
-        // the destination when the target can use some there; it never reaches `failure`.
+        // A 401 that answers the invocation's only transmission asks for credentials for the
+        // destination when the target can use some there; it never reaches `failure`. Only
+        // transmission means no redirect followed and a host that declared it resends
+        // nothing: a host that manages its own resending may have sent the request twice.
         if status == 401
             && self.hops == 0
+            && outcome.replay_assurance() == Some(ReplayAssurance::NoReplayDeclared)
             && let Some(again) = &plan.reauthentication
         {
             let unit = &again.prepared.units[again.unit];
@@ -279,6 +285,16 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                     .expect("the request that produced the outcome");
                 if outcome.cancelled() {
                     break Poll::Ready(Err(InvocationError::cancelled()));
+                }
+                // A request the host or the client's admission shows was never dispatched was
+                // not sent: before the first request is sent the invocation is refused; after
+                // a redirect, the exchange fails.
+                if outcome.dispatch() == DispatchEvidence::NotDispatched {
+                    break Poll::Ready(Err(if this.hops == 0 {
+                        InvocationError::refused()
+                    } else {
+                        InvocationError::execution_failed()
+                    }));
                 }
                 match redirect::step(&sent, &outcome) {
                     Ok(next) => {
