@@ -40,6 +40,10 @@ pub(crate) struct Server {
     /// Whether the declaration is in a resource obtained by reference, not the entry
     /// document. Such a server is live input: see [`Server::admits_live`].
     live: bool,
+    /// The variables of later declarations of the same URL that declare them differently.
+    /// The URL elects one server only when the supplied variables make every declaration
+    /// expand to the same URL: see [`Server::undecided`].
+    duplicates: Vec<BTreeMap<String, Variable>>,
 }
 struct Variable {
     default: String,
@@ -53,20 +57,24 @@ impl Server {
     }
     /// What the server retains, apart from the base its list shares.
     fn retained_bytes(&self) -> usize {
-        self.variables.iter().fold(
-            self.url.len()
-                + self
-                    .destination
-                    .as_ref()
-                    .map_or(0, |d| d.canonical.len() + d.client.len())
-                + 64,
-            |n, (name, v)| {
+        let variables = |declared: &BTreeMap<String, Variable>, n: usize| {
+            declared.iter().fold(n, |n, (name, v)| {
                 v.allowed.iter().flatten().fold(
                     n.saturating_add(name.len() + v.default.len() + 64),
                     |n, a| n.saturating_add(a.len() + 32),
                 )
-            },
-        )
+            })
+        };
+        let duplicates = self.duplicates.iter().fold(0usize, |n, declared| {
+            variables(declared, n.saturating_add(64))
+        });
+        let own = self.url.len()
+            + self
+                .destination
+                .as_ref()
+                .map_or(0, |d| d.canonical.len() + d.client.len())
+            + 64;
+        variables(&self.variables, duplicates.saturating_add(own))
     }
     fn variable(&self, name: &str) -> Option<&Variable> {
         self.variables.get(name)
@@ -102,6 +110,38 @@ impl Server {
             target_bytes,
         )?;
         resolved(&url, self.base.as_deref()).filter(|url| serialized(url))
+    }
+    /// The variables a choice must still supply, when this URL is declared more than once
+    /// with different variables and the supplied values leave the declarations expanding to
+    /// different URLs: then no server is elected, and these are asked for. Empty when the
+    /// URL elects one server.
+    pub fn undecided(&self, choice: &Choice<'_>, target_bytes: usize) -> Vec<&str> {
+        if self.duplicates.is_empty() {
+            return Vec::new();
+        }
+        let supplied = |name: &str| {
+            choice
+                .variables
+                .and_then(|v| v.get(name))
+                .and_then(JsonRef::as_str)
+        };
+        let expand = |declared: &BTreeMap<String, Variable>| {
+            substitute(
+                &self.url,
+                |name| supplied(name).or_else(|| declared.get(name).map(|v| v.default.as_str())),
+                target_bytes,
+            )
+        };
+        let first = expand(&self.variables);
+        if first.is_some() && self.duplicates.iter().all(|d| expand(d) == first) {
+            return Vec::new();
+        }
+        // The variables the URL uses that the choice does not supply.
+        self.variables
+            .iter()
+            .filter(|(name, v)| v.used && supplied(name).is_none())
+            .map(|(name, _)| name.as_str())
+            .collect()
     }
     /// Whether the live-input rule lets the first request go to `destination`. A server
     /// declared in a resource obtained by reference is live input, as a retrieved document
@@ -263,9 +303,9 @@ impl Lists {
         budget: &mut usize,
         control: &dyn WorkControl,
     ) -> Result<Analyzed, Error> {
-        // The first declaration of each URL, and whether every later declaration of that
-        // URL repeats its variables as the same JSON value. Later ones are dropped.
-        let mut consistent: Vec<Option<bool>> = vec![None; described.len()];
+        // The first declaration of each URL, and the later declarations of that URL whose
+        // variables are not the same JSON value. Later ones are dropped from the list.
+        let mut consistent: Vec<Option<Vec<usize>>> = vec![None; described.len()];
         let mut first = BTreeMap::new();
         // A first declaration's variables as exact JSON, parsed once when a later
         // declaration of its URL is written differently.
@@ -279,7 +319,7 @@ impl Lists {
             match first.entry(description.url.as_str()) {
                 Entry::Vacant(entry) => {
                     entry.insert(index);
-                    consistent[index] = Some(true);
+                    consistent[index] = Some(Vec::new());
                 }
                 Entry::Occupied(entry) => {
                     let earlier = *entry.get();
@@ -288,8 +328,8 @@ impl Lists {
                         description.variables.as_ref(),
                         parsed.entry(earlier).or_default(),
                     );
-                    if let Some(consistent) = &mut consistent[earlier] {
-                        *consistent &= same;
+                    if !same && let Some(differing) = &mut consistent[earlier] {
+                        differing.push(index);
                     }
                 }
             }
@@ -305,11 +345,25 @@ impl Lists {
                 .clone()
         };
         let mut servers = Vec::new();
+        // Each differing later declaration's variables, read before the list is consumed.
+        let mut duplicates = BTreeMap::new();
+        for (index, differing) in consistent.iter().enumerate() {
+            for later in differing.iter().flatten() {
+                check(control)?;
+                duplicates
+                    .entry(index)
+                    .or_insert_with(Vec::new)
+                    .push(declared_variables(
+                        described[*later].variables.as_ref(),
+                        control,
+                    )?);
+            }
+        }
         for ((index, description), consistent) in described.into_iter().enumerate().zip(consistent)
         {
-            let Some(consistent) = consistent else {
+            if consistent.is_none() {
                 continue;
-            };
+            }
             check(control)?;
             let mut server = declare(
                 index,
@@ -319,7 +373,15 @@ impl Lists {
                 self.target_bytes,
                 control,
             )?;
-            server.usable &= consistent;
+            // A later declaration whose variables cannot be read leaves the URL unusable.
+            match duplicates
+                .remove(&index)
+                .map(|d| d.into_iter().collect::<Option<Vec<_>>>())
+            {
+                None => {}
+                Some(Some(differing)) => server.duplicates = differing,
+                Some(None) => server.usable = false,
+            }
             server.live = live;
             charge(budget, server.retained_bytes())?;
             servers.push(server);
@@ -389,6 +451,7 @@ fn declare(
         destination: None,
         usable: false,
         live: false,
+        duplicates: Vec::new(),
     };
     let Some(mut declared) = declared_variables(variables, control)? else {
         return Ok(server);

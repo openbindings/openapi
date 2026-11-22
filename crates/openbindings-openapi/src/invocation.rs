@@ -486,6 +486,18 @@ fn prepare_request<T>(
             ));
         }
     };
+    // One URL declared with different variables elects a server only when the supplied
+    // variables make every declaration expand alike; otherwise they are asked for.
+    let undecided = server.undecided(&choice, options.limits.target_bytes);
+    if !undecided.is_empty() {
+        return Err(challenge::server(
+            SERVER,
+            &[server.url.as_str()],
+            None,
+            &undecided,
+            options.result_bytes,
+        ));
+    }
     // The destination keys the credentials: the origin of the server URL after election,
     // variable substitution and relative resolution.
     let destination = server.destination(&choice, options.limits.target_bytes)?;

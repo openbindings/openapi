@@ -568,12 +568,13 @@ async fn several_servers_are_chosen_by_url_at_the_server_point() {
                 .unwrap(),
             "https://same.example.test/ping"
         );
-        // One URL declared with different variables cannot be told apart by a choice.
+        // One URL declared with different variables is told apart by the variables it
+        // needs; whose declarations' own variables cannot be read, it is unusable.
         let document = ping(
             version,
             Some(json!([
                 {"url": "https://{host}.example.test", "variables": {"host": {"default": "one"}}},
-                {"url": "https://{host}.example.test", "variables": {"host": {"default": "two"}}}
+                {"url": "https://{host}.example.test", "variables": {"host": {"enum": []}}}
             ])),
         );
         unsupported(
@@ -695,14 +696,31 @@ async fn declarations_of_one_url_with_equal_variables_count_once_however_written
             "https://us.example.test/ping",
             "{version}"
         );
-        // Different variables still leave the URL unusable: a choice cannot tell them apart.
+        // With different variables the URL elects a server only when the supplied values
+        // make both declarations expand alike; otherwise the variable is asked for.
         let differing = text.replacen(r#""default" : "eu""#, r#""default" : "us""#, 1);
         assert_ne!(differing, text);
         let src = Source {
             kind: kind.into(),
             data: json!({"document": differing}).to_string(),
         };
-        unsupported(&src, "server-profile-unimplemented").await;
+        let error = targets(&src, "/ping", "get", None).await.unwrap_err();
+        let schema = &challenge(&error)["schema"]["properties"]["server"];
+        assert_eq!(
+            schema["properties"]["url"]["enum"],
+            json!(["https://{region}.example.test"]),
+            "{version}"
+        );
+        assert_eq!(
+            schema["properties"]["variables"]["required"],
+            json!(["region"]),
+            "{version}"
+        );
+        assert_eq!(
+            targets(&src, "/ping", "get", Some(&us)).await.unwrap(),
+            "https://us.example.test/ping",
+            "{version}"
+        );
     }
 }
 
