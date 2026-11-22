@@ -192,7 +192,10 @@ implementation-unsupported (`openbindings.openapi.server-profile-unimplemented`)
 Server URLs come from the document and are untrusted, so their analysis is linear in the
 declarations. Each distinct list is analyzed once per prepared source and shared by every
 operation whose effective list it is; what it retains is charged to `result_bytes` once,
-as it is built, and cancellation is checked between declarations.
+as it is built, and cancellation is checked between declarations. A template is never
+expanded past the client's `Limits::target_bytes`, the most a request target may hold:
+expanded with its defaults beyond it, the source's analysis stops as an exhausted budget
+(`target-limit`); with supplied values beyond it, the call refuses before any request.
 
 ### Security selection
 

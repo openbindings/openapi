@@ -4,7 +4,10 @@
 mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
-use openbindings_openapi::{KIND_30, KIND_31, OpenApi, Options, SERVER_POINT_30, SERVER_POINT_31};
+use openbindings_openapi::{
+    ErrorKind, KIND_30, KIND_31, OpenApi, Options, SECURITY_POINT_30, SECURITY_POINT_31,
+    SERVER_POINT_30, SERVER_POINT_31,
+};
 use serde_json_compat::{Value, json};
 use wire::{Seen, call, host, source};
 
@@ -12,6 +15,7 @@ const KINDS: [(&str, &str, &str); 2] = [
     (KIND_31, "3.1.2", SERVER_POINT_31),
     (KIND_30, "3.0.4", SERVER_POINT_30),
 ];
+const SECURITY: [&str; 2] = [SECURITY_POINT_31, SECURITY_POINT_30];
 
 /// `operations` operations `GET /r{n}`, all inheriting the document's `servers`.
 fn document(version: &str, servers: Value, operations: usize) -> Value {
@@ -112,5 +116,99 @@ async fn a_template_with_many_variables_is_analyzed_in_one_pass() {
         let pulled = sdk::pulled(&OpenApi::default(), kind, &src.data).await;
         assert_eq!(sdk::added(&pulled).len(), 4, "{version}");
         assert!(sdk::omissions(&pulled).is_empty(), "{version}");
+    }
+}
+
+/// Options whose client request-target budget is `bytes`.
+fn target_budget(bytes: usize) -> Options {
+    let mut options = Options::default();
+    options.limits.target_bytes = bytes;
+    options
+}
+
+#[tokio::test]
+async fn a_template_is_expanded_within_the_request_target_budget() {
+    for (kind, version, _) in KINDS {
+        // One variable used 64 times: its default is expanded once per use.
+        let url = format!("https://api.example.test/{}", "{p}".repeat(64));
+        let servers =
+            |default: &str| json!([{"url": url, "variables": {"p": {"default": default}}}]);
+        let fits = source(kind, &document(version, servers(&"a".repeat(32)), 1), None);
+        let pulled = sdk::pulled(
+            &OpenApi::new(target_budget(4096)).unwrap(),
+            kind,
+            &fits.data,
+        )
+        .await;
+        assert_eq!(sdk::added(&pulled).len(), 1, "{version}");
+        // 64 uses of 64 bytes are longer than the 4 KiB budget: the analysis stops there,
+        // as an exhausted budget, before the expansion grows past it.
+        let long = source(kind, &document(version, servers(&"a".repeat(64)), 1), None);
+        let error = sdk::pull(
+            &OpenApi::new(target_budget(4096)).unwrap(),
+            sdk::empty(kind, &long.data),
+            sdk::SOURCE,
+        )
+        .await
+        .err()
+        .map(sdk::operational)
+        .unwrap();
+        assert_eq!(
+            (error.kind(), error.code()),
+            (ErrorKind::Limit, "target-limit"),
+            "{version}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn supplied_variables_are_expanded_within_the_request_target_budget() {
+    for ((kind, version, point), security) in KINDS.into_iter().zip(SECURITY) {
+        let url = format!("https://api.example.test/{}", "{p}".repeat(64));
+        let mut document = document(
+            version,
+            json!([{"url": url, "variables": {"p": {"default": "x"}}}]),
+            1,
+        );
+        document["components"] =
+            json!({"securitySchemes": {"Token": {"type": "http", "scheme": "bearer"}}});
+        document["security"] = json!([{"Token": []}]);
+        let src = source(kind, &document, None);
+        let seen = Seen::default();
+        let provider = OpenApi::new(target_budget(4096))
+            .unwrap()
+            .with_transport(host(seen.clone()));
+        let context = |value: &str| {
+            json!({"configuration": {
+                point: {"variables": {"p": value}},
+                security: {}
+            }})
+        };
+        // Within the budget, the destination is known and its credential is asked for.
+        let error = call(
+            &provider,
+            &src,
+            "/r0",
+            "get",
+            &["{}"],
+            Some(&context(&"b".repeat(32))),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "CONTEXT_REQUIRED", "{version}");
+        // Supplied values expanding past the budget name no destination: refused before
+        // any credential is asked for, and before the host.
+        let error = call(
+            &provider,
+            &src,
+            "/r0",
+            "get",
+            &["{}"],
+            Some(&context(&"b".repeat(64))),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "ERR_REFUSED", "{version}");
+        assert!(seen.borrow().is_empty());
     }
 }

@@ -264,7 +264,7 @@ pub(crate) fn prepare(
         .get("webhooks")
         .is_some_and(|v| v.members().is_none_or(|mut m| m.next().is_some()));
     let mut remaining = options.result_bytes;
-    let mut servers = crate::server::Lists::default();
+    let mut servers = crate::server::Lists::new(options.limits.target_bytes);
     let mut seen = BTreeSet::new();
     let mut units = Vec::new();
     // Naming inputs per unit: lowercase method and the raw `operationId` value.

@@ -377,7 +377,7 @@ fn prepare_request<T>(
     // Only an authenticated profile needs the destination origin, which a templated
     // server resolves for this choice.
     let origin = if profile.security.iter().any(|a| !a.is_empty()) {
-        server.origin(&choice)?
+        server.origin(&choice, provider.options.limits.target_bytes)?
     } else {
         Cow::Borrowed("")
     };

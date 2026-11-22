@@ -7,7 +7,8 @@
 //! Server URLs come from the document and are untrusted, so their analysis is linear in
 //! the declarations: each distinct list is analyzed once per prepared source and shared by
 //! every operation whose effective list it is, charged to `result_bytes` as it is built,
-//! and cancellable between declarations.
+//! and cancellable between declarations. No expanded template is longer than the client's
+//! request-target budget (`Limits::target_bytes`), which the client also refuses.
 use crate::{Error, ErrorKind, check};
 use dynamic_openapi_client::{
     Document, Operation, RequestBuilder, exact::Value, inspect::ServerDescription, uri,
@@ -62,7 +63,12 @@ impl Server {
         self.variables.get(name)
     }
     /// The origin of the destination this choice resolves to, in one pass over the URL.
-    pub fn origin<'a>(&'a self, choice: &Choice<'_>) -> Result<Cow<'a, str>, InvocationError> {
+    /// A choice whose expansion would be longer than `target_bytes` names no destination.
+    pub fn origin<'a>(
+        &'a self,
+        choice: &Choice<'_>,
+        target_bytes: usize,
+    ) -> Result<Cow<'a, str>, InvocationError> {
         if let Some(origin) = &self.origin {
             return Ok(Cow::Borrowed(origin));
         }
@@ -72,9 +78,11 @@ impl Server {
                 .and_then(|v| v.get(name))
                 .and_then(JsonRef::as_str)
         };
-        let url = substitute(&self.url, |name| {
-            supplied(name).or_else(|| self.variable(name).map(|v| v.default.as_str()))
-        })
+        let url = substitute(
+            &self.url,
+            |name| supplied(name).or_else(|| self.variable(name).map(|v| v.default.as_str())),
+            target_bytes,
+        )
         .ok_or_else(InvocationError::refused)?;
         target_origin(&url, self.base.as_deref())
             .map(Cow::Owned)
@@ -87,8 +95,9 @@ impl Server {
 pub(crate) type Analyzed = Result<Arc<[Server]>, &'static str>;
 /// The effective server lists of one prepared source, each analyzed once and shared by
 /// every operation whose effective list it is.
-#[derive(Default)]
 pub(crate) struct Lists {
+    /// The client's request-target budget, which no template expansion exceeds.
+    target_bytes: usize,
     /// Each analyzed list by the [`identity`] of the value that identifies it.
     analyzed: BTreeMap<(usize, usize), Analyzed>,
     /// The entry document's own `servers` member, looked up once.
@@ -98,6 +107,16 @@ pub(crate) struct Lists {
     pub examined: usize,
 }
 impl Lists {
+    /// No list analyzed yet, under the client's request-target budget.
+    pub fn new(target_bytes: usize) -> Self {
+        Self {
+            target_bytes,
+            analyzed: BTreeMap::new(),
+            document_servers: None,
+            #[cfg(test)]
+            examined: 0,
+        }
+    }
     /// The effective servers in election order, one entry per distinct URL. Two
     /// declarations of one URL with different variables cannot be told apart by a choice,
     /// so that URL is unusable. `Ok(Err(_))` means none of them can be used; `Err` stops
@@ -212,6 +231,7 @@ impl Lists {
                 description.url,
                 description.variables.as_ref(),
                 &mut lookup,
+                self.target_bytes,
                 control,
             )?;
             server.usable &= consistent;
@@ -272,6 +292,7 @@ fn declare(
     url: String,
     variables: Option<&Value>,
     base: &mut impl FnMut() -> Option<Arc<str>>,
+    target_bytes: usize,
     control: &dyn WorkControl,
 ) -> Result<Server, Error> {
     let mut server = Server {
@@ -285,9 +306,9 @@ fn declare(
     let Some(mut declared) = declared_variables(variables, control)? else {
         return Ok(server);
     };
-    let resolved = with_defaults(&server.url, &mut declared);
+    let resolved = with_defaults(&server.url, &mut declared, target_bytes);
     server.variables = declared;
-    let Some((resolved, templated)) = resolved else {
+    let Some((resolved, templated)) = resolved? else {
         return Ok(server);
     };
     // Only a relative URL needs its base.
@@ -304,25 +325,38 @@ fn declare(
     Ok(server)
 }
 /// The URL with every variable at its default, and whether it has variables. Each
-/// variable the template uses is marked used; an undeclared one makes the URL unusable.
+/// variable the template uses is marked used; an undeclared one makes the URL unusable
+/// (`Ok(None)`). An expansion longer than `target_bytes` is an exhausted budget: the
+/// client would refuse it, and it is never built.
 fn with_defaults<'u>(
     url: &'u str,
     declared: &mut BTreeMap<String, Variable>,
-) -> Option<(Cow<'u, str>, bool)> {
+    target_bytes: usize,
+) -> Result<Option<(Cow<'u, str>, bool)>, Error> {
     if !url.contains(['{', '}']) {
-        return Some((Cow::Borrowed(url), false));
+        return Ok(Some((Cow::Borrowed(url), false)));
     }
-    let pieces = pieces(url)?;
+    let Some(pieces) = pieces(url) else {
+        return Ok(None);
+    };
     for piece in &pieces {
         if let Piece::Variable(name) = piece {
-            declared.get_mut(*name)?.used = true;
+            let Some(variable) = declared.get_mut(*name) else {
+                return Ok(None);
+            };
+            variable.used = true;
         }
     }
     let declared = &*declared;
-    join(&pieces, |name| {
-        declared.get(name).map(|v| v.default.as_str())
-    })
-    .map(|url| (Cow::Owned(url), true))
+    match join(
+        &pieces,
+        |name| declared.get(name).map(|v| v.default.as_str()),
+        target_bytes,
+    ) {
+        Ok(url) => Ok(Some((Cow::Owned(url), true))),
+        Err(Unjoined::Unusable) => Ok(None),
+        Err(Unjoined::TooLong) => Err(Error::new(ErrorKind::Limit, "target-limit")),
+    }
 }
 /// Each declared variable needs a string `default`; a declared `enum` must be a nonempty
 /// list of strings that contains it. The client refuses anything else. `Ok(None)` means
@@ -373,6 +407,13 @@ enum Piece<'a> {
     Literal(&'a str),
     Variable(&'a str),
 }
+/// Why a template has no substitution.
+enum Unjoined {
+    /// A variable has no value, or its value holds a brace.
+    Unusable,
+    /// The substitution would be longer than the request-target budget.
+    TooLong,
+}
 /// Split a URL template as the client reads it: each `{` opens a variable name that the
 /// next `}` closes, and no `}` may stand outside one.
 fn pieces(template: &str) -> Option<Vec<Piece<'_>>> {
@@ -390,25 +431,43 @@ fn pieces(template: &str) -> Option<Vec<Piece<'_>>> {
         .all(|p| !matches!(p, Piece::Literal(text) if text.contains('}')))
         .then_some(pieces)
 }
-/// Substitute each variable; a value holding a brace cannot be substituted.
-fn join<'a>(pieces: &[Piece<'_>], value: impl Fn(&str) -> Option<&'a str>) -> Option<String> {
+/// Substitute each variable; a value holding a brace cannot be substituted. The URL is
+/// never longer than `target_bytes`: each piece is checked before it is copied, so a
+/// value repeated many times cannot build more. The client refuses a longer target too.
+fn join<'a>(
+    pieces: &[Piece<'_>],
+    value: impl Fn(&str) -> Option<&'a str>,
+    target_bytes: usize,
+) -> Result<String, Unjoined> {
     let mut out = String::new();
     for piece in pieces {
-        match piece {
-            Piece::Literal(text) => out.push_str(text),
+        let text = match piece {
+            Piece::Literal(text) => text,
             Piece::Variable(name) => {
-                let replacement = value(name)?;
+                let replacement = value(name).ok_or(Unjoined::Unusable)?;
                 if replacement.contains(['{', '}']) {
-                    return None;
+                    return Err(Unjoined::Unusable);
                 }
-                out.push_str(replacement);
+                replacement
             }
+        };
+        if out
+            .len()
+            .checked_add(text.len())
+            .is_none_or(|n| n > target_bytes)
+        {
+            return Err(Unjoined::TooLong);
         }
+        out.push_str(text);
     }
-    Some(out)
+    Ok(out)
 }
-fn substitute<'a>(template: &str, value: impl Fn(&str) -> Option<&'a str>) -> Option<String> {
-    join(&pieces(template)?, value)
+fn substitute<'a>(
+    template: &str,
+    value: impl Fn(&str) -> Option<&'a str>,
+    target_bytes: usize,
+) -> Option<String> {
+    join(&pieces(template)?, value, target_bytes).ok()
 }
 /// The origin of a server URL's destination, resolving a relative URL against its base.
 /// A URL with a query or fragment, or one that does not reach an `http` or `https`
@@ -515,12 +574,13 @@ mod tests {
             "bad" => Some("{"),
             _ => None,
         };
+        let unbounded = usize::MAX;
         assert_eq!(
-            substitute("https://{a}.test/{b}", value).as_deref(),
+            substitute("https://{a}.test/{b}", value, unbounded).as_deref(),
             Some("https://x.test/y")
         );
         assert_eq!(
-            substitute("https://plain.test", value).as_deref(),
+            substitute("https://plain.test", value, unbounded).as_deref(),
             Some("https://plain.test")
         );
         for template in [
@@ -530,8 +590,17 @@ mod tests {
             "https://{c}.test",
             "https://{bad}.test",
         ] {
-            assert!(substitute(template, value).is_none(), "{template}");
+            assert!(
+                substitute(template, value, unbounded).is_none(),
+                "{template}"
+            );
         }
+        // The expanded URL, 16 bytes here, is never longer than the budget.
+        assert_eq!(
+            substitute("https://{a}.test/{b}", value, 16).as_deref(),
+            Some("https://x.test/y")
+        );
+        assert!(substitute("https://{a}.test/{b}", value, 15).is_none());
     }
     #[test]
     fn origins_resolve_relative_urls_against_their_base() {
@@ -685,20 +754,32 @@ mod tests {
         )
         .unwrap();
         let control = Asked::default();
-        let server = declare(0, template, Some(&variables), &mut || None, &control).unwrap();
+        // Lookups by name are under test here; the target budget is tested on its own.
+        let unbounded = usize::MAX;
+        let server = declare(
+            0,
+            template,
+            Some(&variables),
+            &mut || None,
+            unbounded,
+            &control,
+        )
+        .unwrap();
         assert!(server.usable());
         assert_eq!(server.variables.len(), N);
         assert!(server.variables.values().all(|v| v.used));
         // Unresolved until the choice is known, the origin follows the supplied value.
         assert_eq!(
-            server.origin(&Choice { variables: None }).unwrap(),
+            server
+                .origin(&Choice { variables: None }, unbounded)
+                .unwrap(),
             "https://d.example.test:443"
         );
         let point = JsonValue::parse(json!({"variables": supplied}).to_string()).unwrap();
         let servers = [server];
         let (chosen, choice) = choose(&servers, Some(point.view())).unwrap().unwrap();
         assert_eq!(
-            chosen.origin(&choice).unwrap(),
+            chosen.origin(&choice, unbounded).unwrap(),
             "https://s0.example.test:443"
         );
     }
