@@ -117,6 +117,9 @@ struct Reply {
     status: u16,
     headers: Vec<Header>,
     body: &'static str,
+    state: BodyState,
+    /// The host's report of a transport failure, if it had one.
+    failure: Option<&'static str>,
     delivery: HeaderDelivery,
     opaque: bool,
 }
@@ -126,6 +129,8 @@ impl Reply {
             status,
             headers: vec![],
             body: "",
+            state: BodyState::Complete,
+            failure: None,
             delivery: HeaderDelivery::Complete,
             opaque: false,
         }
@@ -151,7 +156,7 @@ impl Reply {
             self.status,
             self.headers,
             Arc::from(self.body.as_bytes()),
-            BodyState::Complete,
+            self.state,
             Provenance::Wire,
         );
         response.header_delivery = self.delivery;
@@ -159,7 +164,7 @@ impl Reply {
         TransportResult {
             upload: UploadState::Complete,
             response: Some(response),
-            error_detail: None,
+            error_detail: self.failure.map(Arc::from),
         }
     }
 }
@@ -410,6 +415,81 @@ async fn twenty_redirects_are_followed_and_a_twenty_first_fails() {
                 run_with(options, &src, "/items", "get", "{}", None, chain(redirects)).await;
             assert_eq!(result.is_ok(), ok, "{limit} {redirects}");
             assert_eq!(log.executed(), limit.min(redirects) + 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_host_limit_above_twenty_is_held_at_twenty() {
+    for (kind, version, _) in KINDS {
+        let src = source(kind, version);
+        let chain = |redirects: usize| {
+            let mut replies: Vec<_> = (0..redirects)
+                .map(|n| Reply::to(302, &format!("/hop/{n}")))
+                .collect();
+            replies.push(Reply::ok());
+            replies
+        };
+        // The kinds follow at most 20 redirects; a higher host setting does not raise it.
+        for limit in [21, 1000, usize::MAX] {
+            let mut options = Options::default();
+            options.limits.redirects = limit;
+            let (result, log) = run_with(
+                options.clone(),
+                &src,
+                "/items",
+                "get",
+                "{}",
+                None,
+                chain(21),
+            )
+            .await;
+            failed(result);
+            assert_eq!(log.executed(), 21, "{version} {limit}");
+            let (result, log) =
+                run_with(options, &src, "/items", "get", "{}", None, chain(20)).await;
+            assert_eq!(result.unwrap().as_deref(), Some(OK), "{version} {limit}");
+            assert_eq!(log.executed(), 21, "{version} {limit}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_redirect_received_with_a_transport_failure_or_truncation_is_not_followed() {
+    for (kind, version, _) in KINDS {
+        let src = source(kind, version);
+        for (method, input, status) in [
+            ("post", r#"{"body":{"n":1}}"#, 307),
+            ("post", r#"{"body":{"n":1}}"#, 308),
+            ("get", "{}", 302),
+        ] {
+            // Complete headers naming a redirect, then a body the host could not finish:
+            // the call is unsuccessful and nothing more is sent.
+            for (state, failure) in [
+                (BodyState::Failed, Some("response body delivery failed")),
+                (BodyState::Truncated, None),
+                (BodyState::Complete, Some("response body delivery failed")),
+            ] {
+                let reply = Reply {
+                    body: "moved",
+                    state,
+                    failure,
+                    ..Reply::to(status, "/moved")
+                };
+                let (result, log) = run(
+                    &src,
+                    "/items",
+                    method,
+                    input,
+                    None,
+                    vec![reply, Reply::ok()],
+                )
+                .await;
+                let case = format!("{version} {method} {status} {state:?} {failure:?}");
+                failed(result);
+                assert_eq!(log.executed(), 1, "{case}");
+                assert_eq!(log.dispatched().len(), 1, "{case}");
+            }
         }
     }
 }

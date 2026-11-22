@@ -1,13 +1,17 @@
 //! Following redirects. The client's step derives the request that follows a redirect,
 //! applying the method, content, credential and downgrade rules and the chain limit
-//! (`Limits::redirects`, 20 by default). The adapter sends that request through the same
-//! `Transport::execute` as a separate call, and this module maps the step's answer onto
-//! the kinds' outcomes.
+//! (`Limits::redirects`, 20 by default and never more than [`MAX`]). The adapter sends that
+//! request through the same `Transport::execute` as a separate call, and this module maps
+//! the step's answer onto the kinds' outcomes.
 use dynamic_openapi_client::{
     Outcome,
     diagnostics::{Code, DiagnosticReason, RedirectRefusal},
-    transport::PreparedRequest,
+    transport::{BodyState, DispatchEvidence, PreparedRequest},
 };
+
+/// The most redirects the kinds follow in one invocation, the Fetch standard's limit. A
+/// host's lower `Limits::redirects` still applies; a higher one is held here.
+pub(crate) const MAX: usize = 20;
 
 /// How a received outcome ends the chain of requests when no redirect is followed.
 pub(crate) enum End {
@@ -19,6 +23,15 @@ pub(crate) enum End {
 
 /// The request that follows `outcome`, which `sent` produced, or how the chain ends.
 pub(crate) fn step(sent: &PreparedRequest, outcome: &Outcome) -> Result<PreparedRequest, End> {
+    // Only a hop the host received completely can lead to another. A reported transport
+    // failure or a truncated body makes the invocation unsuccessful before a next request
+    // is derived, whatever the headers say; a final response is refused alike when read.
+    if outcome.error().is_some()
+        || outcome.dispatch() != DispatchEvidence::Dispatched
+        || outcome.body_state() != Some(BodyState::Complete)
+    {
+        return Err(End::Failed);
+    }
     let refusal = match sent.follow_redirect(outcome) {
         Ok(Some(next)) => return Ok(next),
         // No response, a status that is not a redirect to follow (300, 304 and 305

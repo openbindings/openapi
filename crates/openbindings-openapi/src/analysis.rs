@@ -224,7 +224,11 @@ pub(crate) fn prepare(
             .map_err(|_| Error::new(ErrorKind::Unsupported, "location-unsupported"))?,
         None => ResourceInput::anonymous(text.as_bytes()),
     };
-    let mut builder = DocumentBuilder::new(options.limits.clone(), options.graph_limits.clone());
+    // The kinds follow at most 20 redirects; a lower host setting still applies. Every
+    // request prepared from this document, and every hop it leads to, keeps this limit.
+    let mut limits = options.limits.clone();
+    limits.redirects = limits.redirects.min(crate::redirect::MAX);
+    let mut builder = DocumentBuilder::new(limits, options.graph_limits.clone());
     let entry = builder
         .add(input)
         .map_err(|_| Error::new(ErrorKind::InvalidInput, "document-admission"))?;

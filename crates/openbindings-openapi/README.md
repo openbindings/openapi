@@ -313,7 +313,8 @@ repeat them:
   wherever it was applied, together with every `Authorization` and `Cookie` field, and it
   does not return on a later hop back to the original origin.
 - **Limit.** At most `Limits::redirects` redirects are followed, taken from
-  `Options.limits`: 20 by default, the Fetch standard's limit.
+  `Options.limits`: 20 by default, the Fetch standard's limit. A lower setting applies; a
+  higher one is held at 20.
 
 Cancellation is checked between hops, and dropping the invocation still cancels the hop in
 progress. Each hop is a new request the server asked for, not a replay.
@@ -327,6 +328,9 @@ A redirect that is not followed:
   completes unsuccessfully with no data.
 - **A redirect beyond the limit** completes unsuccessfully, as the Fetch standard's
   network error does.
+- **A redirect received with a transport failure or a truncated body** completes
+  unsuccessfully: the host did not receive that hop completely, so no next request is
+  derived from its headers.
 - **An unusable `Location`** completes unsuccessfully: one that is repeated, is not UTF-8
   or not a URI reference, or does not resolve to an absolute `http` or `https` URI with a
   host and no userinfo.

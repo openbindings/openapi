@@ -27,8 +27,9 @@ use std::{
 /// [`crate::Options`], and calls [`Self::execute`] once for the request and once for
 /// each redirect it follows, each a separate call. It derives the request that follows
 /// a redirect with [`PreparedRequest::follow_redirect`], at most `Limits::redirects`
-/// times (20 by default), and checks cancellation between hops. It never replays a
-/// request (including after a status or transport failure) and attaches no ambient
+/// times (20 by default, and never more than 20), and checks cancellation between hops.
+/// A hop reported with a transport failure or a truncated body is not followed. It
+/// never replays a request (including after a status or transport failure) and attaches no ambient
 /// credentials: only explicitly selected, per-attempt credentials with caller-approved
 /// origins are supplied, and none of them follows a redirect to another origin.
 /// These guarantees cover the adapter, not HTTP behavior inside the host.
