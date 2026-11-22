@@ -291,6 +291,62 @@ async fn overlapping_alternatives_take_exactly_one_answer_each() {
 }
 
 #[tokio::test]
+async fn no_credentials_chosen_while_two_alternatives_are_satisfied() {
+    for (kind, version, _) in KINDS {
+        let src = source(kind, &document(version, &[ONE]), None);
+        let both = json!({"credentials": {"Token": "fixture-Token", "Key": "fixture-Key"}});
+        let (wire, answered) =
+            strictly(&src, "/either-or-anonymous", "get", "{}", Some(both), 0).await;
+        assert_eq!(answered.len(), 1, "{version}");
+        let titles: Vec<_> = alternatives(&answered[0])
+            .iter()
+            .map(|a| a["title"].clone())
+            .collect();
+        assert_eq!(
+            titles,
+            [json!("No credentials"), json!("Key"), json!("Token")]
+        );
+        assert_eq!(
+            (wire.header("authorization"), wire.header("x-key")),
+            (None, None),
+            "{version}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_start_from_origin_grants_alone() {
+    for (kind, version, [_, _, security]) in KINDS {
+        let src = source(kind, &document(version, &[ONE]), None);
+        let granted = json!({"configuration": {security: {"origins": {"Key": [ONE]}}}});
+        let (wire, answered) = strictly(&src, "/either", "get", "{}", Some(granted), 0).await;
+        assert_eq!(answered.len(), 1, "{version}");
+        assert_eq!(
+            (wire.header("authorization"), wire.header("x-key")),
+            (None, Some("fixture-Key")),
+            "{version}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_start_from_a_scheme_choice_alone() {
+    for (kind, version, [_, _, security]) in KINDS {
+        let src = source(kind, &document(version, &[ONE]), None);
+        let chosen = json!({"configuration": {security: {"schemes": ["Key"]}}});
+        let (wire, answered) = strictly(&src, "/either", "get", "{}", Some(chosen), 0).await;
+        // The choice holds: one alternative is asked for, and only its credential is sent.
+        assert_eq!(answered.len(), 1, "{version}");
+        assert_eq!(alternatives(&answered[0]).len(), 1);
+        assert_eq!(
+            (wire.header("authorization"), wire.header("x-key")),
+            (None, Some("fixture-Key")),
+            "{version}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_templated_server_with_supplied_variables() {
     for (kind, version, [server, _, security]) in KINDS {
         // One templated server: the supplied variables are asked for again, and the grant
