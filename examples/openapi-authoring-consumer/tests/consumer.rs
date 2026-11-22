@@ -1,10 +1,45 @@
 use dynamic_openapi_client::{Document as ClientDocument, Limits, inspect::Method};
-use openapi_inspection_consumer::{author, inspect_and_author, source};
-use openbindings::{Binding, Document, JsonKind, JsonValue};
+use openapi_authoring_consumer::{BINDING, SOURCE, author, check_and_author, checked, offered};
+use openbindings::{ConformantDocument, Document, JsonKind, JsonValue};
+use openbindings_openapi::OpenApi;
+use openbindings_source_pull::CancellationToken;
+
+fn reload(text: &str) -> ConformantDocument {
+    Document::parse(text)
+        .unwrap()
+        .validate()
+        .unwrap()
+        .conformant()
+        .unwrap()
+}
+/// Each target the pull reports, added or omitted, by its operation pointer.
+fn targets(result: &openbindings_source_pull::PullResult) -> Vec<String> {
+    let report: serde_json::Value = serde_json::from_str(result.value().value().text()).unwrap();
+    let mut targets: Vec<String> = report["additions"]["bindings"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(_, b)| {
+            format!(
+                "/paths/{}/{}",
+                b["data"]["path"]
+                    .as_str()
+                    .unwrap()
+                    .replace('~', "~0")
+                    .replace('/', "~1"),
+                b["data"]["method"].as_str().unwrap()
+            )
+        })
+        .collect();
+    for entry in report["report"]["omitted"].as_array().into_iter().flatten() {
+        targets.push(entry["details"]["target"].as_str().unwrap().to_owned());
+    }
+    targets
+}
 
 const LOCATION: &str = "https://fixture.invalid/openapi.json";
 
-/// Source content carrying the description as JSON text, a string `document`.
+/// Source data carrying the description as JSON text, a string `document`.
 fn carrier(document: &str) -> String {
     serde_json::to_string(&serde_json::json!({
         "document": document,
@@ -13,14 +48,14 @@ fn carrier(document: &str) -> String {
     .unwrap()
 }
 
-/// Source content embedding the description as a JSON object, its text spliced in as
+/// Source data embedding the description as a JSON object, its text spliced in as
 /// written so its numbers keep their exact values.
 fn embedded(document: &str) -> String {
     format!(r#"{{"document":{document},"location":"{LOCATION}"}}"#)
 }
 
 #[tokio::test]
-async fn public_inspection_manual_authoring_and_exact_reload() {
+async fn public_check_pull_manual_authoring_and_exact_reload() {
     let description = r#"{"openapi":"3.1.2","x-exact":9007199254740993,"components":{"schemas":{"Opaque":{"$schema":"urn:example:unknown-dialect","const":9007199254740993}}},"paths":{"/a~b/c":{"get":{"operationId":"totally.different-É"}}}}"#;
     for (content, kind) in [
         (carrier(description), JsonKind::String),
@@ -31,16 +66,16 @@ async fn public_inspection_manual_authoring_and_exact_reload() {
 }
 
 async fn authored_and_reloaded(content: &str, kind: JsonKind) {
-    let result = inspect_and_author(content, "/paths/~1a~0b~1c/get")
+    let result = check_and_author(content, "/paths/~1a~0b~1c/get")
         .await
         .unwrap();
     assert!(result.text().contains("9007199254740993"));
     assert!(result.text().contains("urn:example:unknown-dialect"));
-    let reloaded = Document::from_json(result.clone());
-    let source = &reloaded.source("catalog-source").unwrap().unwrap();
+    let reloaded = reload(result.text());
+    let data = reloaded.source(SOURCE).unwrap().data().unwrap();
     // The OBI carries the source as authored: an embedded object stays an object, and its
     // own text is the description the client reads.
-    let document = source.content().unwrap().get("document").unwrap();
+    let document = data.get("document").unwrap();
     assert_eq!(document.kind(), kind);
     let client = ClientDocument::parse(
         document.as_str().unwrap_or(document.text()),
@@ -54,49 +89,32 @@ async fn authored_and_reloaded(content: &str, kind: JsonKind) {
         client.root().get("x-exact").unwrap().raw(),
         "9007199254740993"
     );
-    let binding = &reloaded.binding("catalog-binding").unwrap().unwrap();
-    assert_eq!(
-        binding.content().unwrap().get("path").unwrap().as_str(),
-        Some("/a~b/c")
-    );
-    assert_eq!(
-        binding.content().unwrap().get("method").unwrap().as_str(),
-        Some("get")
-    );
-    // Independent manual OBI construction does not use inspection suggestions.
+    let binding = reloaded.binding(BINDING).unwrap().data().unwrap();
+    assert_eq!(binding.get("path").unwrap().as_str(), Some("/a~b/c"));
+    assert_eq!(binding.get("method").unwrap().as_str(), Some("get"));
+    // Independent manual OBI construction does not use what the pull offers.
+    let entry = checked(&OpenApi::default(), content).await.unwrap();
     let manual = author(
-        openapi_inspection_consumer::source(content).unwrap(),
-        Binding {
-            operation: "catalog.lookup".into(),
-            source: "catalog-source".into(),
-            content: Some(JsonValue::parse(r#"{"path":"/a~b/c","method":"get"}"#).unwrap()),
-            ..Default::default()
-        },
+        entry,
+        JsonValue::parse(r#"{"path":"/a~b/c","method":"get"}"#).unwrap(),
     )
     .unwrap();
-    let manual_reload = Document::from_json(manual.clone());
-    let manual_view = manual_reload.binding("catalog-binding").unwrap().unwrap();
-    let manual_binding = manual_view.content().unwrap();
+    let manual_reload = reload(manual.text());
+    let manual_binding = manual_reload.binding(BINDING).unwrap().data().unwrap();
     assert_eq!(manual_binding.get("path").unwrap().as_str(), Some("/a~b/c"));
     assert_eq!(manual_binding.get("method").unwrap().as_str(), Some("get"));
-    assert!(
-        Document::from_json(manual.clone())
-            .validate()
-            .unwrap()
-            .conformant()
-            .is_some()
-    );
 }
 #[tokio::test]
 async fn real_resource_recovery_from_public_packages() {
-    use openbindings_openapi::{OpenApi, Options, ResourceInput};
-    use openbindings_source_inspection::Inspector;
-    let source = source(&carrier(r#"{"openapi":"3.1.2","paths":{"/mounted":{"$ref":"./paths.json#/components/pathItems/P"}}}"#)).unwrap();
-    let partial = Inspector::new(OpenApi::default())
-        .inspect(&source)
+    use openbindings_openapi::{Options, ResourceInput};
+    let data = carrier(
+        r#"{"openapi":"3.1.2","paths":{"/mounted":{"$ref":"./paths.json#/components/pathItems/P"}}}"#,
+    );
+    let entry = checked(&OpenApi::default(), &data).await.unwrap();
+    let partial = offered(&OpenApi::default(), &entry, CancellationToken::new())
         .await
         .unwrap();
-    assert!(!partial.exhaustive);
+    assert!(!partial.report().exhaustive());
     let mut options = Options::default();
     options.resources.push(
         ResourceInput::at(
@@ -105,20 +123,19 @@ async fn real_resource_recovery_from_public_packages() {
         )
         .unwrap(),
     );
-    let full = Inspector::new(OpenApi::new(options).unwrap())
-        .inspect(&source)
-        .await
-        .unwrap();
-    assert!(full.exhaustive);
-    assert_eq!(full.targets[0].source_ref, "/paths/~1mounted/get");
-    let authored = openapi_inspection_consumer::author_selected(
-        source,
-        full.targets.into_iter().next().unwrap(),
+    let full = offered(
+        &OpenApi::new(options).unwrap(),
+        &entry,
+        CancellationToken::new(),
     )
+    .await
     .unwrap();
-    let reloaded = Document::from_json(authored.clone());
-    let source = &reloaded.source("catalog-source").unwrap().unwrap();
-    let content = source.content().unwrap();
+    assert!(full.report().exhaustive());
+    assert_eq!(targets(&full), ["/paths/~1mounted/get"]);
+    let selected = openapi_authoring_consumer::target(&full, "/paths/~1mounted/get").unwrap();
+    let authored = author(entry, selected).unwrap();
+    let reloaded = reload(authored.text());
+    let content = reloaded.source(SOURCE).unwrap().data().unwrap();
     let mut graph = dynamic_openapi_client::graph::DocumentBuilder::new(
         Limits::default(),
         dynamic_openapi_client::graph::GraphLimits::default(),
@@ -152,10 +169,9 @@ async fn real_resource_recovery_from_public_packages() {
     assert_eq!(operation.value().raw(), "{}");
     assert_eq!(
         reloaded
-            .binding("catalog-binding")
+            .binding(BINDING)
             .unwrap()
-            .unwrap()
-            .content()
+            .data()
             .unwrap()
             .get("path")
             .unwrap()
@@ -165,10 +181,8 @@ async fn real_resource_recovery_from_public_packages() {
 }
 
 #[tokio::test]
-async fn inspected_neighbors_remain_preparable_after_manual_authoring_and_reload() {
+async fn offered_neighbors_remain_preparable_after_manual_authoring_and_reload() {
     use dynamic_openapi_client::diagnostics::Code;
-    use openbindings_openapi::OpenApi;
-    use openbindings_source_inspection::Inspector;
     for (path_item, target, method, expected_targets) in [
         (
             r#"{"get":{"operationId":"read"},"future":true}"#,
@@ -187,24 +201,20 @@ async fn inspected_neighbors_remain_preparable_after_manual_authoring_and_reload
             r#"{{"openapi":"3.1.2","servers":[{{"url":"https://api.example"}}],"paths":{{"/x":{path_item}}},"components":{{"pathItems":{{"P":{{"get":{{"operationId":"inner"}},"post":{{"operationId":"create"}}}}}}}}}}"#
         );
         let content = carrier(&document);
-        let inventory = Inspector::new(OpenApi::default())
-            .inspect(&source(&content).unwrap())
+        let entry = checked(&OpenApi::default(), &content).await.unwrap();
+        let inventory = offered(&OpenApi::default(), &entry, CancellationToken::new())
             .await
             .unwrap();
-        assert!(inventory.exhaustive);
-        assert_eq!(inventory.targets.len(), expected_targets);
-        assert!(
-            inventory
-                .targets
-                .iter()
-                .any(|entry| entry.source_ref == target)
-        );
-        // Inspection includes known unsupported targets; authoring selects
+        assert!(inventory.report().exhaustive());
+        let reported = targets(&inventory);
+        assert_eq!(reported.len(), expected_targets);
+        assert!(reported.iter().any(|entry| entry == target));
+        // The report includes known unsupported targets; authoring selects
         // the neighbor whose direct client preparation succeeds.
-        let authored = inspect_and_author(&content, target).await.unwrap();
-        let reloaded = Document::from_json(authored.clone());
-        let source_view = reloaded.source("catalog-source").unwrap().unwrap();
-        let document = source_view.content().unwrap().get("document").unwrap();
+        let authored = check_and_author(&content, target).await.unwrap();
+        let reloaded = reload(authored.text());
+        let data = reloaded.source(SOURCE).unwrap().data().unwrap();
+        let document = data.get("document").unwrap();
         let client =
             ClientDocument::parse(document.as_str().unwrap(), None, Limits::default()).unwrap();
         let operation = client.operation("/x", method.clone()).unwrap();

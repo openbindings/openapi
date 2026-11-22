@@ -3,7 +3,7 @@
 //! declarations, and each redirect the adapter follows is a separate host call. The
 //! suite runs natively and in the Wasm build, so the adapter's response and redirect code
 //! is exercised in both.
-use crate::{call, invoker};
+use crate::{call, context, invoker};
 use dynamic_openapi_client::{
     Cancellation, Header, Outcome,
     transport::{
@@ -12,7 +12,6 @@ use dynamic_openapi_client::{
     },
 };
 use openbindings::JsonValue;
-use openbindings_invocation::operation;
 use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
 use std::{cell::RefCell, collections::VecDeque, future::Future, pin::Pin, rc::Rc, sync::Arc};
 
@@ -113,16 +112,18 @@ pub async fn suite(v30: bool) -> usize {
         (KIND_31, include_str!("crud-fixtures/manual-3.1.2.obi.json"))
     };
     // The bearer token is granted to the records service's own origin only.
-    let context = JsonValue::parse(
-        serde_json::json!({
-            "credentials": {"Token": "crud-token"},
-            "configuration": {
-                format!("{kind}.security"): {"origins": {"Token": ["https://crud.example.test"]}}
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let context = context(
+        &JsonValue::parse(
+            serde_json::json!({
+                "credentials": {"Token": "crud-token"},
+                "configuration": {
+                    format!("{kind}.security"): {"origins": {"Token": ["https://crud.example.test"]}}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap(),
+    );
     let read = || r#"{"path":{"id":"box-7"}}"#.to_owned();
     let record = || sent("GET", RECORD, None);
     let created = r#"{"n":9007199254740993}"#;
@@ -255,12 +256,11 @@ pub async fn suite(v30: bool) -> usize {
     for case in cases {
         let received = Rc::new(RefCell::new(Vec::new()));
         let provider = OpenApi::default().with_transport(service(case.replies, received.clone()));
-        let result = call(
-            &invoker(manual, provider),
-            operation::Request::operation(case.operation).with_context(&context),
-            &case.input,
-        )
-        .await;
+        let invoker = invoker(manual, provider);
+        let request = invoker
+            .operation(case.operation)
+            .with_context(context.clone());
+        let result = call(&invoker, request, &case.input).await;
         let label = format!("{} {}", case.operation, case.input);
         assert_eq!(
             result.as_ref().map(Option::as_deref).map_err(|e| e.code()),

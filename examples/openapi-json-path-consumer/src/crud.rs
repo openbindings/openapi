@@ -1,5 +1,5 @@
 //! Public consumer with independently authored documents and literal exchanges.
-use crate::{call, invoker, source};
+use crate::{call, conformant, context, finite, invoker, pull, source};
 use dynamic_openapi_client::{
     Cancellation, Header,
     transport::{
@@ -7,13 +7,9 @@ use dynamic_openapi_client::{
         TransportResult, UploadState,
     },
 };
-use openbindings::{Document, JsonValue};
-use openbindings_interface_synthesis::{
-    CoverageStatus, SynthesisRequest, SynthesisSource, Synthesizer,
-};
-use openbindings_invocation::{BindingRequest, BindingValue, binding, operation};
+use openbindings::JsonValue;
+use openbindings_invocation::{BindingInvokerExt, BindingRequest, CancellationToken};
 use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
-use openbindings_source_inspection::Inspector;
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
 pub async fn suite(v30: bool) {
@@ -32,58 +28,35 @@ pub async fn suite(v30: bool) {
     };
     let src = source(kind, description);
     let provider = OpenApi::default();
-    let inventory = Inspector::new(&provider).inspect(&src).await.unwrap();
-    assert_eq!(inventory.targets.len(), 6);
-    assert!(inventory.targets.iter().all(|t| t.operation.is_some()));
-    let sources = [SynthesisSource {
-        name: Some("recordsApi"),
-        source: &src,
-    }];
-    let synthesis = Synthesizer::new(&provider)
-        .synthesize_with_coverage(&SynthesisRequest {
-            sources: &sources,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert!(synthesis.coverage().strict_eligible());
+    let (result, pulled) = pull(&provider, src.alone("recordsApi"), "recordsApi").await;
+    // Every one of the six targets is offered, and the pull is complete.
+    assert_eq!(result.report().added().len(), 6);
     assert!(
-        synthesis
-            .coverage()
-            .entries()
-            .iter()
-            .any(|e| e.status == CoverageStatus::Lossy)
+        result
+            .report()
+            .omitted()
+            .is_none_or(|mut o| o.next().is_none())
     );
-    let saved = synthesis.document().as_document().value().text().to_owned();
-    drop(synthesis);
+    assert!(result.report().is_complete());
+    assert!(result.report().added().any(|a| a.lossy().is_some()));
+    let saved = pulled.value().text().to_owned();
+    drop((result, pulled));
     drop(provider);
     let exchanges: serde_json::Value =
         serde_json::from_str(include_str!("crud-fixtures/exchanges.json")).unwrap();
     for saved in [manual, &saved] {
-        let document = Document::parse(saved).unwrap();
-        let draft = &document;
+        let draft = conformant(saved);
         assert_eq!(
             draft
                 .source("recordsApi")
                 .unwrap()
-                .unwrap()
-                .content()
+                .data()
                 .unwrap()
                 .get("document")
                 .and_then(|v| v.as_str()),
             Some(description)
         );
-        assert_eq!(
-            draft
-                .source("recordsApi")
-                .unwrap()
-                .unwrap()
-                .kind()
-                .unwrap()
-                .as_str()
-                .unwrap(),
-            kind
-        );
+        assert_eq!(draft.source("recordsApi").unwrap().kind(), kind);
         // Both authoring routes start with a fresh provider and source cache.
         for exchange in exchanges.as_array().unwrap() {
             let text = |field| exchange[field].as_str().unwrap();
@@ -92,15 +65,14 @@ pub async fn suite(v30: bool) {
             let binding = draft
                 .bindings()
                 .unwrap()
-                .unwrap()
                 .into_iter()
                 .find(|b| {
-                    let content = b.content().unwrap();
-                    content.get("path").and_then(|v| v.as_str()) == Some(path)
-                        && content.get("method").and_then(|v| v.as_str()) == Some(&method)
+                    let data = b.data().unwrap();
+                    data.get("path").and_then(|v| v.as_str()) == Some(path)
+                        && data.get("method").and_then(|v| v.as_str()) == Some(&method)
                 })
                 .unwrap();
-            let context = JsonValue::parse(serde_json::json!({"credentials":{"Token":"crud-token"},"configuration":{format!("{kind}.security"):{"origins":{"Token":["https://crud.example.test"]}}}}).to_string()).unwrap();
+            let context = context(&JsonValue::parse(serde_json::json!({"credentials":{"Token":"crud-token"},"configuration":{format!("{kind}.security"):{"origins":{"Token":["https://crud.example.test"]}}}}).to_string()).unwrap());
             for operation_path in [false, true] {
                 let calls = Rc::new(Cell::new(0));
                 let recorded = calls.clone();
@@ -175,31 +147,24 @@ pub async fn suite(v30: bool) {
                     },
                 );
                 let output = if operation_path {
+                    let invoker = invoker(saved, provider);
                     call(
-                        &invoker(saved, provider),
-                        operation::Request::operation(binding.operation().unwrap())
-                            .with_context(&context),
+                        &invoker,
+                        invoker
+                            .operation(binding.operation_key())
+                            .with_context(context.clone()),
                         text("input"),
                     )
                     .await
                     .unwrap()
                 } else {
-                    let invoker = binding::Invoker::new(provider);
-                    let value = BindingValue::from_json_ref(binding.value()).unwrap();
-                    let mut job = invoker.invoke(BindingRequest {
-                        source: &src,
-                        binding: &value,
-                        context: Some(&context),
-                    });
-                    let _ = job.write(JsonValue::parse(text("input")).unwrap()).await;
-                    job.close();
-                    let mut output = None;
-                    while let Some(value) = job.next().await {
-                        assert!(output.is_none());
-                        output = Some(value.unwrap().text().to_owned());
-                    }
-                    job.outcome().unwrap().unwrap();
-                    output
+                    let request = BindingRequest::new(draft.clone(), binding.key())
+                        .with_context(context.clone());
+                    let job = provider.invoke(request, CancellationToken::new()).unwrap();
+                    finite(job, JsonValue::parse(text("input")).unwrap())
+                        .await
+                        .unwrap()
+                        .map(|value| value.text().to_owned())
                 };
                 assert_eq!(output.as_deref(), exchange["output"].as_str());
                 assert_eq!(calls.get(), 1);

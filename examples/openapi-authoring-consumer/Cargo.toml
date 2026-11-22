@@ -1,5 +1,5 @@
 [package]
-name = "openapi-inspection-consumer"
+name = "openapi-authoring-consumer"
 version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -27,5 +27,5 @@ wasm-bindgen-futures = { version = "=0.4.79", optional = true }
 tokio = { version = "1.53.2", features = ["rt", "macros"] }
 
 [[example]]
-name = "inspection-measure"
+name = "authoring-measure"
 path = "examples/measure.rs"

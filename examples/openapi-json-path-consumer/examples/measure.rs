@@ -1,17 +1,19 @@
 //! CPU comparison: no socket latency, no advertised HTTP-parity claim.
 use dynamic_openapi_client as client;
-use openapi_json_path_consumer::{reply, source};
-use openbindings::{
-    Binding, Conformant, Document, Edit, JsonValue, Operation, ResourceSet, ValueOutcome,
+use openapi_json_path_consumer::{Source, conformant, finite, reply, source};
+use openbindings::{ConformantDocument, Document, Edit, ExternalSchemas, JsonValue, ValueOutcome};
+use openbindings_invocation::{
+    BindingInvoker, BindingInvokerExt, BindingRequest, CancellationToken, ContextChallenge,
+    DefaultOperationInvoker, InvocationError, OperationRequest, ProviderIo,
+    operation::BindingChoice,
 };
-use openbindings_interface_synthesis::{SynthesisRequest, SynthesisSource, Synthesizer};
-use openbindings_invocation::{BindingRequest, BindingValue, binding, operation};
+use openbindings_json_schema_evaluator::DefaultEvaluator;
 use openbindings_openapi::OpenApi;
+use openbindings_source_pull::{PullRequest, SourcePullerExt};
 use std::{
     collections::BTreeMap,
     future::Future,
     hint::black_box,
-    sync::Arc,
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
@@ -55,66 +57,71 @@ fn client_doc(text: &str) -> client::Document {
 fn schema() -> JsonValue {
     JsonValue::parse(r#"{"additionalProperties":false,"properties":{"path":{"additionalProperties":false,"properties":{},"required":[],"type":"object"},"query":{"additionalProperties":false,"properties":{},"required":[],"type":"object"}},"required":[],"type":"object"}"#).unwrap()
 }
-fn authored(source: &openbindings::Source, document: &client::Document) -> Conformant<Document> {
-    let mut draft = Document::new();
-    let sources = BTreeMap::from([("api".into(), source.clone())]);
+/// The document a pull of `source` into `source.alone("api")` gives, authored directly
+/// from the client's inventory.
+fn authored(source: &Source, document: &client::Document) -> ConformantDocument {
     let mut operations = BTreeMap::new();
     let mut bindings = BTreeMap::new();
     let schema = schema();
     for op in document.operations() {
-        // Generated paths are `/p{i}` without operationId; synthesis derives `get_p{i}`.
+        // Generated paths are `/p{i}` without operationId; the pull derives `get_p{i}`.
         let key = format!("get_{}", op.path().trim_start_matches('/'));
         operations.insert(
             key.clone(),
-            Operation {
-                input: Some(schema.clone()),
-                ..Default::default()
-            },
+            JsonValue::from_serializable(&BTreeMap::from([("input", schema.clone())])).unwrap(),
         );
-        bindings.insert(
-            key.clone(),
-            Binding {
-                operation: key,
-                source: "api".into(),
-                content: Some(
-                    JsonValue::parse(
-                        serde_json::json!({"path":op.path(),"method":"get"}).to_string(),
-                    )
-                    .unwrap(),
-                ),
-                ..Default::default()
-            },
-        );
+        let binding = serde_json::json!({"operation":key,"source":"api","data":{"path":op.path(),"method":"get"}});
+        bindings.insert(key, JsonValue::parse(binding.to_string()).unwrap());
     }
-    draft
+    let document = Document::parse(source.alone("api").value().text()).unwrap();
+    document
         .edit(&[
-            Edit::SetOperations { value: &operations },
-            Edit::SetSources { value: &sources },
-            Edit::SetBindings { value: &bindings },
+            Edit::set(
+                &["operations"],
+                JsonValue::from_serializable(&operations).unwrap(),
+            ),
+            Edit::set(
+                &["bindings"],
+                JsonValue::from_serializable(&bindings).unwrap(),
+            ),
         ])
-        .unwrap();
-    draft.validate().unwrap().conformant().unwrap()
+        .unwrap()
+        .validate()
+        .unwrap()
+        .conformant()
+        .unwrap()
 }
+/// A provider that echoes one fixed value once input closes.
 struct Echo(JsonValue);
-impl binding::BindingInvoker for Echo {
-    type Invocation<'a> = std::pin::Pin<
-        Box<dyn Future<Output = Result<(), openbindings_invocation::InvocationError>> + 'a>,
-    >;
-    fn supports_kind(&self, _: &str) -> bool {
-        true
-    }
-    fn invoke<'a>(
+impl BindingInvoker for Echo {
+    type Invoke<'a> = std::pin::Pin<Box<dyn Future<Output = Result<(), InvocationError>> + 'a>>;
+    type Preflight<'a> = std::future::Ready<Result<Option<ContextChallenge>, InvocationError>>;
+    fn handle_invoke<'a>(
         &'a self,
-        _: BindingRequest<'a>,
-        io: openbindings_invocation::ProviderIo,
-        _: openbindings_source_inspection::CancellationToken,
-    ) -> Self::Invocation<'a> {
+        _: BindingRequest,
+        io: ProviderIo,
+        _: CancellationToken,
+    ) -> Self::Invoke<'a> {
         Box::pin(async move {
             let (mut input, mut output) = io.split();
             while input.next().await.is_some() {}
-            output.emit(self.0.clone()).await
+            output.send(self.0.clone()).await
         })
     }
+    fn handle_preflight<'a>(
+        &'a self,
+        _: BindingRequest,
+        _: CancellationToken,
+    ) -> Self::Preflight<'a> {
+        std::future::ready(Ok(None))
+    }
+}
+/// One finite call over `invoke`; its one value, or none.
+fn once<F: Future<Output = Result<(), InvocationError>>>(
+    call: openbindings_invocation::Invocation<F>,
+    value: &JsonValue,
+) -> Option<JsonValue> {
+    ready(finite(call, value.clone())).unwrap()
 }
 fn main() {
     let mode = std::env::args().nth(1).unwrap();
@@ -143,47 +150,27 @@ fn main() {
         }
         let document = client_doc(&text);
         let provider = OpenApi::default();
-        let inputs = [SynthesisSource {
-            name: None,
-            source: &src,
-        }];
-        let req = SynthesisRequest {
-            sources: &inputs,
-            ..Default::default()
-        };
-        let facade = Synthesizer::new(&provider);
-        let initial = ready(facade.synthesize_with_coverage(&req)).unwrap();
-        assert_eq!(
-            initial
-                .document()
-                .as_document()
-                .clone()
-                .operations()
+        let req = PullRequest::new(src.alone("api"), "api");
+        let pull = |provider: &OpenApi| {
+            ready(provider.pull_source(req.clone(), CancellationToken::new()))
+                .ok()
                 .unwrap()
-                .len(),
-            n
-        );
-        // Baseline and candidate contain the same authored source and operation schemas.
+        };
+        let (_, initial) = pull(&provider);
+        assert_eq!(initial.operations().len(), n);
+        // Baseline and candidate contain the same source and operation schemas.
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(
-                authored(&src, &document).as_document().value().text()
-            )
-            .unwrap(),
-            serde_json::from_str::<serde_json::Value>(
-                initial.document().as_document().value().text()
-            )
-            .unwrap()
+            serde_json::from_str::<serde_json::Value>(authored(&src, &document).value().text())
+                .unwrap(),
+            serde_json::from_str::<serde_json::Value>(initial.value().text()).unwrap()
         );
         for cold in [false, true] {
             let samples = sample(|| {
                 if candidate {
                     if cold {
-                        let p = OpenApi::default();
-                        black_box(
-                            ready(Synthesizer::new(p).synthesize_with_coverage(&req)).unwrap(),
-                        );
+                        black_box(pull(&OpenApi::default()));
                     } else {
-                        black_box(ready(facade.synthesize_with_coverage(&req)).unwrap());
+                        black_box(pull(&provider));
                     }
                 } else if cold {
                     black_box(authored(&src, &client_doc(&text)));
@@ -192,7 +179,7 @@ fn main() {
                 }
             });
             rows.push(
-                serde_json::json!({"workload":"synthesis","n":n,"cold":cold,"samples_ns":samples}),
+                serde_json::json!({"workload":"pull","n":n,"cold":cold,"samples_ns":samples}),
             );
         }
     }
@@ -274,84 +261,41 @@ fn main() {
                 rows.push(serde_json::json!({"workload":"stage","stage":stage,"method":method,"bytes":bytes,"samples_ns":samples}));
             }
             let provider = OpenApi::default().with_transport(host.clone());
-            let facade = binding::Invoker::new(&provider);
-            let binding = BindingValue {
-                content: Some(
-                    JsonValue::parse(serde_json::json!({"path":"/p0","method":method}).to_string())
-                        .unwrap(),
-                ),
-                ..Default::default()
-            };
-            let echo = binding::Invoker::new(Echo(retained.clone()));
+            let binding =
+                JsonValue::parse(serde_json::json!({"path":"/p0","method":method}).to_string())
+                    .unwrap();
+            let request = src.request(&binding);
+            let echo = Echo(retained.clone());
             let samples = sample(|| {
-                let mut job = echo.invoke(BindingRequest {
-                    source: &src,
-                    binding: &binding,
-                    context: None,
-                });
-                ready(job.write(value.clone())).unwrap();
-                job.close();
-                while let Some(v) = ready(job.next()) {
-                    black_box(v.unwrap());
-                }
-                assert!(job.outcome().unwrap().is_ok());
+                let job = echo
+                    .invoke(request.clone(), CancellationToken::new())
+                    .unwrap();
+                black_box(once(job, &value).unwrap());
             });
             rows.push(serde_json::json!({"workload":"stage","stage":"checked-binding-lifecycle","method":method,"bytes":bytes,"samples_ns":samples}));
-            let mut draft = Document::new();
-            let operations = BTreeMap::from([("call".into(), Operation::default())]);
-            let sources = BTreeMap::from([("api".into(), src.clone())]);
-            let bindings = BTreeMap::from([(
-                "call".into(),
-                Binding {
-                    operation: "call".into(),
-                    source: "api".into(),
-                    content: binding.content.clone(),
-                    ..Default::default()
-                },
-            )]);
-            draft
-                .edit(&[
-                    Edit::SetOperations { value: &operations },
-                    Edit::SetSources { value: &sources },
-                    Edit::SetBindings { value: &bindings },
-                ])
-                .unwrap();
-            let document = draft.clone();
-            let operations = operation::Invoker::new(
-                document
-                    .clone()
-                    .validate()
-                    .unwrap()
-                    .conformant()
-                    .expect("conformant invocation document"),
+            let interface = request.interface.clone();
+            let operations = DefaultOperationInvoker::new(
                 &provider,
+                DefaultEvaluator::new(),
+                ExternalSchemas::default(),
             );
             for layer in ["binding", "operation"] {
                 let samples = sample(|| {
                     if candidate {
-                        if layer == "binding" {
-                            let mut job = facade.invoke(BindingRequest {
-                                source: &src,
-                                binding: &binding,
-                                context: None,
-                            });
-                            ready(job.write(value.clone())).unwrap();
-                            job.close();
-                            let out = ready(job.next()).unwrap().unwrap();
-                            assert_eq!(out.text().len(), bytes);
-                            assert!(ready(job.next()).is_none());
-                            assert!(job.outcome().unwrap().is_ok());
-                            black_box(out);
+                        let out = if layer == "binding" {
+                            let job = provider
+                                .invoke(request.clone(), CancellationToken::new())
+                                .unwrap();
+                            once(job, &value).unwrap()
                         } else {
-                            let mut job = operations.invoke(operation::Request::operation("call"));
-                            ready(job.write(value.clone())).unwrap();
-                            job.close();
-                            let out = ready(job.next()).unwrap().unwrap();
-                            assert_eq!(out.text().len(), bytes);
-                            assert!(ready(job.next()).is_none());
-                            assert!(job.outcome().unwrap().is_ok());
-                            black_box(out);
-                        }
+                            let request = OperationRequest::operation(interface.clone(), "call");
+                            let job = operations
+                                .invoke(request, CancellationToken::new())
+                                .unwrap();
+                            once(job, &value).unwrap()
+                        };
+                        assert_eq!(out.text().len(), bytes);
+                        black_box(out);
                     } else {
                         let prepared = prepare(&op);
                         let outcome = ready(host(prepared, client::Cancellation::default()));
@@ -365,18 +309,10 @@ fn main() {
             let samples = sample(|| {
                 if candidate {
                     let provider = OpenApi::default().with_transport(host.clone());
-                    let facade = binding::Invoker::new(provider);
-                    let mut job = facade.invoke(BindingRequest {
-                        source: &src,
-                        binding: &binding,
-                        context: None,
-                    });
-                    ready(job.write(value.clone())).unwrap();
-                    job.close();
-                    while let Some(v) = ready(job.next()) {
-                        black_box(v.unwrap());
-                    }
-                    assert!(job.outcome().unwrap().is_ok());
+                    let job = provider
+                        .invoke(request.clone(), CancellationToken::new())
+                        .unwrap();
+                    black_box(once(job, &value));
                 } else {
                     let d = client_doc(&text);
                     let op = d.operations().next().unwrap();
@@ -390,40 +326,42 @@ fn main() {
             });
             rows.push(serde_json::json!({"workload":"cold-setup-and-invocation","method":method,"bytes":bytes,"source_bytes":text.len(),"samples_ns":samples}));
             // Separate matched contract overhead, not attributed to protocol adaptation.
-            draft
-                .set_operation_input("call", &JsonValue::parse(r#"{"type":"object"}"#).unwrap())
-                .unwrap();
-            let doc = draft
-                .clone()
-                .validate()
-                .unwrap()
-                .conformant()
-                .expect("conformant contract document");
-            let evaluator = Arc::new(openbindings_json_schema_evaluator::DefaultEvaluator::new());
+            let doc = conformant(
+                Document::parse(interface.value().text())
+                    .unwrap()
+                    .edit(&[Edit::set(
+                        &["operations", "call", "input"],
+                        JsonValue::parse(r#"{"type":"object"}"#).unwrap(),
+                    )])
+                    .unwrap()
+                    .value()
+                    .text(),
+            );
             let call = doc.resolve_operation("call").expect("declared operation");
             let contract = call
                 .input()
                 .expect("declared input")
-                .prepare(evaluator.as_ref())
+                .prepare(&DefaultEvaluator::new(), &ExternalSchemas::default())
                 .unwrap();
-            // A prepared operation keeps a share of its invoker, held in an Arc.
-            let checked = Arc::new(
-                operation::Invoker::new(doc, &provider)
-                    .with_evaluator(evaluator, ResourceSet::default()),
-            );
-            // Retain compiled contracts for the warm workload now that core has no cache.
-            let prepared_operation = checked.prepare("call").unwrap();
+            // Retain compiled contracts for the warm workload; each attempt consumes a clone.
+            let prepared_operation = operations
+                .prepare(doc, "call", &CancellationToken::new())
+                .ok()
+                .unwrap();
             let samples = sample(|| {
                 if candidate {
-                    let mut job = prepared_operation.invoke(operation::Attempt::new());
-                    ready(job.write(value.clone())).unwrap();
-                    job.close();
-                    while let Some(v) = ready(job.next()) {
-                        black_box(v.unwrap());
-                    }
-                    assert!(job.outcome().unwrap().is_ok());
+                    let job = prepared_operation
+                        .clone()
+                        .invoke(
+                            &provider,
+                            BindingChoice::Sole,
+                            None,
+                            CancellationToken::new(),
+                        )
+                        .unwrap();
+                    black_box(once(job, &value));
                 } else {
-                    assert!(matches!(contract.validate(&value), ValueOutcome::Satisfies));
+                    assert!(matches!(contract.evaluate(&value), ValueOutcome::Satisfies));
                     let prepared = prepare(&op);
                     black_box(
                         ready(host(prepared, client::Cancellation::default()))

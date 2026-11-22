@@ -1,30 +1,38 @@
-//! Compile-only consumer: a host has already supplied the adapter, source and binding.
-//! The input is the operation's native request, an object with optional `path`, `query`,
-//! `header`, `cookie` and `body` members, and a successful call emits zero or one value.
+//! Compile-only consumer: a host has already supplied the adapter and a request naming
+//! one binding of a conformant document. The input is the operation's native request, an
+//! object with optional `path`, `query`, `header`, `cookie` and `body` members, and a
+//! successful call emits zero or one value.
 //! No value-schema evaluator, reqwest, TypeScript runtime, or executor is required.
-use openbindings::{JsonValue, Source};
-use openbindings_invocation::{BindingRequest, BindingValue, InvocationError, binding};
+use openbindings::JsonValue;
+use openbindings_invocation::{
+    BindingInvokerExt, BindingRequest, CancellationToken, InvocationError, OutputEvent,
+};
 use openbindings_openapi::{OpenApi, Transport};
 pub async fn invoke<T: Transport>(
     provider: &OpenApi<T>,
-    source: &Source,
-    binding: &BindingValue,
-    request: JsonValue,
+    request: BindingRequest,
+    value: JsonValue,
 ) -> Result<Option<JsonValue>, InvocationError> {
-    let facade = binding::Invoker::new(provider);
-    let mut job = facade.invoke(BindingRequest {
-        source,
-        binding,
-        context: None,
-    });
-    let _ = job.write(request).await;
-    job.close();
-    let mut value = None;
-    while let Some(next) = job.next().await {
-        if value.replace(next?).is_some() {
-            return Err(InvocationError::execution_failed());
+    let call = provider
+        .invoke(request, CancellationToken::new())
+        .map_err(|_| InvocationError::refused())?;
+    let (mut input, mut output) = call.split();
+    // One value fits the default input queue before output is polled. A refused send
+    // means the call has ended; its terminal says how.
+    let _ = input.send(value).await;
+    input.close();
+    let mut result = None;
+    while let Some(event) = output.next().await {
+        match event {
+            OutputEvent::Output(next) => {
+                if result.replace(next).is_some() {
+                    return Err(InvocationError::execution_failed());
+                }
+            }
+            OutputEvent::Complete => return Ok(result),
+            OutputEvent::Error(error) => return Err(error),
+            _ => {}
         }
     }
-    job.outcome().expect("drained terminal")?;
-    Ok(value)
+    Err(InvocationError::transport_closed())
 }

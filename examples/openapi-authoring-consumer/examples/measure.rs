@@ -1,8 +1,8 @@
-//! Qualification executable. Compare additional adapter work with the direct client.
+//! Qualification executable. Compare a checked pull's additional work with the direct
+//! client's parse and enumeration of the same description.
 use dynamic_openapi_client::{Document, Limits};
-use openbindings::{JsonValue, Source};
 use openbindings_openapi::{KIND_31, OpenApi};
-use openbindings_source_inspection::Inspector;
+use openbindings_source_pull::{CancellationToken, PullRequest, PullResult, SourcePullerExt};
 use serde_json::{Value, json};
 use std::{
     future::Future,
@@ -16,7 +16,7 @@ fn ready<T>(future: impl Future<Output = T>) -> T {
     match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(value) => value,
         Poll::Pending => panic!(
-            "qualification expected synchronous inspection; revise harness if implementation suspends"
+            "qualification expected a synchronous pull; revise harness if implementation suspends"
         ),
     }
 }
@@ -57,19 +57,32 @@ fn main() {
         let paths:serde_json::Map<String,Value>=(0..count).map(|i|(format!("/item/{i}"),json!({"get":{"operationId":format!("item{i}"),"responses":{"200":{"description":"OK"}}}}))).collect();
         let bytes=serde_json::to_vec(&json!({"openapi":"3.1.2","info":{"title":"Generated baseline","version":"1"},"paths":paths})).unwrap();
         let document = Document::parse(&bytes, None, Limits::default()).unwrap();
-        let carrier =
+        let data =
             serde_json::to_string(&json!({"document": std::str::from_utf8(&bytes).unwrap()}))
                 .unwrap();
-        let source = Source {
-            kind: KIND_31.into(),
-            content: Some(JsonValue::parse(&carrier).unwrap()),
-            ..Default::default()
+        let text = format!(
+            r#"{{"openbindings":"0.2.0","operations":{{}},"sources":{{"api":{{"kind":"{KIND_31}","data":{data}}}}}}}"#
+        );
+        let interface = openbindings::Document::parse(&text)
+            .unwrap()
+            .validate()
+            .unwrap()
+            .conformant()
+            .unwrap();
+        let request = PullRequest::new(interface, "api");
+        let puller = OpenApi::default();
+        let check = |result: PullResult| {
+            assert!(result.report().exhaustive());
+            assert_eq!(result.report().added().len(), count);
+            result
         };
-        let inspector = Inspector::new(OpenApi::default());
-        let check = |inventory: openbindings_source_inspection::SourceInspection| {
-            assert!(inventory.exhaustive);
-            assert_eq!(inventory.targets.len(), count);
-            inventory
+        let pull = |provider: &OpenApi| {
+            check(
+                ready(provider.pull_source(black_box(request.clone()), CancellationToken::new()))
+                    .ok()
+                    .unwrap()
+                    .0,
+            )
         };
         let baseline_cold = || {
             let d = Document::parse(black_box(&bytes), None, Limits::default()).unwrap();
@@ -77,16 +90,14 @@ fn main() {
             assert_eq!(values.len(), count);
             values
         };
-        let adapter_cold = || {
-            check(ready(Inspector::new(OpenApi::default()).inspect(black_box(&source))).unwrap())
-        };
+        let adapter_cold = || pull(&OpenApi::default());
         for _ in 0..5 {
             if mode == "baseline" {
                 black_box(baseline_cold());
                 black_box(inventory(&document));
             } else {
                 black_box(adapter_cold());
-                black_box(check(ready(inspector.inspect(&source)).unwrap()));
+                black_box(pull(&puller));
             }
         }
         let run = |cold: bool| {
@@ -99,9 +110,7 @@ fn main() {
             } else if cold {
                 sample(iterations, adapter_cold)
             } else {
-                sample(iterations * 5, || {
-                    check(ready(inspector.inspect(black_box(&source))).unwrap())
-                })
+                sample(iterations * 5, || pull(&puller))
             }
         };
         let mut samples = vec![];
@@ -124,7 +133,7 @@ fn main() {
         }
         let after = owners();
         assert_eq!(before, after);
-        workloads.push(json!({"operations":count,"sourceBytes":bytes.len(),"samples":samples,"ownerCycles":1000,"clientOwnerDelta":after.0 as i64-before.0 as i64,"sdkOwnerDelta":after.1 as i64-before.1 as i64,"clientAccountedRetainedBytes":dynamic_openapi_client::qualification::document_retained_bytes(&document),"resultJsonBytes":check(ready(inspector.inspect(&source)).unwrap()).to_json().unwrap().text().len()}));
+        workloads.push(json!({"operations":count,"sourceBytes":bytes.len(),"samples":samples,"ownerCycles":1000,"clientOwnerDelta":after.0 as i64-before.0 as i64,"sdkOwnerDelta":after.1 as i64-before.1 as i64,"clientAccountedRetainedBytes":dynamic_openapi_client::qualification::document_retained_bytes(&document),"resultJsonBytes":pull(&puller).value().value().text().len()}));
     }
     println!("{}",serde_json::to_string_pretty(&json!({"mode":mode,"workloads":workloads,"scope":"native release, generation/input-carrier construction excluded, result destruction included; logical owner accounting is not total heap or RSS"})).unwrap());
 }

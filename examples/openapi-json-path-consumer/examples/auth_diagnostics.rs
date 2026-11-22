@@ -1,9 +1,8 @@
 //! Source scaling and negative-path CPU diagnostics; no equivalent direct denominator.
 use openapi_json_path_consumer::{auth, source};
 use openbindings::JsonValue;
-use openbindings_interface_synthesis::{SynthesisRequest, SynthesisSource, Synthesizer};
 use openbindings_openapi::OpenApi;
-use openbindings_source_inspection::Inspector;
+use openbindings_source_pull::{CancellationToken, PullRequest, SourcePullerExt};
 use std::{
     collections::BTreeMap,
     future::Future,
@@ -44,48 +43,27 @@ fn main() {
             let text = serde_json::json!({"openapi":version,"info":{"title":"Auth source scaling","version":"1"},"servers":[{"url":"https://measure.invalid"}],"security":[{"Token":[],"Key":[]}],"components":{"securitySchemes":{"Token":{"type":"http","scheme":"bearer"},"Key":{"type":"apiKey","in":"header","name":"X-Key"}}},"paths":paths}).to_string();
             let src = source(kind, &text);
             let p = OpenApi::default();
-            let sources = [SynthesisSource {
-                name: Some("api"),
-                source: &src,
-            }];
-            let req = SynthesisRequest {
-                sources: &sources,
-                ..Default::default()
+            let req = PullRequest::new(src.alone("api"), "api");
+            let pull = |provider: &OpenApi| {
+                ready(provider.pull_source(req.clone(), CancellationToken::new()))
+                    .ok()
+                    .unwrap()
             };
-            let initial = ready(Synthesizer::new(&p).synthesize_with_coverage(&req)).unwrap();
-            assert_eq!(
-                initial
-                    .document()
-                    .as_document()
-                    .value()
-                    .get("operations")
-                    .unwrap()
-                    .members()
-                    .unwrap()
-                    .count(),
-                n
-            );
+            let (_, initial) = pull(&p);
+            assert_eq!(initial.operations().len(), n);
+            // A pull replaces both inspection (its report alone) and synthesis.
             for cold in [false, true] {
-                for stage in ["inspection", "synthesis-with-coverage"] {
-                    let timing = samples(|| {
-                        let fresh;
-                        let provider = if cold {
-                            fresh = OpenApi::default();
-                            &fresh
-                        } else {
-                            &p
-                        };
-                        if stage == "inspection" {
-                            black_box(ready(Inspector::new(provider).inspect(&src)).unwrap());
-                        } else {
-                            black_box(
-                                ready(Synthesizer::new(provider).synthesize_with_coverage(&req))
-                                    .unwrap(),
-                            );
-                        }
-                    });
-                    rows.push(serde_json::json!({"version":version,"stage":stage,"operations":n,"cold":cold,"source_bytes":src.content.as_ref().unwrap().bytes().len(),"samples_ns":timing,"status":"diagnostic"}));
-                }
+                let timing = samples(|| {
+                    let fresh;
+                    let provider = if cold {
+                        fresh = OpenApi::default();
+                        &fresh
+                    } else {
+                        &p
+                    };
+                    black_box(pull(provider));
+                });
+                rows.push(serde_json::json!({"version":version,"stage":"pull","operations":n,"cold":cold,"source_bytes":src.data.bytes().len(),"samples_ns":timing,"status":"diagnostic"}));
             }
         }
         let src = auth::source(kind, fixture);
@@ -149,6 +127,6 @@ fn main() {
     }
     println!(
         "{}",
-        serde_json::json!({"rows":rows,"notes":["Cold includes fresh provider and source preparation; warm retains public source analysis only.","No direct baseline claims equivalent synthesis coverage, so these source rows are diagnostic under the registered rule.","Negative-path rows include effect assertions and helper ownership/destruction; no network/heap/RSS claim."]})
+        serde_json::json!({"rows":rows,"notes":["Cold includes fresh provider and source preparation; warm retains public source analysis only.","No direct baseline claims an equivalent pull report, so these source rows are diagnostic under the registered rule.","Negative-path rows include effect assertions and helper ownership/destruction; no network/heap/RSS claim."]})
     );
 }

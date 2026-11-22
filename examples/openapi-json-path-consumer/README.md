@@ -20,22 +20,24 @@ and an actual pending JavaScript Promise; cancellation and abandonment drop the 
 Rust host future. Logical counters do not measure JS heap, resident memory or browser
 networking.
 
-`src/lib.rs` illustrates the inspection, synthesis and invocation facades. Supply the
-kind explicitly to `author` and `source`; the native and Node probes exercise 3.1.2 and
-3.0.4 through the same facades, and the adapter checks source edition and kind
-independently. `author` embeds the description in its source as a JSON object, spliced
-in as text so its numbers stay exact; `source` carries it as JSON text. `call` sends one
-native request, closes input and observes the authoritative terminal even after closed
-write admission. It retains output until success; a successful call emits at most one
-value. The panic/assert helpers around it are fixture setup, not a suggested production
-error policy. The adapter's package README documents its private kinds and capability
-limits.
+`src/lib.rs` illustrates the checked pull and invocation roles. Supply the kind
+explicitly to `author` and `source`; the native and Node probes exercise 3.1.2 and 3.0.4
+through the same roles, and the adapter checks source edition and kind independently.
+`author` embeds the description in its source as a JSON object, spliced in as text so its
+numbers stay exact, pulls that source into a document holding only it and keeps every
+addition; `source` carries the description as JSON text. `invoker` pairs a saved document
+with the default operation invoker. `call` sends one native request, closes input and
+reads the authoritative terminal even after a refused send. It retains output until
+success; a successful call emits at most one value. `drive` sends several inputs while
+it drains output, as the bounded invocation channel requires. The panic/assert helpers
+around them are fixture setup, not a suggested production error policy. The adapter's
+package README documents its private kinds and capability limits.
 
 `src/crud.rs` adds a six-operation records service. Independently authored OBI documents,
 which carry the description as JSON text, and literal exchanges live in
-`src/crud-fixtures`. Both manual and synthesized documents are reloaded, then invoked
-through binding and operation facades on 3.0.4 and 3.1.2; the empty 202 and 204
-responses emit no value. PATCH supplies a caller-owned bearer token. PUT, PATCH and
+`src/crud-fixtures`. Both manual and pulled documents are reloaded, then invoked through
+the binding and operation invokers on 3.0.4 and 3.1.2; the empty 202 and 204 responses
+emit no value. PATCH supplies a caller-owned bearer token. PUT, PATCH and
 DELETE also run over native loopback HTTP in the adapter's maintained tests.
 
 `src/responses.rs` sends the same hand-authored records documents responses their
@@ -47,16 +49,19 @@ without its bearer token, each hop a separate host call. A redirect without `Loc
 and an https to http redirect are final responses and fail without data.
 
 `src/auth.rs` and `src/auth_acceptance.rs` cover authenticated calls: security
-alternatives chosen by the credentials supplied or by `schemes`, caller-approved origins,
-challenges and deliberate new attempts, server choice with a `url`, references resolved
-against the source `location`, and context bounds. A 401, a 403 and a 302 without
-`Location` complete unsuccessfully with no data.
+alternatives chosen by the credentials supplied at `credentials[<scheme name>]` or by
+`schemes` at `configuration[<kind>.security]`, caller-approved origins, `{message, schema}`
+challenges whose titled alternatives ask for exactly the missing members, deliberate new
+attempts, server choice with a `url`, references resolved against the source `location`,
+and context bounds. Context members the kinds do not define supply nothing, and the SDK
+admits no context that repeats a member name. A 401, a 403 and a 302 without `Location`
+complete unsuccessfully with no data.
 
 The CRUD, response and authentication suites also run in the Node/Wasm probe, so the
 adapter's request, response and redirect code is exercised in the Wasm build.
 
 `examples/measure.rs` compares CPU work with the pinned client and core authoring,
-using equal source/result content for synthesis. Stage rows are descriptive diagnostics;
+using equal source/result content for a checked pull. Stage rows are descriptive diagnostics;
 registered end-to-end budgets are evaluated on paired observations. No measurements
 here establish whole-network HTTP parity or production browser/Worker performance.
 Benchmark work is stopped; the incremental-auth check remains unresolved under its original budgets.

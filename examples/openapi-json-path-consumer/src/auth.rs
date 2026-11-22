@@ -1,6 +1,7 @@
 //! Authenticated calls shared by native and local Wasm qualification: security
 //! alternatives, credential origins, challenges, server choice and context bounds.
 use crate::wire_json::{Value, json};
+use crate::{Source, call, conformant, drive, event, invoker, pull};
 use dynamic_openapi_client::{
     Cancellation, Header, Outcome,
     transport::{
@@ -8,9 +9,11 @@ use dynamic_openapi_client::{
         TransportResult, UploadState,
     },
 };
-use openbindings::{Document, JsonValue, Source};
-use openbindings_interface_synthesis::{SynthesisRequest, SynthesisSource, Synthesizer};
-use openbindings_invocation::{BindingRequest, BindingValue, InvocationError, binding, operation};
+use openbindings::{Edit, JsonValue};
+use openbindings_invocation::{
+    BindingInvoker, BindingInvokerExt, CancellationToken, Context, ContextShapeError,
+    InvocationError, InvocationSupport, OutputEvent,
+};
 use openbindings_openapi::{OpenApi, Options};
 use std::{
     cell::{Cell, RefCell},
@@ -41,11 +44,51 @@ pub fn edition(v30: bool) -> (&'static str, &'static str, &'static str, &'static
 pub fn source(kind: &str, text: &str) -> Source {
     Source {
         kind: kind.into(),
-        content: Some(value(
-            json!({"document":text,"location":"https://source.example.test/service.json"}),
-        )),
-        ..Default::default()
+        data: value(json!({"document":text,"location":"https://source.example.test/service.json"})),
+        extensions: Default::default(),
     }
+}
+/// The challenge a `CONTEXT_REQUIRED` error carries, as plain JSON.
+pub fn challenge(error: &InvocationError) -> Value {
+    assert_eq!(error.code(), "CONTEXT_REQUIRED");
+    crate::wire_json::from_str(error.data().unwrap().text()).unwrap()
+}
+/// Each alternative a challenge offers: its `oneOf` branches, or its one schema.
+pub fn alternatives(challenge: &Value) -> Vec<Value> {
+    let schema = &challenge["schema"];
+    match schema.get("oneOf") {
+        Some(branches) => branches.as_array().unwrap().clone(),
+        None => vec![schema.clone()],
+    }
+}
+/// What an alternative asks for at the configuration point `point`.
+pub fn at_point<'a>(alternative: &'a Value, point: &str) -> &'a Value {
+    &alternative["properties"]["configuration"]["properties"][point]
+}
+/// The credential names an alternative asks for.
+pub fn asked_credentials(alternative: &Value) -> Vec<String> {
+    names(&alternative["properties"]["credentials"]["required"])
+}
+/// The scheme names whose origin grants an alternative asks for at `point`.
+pub fn asked_grants(alternative: &Value, point: &str) -> Vec<String> {
+    names(&at_point(alternative, point)["properties"]["origins"]["required"])
+}
+fn names(list: &Value) -> Vec<String> {
+    list.as_array()
+        .map(|names| {
+            names
+                .iter()
+                .map(|n| n.as_str().unwrap().to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+/// The SDK admits no context that repeats a member name, so no attempt can carry one.
+pub fn unadmitted(text: &str) {
+    assert!(matches!(
+        Context::try_from(JsonValue::parse(text).unwrap()),
+        Err(ContextShapeError::DuplicateMember)
+    ));
 }
 pub fn context(kind: &str, names: &[&str]) -> Value {
     let mut credentials = crate::wire_json::Map::new();
@@ -88,7 +131,20 @@ pub fn host(
         })
     }
 }
-pub async fn binding_call<P: binding::BindingInvoker>(
+/// The request for the binding of `src` at `path` and `method`, with optional context.
+pub fn request(
+    src: &Source,
+    path: &str,
+    method: &str,
+    context: Option<&JsonValue>,
+) -> openbindings_invocation::BindingRequest {
+    let request = src.request(&value(json!({"path":path,"method":method})));
+    match context {
+        Some(context) => request.with_context(crate::context(context)),
+        None => request,
+    }
+}
+pub async fn binding_call<P: BindingInvoker>(
     p: P,
     src: &Source,
     path: &str,
@@ -96,62 +152,64 @@ pub async fn binding_call<P: binding::BindingInvoker>(
     context: Option<&JsonValue>,
     inputs: &[&str],
 ) -> Result<Vec<String>, InvocationError> {
-    let b = BindingValue {
-        content: Some(value(json!({"path":path,"method":method}))),
-        ..Default::default()
-    };
-    let invoker = binding::Invoker::new(p);
-    let mut call = invoker.invoke(BindingRequest {
-        source: src,
-        binding: &b,
-        context,
-    });
-    for v in inputs {
-        let _ = call.write(JsonValue::parse(v).unwrap()).await;
+    let call = p
+        .invoke(
+            request(src, path, method, context),
+            CancellationToken::new(),
+        )
+        .expect("admitted request");
+    let inputs = inputs
+        .iter()
+        .map(|v| JsonValue::parse(v).unwrap())
+        .collect();
+    let (values, outcome) = drive(call, inputs).await;
+    if outcome.is_err() {
+        assert!(values.is_empty());
     }
-    call.close();
-    drain(&mut call).await
+    outcome.map(|()| values.iter().map(|v| v.text().to_owned()).collect())
 }
-async fn drain<F: Future<Output = Result<(), InvocationError>>>(
-    call: &mut openbindings_invocation::Invocation<F>,
-) -> Result<Vec<String>, InvocationError> {
-    let mut out = vec![];
-    while let Some(v) = call.next().await {
-        match v {
-            Ok(v) => out.push(v.text().into()),
-            Err(e) => {
-                assert!(out.is_empty());
-                return Err(e);
-            }
-        }
-    }
-    call.outcome().expect("terminal")?;
-    Ok(out)
-}
-pub async fn operation_call<P: binding::BindingInvoker>(
+pub async fn operation_call<P: BindingInvoker + InvocationSupport>(
     p: P,
     saved: &str,
     key: &str,
     context: &JsonValue,
     input: &str,
 ) -> Result<Vec<String>, InvocationError> {
-    let invoker = operation::Invoker::new(
-        Document::parse(saved)
-            .unwrap()
-            .validate()
-            .unwrap()
-            .conformant()
-            .expect("conformant invocation document"),
-        p,
-    )
-    .with_evaluator(
-        Arc::new(openbindings_json_schema_evaluator::DefaultEvaluator::new()),
-        openbindings::ResourceSet::default(),
-    );
-    let mut call = invoker.invoke(operation::Request::operation(key).with_context(context));
-    let _ = call.write(JsonValue::parse(input).unwrap()).await;
-    call.close();
-    drain(&mut call).await
+    let invoker = invoker(saved, p);
+    let request = invoker.operation(key).with_context(crate::context(context));
+    call(&invoker, request, input)
+        .await
+        .map(|value| value.into_iter().collect())
+}
+/// The added binding's key for the target at `path` and `method`, if the pull offers it.
+pub fn offered(
+    document: &openbindings::ConformantDocument,
+    path: &str,
+    method: &str,
+) -> Option<String> {
+    document.bindings()?.into_iter().find_map(|b| {
+        let data = b.data()?;
+        (data.get("path")?.as_str() == Some(path) && data.get("method")?.as_str() == Some(method))
+            .then(|| b.key().to_owned())
+    })
+}
+/// Each omitted target's pointer and status, from the pull report.
+pub fn omitted(result: &openbindings_source_pull::PullResult) -> Vec<(String, String)> {
+    let report: Value = crate::wire_json::from_str(result.value().value().text()).unwrap();
+    report["report"]["omitted"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|e| {
+            (
+                e["details"]["target"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                e["status"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
 }
 fn assert_wire(seen: &Seen, row: &Value) {
     assert_eq!(seen.calls.get(), 1);
@@ -184,79 +242,39 @@ pub async fn suite(v30: bool) {
     let point = format!("{kind}.security");
     let oracle: Value =
         crate::wire_json::from_str(include_str!("auth-fixtures/wire-oracle.json")).unwrap();
-    let inspector = OpenApi::default();
-    assert_eq!(
-        openbindings_source_inspection::Inspector::new(&inspector)
-            .inspect(&src)
-            .await
-            .unwrap()
-            .targets
-            .len(),
-        7
-    );
-    let sources = [SynthesisSource {
-        name: Some("api"),
-        source: &src,
-    }];
-    let synthesis = Synthesizer::new(inspector)
-        .synthesize_with_coverage(&SynthesisRequest {
-            sources: &sources,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        synthesis
-            .document()
-            .as_document()
-            .value()
-            .get("operations")
-            .unwrap()
-            .members()
-            .unwrap()
-            .count(),
-        6
-    );
-    let mut generated = synthesis.into_parts().0.into_inner();
-    // Rename operations and their binding references atomically; keep all other bytes.
+    let (result, generated) = pull(&OpenApi::default(), src.alone("api"), "api").await;
+    // Seven targets: six offered, one this implementation cannot represent.
+    assert_eq!(result.report().added().len() + omitted(&result).len(), 7);
+    assert_eq!(generated.operations().len(), 6);
+    // Rename operations and their binding references in one batch; keep all other bytes.
     let mut operations = std::collections::BTreeMap::new();
-    let mut replacements = Vec::new();
-    for (index, binding) in generated
-        .bindings()
-        .unwrap()
-        .unwrap()
-        .into_iter()
-        .enumerate()
-    {
-        let old = binding.operation().unwrap();
+    let mut edits = Vec::new();
+    for (index, binding) in generated.bindings().unwrap().into_iter().enumerate() {
         let new = format!("renamed_{index}");
         let operation = generated
             .value()
             .get("operations")
             .unwrap()
-            .get(old)
+            .get(binding.operation_key())
             .unwrap()
             .to_owned();
         operations.insert(new.clone(), operation);
-        let key = binding.key().replace('~', "~0").replace('/', "~1");
-        replacements.push((
-            format!("/bindings/{key}/operation"),
-            JsonValue::from_serializable(&new).unwrap(),
+        edits.push(Edit::set(
+            &["bindings", binding.key(), "operation"],
+            JsonValue::string(&new).unwrap(),
         ));
     }
-    replacements.push((
-        "/operations".into(),
-        JsonValue::parse(crate::wire_json::to_string(&operations).unwrap()).unwrap(),
+    edits.push(Edit::set(
+        &["operations"],
+        JsonValue::from_serializable(&operations).unwrap(),
     ));
-    let edits: Vec<_> = replacements
-        .iter()
-        .map(|(pointer, value)| openbindings::Edit::Set {
-            pointer: pointer.into(),
-            value,
-        })
-        .collect();
-    generated.edit(&edits).unwrap();
-    let saved = generated.value().text().to_owned();
+    let saved = generated
+        .document()
+        .edit(&edits)
+        .unwrap()
+        .value()
+        .text()
+        .to_owned();
     for row in oracle["requests"].as_array().unwrap() {
         let names: Vec<_> = row["securitySchemes"]
             .as_array()
@@ -280,16 +298,14 @@ pub async fn suite(v30: bool) {
         );
         assert_wire(&seen, row);
         for doc in [manual, &saved] {
-            let draft = Document::parse(doc).unwrap().clone();
+            let draft = conformant(doc);
             let key = &draft
                 .bindings()
                 .unwrap()
-                .unwrap()
                 .into_iter()
-                .find(|b| b.content().unwrap().get("path").unwrap().as_str() == Some(path))
+                .find(|b| b.data().unwrap().get("path").unwrap().as_str() == Some(path))
                 .unwrap()
-                .operation()
-                .unwrap()
+                .operation_key()
                 .to_owned();
             let seen = Rc::new(Seen::default());
             let p = OpenApi::default().with_transport(host(seen.clone(), 200, OUTPUT));
@@ -332,30 +348,12 @@ pub async fn suite(v30: bool) {
             "{n}"
         );
         assert_eq!(seen.calls.get(), 0);
-        let input = [SynthesisSource {
-            name: None,
-            source: &s,
-        }];
-        let result = Synthesizer::new(OpenApi::default())
-            .synthesize_with_coverage(&SynthesisRequest {
-                sources: &input,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        assert!(result.coverage().entries().iter().any(|e|e.source_ref=="/paths/~1items/get" && e.status==openbindings_interface_synthesis::CoverageStatus::ImplementationUnsupported));
-        assert!(
-            result
-                .document()
-                .as_document()
-                .value()
-                .get("operations")
-                .unwrap()
-                .members()
-                .unwrap()
-                .count()
-                > 0
-        );
+        let (result, pulled) = pull(&OpenApi::default(), s.alone("api"), "api").await;
+        assert!(omitted(&result).contains(&(
+            "/paths/~1items/get".to_owned(),
+            "implementation-unsupported".to_owned()
+        )));
+        assert!(!pulled.operations().is_empty());
     }
     for (n, names) in [
         ("two-keys", vec!["PartnerKey", "SecondKey"]),
@@ -441,9 +439,6 @@ pub async fn suite(v30: bool) {
         c["configuration"][&point]["schemes"] = v;
         contexts.push((c, "ERR_REFUSED"));
     }
-    let mut conflict = good.clone();
-    conflict["bearerToken"] = json!("fixture-CONFLICT");
-    contexts.push((conflict, "ERR_REFUSED"));
     let mut missing = good.clone();
     missing["credentials"] = json!({});
     contexts.push((missing, "CONTEXT_REQUIRED"));
@@ -482,41 +477,44 @@ pub async fn suite(v30: bool) {
         assert!(!e.to_json().unwrap().text().contains("fixture-"));
         assert_eq!(seen.calls.get(), before);
     }
+    // A context repeating a member name never becomes an attempt's context.
     for c in [
         r#"{"credentials":{"ServiceToken":"fixture-bearer-A","ServiceToken":"fixture-bearer-B"}}"#
             .to_owned(),
         format!(r#"{{"configuration":{{"{point}":{{"schemes":["ServiceToken"],"schemes":[]}}}}}}"#),
     ] {
-        assert_eq!(
-            binding_call(
-                &p,
-                &src,
-                "/items",
-                "get",
-                Some(&JsonValue::parse(c).unwrap()),
-                &["{}"]
-            )
-            .await
-            .unwrap_err()
-            .code(),
-            "ERR_REFUSED"
-        );
+        unadmitted(&c);
         assert_eq!(seen.calls.get(), before);
     }
-    // Explicit compatibility forms and canonical origins.
+    // Canonical origins; members the kinds do not define change nothing.
     for alias in ["bearerToken", "equal"] {
         let mut c = good.clone();
-        c["bearerToken"] = json!("fixture-bearer-A");
+        c["bearerToken"] = json!("fixture-CONFLICT");
         if alias != "equal" {
             c.as_object_mut().unwrap().remove("credentials");
         }
         c["configuration"][&point]["origins"]["ServiceToken"] =
             json!(["HTTPS://API.EXAMPLE.TEST:443"]);
-        assert!(
-            binding_call(&p, &src, "/items", "get", Some(&value(c)), &["{}"])
-                .await
-                .is_ok()
-        );
+        let before = seen.calls.get();
+        let result = binding_call(&p, &src, "/items", "get", Some(&value(c)), &["{}"]).await;
+        if alias == "equal" {
+            assert!(result.is_ok());
+            let wires = seen.wires.borrow();
+            let sent = wires.last().unwrap()["headers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|h| h[0] == "authorization")
+                .unwrap()[1]
+                .clone();
+            assert_eq!(sent, "Bearer fixture-bearer-A");
+        } else {
+            // The earlier interface's flat convenience supplies no credential.
+            let e = result.unwrap_err();
+            let offered = alternatives(&challenge(&e));
+            assert_eq!(asked_credentials(&offered[0]), ["ServiceToken"]);
+            assert_eq!(seen.calls.get(), before);
+        }
     }
     for alias in ["apiKey", "apiKeys"] {
         let mut c = context(kind, &["PartnerKey"]);
@@ -526,18 +524,20 @@ pub async fn suite(v30: bool) {
         } else {
             json!({"PartnerKey":"fixture-key-A"})
         };
-        assert!(
-            binding_call(
-                &p,
-                &src,
-                "/items/new",
-                "post",
-                Some(&value(c)),
-                &["{\"body\":null}"]
-            )
-            .await
-            .is_ok()
-        );
+        let before = seen.calls.get();
+        let e = binding_call(
+            &p,
+            &src,
+            "/items/new",
+            "post",
+            Some(&value(c)),
+            &["{\"body\":null}"],
+        )
+        .await
+        .unwrap_err();
+        let offered = alternatives(&challenge(&e));
+        assert_eq!(asked_credentials(&offered[0]), ["PartnerKey"]);
+        assert_eq!(seen.calls.get(), before);
     }
     for path in ["/choice", "/optional"] {
         let before = seen.calls.get();
@@ -574,7 +574,8 @@ pub async fn suite(v30: bool) {
         .unwrap_err();
     let encoded = e.to_json().unwrap().text().to_owned();
     assert!(encoded.contains(&format!("{kind}.server")));
-    assert!(!encoded.contains("auth.bearer"));
+    // The server is chosen first; no credential is asked for yet.
+    assert!(!encoded.contains("\"credentials\""));
     let mut c = good.clone();
     c["configuration"][format!("{kind}.server")] = json!({"url": "https://api.example.test"});
     assert!(
@@ -688,28 +689,15 @@ pub async fn suite(v30: bool) {
             .unwrap()
             .contains("x-wrong-secondary")
     );
-    let sources = [SynthesisSource {
-        name: Some("api"),
-        source: &s,
-    }];
-    let result = Synthesizer::new(OpenApi::new(o.clone()).unwrap())
-        .synthesize_with_coverage(&SynthesisRequest {
-            sources: &sources,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    let saved = result.document().as_document().value().text();
-    let draft = result.document().as_document();
-    let name = &draft
+    let (_, pulled) = pull(&OpenApi::new(o.clone()).unwrap(), s.alone("api"), "api").await;
+    let saved = pulled.value().text();
+    let name = &pulled
         .bindings()
         .unwrap()
-        .unwrap()
         .into_iter()
-        .find(|b| b.content().unwrap().get("path").unwrap().as_str() == Some("/items"))
+        .find(|b| b.data().unwrap().get("path").unwrap().as_str() == Some("/items"))
         .unwrap()
-        .operation()
-        .unwrap()
+        .operation_key()
         .to_owned();
     let seen = Rc::new(Seen::default());
     assert!(
@@ -751,7 +739,6 @@ pub async fn suite(v30: bool) {
 
 /// Repeated resource/effect mix including a pending host and independent sibling.
 pub async fn cycle(v30: bool) {
-    use openbindings_source_inspection::CancellationToken;
     use std::task::Poll;
     let (kind, text, _, _) = edition(v30);
     let src = source(kind, text);
@@ -837,24 +824,15 @@ pub async fn cycle(v30: bool) {
                 }
             },
         );
-        let invoker = binding::Invoker::new(&p);
-        let b = BindingValue {
-            content: Some(value(json!({"path":"/items","method":"get"}))),
-            ..Default::default()
-        };
         let control = CancellationToken::new();
-        let mut job = invoker.invoke_with_control(
-            BindingRequest {
-                source: &src,
-                binding: &b,
-                context: Some(&good),
-            },
-            &control,
-        );
-        job.write(JsonValue::parse("{}").unwrap()).await.unwrap();
-        job.close();
+        let job = p
+            .invoke(request(&src, "/items", "get", Some(&good)), control.clone())
+            .unwrap();
+        let (mut input, mut output) = job.split();
+        input.send(JsonValue::parse("{}").unwrap()).await.unwrap();
+        input.close();
         {
-            let mut next = std::pin::pin!(job.next());
+            let mut next = std::pin::pin!(event(&mut output));
             std::future::poll_fn(|cx| {
                 assert!(next.as_mut().poll(cx).is_pending());
                 Poll::Ready(())
@@ -874,28 +852,25 @@ pub async fn cycle(v30: bool) {
         assert_eq!(effects.get(), 2);
         if !abandon {
             control.cancel();
-            assert_eq!(
-                job.next().await.unwrap().unwrap_err().code(),
-                "ERR_CANCELLED"
-            );
+            let Some(OutputEvent::Error(error)) = event(&mut output).await else {
+                panic!("cancellation ends the attempt");
+            };
+            assert_eq!(error.code(), "ERR_CANCELLED");
         }
-        drop(job);
+        drop(output);
+        drop(input);
         assert_eq!(live.get(), 0);
         let cancelled = CancellationToken::new();
         cancelled.cancel();
-        let mut before = invoker.invoke_with_control(
-            BindingRequest {
-                source: &src,
-                binding: &b,
-                context: Some(&good),
-            },
-            &cancelled,
-        );
-        before.close();
-        assert_eq!(
-            before.next().await.unwrap().unwrap_err().code(),
-            "ERR_CANCELLED"
-        );
+        let before = p
+            .invoke(request(&src, "/items", "get", Some(&good)), cancelled)
+            .unwrap();
+        let (mut input, mut output) = before.split();
+        input.close();
+        let Some(OutputEvent::Error(error)) = event(&mut output).await else {
+            panic!("a cancelled attempt ends without effect");
+        };
+        assert_eq!(error.code(), "ERR_CANCELLED");
         assert_eq!(effects.get(), 2);
     }
 }
@@ -912,10 +887,13 @@ pub async fn bounds(v30: bool) {
         let mut o = Options::default();
         o.result_bytes = mid;
         let p = OpenApi::new(o).unwrap();
-        if openbindings_source_inspection::Inspector::new(p)
-            .inspect(&src)
-            .await
-            .is_ok()
+        if openbindings_source_pull::SourcePullerExt::pull_source(
+            &p,
+            openbindings_source_pull::PullRequest::new(src.alone("api"), "api"),
+            CancellationToken::new(),
+        )
+        .await
+        .is_ok()
         {
             hi = mid
         } else {
@@ -926,11 +904,15 @@ pub async fn bounds(v30: bool) {
     for (n, ok) in [(lo, true), (lo - 1, false)] {
         let mut o = Options::default();
         o.result_bytes = n;
+        let p = OpenApi::new(o).unwrap();
         assert_eq!(
-            openbindings_source_inspection::Inspector::new(OpenApi::new(o).unwrap())
-                .inspect(&src)
-                .await
-                .is_ok(),
+            openbindings_source_pull::SourcePullerExt::pull_source(
+                &p,
+                openbindings_source_pull::PullRequest::new(src.alone("api"), "api"),
+                CancellationToken::new(),
+            )
+            .await
+            .is_ok(),
             ok
         );
     }
@@ -971,26 +953,19 @@ pub async fn bounds(v30: bool) {
     for (limit, code) in [(n, "CONTEXT_REQUIRED"), (n - 1, "ERR_EXECUTION_FAILED")] {
         let seen = Rc::new(Seen::default());
         let p = OpenApi::default().with_transport(host(seen.clone(), 200, OUTPUT));
-        let invoker = binding::Invoker::with_limits(
-            p,
-            openbindings_invocation::InvocationLimits {
-                max_error_bytes: limit,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let b = BindingValue {
-            content: Some(value(json!({"path":"/items","method":"get"}))),
-            ..Default::default()
-        };
-        let mut call = invoker.invoke(BindingRequest {
-            source: &src,
-            binding: &b,
-            context: None,
-        });
-        let _ = call.write(JsonValue::parse("{}").unwrap()).await;
-        call.close();
-        assert_eq!(drain(&mut call).await.unwrap_err().code(), code);
+        let call = p
+            .invoke_with_limits(
+                request(&src, "/items", "get", None),
+                CancellationToken::new(),
+                openbindings_invocation::InvocationLimits {
+                    max_error_bytes: limit,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (values, outcome) = drive(call, vec![JsonValue::parse("{}").unwrap()]).await;
+        assert!(values.is_empty());
+        assert_eq!(outcome.unwrap_err().code(), code);
         assert_eq!(seen.calls.get(), 0);
     }
 }
@@ -1002,35 +977,21 @@ pub async fn additional_admission(v30: bool) {
         let mut doc = base.clone();
         doc["components"]["securitySchemes"]["PartnerKey"]["name"] = json!(header);
         let src = source(kind, &doc.to_string());
-        let sources = [SynthesisSource {
-            name: None,
-            source: &src,
-        }];
-        let s = Synthesizer::new(OpenApi::default())
-            .synthesize_with_coverage(&SynthesisRequest {
-                sources: &sources,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        assert!(s.coverage().entries().iter().any(|e|e.source_ref=="/paths/~1items~1new/post" && e.status==openbindings_interface_synthesis::CoverageStatus::ImplementationUnsupported));
+        let (result, _) = pull(&OpenApi::default(), src.alone("api"), "api").await;
+        assert!(omitted(&result).contains(&(
+            "/paths/~1items~1new/post".to_owned(),
+            "implementation-unsupported".to_owned()
+        )));
     }
     base["components"]["securitySchemes"]["SecondToken"] = json!({"type":"http","scheme":"bearer"});
     base["paths"]["/items"]["get"]["security"] = json!([{"ServiceToken":[],"SecondToken":[]}]);
     let src = source(kind, &base.to_string());
-    let inspection = openbindings_source_inspection::Inspector::new(OpenApi::default())
-        .inspect(&src)
-        .await
-        .unwrap();
-    assert!(
-        inspection
-            .targets
-            .iter()
-            .find(|t| t.source_ref == "/paths/~1items/get")
-            .unwrap()
-            .operation
-            .is_none()
-    );
+    let (result, pulled) = pull(&OpenApi::default(), src.alone("api"), "api").await;
+    assert!(offered(&pulled, "/items", "get").is_none());
+    assert!(omitted(&result).contains(&(
+        "/paths/~1items/get".to_owned(),
+        "implementation-unsupported".to_owned()
+    )));
     let src = source(kind, text);
     let point = format!("{kind}.security");
     for token in ["", " ", "bad\r\nheader"] {
@@ -1070,25 +1031,15 @@ pub async fn additional_admission(v30: bool) {
     )
     .await
     .unwrap_err();
-    let error = e.to_json().unwrap();
-    let alternatives = error.get("data").unwrap().get("alternatives").unwrap();
-    assert_eq!(alternatives.elements().unwrap().count(), 3);
-    for alt in alternatives.elements().unwrap() {
-        let r = alt
-            .get("requirements")
-            .unwrap()
-            .elements()
-            .unwrap()
-            .next()
-            .unwrap();
-        assert_eq!(r.get("point").unwrap().as_str(), Some(point.as_str()));
-        let schema = r.get("schema").unwrap();
+    let offered = alternatives(&challenge(&e));
+    assert_eq!(offered.len(), 3);
+    for alt in offered {
+        // Each alternative is one exact scheme set at the security point.
+        let schema = &at_point(&alt, &point)["properties"]["schemes"];
+        assert!(schema.is_object());
         if schema.get("const").is_none() {
-            assert_eq!(schema.get("uniqueItems").unwrap().as_bool(), Some(true));
-            assert_eq!(
-                schema.get("minItems").unwrap().number_text(),
-                schema.get("maxItems").unwrap().number_text()
-            );
+            assert_eq!(schema["uniqueItems"], true);
+            assert_eq!(schema["minItems"], schema["maxItems"]);
         }
     }
 }

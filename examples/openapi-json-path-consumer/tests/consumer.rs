@@ -3,7 +3,7 @@ use dynamic_openapi_client::{
     transport::{HostCapabilities, PreparedRequest},
 };
 use openapi_json_path_consumer::*;
-use openbindings_invocation::operation;
+use openbindings_invocation::{CancellationToken, OutputEvent};
 use openbindings_openapi::OpenApi;
 use std::{cell::Cell, rc::Rc, sync::Mutex};
 
@@ -39,11 +39,9 @@ async fn package_consumer_exact_roundtrip_and_owners() {
             },
         );
         let facade = invoker(&saved, provider);
-        let document = openbindings::Document::parse(&saved).unwrap();
-        let draft = &document;
-        let name = draft.operations().unwrap().remove(0).key().to_owned();
+        let name = facade.interface.operations().remove(0).key().to_owned();
         assert_eq!(
-            call(&facade, operation::Request::operation(&name), INPUT)
+            call(&facade, facade.operation(&name), INPUT)
                 .await
                 .unwrap()
                 .as_deref(),
@@ -51,7 +49,7 @@ async fn package_consumer_exact_roundtrip_and_owners() {
         );
         assert_eq!(count.get(), 1);
         assert_eq!(
-            call(&facade, operation::Request::operation("missing"), INPUT)
+            call(&facade, facade.operation("missing"), INPUT)
                 .await
                 .unwrap_err()
                 .code(),
@@ -89,9 +87,7 @@ async fn lifecycle_mix_owners_return_to_baseline() {
     }
     async fn once(kind: &str, description: &str) {
         let saved = author(kind, description).await;
-        let document = openbindings::Document::parse(&saved).unwrap();
-        let draft = &document;
-        let name = draft.operations().unwrap().remove(0).key().to_owned();
+        let name = conformant(&saved).operations().remove(0).key().to_owned();
         for malformed in [false, true] {
             let text = if malformed { "{" } else { OUTPUT };
             let provider = OpenApi::default().with_transport(
@@ -105,14 +101,9 @@ async fn lifecycle_mix_owners_return_to_baseline() {
                         .await
                 },
             );
+            let facade = invoker(&saved, provider);
             assert_eq!(
-                call(
-                    &invoker(&saved, provider),
-                    operation::Request::operation(&name),
-                    INPUT
-                )
-                .await
-                .is_err(),
+                call(&facade, facade.operation(&name), INPUT).await.is_err(),
                 malformed
             );
         }
@@ -124,15 +115,12 @@ async fn lifecycle_mix_owners_return_to_baseline() {
         let provider = OpenApi::default().with_transport(|_: PreparedRequest, _: Cancellation| {
             std::future::pending::<dynamic_openapi_client::Outcome>()
         });
+        let facade = invoker(&choice_saved, provider);
         assert_eq!(
-            call(
-                &invoker(&choice_saved, provider),
-                operation::Request::operation(&name),
-                INPUT
-            )
-            .await
-            .unwrap_err()
-            .code(),
+            call(&facade, facade.operation(&name), INPUT)
+                .await
+                .unwrap_err()
+                .code(),
             "CONTEXT_REQUIRED"
         );
         for abandon in [false, true] {
@@ -148,15 +136,19 @@ async fn lifecycle_mix_owners_return_to_baseline() {
                     }
                 });
             let facade = invoker(&saved, provider);
-            let control = openbindings_source_inspection::CancellationToken::new();
-            let mut job =
-                facade.invoke_with_control(operation::Request::operation(&name), &control);
-            job.write(openbindings::JsonValue::parse(INPUT).unwrap())
+            let control = CancellationToken::new();
+            let job = facade
+                .operations
+                .invoke(facade.operation(&name), control.clone())
+                .unwrap();
+            let (mut input, mut output) = job.split();
+            input
+                .send(openbindings::JsonValue::parse(INPUT).unwrap())
                 .await
                 .unwrap();
-            job.close();
+            input.close();
             {
-                let mut next = std::pin::pin!(job.next());
+                let mut next = std::pin::pin!(event(&mut output));
                 std::future::poll_fn(|cx| {
                     assert!(next.as_mut().poll(cx).is_pending());
                     Poll::Ready(())
@@ -166,12 +158,13 @@ async fn lifecycle_mix_owners_return_to_baseline() {
             assert_eq!(live.get(), 1);
             if !abandon {
                 control.cancel();
-                assert_eq!(
-                    job.next().await.unwrap().unwrap_err().code(),
-                    "ERR_CANCELLED"
-                );
+                let Some(OutputEvent::Error(error)) = event(&mut output).await else {
+                    panic!("cancellation ends the attempt");
+                };
+                assert_eq!(error.code(), "ERR_CANCELLED");
             }
-            drop(job);
+            drop(output);
+            drop(input);
             assert_eq!(live.get(), 0);
         }
     }

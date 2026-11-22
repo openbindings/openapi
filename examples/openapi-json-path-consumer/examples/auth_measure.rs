@@ -1,8 +1,11 @@
 //! Registered, interleaved CPU comparisons. Manufactured credentials only.
 use dynamic_openapi_client as client;
-use openapi_json_path_consumer::{reply, source};
-use openbindings::{Binding, Document, Edit, JsonValue, Operation};
-use openbindings_invocation::{BindingRequest, BindingValue, binding, operation};
+use openapi_json_path_consumer::{finite, reply, source};
+use openbindings::{ExternalSchemas, JsonValue};
+use openbindings_invocation::{
+    BindingInvokerExt, CancellationToken, DefaultOperationInvoker, OperationRequest,
+};
+use openbindings_json_schema_evaluator::DefaultEvaluator;
 use openbindings_openapi::OpenApi;
 use std::{
     cell::Cell,
@@ -362,80 +365,44 @@ fn main() {
                                 }
                             },
                         );
+                            let binding = JsonValue::parse(
+                                serde_json::json!({"path":"/p0","method":method}).to_string(),
+                            )
+                            .unwrap();
+                            let context = openapi_json_path_consumer::context(&context);
+                            let request = src.request(&binding).with_context(context.clone());
                             if layer == "binding" {
-                                let facade = binding::Invoker::new(p);
-                                let binding = BindingValue {
-                                    content: Some(
-                                        JsonValue::parse(
-                                            serde_json::json!({"path":"/p0","method":method})
-                                                .to_string(),
-                                        )
-                                        .unwrap(),
-                                    ),
-                                    ..Default::default()
-                                };
                                 functions.push((
                                     mode,
                                     Box::new(move || {
-                                        let mut call = facade.invoke(BindingRequest {
-                                            source: &src,
-                                            binding: &binding,
-                                            context: Some(&context),
-                                        });
-                                        ready(call.write(input.clone())).unwrap();
-                                        call.close();
-                                        black_box(ready(call.next()).unwrap().unwrap());
-                                        assert!(ready(call.next()).is_none());
+                                        let call = p
+                                            .invoke(request.clone(), CancellationToken::new())
+                                            .unwrap();
+                                        black_box(
+                                            ready(finite(call, input.clone())).unwrap().unwrap(),
+                                        );
                                         oracle.finish();
                                     }),
                                 ));
                             } else {
-                                let mut draft = Document::new();
-                                let sources = BTreeMap::from([("api".into(), src)]);
-                                let operations =
-                                    BTreeMap::from([("call".into(), Operation::default())]);
-                                let bindings = BTreeMap::from([(
-                                    "call".into(),
-                                    Binding {
-                                        operation: "call".into(),
-                                        source: "api".into(),
-                                        content: Some(
-                                            JsonValue::parse(
-                                                serde_json::json!({"path":"/p0","method":method})
-                                                    .to_string(),
-                                            )
-                                            .unwrap(),
-                                        ),
-                                        ..Default::default()
-                                    },
-                                )]);
-                                draft
-                                    .edit(&[
-                                        Edit::SetOperations { value: &operations },
-                                        Edit::SetSources { value: &sources },
-                                        Edit::SetBindings { value: &bindings },
-                                    ])
-                                    .unwrap();
-                                let facade = operation::Invoker::new(
-                                    draft
-                                        .clone()
-                                        .validate()
-                                        .unwrap()
-                                        .conformant()
-                                        .expect("conformant invocation document"),
+                                let interface = request.interface.clone();
+                                let facade = DefaultOperationInvoker::new(
                                     p,
+                                    DefaultEvaluator::new(),
+                                    ExternalSchemas::default(),
                                 );
                                 functions.push((
                                     mode,
                                     Box::new(move || {
-                                        let mut call = facade.invoke(
-                                            operation::Request::operation("call")
-                                                .with_context(&context),
+                                        let request =
+                                            OperationRequest::operation(interface.clone(), "call")
+                                                .with_context(context.clone());
+                                        let call = facade
+                                            .invoke(request, CancellationToken::new())
+                                            .unwrap();
+                                        black_box(
+                                            ready(finite(call, input.clone())).unwrap().unwrap(),
                                         );
-                                        ready(call.write(input.clone())).unwrap();
-                                        call.close();
-                                        black_box(ready(call.next()).unwrap().unwrap());
-                                        assert!(ready(call.next()).is_none());
                                         oracle.finish();
                                     }),
                                 ));
