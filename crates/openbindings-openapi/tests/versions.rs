@@ -307,16 +307,25 @@ async fn parameter_types_require_a_supported_lexical_schema_dialect() {
                     .any(|(_, status, reason)| status == "implementation-unsupported"
                         && reason == "openbindings.openapi.parameter-schema-dialect-unimplemented")
             );
-            for input in [r#"{"query":{"limit":5}}"#, r#"{"query":{"limit":"abc"}}"#] {
-                assert_eq!(
-                    invoke(&provider, &src, "/ping", "get", &[input], None)
-                        .await
-                        .unwrap_err()
-                        .code(),
-                    "ERR_REFUSED"
-                );
+            // The dialect only stops a pull from describing the input. No schema of the
+            // description is evaluated on the request side, so a call is made, each value
+            // written by its own JSON type.
+            for (input, target) in [
+                (
+                    r#"{"query":{"limit":5}}"#,
+                    "https://version.example.invalid/ping?limit=5",
+                ),
+                (
+                    r#"{"query":{"limit":"abc"}}"#,
+                    "https://version.example.invalid/ping?limit=abc",
+                ),
+            ] {
+                invoke(&provider, &src, "/ping", "get", &[input], None)
+                    .await
+                    .unwrap();
+                assert_eq!(targets.borrow().last().unwrap(), target);
             }
-            assert_eq!(calls.get(), 0);
+            assert_eq!(calls.get(), 2);
         }
     }
 }
@@ -377,14 +386,11 @@ async fn schema_dialect_boundaries_do_not_invent_a_caller_contract() {
                     .any(|(_, status, _)| status == "implementation-unsupported")
             );
             assert!(generated.document.operations().is_empty());
-            assert_eq!(
-                invoke(&provider, &src, "/ping", "get", &["{}"], None)
-                    .await
-                    .unwrap_err()
-                    .code(),
-                "ERR_REFUSED"
-            );
-            assert_eq!(count.get(), 0);
+            // A call does not depend on what a pull can describe.
+            invoke(&provider, &src, "/ping", "get", &["{}"], None)
+                .await
+                .unwrap();
+            assert_eq!(count.get(), 1);
         }
     }
     // Protocol Reference Objects are resolved by the client. Conflicting siblings

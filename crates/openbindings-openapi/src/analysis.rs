@@ -46,6 +46,15 @@ pub(crate) struct Unit {
     pub metadata: Metadata,
 }
 impl Unit {
+    /// The profile a pull describes the target with, or why it cannot: the target is
+    /// unsupported, or its native request cannot be projected.
+    pub fn projected(&self) -> Result<&Profile, &'static str> {
+        let profile = self.profile.as_ref().map_err(|reason| *reason)?;
+        match profile.unprojected {
+            Some(reason) => Err(reason),
+            None => Ok(profile),
+        }
+    }
     /// The path and lowercase method its binding data names.
     fn target(&self) -> (&str, &str) {
         let member = |name| self.binding.get(name).and_then(|v| v.as_str());
@@ -117,6 +126,9 @@ pub(crate) struct Profile {
     /// canonical spelling, in ascending order, joined by `, `; `None` when none are declared.
     pub accept: Option<String>,
     pub input_schema: JsonValue,
+    /// Why a pull cannot describe the native request, when it cannot: a parameter whose
+    /// schema the projection cannot read. A call does not depend on it.
+    pub unprojected: Option<&'static str>,
     /// Whether the input schema leaves out source value constraints.
     pub input_loss: bool,
     /// Whether the responses declare schemas or headers that no output carries.
@@ -450,6 +462,56 @@ pub(crate) fn prepare(
         targets_examined: Default::default(),
     })
 }
+/// The scalar type a pull projects for a parameter, and whether its schema restricts values
+/// the projection leaves out; or why the parameter cannot be projected.
+fn projected_type(
+    kind: Kind,
+    param: &dynamic_openapi_client::inspect::Parameter,
+) -> Result<(String, bool), &'static str> {
+    let description = param
+        .schema_description()
+        .ok_or("parameter-shape-unestablished")?;
+    if kind == Kind::OpenApi31
+        && !matches!(&description.profile, SchemaProfile::JsonSchema { dialect_uri }
+            if matches!(dialect_uri.as_str(),
+                "https://spec.openapis.org/oas/3.1/dialect/base"
+                | "https://spec.openapis.org/oas/3.1/dialect/2024-11-10"
+                | "https://json-schema.org/draft/2020-12/schema"))
+    {
+        // Use the client's lexical context, including schema-level overrides.
+        // Other dialects may ignore or reinterpret the apparent type keyword.
+        return Err("parameter-schema-dialect-unimplemented");
+    }
+    let schema = description.value;
+    // The projection carries the type alone; any member that restricts a value is a
+    // source constraint it leaves out.
+    let constrained = schema
+        .members()
+        .is_none_or(|mut m| m.any(|(k, v)| !restricts_nothing(kind, k, &v)));
+    if kind == Kind::OpenApi30 {
+        // A 3.0 Schema Reference Object's siblings do not establish a type.
+        // Resolving/translating schema contracts remains outside this profile.
+        if schema.get("$ref").is_some() {
+            return Err("parameter-schema-reference-unimplemented");
+        }
+        // This implementation has no caller-to-wire mapping for null parameters, so it
+        // projects no narrower contract than the source declares.
+        if schema
+            .get("nullable")
+            .is_some_and(|v| v.as_bool() != Some(false))
+        {
+            return Err("nullable-parameter-unimplemented");
+        }
+    }
+    let scalar = schema
+        .get("type")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .ok_or("parameter-shape-unestablished")?;
+    if !matches!(scalar.as_str(), "string" | "integer" | "number" | "boolean") {
+        return Err("parameter-shape-unimplemented");
+    }
+    Ok((scalar, constrained))
+}
 /// Whether a parameter schema member restricts no value, so leaving it out of the native
 /// request projection loses no constraint: `type`, which is projected; the JSON Schema
 /// annotations and OpenAPI's own annotation keywords; specification extensions; and 3.0's
@@ -635,6 +697,10 @@ fn profile(
     let mut input_loss = false;
     let mut output_loss = false;
     let mut parameters: BTreeMap<&'static str, BTreeMap<String, bool>> = BTreeMap::new();
+    // The reason a pull cannot project the native request's schema, when it cannot. No
+    // schema of the description is evaluated on the request side, so a parameter's schema
+    // only decides what a pull can describe, never whether a call can be made.
+    let mut unprojected = None;
     for param in d.parameters.iter() {
         let location = match param.location() {
             ParameterLocation::Path => "path",
@@ -647,66 +713,35 @@ fn profile(
             || raw
                 .get("style")
                 .is_some_and(|v| v.as_str() != Some(expected_style))
+            || raw
+                .get("allowReserved")
+                .is_some_and(|v| v.as_bool() == Some(true))
         {
             return Err("parameter-representation-unimplemented".into());
-        }
-        let description = param
-            .schema_description()
-            .ok_or("parameter-shape-unestablished")?;
-        if kind == Kind::OpenApi31
-            && !matches!(&description.profile, SchemaProfile::JsonSchema { dialect_uri }
-                if matches!(dialect_uri.as_str(),
-                    "https://spec.openapis.org/oas/3.1/dialect/base"
-                    | "https://spec.openapis.org/oas/3.1/dialect/2024-11-10"
-                    | "https://json-schema.org/draft/2020-12/schema"))
-        {
-            // Use the client's lexical context, including schema-level overrides.
-            // Other dialects may ignore or reinterpret the apparent type keyword.
-            return Err("parameter-schema-dialect-unimplemented".into());
-        }
-        let schema = description.value;
-        // The projection carries the type alone; any member that restricts a value is a
-        // source constraint it leaves out.
-        let constrained = schema
-            .members()
-            .is_none_or(|mut m| m.any(|(k, v)| !restricts_nothing(kind, k, &v)));
-        if kind == Kind::OpenApi30 {
-            // A 3.0 Schema Reference Object's siblings do not establish a type.
-            // Resolving/translating schema contracts remains outside this profile.
-            if schema.get("$ref").is_some() {
-                return Err("parameter-schema-reference-unimplemented".into());
-            }
-            // This implementation has no caller-to-wire mapping for null parameters.
-            // Refuse the profile rather than synthesize a narrower claimed contract.
-            if schema
-                .get("nullable")
-                .is_some_and(|v| v.as_bool() != Some(false))
-            {
-                return Err("nullable-parameter-unimplemented".into());
-            }
-        }
-        let kind = schema
-            .get("type")
-            .and_then(|v| v.as_str().map(str::to_owned))
-            .ok_or("parameter-shape-unestablished")?;
-        if !matches!(kind.as_str(), "string" | "integer" | "number" | "boolean") {
-            return Err("parameter-shape-unimplemented".into());
         }
         parameters
             .entry(location)
             .or_default()
             .insert(param.name().into(), param.required());
-        locations
-            .entry(location)
-            .or_default()
-            .insert(param.name().into(), serde_json_compat::json!({"type":kind}));
-        if param.required() {
-            required
-                .entry(location)
-                .or_default()
-                .push(param.name().into());
+        if unprojected.is_some() {
+            continue;
         }
-        input_loss |= constrained;
+        match projected_type(kind, param) {
+            Ok((scalar, constrained)) => {
+                locations.entry(location).or_default().insert(
+                    param.name().into(),
+                    serde_json_compat::json!({"type":scalar}),
+                );
+                if param.required() {
+                    required
+                        .entry(location)
+                        .or_default()
+                        .push(param.name().into());
+                }
+                input_loss |= constrained;
+            }
+            Err(reason) => unprojected = Some(reason),
+        }
     }
     let body = d
         .request_body
@@ -779,6 +814,7 @@ fn profile(
         servers,
         parameters,
         input_schema,
+        unprojected,
         input_loss,
         output_loss,
     })

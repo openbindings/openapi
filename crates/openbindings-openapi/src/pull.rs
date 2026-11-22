@@ -261,7 +261,7 @@ impl<'a> Pull<'a> {
         index: usize,
         unit: &analysis::Unit,
     ) -> Result<BTreeMap<&'static str, Json>, Error> {
-        let profile = match &unit.profile {
+        let profile = match unit.projected() {
             Ok(profile) => profile,
             Err(reason) => return unassessed(reason, PROFILE_UNSUPPORTED),
         };
@@ -340,7 +340,7 @@ impl<'a> Pull<'a> {
 
     /// Offer one target no existing binding of the source binds.
     fn offer(&mut self, unit: &analysis::Unit) -> Result<(), Error> {
-        let (profile, key) = match (&unit.profile, &unit.key) {
+        let (profile, key) = match (unit.projected(), &unit.key) {
             (Err(reason), key) => {
                 return self.omit(key.as_deref(), reason, PROFILE_UNSUPPORTED, unit);
             }
