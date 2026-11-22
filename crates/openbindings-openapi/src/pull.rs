@@ -113,12 +113,13 @@ struct Pull<'a> {
     control: &'a dyn WorkControl,
     /// The original document, for comparing its schemas under the reference rule.
     original: ComparisonContext,
-    /// Operation slots the report accounts for, as same-document reference spellings: the
-    /// input and output of each operation that a recognized existing binding or an added
-    /// binding realizes, reused operations included. Offered schemas carry no references,
-    /// and a comparison keeps a reference as a leaf only when the same spelling sits at the
-    /// same place on both sides, so no accounted slot changes a comparison made here; the
-    /// set growing as offers are decided cannot make one decision depend on another.
+    /// Keys of the existing operations whose input and output the report accounts for: those
+    /// a recognized existing binding or an added binding realizes. With the operations the
+    /// additions hold, these are what [`Self::accounts`] counts. Offered schemas carry no
+    /// references, and a comparison keeps a reference as a leaf only when the same spelling
+    /// sits at the same place on both sides, so no accounted slot changes a comparison made
+    /// here; the set growing as offers are decided cannot make one decision depend on
+    /// another.
     accounted: BTreeSet<String>,
     /// Each enumerated target's index by its binding data's path and lowercase method, so
     /// matching existing bindings stays linear in the bindings.
@@ -173,11 +174,15 @@ impl<'a> Pull<'a> {
         }
         bindings
     }
-    /// Account for the input and output of the operation under `key`.
+    /// Account for the input and output of the existing operation under `key`.
     fn account(&mut self, key: &str) {
-        let key = pointer_token(key);
-        self.accounted.insert(format!("#/operations/{key}/input"));
-        self.accounted.insert(format!("#/operations/{key}/output"));
+        self.accounted.insert(key.to_owned());
+    }
+    /// Whether a same-document reference spells the whole input or output of an operation
+    /// the report accounts for: one an accounted binding realizes or the additions hold.
+    fn accounts(&self, spelling: &str) -> bool {
+        slot_key(spelling)
+            .is_some_and(|key| self.accounted.contains(&key) || self.operations.contains_key(&key))
     }
     /// Report every binding of the pulled source.
     fn report_existing(
@@ -290,7 +295,7 @@ impl<'a> Pull<'a> {
     fn slot(&self, offered: Option<&SchemaInput>, existing: Option<&SchemaInput>) -> Slot {
         let limits = ComparisonLimits::default();
         let accounted = |context: ReferenceContext<'_>| {
-            context.base().is_none() && self.accounted.contains(context.spelling())
+            context.base().is_none() && self.accounts(context.spelling())
         };
         let compare = |accounted: &dyn Fn(ReferenceContext<'_>) -> bool| {
             identical_with_references_and_control(
@@ -329,14 +334,16 @@ impl<'a> Pull<'a> {
                 (key.to_owned(), false)
             }
             Some(existing) => match self.reuse(&existing, &profile.input_schema) {
-                Slot::Same => (existing.key().to_owned(), true),
+                Slot::Same => {
+                    self.account(existing.key());
+                    (existing.key().to_owned(), true)
+                }
                 Slot::Different => return self.conflict(key, &existing, &profile.input_schema),
                 Slot::Unassessed => {
                     return self.omit(Some(key), "comparison-unavailable", COMPARISON, unit);
                 }
             },
         };
-        self.account(&realized);
         let binding = object(BTreeMap::from([
             ("operation", text(&realized)?),
             ("source", text(self.source)?),
@@ -499,9 +506,12 @@ fn labelled(
         ("message", text(message)?),
     ]))
 }
-/// A key as one JSON Pointer reference token.
-fn pointer_token(key: &str) -> String {
-    key.replace('~', "~0").replace('/', "~1")
+/// The operation key of a same-document reference to an operation's whole input or
+/// output, `#/operations/<key>/input` or `/output` with the key as one pointer token.
+fn slot_key(spelling: &str) -> Option<String> {
+    let (token, slot) = spelling.strip_prefix("#/operations/")?.rsplit_once('/')?;
+    (matches!(slot, "input" | "output") && !token.contains('/'))
+        .then(|| token.replace("~1", "/").replace("~0", "~"))
 }
 fn limit<E>(_: E) -> Error {
     Error::new(ErrorKind::Limit, "result-limit")
@@ -576,4 +586,27 @@ fn array(values: Vec<Json>) -> Result<Json, Error> {
     }
     out.push(']');
     Ok(Json(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::slot_key;
+    #[test]
+    fn only_a_whole_operation_slot_names_an_operation() {
+        assert_eq!(slot_key("#/operations/get/input").as_deref(), Some("get"));
+        assert_eq!(
+            slot_key("#/operations/a~1b~0c/output").as_deref(),
+            Some("a/b~c")
+        );
+        assert_eq!(slot_key("#/operations/~01/input").as_deref(), Some("~1"));
+        for spelling in [
+            "#/operations/get/input/properties/x",
+            "#/operations/get/examples",
+            "#/operations/get",
+            "#/schemas/get",
+            "https://elsewhere.test/#/operations/get/input",
+        ] {
+            assert_eq!(slot_key(spelling), None, "{spelling}");
+        }
+    }
 }
