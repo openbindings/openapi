@@ -676,9 +676,11 @@ including an authenticated PATCH.
 caches one prepared source by kind and data and charges retained metadata, a server
 list shared by several operations once. The cache keeps its own copy of the source
 data's exact text, never the document or request the data came in, so a check
-request's context or the rest of a pulled document is not kept alive with it. `result_bytes` also bounds a pull's encoded
-additions (`pull-result-limit`) and every challenge. Alternating
-sources on one provider re-analyzes each source. A cache miss evicts the previous
+request's context or the rest of a pulled document is not kept alive with it.
+`result_bytes` also bounds a pull's encoded additions (`pull-result-limit`), separately
+its encoded report (`pull-report-limit`), whose entries are charged as they are written,
+and every challenge. Existing bindings that realize one operation at one target share
+one schema comparison. Alternating sources on one provider re-analyzes each source. A cache miss evicts the previous
 entry, then analysis runs outside the cache lock before inserting its bounded result.
 Concurrent misses may compute identical results more than once; the last completed
 analysis replaces the single entry. A failed analysis retains no new entry.

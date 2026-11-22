@@ -57,7 +57,13 @@ impl<T> OpenApi<T> {
             .source(request.source())
             .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "missing-source"))?;
         let prepared = self.prepare(source.kind(), source.data().as_ref(), control)?;
-        let mut pull = Pull::new(interface, request.source(), &prepared, control);
+        let mut pull = Pull::new(
+            interface,
+            request.source(),
+            &prepared,
+            control,
+            self.options.result_bytes,
+        );
         let bound = pull.account_existing()?;
         for (index, unit) in prepared.units.iter().enumerate() {
             check(control)?;
@@ -65,12 +71,15 @@ impl<T> OpenApi<T> {
                 pull.offer(unit)?;
             }
         }
+        #[cfg(test)]
+        self.comparisons
+            .fetch_add(pull.compared.get(), std::sync::atomic::Ordering::Relaxed);
         pull.finish(self.options.result_bytes)
     }
 }
 
 /// How an offered schema slot compares with an existing one.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Slot {
     Same,
     Different,
@@ -113,6 +122,17 @@ struct Pull<'a> {
     added: Vec<Json>,
     existing: Vec<Json>,
     omitted: Vec<Json>,
+    /// What remains of the report's own budget, `Options.result_bytes`, beside the
+    /// additions' bound. Every report entry is charged as it is written, and a schema an
+    /// entry copies is checked against what remains before it is copied, so bindings that
+    /// each copy one proposal cannot build more than the budget.
+    report: usize,
+    /// How an existing operation's input compares with a target's native request, by the
+    /// operation's key and the target, so bindings sharing both are compared once.
+    judged: BTreeMap<(String, usize), Slot>,
+    /// Schema comparisons made.
+    #[cfg(test)]
+    compared: std::cell::Cell<usize>,
 }
 impl<'a> Pull<'a> {
     fn new(
@@ -120,6 +140,7 @@ impl<'a> Pull<'a> {
         source: &'a str,
         prepared: &'a analysis::Prepared,
         control: &'a dyn WorkControl,
+        report: usize,
     ) -> Self {
         Self {
             interface,
@@ -132,18 +153,36 @@ impl<'a> Pull<'a> {
             added: Vec::new(),
             existing: Vec::new(),
             omitted: Vec::new(),
+            report,
+            judged: BTreeMap::new(),
+            #[cfg(test)]
+            compared: Default::default(),
         }
+    }
+
+    /// Whether `bytes` more fit the report's budget, checked before they are copied.
+    fn room(&self, bytes: usize) -> Result<(), Error> {
+        if bytes > self.report {
+            return Err(Error::new(ErrorKind::Limit, "pull-report-limit"));
+        }
+        Ok(())
+    }
+    /// Charge one written report entry to the report's budget.
+    fn charge(&mut self, entry: &Json) -> Result<(), Error> {
+        self.room(entry.0.len())?;
+        self.report -= entry.0.len();
+        Ok(())
     }
 
     /// Report every binding of the pulled source, and return the targets they bind.
     fn account_existing(&mut self) -> Result<BTreeSet<usize>, Error> {
-        let interface = self.interface;
+        let (interface, source) = (self.interface, self.source);
         let mut bound = BTreeSet::new();
         for binding in interface
             .bindings()
             .into_iter()
             .flatten()
-            .filter(|b| b.source_key() == self.source)
+            .filter(|b| b.source_key() == source)
         {
             check(self.control)?;
             let target = self.bound(&binding);
@@ -165,10 +204,12 @@ impl<'a> Pull<'a> {
                     "undefined-member",
                     "The binding's data has members the kinds do not define, which this implementation does not accept.",
                 )?,
-                Bound::Target(_, unit) => self.judge(&binding.operation(), unit)?,
+                Bound::Target(index, unit) => self.judge(&binding.operation(), index, unit)?,
             };
             entry.insert("binding", text(binding.key())?);
-            self.existing.push(object(entry)?);
+            let entry = object(entry)?;
+            self.charge(&entry)?;
+            self.existing.push(entry);
         }
         Ok(bound)
     }
@@ -197,10 +238,11 @@ impl<'a> Pull<'a> {
     }
 
     /// Compare an existing operation a target's binding realizes with what the source
-    /// offers for that target.
+    /// offers for that target, `index`.
     fn judge(
-        &self,
+        &mut self,
         operation: &openbindings::Operation,
+        index: usize,
         unit: &analysis::Unit,
     ) -> Result<BTreeMap<&'static str, Json>, Error> {
         let profile = match &unit.profile {
@@ -214,7 +256,16 @@ impl<'a> Pull<'a> {
                 "The operation declares an output schema; this implementation projects none, so it cannot judge it.",
             );
         }
-        match self.input(operation, &profile.input_schema) {
+        let pair = (operation.key().to_owned(), index);
+        let slot = match self.judged.get(&pair) {
+            Some(slot) => *slot,
+            None => {
+                let slot = self.input(operation, &profile.input_schema);
+                self.judged.insert(pair, slot);
+                slot
+            }
+        };
+        match slot {
             Slot::Same => Ok(BTreeMap::from([("status", text("current")?)])),
             Slot::Unassessed => unassessed("comparison-unavailable", COMPARISON),
             // A projection that leaves out source constraints cannot judge an author's
@@ -224,6 +275,7 @@ impl<'a> Pull<'a> {
                 "The operation's input differs from the native request this implementation projects, which does not carry every source constraint.",
             ),
             Slot::Different => {
+                self.room(profile.input_schema.text().len())?;
                 let proposal = object(BTreeMap::from([(
                     "input",
                     Json::exact(&profile.input_schema),
@@ -260,6 +312,8 @@ impl<'a> Pull<'a> {
     /// the rule is the profile's identical mode. Which targets the report accounts for
     /// cannot change any result, so none are tracked.
     fn slot(&self, offered: Option<&SchemaInput>, existing: Option<&SchemaInput>) -> Slot {
+        #[cfg(test)]
+        self.compared.set(self.compared.get() + 1);
         let limits = ComparisonLimits::default();
         match identical_with_control(offered, existing, &limits, self.control) {
             Ok(true) => Slot::Same,
@@ -313,7 +367,9 @@ impl<'a> Pull<'a> {
             }));
             entry.insert("lossy", array(vec![loss])?);
         }
-        self.added.push(object(entry)?);
+        let entry = object(entry)?;
+        self.charge(&entry)?;
+        self.added.push(entry);
         Ok(())
     }
     /// Whether the offered operation, with the native request as input and no output,
@@ -337,6 +393,7 @@ impl<'a> Pull<'a> {
         existing: &openbindings::Operation,
         input: &JsonValue,
     ) -> Result<(), Error> {
+        self.room(input.text().len())?;
         let entry = BTreeMap::from([
             ("status", text("conflict")?),
             ("reasonCode", text(&crate::qualified("operation-conflict"))?),
@@ -348,7 +405,9 @@ impl<'a> Pull<'a> {
                 object(BTreeMap::from([("input", Json::exact(input))]))?,
             ),
         ]);
-        self.omitted.push(object(entry)?);
+        let entry = object(entry)?;
+        self.charge(&entry)?;
+        self.omitted.push(entry);
         Ok(())
     }
     /// An implementation-unsupported omission of one target.
@@ -374,11 +433,13 @@ impl<'a> Pull<'a> {
                 entry.insert("existing", text(&format!("operations/{}", existing.key()))?);
             }
         }
-        self.omitted.push(object(entry)?);
+        let entry = object(entry)?;
+        self.charge(&entry)?;
+        self.omitted.push(entry);
         Ok(())
     }
 
-    fn finish(self, limit: usize) -> Result<PullResult, Error> {
+    fn finish(mut self, limit: usize) -> Result<PullResult, Error> {
         let mut additions = BTreeMap::new();
         if !self.operations.is_empty() {
             additions.insert("operations", map(&self.operations)?);
@@ -391,14 +452,21 @@ impl<'a> Pull<'a> {
             return Err(Error::new(ErrorKind::Limit, "pull-result-limit"));
         }
         let exhaustive = self.prepared.complete();
+        let limitation = if exhaustive {
+            None
+        } else {
+            let limitation = limitation(self.prepared)?;
+            self.charge(&limitation)?;
+            Some(limitation)
+        };
         let mut report = BTreeMap::from([
             ("exhaustive", Json::boolean(exhaustive)),
             ("added", array(self.added)?),
             ("existing", array(self.existing)?),
             ("omitted", array(self.omitted)?),
         ]);
-        if !exhaustive {
-            report.insert("limitation", limitation(self.prepared)?);
+        if let Some(limitation) = limitation {
+            report.insert("limitation", limitation);
         }
         let result = object(BTreeMap::from([
             ("additions", additions),
@@ -519,4 +587,60 @@ fn array(values: Vec<Json>) -> Result<Json, Error> {
     }
     out.push(']');
     Ok(Json(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn bindings_of_one_operation_and_target_are_compared_once() {
+        const BINDINGS: usize = 40;
+        let source = serde_json_compat::json!({"document": serde_json_compat::json!({
+            "openapi": "3.1.2",
+            "info": {"title": "Repeated", "version": "1"},
+            "servers": [{"url": "https://api.example.test"}],
+            "paths": {"/items": {"get": {
+                "parameters": [{"name": "q", "in": "query", "schema": {"type": "string"}}],
+                "responses": {"204": {"description": "empty"}}
+            }}}
+        }).to_string()});
+        let bindings: serde_json_compat::Map<String, serde_json_compat::Value> = (0..BINDINGS)
+            .map(|n| {
+                (
+                    format!("b{n}"),
+                    serde_json_compat::json!({"operation": "op", "source": "api",
+                        "data": {"path": "/items", "method": "get"}}),
+                )
+            })
+            .collect();
+        let document = serde_json_compat::json!({
+            "openbindings": "0.2.0",
+            "operations": {"op": {}},
+            "sources": {"api": {"kind": crate::KIND_31, "data": source}},
+            "bindings": bindings
+        });
+        let document = openbindings::Document::parse(document.to_string())
+            .unwrap()
+            .validate()
+            .unwrap()
+            .conformant()
+            .unwrap();
+        let provider = OpenApi::default();
+        let result = provider
+            .pull(
+                &PullRequest::new(document, "api"),
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        let report =
+            serde_json_compat::from_str::<serde_json_compat::Value>(result.value().value().text())
+                .unwrap();
+        let existing = report["report"]["existing"].as_array().unwrap();
+        assert_eq!(existing.len(), BINDINGS);
+        assert!(existing.iter().all(|entry| entry["status"] == "stale"));
+        // Every binding realizes the same operation at the same target: one comparison.
+        assert_eq!(provider.comparisons.load(Ordering::Relaxed), 1);
+    }
 }

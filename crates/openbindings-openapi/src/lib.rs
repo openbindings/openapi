@@ -115,7 +115,8 @@ pub struct Options {
     pub source_bytes: usize,
     /// Maximum charged adapter inventory bytes, including retained server/parameter metadata;
     /// a server list shared by several operations is charged once. It also bounds a pull's
-    /// encoded additions and every context challenge this adapter builds.
+    /// encoded additions, separately its encoded report, and every context challenge this
+    /// adapter builds.
     /// This is a logical work budget, not an allocator or process RSS measurement.
     pub result_bytes: usize,
     /// Maximum encoded per-attempt context, admitted whole whenever an invocation reads the
@@ -212,6 +213,9 @@ pub struct OpenApi<T = ()> {
     cached: Mutex<Option<Arc<analysis::Prepared>>>,
     #[cfg(test)]
     preparations: std::sync::atomic::AtomicUsize,
+    /// Schema comparisons pulls have made.
+    #[cfg(test)]
+    comparisons: std::sync::atomic::AtomicUsize,
 }
 impl Default for OpenApi<()> {
     fn default() -> Self {
@@ -221,6 +225,8 @@ impl Default for OpenApi<()> {
             cached: Mutex::new(None),
             #[cfg(test)]
             preparations: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            comparisons: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
@@ -249,6 +255,8 @@ impl<T> OpenApi<T> {
             cached: self.cached,
             #[cfg(test)]
             preparations: self.preparations,
+            #[cfg(test)]
+            comparisons: self.comparisons,
         }
     }
     /// The analysis of one source, given its kind label and optional data.

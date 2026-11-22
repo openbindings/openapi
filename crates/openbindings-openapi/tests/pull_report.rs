@@ -409,3 +409,73 @@ async fn annotations_on_a_parameter_schema_are_not_lost_constraints() {
         }
     }
 }
+
+/// A document whose one operation `op` declares no input, with `bindings` bindings of
+/// the source realizing it at `GET /items`, a target with `parameters` exactly projected
+/// query parameters.
+fn many_stale_bindings(parameters: usize, bindings: usize) -> ConformantDocument {
+    let parameters: Vec<Value> = (0..parameters)
+        .map(|n| json!({"name": format!("q{n}"), "in": "query", "schema": {"type": "string"}}))
+        .collect();
+    let source = data(
+        &json!({
+            "openapi": "3.1.2",
+            "info": {"title": "Wide", "version": "1"},
+            "servers": [{"url": "https://api.example.test"}],
+            "paths": {"/items": {"get": {
+                "parameters": parameters,
+                "responses": {"204": {"description": "empty"}}
+            }}}
+        })
+        .to_string(),
+    );
+    let bindings: serde_json_compat::Map<String, Value> = (0..bindings)
+        .map(|n| {
+            (
+                format!("b{n}"),
+                json!({"operation": "op", "source": sdk::SOURCE,
+                       "data": {"path": "/items", "method": "get"}}),
+            )
+        })
+        .collect();
+    sdk::conformant(
+        &json!({
+            "openbindings": "0.2.0",
+            "operations": {"op": {}},
+            "sources": {sdk::SOURCE: {"kind": KIND_31, "data": serde_json_compat::from_str::<Value>(&source).unwrap()}},
+            "bindings": bindings
+        })
+        .to_string(),
+    )
+}
+
+#[tokio::test]
+async fn a_report_beyond_the_result_budget_fails_even_with_nothing_added() {
+    // Each stale binding copies the target's proposed input, about 2.5 KiB here.
+    let mut options = openbindings_openapi::Options::default();
+    options.result_bytes = 64 << 10;
+    let provider = OpenApi::new(options).unwrap();
+    let within = sdk::pull_document(&provider, many_stale_bindings(64, 4), sdk::SOURCE)
+        .await
+        .ok()
+        .unwrap();
+    let result = sdk::result_json(&within.result);
+    assert!(result["additions"].as_object().unwrap().is_empty());
+    assert_eq!(existing(&result).len(), 4);
+    assert!(
+        existing(&result)
+            .iter()
+            .all(|(_, status, _)| status == "stale")
+    );
+    // Sixty such entries are more than the budget: the pull fails before building them
+    // all, although it adds nothing.
+    let error = sdk::pull(&provider, many_stale_bindings(64, 60), sdk::SOURCE)
+        .await
+        .err()
+        .map(sdk::operational)
+        .unwrap();
+    assert_eq!(
+        (error.kind(), error.code()),
+        (openbindings_openapi::ErrorKind::Limit, "pull-report-limit")
+    );
+}
