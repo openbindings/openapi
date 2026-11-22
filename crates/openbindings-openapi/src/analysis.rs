@@ -761,12 +761,20 @@ fn profile(
     {
         return Err("server-deferral-unimplemented".into());
     }
+    let described = operation
+        .servers_with_cancellation(stop.cancellation)
+        .map_err(|diagnostic| {
+            stopped(&diagnostic, "description-limit").map_or(
+                NoProfile::Unsupported("operation-description-unavailable"),
+                NoProfile::Stopped,
+            )
+        })?;
     let servers = servers
         .effective(
             document,
             operation,
             path_item,
-            d.servers,
+            described,
             budget,
             stop.control,
         )
