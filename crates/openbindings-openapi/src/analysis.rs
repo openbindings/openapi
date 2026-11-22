@@ -583,7 +583,8 @@ fn profile(
             !response.media.is_empty() || declared.get("headers").is_some()
         };
     }
-    // The native request: one member per supported parameter location, then `body`.
+    // The native request: one member per supported parameter location, then `body`. It
+    // carries no `$ref`; a pull's schema comparisons rely on that (see `pull.rs`).
     let mut properties = serde_json_compat::Map::new();
     let mut required_fields = Vec::new();
     for (location, props) in locations {

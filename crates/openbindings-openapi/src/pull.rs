@@ -9,8 +9,7 @@
 use crate::{Error, ErrorKind, OpenApi, analysis, check};
 use openbindings::{ConformantDocument, JsonValue, WorkControl};
 use openbindings_schema_comparison::{
-    ComparisonContext, ComparisonLimits, ReferenceContext, SchemaInput,
-    identical_with_references_and_control,
+    ComparisonContext, ComparisonLimits, SchemaInput, identical_with_control,
 };
 use openbindings_source_pull::{
     CancellationToken, PullFailure, PullRequest, PullResult, SourcePuller,
@@ -59,16 +58,13 @@ impl<T> OpenApi<T> {
             .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "missing-source"))?;
         let prepared = self.prepare(source.kind(), source.data().as_ref(), control)?;
         let mut pull = Pull::new(interface, request.source(), &prepared, control);
-        let existing = pull.existing();
-        let bound: BTreeSet<usize> = existing.iter().filter_map(|(_, b)| b.target()).collect();
+        let bound = pull.account_existing()?;
         for (index, unit) in prepared.units.iter().enumerate() {
             check(control)?;
             if !bound.contains(&index) {
                 pull.offer(unit)?;
             }
         }
-        // Existing entries are judged once every added binding is accounted for.
-        pull.report_existing(&existing)?;
         pull.finish(self.options.result_bytes)
     }
 }
@@ -78,8 +74,7 @@ impl<T> OpenApi<T> {
 enum Slot {
     Same,
     Different,
-    /// The slots differ only behind references the report does not account for, or the
-    /// comparison could not finish.
+    /// The comparison could not finish, as on a reference cycle or an unresolved reference.
     Unassessed,
 }
 
@@ -111,16 +106,8 @@ struct Pull<'a> {
     source: &'a str,
     prepared: &'a analysis::Prepared,
     control: &'a dyn WorkControl,
-    /// The original document, for comparing its schemas under the reference rule.
+    /// The original document, against which its schemas' references resolve.
     original: ComparisonContext,
-    /// Keys of the existing operations whose input and output the report accounts for: those
-    /// a recognized existing binding or an added binding realizes. With the operations the
-    /// additions hold, these are what [`Self::accounts`] counts. Offered schemas carry no
-    /// references, and a comparison keeps a reference as a leaf only when the same spelling
-    /// sits at the same place on both sides, so no accounted slot changes a comparison made
-    /// here; the set growing as offers are decided cannot make one decision depend on
-    /// another.
-    accounted: BTreeSet<String>,
     /// Each enumerated target's index by its binding data's path and lowercase method, so
     /// matching existing bindings stays linear in the bindings.
     targets: BTreeMap<(&'a str, &'a str), usize>,
@@ -143,7 +130,6 @@ impl<'a> Pull<'a> {
             prepared,
             control,
             original: ComparisonContext::new(interface.document().value().clone()),
-            accounted: BTreeSet::new(),
             targets: targets(prepared),
             operations: BTreeMap::new(),
             bindings: BTreeMap::new(),
@@ -153,45 +139,20 @@ impl<'a> Pull<'a> {
         }
     }
 
-    /// Every binding of the pulled source with what it binds, accounting for the operations
-    /// of those that name an enumerated target.
-    fn existing(&mut self) -> Vec<(openbindings::Binding, Bound<'a>)> {
-        let bindings: Vec<_> = self
-            .interface
+    /// Report every binding of the pulled source, and return the targets they bind.
+    fn account_existing(&mut self) -> Result<BTreeSet<usize>, Error> {
+        let interface = self.interface;
+        let mut bound = BTreeSet::new();
+        for binding in interface
             .bindings()
             .into_iter()
             .flatten()
             .filter(|b| b.source_key() == self.source)
-            .map(|b| {
-                let bound = self.bound(&b);
-                (b, bound)
-            })
-            .collect();
-        for (binding, bound) in &bindings {
-            if bound.target().is_some() {
-                self.account(binding.operation_key());
-            }
-        }
-        bindings
-    }
-    /// Account for the input and output of the existing operation under `key`.
-    fn account(&mut self, key: &str) {
-        self.accounted.insert(key.to_owned());
-    }
-    /// Whether a same-document reference spells the whole input or output of an operation
-    /// the report accounts for: one an accounted binding realizes or the additions hold.
-    fn accounts(&self, spelling: &str) -> bool {
-        slot_key(spelling)
-            .is_some_and(|key| self.accounted.contains(&key) || self.operations.contains_key(&key))
-    }
-    /// Report every binding of the pulled source.
-    fn report_existing(
-        &mut self,
-        bindings: &[(openbindings::Binding, Bound<'a>)],
-    ) -> Result<(), Error> {
-        for (binding, bound) in bindings {
+        {
             check(self.control)?;
-            let mut entry = match bound {
+            let target = self.bound(&binding);
+            bound.extend(target.target());
+            let mut entry = match target {
                 Bound::Unrecognized => unmatched(
                     "binding-data-unrecognized",
                     "The binding's data is not a target of this kind.",
@@ -213,7 +174,7 @@ impl<'a> Pull<'a> {
             entry.insert("binding", text(binding.key())?);
             self.existing.push(object(entry)?);
         }
-        Ok(())
+        Ok(bound)
     }
 
     fn bound(&self, binding: &openbindings::Binding) -> Bound<'a> {
@@ -292,24 +253,20 @@ impl<'a> Pull<'a> {
             .map(|schema| self.original.schema(schema.json()));
         self.slot(Some(&offered), existing.as_ref())
     }
+    /// How an offered slot compares with an existing one under the comparison profile.
+    ///
+    /// The source puller's reference rule keeps a reference unexpanded only when both sides
+    /// spell it at the same place and the report accounts for its target. The offered
+    /// schemas carry no references (the native request projection writes none) and a pull
+    /// offers no `schemas` entries, so no reference is ever kept, every one is followed, and
+    /// the rule is the profile's identical mode. Which targets the report accounts for
+    /// cannot change any result, so none are tracked.
     fn slot(&self, offered: Option<&SchemaInput>, existing: Option<&SchemaInput>) -> Slot {
         let limits = ComparisonLimits::default();
-        let accounted = |context: ReferenceContext<'_>| {
-            context.base().is_none() && self.accounts(context.spelling())
-        };
-        let compare = |accounted: &dyn Fn(ReferenceContext<'_>) -> bool| {
-            identical_with_references_and_control(
-                offered,
-                existing,
-                accounted,
-                &limits,
-                self.control,
-            )
-        };
-        match (compare(&accounted), compare(&|_| true)) {
-            (Ok(true), _) => Slot::Same,
-            (Ok(false), Ok(false)) => Slot::Different,
-            _ => Slot::Unassessed,
+        match identical_with_control(offered, existing, &limits, self.control) {
+            Ok(true) => Slot::Same,
+            Ok(false) => Slot::Different,
+            Err(_) => Slot::Unassessed,
         }
     }
 
@@ -334,10 +291,7 @@ impl<'a> Pull<'a> {
                 (key.to_owned(), false)
             }
             Some(existing) => match self.reuse(&existing, &profile.input_schema) {
-                Slot::Same => {
-                    self.account(existing.key());
-                    (existing.key().to_owned(), true)
-                }
+                Slot::Same => (existing.key().to_owned(), true),
                 Slot::Different => return self.conflict(key, &existing, &profile.input_schema),
                 Slot::Unassessed => {
                     return self.omit(Some(key), "comparison-unavailable", COMPARISON, unit);
@@ -506,13 +460,6 @@ fn labelled(
         ("message", text(message)?),
     ]))
 }
-/// The operation key of a same-document reference to an operation's whole input or
-/// output, `#/operations/<key>/input` or `/output` with the key as one pointer token.
-fn slot_key(spelling: &str) -> Option<String> {
-    let (token, slot) = spelling.strip_prefix("#/operations/")?.rsplit_once('/')?;
-    (matches!(slot, "input" | "output") && !token.contains('/'))
-        .then(|| token.replace("~1", "/").replace("~0", "~"))
-}
 fn limit<E>(_: E) -> Error {
     Error::new(ErrorKind::Limit, "result-limit")
 }
@@ -586,27 +533,4 @@ fn array(values: Vec<Json>) -> Result<Json, Error> {
     }
     out.push(']');
     Ok(Json(out))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::slot_key;
-    #[test]
-    fn only_a_whole_operation_slot_names_an_operation() {
-        assert_eq!(slot_key("#/operations/get/input").as_deref(), Some("get"));
-        assert_eq!(
-            slot_key("#/operations/a~1b~0c/output").as_deref(),
-            Some("a/b~c")
-        );
-        assert_eq!(slot_key("#/operations/~01/input").as_deref(), Some("~1"));
-        for spelling in [
-            "#/operations/get/input/properties/x",
-            "#/operations/get/examples",
-            "#/operations/get",
-            "#/schemas/get",
-            "https://elsewhere.test/#/operations/get/input",
-        ] {
-            assert_eq!(slot_key(spelling), None, "{spelling}");
-        }
-    }
 }
