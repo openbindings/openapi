@@ -1,5 +1,7 @@
-//! Binding data: an exact Paths key and a lowercase method. The value adaptation
-//! members are refused before any request, since no evaluator is adopted.
+//! Binding data: an exact Paths key and a lowercase method, closed but for members
+//! beginning `x-`. The JSONata forms of `input`, `output` and `failure` are refused before
+//! any request, since no evaluator is adopted; the member map and `failure` keys are not
+//! expressions and are acted on.
 #[path = "support/sdk.rs"]
 mod sdk;
 use dynamic_openapi_client::{
@@ -72,7 +74,7 @@ async fn call<P: BindingInvoker>(
 }
 
 #[tokio::test]
-async fn adaptation_members_are_refused_before_any_request() {
+async fn expressions_are_refused_before_any_request() {
     for (kind, version) in [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")] {
         let src = source(version);
         let calls = Rc::new(Cell::new(0));
@@ -85,6 +87,16 @@ async fn adaptation_members_are_refused_before_any_request() {
             [r#"{"task_id":"t-1"}"#]
         );
         assert_eq!(calls.get(), 1);
+        // Extension members carry no meaning.
+        let mut extended = target.clone();
+        extended["x-generated-by"] = json!({"tool": "fixture"});
+        assert_eq!(
+            call(&provider, kind, &src, &extended, r#"{"path":{"id":"t-1"}}"#)
+                .await
+                .unwrap(),
+            [r#"{"task_id":"t-1"}"#]
+        );
+        assert_eq!(calls.get(), 2);
         for (member, expression, input) in [
             ("input", r#"{"path": {"id": id}}"#, r#"{"id":"t-1"}"#),
             // Each is refused even when the input is the native request it would not need.
@@ -113,7 +125,7 @@ async fn adaptation_members_are_refused_before_any_request() {
                 .code(),
             "ERR_REFUSED"
         );
-        assert_eq!(calls.get(), 1, "no adaptation reaches the host");
+        assert_eq!(calls.get(), 2, "no expression reaches the host");
 
         // The same refusal through a manually authored document and the operation invoker.
         let mut adapted = target.clone();
@@ -163,6 +175,10 @@ async fn data_names_an_exact_path_and_a_lowercase_method() {
             json!({"path": "/tasks/{id}", "method": ["get"]}),
             json!({"path": "/tasks/{id}", "method": "get", "operationId": "getTask"}),
             json!({"path": "/tasks/{id}", "method": "get", "parameters": {}}),
+            // A misspelled member makes the data not valid, rather than being ignored.
+            json!({"path": "/tasks/{id}", "method": "get", "faliure": ["404"]}),
+            // `media` names a concrete type a declared key matches; this target has none.
+            json!({"path": "/tasks/{id}", "method": "get", "media": "application/json"}),
         ] {
             assert_eq!(
                 call(&provider, kind, &src, &data, r#"{"path":{"id":"t-1"}}"#)

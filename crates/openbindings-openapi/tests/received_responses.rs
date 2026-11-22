@@ -1,8 +1,10 @@
 //! The received response decides, and declarations never change how a response is read.
 //! A final 2xx with complete evidence succeeds whether or not it is declared. No content
 //! emits no value; otherwise its `Content-Type` decides the one value: JSON media the JSON
-//! value, text a string, anything else (or no `Content-Type`) a Base64 string. Codings
-//! that remain on the body fail, and nothing from a header reaches the value.
+//! value, text a string, anything else (or no `Content-Type`) a Base64 string. Content
+//! that cannot become a value (an unparseable `Content-Type`, invalid JSON or text, codings
+//! that remain on the body, content on a 205) completes with the kind's response code;
+//! incomplete evidence is an exchange failure. Nothing from a header reaches the value.
 #[path = "support/sdk.rs"]
 mod sdk;
 use dynamic_openapi_client::{
@@ -12,7 +14,7 @@ use dynamic_openapi_client::{
         TransportResult, UploadState,
     },
 };
-use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
+use openbindings_openapi::{CODE_RESPONSE, KIND_30, KIND_31, OpenApi};
 use serde_json_compat::json;
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
@@ -150,7 +152,7 @@ async fn respond(
 }
 
 /// Check each reply at `path` under both kinds: `Some(text)` is the one exact value, an
-/// empty string no value, and `None` an unsuccessful completion.
+/// empty string no value, and `None` a response that cannot become a value.
 async fn expect(path: &str, cases: &[(Reply, Option<&str>)]) {
     for (kind, version) in KINDS {
         let src = source(kind, version);
@@ -160,7 +162,7 @@ async fn expect(path: &str, cases: &[(Reply, Option<&str>)]) {
             let expected = match expected {
                 Some("") => Ok(vec![]),
                 Some(text) => Ok(vec![(*text).to_owned()]),
-                None => Err(FAILED.to_owned()),
+                None => Err(CODE_RESPONSE.to_owned()),
             };
             assert_eq!(
                 result,
@@ -511,8 +513,6 @@ async fn empty_responses_emit_no_value_and_content_on_205_fails() {
         &[
             (Reply::new(204, ""), Some("")),
             (Reply::typed(204, "application/json", ""), Some("")),
-            // HTTP framing gives a 204 no content: delivered bytes there fail.
-            (Reply::typed(204, "application/json", "null"), None),
             (Reply::new(205, ""), Some("")),
             (Reply::typed(205, "application/json", "null"), None),
             (Reply::typed(205, "text/plain", "reset"), None),
@@ -526,6 +526,13 @@ async fn empty_responses_emit_no_value_and_content_on_205_fails() {
         ],
     )
     .await;
+    // HTTP framing gives a 204 no content: delivered bytes there are no complete answer.
+    for (kind, version) in KINDS {
+        let src = source(kind, version);
+        let reply = Reply::typed(204, "application/json", "null");
+        let result = respond(&src, "/undeclared", &reply, &Seen::default()).await;
+        assert_eq!(result, Err(FAILED.to_owned()), "{kind}");
+    }
 }
 
 #[tokio::test]
@@ -724,16 +731,23 @@ async fn incomplete_evidence_never_succeeds_for_any_media() {
         for state in [BodyState::Truncated, BodyState::Failed] {
             let mut truncated = reply.clone();
             truncated.state = state;
-            cases.push((truncated, None));
+            cases.push(truncated);
         }
         for delivery in [HeaderDelivery::Unspecified, HeaderDelivery::Incomplete] {
             let mut partial = reply.clone();
             partial.delivery = delivery;
-            cases.push((partial, None));
+            cases.push(partial);
         }
     }
     let mut empty = Reply::new(204, "");
     empty.delivery = HeaderDelivery::Unspecified;
-    cases.push((empty, None));
-    expect("/json", &cases).await;
+    cases.push(empty);
+    // Without complete evidence there is no complete final response: an exchange failure.
+    for (kind, version) in KINDS {
+        let src = source(kind, version);
+        for reply in &cases {
+            let result = respond(&src, "/json", reply, &Seen::default()).await;
+            assert_eq!(result, Err(FAILED.to_owned()), "{kind} {:?}", reply.state);
+        }
+    }
 }

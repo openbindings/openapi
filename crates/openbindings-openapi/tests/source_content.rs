@@ -311,17 +311,23 @@ async fn data_members_and_forms_outside_the_kind_are_refused() {
             "invalid",
             "document-invalid",
         ),
-        // The earlier carrier's identity member, like any member the kinds do not define,
-        // has no meaning; this implementation refuses it as unsupported.
+        // Source data is closed: the earlier carrier's identity member, like any member the
+        // kinds do not define, makes the data not valid under the kind.
         (
             format!(r#"{{"document":{text},"retrievalUri":"{LOCATION}"}}"#),
-            "unsupported",
+            "invalid",
             "undefined-member",
         ),
         (
             format!(r#"{{"document":{object},"surprise":true}}"#),
-            "unsupported",
+            "invalid",
             "undefined-member",
+        ),
+        // An extension member alone is no source either.
+        (
+            r#"{"x-generated-by":"fixture"}"#.to_owned(),
+            "invalid",
+            "document-required",
         ),
         (
             format!(r#"{{"document":{text},"document":{text}}}"#),

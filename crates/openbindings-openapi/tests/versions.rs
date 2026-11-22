@@ -639,12 +639,9 @@ async fn independent_manual_and_synthesized_reloaded_consumers_use_real_http() {
     assert_eq!(count.get(), 0);
 }
 #[tokio::test]
-async fn contexts_statuses_and_finite_boundaries_are_scoped_to_each_kind() {
-    use openbindings_openapi::{SERVER_POINT_30, SERVER_POINT_31};
-    for (kind, version, point, wrong) in [
-        (KIND_30, "3.0.4", SERVER_POINT_30, SERVER_POINT_31),
-        (KIND_31, "3.1.2", SERVER_POINT_31, SERVER_POINT_30),
-    ] {
+async fn contexts_statuses_and_finite_boundaries_hold_for_each_kind() {
+    use openbindings_openapi::{CODE_RESPONSE, CODE_STATUS};
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
         let src=source(kind,&SIMPLE.replace("3.0.4",version).replace(r#"{"url":"https://version.example.invalid"}"#,r#"{"url":"https://version.example.invalid"},{"url":"https://second.example.invalid"}"#));
         let count = Rc::new(Cell::new(0));
         let targets = Rc::new(RefCell::new(vec![]));
@@ -659,14 +656,7 @@ async fn contexts_statuses_and_finite_boundaries_are_scoped_to_each_kind() {
             (json("{}"), "CONTEXT_REQUIRED"),
             (
                 json(
-                    &serde_json_compat::json!({"configuration":{wrong:{"url":"https://second.example.invalid"}}})
-                        .to_string(),
-                ),
-                "CONTEXT_REQUIRED",
-            ),
-            (
-                json(
-                    &serde_json_compat::json!({"configuration":{point:{"url":"https://unlisted.example.invalid"}}})
+                    &serde_json_compat::json!({"server":{"url":"https://unlisted.example.invalid"}})
                         .to_string(),
                 ),
                 "ERR_REFUSED",
@@ -678,8 +668,8 @@ async fn contexts_statuses_and_finite_boundaries_are_scoped_to_each_kind() {
             assert_eq!(error.code(), code);
             if code == "CONTEXT_REQUIRED" {
                 let challenge = error.data().unwrap().text();
-                assert!(challenge.contains(kind));
-                assert!(challenge.contains(point));
+                assert!(challenge.contains("\"server\""));
+                assert!(!challenge.contains(kind));
             } else {
                 assert!(error.context_required().is_none());
                 assert!(error.data().is_none());
@@ -687,13 +677,14 @@ async fn contexts_statuses_and_finite_boundaries_are_scoped_to_each_kind() {
             assert_eq!(count.get(), 0);
         }
         let context = json(
-            &serde_json_compat::json!({"configuration":{point:{"url":"https://second.example.invalid"}}})
+            &serde_json_compat::json!({"server":{"url":"https://second.example.invalid"}})
                 .to_string(),
         );
+        // This host answers 404, which no `failure` maps.
         let error = invoke(&provider, &src, "/ping", "get", &["{}"], Some(&context))
             .await
             .unwrap_err();
-        assert_eq!(error.code(), "ERR_EXECUTION_FAILED");
+        assert_eq!(error.code(), CODE_STATUS);
         assert!(error.data().is_none());
         assert_eq!(&*targets.borrow(), &["https://second.example.invalid/ping"]);
         assert_eq!(
@@ -721,7 +712,7 @@ async fn contexts_statuses_and_finite_boundaries_are_scoped_to_each_kind() {
                 .await
                 .unwrap_err()
                 .code(),
-            "ERR_EXECUTION_FAILED"
+            CODE_STATUS
         );
         assert_eq!(count.get(), 2);
         let bytes = src.data.len();
@@ -769,7 +760,12 @@ async fn contexts_statuses_and_finite_boundaries_are_scoped_to_each_kind() {
             );
             assert_eq!(calls.get(), before);
         }
-        for (body, state) in [("{", BodyState::Complete), ("null", BodyState::Truncated)] {
+        // Malformed JSON is an answer that cannot become a value; a truncated body is no
+        // complete answer at all.
+        for (body, state, code) in [
+            ("{", BodyState::Complete, CODE_RESPONSE),
+            ("null", BodyState::Truncated, "ERR_EXECUTION_FAILED"),
+        ] {
             let p = OpenApi::default().with_transport(transport(
                 Default::default(),
                 Default::default(),
@@ -782,7 +778,7 @@ async fn contexts_statuses_and_finite_boundaries_are_scoped_to_each_kind() {
                     .await
                     .unwrap_err()
                     .code(),
-                "ERR_EXECUTION_FAILED"
+                code
             );
         }
     }

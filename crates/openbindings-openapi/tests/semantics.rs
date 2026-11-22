@@ -15,7 +15,7 @@ use openbindings_invocation::{
     BindingInvoker, BindingRequest, CancellationToken, InvocationError, InvocationOutput,
     OperationRequest, OutputEvent,
 };
-use openbindings_openapi::{OpenApi, SERVER_POINT_31};
+use openbindings_openapi::{CODE_RESPONSE, CODE_STATUS, OpenApi};
 use serde_json_compat::Value;
 use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 fn json(t: &str) -> JsonValue {
@@ -246,12 +246,14 @@ async fn pending_input_wakes_on_write_close_refusal_and_cancellation() {
     }
 }
 
-// Only a complete, well-formed 2xx succeeds; an empty 2xx succeeds with no value.
+// Only a complete, well-formed 2xx succeeds; an empty 2xx succeeds with no value. An
+// answer that cannot become a value, an unmapped status and an incomplete exchange each
+// complete with their own code.
 #[tokio::test]
 async fn failed_or_incomplete_responses_never_emit_success() {
     for (status, body, state, expected) in [
         (200, "", BodyState::Complete, Ok(0)),
-        (200, "{", BodyState::Complete, Err("ERR_EXECUTION_FAILED")),
+        (200, "{", BodyState::Complete, Err(CODE_RESPONSE)),
         (
             200,
             "null",
@@ -264,13 +266,8 @@ async fn failed_or_incomplete_responses_never_emit_success() {
             BodyState::Complete,
             Err("ERR_EXECUTION_FAILED"),
         ),
-        (302, "", BodyState::Complete, Err("ERR_EXECUTION_FAILED")),
-        (
-            404,
-            "not json",
-            BodyState::Complete,
-            Err("ERR_EXECUTION_FAILED"),
-        ),
+        (302, "", BodyState::Complete, Err(CODE_STATUS)),
+        (404, "not json", BodyState::Complete, Err(CODE_STATUS)),
     ] {
         let count = Rc::new(Cell::new(0));
         let provider = OpenApi::default().with_transport(host(count.clone(), status, body, state));
@@ -286,10 +283,11 @@ async fn failed_or_incomplete_responses_never_emit_success() {
     }
 }
 
-// A protocol outcome reaches the operation only through the binding's adaptation, and
-// none is supported: every final non-2xx fails with no data, whatever its body says,
-// including statuses and bodies the description declares. The redirect statuses here
-// carry no `Location`, so they are final.
+// A protocol outcome reaches the operation only through the binding's `failure`, and
+// this binding has none: every final non-2xx completes with the kind's status code and
+// no data, whatever its body says, including statuses and bodies the description declares.
+// The redirect statuses here carry no `Location`, so they are final. This target declares
+// no security, so a 401 asks for nothing.
 #[tokio::test]
 async fn non_2xx_responses_complete_unsuccessfully_without_data() {
     let problem = r#"{"problem":"no such parcel","status":404}"#;
@@ -305,10 +303,10 @@ async fn non_2xx_responses_complete_unsuccessfully_without_data() {
             BodyState::Complete,
         ));
         let error = invoke(&provider, &["{}"], None).await.unwrap_err();
-        assert_eq!(error.code(), "ERR_EXECUTION_FAILED", "{status}");
+        assert_eq!(error.code(), CODE_STATUS, "{status}");
         assert!(error.data().is_none());
         assert!(error.context_required().is_none());
-        assert!(!error.to_json().unwrap().text().contains("status"));
+        assert!(!error.to_json().unwrap().text().contains("problem"));
         assert_eq!(count.get(), 1);
         // `lookup` declares a JSON 404 body; the declaration changes nothing.
         let invoker = sdk::operations(&provider);
@@ -317,7 +315,7 @@ async fn non_2xx_responses_complete_unsuccessfully_without_data() {
             sdk::operate(&invoker, request, &[r#"{"path":{"parcelId":"missing"}}"#]).await;
         assert!(values.is_empty());
         let error = outcome.unwrap_err();
-        assert_eq!(error.code(), "ERR_EXECUTION_FAILED");
+        assert_eq!(error.code(), CODE_STATUS);
         assert!(error.data().is_none());
         assert_eq!(count.get(), 2);
     }
@@ -353,16 +351,13 @@ async fn destination_context_is_membership_and_new_attempt() {
     };
     for (context, code) in [
         (serde_json_compat::json!({}), "CONTEXT_REQUIRED"),
+        (serde_json_compat::json!({"server": 17}), "ERR_REFUSED"),
         (
-            serde_json_compat::json!({"configuration": {SERVER_POINT_31: 17}}),
+            serde_json_compat::json!({"server": "https://beta.example.invalid/api"}),
             "ERR_REFUSED",
         ),
         (
-            serde_json_compat::json!({"configuration": {SERVER_POINT_31: "https://beta.example.invalid/api"}}),
-            "ERR_REFUSED",
-        ),
-        (
-            serde_json_compat::json!({"configuration": {SERVER_POINT_31: {"url": "https://evil.invalid"}}}),
+            serde_json_compat::json!({"server": {"url": "https://evil.invalid"}}),
             "ERR_REFUSED",
         ),
     ] {
@@ -373,7 +368,7 @@ async fn destination_context_is_membership_and_new_attempt() {
         assert_eq!(err.context_required().is_some(), code == "CONTEXT_REQUIRED");
         assert_eq!(count.get(), 0);
     }
-    let context = serde_json_compat::json!({"configuration": {SERVER_POINT_31: {"url": "https://beta.example.invalid/api"}}});
+    let context = serde_json_compat::json!({"server": {"url": "https://beta.example.invalid/api"}});
     let (values, outcome) = sdk::operate(&invoker, health(&context), &["{}"]).await;
     assert!(values.is_empty());
     outcome.unwrap();
@@ -438,7 +433,7 @@ async fn pending_local_host_cancellation_and_drop_release_owners() {
 }
 
 #[tokio::test]
-async fn exact_integer_parameters_agree_with_the_operation_schema() {
+async fn integer_contracts_are_the_operation_layers_and_the_binding_sends_the_value() {
     let data = serde_json_compat::json!({"document":r#"{"openapi":"3.1.2","info":{"title":"Numbers","version":"1"},"servers":[{"url":"https://numbers.invalid"}],"paths":{"/n":{"get":{"parameters":[{"name":"n","in":"query","schema":{"type":"integer"}}],"responses":{"204":{"description":"empty"}}}}}}"#}).to_string();
     let calls = Rc::new(Cell::new(0));
     let provider =
@@ -452,7 +447,10 @@ async fn exact_integer_parameters_agree_with_the_operation_schema() {
     let name = binding.operation_key().to_owned();
     let key = binding.key().to_owned();
     let operations = sdk::operations(&provider);
-    for (token, accepted) in [
+    // The pulled operation's input schema declares an integer, which the operation invoker
+    // checks. The binding evaluates no schema of the description: it sends the value as
+    // the canonical numeral of its exact JSON number.
+    for (token, integer) in [
         ("10e-1", true),
         ("10.0e-1", true),
         ("100.0e-2", true),
@@ -466,11 +464,11 @@ async fn exact_integer_parameters_agree_with_the_operation_schema() {
         let before = calls.get();
         let direct = BindingRequest::new(document.clone(), &key);
         let (_, outcome) = sdk::drive(&provider, direct, &[&input]).await;
-        assert_eq!(outcome.is_ok(), accepted, "binding {token}");
+        assert!(outcome.is_ok(), "binding {token}");
         let request = OperationRequest::operation(document.clone(), &name);
         let (_, outcome) = sdk::operate(&operations, request, &[&input]).await;
-        assert_eq!(outcome.is_ok(), accepted, "operation {token}");
-        assert_eq!(calls.get() - before, if accepted { 2 } else { 0 });
+        assert_eq!(outcome.is_ok(), integer, "operation {token}");
+        assert_eq!(calls.get() - before, if integer { 2 } else { 1 });
     }
 }
 

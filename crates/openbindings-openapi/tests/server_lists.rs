@@ -4,18 +4,11 @@
 mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
-use openbindings_openapi::{
-    ErrorKind, KIND_30, KIND_31, OpenApi, Options, SECURITY_POINT_30, SECURITY_POINT_31,
-    SERVER_POINT_30, SERVER_POINT_31,
-};
+use openbindings_openapi::{ErrorKind, KIND_30, KIND_31, OpenApi, Options};
 use serde_json_compat::{Value, json};
 use wire::{Seen, call, host, source};
 
-const KINDS: [(&str, &str, &str); 2] = [
-    (KIND_31, "3.1.2", SERVER_POINT_31),
-    (KIND_30, "3.0.4", SERVER_POINT_30),
-];
-const SECURITY: [&str; 2] = [SECURITY_POINT_31, SECURITY_POINT_30];
+const KINDS: [(&str, &str); 2] = [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")];
 
 /// `operations` operations `GET /r{n}`, all inheriting the document's `servers`.
 fn document(version: &str, servers: Value, operations: usize) -> Value {
@@ -37,7 +30,7 @@ fn document(version: &str, servers: Value, operations: usize) -> Value {
 
 #[tokio::test]
 async fn a_large_list_that_many_operations_inherit_is_charged_once() {
-    for (kind, version, point) in KINDS {
+    for (kind, version) in KINDS {
         // 5,000 distinct servers, each declared twice alike, and one URL declared again
         // with other variables.
         let mut servers: Vec<Value> = (0..5_000)
@@ -83,7 +76,7 @@ async fn a_large_list_that_many_operations_inherit_is_charged_once() {
             ("https://s7.example.test", None),
         ] {
             let sent = seen.borrow().len();
-            let context = json!({"configuration": {point: {"url": url}}});
+            let context = json!({"server": {"url": url}});
             let result = call(&provider, &src, "/r7", "get", &["{}"], Some(&context)).await;
             match target {
                 Some(target) => {
@@ -102,7 +95,7 @@ async fn a_large_list_that_many_operations_inherit_is_charged_once() {
 #[tokio::test]
 async fn a_template_with_many_variables_is_analyzed_in_one_pass() {
     const VARIABLES: usize = 20_000;
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         let mut url = "https://{v0}.example.test".to_owned();
         let mut variables = serde_json_compat::Map::new();
         for i in 0..VARIABLES {
@@ -128,7 +121,7 @@ fn target_budget(bytes: usize) -> Options {
 
 #[tokio::test]
 async fn a_template_is_expanded_within_the_request_target_budget() {
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         // One variable used 64 times: its default is expanded once per use.
         let url = format!("https://api.example.test/{}", "{p}".repeat(64));
         let servers =
@@ -163,7 +156,7 @@ async fn a_template_is_expanded_within_the_request_target_budget() {
 
 #[tokio::test]
 async fn supplied_variables_are_expanded_within_the_request_target_budget() {
-    for ((kind, version, point), security) in KINDS.into_iter().zip(SECURITY) {
+    for (kind, version) in KINDS {
         let url = format!("https://api.example.test/{}", "{p}".repeat(64));
         let mut document = document(
             version,
@@ -178,12 +171,7 @@ async fn supplied_variables_are_expanded_within_the_request_target_budget() {
         let provider = OpenApi::new(target_budget(4096))
             .unwrap()
             .with_transport(host(seen.clone()));
-        let context = |value: &str| {
-            json!({"configuration": {
-                point: {"variables": {"p": value}},
-                security: {}
-            }})
-        };
+        let context = |value: &str| json!({"server": {"variables": {"p": value}}});
         // Within the budget, the destination is known and its credential is asked for.
         let error = call(
             &provider,

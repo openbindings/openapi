@@ -42,6 +42,6 @@
     "request": null,
     "status": 404,
     "response": "missing record",
-    "error": "ERR_EXECUTION_FAILED"
+    "error": "openbindings.openapi.status"
   }
 ]

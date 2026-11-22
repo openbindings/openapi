@@ -1,16 +1,24 @@
-//! Security policy for the private kinds. Source interpretation and HTTP encoding stay in the client.
+//! Security selection and credentials. Source interpretation and HTTP encoding stay in the
+//! client.
 //!
-//! The kinds read a scheme's credential at context `credentials[<scheme name>]`, and the
-//! caller's choice and origin grants at `configuration[<kind>.security]`.
+//! A credential is read only from context `credentials[<destination origin>][<scheme>]`,
+//! the entry for the canonical origin of the request's actual destination, and it is
+//! placed only on requests to that origin: the client releases it to that origin alone and
+//! removes it on a redirect to another. An alternative needing a bearer token is usable
+//! only at an `https` or loopback destination. The alternative is chosen in this order: a
+//! supplied `security` set naming a usable alternative; else the one usable alternative
+//! whose every scheme has a credential for the destination; else the anonymous
+//! alternative when nothing is satisfied; else the caller chooses.
 use crate::{
-    Kind, Options,
+    Options,
     analysis::Profile,
-    challenge::{Challenge, Point},
+    challenge::{Challenge, Credentials},
+    context::{Destination, Supplied},
 };
 use dynamic_openapi_client::{Credential, RequestBuilder};
-use openbindings::{JsonRef, JsonValue, WorkControl};
+use openbindings::{JsonKind, WorkControl};
 use openbindings_invocation::InvocationError;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Family {
@@ -28,241 +36,233 @@ impl Family {
 }
 pub(crate) type Alternative = BTreeMap<String, Family>;
 
-/// The operation and destination credentials are selected for. Unsecured operations read
-/// no credentials.
-pub(crate) struct Target<'a> {
-    pub kind: Kind,
-    /// The origin of the chosen destination, which credential grants must name.
-    pub origin: &'a str,
-    /// The configuration points this attempt already used, with the values it read there.
-    /// A challenge asks for them again, unchanged.
-    pub used: &'a [(&'a str, JsonRef<'a>)],
+/// What security is selected for: the target, the checked context, where the request goes,
+/// and the server fields this attempt applied, which a challenge asks for again.
+pub(crate) struct Selection<'a> {
+    pub profile: &'a Profile,
+    pub supplied: &'a Supplied<'a>,
+    pub destination: &'a Destination,
+    pub server: Option<&'a str>,
 }
 
-const MISSING: &str = "Supply the credentials of one of the operation's security alternatives, with the origins each may be sent to.";
-const SELECT: &str = "The supplied credentials satisfy several of the operation's security alternatives; choose one.";
-const CHOSEN: &str = "Supply the credentials of the chosen security alternative, with the origins each may be sent to.";
-
-/// A branch title naming an alternative's schemes.
-fn title(names: &[&str]) -> String {
-    if names.is_empty() {
-        "No credentials".to_owned()
-    } else {
-        names.join(" and ")
+/// The target's alternatives, ordered by their scheme names: each distinct scheme set
+/// once, at its first index, and the anonymous alternative when the target declares no
+/// security. `None` as the index means no alternative is elected in the client.
+fn alternatives(profile: &Profile) -> Vec<(Vec<&str>, Option<usize>)> {
+    if profile.security.is_empty() {
+        return vec![(vec![], None)];
     }
+    let mut distinct: Vec<(Vec<&str>, Option<usize>)> = Vec::new();
+    for (index, alternative) in profile.security.iter().enumerate() {
+        let names: Vec<&str> = alternative.keys().map(String::as_str).collect();
+        if !distinct.iter().any(|(n, _)| *n == names) {
+            distinct.push((names, Some(index)));
+        }
+    }
+    distinct.sort();
+    distinct
+}
+/// Whether an alternative can be used at the destination: one needing a bearer token
+/// only at an `https` or loopback origin.
+fn usable(profile: &Profile, index: Option<usize>, destination: &Destination) -> bool {
+    destination.secure
+        || index.is_none_or(|i| {
+            profile.security[i]
+                .values()
+                .all(|family| *family != Family::Bearer)
+        })
 }
 
+const UNMATCHED: &str =
+    "The supplied security set names none of the operation's usable security alternatives for ";
+const MISSING: &str = "Supply the credentials of one of the operation's security alternatives for ";
+const SELECT: &str = "Credentials for this destination satisfy several of the operation's security alternatives; choose one for ";
+const CHOSEN: &str = "Supply the credentials of the chosen security alternative for ";
+const REJECTED: &str = "The request was not authorized; supply the credentials of one of the operation's security alternatives for ";
+
+/// Elect an alternative and supply its credentials, or the challenge or refusal the kinds
+/// give instead.
 pub(crate) fn apply(
-    profile: &Profile,
-    context: Option<&JsonValue>,
-    target: Target<'_>,
+    selection: Selection<'_>,
     options: &Options,
     work: &dyn WorkControl,
     mut input: RequestBuilder,
 ) -> Result<RequestBuilder, InvocationError> {
-    let fail = InvocationError::refused;
-    let kind = target.kind;
-    if !profile.security.iter().any(|a| !a.is_empty()) {
-        if !profile.security.is_empty() {
-            input = input.security(0);
-        }
-        return Ok(input);
-    }
-    let root = context.map(JsonValue::view);
-    let configuration = member_object(root, "configuration")?;
-    let point = member_object(configuration, kind.security_point())?;
-    if let Some(p) = point {
-        crate::analysis::object(p, &["schemes", "origins"]).map_err(|_| fail())?;
-    }
-    let origin = target.origin;
-    let credentials = member_object(root, "credentials")?;
-    let has = |name: &str| credentials.and_then(|c| c.get(name)).is_some();
-    let origins = member_object(point, "origins")?;
-    // Only challenges need the sorted, deduplicated public choice inventory.
-    // Successful attempts compare borrowed source keys without rebuilding it.
-    let choice_inventory = std::cell::OnceCell::new();
-    let choices = || {
-        choice_inventory.get_or_init(|| {
-            profile
-                .security
-                .iter()
-                .enumerate()
-                .rev()
-                .map(|(i, a)| (a.keys().map(String::as_str).collect(), i))
-                .collect::<BTreeMap<Vec<&str>, usize>>()
-        })
-    };
-    // A grant releases a credential only to caller-approved origins. Every supplied grant
-    // is validated; one that does not name the destination refuses rather than prompting.
-    let grant = |name: &str| {
-        origins
-            .and_then(|o| o.get(name))
-            .map(|v| {
-                let mut result = vec![];
-                let mut matches_target = false;
-                for v in v.elements().ok_or_else(fail)? {
-                    if work.is_cancelled() {
-                        return Err(InvocationError::cancelled());
-                    }
-                    let raw = v.as_str().ok_or_else(fail)?;
-                    // Validate all supplied grants; the client performs the final target check.
-                    matches_target |=
-                        dynamic_openapi_client::uri::origin(raw).map_err(|_| fail())? == origin;
-                    result.push(raw.to_owned());
+    let refused = InvocationError::refused;
+    let Selection {
+        profile,
+        supplied,
+        destination,
+        server,
+    } = selection;
+    let entry = supplied.credentials_for(&destination.canonical);
+    let alternatives = alternatives(profile);
+    // A credential for the destination that is not in its scheme's form refuses, rather
+    // than counting as absent and letting another alternative run.
+    if let Some(entry) = entry {
+        for alternative in &profile.security {
+            for name in alternative.keys() {
+                if work.is_cancelled() {
+                    return Err(InvocationError::cancelled());
                 }
-                if !matches_target {
-                    return Err(fail());
+                if entry
+                    .get(name)
+                    .is_some_and(|v| v.kind() != JsonKind::String)
+                {
+                    return Err(refused());
                 }
-                Ok(result)
-            })
-            .transpose()
-    };
-    let selected = if let Some(s) = point.and_then(|p| p.get("schemes")) {
-        // A supplied choice wins: an exact set of scheme names, `[]` for anonymous.
-        let mut names = BTreeSet::new();
-        for v in s.elements().ok_or_else(fail)? {
-            if work.is_cancelled() {
-                return Err(InvocationError::cancelled());
-            }
-            if !names.insert(v.as_str().ok_or_else(fail)?) {
-                return Err(fail());
             }
         }
-        profile
-            .security
+    }
+    let credential = |name: &str| entry.and_then(|e| e.get(name)).and_then(|v| v.as_str());
+    let offer = |message: &str| {
+        let usable: Vec<_> = alternatives
             .iter()
-            .position(|a| {
-                a.len() == names.len() && a.keys().map(String::as_str).eq(names.iter().copied())
+            .filter(|(_, index)| usable(profile, *index, destination))
+            .collect();
+        if usable.is_empty() {
+            return refused();
+        }
+        challenge(
+            message,
+            &usable,
+            profile,
+            destination,
+            server,
+            options,
+            work,
+        )
+        .unwrap_or_else(|refusal| refusal)
+    };
+    let chosen = match &supplied.security {
+        // A supplied set wins when it names a usable alternative.
+        Some(set) => alternatives
+            .iter()
+            .find(|(names, index)| {
+                names.len() == set.len()
+                    && names.iter().eq(set.iter())
+                    && usable(profile, *index, destination)
             })
-            .ok_or_else(fail)?
-    } else {
-        // Otherwise the alternatives whose every scheme has a credential decide: exactly
-        // one that needs credentials is used; with none, the anonymous alternative.
-        let mut satisfied: Option<usize> = None;
-        let mut several = false;
-        for (i, a) in profile.security.iter().enumerate() {
-            if work.is_cancelled() {
-                return Err(InvocationError::cancelled());
-            }
-            if a.is_empty() || !a.keys().all(|name| has(name)) {
-                continue;
-            }
-            match satisfied {
-                None => satisfied = Some(i),
-                Some(first) if !profile.security[first].keys().eq(a.keys()) => {
-                    several = true;
-                    break;
-                }
-                Some(_) => {}
-            }
-        }
-        if several {
-            // The caller's own credentials leave the choice open: the caller chooses.
-            return Err(challenge(
-                SELECT,
-                choices(),
-                profile,
-                &target,
-                options,
-                work,
-            )?);
-        }
-        match satisfied.or_else(|| profile.security.iter().position(Alternative::is_empty)) {
-            Some(index) => index,
-            None => {
-                // Nothing is satisfied and nothing is anonymous: any one alternative would
-                // do. Supplied grants are still checked against the destination first.
-                for name in choices().values().flat_map(|&i| profile.security[i].keys()) {
-                    if work.is_cancelled() {
-                        return Err(InvocationError::cancelled());
-                    }
-                    grant(name)?;
-                }
-                return Err(challenge(
-                    MISSING,
-                    choices(),
-                    profile,
-                    &target,
-                    options,
-                    work,
-                )?);
+            .ok_or_else(|| offer(UNMATCHED))?,
+        None => {
+            let mut satisfied = alternatives.iter().filter(|(names, index)| {
+                !names.is_empty()
+                    && usable(profile, *index, destination)
+                    && names.iter().all(|name| credential(name).is_some())
+            });
+            match (satisfied.next(), satisfied.next()) {
+                (Some(_), Some(_)) => return Err(offer(SELECT)),
+                (Some(one), None) => one,
+                (None, _) => alternatives
+                    .iter()
+                    .find(|(names, _)| names.is_empty())
+                    .ok_or_else(|| offer(MISSING))?,
             }
         }
     };
-    input = input.security(selected);
-    let index = selected;
-    let selected = &profile.security[selected];
-    if selected.is_empty() {
+    let (names, index) = chosen;
+    if let Some(index) = index {
+        input = input.security(*index);
+    }
+    let Some(index) = index.filter(|_| !names.is_empty()) else {
         return Ok(input);
+    };
+    let alternative = &profile.security[index];
+    if !names.iter().all(|name| credential(name).is_some()) {
+        let one = [chosen];
+        return Err(
+            challenge(CHOSEN, &one, profile, destination, server, options, work)
+                .unwrap_or_else(|refusal| refusal),
+        );
     }
-    let mut complete = true;
-    for (name, family) in selected {
-        if work.is_cancelled() {
-            return Err(InvocationError::cancelled());
-        }
-        let material = credentials
-            .and_then(|c| c.get(name))
-            .map(|v| v.as_str().ok_or_else(fail))
-            .transpose()?;
-        let grant = grant(name)?;
-        complete &= material.is_some() && grant.is_some();
-        if let (Some(value), Some(origins)) = (material, grant) {
-            let value = match family {
-                Family::Bearer => Credential::bearer(value, origins),
-                Family::Key => Credential::api_key(value, origins),
-            };
-            input = input.credential(name, value);
-        }
-    }
-    if !complete {
-        let names: Vec<&str> = selected.keys().map(String::as_str).collect();
-        let chosen = BTreeMap::from([(names, index)]);
-        return Err(challenge(CHOSEN, &chosen, profile, &target, options, work)?);
+    for (name, family) in alternative {
+        let value = credential(name).ok_or_else(refused)?;
+        // The client releases the credential to the destination origin alone, and checks
+        // the actual request target against it.
+        let origins = vec![destination.client.clone()];
+        let value = match family {
+            Family::Bearer => Credential::bearer(value, origins),
+            Family::Key => Credential::api_key(value, origins),
+        };
+        input = input.credential(name, value);
     }
     Ok(input)
 }
-/// A challenge offering `alternatives`, each with everything the next attempt needs to
-/// use it: every credential it names and, at the security point, its exact scheme set and
-/// a grant for each scheme. The points this attempt already used are required beside them.
-/// Each branch requires its own scheme set, so an answer to one never satisfies another.
+
+/// Whether a final 401 to the first request asks for credentials: the target has a usable
+/// alternative that needs credentials at the destination.
+pub(crate) fn reauthenticates(profile: &Profile, destination: &Destination) -> bool {
+    alternatives(profile)
+        .iter()
+        .any(|(names, index)| !names.is_empty() && usable(profile, *index, destination))
+}
+
+/// The challenge a first-request 401 completes with: the usable alternatives that need
+/// credentials, each with its credentials for the destination origin. It carries nothing
+/// from the response.
+pub(crate) fn rejected(
+    profile: &Profile,
+    destination: &Destination,
+    server: Option<&str>,
+    options: &Options,
+    work: &dyn WorkControl,
+) -> InvocationError {
+    let alternatives = alternatives(profile);
+    let offered: Vec<_> = alternatives
+        .iter()
+        .filter(|(names, index)| !names.is_empty() && usable(profile, *index, destination))
+        .collect();
+    challenge(
+        REJECTED,
+        &offered,
+        profile,
+        destination,
+        server,
+        options,
+        work,
+    )
+    .unwrap_or_else(|refusal| refusal)
+}
+
+/// A challenge offering `alternatives`, each with everything the next attempt needs to use
+/// it: its exact `security` set and every credential it names under the destination
+/// origin. The server fields applied are required beside them.
 fn challenge(
     message: &str,
-    alternatives: &BTreeMap<Vec<&str>, usize>,
+    alternatives: &[&(Vec<&str>, Option<usize>)],
     profile: &Profile,
-    target: &Target<'_>,
+    destination: &Destination,
+    server: Option<&str>,
     options: &Options,
     work: &dyn WorkControl,
 ) -> Result<InvocationError, InvocationError> {
-    let used: Vec<_> = target
-        .used
-        .iter()
-        .map(|(point, value)| (*point, Point::Same(*value)))
-        .collect();
-    let mut challenge = Challenge::new(message, &used, alternatives.len(), options.result_bytes)?;
-    for (names, &index) in alternatives {
+    let message = format!("{message}{}.", destination.canonical);
+    let mut challenge = Challenge::new(&message, server, alternatives.len(), options.result_bytes)?;
+    for (names, index) in alternatives {
         if work.is_cancelled() {
             return Err(InvocationError::cancelled());
         }
-        let credentials: Vec<_> = profile.security[index]
-            .iter()
-            .map(|(name, family)| (name.as_str(), family.description()))
-            .collect();
-        let point = Point::Security(names, target.origin);
+        let schemes: Vec<_> = index
+            .map(|i| {
+                profile.security[i]
+                    .iter()
+                    .map(|(name, family)| (name.as_str(), family.description()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let title = if names.is_empty() {
+            "No credentials".to_owned()
+        } else {
+            names.join(" and ")
+        };
         challenge.branch(
-            Some(&title(names)),
-            &credentials,
-            &[(target.kind.security_point(), point)],
+            &title,
+            names,
+            Some(Credentials {
+                origin: &destination.canonical,
+                schemes: &schemes,
+            }),
         )?;
     }
     challenge.finish()
-}
-fn member_object<'a>(
-    parent: Option<JsonRef<'a>>,
-    name: &str,
-) -> Result<Option<JsonRef<'a>>, InvocationError> {
-    let v = parent.and_then(|p| p.get(name));
-    if v.is_some_and(|v| v.members().is_none()) {
-        return Err(InvocationError::refused());
-    }
-    Ok(v)
 }

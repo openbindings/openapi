@@ -211,6 +211,16 @@ async fn bindings_naming_no_target_are_unmatched_and_adapted_ones_unassessed() {
                 &["bindings", "gone-undefined"],
                 binding(json!({"path": "/gone", "method": "get", "operationId": "gone"})),
             ),
+            Edit::set(
+                &["bindings", "mapped"],
+                binding(json!({"path": "/health", "method": "get", "input": {"query": {}}})),
+            ),
+            Edit::set(
+                &["bindings", "keyed"],
+                binding(
+                    json!({"path": "/health", "method": "get", "failure": ["404"], "x-note": 1}),
+                ),
+            ),
         ],
     );
     let (result, pulled) = report(changed).await;
@@ -244,18 +254,31 @@ async fn bindings_naming_no_target_are_unmatched_and_adapted_ones_unassessed() {
             Some("openbindings.openapi.adaptation-unimplemented")
         )
     );
-    // A member the kinds do not define has no meaning: the data still names its target,
-    // which this implementation cannot judge, since it refuses such data.
+    // A member the kinds do not define makes the data not valid under the kind: it still
+    // names its target, which cannot be judged.
     assert_eq!(
         status("undefined"),
-        ("unassessed", Some("openbindings.openapi.undefined-member"))
+        (
+            "unassessed",
+            Some("openbindings.openapi.binding-data-invalid")
+        )
     );
+    // A member map changes the input's shape, which a pull does not compare.
+    assert_eq!(
+        status("mapped"),
+        (
+            "unassessed",
+            Some("openbindings.openapi.input-map-not-assessed")
+        )
+    );
+    // `failure` keys and extension members leave the input the native request.
+    assert_eq!(status("keyed"), ("current", None));
     assert_eq!(
         status("gone-undefined"),
         ("unmatched", Some("openbindings.openapi.target-absent"))
     );
     assert_eq!(status("health"), ("current", None));
-    assert_eq!(entries.len(), 9);
+    assert_eq!(entries.len(), 11);
     assert!(sdk::added(&pulled.result).is_empty());
 }
 

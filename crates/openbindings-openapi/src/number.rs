@@ -6,16 +6,10 @@
 //! through a binary float.
 use std::borrow::Cow;
 
-/// A number's canonical text and whether its exact value is an integer.
-pub(crate) struct Canonical<'a> {
-    pub text: Cow<'a, str>,
-    pub integer: bool,
-}
-
 /// The canonical numeral of a JSON number token, or `None` when the token is not a JSON
 /// number or its numeral would be longer than `max_chars` characters. The length is
 /// computed before any text is built, so a large exponent allocates nothing.
-pub(crate) fn canonical(token: &str, max_chars: usize) -> Option<Canonical<'_>> {
+pub(crate) fn canonical(token: &str, max_chars: usize) -> Option<Cow<'_, str>> {
     let (negative, unsigned) = match token.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, token),
@@ -65,10 +59,7 @@ pub(crate) fn canonical(token: &str, max_chars: usize) -> Option<Canonical<'_>> 
         && (fraction.is_empty() && !(negative && whole == "0")
             || !fraction.is_empty() && !fraction.ends_with('0'));
     if plain {
-        return (token.len() <= max_chars).then_some(Canonical {
-            text: Cow::Borrowed(token),
-            integer: fraction.is_empty(),
-        });
+        return (token.len() <= max_chars).then_some(Cow::Borrowed(token));
     }
     if zero(whole, fraction) {
         return zero_text();
@@ -111,87 +102,79 @@ pub(crate) fn canonical(token: &str, max_chars: usize) -> Option<Canonical<'_>> 
         text.extend(digits);
     }
     debug_assert_eq!(text.len(), length as usize);
-    Some(Canonical {
-        text: Cow::Owned(text),
-        integer: scale >= 0,
-    })
+    Some(Cow::Owned(text))
 }
 fn zero(whole: &str, fraction: &str) -> bool {
     whole.bytes().chain(fraction.bytes()).all(|b| b == b'0')
 }
 // Every zero, including negative zero, is written `0`, which fits any nonzero limit.
-fn zero_text<'a>() -> Option<Canonical<'a>> {
-    Some(Canonical {
-        text: Cow::Borrowed("0"),
-        integer: true,
-    })
+fn zero_text<'a>() -> Option<Cow<'a, str>> {
+    Some(Cow::Borrowed("0"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     fn text(token: &str) -> Option<String> {
-        canonical(token, 256).map(|c| c.text.into_owned())
+        canonical(token, 256).map(Cow::into_owned)
     }
     #[test]
     fn exponents_fractions_and_zeros_become_plain_decimal_text() {
-        for (token, expected, integer) in [
-            ("0", "0", true),
-            ("-0", "0", true),
-            ("-0.0", "0", true),
-            ("0e5", "0", true),
-            ("-0E-7", "0", true),
-            ("0.000", "0", true),
-            ("7", "7", true),
-            ("-7", "-7", true),
-            ("100", "100", true),
-            ("1e2", "100", true),
-            ("1E+2", "100", true),
-            ("100.0", "100", true),
-            ("100.00e0", "100", true),
-            ("1.50", "1.5", false),
-            ("1.5", "1.5", false),
-            ("-1.50", "-1.5", false),
-            ("1E-2", "0.01", false),
-            ("1e-2", "0.01", false),
-            ("12.5e-3", "0.0125", false),
-            ("0.10", "0.1", false),
-            ("10e-1", "1", true),
-            ("100.0e-2", "1", true),
-            ("-100.0e-2", "-1", true),
-            ("123.456e2", "12345.6", false),
-            ("123.456e3", "123456", true),
-            ("0.00123e3", "1.23", false),
-            ("9007199254740993", "9007199254740993", true),
-            ("9007199254740993.0", "9007199254740993", true),
-            ("1e00000000000000000000000000000000002", "100", true),
-            ("1e0", "1", true),
-            ("1.5E0", "1.5", false),
+        for (token, expected) in [
+            ("0", "0"),
+            ("-0", "0"),
+            ("-0.0", "0"),
+            ("0e5", "0"),
+            ("-0E-7", "0"),
+            ("0.000", "0"),
+            ("7", "7"),
+            ("-7", "-7"),
+            ("100", "100"),
+            ("1e2", "100"),
+            ("1E+2", "100"),
+            ("100.0", "100"),
+            ("100.00e0", "100"),
+            ("1.50", "1.5"),
+            ("1.5", "1.5"),
+            ("-1.50", "-1.5"),
+            ("1E-2", "0.01"),
+            ("1e-2", "0.01"),
+            ("12.5e-3", "0.0125"),
+            ("0.10", "0.1"),
+            ("10e-1", "1"),
+            ("100.0e-2", "1"),
+            ("-100.0e-2", "-1"),
+            ("123.456e2", "12345.6"),
+            ("123.456e3", "123456"),
+            ("0.00123e3", "1.23"),
+            ("9007199254740993", "9007199254740993"),
+            ("9007199254740993.0", "9007199254740993"),
+            ("1e00000000000000000000000000000000002", "100"),
+            ("1e0", "1"),
+            ("1.5E0", "1.5"),
         ] {
-            let c = canonical(token, 256).expect(token);
-            assert_eq!(c.text, expected, "{token}");
-            assert_eq!(c.integer, integer, "{token}");
+            assert_eq!(canonical(token, 256).expect(token), expected, "{token}");
         }
     }
     #[test]
     fn canonical_tokens_are_borrowed_without_a_copy() {
         for token in ["0", "-7", "100", "1.5", "-0.25", "9007199254740993"] {
-            assert!(matches!(canonical(token, 256).unwrap().text, Cow::Borrowed(t) if t == token));
+            assert!(matches!(canonical(token, 256).unwrap(), Cow::Borrowed(t) if t == token));
         }
     }
     #[test]
     fn the_expanded_length_is_bounded_before_any_text_is_built() {
         assert_eq!(text("1e3").as_deref(), Some("1000"));
-        assert_eq!(canonical("1e3", 4).unwrap().text, "1000");
+        assert_eq!(canonical("1e3", 4).unwrap(), "1000");
         assert!(canonical("1e4", 4).is_none());
         assert!(canonical("-1e3", 4).is_none());
-        assert_eq!(canonical("-1e2", 4).unwrap().text, "-100");
-        assert_eq!(canonical("1e-2", 4).unwrap().text, "0.01");
+        assert_eq!(canonical("-1e2", 4).unwrap(), "-100");
+        assert_eq!(canonical("1e-2", 4).unwrap(), "0.01");
         assert!(canonical("1e-3", 4).is_none());
         assert!(canonical("12345", 4).is_none());
         assert!(canonical("1.234", 4).is_none());
-        assert_eq!(canonical("1.230", 4).unwrap().text, "1.23");
-        assert_eq!(canonical("1e255", 256).unwrap().text.len(), 256);
+        assert_eq!(canonical("1.230", 4).unwrap(), "1.23");
+        assert_eq!(canonical("1e255", 256).unwrap().len(), 256);
         assert!(canonical("1e256", 256).is_none());
         for huge in [
             "1e999999999999",
@@ -202,9 +185,7 @@ mod tests {
         }
         // Zero needs no digits beyond `0`, whatever its exponent.
         assert_eq!(
-            canonical("0e9999999999999999999999999999999999999999", 1)
-                .unwrap()
-                .text,
+            canonical("0e9999999999999999999999999999999999999999", 1).unwrap(),
             "0"
         );
     }

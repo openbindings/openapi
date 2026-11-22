@@ -1,26 +1,30 @@
-//! Security selection: a supplied `schemes` choice wins. Otherwise, of the alternatives
-//! whose every scheme has a credential in context, a single one that needs credentials is
-//! used; with none, the anonymous alternative; with several, the caller chooses. When
-//! nothing is satisfied and nothing is anonymous, the missing credentials are challenged.
-//! A scheme's credential is read at context `credentials[<scheme name>]`; no other
-//! context member supplies one.
+//! Security selection: a supplied `security` set naming a usable alternative wins.
+//! Otherwise, of the usable alternatives whose every scheme has a credential for the
+//! destination, a single one that needs credentials is used; with none, the anonymous
+//! alternative; with several, the caller chooses. When nothing is satisfied and nothing is
+//! anonymous, the missing credentials are challenged. A credential is read only at context
+//! `credentials[<destination origin>][<scheme name>]`; no other member supplies one, and a
+//! bearer token goes only to an `https` or loopback origin.
 #[path = "support/sdk.rs"]
 mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
-use openbindings_openapi::{KIND_30, KIND_31, OpenApi, SECURITY_POINT_30, SECURITY_POINT_31};
-use sdk::{alternatives, at_point, grants, selected};
+use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
+use sdk::{alternatives, credential_origin, selected};
 use serde_json_compat::{Value, json};
 use wire::{Seen, Source, Wire, call, challenge, host, source};
 
-const KINDS: [(&str, &str, &str); 2] = [
-    (KIND_31, "3.1.2", SECURITY_POINT_31),
-    (KIND_30, "3.0.4", SECURITY_POINT_30),
-];
+const KINDS: [(&str, &str); 2] = [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")];
 const ORIGIN: &str = "https://secure.example.test";
+const ELSEWHERE: &str = "https://elsewhere.example.test";
 
 fn document(version: &str) -> Value {
     let get = |security: Value| json!({"get": {"security": security, "responses": {"204": {"description": "empty"}}}});
+    let at = |server: &str, security: Value| {
+        let mut item = get(security);
+        item["get"]["servers"] = json!([{"url": server}]);
+        item
+    };
     json!({
         "openapi": version,
         "info": {"title": "Security selection", "version": "1"},
@@ -35,20 +39,28 @@ fn document(version: &str) -> Value {
             "/either": get(json!([{"Token": []}, {"Key": []}])),
             "/either-or-anonymous": get(json!([{"Token": []}, {"Key": []}, {}])),
             "/anonymous-first": get(json!([{}, {"Key": []}])),
+            "/anonymous-only": get(json!([{}])),
             "/pair-or-key": get(json!([{"Key": [], "Second": []}, {"Key": []}])),
             "/repeated": get(json!([{"Token": []}, {"Token": []}])),
-            "/public": get(json!([]))
+            "/public": get(json!([])),
+            "/plain-token": at("http://plain.example.test", json!([{"Token": []}])),
+            "/plain-either": at("http://plain.example.test", json!([{"Token": []}, {"Key": []}])),
+            "/loopback": at("http://127.0.0.1:8080", json!([{"Token": []}])),
+            "/localhost": at("http://localhost:8080", json!([{"Token": []}]))
         }
     })
 }
-/// Credentials for the named schemes, each granted to the destination's origin.
-fn context(point: &str, names: &[&str]) -> Value {
-    let mut context = json!({"credentials": {}, "configuration": {point: {"origins": {}}}});
-    for name in names {
-        context["credentials"][*name] = json!(format!("fixture-{name}"));
-        context["configuration"][point]["origins"][*name] = json!([ORIGIN]);
-    }
-    context
+/// Credentials for the named schemes, keyed by `origin`.
+fn keyed(origin: &str, names: &[&str]) -> Value {
+    let entry: serde_json_compat::Map<String, Value> = names
+        .iter()
+        .map(|name| ((*name).to_owned(), json!(format!("fixture-{name}"))))
+        .collect();
+    json!({"credentials": {origin: entry}})
+}
+/// Credentials for the named schemes, for the destination's origin.
+fn context(names: &[&str]) -> Value {
+    keyed(ORIGIN, names)
 }
 async fn send(
     src: &Source,
@@ -74,19 +86,26 @@ fn credentials(wire: &Wire) -> Vec<(&str, &str)> {
         .filter_map(|name| wire.header(name).map(|value| (name, value)))
         .collect()
 }
+/// The scheme sets a challenge offers, in order.
+fn offered(error: &openbindings_invocation::InvocationError) -> Vec<Vec<String>> {
+    alternatives(&challenge(error))
+        .iter()
+        .map(selected)
+        .collect()
+}
 
 #[tokio::test]
-async fn a_supplied_scheme_choice_wins() {
-    for (kind, version, point) in KINDS {
+async fn a_supplied_security_set_wins() {
+    for (kind, version) in KINDS {
         let src = source(kind, &document(version), None);
-        let mut both = context(point, &["Token", "Key"]);
-        both["configuration"][point]["schemes"] = json!(["Key"]);
+        let mut both = context(&["Token", "Key"]);
+        both["security"] = json!(["Key"]);
         assert_eq!(
             credentials(&send(&src, "/either", Some(&both)).await.unwrap()),
             [("x-key", "fixture-Key")]
         );
         // `[]` selects the anonymous alternative even when credentials would satisfy another.
-        both["configuration"][point]["schemes"] = json!([]);
+        both["security"] = json!([]);
         assert!(
             credentials(
                 &send(&src, "/either-or-anonymous", Some(&both))
@@ -95,25 +114,53 @@ async fn a_supplied_scheme_choice_wins() {
             )
             .is_empty()
         );
-        for schemes in [
-            json!([]),
-            json!(["Nope"]),
-            json!(["Token", "Key"]),
-            json!("Key"),
-        ] {
-            both["configuration"][point]["schemes"] = schemes.clone();
+        // A set naming no alternative asks for `security` again, offering each one.
+        for set in [json!([]), json!(["Nope"]), json!(["Token", "Key"])] {
+            both["security"] = set.clone();
+            let error = send(&src, "/either", Some(&both)).await.unwrap_err();
             assert_eq!(
-                send(&src, "/either", Some(&both)).await.unwrap_err().code(),
-                "ERR_REFUSED",
-                "{version} {schemes}"
+                offered(&error),
+                [vec!["Key"], vec!["Token"]],
+                "{version} {set}"
             );
+        }
+        // A `security` the kinds cannot read refuses.
+        both["security"] = json!("Key");
+        assert_eq!(
+            send(&src, "/either", Some(&both)).await.unwrap_err().code(),
+            "ERR_REFUSED"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_explicit_set_is_checked_before_the_anonymous_alternative_is_used() {
+    for (kind, version) in KINDS {
+        let src = source(kind, &document(version), None);
+        // The caller chose authentication; the operation has no such alternative, so the
+        // request is not sent anonymously in its place.
+        for path in ["/anonymous-only", "/public"] {
+            let mut chosen = context(&["Token"]);
+            chosen["security"] = json!(["Token"]);
+            let error = send(&src, path, Some(&chosen)).await.unwrap_err();
+            let challenge = challenge(&error);
+            assert!(challenge["schema"].get("oneOf").is_none());
+            assert_eq!(
+                challenge["schema"]["properties"]["security"],
+                json!({"const": []}),
+                "{version} {path}"
+            );
+            // Choosing the anonymous alternative resolves it, and sends no credential.
+            chosen["security"] = json!([]);
+            let wire = send(&src, path, Some(&chosen)).await.unwrap();
+            assert!(credentials(&wire).is_empty());
         }
     }
 }
 
 #[tokio::test]
 async fn the_one_alternative_the_credentials_satisfy_is_used() {
-    for (kind, version, point) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, &document(version), None);
         for (path, names, expected) in [
             (
@@ -141,8 +188,17 @@ async fn the_one_alternative_the_credentials_satisfy_is_used() {
                 vec!["Token"],
                 vec![("authorization", "Bearer fixture-Token")],
             ),
+            // A bearer token may go to a loopback origin over `http`.
+            (
+                "/loopback",
+                vec!["Token"],
+                vec![("authorization", "Bearer fixture-Token")],
+            ),
         ] {
-            let context = context(point, &names);
+            let context = match path {
+                "/loopback" => keyed("http://127.0.0.1:8080", &names),
+                _ => context(&names),
+            };
             assert_eq!(
                 credentials(&send(&src, path, Some(&context)).await.unwrap()),
                 expected,
@@ -156,26 +212,40 @@ async fn the_one_alternative_the_credentials_satisfy_is_used() {
             ("apiKey", json!("flat-key")),
             ("apiKeys", json!({"Key": "named-key"})),
         ] {
-            let mut context = context(point, &[]);
+            let mut context = json!({});
             context[convenience] = value;
-            context["configuration"][point]["origins"] =
-                json!({"Token": [ORIGIN], "Key": [ORIGIN]});
             let error = send(&src, "/either", Some(&context)).await.unwrap_err();
-            let offered: Vec<_> = alternatives(&challenge(&error))
-                .iter()
-                .map(sdk::credentials)
-                .collect();
-            assert_eq!(offered, [["Key"], ["Token"]], "{version} {convenience}");
+            assert_eq!(
+                offered(&error),
+                [vec!["Key"], vec!["Token"]],
+                "{convenience}"
+            );
         }
+        // The earlier form, credentials keyed by scheme name, keys nothing by origin: it is
+        // refused rather than read as absent.
+        let earlier = json!({"credentials": {"Token": "fixture-Token"}});
+        assert_eq!(
+            send(&src, "/either-or-anonymous", Some(&earlier))
+                .await
+                .unwrap_err()
+                .code(),
+            "ERR_REFUSED"
+        );
     }
 }
 
 #[tokio::test]
 async fn without_satisfied_credentials_the_anonymous_alternative_is_used() {
-    for (kind, version, point) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, &document(version), None);
         for path in ["/either-or-anonymous", "/anonymous-first"] {
-            for context in [None, Some(json!({})), Some(context(point, &[]))] {
+            for context in [
+                None,
+                Some(json!({})),
+                Some(context(&[])),
+                // Credentials for another origin are not this destination's.
+                Some(keyed(ELSEWHERE, &["Token", "Key"])),
+            ] {
                 let wire = send(&src, path, context.as_ref()).await.unwrap();
                 assert!(
                     credentials(&wire).is_empty(),
@@ -184,20 +254,16 @@ async fn without_satisfied_credentials_the_anonymous_alternative_is_used() {
             }
         }
         // A credential for a scheme no alternative fully uses satisfies nothing.
-        let wire = send(
-            &src,
-            "/either-or-anonymous",
-            Some(&context(point, &["Second"])),
-        )
-        .await
-        .unwrap();
+        let wire = send(&src, "/either-or-anonymous", Some(&context(&["Second"])))
+            .await
+            .unwrap();
         assert!(credentials(&wire).is_empty());
     }
 }
 
 #[tokio::test]
 async fn credentials_satisfying_several_alternatives_leave_the_choice_to_the_caller() {
-    for (kind, version, point) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, &document(version), None);
         for (path, choices) in [
             ("/either", json!([["Key"], ["Token"]])),
@@ -209,36 +275,30 @@ async fn credentials_satisfying_several_alternatives_leave_the_choice_to_the_cal
             } else {
                 vec!["Token", "Key"]
             };
-            let error = send(&src, path, Some(&context(point, &names)))
-                .await
-                .unwrap_err();
+            let error = send(&src, path, Some(&context(&names))).await.unwrap_err();
             let offered: Vec<Value> = alternatives(&challenge(&error))
                 .iter()
                 .map(|alternative| {
                     // Each alternative asks for everything the next attempt needs to use
-                    // it: its exact scheme set, every credential it names and a grant for
-                    // each. The anonymous alternative needs its empty set alone.
-                    let names = selected(alternative, point);
+                    // it: its exact scheme set and every credential it names, under the
+                    // destination origin. The anonymous alternative needs its empty set alone.
+                    let names = selected(alternative);
                     assert_eq!(sdk::credentials(alternative), names);
-                    assert_eq!(grants(alternative, point), names);
-                    let (required, at) = if names.is_empty() {
-                        (json!(["configuration"]), json!(["schemes"]))
+                    let required = if names.is_empty() {
+                        assert_eq!(credential_origin(alternative), None);
+                        json!(["security"])
                     } else {
-                        (
-                            json!(["credentials", "configuration"]),
-                            json!(["schemes", "origins"]),
-                        )
+                        assert_eq!(credential_origin(alternative).as_deref(), Some(ORIGIN));
+                        json!(["security", "credentials"])
                     };
                     assert_eq!(alternative["required"], required);
-                    assert_eq!(at_point(alternative, point)["required"], at);
                     json!(names)
                 })
                 .collect();
             assert_eq!(Value::Array(offered), choices, "{version} {path}");
             // Choosing one resolves it.
-            let mut chosen = context(point, &names);
-            chosen["configuration"][point]["schemes"] =
-                choices[choices.as_array().unwrap().len() - 1].clone();
+            let mut chosen = context(&names);
+            chosen["security"] = choices[choices.as_array().unwrap().len() - 1].clone();
             assert!(
                 send(&src, path, Some(&chosen)).await.is_ok(),
                 "{version} {path}"
@@ -249,15 +309,24 @@ async fn credentials_satisfying_several_alternatives_leave_the_choice_to_the_cal
 
 #[tokio::test]
 async fn with_nothing_satisfied_or_anonymous_the_missing_credentials_are_challenged() {
-    for (kind, version, point) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, &document(version), None);
-        // One alternative: its credential, a secret, and its grant.
+        // One alternative: the schema itself, its set and its credential, a secret, under
+        // the destination's canonical origin.
         let error = send(&src, "/one", None).await.unwrap_err();
-        let offered = alternatives(&challenge(&error));
+        let one = challenge(&error);
+        assert_eq!(
+            one["message"],
+            format!(
+                "Supply the credentials of one of the operation's security alternatives for {ORIGIN}."
+            )
+        );
+        let offered = alternatives(&one);
         assert_eq!(offered.len(), 1);
         assert_eq!(sdk::credentials(&offered[0]), ["Token"]);
-        assert_eq!(grants(&offered[0], point), ["Token"]);
-        let token = &offered[0]["properties"]["credentials"]["properties"]["Token"];
+        assert_eq!(selected(&offered[0]), ["Token"]);
+        let token =
+            &offered[0]["properties"]["credentials"]["properties"][ORIGIN]["properties"]["Token"];
         assert_eq!(token["type"], "string");
         assert_eq!(token["writeOnly"], true);
         assert!(
@@ -267,152 +336,156 @@ async fn with_nothing_satisfied_or_anonymous_the_missing_credentials_are_challen
                 .contains("bearer token")
         );
         // Several alternatives: any one of them would do.
-        for context in [None, Some(context(point, &["Second"]))] {
+        for context in [None, Some(context(&["Second"]))] {
             let error = send(&src, "/either", context.as_ref()).await.unwrap_err();
             let challenge = challenge(&error);
             let offered = alternatives(&challenge);
             assert_eq!(challenge["schema"]["oneOf"].as_array().unwrap().len(), 2);
             let asked: Vec<_> = offered
                 .iter()
-                .map(|a| (a["title"].clone(), sdk::credentials(a), grants(a, point)))
+                .map(|a| (a["title"].clone(), sdk::credentials(a)))
                 .collect();
             assert_eq!(
                 asked,
                 [
-                    (json!("Key"), vec!["Key".to_owned()], vec!["Key".to_owned()]),
-                    (
-                        json!("Token"),
-                        vec!["Token".to_owned()],
-                        vec!["Token".to_owned()]
-                    )
+                    (json!("Key"), vec!["Key".to_owned()]),
+                    (json!("Token"), vec!["Token".to_owned()])
                 ]
             );
-            let key = &offered[0]["properties"]["credentials"]["properties"]["Key"];
+            let key =
+                &offered[0]["properties"]["credentials"]["properties"][ORIGIN]["properties"]["Key"];
             assert!(key["description"].as_str().unwrap().contains("API key"));
-            // The destination's origin is the grant's example, never a granted value.
-            assert_eq!(
-                at_point(&offered[1], point)["properties"]["origins"]["properties"]["Token"]["examples"],
-                json!([["https://secure.example.test:443"]])
-            );
         }
-        // The schema is the whole next context: a grant already supplied is asked for
-        // again, beside the credential and the scheme set it goes with.
-        let mut granted = context(point, &[]);
-        granted["configuration"][point]["origins"] = json!({"Key": [ORIGIN]});
-        let error = send(&src, "/either", Some(&granted)).await.unwrap_err();
-        let offered = alternatives(&challenge(&error));
-        assert_eq!(sdk::credentials(&offered[0]), ["Key"]);
-        assert_eq!(grants(&offered[0], point), ["Key"]);
-        assert_eq!(selected(&offered[0], point), ["Key"]);
-        assert_eq!(
-            offered[0]["required"],
-            json!(["credentials", "configuration"])
-        );
         // Supplying one alternative's credentials then selects it.
         assert_eq!(
             credentials(
-                &send(&src, "/either", Some(&context(point, &["Key"])))
+                &send(&src, "/either", Some(&context(&["Key"])))
                     .await
                     .unwrap()
             ),
             [("x-key", "fixture-Key")]
         );
+        // A chosen alternative lacking a credential asks for it, with the set chosen.
+        let mut chosen = context(&[]);
+        chosen["security"] = json!(["Token"]);
+        let error = send(&src, "/either", Some(&chosen)).await.unwrap_err();
+        let challenge = challenge(&error);
+        assert!(challenge["schema"].get("oneOf").is_none());
+        assert_eq!(selected(&challenge["schema"]), ["Token"]);
+        assert_eq!(sdk::credentials(&challenge["schema"]), ["Token"]);
     }
 }
 
 #[tokio::test]
-async fn origins_and_the_earlier_refusals_stay_in_force() {
-    for (kind, version, point) in KINDS {
+async fn credentials_for_another_origin_are_never_read_or_offered_for() {
+    for (kind, version) in KINDS {
         let src = source(kind, &document(version), None);
-        // The satisfied alternative still needs a grant for this destination. The
-        // challenge asks for the whole next context of that alternative: its credential,
-        // its scheme set and the grant.
-        let mut ungranted = context(point, &["Token"]);
-        ungranted["configuration"][point]
-            .as_object_mut()
-            .unwrap()
-            .remove("origins");
-        let error = send(&src, "/either", Some(&ungranted)).await.unwrap_err();
+        // Credentials for both alternatives, keyed by another origin: nothing is satisfied
+        // at the destination, so the caller is asked for the destination's credentials, not
+        // to choose between alternatives it supplied for elsewhere. Nothing is sent.
+        let error = send(&src, "/either", Some(&keyed(ELSEWHERE, &["Token", "Key"])))
+            .await
+            .unwrap_err();
         let challenge = challenge(&error);
-        assert!(challenge["schema"].get("oneOf").is_none());
-        assert_eq!(
-            challenge["schema"]["required"],
-            json!(["credentials", "configuration"])
+        assert!(
+            challenge["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("Supply the credentials")
         );
-        assert_eq!(sdk::credentials(&challenge["schema"]), ["Token"]);
-        assert_eq!(
-            at_point(&challenge["schema"], point),
-            &json!({
-                "type": "object",
-                "properties": {
-                    "schemes": {
-                        "type": "array",
-                        "uniqueItems": true,
-                        "minItems": 1,
-                        "maxItems": 1,
-                        "items": {"enum": ["Token"]}
-                    },
-                    "origins": {
-                        "type": "object",
-                        "properties": {"Token": {
-                            "type": "array",
-                            "minItems": 1,
-                            "items": {"type": "string"},
-                            "description": "Origins approved to receive this credential, as scheme://host:port. The example is this request's destination; approving it is the caller's decision.",
-                            "examples": [["https://secure.example.test:443"]]
-                        }},
-                        "required": ["Token"]
-                    }
-                },
-                "required": ["schemes", "origins"]
-            })
-        );
-        for (mutate, label) in [
-            (
-                Box::new(|c: &mut Value, point: &str| {
-                    c["configuration"][point]["origins"]["Token"] =
-                        json!(["https://elsewhere.test"]);
-                }) as Box<dyn Fn(&mut Value, &str)>,
-                "nonmatching grant",
-            ),
-            (
-                Box::new(|c: &mut Value, _: &str| c["credentials"]["Token"] = json!(7)),
-                "credential that is not a string",
-            ),
-            (
-                Box::new(|c: &mut Value, point: &str| {
-                    c["configuration"][point]["surprise"] = json!(true)
-                }),
-                "unknown security member",
-            ),
-            (
-                Box::new(|c: &mut Value, _: &str| c["credentials"] = json!([])),
-                "credentials that are not an object",
-            ),
+        let text = challenge.to_string();
+        assert!(!text.contains(ELSEWHERE), "{text}");
+        assert!(!text.contains("fixture-"), "{text}");
+        for alternative in alternatives(&challenge) {
+            assert_eq!(credential_origin(&alternative).as_deref(), Some(ORIGIN));
+        }
+        // Beside the destination's own credential, another origin's is never sent.
+        let mut both = context(&["Key"]);
+        both["credentials"][ELSEWHERE] = json!({"Token": "fixture-elsewhere"});
+        let wire = send(&src, "/either", Some(&both)).await.unwrap();
+        assert_eq!(credentials(&wire), [("x-key", "fixture-Key")]);
+    }
+}
+
+#[tokio::test]
+async fn a_credential_not_in_its_schemes_form_refuses() {
+    for (kind, version) in KINDS {
+        let src = source(kind, &document(version), None);
+        for value in [
+            json!(7),
+            json!({"username": "u", "password": "p"}),
+            json!(null),
         ] {
-            let mut context = context(point, &["Token"]);
-            mutate(&mut context, point);
+            // The anonymous alternative would otherwise run in its place.
+            let context = json!({"credentials": {ORIGIN: {"Token": value}}});
             assert_eq!(
-                send(&src, "/either", Some(&context))
+                send(&src, "/either-or-anonymous", Some(&context))
                     .await
                     .unwrap_err()
                     .code(),
                 "ERR_REFUSED",
-                "{version} {label}"
+                "{version} {context}"
             );
         }
-        // A member the kinds do not define changes nothing, even beside the credential.
-        let mut unrelated = context(point, &["Token"]);
-        unrelated["bearerToken"] = json!("conflicting");
-        assert_eq!(
-            credentials(&send(&src, "/either", Some(&unrelated)).await.unwrap()),
-            [("authorization", "Bearer fixture-Token")]
+        // Another origin's entry is not read, whatever it holds.
+        let other = json!({"credentials": {ELSEWHERE: {"Token": 7}}});
+        assert!(
+            send(&src, "/either-or-anonymous", Some(&other))
+                .await
+                .is_ok()
         );
-        // An unsecured operation ignores authentication context entirely.
+    }
+}
+
+#[tokio::test]
+async fn a_bearer_token_goes_only_to_https_or_loopback() {
+    for (kind, version) in KINDS {
+        let src = source(kind, &document(version), None);
+        let plain = "http://plain.example.test";
+        // At a plain `http` origin the bearer alternative is unusable: with no other, the
+        // request cannot be sent; with another, only that one is offered.
+        let error = send(&src, "/plain-token", Some(&keyed(plain, &["Token"])))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "ERR_REFUSED");
+        let error = send(&src, "/plain-either", Some(&keyed(plain, &["Token"])))
+            .await
+            .unwrap_err();
+        assert_eq!(offered(&error), [vec!["Key"]]);
+        let mut chosen = keyed(plain, &["Token"]);
+        chosen["security"] = json!(["Token"]);
+        let error = send(&src, "/plain-either", Some(&chosen))
+            .await
+            .unwrap_err();
+        assert_eq!(offered(&error), [vec!["Key"]]);
+        let wire = send(&src, "/plain-either", Some(&keyed(plain, &["Key"])))
+            .await
+            .unwrap();
+        assert_eq!(credentials(&wire), [("x-key", "fixture-Key")]);
+        // Loopback hosts count as equivalent transport security.
+        for (path, origin) in [
+            ("/loopback", "http://127.0.0.1:8080"),
+            ("/localhost", "http://localhost:8080"),
+        ] {
+            let wire = send(&src, path, Some(&keyed(origin, &["Token"])))
+                .await
+                .unwrap();
+            assert_eq!(
+                credentials(&wire),
+                [("authorization", "Bearer fixture-Token")]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unsecured_operation_reads_no_credentials() {
+    for (kind, version) in KINDS {
+        let src = source(kind, &document(version), None);
         let wire = send(
             &src,
             "/public",
-            Some(&json!({"credentials": [], "bearerToken": 7})),
+            Some(&json!({"credentials": {ORIGIN: {"Token": "fixture-Token"}}, "bearerToken": 7})),
         )
         .await
         .unwrap();

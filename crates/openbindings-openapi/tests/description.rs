@@ -122,22 +122,35 @@ async fn the_source_data_schema_agrees_with_what_the_kinds_admit() {
                 assert!(code.ends_with("-unimplemented"), "{code}");
             }
         }
-        // A member the kinds do not define satisfies the schema and has no meaning; this
-        // implementation refuses it as unsupported.
+        // Data is closed: a member the kinds do not define makes it not valid, and both the
+        // schema and the check refuse it. A member beginning `x-` carries no meaning.
         let undefined = json!({"document": text, "surprise": true}).to_string();
-        assert!(satisfies(&schema, &undefined), "{kind}");
+        assert!(!satisfies(&schema, &undefined), "{kind}");
         assert_eq!(
             sdk::rejected(&provider, kind, &undefined).await,
             (
                 "openbindings.openapi.undefined-member".to_owned(),
-                "The source is within the kind, but this implementation does not support it."
-                    .to_owned()
+                "The source data is not valid under this kind.".to_owned()
             )
         );
-        // A sample of data the schema refuses, each refused by the check as well.
+        let extended = json!({"document": text, "x-origin": {"tool": "fixture"}}).to_string();
+        assert!(satisfies(&schema, &extended), "{kind}");
+        let request =
+            CheckSourceRequest::new(kind, Some(JsonValue::parse(&extended).unwrap()), None)
+                .unwrap();
+        let checked = provider
+            .check_source(request, CancellationToken::new())
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(checked.data().unwrap().text(), extended);
+        // A sample of data the schema refuses, each refused by the check as well. An object
+        // with neither `document` nor `location` is one, however else it is extended.
         for data in [
             "null".to_owned(),
             "{}".to_owned(),
+            r#"{"extra":true}"#.to_owned(),
+            r#"{"x-only":true}"#.to_owned(),
             r#"{"document":7}"#.to_owned(),
             json!({"document": text, "location": "relative/api.json"}).to_string(),
             json!({"document": text, "location": format!("{LOCATION}#top")}).to_string(),
@@ -156,42 +169,63 @@ async fn the_binding_data_schema_agrees_with_what_invocation_admits() {
     let schema = describe(&provider, KIND_31).await.binding_data().unwrap();
     let target = json!({"path": "/ping", "method": "get"});
     assert!(satisfies(&schema, &target.to_string()));
-    // The adaptation members are the kinds' own, and a member the kinds do not define has
-    // no meaning; both satisfy the schema, and this implementation refuses both.
-    for member in ["input", "output", "failure", "operationId"] {
-        let mut extended = target.clone();
-        extended[member] = json!("$");
-        assert!(satisfies(&schema, &extended.to_string()), "{member}");
-    }
-    let refused = [
-        (
-            json!({"path": "/ping", "method": "get", "output": "$"}),
-            true,
-        ),
-        (
-            json!({"path": "/ping", "method": "get", "operationId": "ping"}),
-            true,
-        ),
-        (json!(null), false),
-        (json!({"path": "/ping"}), false),
-        (json!({"path": "/ping", "method": "GET"}), false),
-        (json!({"path": "ping", "method": "get"}), false),
-        (json!({"path": "/ping", "method": "get", "input": 7}), false),
-    ];
-    for (data, valid) in refused {
-        assert_eq!(satisfies(&schema, &data.to_string()), valid, "{data}");
-        let host = OpenApi::default().with_transport(
+    let refuser = || {
+        OpenApi::default().with_transport(
             |_: dynamic_openapi_client::transport::PreparedRequest, _| async {
                 unreachable!("refused before any request") as dynamic_openapi_client::Outcome
             },
-        );
+        )
+    };
+    // Data of the kind, each satisfying the schema. The expression forms need an evaluator,
+    // and this implementation refuses them before any request.
+    for data in [
+        json!({"path": "/ping", "method": "get", "x-note": "ignored"}),
+        json!({"path": "/ping", "method": "get", "media": "application/json"}),
+        json!({"path": "/ping", "method": "get", "input": {"query": {"q": "term", "v": {"const": 2}}, "body": "*"}}),
+        json!({"path": "/ping", "method": "get", "failure": ["404", "5XX"]}),
+        json!({"path": "/ping", "method": "get", "input": "{'query': $}"}),
+        json!({"path": "/ping", "method": "get", "output": "$"}),
+        json!({"path": "/ping", "method": "get", "failure": "$status = 404 ? {}"}),
+    ] {
+        assert!(satisfies(&schema, &data.to_string()), "{data}");
+    }
+    for data in [
+        json!({"path": "/ping", "method": "get", "input": "{'query': $}"}),
+        json!({"path": "/ping", "method": "get", "output": "$"}),
+        json!({"path": "/ping", "method": "get", "failure": "$status = 404 ? {}"}),
+    ] {
         let request = sdk::request(
             KIND_31,
             &json!({"document": document("3.1.2")}).to_string(),
             &data,
             None,
         );
-        let error = sdk::values(&host, request, &["{}"]).await.unwrap_err();
+        let error = sdk::values(&refuser(), request, &["{}"]).await.unwrap_err();
+        assert_eq!(error.code(), "ERR_REFUSED", "{data}");
+    }
+    // Data that is not valid under the kind: the schema and invocation both refuse it.
+    for data in [
+        json!({"path": "/ping", "method": "get", "operationId": "ping"}),
+        json!({"path": "/ping", "method": "get", "faliure": ["404"]}),
+        json!(null),
+        json!({"path": "/ping"}),
+        json!({"path": "/ping", "method": "GET"}),
+        json!({"path": "ping", "method": "get"}),
+        json!({"path": "/ping", "method": "get", "input": 7}),
+        json!({"path": "/ping", "method": "get", "input": {"query": {"q": 7}}}),
+        json!({"path": "/ping", "method": "get", "input": {"form": {}}}),
+        json!({"path": "/ping", "method": "get", "failure": ["default"]}),
+        json!({"path": "/ping", "method": "get", "failure": ["4xx"]}),
+        json!({"path": "/ping", "method": "get", "media": 1}),
+    ] {
+        assert!(!satisfies(&schema, &data.to_string()), "{data}");
+        let request = sdk::request(
+            KIND_31,
+            &json!({"document": document("3.1.2")}).to_string(),
+            &data,
+            None,
+        );
+        let error = sdk::values(&refuser(), request, &["{}"]).await.unwrap_err();
         assert_eq!(error.code(), "ERR_REFUSED", "{data}");
     }
 }

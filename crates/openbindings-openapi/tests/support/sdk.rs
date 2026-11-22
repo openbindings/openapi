@@ -198,28 +198,35 @@ pub fn alternatives(challenge: &Value) -> Vec<Value> {
     }
 }
 
-/// What an alternative asks for at the configuration point `point`.
-pub fn at_point<'a>(alternative: &'a Value, point: &str) -> &'a Value {
-    &alternative["properties"]["configuration"]["properties"][point]
+/// The origin an alternative asks credentials for, if it asks for any.
+pub fn credential_origin(alternative: &Value) -> Option<String> {
+    let origins = alternative["properties"]["credentials"]["properties"].as_object()?;
+    assert_eq!(origins.len(), 1, "credentials for one origin");
+    origins.keys().next().cloned()
 }
 
-/// The credential names an alternative requires.
+/// The credential names an alternative requires, under the one origin it names.
 pub fn credentials(alternative: &Value) -> Vec<String> {
-    names(&alternative["properties"]["credentials"]["required"])
+    match credential_origin(alternative) {
+        Some(origin) => names(
+            &alternative["properties"]["credentials"]["properties"][origin.as_str()]["required"],
+        ),
+        None => vec![],
+    }
 }
 
-/// The scheme names an alternative asks to grant origins for at `point`.
-pub fn grants(alternative: &Value, point: &str) -> Vec<String> {
-    names(&at_point(alternative, point)["properties"]["origins"]["required"])
-}
-
-/// The exact scheme set an alternative selects at `point`.
-pub fn selected(alternative: &Value, point: &str) -> Vec<String> {
-    let schemes = &at_point(alternative, point)["properties"]["schemes"];
+/// The exact scheme set an alternative selects at `security`.
+pub fn selected(alternative: &Value) -> Vec<String> {
+    let schemes = &alternative["properties"]["security"];
     if schemes.get("const").is_some() {
         return vec![];
     }
     names(&schemes["items"]["enum"])
+}
+
+/// The server URLs a server challenge offers.
+pub fn server_choices(challenge: &Value) -> Vec<String> {
+    names(&challenge["schema"]["properties"]["server"]["properties"]["url"]["enum"])
 }
 
 fn names(list: &Value) -> Vec<String> {

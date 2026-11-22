@@ -1,0 +1,178 @@
+//! Request fields the kinds decide: `Accept` lists the distinct media keys the target's
+//! Response Objects declare, in document order of first occurrence and without weights,
+//! and is omitted when none is declared; a key that is not a media range makes the target
+//! unusable. An API key cannot be sent at a connection, framing, `Host`, `Cookie` or
+//! `Proxy-` field. A request that can be refused is refused before any challenge.
+#[path = "support/sdk.rs"]
+mod sdk;
+#[path = "support/wire.rs"]
+mod wire;
+use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
+use serde_json_compat::{Value, json};
+use wire::{Seen, Source, Wire, call, host, source};
+
+const KINDS: [(&str, &str); 2] = [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")];
+const ORIGIN: &str = "https://fields.example.test";
+
+fn document(version: &str) -> Value {
+    let get = |responses: Value| json!({"get": {"responses": responses}});
+    json!({
+        "openapi": version,
+        "info": {"title": "Fields", "version": "1"},
+        "servers": [{"url": ORIGIN}],
+        "components": {
+            "responses": {"Problem": {"description": "problem", "content": {
+                "application/problem+json": {}, "text/plain": {}
+            }}},
+            "securitySchemes": {"Token": {"type": "http", "scheme": "bearer"}}
+        },
+        "paths": {
+            "/many": get(json!({
+                "200": {"description": "ok", "content": {"application/json": {}, "text/csv; header=present": {}}},
+                "404": {"$ref": "#/components/responses/Problem"},
+                "default": {"description": "other", "content": {"application/json": {}, "*/*": {}}}
+            })),
+            "/none": get(json!({"204": {"description": "empty"}})),
+            "/malformed": get(json!({"200": {"description": "ok", "content": {"application/json": {}, "json": {}}}})),
+            "/required-body": {"post": {
+                "security": [{"Token": []}],
+                "requestBody": {"required": true, "content": {"application/json": {}}},
+                "responses": {"204": {"description": "empty"}}
+            }}
+        }
+    })
+}
+async fn send(src: &Source, path: &str, method: &str, input: &str) -> Result<Wire, String> {
+    let seen = Seen::default();
+    let provider = OpenApi::default().with_transport(host(seen.clone()));
+    let result = call(&provider, src, path, method, &[input], None).await;
+    let seen = seen.borrow();
+    match result {
+        Ok(()) => Ok(seen[0].clone()),
+        Err(error) => {
+            assert!(seen.is_empty(), "a refusal or challenge precedes the host");
+            Err(error.code().to_owned())
+        }
+    }
+}
+
+#[tokio::test]
+async fn accept_lists_the_declared_response_media_in_document_order() {
+    for (kind, version) in KINDS {
+        let src = source(kind, &document(version), None);
+        let wire = send(&src, "/many", "get", "{}").await.unwrap();
+        assert_eq!(
+            wire.header("accept"),
+            Some(
+                "application/json, text/csv; header=present, application/problem+json, text/plain, */*"
+            ),
+            "{version}"
+        );
+        // Without declared response media there is no `Accept`.
+        let wire = send(&src, "/none", "get", "{}").await.unwrap();
+        assert_eq!(wire.header("accept"), None, "{version}");
+    }
+}
+
+#[tokio::test]
+async fn a_response_media_key_that_is_not_a_media_range_makes_the_target_unusable() {
+    for (kind, version) in KINDS {
+        let src = source(kind, &document(version), None);
+        assert_eq!(
+            send(&src, "/malformed", "get", "{}").await.unwrap_err(),
+            "ERR_REFUSED"
+        );
+        let result = sdk::pulled(&OpenApi::default(), kind, &src.data).await;
+        assert!(sdk::omissions(&result).contains(&(
+            "/paths/~1malformed/get".to_owned(),
+            "implementation-unsupported".to_owned(),
+            "openbindings.openapi.response-media-key-unusable".to_owned()
+        )));
+    }
+}
+
+#[tokio::test]
+async fn an_api_key_at_a_field_that_cannot_be_sent_excludes_its_operation() {
+    for (kind, version) in KINDS {
+        for name in [
+            "Host",
+            "Connection",
+            "Keep-Alive",
+            "Proxy-Connection",
+            "Content-Length",
+            "Transfer-Encoding",
+            "TE",
+            "Trailer",
+            "Upgrade",
+            "Expect",
+            "Cookie",
+            "Proxy-Authorization",
+            "proxy-anything",
+        ] {
+            let document = json!({
+                "openapi": version,
+                "info": {"title": "Keys", "version": "1"},
+                "servers": [{"url": ORIGIN}],
+                "components": {"securitySchemes": {"Key": {"type": "apiKey", "in": "header", "name": name}}},
+                "paths": {
+                    "/keyed": {"get": {"security": [{"Key": []}], "responses": {"204": {"description": "empty"}}}},
+                    "/open": {"get": {"responses": {"204": {"description": "empty"}}}}
+                }
+            });
+            let src = source(kind, &document, None);
+            let result = sdk::pulled(&OpenApi::default(), kind, &src.data).await;
+            assert!(
+                sdk::omissions(&result).contains(&(
+                    "/paths/~1keyed/get".to_owned(),
+                    "implementation-unsupported".to_owned(),
+                    "openbindings.openapi.security-header-unusable".to_owned()
+                )),
+                "{version} {name}"
+            );
+            let seen = Seen::default();
+            let provider = OpenApi::default().with_transport(host(seen.clone()));
+            let context = json!({"credentials": {ORIGIN: {"Key": "fixture-key"}}});
+            let error = call(&provider, &src, "/keyed", "get", &["{}"], Some(&context))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), "ERR_REFUSED", "{version} {name}");
+            // Its neighbour is unaffected.
+            call(&provider, &src, "/open", "get", &["{}"], None)
+                .await
+                .unwrap();
+            assert_eq!(seen.borrow().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_can_be_refused_is_refused_before_any_challenge() {
+    for (kind, version) in KINDS {
+        let src = source(kind, &document(version), None);
+        // The required body is absent: no credential could make the request sendable, so
+        // none is asked for.
+        for inputs in [&[][..], &["{}"]] {
+            let seen = Seen::default();
+            let provider = OpenApi::default().with_transport(host(seen.clone()));
+            let error = call(&provider, &src, "/required-body", "post", inputs, None)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), "ERR_REFUSED", "{version} {inputs:?}");
+            assert!(seen.borrow().is_empty());
+        }
+        // With the body, the credential is what is missing.
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        let error = call(
+            &provider,
+            &src,
+            "/required-body",
+            "post",
+            &[r#"{"body":{}}"#],
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "CONTEXT_REQUIRED");
+    }
+}

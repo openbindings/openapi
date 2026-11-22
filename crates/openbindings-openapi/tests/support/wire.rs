@@ -105,12 +105,18 @@ pub async fn call<P: BindingInvoker>(
     inputs: &[&str],
     context: Option<&Value>,
 ) -> Result<(), InvocationError> {
-    let request = sdk::request(
-        &source.kind,
-        &source.data,
-        &json!({"path": path, "method": method}),
-        context,
-    );
+    let binding = json!({"path": path, "method": method});
+    call_bound(provider, source, &binding, inputs, context).await
+}
+/// [`call`] with the whole binding data given.
+pub async fn call_bound<P: BindingInvoker>(
+    provider: &P,
+    source: &Source,
+    binding: &Value,
+    inputs: &[&str],
+    context: Option<&Value>,
+) -> Result<(), InvocationError> {
+    let request = sdk::request(&source.kind, &source.data, binding, context);
     let values = sdk::values(provider, request, inputs).await?;
     assert!(values.is_empty(), "an empty response emits no value");
     Ok(())

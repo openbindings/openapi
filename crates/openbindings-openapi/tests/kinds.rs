@@ -1,5 +1,5 @@
-//! The two private kinds' labels and configuration points, and the retired labels,
-//! which every role refuses exactly as it refuses any other unknown kind.
+//! The two private kinds' labels and the retired labels, which every role refuses exactly
+//! as it refuses any other unknown kind, before reading input.
 #[path = "support/sdk.rs"]
 mod sdk;
 use dynamic_openapi_client::{
@@ -9,22 +9,23 @@ use dynamic_openapi_client::{
         TransportResult, UploadState,
     },
 };
-use openbindings_invocation::{BindingInvoker, CancellationToken, InvocationSupport};
+use openbindings_invocation::{
+    BindingInvoker, BindingInvokerExt, CancellationToken, InvocationSupport, OutputEvent,
+};
 use openbindings_kind_description::{
     CHECK_SOURCE, CheckFailure, CheckSourceRequest, DescribeKindRequest, KindDescriptorExt,
     KindError, SourceCheckerExt,
 };
-use openbindings_openapi::{
-    KIND_30, KIND_31, OpenApi, SECURITY_POINT_30, SECURITY_POINT_31, SERVER_POINT_30,
-    SERVER_POINT_31,
-};
+use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
 use serde_json_compat::{Value, json};
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
 /// The earlier private labels, which no role supports any longer.
-const RETIRED: [&str; 2] = [
+const RETIRED: [&str; 4] = [
     "local.openapi-json-probe.r1",
     "local.openapi30-json-probe.r1",
+    "local.openapi-3.1.r2",
+    "local.openapi-3.0.r2",
 ];
 
 fn description(version: &str, servers: &[&str]) -> String {
@@ -83,13 +84,9 @@ async fn invoke<P: BindingInvoker>(
 }
 
 #[tokio::test]
-async fn labels_and_configuration_points_are_qualified_by_the_kind() {
-    assert_eq!(KIND_31, "local.openapi-3.1.r2");
-    assert_eq!(KIND_30, "local.openapi-3.0.r2");
-    assert_eq!(SERVER_POINT_31, format!("{KIND_31}.server"));
-    assert_eq!(SECURITY_POINT_31, format!("{KIND_31}.security"));
-    assert_eq!(SERVER_POINT_30, format!("{KIND_30}.server"));
-    assert_eq!(SECURITY_POINT_30, format!("{KIND_30}.security"));
+async fn the_labels_name_the_third_revision() {
+    assert_eq!(KIND_31, "local.openapi-3.1.r3");
+    assert_eq!(KIND_30, "local.openapi-3.0.r3");
     let provider = OpenApi::default();
     // Invocation needs a host; description, checking and pull do not.
     let invoker = OpenApi::default().with_transport(counting_host(Rc::default()));
@@ -233,34 +230,58 @@ async fn retired_labels_are_refused_as_unknown_kinds_before_any_work() {
 }
 
 #[tokio::test]
-async fn retired_configuration_points_select_nothing() {
-    for (version, kind, server_point) in [
-        ("3.1.2", KIND_31, SERVER_POINT_31),
-        ("3.0.4", KIND_30, SERVER_POINT_30),
-    ] {
-        let text = description(
-            version,
-            &["https://one.example.test", "https://two.example.test"],
+async fn a_retired_or_unknown_kind_is_refused_while_input_stays_open() {
+    // The call ends before any input is read: the sender is never closed.
+    let text = description("3.1.2", &["https://kinds.example.test"]);
+    let data = json!({"document": text}).to_string();
+    let calls = Rc::new(Cell::new(0));
+    let provider = OpenApi::default().with_transport(counting_host(calls.clone()));
+    for kind in RETIRED.into_iter().chain(["unknown.kind"]) {
+        let request = sdk::request(
+            kind,
+            &data,
+            &json!({"path": "/ping", "method": "get"}),
+            None,
         );
-        let data = json!({"document": text});
-        let calls = Rc::new(Cell::new(0));
-        let provider = OpenApi::default().with_transport(counting_host(calls.clone()));
-        let retired = json!({"configuration": {
-            "local.openapi-json-probe.r1.server": "https://two.example.test",
-            "local.openapi30-json-probe.r1.server": "https://two.example.test"
-        }});
-        let error = invoke(&provider, kind, &data, Some(&retired))
+        let call = provider.invoke(request, CancellationToken::new()).unwrap();
+        let (_input, mut output) = call.split();
+        let terminal = tokio::time::timeout(std::time::Duration::from_secs(5), output.next())
             .await
-            .unwrap_err();
-        assert_eq!(error.code(), "CONTEXT_REQUIRED");
-        let challenge = error.data().unwrap().text().to_owned();
-        assert!(challenge.contains(server_point));
-        assert!(!challenge.contains("json-probe"));
-        assert_eq!(calls.get(), 0);
-        let current = json!({"configuration": {server_point: {"url": "https://two.example.test"}}});
-        invoke(&provider, kind, &data, Some(&current))
-            .await
-            .unwrap();
-        assert_eq!(calls.get(), 1);
+            .expect("a terminal while input is open");
+        match terminal {
+            Some(OutputEvent::Error(error)) => assert_eq!(error.code(), "ERR_REFUSED", "{kind}"),
+            _ => panic!("{kind} is not refused"),
+        }
     }
+    assert_eq!(calls.get(), 0);
+}
+
+#[tokio::test]
+async fn binding_data_the_kinds_cannot_act_on_is_refused_before_preparing_the_source() {
+    // A source whose analysis would fail tells preparation apart: a refusal while input is
+    // open, with the source never read, can only come from the binding data.
+    let data = json!({"document": "{"}).to_string();
+    let calls = Rc::new(Cell::new(0));
+    let provider = OpenApi::default().with_transport(counting_host(calls.clone()));
+    for binding in [
+        json!({"path": "/ping", "method": "get", "faliure": ["404"]}),
+        json!({"path": "/ping", "method": "get", "output": "$"}),
+        json!({"path": "/ping", "method": "get", "input": "{'path': $}"}),
+        json!({"path": "/ping", "method": "get", "failure": "$status = 404"}),
+        json!({"path": "/ping", "method": "GET"}),
+    ] {
+        let request = sdk::request(KIND_31, &data, &binding, None);
+        let call = provider.invoke(request, CancellationToken::new()).unwrap();
+        let (_input, mut output) = call.split();
+        let terminal = tokio::time::timeout(std::time::Duration::from_secs(5), output.next())
+            .await
+            .expect("a terminal while input is open");
+        match terminal {
+            Some(OutputEvent::Error(error)) => {
+                assert_eq!(error.code(), "ERR_REFUSED", "{binding}");
+            }
+            _ => panic!("{binding} is not refused"),
+        }
+    }
+    assert_eq!(calls.get(), 0);
 }

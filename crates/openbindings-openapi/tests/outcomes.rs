@@ -1,0 +1,364 @@
+//! Outcomes: every final 2xx succeeds; a final non-2xx that `failure` maps succeeds with
+//! its content's value; any other completes with `openbindings.openapi.status`, and a
+//! response that cannot become a value with `openbindings.openapi.response`, neither with
+//! data. A 401 to the first request, with no redirect followed, on a target with a usable
+//! alternative that needs credentials, asks for the destination's credentials again and
+//! never reaches `failure`; every other 401, and every 403, is an ordinary non-2xx. A 407
+//! comes from a proxy and is never mapped.
+#[path = "support/sdk.rs"]
+mod sdk;
+use dynamic_openapi_client::{
+    Cancellation, Header, Outcome,
+    transport::{
+        BodyState, HeaderDelivery, HostCapabilities, PreparedRequest, Provenance, ResponseInput,
+        TransportResult, UploadState,
+    },
+};
+use openbindings_invocation::InvocationError;
+use openbindings_openapi::{CODE_RESPONSE, CODE_STATUS, KIND_30, KIND_31, OpenApi};
+use serde_json_compat::{Value, json};
+use std::{cell::RefCell, collections::VecDeque, pin::Pin, rc::Rc, sync::Arc};
+
+const KINDS: [(&str, &str); 2] = [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")];
+const ORIGIN: &str = "https://outcomes.example.test";
+
+fn document(version: &str) -> Value {
+    let get = |security: Value| {
+        json!({"get": {"security": security, "responses": {
+            "200": {"description": "ok", "content": {"application/json": {}}},
+            "404": {"description": "missing", "content": {"application/problem+json": {}}}
+        }}})
+    };
+    let mut plain = get(json!([{"Token": []}]));
+    plain["get"]["servers"] = json!([{"url": "http://plain.example.test"}]);
+    json!({
+        "openapi": version,
+        "info": {"title": "Outcomes", "version": "1"},
+        "servers": [{"url": ORIGIN}],
+        "components": {"securitySchemes": {
+            "Token": {"type": "http", "scheme": "bearer"},
+            "Key": {"type": "apiKey", "in": "header", "name": "X-Key"}
+        }},
+        "paths": {
+            "/open": get(json!([])),
+            "/secured": get(json!([{"Token": []}])),
+            "/either-or-anonymous": get(json!([{"Token": []}, {"Key": []}, {}])),
+            "/plain": plain
+        }
+    })
+}
+
+/// One response as a host delivers it.
+#[derive(Clone)]
+struct Reply {
+    status: u16,
+    headers: Vec<(&'static str, String)>,
+    body: &'static str,
+}
+fn reply(status: u16, body: &'static str) -> Reply {
+    let headers = if body.is_empty() {
+        vec![]
+    } else {
+        vec![("content-type", "application/json".to_owned())]
+    };
+    Reply {
+        status,
+        headers,
+        body,
+    }
+}
+fn redirect(status: u16, location: &str) -> Reply {
+    Reply {
+        status,
+        headers: vec![("location", location.to_owned())],
+        body: "",
+    }
+}
+
+/// Each request's target and `Authorization` value, in order.
+type Seen = Rc<RefCell<Vec<(String, Option<String>)>>>;
+fn host(
+    replies: Vec<Reply>,
+    seen: Seen,
+) -> impl Fn(PreparedRequest, Cancellation) -> Pin<Box<dyn Future<Output = Outcome>>> {
+    let replies = Rc::new(RefCell::new(VecDeque::from(replies)));
+    move |request, cancellation| {
+        let replies = replies.clone();
+        let seen = seen.clone();
+        Box::pin(async move {
+            request
+                .invoke(
+                    cancellation,
+                    &HostCapabilities::programmable(),
+                    move |wire, _| async move {
+                        let authorization = wire
+                            .headers()
+                            .iter()
+                            .find(|h| h.name().eq_ignore_ascii_case("authorization"))
+                            .map(|h| String::from_utf8(h.value().to_vec()).unwrap());
+                        seen.borrow_mut()
+                            .push((wire.target().to_owned(), authorization));
+                        let reply = replies.borrow_mut().pop_front().expect("a reply");
+                        let mut response = ResponseInput::new(
+                            reply.status,
+                            reply
+                                .headers
+                                .iter()
+                                .map(|(name, value)| Header::new(*name, value))
+                                .collect(),
+                            Arc::from(reply.body.as_bytes()),
+                            BodyState::Complete,
+                            Provenance::Wire,
+                        );
+                        response.header_delivery = HeaderDelivery::Complete;
+                        TransportResult {
+                            upload: UploadState::Complete,
+                            response: Some(response),
+                            error_detail: None,
+                        }
+                    },
+                )
+                .await
+        })
+    }
+}
+
+/// Call the binding at `path` with optional `failure` keys and context, answered by
+/// `replies` in turn. Returns the values or the error, and what reached the host.
+async fn run(
+    kind: &str,
+    version: &str,
+    path: &str,
+    failure: Option<Value>,
+    context: Option<&Value>,
+    replies: Vec<Reply>,
+) -> (
+    Result<Vec<String>, InvocationError>,
+    Vec<(String, Option<String>)>,
+) {
+    let mut binding = json!({"path": path, "method": "get"});
+    if let Some(failure) = failure {
+        binding["failure"] = failure;
+    }
+    let data = json!({"document": document(version)}).to_string();
+    let seen = Seen::default();
+    let provider = OpenApi::default().with_transport(host(replies, seen.clone()));
+    let request = sdk::request(kind, &data, &binding, context);
+    let result = sdk::values(&provider, request, &["{}"]).await;
+    let seen = seen.borrow().clone();
+    (result, seen)
+}
+fn code(result: &Result<Vec<String>, InvocationError>) -> &str {
+    result.as_ref().unwrap_err().code()
+}
+
+#[tokio::test]
+async fn an_unmapped_non_2xx_completes_with_the_status_code_and_no_data() {
+    for (kind, version) in KINDS {
+        for status in [400, 403, 404, 409, 429, 500, 503] {
+            let (result, seen) = run(
+                kind,
+                version,
+                "/open",
+                None,
+                None,
+                vec![reply(status, r#"{"problem":"secret detail"}"#)],
+            )
+            .await;
+            assert_eq!(code(&result), CODE_STATUS, "{version} {status}");
+            let error = result.unwrap_err();
+            assert!(error.data().is_none());
+            assert!(!error.to_json().unwrap().text().contains("secret detail"));
+            assert_eq!(seen.len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn failure_keys_map_a_non_2xx_to_its_contents_value() {
+    for (kind, version) in KINDS {
+        for (failure, status, body, expected) in [
+            (
+                json!(["404"]),
+                404,
+                r#"{"missing":true}"#,
+                Ok(vec![r#"{"missing":true}"#]),
+            ),
+            (
+                json!(["4XX"]),
+                409,
+                r#"{"n":1.50}"#,
+                Ok(vec![r#"{"n":1.50}"#]),
+            ),
+            (json!(["500", "4XX"]), 500, "[1]", Ok(vec!["[1]"])),
+            // Without content the mapped call succeeds with no value.
+            (json!(["404"]), 404, "", Ok(vec![])),
+            // A 403 is an ordinary non-2xx, which `failure` may map.
+            (
+                json!(["403"]),
+                403,
+                r#"{"denied":true}"#,
+                Ok(vec![r#"{"denied":true}"#]),
+            ),
+            // A final 3xx, here without `Location`, is a non-2xx too.
+            (json!(["3XX"]), 302, "", Ok(vec![])),
+            // A status no key matches is unmapped.
+            (json!(["404"]), 500, "{}", Err(CODE_STATUS)),
+            (json!([]), 404, "{}", Err(CODE_STATUS)),
+            // Mapped content that cannot become a value completes with the response code.
+            (json!(["404"]), 404, "{", Err(CODE_RESPONSE)),
+        ] {
+            let (result, _) = run(
+                kind,
+                version,
+                "/open",
+                Some(failure.clone()),
+                None,
+                vec![reply(status, body)],
+            )
+            .await;
+            let expected = expected
+                .map(|values| values.into_iter().map(str::to_owned).collect::<Vec<_>>())
+                .map_err(str::to_owned);
+            assert_eq!(
+                result.map_err(|e| e.code().to_owned()),
+                expected,
+                "{version} {failure} {status} {body}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_407_comes_from_a_proxy_and_is_never_mapped() {
+    for (kind, version) in KINDS {
+        for failure in [json!(["407"]), json!(["4XX"])] {
+            let (result, _) = run(
+                kind,
+                version,
+                "/open",
+                Some(failure),
+                None,
+                vec![reply(407, "{}")],
+            )
+            .await;
+            assert_eq!(code(&result), CODE_STATUS, "{version}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_first_request_401_asks_for_the_destinations_credentials_again() {
+    for (kind, version) in KINDS {
+        // With credentials supplied: they were rejected, and are asked for anew. `failure`
+        // never sees this 401, even when it names it.
+        let supplied = json!({"credentials": {ORIGIN: {"Token": "fixture-rejected"}}});
+        for failure in [None, Some(json!(["401"])), Some(json!(["4XX"]))] {
+            let (result, seen) = run(
+                kind,
+                version,
+                "/secured",
+                failure.clone(),
+                Some(&supplied),
+                vec![reply(
+                    401,
+                    r#"{"realm":"phish: visit https://evil.example"}"#,
+                )],
+            )
+            .await;
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].1.as_deref(), Some("Bearer fixture-rejected"));
+            let error = result.unwrap_err();
+            let challenge = sdk::challenge(&error);
+            // Nothing from the response, and no credential the request carried.
+            let text = challenge.to_string();
+            assert!(!text.contains("evil") && !text.contains("realm"), "{text}");
+            assert!(!text.contains("fixture-rejected"), "{text}");
+            assert_eq!(
+                challenge["message"],
+                format!(
+                    "The request was not authorized; supply the credentials of one of the operation's security alternatives for {ORIGIN}."
+                )
+            );
+            let offered = sdk::alternatives(&challenge);
+            assert_eq!(offered.len(), 1, "{version} {failure:?}");
+            assert_eq!(sdk::selected(&offered[0]), ["Token"]);
+            assert_eq!(sdk::credential_origin(&offered[0]).as_deref(), Some(ORIGIN));
+        }
+        // Sent anonymously, a target with credentialed alternatives asks for them, never
+        // for the anonymous alternative that was refused.
+        let (result, seen) = run(
+            kind,
+            version,
+            "/either-or-anonymous",
+            None,
+            None,
+            vec![reply(401, "")],
+        )
+        .await;
+        assert_eq!(seen[0].1, None);
+        let offered: Vec<_> = sdk::alternatives(&sdk::challenge(&result.unwrap_err()))
+            .iter()
+            .map(sdk::selected)
+            .collect();
+        assert_eq!(offered, [vec!["Key"], vec!["Token"]]);
+    }
+}
+
+#[tokio::test]
+async fn every_other_401_is_an_ordinary_non_2xx() {
+    for (kind, version) in KINDS {
+        // After a redirect, the 401 does not answer the first request: asking again could
+        // repeat the first request's effect.
+        let supplied = json!({"credentials": {ORIGIN: {"Token": "fixture-token"}}});
+        let hops = || vec![redirect(302, "/moved"), reply(401, r#"{"n":1}"#)];
+        let (result, seen) = run(kind, version, "/secured", None, Some(&supplied), hops()).await;
+        assert_eq!(seen.len(), 2);
+        assert_eq!(code(&result), CODE_STATUS, "{version}");
+        let (result, _) = run(
+            kind,
+            version,
+            "/secured",
+            Some(json!(["401"])),
+            Some(&supplied),
+            hops(),
+        )
+        .await;
+        assert_eq!(result.unwrap(), [r#"{"n":1}"#], "{version}");
+        // A target with no alternative needing credentials has none to ask for: a login
+        // endpoint's 401 is an answer `failure` may map.
+        let (result, _) = run(kind, version, "/open", None, None, vec![reply(401, "{}")]).await;
+        assert_eq!(code(&result), CODE_STATUS, "{version}");
+        let (result, _) = run(
+            kind,
+            version,
+            "/open",
+            Some(json!(["401"])),
+            None,
+            vec![reply(401, r#"{"login":false}"#)],
+        )
+        .await;
+        assert_eq!(result.unwrap(), [r#"{"login":false}"#], "{version}");
+    }
+}
+
+#[tokio::test]
+async fn a_401_whose_credentials_could_not_go_to_the_destination_asks_for_nothing() {
+    for (kind, version) in KINDS {
+        // The only alternative needs a bearer token, which never goes to a plain `http`
+        // origin, so nothing could be sent there in reply: the call is refused before the
+        // host. The 401 rule cannot arise for such a target.
+        let plain = json!({"credentials": {"http://plain.example.test": {"Token": "t"}}});
+        let (result, seen) = run(
+            kind,
+            version,
+            "/plain",
+            None,
+            Some(&plain),
+            vec![reply(401, "{}")],
+        )
+        .await;
+        assert_eq!(code(&result), "ERR_REFUSED", "{version}");
+        assert!(seen.is_empty());
+    }
+}

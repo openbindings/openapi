@@ -1,10 +1,10 @@
 //! Redirects. A 301, 302, 303, 307 or 308 with a usable `Location` is followed, up to 20
 //! times, each hop a separate `Transport::execute` call: 303 becomes GET without content,
 //! 301 and 302 turn POST into GET without content, and otherwise the method and content
-//! are repeated. Credentials stay on the original origin. An https to http hop is not
-//! followed, and that 3xx is the final response. More redirects than the limit, an
-//! unusable `Location`, incomplete header evidence and an opaque redirect complete
-//! unsuccessfully.
+//! are repeated. Credentials stay on the original origin. An https to http hop, a 3xx
+//! without `Location` and an unusable `Location` are not followed: that 3xx is the final
+//! response, a non-2xx no `failure` maps. More redirects than the limit, incomplete header
+//! evidence and an opaque redirect are exchange failures.
 #[path = "support/sdk.rs"]
 mod sdk;
 use dynamic_openapi_client::{
@@ -19,9 +19,7 @@ use openbindings::JsonValue;
 use openbindings_invocation::{
     BindingInvoker, BindingInvokerExt, CancellationToken, InvocationError, OutputEvent,
 };
-use openbindings_openapi::{
-    KIND_30, KIND_31, OpenApi, Options, SECURITY_POINT_30, SECURITY_POINT_31,
-};
+use openbindings_openapi::{CODE_STATUS, KIND_30, KIND_31, OpenApi, Options};
 use serde_json_compat::{Value, json};
 use std::{
     cell::{Cell, RefCell},
@@ -32,10 +30,7 @@ use std::{
     sync::Arc,
 };
 
-const KINDS: [(&str, &str, &str); 2] = [
-    (KIND_31, "3.1.2", SECURITY_POINT_31),
-    (KIND_30, "3.0.4", SECURITY_POINT_30),
-];
+const KINDS: [(&str, &str); 2] = [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")];
 const ORIGIN: &str = "https://api.example.test";
 const FAILED: &str = "ERR_EXECUTION_FAILED";
 const OK: &str = r#"{"ok":true}"#;
@@ -274,10 +269,16 @@ fn failed(result: Result<Option<String>, InvocationError>) {
     assert_eq!(error.code(), FAILED);
     assert!(error.data().is_none());
 }
+/// A final 3xx that no `failure` maps completes with the kind's status code, and no data.
+fn unmapped(result: Result<Option<String>, InvocationError>) {
+    let error = result.unwrap_err();
+    assert_eq!(error.code(), CODE_STATUS);
+    assert!(error.data().is_none());
+}
 
 #[tokio::test]
 async fn each_redirect_status_applies_its_method_and_content_rule() {
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, version);
         for status in [301, 302, 303, 307, 308] {
             for method in ["get", "post", "put", "patch", "delete"] {
@@ -327,7 +328,7 @@ async fn each_redirect_status_applies_its_method_and_content_rule() {
 
 #[tokio::test]
 async fn a_chain_of_hops_follows_each_location_in_turn() {
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, version);
         let (result, log) = run(
             &src,
@@ -387,7 +388,7 @@ async fn a_chain_of_hops_follows_each_location_in_turn() {
 
 #[tokio::test]
 async fn twenty_redirects_are_followed_and_a_twenty_first_fails() {
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, version);
         let chain = |redirects: usize| {
             let mut replies: Vec<_> = (0..redirects)
@@ -421,7 +422,7 @@ async fn twenty_redirects_are_followed_and_a_twenty_first_fails() {
 
 #[tokio::test]
 async fn a_host_limit_above_twenty_is_held_at_twenty() {
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, version);
         let chain = |redirects: usize| {
             let mut replies: Vec<_> = (0..redirects)
@@ -456,7 +457,7 @@ async fn a_host_limit_above_twenty_is_held_at_twenty() {
 
 #[tokio::test]
 async fn a_redirect_received_with_a_transport_failure_or_truncation_is_not_followed() {
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, version);
         for (method, input, status) in [
             ("post", r#"{"body":{"n":1}}"#, 307),
@@ -494,17 +495,14 @@ async fn a_redirect_received_with_a_transport_failure_or_truncation_is_not_follo
     }
 }
 
-/// Credentials for one scheme, granted to the original origin only.
-fn credentials(point: &str, scheme: &str) -> Value {
-    json!({
-        "credentials": {scheme: "fixture-credential"},
-        "configuration": {point: {"origins": {scheme: [ORIGIN]}}}
-    })
+/// A credential for one scheme, for the original origin.
+fn credentials(scheme: &str) -> Value {
+    json!({"credentials": {ORIGIN: {scheme: "fixture-credential"}}})
 }
 
 #[tokio::test]
 async fn credentials_stay_on_the_same_origin_and_never_reach_another() {
-    for (kind, version, point) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, version);
         for (path, scheme, header, value) in [
             (
@@ -515,7 +513,7 @@ async fn credentials_stay_on_the_same_origin_and_never_reach_another() {
             ),
             ("/key", "Key", "x-key", "fixture-credential"),
         ] {
-            let context = credentials(point, scheme);
+            let context = credentials(scheme);
             let case = format!("{version} {scheme}");
             // The same origin keeps the credential, wherever the path goes.
             let (result, log) = run(
@@ -576,7 +574,7 @@ async fn credentials_stay_on_the_same_origin_and_never_reach_another() {
 
 #[tokio::test]
 async fn an_https_to_http_redirect_is_the_final_response() {
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, version);
         for status in [301, 302, 303, 307, 308] {
             for location in ["http://api.example.test/items", "http://127.0.0.1/private"] {
@@ -589,9 +587,9 @@ async fn an_https_to_http_redirect_is_the_final_response() {
                     vec![Reply::to(status, location)],
                 )
                 .await;
-                // The 3xx is read as the final response: a non-2xx, which no adaptation
+                // The 3xx is read as the final response: a non-2xx, which no `failure`
                 // maps, completes unsuccessfully with no data.
-                failed(result);
+                unmapped(result);
                 assert_eq!(log.executed(), 1, "{version} {status} {location}");
             }
         }
@@ -599,8 +597,8 @@ async fn an_https_to_http_redirect_is_the_final_response() {
 }
 
 #[tokio::test]
-async fn an_unusable_location_completes_unsuccessfully() {
-    for (kind, version, _) in KINDS {
+async fn an_unusable_location_is_the_final_response() {
+    for (kind, version) in KINDS {
         let src = source(kind, version);
         for reply in [
             Reply::to(302, "ftp://api.example.test/items"),
@@ -612,7 +610,7 @@ async fn an_unusable_location_completes_unsuccessfully() {
             Reply::status(308).header("location", b"/caf\xE9"),
         ] {
             let (result, log) = run(&src, "/items", "get", "{}", None, vec![reply]).await;
-            failed(result);
+            unmapped(result);
             assert_eq!(log.executed(), 1, "{version}");
         }
     }
@@ -620,7 +618,7 @@ async fn an_unusable_location_completes_unsuccessfully() {
 
 #[tokio::test]
 async fn no_location_and_statuses_that_are_not_redirects_to_follow_are_final() {
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, version);
         let mut replies: Vec<_> = [301, 302, 303, 307, 308]
             .into_iter()
@@ -634,7 +632,7 @@ async fn no_location_and_statuses_that_are_not_redirects_to_follow_are_final() {
         for reply in replies {
             let status = reply.status;
             let (result, log) = run(&src, "/items", "get", "{}", None, vec![reply]).await;
-            failed(result);
+            unmapped(result);
             assert_eq!(log.executed(), 1, "{version} {status}");
         }
     }
@@ -642,7 +640,7 @@ async fn no_location_and_statuses_that_are_not_redirects_to_follow_are_final() {
 
 #[tokio::test]
 async fn incomplete_header_evidence_completes_unsuccessfully() {
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, version);
         for delivery in [HeaderDelivery::Unspecified, HeaderDelivery::Incomplete] {
             let mut reply = Reply::to(302, "/moved");
@@ -663,7 +661,7 @@ async fn incomplete_header_evidence_completes_unsuccessfully() {
 
 #[tokio::test]
 async fn an_opaque_redirect_completes_unsuccessfully() {
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, version);
         // A browser's manual redirect exposes neither its status nor its `Location`.
         let mut reply = Reply::status(0);
@@ -678,7 +676,7 @@ async fn an_opaque_redirect_completes_unsuccessfully() {
 
 #[tokio::test]
 async fn each_hop_enters_the_transport_exactly_once() {
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, version);
         let (result, log) = run(
             &src,
@@ -698,7 +696,7 @@ async fn each_hop_enters_the_transport_exactly_once() {
 
 #[tokio::test]
 async fn destination_policy_runs_at_every_hop() {
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, version);
         let log = Rc::new(Log::default());
         let inner = host(
@@ -736,7 +734,7 @@ async fn destination_policy_runs_at_every_hop() {
 
 #[tokio::test]
 async fn cancellation_between_hops_enters_no_further_hop() {
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, version);
         let log = Rc::new(Log::default());
         let inner = host(&log, vec![Reply::to(302, "/moved"), Reply::ok()]);
@@ -770,7 +768,7 @@ async fn dropping_the_invocation_cancels_a_pending_hop() {
             self.0.set(true);
         }
     }
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, version);
         let log = Rc::new(Log::default());
         let first = host(&log, vec![Reply::to(307, "/moved")]);

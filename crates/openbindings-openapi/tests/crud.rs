@@ -10,7 +10,7 @@ use dynamic_openapi_client::{
 };
 use openbindings::JsonValue;
 use openbindings_invocation::CancellationToken;
-use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
+use openbindings_openapi::{CODE_RESPONSE, CODE_STATUS, KIND_30, KIND_31, OpenApi};
 use serde_json_compat::{Value, json};
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
@@ -167,84 +167,100 @@ async fn crud_methods_preserve_required_absent_and_null_bodies() {
 async fn declarations_never_change_how_a_response_is_read() {
     for v30 in [true, false] {
         for (responses, status, bytes, expected) in [
-            (json!({"202":empty_response()}), 202, "", Some(vec![])),
+            (json!({"202":empty_response()}), 202, "", Ok(vec![])),
             (
                 json!({"202":empty_response()}),
                 202,
                 "null",
-                Some(vec!["null".into()]),
+                Ok(vec!["null".into()]),
             ),
-            (json!({"200":json_response()}), 200, "", Some(vec![])),
+            (json!({"200":json_response()}), 200, "", Ok(vec![])),
             (
                 json!({"200":json_response()}),
                 200,
                 "null",
-                Some(vec!["null".into()]),
+                Ok(vec!["null".into()]),
             ),
-            (json!({"200":json_response()}), 200, "{", None),
+            (json!({"200":json_response()}), 200, "{", Err(CODE_RESPONSE)),
             (
                 json!({"201":empty_response(),"2XX":json_response(),"default":empty_response()}),
                 201,
                 "",
-                Some(vec![]),
+                Ok(vec![]),
             ),
             (
                 json!({"201":empty_response(),"2XX":json_response(),"default":empty_response()}),
                 202,
                 "",
-                Some(vec![]),
+                Ok(vec![]),
             ),
             (
                 json!({"200":json_response(),"2XX":empty_response()}),
                 200,
                 "null",
-                Some(vec!["null".into()]),
+                Ok(vec!["null".into()]),
             ),
             (
                 json!({"200":json_response(),"2XX":empty_response()}),
                 202,
                 "",
-                Some(vec![]),
+                Ok(vec![]),
             ),
-            (json!({"default":empty_response()}), 202, "", Some(vec![])),
+            (json!({"default":empty_response()}), 202, "", Ok(vec![])),
             (
                 json!({"default":empty_response()}),
                 202,
                 "null",
-                Some(vec!["null".into()]),
+                Ok(vec!["null".into()]),
             ),
             (
                 json!({"202":{"$ref":"#/components/responses/Empty"}}),
                 202,
                 "",
-                Some(vec![]),
+                Ok(vec![]),
             ),
             (
                 json!({"200":json_response()}),
                 201,
                 "null",
-                Some(vec!["null".into()]),
+                Ok(vec!["null".into()]),
             ),
-            (json!({"200":json_response()}), 201, "", Some(vec![])),
-            (json!({"204":empty_response()}), 204, "", Some(vec![])),
-            (json!({"204":empty_response()}), 204, "null", None),
-            (json!({"205":empty_response()}), 205, "", Some(vec![])),
-            (json!({"205":empty_response()}), 205, "null", None),
-            (json!({"2XX":json_response()}), 205, "null", None),
+            (json!({"200":json_response()}), 201, "", Ok(vec![])),
+            (json!({"204":empty_response()}), 204, "", Ok(vec![])),
+            // HTTP framing gives a 204 no content: delivered bytes are no complete answer.
+            (
+                json!({"204":empty_response()}),
+                204,
+                "null",
+                Err("ERR_EXECUTION_FAILED"),
+            ),
+            (json!({"205":empty_response()}), 205, "", Ok(vec![])),
+            (
+                json!({"205":empty_response()}),
+                205,
+                "null",
+                Err(CODE_RESPONSE),
+            ),
+            (
+                json!({"2XX":json_response()}),
+                205,
+                "null",
+                Err(CODE_RESPONSE),
+            ),
         ] {
             let src = source(v30, "put", responses, false);
             let (result, calls) = run(&src, "put", "{}", status, bytes).await;
             assert_eq!(calls, 1);
             assert_eq!(
                 result,
-                expected.ok_or_else(|| "ERR_EXECUTION_FAILED".into()),
+                expected.map_err(str::to_owned),
                 "v30={v30}, status={status}, bytes={bytes}"
             );
         }
         let src = source(v30, "delete", json!({"default":empty_response()}), false);
         assert_eq!(
             run(&src, "delete", "{}", 409, "").await,
-            (Err("ERR_EXECUTION_FAILED".into()), 1)
+            (Err(CODE_STATUS.into()), 1)
         );
     }
 }

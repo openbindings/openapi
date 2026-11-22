@@ -47,10 +47,13 @@ pub(crate) fn step(sent: &PreparedRequest, outcome: &Outcome) -> Result<Prepared
         return Err(End::Failed);
     }
     Err(match refusal.reason() {
-        // An https to http hop is not followed: the 3xx is the final response.
-        Some(DiagnosticReason::Redirect(RedirectRefusal::Downgrade)) => End::Final,
-        // More redirects than the limit, an unusable `Location`, incomplete header
-        // evidence, or evidence the client cannot admit.
+        // An https to http hop is not followed, nor a `Location` that is not a URI
+        // reference or resolves to a URL that cannot be sent: the 3xx is the final response.
+        Some(DiagnosticReason::Redirect(
+            RedirectRefusal::Downgrade | RedirectRefusal::Location,
+        )) => End::Final,
+        // More redirects than the limit, incomplete header evidence, or evidence the
+        // client cannot admit.
         _ => End::Failed,
     })
 }
@@ -158,13 +161,14 @@ mod tests {
                 false,
                 "final",
             ),
+            // A `Location` that resolves to a URL that cannot be sent is not followed.
             (
                 &https,
                 308,
                 Some("ftp://api.example.test/y"),
                 complete,
                 false,
-                "failed",
+                "final",
             ),
             (
                 &https,
@@ -172,7 +176,7 @@ mod tests {
                 Some("https://user@api.example.test/y"),
                 complete,
                 false,
-                "failed",
+                "final",
             ),
             (
                 &https,

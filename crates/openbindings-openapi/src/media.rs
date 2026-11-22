@@ -1,41 +1,55 @@
-//! Request media: which declared representation a supplied body is sent as.
+//! Request media: which media type a body is sent as.
 //!
-//! The operation's one declared media key is used. With several, the one JSON type is used
-//! when there is exactly one: only concrete JSON keys count (`application/json` or a
-//! `+json` type), and keys that differ only in letter case count once. A declared range
-//! resolves to `application/json` only when it is the operation's one key, or when the
-//! caller chooses it. Otherwise the caller names a declared key at `<kind>.requestMedia`.
+//! A binding's `media` names a concrete media type; the applicable declared key is the
+//! most specific one matching it: the same type and subtype, else `type/*`, else `*/*`.
+//! Without `media`, a single concrete declared key is used, a single `*/*` or
+//! `application/*` resolves to `application/json`, and among several keys exactly one
+//! concrete JSON type (`application/json` or any `+json` subtype) is used. Otherwise a
+//! body cannot be sent. Types and subtypes compare ignoring ASCII case and parameters take
+//! no part, so two declared keys with one type and subtype make the request body unusable.
 //! This implementation sends JSON media only.
 use dynamic_openapi_client::inspect::RequestBodyDescription;
-use openbindings::JsonRef;
-use openbindings_invocation::InvocationError;
+use std::collections::BTreeSet;
 
-/// A declared key this implementation can send, and what it is sent as.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Json<'k> {
-    /// A concrete JSON media type, `application/json` or a `+json` type, sent as written.
-    Concrete(&'k str),
-    /// A range that matches `application/json`, which is sent for it.
-    Range,
+/// A media type or range's type and subtype, lowercase, from its text.
+fn essence(media: &str) -> Option<(String, String)> {
+    let head = media.split_once(';').map_or(media, |(head, _)| head);
+    let (kind, subtype) = head.trim_matches([' ', '\t']).split_once('/')?;
+    let token = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+    };
+    (token(kind) && token(subtype))
+        .then(|| (kind.to_ascii_lowercase(), subtype.to_ascii_lowercase()))
 }
-impl Json<'_> {
-    fn sent(&self) -> &str {
-        match self {
-            Self::Concrete(media) => media,
-            Self::Range => "application/json",
-        }
+/// Whether a concrete type and subtype is a JSON media type under the kinds.
+fn json(kind: &str, subtype: &str) -> bool {
+    (kind == "application" && subtype == "json") || subtype.ends_with("+json")
+}
+
+/// One declared key: as written, and its type and subtype.
+struct Key {
+    written: String,
+    kind: String,
+    subtype: String,
+}
+impl Key {
+    fn concrete(&self) -> bool {
+        self.kind != "*" && self.subtype != "*"
     }
 }
 
-/// A declared request body's media keys and the media elected without a choice.
+/// A declared request body's media keys.
 pub(crate) struct RequestMedia {
-    /// Each declared key as written, with the JSON media sent for it, if any.
-    keys: Vec<(String, Option<String>)>,
-    /// The key used when the caller makes no choice.
-    elected: Option<usize>,
+    keys: Vec<Key>,
+    /// Two keys share a type and subtype, so no body can be sent.
+    unusable: bool,
 }
 impl RequestMedia {
-    /// Admit a declared request body whose media this implementation can send.
+    /// Admit a declared request body. This implementation supports a body only when one of
+    /// its keys is a JSON type or a range matching `application/json`, and no JSON key
+    /// declares an `encoding`.
     pub fn declared(body: &RequestBodyDescription) -> Result<Self, &'static str> {
         if body.media_unrestricted {
             return Err("request-media-unimplemented");
@@ -46,163 +60,165 @@ impl RequestMedia {
                 .map(|media| (media.media_type.as_str(), media.encoding.is_some())),
         )
     }
-    /// Admit the declared keys, each with whether it declares an `encoding`.
     fn from_keys<'k>(
         declared: impl ExactSizeIterator<Item = (&'k str, bool)>,
     ) -> Result<Self, &'static str> {
         let mut keys = Vec::with_capacity(declared.len());
-        // The first concrete JSON key, and whether another names different media.
-        let mut concrete = None;
-        let mut several = false;
-        for (key, encoded) in declared {
-            let json = json_media(key);
-            if json.is_some() && encoded {
+        let mut seen = BTreeSet::new();
+        let mut unusable = false;
+        let mut sendable = false;
+        for (written, encoded) in declared {
+            // The client admitted every key as a media type or range.
+            let Some((kind, subtype)) = essence(written) else {
+                return Err("request-media-unimplemented");
+            };
+            let key = Key {
+                written: written.to_owned(),
+                kind,
+                subtype,
+            };
+            let sends_json = json(&key.kind, &key.subtype)
+                || (key.subtype == "*" && matches!(key.kind.as_str(), "*" | "application"));
+            if sends_json && encoded {
                 return Err("request-encoding-unimplemented");
             }
-            if let Some(Json::Concrete(media)) = json {
-                match concrete {
-                    None => concrete = Some((keys.len(), media)),
-                    Some((_, first)) => several |= !media.eq_ignore_ascii_case(first),
-                }
-            }
-            keys.push((key.to_owned(), json.map(|json| json.sent().to_owned())));
+            sendable |= sends_json;
+            unusable |= !seen.insert((key.kind.clone(), key.subtype.clone()));
+            keys.push(key);
         }
-        if keys.iter().all(|(_, sent)| sent.is_none()) {
+        if !sendable {
             return Err("request-media-unimplemented");
         }
-        // A single declared key is elected, a range included; among several, only the one
-        // concrete JSON type is, and a range is sent only when the caller chooses it.
-        let elected = match (keys.len(), several) {
-            (1, _) => Some(0),
-            (_, true) => None,
-            (_, false) => concrete.map(|(index, _)| index),
-        };
-        Ok(Self { keys, elected })
+        Ok(Self { keys, unusable })
     }
     pub fn retained_bytes(&self) -> usize {
-        self.keys.iter().fold(0usize, |n, (key, sent)| {
-            n.saturating_add(key.len() + sent.as_ref().map_or(0, String::len) + 64)
+        self.keys.iter().fold(0usize, |n, key| {
+            n.saturating_add(key.written.len() + key.kind.len() + key.subtype.len() + 64)
         })
     }
-    /// The media to send. `Ok(None)` means the caller must choose.
-    pub fn elect(&self, choice: Option<JsonRef<'_>>) -> Result<Option<&str>, InvocationError> {
-        let refused = InvocationError::refused;
-        let index = match choice {
-            Some(choice) => {
-                let choice = choice.as_str().ok_or_else(refused)?;
-                self.keys
-                    .iter()
-                    .position(|(key, _)| key == choice)
-                    .ok_or_else(refused)?
-            }
-            None => match self.elected {
-                Some(index) => index,
-                None => return Ok(None),
-            },
+    /// The most specific declared key matching a concrete media type, if any.
+    fn applicable(&self, kind: &str, subtype: &str) -> Option<&Key> {
+        let matching = |k: &&Key| {
+            (k.kind == "*" || k.kind == kind) && (k.subtype == "*" || k.subtype == subtype)
         };
-        // A chosen key whose media is not JSON cannot be sent by this implementation.
-        self.keys[index].1.as_deref().map(Some).ok_or_else(refused)
-    }
-    /// The declared keys a caller can choose with effect.
-    pub fn choices(&self) -> impl Iterator<Item = &str> {
         self.keys
             .iter()
-            .filter(|(_, sent)| sent.is_some())
-            .map(|(key, _)| key.as_str())
+            .filter(matching)
+            .max_by_key(|k| u8::from(k.kind != "*") + u8::from(k.subtype != "*"))
     }
-}
-/// How a declared key is sent, if this implementation can send it: a concrete JSON key as
-/// itself, or a range without parameters that matches `application/json` as that type.
-/// Keys reach this function only after the client admitted them as media types or ranges.
-fn json_media(key: &str) -> Option<Json<'_>> {
-    let (essence, parameters) = key.split_once(';').unwrap_or((key, ""));
-    let (kind, subtype) = essence.trim_matches([' ', '\t']).split_once('/')?;
-    if kind == "*" || subtype == "*" {
-        let matches = kind == "*" || kind.eq_ignore_ascii_case("application");
-        return (matches && parameters.trim_matches([' ', '\t', ';']).is_empty())
-            .then_some(Json::Range);
+    /// Whether a binding's `media`, a concrete media type, matches a declared key. A binding
+    /// whose `media` matches none is unusable.
+    pub fn matches(&self, media: &str) -> bool {
+        essence(media).is_some_and(|(kind, subtype)| {
+            kind != "*" && subtype != "*" && self.applicable(&kind, &subtype).is_some()
+        })
     }
-    let subtype = subtype.to_ascii_lowercase();
-    (kind.eq_ignore_ascii_case("application") && (subtype == "json" || subtype.ends_with("+json")))
-        .then(|| Json::Concrete(key.trim_matches([' ', '\t'])))
+    /// The `Content-Type` a body is sent with, from the binding's `media` when it names
+    /// one, or `None` when no body can be sent: the declarations decide nothing, the request
+    /// body is unusable, or the media is not JSON, the only media this implementation sends.
+    pub fn elect<'a>(&'a self, media: Option<&'a str>) -> Option<&'a str> {
+        if self.unusable {
+            return None;
+        }
+        let sent = match media {
+            Some(media) => {
+                self.matches(media).then_some(())?;
+                media.trim_matches([' ', '\t'])
+            }
+            None => match self.keys.as_slice() {
+                [only] if only.concrete() => only.written.trim_matches([' ', '\t']),
+                [only]
+                    if only.subtype == "*" && matches!(only.kind.as_str(), "*" | "application") =>
+                {
+                    "application/json"
+                }
+                [_] => return None,
+                keys => {
+                    let mut concrete = keys
+                        .iter()
+                        .filter(|k| k.concrete() && json(&k.kind, &k.subtype));
+                    let one = concrete.next()?;
+                    if concrete.next().is_some() {
+                        return None;
+                    }
+                    one.written.trim_matches([' ', '\t'])
+                }
+            },
+        };
+        let (kind, subtype) = essence(sent)?;
+        json(&kind, &subtype).then_some(sent)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Json, RequestMedia, json_media};
-    use openbindings::JsonValue;
-    #[test]
-    fn json_keys_send_themselves_and_matching_ranges_send_json() {
-        for (key, sent) in [
-            ("application/json", Some(Json::Concrete("application/json"))),
-            ("Application/JSON", Some(Json::Concrete("Application/JSON"))),
-            (
-                "application/problem+json",
-                Some(Json::Concrete("application/problem+json")),
-            ),
-            (
-                "application/json; charset=utf-8",
-                Some(Json::Concrete("application/json; charset=utf-8")),
-            ),
-            ("*/*", Some(Json::Range)),
-            ("application/*", Some(Json::Range)),
-            ("text/*", None),
-            ("*/*; q=1", None),
-            ("text/plain", None),
-            ("application/xml", None),
-            ("application/jsonx", None),
-            ("multipart/form-data", None),
-        ] {
-            assert_eq!(json_media(key), sent, "{key}");
-        }
-        assert_eq!(Json::Range.sent(), "application/json");
+    use super::RequestMedia;
+
+    fn media(keys: &[&str]) -> RequestMedia {
+        RequestMedia::from_keys(keys.iter().map(|k| (*k, false))).unwrap()
     }
+
     #[test]
-    fn the_one_json_type_counts_concrete_keys_only() {
-        let elect = |keys: &[&str], choice: Option<&str>| {
-            let media = RequestMedia::from_keys(keys.iter().map(|k| (*k, false))).unwrap();
-            let choice = choice.map(|c| JsonValue::parse(format!("{c:?}")).unwrap());
-            media
-                .elect(choice.as_ref().map(JsonValue::view))
-                .unwrap()
-                .map(str::to_owned)
-        };
+    fn without_media_the_declarations_decide_or_no_body_is_sent() {
         for (keys, sent) in [
+            (&["application/json"][..], Some("application/json")),
+            (&["Application/JSON"], Some("Application/JSON")),
             (
-                &["application/vnd.acme+json", "*/*"][..],
+                &["application/json; charset=utf-8"],
+                Some("application/json; charset=utf-8"),
+            ),
+            (&["*/*"], Some("application/json")),
+            (&["application/*"], Some("application/json")),
+            (
+                &["application/vnd.acme+json", "*/*"],
                 Some("application/vnd.acme+json"),
             ),
-            (&["*/*", "application/json"], Some("application/json")),
-            (&["application/json", "*/*"], Some("application/json")),
             (
                 &["text/plain", "application/json"],
                 Some("application/json"),
             ),
-            // A range is sent unasked only as the one declared key.
-            (&["*/*"], Some("application/json")),
-            (&["application/*"], Some("application/json")),
             (&["text/plain", "*/*"], None),
-            (&["application/xml", "application/*"], None),
-            (&["*/*", "application/*"], None),
-            // Keys that differ only in letter case count once; different JSON types do not.
-            (
-                &["application/json", "Application/JSON", "text/plain"],
-                Some("application/json"),
-            ),
             (&["application/json", "application/merge-patch+json"], None),
+            // Every `+json` key counts, whatever its type.
+            (&["application/json", "model/gltf+json"], None),
+            // One type and subtype declared twice makes the body unusable.
+            (&["application/json", "Application/JSON"], None),
+            (
+                &[
+                    "application/ld+json; profile=\"https://a.test/P\"",
+                    "application/ld+json; profile=\"https://a.test/p\"",
+                ],
+                None,
+            ),
         ] {
-            assert_eq!(elect(keys, None).as_deref(), sent, "{keys:?}");
+            assert_eq!(media(keys).elect(None), sent, "{keys:?}");
         }
-        // Chosen, a range is sent as `application/json`.
-        for keys in [&["text/plain", "*/*"][..], &["*/*", "application/*"]] {
-            assert_eq!(
-                elect(keys, Some("*/*")).as_deref(),
-                Some("application/json")
-            );
-        }
+    }
+
+    #[test]
+    fn media_applies_the_most_specific_declared_key() {
+        let declared = media(&["text/plain", "application/*", "*/*"]);
         assert_eq!(
-            elect(&["application/xml", "application/*"], Some("application/*")).as_deref(),
+            declared.elect(Some("application/json")),
             Some("application/json")
+        );
+        assert_eq!(
+            declared.elect(Some("application/vnd.acme+json")),
+            Some("application/vnd.acme+json")
+        );
+        // A non-JSON media is the kinds', but this implementation sends JSON only.
+        assert!(declared.matches("text/plain"));
+        assert_eq!(declared.elect(Some("text/plain")), None);
+        // Ranges and malformed media name no concrete type.
+        for media in ["*/*", "application/*", "json", ""] {
+            assert!(!declared.matches(media), "{media}");
+        }
+        let json_only = media(&["application/json"]);
+        assert!(!json_only.matches("application/xml"));
+        assert_eq!(json_only.elect(Some("application/xml")), None);
+        assert_eq!(
+            json_only.elect(Some("Application/JSON")),
+            Some("Application/JSON")
         );
         for keys in [&["text/plain"][..], &["text/*", "application/xml"]] {
             assert!(RequestMedia::from_keys(keys.iter().map(|k| (*k, false))).is_err());

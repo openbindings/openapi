@@ -303,8 +303,9 @@ async fn authored_bindings_make_real_http_calls_and_preserve_exact_values() {
     )
     .await
     .unwrap_err();
-    // The 404 and its body never reach the caller: no adaptation maps them.
-    assert_eq!(error.code(), "ERR_EXECUTION_FAILED");
+    // The 404 and its body never reach the caller: no `failure` maps them, so the call
+    // completes with the kind's status code.
+    assert_eq!(error.code(), openbindings_openapi::CODE_STATUS);
     assert!(error.data().is_none());
     server.join().unwrap();
 }

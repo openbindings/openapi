@@ -8,7 +8,9 @@
 #![warn(missing_docs)]
 
 mod analysis;
+mod binding;
 mod challenge;
+mod context;
 mod description;
 mod invocation;
 mod media;
@@ -16,6 +18,7 @@ mod naming;
 mod number;
 mod pull;
 mod redirect;
+mod request;
 mod response;
 mod security;
 mod server;
@@ -32,28 +35,17 @@ use std::sync::{Arc, Mutex};
 
 /// The private kind for OpenAPI 3.1 descriptions: sources whose document's `openapi`
 /// is 3.1.x. Defined by this project for its own use; not a published standard.
-pub const KIND_31: &str = "local.openapi-3.1.r2";
-/// [`KIND_31`]'s configuration point choosing one of an operation's effective servers
-/// (`url`) and supplying its variables (`variables`).
-pub const SERVER_POINT_31: &str = "local.openapi-3.1.r2.server";
-/// [`KIND_31`]'s configuration point for per-attempt security selection and
-/// caller-approved credential origins.
-pub const SECURITY_POINT_31: &str = "local.openapi-3.1.r2.security";
-/// [`KIND_31`]'s configuration point naming the declared request media key a body is
-/// sent as, when the declarations do not decide it.
-pub const REQUEST_MEDIA_POINT_31: &str = "local.openapi-3.1.r2.requestMedia";
+pub const KIND_31: &str = "local.openapi-3.1.r3";
 /// The private kind for OpenAPI 3.0 descriptions: sources whose document's `openapi`
 /// is 3.0.x. Defined by this project for its own use; not a published standard.
-pub const KIND_30: &str = "local.openapi-3.0.r2";
-/// [`KIND_30`]'s configuration point choosing one of an operation's effective servers
-/// (`url`) and supplying its variables (`variables`).
-pub const SERVER_POINT_30: &str = "local.openapi-3.0.r2.server";
-/// [`KIND_30`]'s configuration point for per-attempt security selection and
-/// caller-approved credential origins.
-pub const SECURITY_POINT_30: &str = "local.openapi-3.0.r2.security";
-/// [`KIND_30`]'s configuration point naming the declared request media key a body is
-/// sent as, when the declarations do not decide it.
-pub const REQUEST_MEDIA_POINT_30: &str = "local.openapi-3.0.r2.requestMedia";
+pub const KIND_30: &str = "local.openapi-3.0.r3";
+/// The code of a call that completes unsuccessfully because the final response is a
+/// non-2xx that the binding's `failure` does not map. It carries no data.
+pub const CODE_STATUS: &str = "openbindings.openapi.status";
+/// The code of a call that completes unsuccessfully because the final response cannot
+/// become a value: content in a media or charset the kinds cannot read, malformed JSON, or
+/// content where none may be. It carries no data.
+pub const CODE_RESPONSE: &str = "openbindings.openapi.response";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -82,24 +74,6 @@ impl Kind {
             Self::OpenApi30 => dynamic_openapi_client::inspect::Edition::OpenApi30,
         }
     }
-    fn server_point(self) -> &'static str {
-        match self {
-            Self::OpenApi31 => SERVER_POINT_31,
-            Self::OpenApi30 => SERVER_POINT_30,
-        }
-    }
-    fn security_point(self) -> &'static str {
-        match self {
-            Self::OpenApi31 => SECURITY_POINT_31,
-            Self::OpenApi30 => SECURITY_POINT_30,
-        }
-    }
-    fn request_media_point(self) -> &'static str {
-        match self {
-            Self::OpenApi31 => REQUEST_MEDIA_POINT_31,
-            Self::OpenApi30 => REQUEST_MEDIA_POINT_30,
-        }
-    }
 }
 
 /// Fixed resources and finite admission budgets. Changing these requires a new provider.
@@ -114,10 +88,10 @@ pub struct Options {
     pub resources: Vec<ResourceInput>,
     /// Maximum encoded source data, including its document text.
     pub source_bytes: usize,
-    /// Maximum charged adapter inventory bytes, including retained server/parameter metadata;
-    /// a server list shared by several operations is charged once. It also bounds a pull's
-    /// encoded additions, separately its encoded report, and every context challenge this
-    /// adapter builds.
+    /// Maximum charged adapter inventory bytes, including retained server, parameter and
+    /// response media metadata; a server list shared by several operations is charged once.
+    /// It also bounds a pull's encoded additions, separately its encoded report, and every
+    /// context challenge this adapter builds.
     /// This is a logical work budget, not an allocator or process RSS measurement.
     pub result_bytes: usize,
     /// Maximum encoded per-attempt context, admitted whole whenever an invocation reads the

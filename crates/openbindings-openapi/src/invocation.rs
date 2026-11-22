@@ -1,23 +1,25 @@
 use crate::{
     Kind, OpenApi, analysis,
-    challenge::{self, Point},
-    redirect, response,
+    binding::{BindingData, Unacted},
+    challenge,
+    context::{Destination, Supplied},
+    redirect, request, response,
     sealed::Slot,
+    security, server,
 };
 use dynamic_openapi_client::{
-    Cancellation, Outcome, ParameterLocation, RequestBuilder, exact::Value, inspect::Method,
-    transport::PreparedRequest,
+    Cancellation, Header, Outcome, exact::Value, inspect::Method, transport::PreparedRequest,
 };
 use futures_core::Stream;
-use openbindings::{JsonKind, JsonRef, JsonValue, WorkControl};
+use openbindings::JsonValue;
 use openbindings_invocation::{
     BindingInvoker, BindingRequest, CancellationToken, ContextChallenge, InvocationError,
     InvocationSupport, ProviderInput, ProviderIo, ProviderOutput,
 };
 use std::{
-    borrow::Cow,
     future::{Future, Ready, ready},
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -29,9 +31,10 @@ use std::{
 /// a redirect with [`PreparedRequest::follow_redirect`], at most `Limits::redirects`
 /// times (20 by default, and never more than 20), and checks cancellation between hops.
 /// A hop reported with a transport failure or a truncated body is not followed. It
-/// never replays a request (including after a status or transport failure) and attaches no ambient
-/// credentials: only explicitly selected, per-attempt credentials with caller-approved
-/// origins are supplied, and none of them follows a redirect to another origin.
+/// never replays a request (including after a status or transport failure) and attaches no
+/// ambient credentials: only per-attempt credentials the context holds for the
+/// destination's canonical origin are supplied, released to that origin alone, and none of
+/// them follows a redirect to another origin.
 /// These guarantees cover the adapter, not HTTP behavior inside the host.
 ///
 /// Implementations must not follow redirects themselves: disable automatic redirects,
@@ -50,8 +53,8 @@ use std::{
 /// resolved addresses after DNS resolution and any proxy connection. Server URLs and
 /// redirect locations come from the OpenAPI document and the server and are untrusted;
 /// hosts invoking untrusted documents must restrict destinations to prevent SSRF.
-/// Declared-server membership and credential-origin grants do not authorize network
-/// access.
+/// Declared-server membership and the origins credentials are keyed by do not authorize
+/// network access.
 ///
 /// Content codings are a host duty too. The adapter removes no content coding and adds
 /// no `Accept-Encoding` header, since browser and Worker Fetch hosts forbid setting it.
@@ -96,12 +99,46 @@ fn emit(mut output: ProviderOutput, value: JsonValue) -> Emit {
     Box::pin(async move { output.send(value).await })
 }
 
+/// The unsuccessful completion of a final non-2xx that the binding's `failure` does not map.
+pub(crate) fn unmapped() -> InvocationError {
+    InvocationError::new(crate::CODE_STATUS, None).expect("a nonempty code")
+}
+/// The unsuccessful completion of a final response that cannot become a value.
+pub(crate) fn unreadable() -> InvocationError {
+    InvocationError::new(crate::CODE_RESPONSE, None).expect("a nonempty code")
+}
+
+/// What the final response is read against, once the request is prepared.
+struct Plan {
+    /// The binding's `failure` response keys.
+    failure: Vec<crate::binding::Selector>,
+    /// What a final 401 to the first request asks for, when the target has a usable
+    /// alternative that needs credentials at the destination.
+    reauthentication: Option<Reauthentication>,
+}
+impl Plan {
+    fn maps(&self, status: u16) -> bool {
+        self.failure.iter().any(|key| key.matches(status))
+    }
+}
+/// Enough to write a first-request 401's challenge, which is built only when one arrives.
+struct Reauthentication {
+    prepared: Arc<analysis::Prepared>,
+    unit: usize,
+    destination: Destination,
+    /// The server fields the attempt applied, as JSON text.
+    server: Option<String>,
+}
+
 /// Provider job preserving conditional Send: a local host stays local; a Sync
 /// host with Send execution futures can be used by native multithreaded callers.
 /// Dropping it cancels its client token and drops pending host work.
 pub struct InvocationFuture<'a, T: Transport> {
     provider: &'a OpenApi<T>,
     request: BindingRequest,
+    /// A refusal decided before any input is read: an unknown kind, retired labels
+    /// included, or binding data the kinds or this implementation cannot act on.
+    refusal: Option<InvocationError>,
     input: Option<ProviderInput>,
     value: Option<JsonValue>,
     output: Option<ProviderOutput>,
@@ -109,6 +146,9 @@ pub struct InvocationFuture<'a, T: Transport> {
     /// The request the pending execution sends; the redirect step derives the next
     /// request from it and its outcome.
     sent: Option<PreparedRequest>,
+    plan: Option<Plan>,
+    /// Redirects followed so far.
+    hops: usize,
     emitting: Option<Emit>,
     control: openbindings_invocation::Cancellation,
     cancellation: Cancellation,
@@ -129,6 +169,43 @@ impl<T: Transport> InvocationFuture<'_, T> {
                 .execute(request, self.cancellation.clone()),
         ));
     }
+    /// The outcome of a complete final response of `status`.
+    fn conclude(
+        &mut self,
+        outcome: &Outcome,
+        status: u16,
+    ) -> Result<Option<JsonValue>, InvocationError> {
+        let plan = self.plan.as_ref().expect("a prepared request's plan");
+        let options = &self.provider.options;
+        let read = || response::content(outcome, status, self.head, &options.limits);
+        if (200..300).contains(&status) {
+            return read();
+        }
+        // A 401 to the first request, with no redirect followed, asks for credentials for
+        // the destination when the target can use some there; it never reaches `failure`.
+        if status == 401
+            && self.hops == 0
+            && let Some(again) = &plan.reauthentication
+        {
+            let unit = &again.prepared.units[again.unit];
+            let profile = unit
+                .profile
+                .as_ref()
+                .map_err(|_| InvocationError::refused())?;
+            return Err(security::rejected(
+                profile,
+                &again.destination,
+                again.server.as_deref(),
+                options,
+                &self.work,
+            ));
+        }
+        // A 407 comes from a proxy, not the API, and is never mapped.
+        if status != 407 && plan.maps(status) {
+            return read();
+        }
+        Err(unmapped())
+    }
 }
 impl<T: Transport> Unpin for InvocationFuture<'_, T> {}
 impl<T: Transport> Drop for InvocationFuture<'_, T> {
@@ -146,6 +223,11 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                 this.cancellation.cancel();
                 break Poll::Ready(Err(InvocationError::cancelled()));
             }
+            // An unknown kind or unusable binding data refuses before any input is read.
+            if let Some(refusal) = this.refusal.take() {
+                this.input = None;
+                break Poll::Ready(Err(refusal));
+            }
             if let Some(input) = &mut this.input {
                 let value = match Pin::new(input).poll_next(cx) {
                     Poll::Pending => return Poll::Pending,
@@ -162,19 +244,20 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                 this.input = None;
                 // One request from the first value, or from no value when input closed first.
                 let value = this.value.take();
-                let prepared = match prepare_request(
+                let (prepared, plan) = match prepare_request(
                     this.provider,
                     &this.request,
                     value.as_ref(),
                     &this.work,
                     &this.cancellation,
                 ) {
-                    Ok(p) => p,
+                    Ok(prepared) => prepared,
                     Err(e) => break Poll::Ready(Err(e)),
                 };
                 if this.work.is_cancelled() {
                     break Poll::Ready(Err(InvocationError::cancelled()));
                 }
+                this.plan = Some(plan);
                 this.send(prepared);
             }
             if let Some(execution) = &mut this.execution {
@@ -197,6 +280,7 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         if this.work.is_cancelled() {
                             break Poll::Ready(Err(InvocationError::cancelled()));
                         }
+                        this.hops += 1;
                         this.send(next);
                         continue;
                     }
@@ -205,16 +289,15 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         break Poll::Ready(Err(InvocationError::execution_failed()));
                     }
                 }
-                let limits = &this.provider.options.limits;
-                let value = match response::read(&outcome, this.head, limits) {
-                    Ok(value) => value,
+                let concluded =
+                    response::complete(&outcome).and_then(|status| this.conclude(&outcome, status));
+                match concluded {
+                    Ok(Some(value)) => {
+                        this.emitting =
+                            Some(emit(this.output.take().expect("one output owner"), value));
+                    }
+                    Ok(None) => break Poll::Ready(Ok(())),
                     Err(e) => break Poll::Ready(Err(e)),
-                };
-                if let Some(value) = value {
-                    this.emitting =
-                        Some(emit(this.output.take().expect("one output owner"), value));
-                } else {
-                    break Poll::Ready(Ok(()));
                 }
             }
             if let Some(emitting) = &mut this.emitting {
@@ -245,12 +328,15 @@ impl<T: Transport> BindingInvoker for OpenApi<T> {
         let (input, output) = io.split();
         InvocationFuture {
             provider: self,
+            refusal: admit(&request).err(),
             request,
             input: Some(input),
             value: None,
             output: Some(output),
             execution: None,
             sent: None,
+            plan: None,
+            hops: 0,
             emitting: None,
             control: work.cancelled(),
             cancellation: Cancellation::default(),
@@ -276,8 +362,23 @@ impl<T: Slot> InvocationSupport for OpenApi<T> {
     }
 }
 const SERVER: &str = "The operation has several servers; choose the one to send the request to.";
-const MEDIA: &str =
-    "The operation declares several request media types; choose the one the body is sent as.";
+
+/// What can be refused before any input is read or the source is prepared: an unknown
+/// kind, retired labels included, and binding data that is not valid under the kind or
+/// carries an expression, which needs an evaluator this implementation does not have.
+fn admit(request: &BindingRequest) -> Result<(), InvocationError> {
+    let binding = request
+        .interface
+        .binding(&request.binding)
+        .ok_or_else(InvocationError::binding_not_found)?;
+    if Kind::from_label(binding.source().kind()).is_none() {
+        return Err(InvocationError::refused());
+    }
+    let data = binding.data().ok_or_else(InvocationError::refused)?;
+    BindingData::read(data.view())
+        .map(|_| ())
+        .map_err(|_: Unacted| InvocationError::refused())
+}
 
 fn prepare_request<T>(
     provider: &OpenApi<T>,
@@ -285,14 +386,16 @@ fn prepare_request<T>(
     value: Option<&JsonValue>,
     control: &CancellationToken,
     cancellation: &Cancellation,
-) -> Result<PreparedRequest, InvocationError> {
-    let refused = || InvocationError::refused();
+) -> Result<(PreparedRequest, Plan), InvocationError> {
+    let refused = InvocationError::refused;
+    let options = &provider.options;
     let binding = request
         .interface
         .binding(&request.binding)
         .ok_or_else(InvocationError::binding_not_found)?;
+    let data = binding.data().ok_or_else(refused)?;
+    let data = BindingData::read(data.view()).map_err(|_| refused())?;
     let source = binding.source();
-    // An unknown kind, retired labels included, is refused here before any work.
     let p = provider
         .prepare(source.kind(), source.data().as_ref(), control)
         .map_err(|_| {
@@ -302,198 +405,88 @@ fn prepare_request<T>(
                 refused()
             }
         })?;
-    let data = binding.data().ok_or_else(refused)?;
-    // `path` and `method` name the target. The kinds' value adaptation members, `input`,
-    // `output` and `failure`, are refused here with any other member: no adaptation
-    // evaluator is adopted yet.
-    analysis::object(data.view(), &["path", "method"]).map_err(|_| refused())?;
-    let path = data
-        .get("path")
-        .and_then(JsonRef::as_str)
-        .ok_or_else(refused)?;
-    let method = data
-        .get("method")
-        .and_then(JsonRef::as_str)
-        .ok_or_else(refused)?;
-    let (_, unit) = p.unit(path, method).ok_or_else(refused)?;
+    let (unit_index, unit) = p.unit(data.path, data.method).ok_or_else(refused)?;
     let profile = unit.profile.as_ref().map_err(|_| refused())?;
+    // A member map naming an undeclared parameter, or `media` matching no declared key,
+    // makes the binding unusable.
+    if data.input.is_some_and(|map| !request::usable(map, profile))
+        || data
+            .media
+            .is_some_and(|media| !profile.body.as_ref().is_some_and(|b| b.matches(media)))
+    {
+        return Err(refused());
+    }
+    // The native request, and every check that needs no context, come before any
+    // challenge: a request that can be refused is refused, never challenged first.
+    let native = match data.input {
+        Some(map) => request::mapped(map, value)?,
+        None => request::identity(value)?,
+    };
     let mut input = unit.operation.request().cancellation(cancellation.clone());
-    // With no `input` adaptation, the operation's input value is the native request. No
-    // value is the native request with nothing in it: no parameters and no content.
-    if let Some(value) = value {
-        input = native_request(provider, profile, value, control, input)?;
-    }
-    // Every invocation that gets here reads a supplied context, since `<kind>.server`
-    // applies even with one server. The context is admitted whole before any point is read.
-    let context = request
-        .context
+    input = request::parameters(&native, profile, &options.limits, control, input)?;
+    let body = native
+        .body
         .as_ref()
-        .map(|c| admit_context(c.value().value(), &provider.options))
+        .map(|body| {
+            let media = profile.body.as_ref().ok_or_else(refused)?;
+            let sent = media.elect(data.media).ok_or_else(refused)?;
+            let body = Value::parse(body.text(), options.limits.clone()).map_err(|_| refused())?;
+            Ok::<_, InvocationError>((sent, body))
+        })
         .transpose()?;
-    let configuration = context.and_then(|c| c.get("configuration"));
-    let point = |name: &str| configuration.and_then(|c| c.get(name));
-    let limit = provider.options.result_bytes;
-    // Each point a step read and applied; a later challenge asks for it again, unchanged,
-    // since its schema is the whole context of the next attempt.
-    let mut used = Vec::new();
-    let server_point = point(p.kind.server_point());
-    let Some((server, choice)) = crate::server::choose(&profile.servers, server_point)? else {
-        // Several effective servers and no choice: the caller chooses among the declared
-        // URLs this implementation can use.
-        let choices: Vec<&str> = profile
-            .servers
-            .iter()
-            .filter(|s| s.usable())
-            .map(|s| s.url.as_str())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let choice = (p.kind.server_point(), Point::Server(&choices));
-        return Err(challenge::configuration(SERVER, &[], choice, limit));
+    // The context is admitted whole and checked before any member is used.
+    let supplied = Supplied::read(
+        request.context.as_ref().map(|c| c.value().value()),
+        options.context_bytes,
+    )?;
+    let (server, choice) = match server::choose(&profile.servers, supplied.server)? {
+        server::Chosen::Server(server, choice) => (server, choice),
+        server::Chosen::Ask(urls, variables) => {
+            return Err(challenge::server(
+                SERVER,
+                &urls,
+                variables.as_deref(),
+                options.result_bytes,
+            ));
+        }
     };
-    used.extend(server_point.map(|value| (p.kind.server_point(), value)));
-    input = crate::server::apply(server, &choice, input);
-    if let Some(body) = value.and_then(|v| v.get("body")) {
-        let media = profile.body.as_ref().ok_or_else(refused)?;
-        let media_point = point(p.kind.request_media_point());
-        let Some(elected) = media.elect(media_point)? else {
-            let choices: Vec<&str> = media
-                .choices()
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            let used: Vec<_> = used
-                .iter()
-                .map(|(point, value)| (*point, Point::Same(*value)))
-                .collect();
-            let choice = (p.kind.request_media_point(), Point::Media(&choices));
-            return Err(challenge::configuration(MEDIA, &used, choice, limit));
-        };
-        used.extend(media_point.map(|value| (p.kind.request_media_point(), value)));
-        input = input.media(elected).json_exact(
-            &Value::parse(body.text(), provider.options.limits.clone()).map_err(|_| refused())?,
-        );
+    // The destination keys the credentials: the origin of the server URL after election,
+    // variable substitution and relative resolution.
+    let destination = server.destination(&choice, options.limits.target_bytes)?;
+    let applied = choice.applied(server);
+    input = server::apply(server, &choice, input);
+    if let Some((media, body)) = body {
+        input = input.media(media).json_exact(&body);
     }
-    // Only an authenticated profile needs the destination origin, which a templated
-    // server resolves for this choice.
-    let origin = if profile.security.iter().any(|a| !a.is_empty()) {
-        server.origin(&choice, provider.options.limits.target_bytes)?
-    } else {
-        Cow::Borrowed("")
-    };
-    input = crate::security::apply(
-        profile,
-        context,
-        crate::security::Target {
-            kind: p.kind,
-            origin: &origin,
-            used: &used,
+    if let Some(accept) = &profile.accept {
+        input = input.header(Header::new("Accept", accept));
+    }
+    input = security::apply(
+        security::Selection {
+            profile,
+            supplied: &supplied,
+            destination: &destination,
+            server: applied.as_deref(),
         },
-        &provider.options,
+        options,
         control,
         input,
     )?;
-    dynamic_openapi_client::advanced::prepare(input)
+    let prepared = dynamic_openapi_client::advanced::prepare(input)
         .0
-        .map_err(|_| refused())
-}
-/// A context the adapter reads is admitted whole, whichever point is read, within
-/// `Options.context_bytes`. No member name repeats at any depth: the SDK's `Context` admits
-/// none, and its only constructor checks, so even a direct call of the hook carries an
-/// admitted context.
-fn admit_context<'c>(
-    context: &'c JsonValue,
-    options: &crate::Options,
-) -> Result<&'c JsonValue, InvocationError> {
-    if context.bytes().len() > options.context_bytes {
-        return Err(InvocationError::refused());
-    }
-    Ok(context)
-}
-/// Check the native request's members and give its parameters to the builder.
-fn native_request<T>(
-    provider: &OpenApi<T>,
-    profile: &analysis::Profile,
-    value: &JsonValue,
-    control: &dyn WorkControl,
-    mut input: RequestBuilder,
-) -> Result<RequestBuilder, InvocationError> {
-    let refused = || InvocationError::refused();
-    analysis::object(value.view(), &["path", "query", "header", "cookie", "body"])
         .map_err(|_| refused())?;
-    // Duplicate names anywhere in the value, parameter names included, refuse.
-    if value.has_duplicate_names() {
-        return Err(refused());
-    }
-    // This profile declares no header or cookie parameter, so a member in either
-    // location names nothing declared; an empty object contributes nothing.
-    for location_name in ["header", "cookie"] {
-        if let Some(values) = value.get(location_name)
-            && values.members().ok_or_else(refused)?.next().is_some()
-        {
-            return Err(refused());
-        }
-    }
-    ["path", "query"]
-        .into_iter()
-        .filter_map(|name| value.get(name))
-        .try_fold(0usize, |n, value| {
-            let mut total = n;
-            for _ in value.members().ok_or_else(refused)? {
-                if control.is_cancelled() {
-                    return Err(InvocationError::cancelled());
-                }
-                total = total.checked_add(1).ok_or_else(refused)?;
-                if total > provider.options.limits.reference_steps {
-                    return Err(refused());
-                }
-            }
-            Ok(total)
-        })?;
-    for (location, location_name) in [
-        (ParameterLocation::Path, "path"),
-        (ParameterLocation::Query, "query"),
-    ] {
-        if let Some(values) = value.get(location_name) {
-            let members = values.members().ok_or_else(refused)?;
-            for member in members {
-                let name = member.name.as_str().ok_or_else(refused)?;
-                if control.is_cancelled() {
-                    return Err(InvocationError::cancelled());
-                }
-                let expected = profile
-                    .parameters
-                    .get(location_name)
-                    .and_then(|parameters| parameters.get(name))
-                    .ok_or_else(refused)?;
-                // Strings and booleans are sent as written; a number as the canonical
-                // decimal numeral of its exact value, within the client's numeral limit.
-                let text = match member.value.kind() {
-                    JsonKind::String if expected == "string" => Cow::Borrowed(member.value.text()),
-                    JsonKind::Boolean if expected == "boolean" => {
-                        Cow::Borrowed(member.value.text())
-                    }
-                    JsonKind::Number if expected == "number" || expected == "integer" => {
-                        let canonical = crate::number::canonical(
-                            member.value.number_text().ok_or_else(refused)?,
-                            provider.options.limits.number_conversion_chars,
-                        )
-                        .ok_or_else(refused)?;
-                        if expected == "integer" && !canonical.integer {
-                            return Err(refused());
-                        }
-                        canonical.text
-                    }
-                    _ => return Err(refused()),
-                };
-                let value = Value::parse(text.as_bytes(), provider.options.limits.clone())
-                    .map_err(|_| refused())?;
-                input = input.parameter_exact(location, name, &value);
-            }
-        }
-    }
-    if value.get("body").is_some() && profile.body.is_none() {
-        return Err(refused());
-    }
-    Ok(input)
+    let reauthentication =
+        security::reauthenticates(profile, &destination).then(|| Reauthentication {
+            prepared: p.clone(),
+            unit: unit_index,
+            destination,
+            server: applied,
+        });
+    Ok((
+        prepared,
+        Plan {
+            failure: data.failure,
+            reauthentication,
+        },
+    ))
 }

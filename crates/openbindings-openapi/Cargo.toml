@@ -21,6 +21,7 @@ openbindings-schema-comparison = { version = "=0.2.0-alpha.1", git = "https://gi
 dynamic-openapi-client = { git = "https://github.com/openbindings/openapi-client", rev = "c6a8236edbd02f4527d724bab60560861bf2722d", version = "=0.0.0" }
 serde_json_compat = { package = "serde_json", version = "1.0.151", features = ["raw_value"] }
 fluent-uri = "0.4.1"
+url = "2.5.8"
 futures-core = "0.3.32"
 
 [dev-dependencies]

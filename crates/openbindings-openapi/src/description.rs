@@ -38,12 +38,16 @@ impl Kind {
         format!(
             "OpenAPI {minor} descriptions, read under OpenAPI {text}. A source embeds the entry \
              document, optionally with its location; a binding names one operation by its exact \
-             Paths key and lowercase method. Without an input adaptation in the binding, the \
-             operation's input is the native HTTP request {{path, query, header, cookie, body}}. \
-             A private kind of the OpenBindings OpenAPI adapter, not a published standard."
+             Paths key and lowercase method, with the request media when the declarations do not \
+             decide it. The operation's input is the native HTTP request {{path, query, header, \
+             cookie, body}}, or a member map in the binding names the input member that fills \
+             each slot. Context selects the server and security and holds credentials keyed by \
+             the destination's canonical origin. A private kind of the OpenBindings OpenAPI \
+             adapter, not a published standard."
         )
     }
-    /// The schema of this kind's source data: `document`, `location`, or both.
+    /// The schema of this kind's source data: `document`, `location`, or both, and members
+    /// beginning `x-`, which carry no meaning.
     fn source_data(self) -> Value {
         let (minor, _) = self.versions();
         let version = format!("^{}\\.(0|[1-9][0-9]*)$", minor.replace('.', "\\."));
@@ -65,21 +69,36 @@ impl Kind {
                 },
                 "location": {
                     "title": "Location",
-                    "description": "An absolute URI with no fragment naming the entry document: its identity, and the base for its relative references and relative server URLs. Without a document, the entry document is the one obtained from it. It grants no permission to fetch.",
+                    "description": "An absolute URI with no fragment: the entry document's retrieval URI and the base for its relative references and relative server URLs. Beside a document it is never dereferenced; alone, the entry document is the one obtained from it.",
                     "type": "string",
                     "pattern": "^[A-Za-z][A-Za-z0-9+.-]*:[^#]*$"
                 }
             },
-            "minProperties": 1
+            "patternProperties": {"^x-": true},
+            "additionalProperties": false,
+            "anyOf": [{"required": ["document"]}, {"required": ["location"]}]
         })
     }
 }
 
-/// The schema of both kinds' binding data: the target, plus the JSONata adaptation members.
-/// Like the source data schema, it describes the kinds, so a member they do not define is
-/// allowed and has no meaning; this implementation refuses one as unsupported.
+/// The schema of both kinds' binding data: the target, the request media, and the value
+/// adaptation members. The data is closed but for members beginning `x-`.
 fn binding_data() -> Value {
-    let adaptation = |text: &str| json!({"type": "string", "description": text});
+    let expression =
+        |text: &str| json!({"title": "JSONata expression", "type": "string", "description": text});
+    let slot = json!({
+        "oneOf": [
+            {"title": "Input member", "type": "string", "description": "The name of the top-level input member that supplies this slot; an absent member omits it."},
+            {
+                "title": "Literal",
+                "type": "object",
+                "properties": {"const": {"description": "The value sent as if supplied."}},
+                "required": ["const"],
+                "additionalProperties": false
+            }
+        ]
+    });
+    let slots = json!({"type": "object", "additionalProperties": {"$ref": "#/$defs/slot"}});
     json!({
         "type": "object",
         "properties": {
@@ -94,11 +113,50 @@ fn binding_data() -> Value {
                 "description": "A lowercase Path Item method key.",
                 "enum": ["get", "put", "post", "delete", "options", "head", "patch", "trace"]
             },
-            "input": adaptation("A JSONata expression from the operation's input to the native request. Without it, the input is the native request."),
-            "output": adaptation("A JSONata expression from a final 2xx response to the output value."),
-            "failure": adaptation("A JSONata expression from a final non-2xx response to an output value; producing nothing leaves the call unsuccessful.")
+            "media": {
+                "title": "Request media",
+                "description": "The concrete media type the request content is sent as, matched to the most specific declared key. Needed only when the declarations do not decide it.",
+                "type": "string"
+            },
+            "input": {
+                "title": "Input",
+                "description": "How the operation's input becomes the native request. Without it, the input is the native request.",
+                "oneOf": [
+                    {
+                        "title": "Member map",
+                        "description": "The native request's shape, each value naming the input member that supplies it, or a literal. A body of \"*\" is the input's members no other slot names. Members the map does not name never reach the request.",
+                        "type": "object",
+                        "properties": {
+                            "path": slots.clone(),
+                            "query": slots.clone(),
+                            "header": slots.clone(),
+                            "cookie": slots,
+                            "body": {"$ref": "#/$defs/slot"}
+                        },
+                        "additionalProperties": false
+                    },
+                    expression("A JSONata expression from the operation's input to the native request.")
+                ]
+            },
+            "output": expression("A JSONata expression from a final 2xx response to the output value."),
+            "failure": {
+                "title": "Failure",
+                "description": "Which final non-2xx responses become output values.",
+                "oneOf": [
+                    {
+                        "title": "Response keys",
+                        "description": "Response keys in OpenAPI Responses syntax, other than default: a final non-2xx whose status matches one succeeds with its content's value.",
+                        "type": "array",
+                        "items": {"type": "string", "pattern": "^[1-5]([0-9]{2}|XX)$"}
+                    },
+                    expression("A JSONata expression from a final non-2xx response to an output value; producing nothing leaves the call unsuccessful.")
+                ]
+            }
         },
-        "required": ["path", "method"]
+        "required": ["path", "method"],
+        "patternProperties": {"^x-": true},
+        "additionalProperties": false,
+        "$defs": {"slot": slot}
     })
 }
 
@@ -118,7 +176,7 @@ fn describe<T: Slot>(kind: Kind) -> Result<KindDescription, Error> {
     });
     if T::INVOKES {
         value["invoke"] = disclosure(
-            "Sends one HTTP request to a server the document declares, through the host's transport, plus the redirects it follows.",
+            "Sends one HTTP request to a server the document declares, through the host's transport, plus the redirects it follows, with credentials only for the destination's origin.",
         );
     }
     KindDescription::from_json(crate::json(&value)?)

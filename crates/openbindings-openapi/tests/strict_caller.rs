@@ -7,29 +7,15 @@
 mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
-use openbindings_openapi::{
-    KIND_30, KIND_31, OpenApi, REQUEST_MEDIA_POINT_30, REQUEST_MEDIA_POINT_31, SECURITY_POINT_30,
-    SECURITY_POINT_31, SERVER_POINT_30, SERVER_POINT_31,
-};
+use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
 use sdk::{alternatives, satisfies, value};
 use serde_json_compat::{Map, Value, json};
-use wire::{Seen, Source, Wire, call, challenge, host, source};
+use wire::{Seen, Source, Wire, call, call_bound, challenge, host, source};
 
-/// Each kind with its version and its server, media and security points.
-const KINDS: [(&str, &str, [&str; 3]); 2] = [
-    (
-        KIND_31,
-        "3.1.2",
-        [SERVER_POINT_31, REQUEST_MEDIA_POINT_31, SECURITY_POINT_31],
-    ),
-    (
-        KIND_30,
-        "3.0.4",
-        [SERVER_POINT_30, REQUEST_MEDIA_POINT_30, SECURITY_POINT_30],
-    ),
-];
+const KINDS: [(&str, &str); 2] = [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")];
 const ONE: &str = "https://one.example.test";
 const TWO: &str = "https://two.example.test";
+const ELSEWHERE: &str = "https://elsewhere.example.test";
 const TEMPLATED: &str = "https://{region}.example.test";
 
 /// Declared servers with these URLs; the templated one has a `region` variable.
@@ -68,8 +54,8 @@ fn document(version: &str, urls: &[&str]) -> Value {
 }
 
 /// The least object `schema` accepts: constants as given, the first of an enumeration,
-/// an exact scheme set as listed, a grant as its example, a fake secret named by its
-/// member, and an object of its required members alone.
+/// an exact scheme set as listed, a fake secret named by its member, and an object of its
+/// required members alone.
 fn least(schema: &Value, name: &str) -> Value {
     if let Some(constant) = schema.get("const") {
         return constant.clone();
@@ -93,10 +79,7 @@ fn least(schema: &Value, name: &str) -> Value {
             assert_eq!(schema["writeOnly"], true, "only secrets are free strings");
             json!(format!("fixture-{name}"))
         }
-        Some("array") => match schema["items"].get("enum") {
-            Some(names) => names.clone(),
-            None => schema["examples"][0].clone(),
-        },
+        Some("array") => schema["items"]["enum"].clone(),
         _ => panic!("no least value for {schema}"),
     }
 }
@@ -155,13 +138,25 @@ async fn strictly(
     start: Option<Value>,
     pick: usize,
 ) -> (Wire, Vec<Value>) {
+    let binding = json!({"path": path, "method": method});
+    strictly_bound(src, &binding, input, start, pick).await
+}
+/// [`strictly`] with the whole binding data given.
+async fn strictly_bound(
+    src: &Source,
+    binding: &Value,
+    input: &str,
+    start: Option<Value>,
+    pick: usize,
+) -> (Wire, Vec<Value>) {
+    let path = binding["path"].as_str().unwrap();
     let mut context = start;
     let mut answered: Vec<Value> = Vec::new();
     let mut previous: Option<Value> = None;
     for _ in 0..5 {
         let seen = Seen::default();
         let provider = OpenApi::default().with_transport(host(seen.clone()));
-        match call(&provider, src, path, method, &[input], context.as_ref()).await {
+        match call_bound(&provider, src, binding, &[input], context.as_ref()).await {
             Ok(()) => return (seen.borrow()[0].clone(), answered),
             Err(error) => {
                 assert!(seen.borrow().is_empty(), "a challenge precedes the host");
@@ -190,14 +185,24 @@ async fn strictly(
     panic!("{path}: no request after five strict answers")
 }
 
+/// The top-level members a challenge's schema requires, beside any branches.
+fn required(challenge: &Value) -> Vec<String> {
+    let schema = &challenge["schema"];
+    let required = schema["required"].as_array().cloned().unwrap_or_default();
+    required
+        .iter()
+        .map(|member| member.as_str().unwrap().to_owned())
+        .collect()
+}
+
 #[tokio::test]
 async fn one_server_and_a_bearer_scheme() {
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, &document(version, &[ONE]), None);
-        // From nothing, and from a credential with no grant, one answer is enough.
+        // From nothing, and from credentials for another origin, one answer is enough.
         for start in [
             None,
-            Some(json!({"credentials": {"Token": "fixture-Token"}})),
+            Some(json!({"credentials": {ELSEWHERE: {"Token": "fixture-elsewhere"}}})),
         ] {
             let (wire, answered) = strictly(&src, "/one", "get", "{}", start, 0).await;
             assert_eq!(answered.len(), 1, "{version}");
@@ -208,48 +213,43 @@ async fn one_server_and_a_bearer_scheme() {
 
 #[tokio::test]
 async fn two_servers_and_a_bearer_scheme() {
-    for (kind, version, [server, _, security]) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, &document(version, &[ONE, TWO]), None);
-        // Credentials and their grant first: the server is chosen, then the security
-        // challenge asks for that choice again with everything the alternative needs.
-        let start = json!({
-            "credentials": {"Token": "fixture-Token"},
-            "configuration": {security: {"origins": {"Token": [ONE]}}}
-        });
+        // Credentials first: the server is chosen, and the strict answer to that challenge
+        // carries only the server, since secrets never reappear in a schema; the security
+        // challenge then asks for that choice again with everything the alternative needs.
+        let start = json!({"credentials": {ONE: {"Token": "fixture-Token"}}});
         let (wire, answered) = strictly(&src, "/one", "get", "{}", Some(start), 0).await;
         assert_eq!(answered.len(), 2, "{version}");
-        let second = &answered[1]["schema"]["properties"]["configuration"];
-        assert_eq!(second["properties"][server], json!({"const": {"url": ONE}}));
+        assert_eq!(required(&answered[0]), ["server"]);
+        let second = &answered[1]["schema"];
+        assert_eq!(
+            second["properties"]["server"],
+            json!({"const": {"url": ONE}})
+        );
+        assert_eq!(
+            required(&answered[1]),
+            ["server", "security", "credentials"]
+        );
         assert!(wire.target.starts_with(ONE), "{}", wire.target);
         assert_eq!(wire.header("authorization"), Some("Bearer fixture-Token"));
     }
 }
 
 #[tokio::test]
-async fn two_servers_request_media_and_a_bearer_scheme() {
-    for (kind, version, [server, media, security]) in KINDS {
+async fn two_servers_media_in_the_binding_and_a_bearer_scheme() {
+    for (kind, version) in KINDS {
         let src = source(kind, &document(version, &[ONE, TWO]), None);
         let input = r#"{"body":{"name":"fixture"}}"#;
-        let (wire, answered) = strictly(&src, "/items", "post", input, None, 0).await;
-        // The challenges keep their order, each asking again for what came before.
-        let points: Vec<Vec<String>> = answered
-            .iter()
-            .map(|c| {
-                c["schema"]["properties"]["configuration"]["required"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|p| p.as_str().unwrap().to_owned())
-                    .collect()
-            })
-            .collect();
+        // The binding names the media, so context is asked only for the server and then
+        // the credentials, each challenge asking again for what came before.
+        let binding =
+            json!({"path": "/items", "method": "post", "media": "application/vnd.first+json"});
+        let (wire, answered) = strictly_bound(&src, &binding, input, None, 0).await;
+        let members: Vec<Vec<String>> = answered.iter().map(required).collect();
         assert_eq!(
-            points,
-            [
-                vec![server],
-                vec![server, media],
-                vec![server, media, security]
-            ],
+            members,
+            [vec!["server"], vec!["server", "security", "credentials"]],
             "{version}"
         );
         assert_eq!(
@@ -257,14 +257,24 @@ async fn two_servers_request_media_and_a_bearer_scheme() {
             Some("application/vnd.first+json")
         );
         assert_eq!(wire.header("authorization"), Some("Bearer fixture-Token"));
+        // Without `media` the declarations decide nothing, and the body is refused before
+        // any challenge.
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        let error = call(&provider, &src, "/items", "post", &[input], None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "ERR_REFUSED");
+        assert!(seen.borrow().is_empty());
     }
 }
 
 #[tokio::test]
 async fn overlapping_alternatives_take_exactly_one_answer_each() {
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, &document(version, &[ONE]), None);
-        let both = json!({"credentials": {"Key": "fixture-Key", "Second": "fixture-Second"}});
+        let both =
+            json!({"credentials": {ONE: {"Key": "fixture-Key", "Second": "fixture-Second"}}});
         // Nothing supplied, then credentials satisfying both: either way an exact answer to
         // one branch satisfies the challenge, so it satisfies no other branch.
         for start in [None, Some(both)] {
@@ -292,9 +302,9 @@ async fn overlapping_alternatives_take_exactly_one_answer_each() {
 
 #[tokio::test]
 async fn no_credentials_chosen_while_two_alternatives_are_satisfied() {
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, &document(version, &[ONE]), None);
-        let both = json!({"credentials": {"Token": "fixture-Token", "Key": "fixture-Key"}});
+        let both = json!({"credentials": {ONE: {"Token": "fixture-Token", "Key": "fixture-Key"}}});
         let (wire, answered) =
             strictly(&src, "/either-or-anonymous", "get", "{}", Some(both), 0).await;
         assert_eq!(answered.len(), 1, "{version}");
@@ -315,25 +325,10 @@ async fn no_credentials_chosen_while_two_alternatives_are_satisfied() {
 }
 
 #[tokio::test]
-async fn a_start_from_origin_grants_alone() {
-    for (kind, version, [_, _, security]) in KINDS {
-        let src = source(kind, &document(version, &[ONE]), None);
-        let granted = json!({"configuration": {security: {"origins": {"Key": [ONE]}}}});
-        let (wire, answered) = strictly(&src, "/either", "get", "{}", Some(granted), 0).await;
-        assert_eq!(answered.len(), 1, "{version}");
-        assert_eq!(
-            (wire.header("authorization"), wire.header("x-key")),
-            (None, Some("fixture-Key")),
-            "{version}"
-        );
-    }
-}
-
-#[tokio::test]
 async fn a_start_from_a_scheme_choice_alone() {
-    for (kind, version, [_, _, security]) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, &document(version, &[ONE]), None);
-        let chosen = json!({"configuration": {security: {"schemes": ["Key"]}}});
+        let chosen = json!({"security": ["Key"]});
         let (wire, answered) = strictly(&src, "/either", "get", "{}", Some(chosen), 0).await;
         // The choice holds: one alternative is asked for, and only its credential is sent.
         assert_eq!(answered.len(), 1, "{version}");
@@ -348,29 +343,25 @@ async fn a_start_from_a_scheme_choice_alone() {
 
 #[tokio::test]
 async fn a_templated_server_with_supplied_variables() {
-    for (kind, version, [server, _, security]) in KINDS {
-        // One templated server: the supplied variables are asked for again, and the grant
-        // example is the origin they resolve to.
+    for (kind, version) in KINDS {
+        // One templated server: the supplied variables are asked for again, and the
+        // credentials are asked for under the origin they resolve to.
         let src = source(kind, &document(version, &[TEMPLATED]), None);
-        let start = json!({"configuration": {server: {"variables": {"region": "two"}}}});
+        let start = json!({"server": {"variables": {"region": "two"}}});
         let (wire, answered) = strictly(&src, "/one", "get", "{}", Some(start), 0).await;
         assert_eq!(answered.len(), 1, "{version}");
-        let configuration = &answered[0]["schema"]["properties"]["configuration"];
+        let schema = &answered[0]["schema"];
         assert_eq!(
-            configuration["properties"][server],
+            schema["properties"]["server"],
             json!({"const": {"variables": {"region": "two"}}})
         );
-        assert_eq!(
-            configuration["properties"][security]["properties"]["origins"]["properties"]["Token"]["examples"],
-            json!([["https://two.example.test:443"]])
-        );
+        assert_eq!(sdk::credential_origin(schema).as_deref(), Some(TWO));
         assert!(wire.target.starts_with(TWO), "{}", wire.target);
         assert_eq!(wire.header("authorization"), Some("Bearer fixture-Token"));
         // Two servers and two alternatives: the chosen server, variables included, is
         // required once beside the branches, and every answer keeps it.
         let src = source(kind, &document(version, &[TEMPLATED, ONE]), None);
-        let start =
-            json!({"configuration": {server: {"url": TEMPLATED, "variables": {"region": "two"}}}});
+        let start = json!({"server": {"url": TEMPLATED, "variables": {"region": "two"}}});
         for (pick, expected) in [
             (0, (None, Some("fixture-Key"))),
             (1, (Some("Bearer fixture-Token"), None)),
@@ -380,15 +371,11 @@ async fn a_templated_server_with_supplied_variables() {
             assert_eq!(answered.len(), 1, "{version}");
             let schema = &answered[0]["schema"];
             assert_eq!(
-                schema["properties"]["configuration"]["properties"][server],
+                schema["properties"]["server"],
                 json!({"const": {"url": TEMPLATED, "variables": {"region": "two"}}})
             );
             for branch in schema["oneOf"].as_array().unwrap() {
-                assert!(
-                    branch["properties"]["configuration"]["properties"]
-                        .get(server)
-                        .is_none()
-                );
+                assert!(branch["properties"].get("server").is_none());
             }
             assert!(wire.target.starts_with(TWO), "{}", wire.target);
             assert_eq!(
@@ -401,8 +388,56 @@ async fn a_templated_server_with_supplied_variables() {
 }
 
 #[tokio::test]
+async fn supplied_variables_survive_a_server_choice() {
+    for (kind, version) in KINDS {
+        // Two templated declarations sharing a variable, both defaulting to `one`, and a
+        // plain one that declares none. The caller supplies `region: two` without a `url`:
+        // the server challenge keeps the value as a constant and offers only declarations
+        // that declare it, so a strict answer cannot fall back to the default host.
+        let mut document = document(version, &[]);
+        let templated = |host: &str| {
+            json!({"url": format!("https://{{region}}.{host}.test"),
+                "variables": {"region": {"default": "one", "enum": ["one", "two"]}}})
+        };
+        document["servers"] = json!([templated("a"), templated("b"), {"url": ONE}]);
+        let src = source(kind, &document, None);
+        let start = json!({"server": {"variables": {"region": "two"}}});
+        let (wire, answered) =
+            strictly(&src, "/either-or-anonymous", "get", "{}", Some(start), 0).await;
+        assert_eq!(answered.len(), 1, "{version}");
+        assert_eq!(
+            answered[0]["schema"]["properties"]["server"],
+            json!({
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "enum": ["https://{region}.a.test", "https://{region}.b.test"]},
+                    "variables": {"const": {"region": "two"}}
+                },
+                "required": ["url", "variables"]
+            })
+        );
+        assert_eq!(wire.target, "https://two.a.test/either-or-anonymous");
+        // A value no declaration admits leaves nothing to offer, and refuses.
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        let error = call(
+            &provider,
+            &src,
+            "/either-or-anonymous",
+            "get",
+            &["{}"],
+            Some(&json!({"server": {"variables": {"region": "three"}}})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "ERR_REFUSED");
+        assert!(seen.borrow().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn a_large_server_choice_is_required_once() {
-    for (kind, version, [server, _, _]) in KINDS {
+    for (kind, version) in KINDS {
         let mut document = document(version, &[]);
         document["servers"] = json!([{
             "url": "https://one.example.test/{prefix}",
@@ -410,7 +445,7 @@ async fn a_large_server_choice_is_required_once() {
         }]);
         let src = source(kind, &document, None);
         let prefix = "p".repeat(40 << 10);
-        let start = json!({"configuration": {server: {"variables": {"prefix": prefix}}}});
+        let start = json!({"server": {"variables": {"prefix": prefix}}});
         // Two alternatives each need everything, but the supplied server choice is required
         // once beside them, so the challenge stays inside the SDK's default 64 KiB terminal
         // error limit instead of failing the call.

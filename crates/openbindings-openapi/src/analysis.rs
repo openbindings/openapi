@@ -107,9 +107,15 @@ pub(crate) struct Profile {
     /// The effective servers, one per distinct URL, at least one of them usable, shared
     /// with every operation whose effective list they are and charged once with it.
     pub servers: Arc<[crate::server::Server]>,
-    pub parameters: BTreeMap<&'static str, BTreeMap<String, String>>,
+    /// Each location's declared parameters by name, with whether each is required.
+    pub parameters: BTreeMap<&'static str, BTreeMap<String, bool>>,
     /// The declared request body's media, when the operation has a request body.
     pub body: Option<crate::media::RequestMedia>,
+    /// Whether the declared request body is required.
+    pub body_required: bool,
+    /// The `Accept` field: the distinct media keys of the Response Objects in document
+    /// order of first occurrence, joined by `, `; `None` when none are declared.
+    pub accept: Option<String>,
     pub input_schema: JsonValue,
     /// Whether the input schema leaves out source value constraints.
     pub input_loss: bool,
@@ -122,24 +128,36 @@ impl Profile {
     pub fn schema_loss(&self) -> bool {
         self.input_loss || self.output_loss
     }
+    /// Whether the target declares a parameter of this name in `location`.
+    pub fn declares(&self, location: &str, name: &str) -> bool {
+        self.parameters
+            .get(location)
+            .is_some_and(|declared| declared.contains_key(name))
+    }
+    /// The required parameters, by location and name.
+    pub fn required(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        self.parameters.iter().flat_map(|(location, declared)| {
+            declared
+                .iter()
+                .filter(|(_, required)| **required)
+                .map(|(name, _)| (*location, name.as_str()))
+        })
+    }
     /// What the operation retains of its own; its shared servers are charged with their list.
     fn retained_bytes(&self) -> usize {
         let media = self
             .body
             .as_ref()
-            .map_or(0, crate::media::RequestMedia::retained_bytes);
+            .map_or(0, crate::media::RequestMedia::retained_bytes)
+            .saturating_add(self.accept.as_ref().map_or(0, String::len));
         let security = self.security.iter().fold(media, |n, a| {
             a.keys().fold(n.saturating_add(64), |n, k| {
                 n.saturating_add(k.len()).saturating_add(64)
             })
         });
-        self.parameters.values().flat_map(|p| p.iter()).fold(
+        self.parameters.values().flat_map(|p| p.keys()).fold(
             security.saturating_add(self.input_schema.bytes().len()),
-            |n, (name, kind)| {
-                n.saturating_add(name.len())
-                    .saturating_add(kind.len())
-                    .saturating_add(128)
-            },
+            |n, name| n.saturating_add(name.len()).saturating_add(128),
         )
     }
 }
@@ -175,10 +193,10 @@ impl Prepared {
             .collect()
     }
 }
-/// Check that `value` is an object whose members are among `allowed`, each once. A member
-/// the kinds do not define has no meaning, so it is valid data this implementation
-/// does not support; a repeated name makes the data invalid.
-pub(crate) fn object(value: JsonRef<'_>, allowed: &[&str]) -> Result<(), Error> {
+/// Check source data's members: `document` and `location`, each once, and members whose
+/// names begin `x-`, which carry no meaning. Any other member makes the data not valid
+/// under the kind.
+fn source_members(value: JsonRef<'_>) -> Result<(), Error> {
     let members = value
         .members()
         .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "expected-object"))?;
@@ -191,8 +209,8 @@ pub(crate) fn object(value: JsonRef<'_>, allowed: &[&str]) -> Result<(), Error> 
         if !names.insert(name) {
             return Err(Error::new(ErrorKind::InvalidInput, "duplicate-member"));
         }
-        if !allowed.contains(&name) {
-            return Err(Error::new(ErrorKind::Unsupported, "undefined-member"));
+        if !matches!(name, "document" | "location") && !name.starts_with("x-") {
+            return Err(Error::new(ErrorKind::InvalidInput, "undefined-member"));
         }
     }
     Ok(())
@@ -216,7 +234,7 @@ pub(crate) fn prepare(
     control: &dyn WorkControl,
     cancellation: &Cancellation,
 ) -> Result<Prepared, Error> {
-    object(data.view(), &["document", "location"])?;
+    source_members(data.view())?;
     // The kinds say `location` is an absolute URI: a scheme and no fragment (RFC 3986
     // section 4.3). Anything else is invalid source data, not merely unsupported.
     let location = data
@@ -574,6 +592,7 @@ fn profile(
                             || !name.bytes().all(|b| {
                                 b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
                             })
+                            || unsendable_header(name)
                             || (d.request_body.is_some()
                                 && name.eq_ignore_ascii_case("content-type")))
                     {
@@ -615,7 +634,7 @@ fn profile(
     let mut required = BTreeMap::<&str, Vec<String>>::new();
     let mut input_loss = false;
     let mut output_loss = false;
-    let mut parameters: BTreeMap<&'static str, BTreeMap<String, String>> = BTreeMap::new();
+    let mut parameters: BTreeMap<&'static str, BTreeMap<String, bool>> = BTreeMap::new();
     for param in d.parameters.iter() {
         let location = match param.location() {
             ParameterLocation::Path => "path",
@@ -676,7 +695,7 @@ fn profile(
         parameters
             .entry(location)
             .or_default()
-            .insert(param.name().into(), kind.clone());
+            .insert(param.name().into(), param.required());
         locations
             .entry(location)
             .or_default()
@@ -698,7 +717,33 @@ fn profile(
         })
         .transpose()?;
     // The received response alone decides how it is read, so response declarations only
-    // inform coverage; none makes the operation unsupported.
+    // inform coverage and `Accept`. A media key that is not a media range makes the target
+    // unusable, since `Accept` lists every declared key.
+    let mut accept = String::new();
+    let mut listed = BTreeSet::new();
+    for response in &d.responses {
+        let declared_keys = response
+            .declaration
+            .target
+            .get("content")
+            .and_then(|content| content.members().map(|m| m.count()))
+            .unwrap_or(0);
+        if declared_keys != response.media.len() {
+            return Err("response-media-key-unusable".into());
+        }
+        for media in &response.media {
+            if listed.insert(media.media_type.as_str()) {
+                if !accept.is_empty() {
+                    accept.push_str(", ");
+                }
+                accept.push_str(&media.media_type);
+            }
+        }
+    }
+    if !field_value(&accept) {
+        return Err("response-media-key-unusable".into());
+    }
+    let accept = (!accept.is_empty()).then_some(accept);
     for response in &d.responses {
         let declared = &response.declaration.target;
         output_loss |= if response.status.starts_with('2') || response.status == "default" {
@@ -733,13 +778,44 @@ fn profile(
     let input_schema = json(&serde_json_compat::json!({"type":"object","properties":properties,"required":required_fields,"additionalProperties":false})).map_err(|_| "schema-budget")?;
     Ok(Profile {
         security,
+        body_required: d.request_body.as_ref().is_some_and(|b| b.required),
         body,
+        accept,
         servers,
         parameters,
         input_schema,
         input_loss,
         output_loss,
     })
+}
+/// Header names an API key cannot be sent at: connection-specific fields, framing and
+/// protocol negotiation, `Host`, `Cookie`, and every `Proxy-` field.
+fn unsendable_header(name: &str) -> bool {
+    const NAMES: [&str; 11] = [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "te",
+        "trailer",
+        "upgrade",
+        "expect",
+        "cookie",
+    ];
+    let lower = name.to_ascii_lowercase();
+    NAMES.contains(&lower.as_str()) || lower.starts_with("proxy-")
+}
+/// Whether `value` is an HTTP field value (RFC 9110 section 5.5): visible characters,
+/// space and tab, obs-text, and no leading or trailing space or tab. Empty is one.
+fn field_value(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes
+        .iter()
+        .all(|&b| b == b'\t' || b == b' ' || (0x21..=0x7E).contains(&b) || b >= 0x80)
+        && !bytes.first().is_some_and(|b| b" \t".contains(b))
+        && !bytes.last().is_some_and(|b| b" \t".contains(b))
 }
 
 #[cfg(test)]

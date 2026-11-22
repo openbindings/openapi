@@ -68,7 +68,7 @@ async fn numbers_are_written_as_the_plain_decimal_numeral_of_their_exact_value()
 }
 
 #[tokio::test]
-async fn integers_and_booleans_keep_their_checks_and_their_text() {
+async fn each_value_is_written_by_its_own_json_type() {
     for (kind, version) in EDITIONS {
         let src = source(kind, &document(version), None);
         let seen = Seen::default();
@@ -90,27 +90,27 @@ async fn integers_and_booleans_keep_their_checks_and_their_text() {
                 "{version} {query}"
             );
         }
-        let before = seen.borrow().len();
-        for query in [
-            r#"{"i":1.5}"#,
-            r#"{"i":15e-1}"#,
-            r#"{"i":"1"}"#,
-            r#"{"b":"true"}"#,
-            r#"{"b":1}"#,
-            r#"{"n":"1e2"}"#,
-            r#"{"n":true}"#,
+        // No schema of the description is evaluated: a value that differs from the declared
+        // type is neither refused nor coerced, but written as its own JSON type.
+        for (query, text) in [
+            (r#"{"i":1.5}"#, "i=1.5"),
+            (r#"{"i":15e-1}"#, "i=1.5"),
+            (r#"{"i":"1"}"#, "i=1"),
+            (r#"{"b":"true"}"#, "b=true"),
+            (r#"{"b":1}"#, "b=1"),
+            (r#"{"n":"1e2"}"#, "n=1e2"),
+            (r#"{"n":true}"#, "n=true"),
         ] {
             let input = format!(r#"{{"path":{{"p":1}},"query":{query}}}"#);
+            call(&provider, &src, "/values/{p}", "post", &[&input], None)
+                .await
+                .unwrap();
             assert_eq!(
-                call(&provider, &src, "/values/{p}", "post", &[&input], None)
-                    .await
-                    .unwrap_err()
-                    .code(),
-                "ERR_REFUSED",
+                seen.borrow().last().unwrap().target,
+                format!("https://text.example.test/values/1?{text}"),
                 "{version} {query}"
             );
         }
-        assert_eq!(seen.borrow().len(), before);
     }
 }
 

@@ -1,29 +1,25 @@
 //! Reading a received response. The received response decides: the description's
 //! response declarations never change how a response is read.
 //!
-//! A final 2xx succeeds only with complete evidence: dispatched with no execution error
+//! A final response counts only with complete evidence: dispatched with no execution error
 //! and no cancellation, a complete body, and header delivery `Complete` with nothing
-//! omitted. A 204, a response to HEAD and any other 2xx whose content is zero octets emit
-//! no value; content on a 205 fails. Otherwise the `Content-Type` decides the one value:
+//! omitted; anything less is an exchange failure. Its content then becomes at most one
+//! value: a 204, a response to HEAD and any other response whose content is zero octets
+//! emit none; content on a 205 cannot become a value. Otherwise the `Content-Type` decides:
 //! JSON media become the JSON value, text a string, and anything else, including no
 //! `Content-Type`, a Base64 string of the octets. Nothing from a header reaches the value.
 use dynamic_openapi_client::{
     Header, Limits, Outcome,
     transport::{BodyState, DispatchEvidence, HeaderDelivery, Provenance},
 };
-use openbindings::{JsonKind, JsonLimits, JsonMember, JsonRef, JsonValue};
+use openbindings::{InputErrorKind, JsonKind, JsonLimits, JsonMember, JsonRef, JsonValue};
 use openbindings_invocation::InvocationError;
 use std::{borrow::Cow, collections::BTreeSet};
 
 const BYTE_ORDER_MARK: &[u8] = b"\xEF\xBB\xBF";
 
-/// The value a received response emits, `Ok(None)` for success without a value.
-/// `head` says whether the request was a HEAD request.
-pub(crate) fn read(
-    outcome: &Outcome,
-    head: bool,
-    limits: &Limits,
-) -> Result<Option<JsonValue>, InvocationError> {
+/// The status of a complete final response, or how the exchange failed.
+pub(crate) fn complete(outcome: &Outcome) -> Result<u16, InvocationError> {
     let failed = InvocationError::execution_failed;
     if outcome.cancelled() {
         return Err(InvocationError::cancelled());
@@ -39,11 +35,34 @@ pub(crate) fn read(
     {
         return Err(failed());
     }
-    // A protocol outcome reaches the operation only through the binding's adaptation,
-    // and none is supported yet: a final non-2xx completes unsuccessfully with no data.
-    if !(200..300).contains(&status) {
-        return Err(failed());
+    Ok(status)
+}
+
+/// Why content does not become a value.
+enum Unread {
+    /// The kinds cannot read it: the response cannot become a value.
+    Unreadable,
+    /// It exceeds a bound this implementation keeps, a host policy: an exchange failure.
+    Bound,
+}
+impl Unread {
+    fn error(self) -> InvocationError {
+        match self {
+            Self::Unreadable => crate::invocation::unreadable(),
+            Self::Bound => InvocationError::execution_failed(),
+        }
     }
+}
+
+/// The value a complete final response of `status` carries, `Ok(None)` for none. `head`
+/// says whether the request was a HEAD request.
+pub(crate) fn content(
+    outcome: &Outcome,
+    status: u16,
+    head: bool,
+    limits: &Limits,
+) -> Result<Option<JsonValue>, InvocationError> {
+    let failed = InvocationError::execution_failed;
     let headers = outcome.headers().ok_or_else(failed)?;
     let content = outcome.raw().ok_or_else(failed)?;
     // HTTP framing ends a 204 and a response to HEAD at the header section, so they carry
@@ -61,16 +80,18 @@ pub(crate) fn read(
         Some(Provenance::Decoded | Provenance::HostDelivered)
     ) && coded(headers)
     {
-        return Err(failed());
+        return Err(Unread::Unreadable.error());
     }
     if content.is_empty() {
         return Ok(None);
     }
     // A server must not generate content on a 205, and HTTP framing does not prevent it.
     if status == 205 {
-        return Err(failed());
+        return Err(Unread::Unreadable.error());
     }
-    value(headers, content, limits).map(Some).ok_or_else(failed)
+    value(headers, content, limits)
+        .map(Some)
+        .map_err(Unread::error)
 }
 
 /// Whether `Content-Encoding` lists a coding other than `identity`. Its field lines form
@@ -84,9 +105,8 @@ fn coded(headers: &[Header]) -> bool {
         .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case(b"identity"))
 }
 
-/// The value of non-empty content, chosen by its one `Content-Type`; `None` when the
-/// response cannot become a value.
-fn value(headers: &[Header], content: &[u8], limits: &Limits) -> Option<JsonValue> {
+/// The value of non-empty content, chosen by its one `Content-Type`.
+fn value(headers: &[Header], content: &[u8], limits: &Limits) -> Result<JsonValue, Unread> {
     let mut fields = headers
         .iter()
         .filter(|h| h.name().eq_ignore_ascii_case("content-type"));
@@ -95,13 +115,14 @@ fn value(headers: &[Header], content: &[u8], limits: &Limits) -> Option<JsonValu
         return base64(content);
     };
     if fields.next().is_some() {
-        return None;
+        return Err(Unread::Unreadable);
     }
-    let media = MediaType::parse(field.value())?;
+    let media = MediaType::parse(field.value()).ok_or(Unread::Unreadable)?;
     if media.is_json() {
         json(content, limits)
     } else if media.is_text() {
-        JsonValue::string(text(&media, content)?).ok()
+        JsonValue::string(text(&media, content).ok_or(Unread::Unreadable)?)
+            .map_err(|_| Unread::Bound)
     } else {
         base64(content)
     }
@@ -196,8 +217,9 @@ fn text<'a>(media: &MediaType<'_>, content: &'a [u8]) -> Option<&'a str> {
 /// The JSON value of content in JSON media, parsed once from the delivered bytes with
 /// exact numbers. A leading byte order mark is ignored. Duplicate member names take the
 /// last occurrence's value, at every depth; only a value that has duplicates is rebuilt.
-/// Invalid JSON, including an escape denoting an unpaired surrogate, is `None`.
-fn json(content: &[u8], limits: &Limits) -> Option<JsonValue> {
+/// Invalid JSON, including an escape denoting an unpaired surrogate, is unreadable; JSON
+/// beyond the client's byte, depth or value bounds exceeds a bound.
+fn json(content: &[u8], limits: &Limits) -> Result<JsonValue, Unread> {
     let content = content.strip_prefix(BYTE_ORDER_MARK).unwrap_or(content);
     let values = limits.nodes;
     let sdk = JsonLimits::default();
@@ -209,14 +231,20 @@ fn json(content: &[u8], limits: &Limits) -> Option<JsonValue> {
         max_depth: limits.depth.min(sdk.max_depth),
         max_nodes: limits.nodes.saturating_mul(2).min(sdk.max_nodes),
     };
-    let value = JsonValue::parse_with_limits(content, limits).ok()?;
-    if !within_values(value.view(), values) || unpaired_surrogate_escape(content) {
-        return None;
+    let value = JsonValue::parse_with_limits(content, limits).map_err(|e| match e.kind() {
+        InputErrorKind::Limit => Unread::Bound,
+        _ => Unread::Unreadable,
+    })?;
+    if unpaired_surrogate_escape(content) {
+        return Err(Unread::Unreadable);
+    }
+    if !within_values(value.view(), values) {
+        return Err(Unread::Bound);
     }
     if value.has_duplicate_names() {
-        last_occurrences(&value, limits)
+        last_occurrences(&value, limits).ok_or(Unread::Bound)
     } else {
-        Some(value)
+        Ok(value)
     }
 }
 
@@ -343,18 +371,24 @@ fn last_occurrences(value: &JsonValue, limits: JsonLimits) -> Option<JsonValue> 
     JsonValue::parse_owned_with_limits(out, limits).ok()
 }
 
-/// The octets as a JSON string of their padded Base64 encoding (RFC 4648 section 4).
-fn base64(content: &[u8]) -> Option<JsonValue> {
+/// The octets as a JSON string of their padded Base64 encoding (RFC 4648 section 4),
+/// within the SDK's default JSON byte limit.
+fn base64(content: &[u8]) -> Result<JsonValue, Unread> {
     let limits = JsonLimits::default();
-    let length = content.len().div_ceil(3).checked_mul(4)?.checked_add(2)?;
+    let length = content
+        .len()
+        .div_ceil(3)
+        .checked_mul(4)
+        .and_then(|n| n.checked_add(2))
+        .ok_or(Unread::Bound)?;
     if length > limits.max_bytes {
-        return None;
+        return Err(Unread::Bound);
     }
     let mut out = Vec::with_capacity(length);
     out.push(b'"');
     base64_into(content, &mut out);
     out.push(b'"');
-    JsonValue::parse_owned_with_limits(out, limits).ok()
+    JsonValue::parse_owned_with_limits(out, limits).map_err(|_| Unread::Bound)
 }
 fn base64_into(content: &[u8], out: &mut Vec<u8>) {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -447,7 +481,7 @@ mod tests {
             base64_into(input.as_bytes(), &mut out);
             assert_eq!(out, encoded.as_bytes(), "{input}");
             assert_eq!(
-                base64(input.as_bytes()).unwrap().text(),
+                base64(input.as_bytes()).ok().unwrap().text(),
                 format!("\"{encoded}\"")
             );
         }
@@ -532,10 +566,12 @@ mod tests {
         for (head, body, coding, expected) in [
             (true, "", None, Ok(None)),
             (true, "", Some("gzip"), Ok(None)),
-            (true, "[1]", None, Err(())),
+            // Bytes HTTP framing cannot deliver are an exchange failure.
+            (true, "[1]", None, Err("ERR_EXECUTION_FAILED")),
             (false, "[1]", None, Ok(Some("[1]"))),
             (false, "", None, Ok(None)),
-            (false, "", Some("gzip"), Err(())),
+            // A coding this implementation cannot remove leaves content it cannot read.
+            (false, "", Some("gzip"), Err(crate::CODE_RESPONSE)),
         ] {
             let outcome = request
                 .invoke(
@@ -563,12 +599,13 @@ mod tests {
                     },
                 )
                 .await;
-            let read = read(&outcome, head, &Limits::default());
+            let read = complete(&outcome)
+                .and_then(|status| content(&outcome, status, head, &Limits::default()));
             assert_eq!(
                 read.as_ref()
                     .map(|v| v.as_ref().map(|v| v.text()))
                     .map_err(|e| e.code()),
-                expected.map_err(|()| "ERR_EXECUTION_FAILED"),
+                expected,
                 "head={head} body={body} coding={coding:?}"
             );
         }
@@ -596,7 +633,7 @@ mod tests {
             ("[]".to_owned(), true),
             ("7".to_owned(), true),
         ] {
-            assert_eq!(json(text.as_bytes(), &limits).is_some(), within, "{text}");
+            assert_eq!(json(text.as_bytes(), &limits).is_ok(), within, "{text}");
         }
     }
 

@@ -2,18 +2,18 @@
 //!
 //! The client elects the server and substitutes its variables. This module decides which
 //! declaration is used and checks the caller's values before anything is prepared, and
-//! derives the destination origin that credential grants are checked against.
+//! derives the destination whose canonical origin keys the request's credentials.
 //!
 //! Server URLs come from the document and are untrusted, so their analysis is linear in
 //! the declarations: each distinct list is analyzed once per prepared source and shared by
 //! every operation whose effective list it is, charged to `result_bytes` as it is built,
 //! and cancellable between declarations. No expanded template is longer than the client's
 //! request-target budget (`Limits::target_bytes`), which the client also refuses.
-use crate::{Error, ErrorKind, check};
+use crate::{Error, ErrorKind, check, context::Destination};
 use dynamic_openapi_client::{
     Document, Operation, RequestBuilder, exact::Value, inspect::ServerDescription, uri,
 };
-use openbindings::{JsonKind, JsonRef, JsonValue, WorkControl};
+use openbindings::{JsonRef, JsonValue, WorkControl};
 use openbindings_invocation::InvocationError;
 use std::{
     borrow::Cow,
@@ -33,8 +33,8 @@ pub(crate) struct Server {
     /// it, shared by every server of its list. Kept for every template, whose chosen
     /// expansion may be relative.
     base: Option<Arc<str>>,
-    /// The resolved destination's origin, computed once when the URL has no variables.
-    origin: Option<String>,
+    /// The resolved destination, computed once when the URL has no variables.
+    destination: Option<Destination>,
     /// Whether this implementation can send to this declaration at all.
     usable: bool,
 }
@@ -51,7 +51,12 @@ impl Server {
     /// What the server retains, apart from the base its list shares.
     fn retained_bytes(&self) -> usize {
         self.variables.iter().fold(
-            self.url.len() + self.origin.as_ref().map_or(0, String::len) + 64,
+            self.url.len()
+                + self
+                    .destination
+                    .as_ref()
+                    .map_or(0, |d| d.canonical.len() + d.client.len())
+                + 64,
             |n, (name, v)| {
                 v.allowed.iter().flatten().fold(
                     n.saturating_add(name.len() + v.default.len() + 64),
@@ -63,15 +68,16 @@ impl Server {
     fn variable(&self, name: &str) -> Option<&Variable> {
         self.variables.get(name)
     }
-    /// The origin of the destination this choice resolves to, in one pass over the URL.
-    /// A choice whose expansion would be longer than `target_bytes` names no destination.
-    pub fn origin<'a>(
-        &'a self,
+    /// The destination this choice resolves to, in one pass over the URL. A choice whose
+    /// expansion would be longer than `target_bytes`, or that resolves to a URL that cannot
+    /// be sent, names no destination.
+    pub fn destination(
+        &self,
         choice: &Choice<'_>,
         target_bytes: usize,
-    ) -> Result<Cow<'a, str>, InvocationError> {
-        if let Some(origin) = &self.origin {
-            return Ok(Cow::Borrowed(origin));
+    ) -> Result<Destination, InvocationError> {
+        if let Some(destination) = &self.destination {
+            return Ok(destination.clone());
         }
         let supplied = |name: &str| {
             choice
@@ -85,9 +91,29 @@ impl Server {
             target_bytes,
         )
         .ok_or_else(InvocationError::refused)?;
-        target_origin(&url, self.base.as_deref())
-            .map(Cow::Owned)
+        resolved(&url, self.base.as_deref())
+            .as_deref()
+            .and_then(Destination::of)
             .ok_or_else(InvocationError::refused)
+    }
+    /// Whether a choice's `variables` could apply to this server: it declares each of them
+    /// with a value its `enum` allows.
+    fn admits(&self, variables: Option<JsonRef<'_>>) -> bool {
+        variables
+            .into_iter()
+            .flat_map(|v| v.members().into_iter().flatten())
+            .all(|member| {
+                let (Some(name), Some(value)) = (member.name.as_str(), member.value.as_str())
+                else {
+                    return false;
+                };
+                self.variable(name).is_some_and(|declared| {
+                    declared
+                        .allowed
+                        .as_ref()
+                        .is_none_or(|allowed| allowed.iter().any(|a| a == value))
+                })
+            })
     }
 }
 
@@ -301,7 +327,7 @@ fn declare(
         index,
         variables: BTreeMap::new(),
         base: None,
-        origin: None,
+        destination: None,
         usable: false,
     };
     let Some(mut declared) = declared_variables(variables, control)? else {
@@ -317,13 +343,16 @@ fn declare(
     // against the declaring document's location.
     let relative = fluent_uri::UriRef::parse(resolved.as_ref()).is_ok_and(|u| u.scheme().is_none());
     let base = if relative || templated { base() } else { None };
-    let Some(origin) = target_origin(&resolved, base.as_deref()) else {
+    let Some(destination) = self::resolved(&resolved, base.as_deref())
+        .as_deref()
+        .and_then(Destination::of)
+    else {
         return Ok(server);
     };
     server.base = base;
     server.usable = true;
     if !templated {
-        server.origin = Some(origin);
+        server.destination = Some(destination);
     }
     Ok(server)
 }
@@ -472,78 +501,136 @@ fn substitute<'a>(
 ) -> Option<String> {
     join(&pieces(template)?, value, target_bytes).ok()
 }
-/// The origin of a server URL's destination, resolving a relative URL against its base.
-/// A URL with a query or fragment, or one that does not reach an `http` or `https`
-/// origin, has none.
-fn target_origin(url: &str, base: Option<&str>) -> Option<String> {
+/// A server URL as an absolute URL, resolving a relative URL against its base. A URL with
+/// a query or fragment has none.
+fn resolved(url: &str, base: Option<&str>) -> Option<String> {
     let parsed = fluent_uri::UriRef::parse(url).ok()?;
     if parsed.query().is_some() || parsed.fragment().is_some() {
         return None;
     }
     if parsed.scheme().is_some() {
-        return uri::origin(url).ok();
+        return Some(url.to_owned());
     }
-    let resolved = uri::resolve(url, base?).ok()?;
-    uri::origin(&resolved).ok()
+    uri::resolve(url, base?).ok()
 }
 
-/// The caller's choice at `<kind>.server`, checked against the chosen declaration.
+/// The caller's `server`, checked against the chosen declaration.
 pub(crate) struct Choice<'a> {
+    url: Option<&'a str>,
     variables: Option<JsonRef<'a>>,
 }
-/// Choose one effective server. With several, an absent `url` returns `Ok(None)` so the
-/// caller can challenge; every malformed or unusable choice refuses.
+impl Choice<'_> {
+    /// The fields of this choice that decided the destination, as JSON text: the `url`
+    /// that named the server, and the variables its URL substitutes. A supplied value for a
+    /// variable the URL does not use changes nothing and is left out, so a later challenge
+    /// never repeats it.
+    pub fn applied(&self, server: &Server) -> Option<String> {
+        let variables: Vec<_> = self
+            .variables
+            .into_iter()
+            .flat_map(|v| v.members().into_iter().flatten())
+            .filter(|m| {
+                m.name
+                    .as_str()
+                    .and_then(|name| server.variable(name))
+                    .is_some_and(|v| v.used)
+            })
+            .collect();
+        if self.url.is_none() && variables.is_empty() {
+            return None;
+        }
+        let mut text = String::from("{");
+        if let Some(url) = self.url {
+            text.push_str("\"url\":");
+            text.push_str(&serde_json_compat::to_string(url).ok()?);
+        }
+        if !variables.is_empty() {
+            if self.url.is_some() {
+                text.push(',');
+            }
+            text.push_str("\"variables\":");
+            text.push_str(&object(
+                variables
+                    .into_iter()
+                    .map(|m| (m.name.text(), m.value.text())),
+            ));
+        }
+        text.push('}');
+        Some(text)
+    }
+}
+/// A JSON object of members already spelled as JSON text.
+fn object<'t>(members: impl Iterator<Item = (&'t str, &'t str)>) -> String {
+    let mut text = String::from("{");
+    for (i, (name, value)) in members.enumerate() {
+        if i > 0 {
+            text.push(',');
+        }
+        text.push_str(name);
+        text.push(':');
+        text.push_str(value);
+    }
+    text.push('}');
+    text
+}
+/// What the caller's `server` decides.
+pub(crate) enum Chosen<'s, 'c> {
+    /// One effective server, with the caller's values for it.
+    Server(&'s Server, Choice<'c>),
+    /// Several servers are effective and `server.url` names none: the caller chooses among
+    /// these declared URLs, each of which admits the variables already supplied, which are
+    /// asked for again (as JSON text) when some offered URL substitutes them.
+    Ask(Vec<&'s str>, Option<String>),
+}
+/// Choose one effective server from the caller's checked `server`. A `url` naming no
+/// usable effective server, or a variable the chosen server does not declare or whose
+/// value its `enum` excludes, refuses.
 pub(crate) fn choose<'s, 'c>(
     servers: &'s [Server],
     point: Option<JsonRef<'c>>,
-) -> Result<Option<(&'s Server, Choice<'c>)>, InvocationError> {
+) -> Result<Chosen<'s, 'c>, InvocationError> {
     let refused = InvocationError::refused;
-    if let Some(point) = point {
-        crate::analysis::object(point, &["url", "variables", "baseUrl"]).map_err(|_| refused())?;
-        // The kinds accept a base URL of the caller's own; this implementation has no
-        // client support for it yet.
-        if point.get("baseUrl").is_some() {
-            return Err(refused());
-        }
-    }
+    let url = point.and_then(|p| p.get("url")).and_then(|u| u.as_str());
     let variables = point.and_then(|p| p.get("variables"));
-    if let Some(values) = variables {
-        let members = values.members().ok_or_else(refused)?;
-        let mut names = BTreeSet::new();
-        for member in members {
-            let name = member.name.as_str().ok_or_else(refused)?;
-            if member.value.kind() != JsonKind::String || !names.insert(name) {
+    let server = match url {
+        Some(url) => servers.iter().find(|s| s.url == url).ok_or_else(refused)?,
+        None if servers.len() == 1 => &servers[0],
+        None => {
+            // Only declarations that admit the variables already supplied are offered, and
+            // those variables are asked for again, so an answer keeps them.
+            let offered: Vec<&Server> = servers
+                .iter()
+                .filter(|s| s.usable && s.admits(variables))
+                .collect();
+            if offered.is_empty() {
                 return Err(refused());
             }
+            let kept: Vec<_> = variables
+                .into_iter()
+                .flat_map(|v| v.members().into_iter().flatten())
+                .filter(|m| {
+                    m.name.as_str().is_some_and(|name| {
+                        offered
+                            .iter()
+                            .any(|s| s.variable(name).is_some_and(|v| v.used))
+                    })
+                })
+                .collect();
+            let kept = (!kept.is_empty())
+                .then(|| object(kept.into_iter().map(|m| (m.name.text(), m.value.text()))));
+            let urls = offered
+                .iter()
+                .map(|s| s.url.as_str())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            return Ok(Chosen::Ask(urls, kept));
         }
-    }
-    let server = match point.and_then(|p| p.get("url")) {
-        Some(url) => {
-            let url = url.as_str().ok_or_else(refused)?;
-            servers.iter().find(|s| s.url == url).ok_or_else(refused)?
-        }
-        None if servers.len() == 1 => &servers[0],
-        None => return Ok(None),
     };
-    if !server.usable {
+    if !server.usable || !server.admits(variables) {
         return Err(refused());
     }
-    for member in variables
-        .into_iter()
-        .flat_map(|v| v.members().into_iter().flatten())
-    {
-        let name = member.name.as_str().ok_or_else(refused)?;
-        let value = member.value.as_str().ok_or_else(refused)?;
-        let declared = server.variable(name).ok_or_else(refused)?;
-        if declared
-            .allowed
-            .as_ref()
-            .is_some_and(|allowed| !allowed.iter().any(|a| a == value))
-        {
-            return Err(refused());
-        }
-    }
-    Ok(Some((server, Choice { variables })))
+    Ok(Chosen::Server(server, Choice { url, variables }))
 }
 /// Elect the chosen declaration and pass the supplied variables its URL substitutes.
 pub(crate) fn apply(
@@ -606,29 +693,29 @@ mod tests {
         assert!(substitute("https://{a}.test/{b}", value, 15).is_none());
     }
     #[test]
-    fn origins_resolve_relative_urls_against_their_base() {
+    fn destinations_resolve_relative_urls_against_their_base() {
         let base = Some("https://docs.test/api/openapi.json");
+        let origin = |url: &str, base: Option<&str>| {
+            resolved(url, base)
+                .as_deref()
+                .and_then(Destination::of)
+                .map(|d| d.canonical)
+        };
+        assert_eq!(origin("/v1", base).as_deref(), Some("https://docs.test"));
+        assert_eq!(origin("v1", base).as_deref(), Some("https://docs.test"));
         assert_eq!(
-            target_origin("/v1", base).as_deref(),
-            Some("https://docs.test:443")
-        );
-        assert_eq!(
-            target_origin("v1", base).as_deref(),
-            Some("https://docs.test:443")
-        );
-        assert_eq!(
-            target_origin("//other.test:8443/v1", base).as_deref(),
+            origin("//other.test:8443/v1", base).as_deref(),
             Some("https://other.test:8443")
         );
         assert_eq!(
-            target_origin("http://plain.test", None).as_deref(),
-            Some("http://plain.test:80")
+            origin("http://plain.test", None).as_deref(),
+            Some("http://plain.test")
         );
-        assert!(target_origin("/v1", None).is_none());
-        assert!(target_origin("https://q.test/?a=1", None).is_none());
-        assert!(target_origin("https://f.test/#x", None).is_none());
-        assert!(target_origin("ftp://f.test/", None).is_none());
-        assert!(target_origin("/v1", Some("urn:example:doc")).is_none());
+        assert!(origin("/v1", None).is_none());
+        assert!(origin("https://q.test/?a=1", None).is_none());
+        assert!(origin("https://f.test/#x", None).is_none());
+        assert!(origin("ftp://f.test/", None).is_none());
+        assert!(origin("/v1", Some("urn:example:doc")).is_none());
     }
 
     use crate::{ErrorKind, Kind, Options, analysis};
@@ -777,19 +864,23 @@ mod tests {
         assert!(server.usable());
         assert_eq!(server.variables.len(), N);
         assert!(server.variables.values().all(|v| v.used));
-        // Unresolved until the choice is known, the origin follows the supplied value.
+        // Unresolved until the choice is known, the destination follows the supplied value.
+        let none = Choice {
+            url: None,
+            variables: None,
+        };
         assert_eq!(
-            server
-                .origin(&Choice { variables: None }, unbounded)
-                .unwrap(),
-            "https://d.example.test:443"
+            server.destination(&none, unbounded).unwrap().canonical,
+            "https://d.example.test"
         );
         let point = JsonValue::parse(json!({"variables": supplied}).to_string()).unwrap();
         let servers = [server];
-        let (chosen, choice) = choose(&servers, Some(point.view())).unwrap().unwrap();
+        let Ok(Chosen::Server(chosen, choice)) = choose(&servers, Some(point.view())) else {
+            panic!("the one server is chosen");
+        };
         assert_eq!(
-            chosen.origin(&choice, unbounded).unwrap(),
-            "https://s0.example.test:443"
+            chosen.destination(&choice, unbounded).unwrap().canonical,
+            "https://s0.example.test"
         );
     }
 }

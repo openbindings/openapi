@@ -1053,6 +1053,7 @@ dependencies = [
  "openbindings-source-pull",
  "serde_json",
  "tokio",
+ "url",
 ]
 
 [[package]]

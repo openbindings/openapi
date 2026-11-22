@@ -6,7 +6,11 @@
 //! offered operation carries the Operation Object's documentation and the native request
 //! as its input schema; no output schema is projected. Existing bindings of the source
 //! are matched to targets by their `{path, method}` data, never by position.
-use crate::{Error, ErrorKind, OpenApi, analysis, check};
+use crate::{
+    Error, ErrorKind, OpenApi, analysis,
+    binding::{BindingData, Unacted},
+    check,
+};
 use openbindings::{ConformantDocument, JsonValue, WorkControl};
 use openbindings_schema_comparison::{
     ComparisonContext, ComparisonLimits, SchemaInput, identical_with_control,
@@ -97,11 +101,13 @@ enum Bound<'p> {
     Unrecognized,
     /// A target form naming no operation the source enumerates.
     Absent,
-    /// A target with value adaptation members this implementation does not evaluate.
+    /// Data naming a target that is not valid under the kind.
+    Invalid(usize),
+    /// A target with a JSONata expression, which this implementation does not evaluate.
     Adapted(usize),
-    /// A target with members the kinds do not define, which this implementation refuses.
-    Undefined(usize),
-    /// Exactly the target form for this operation.
+    /// A target whose input passes through a member map, which a pull does not compare.
+    Mapped(usize),
+    /// The target form for this operation, with the native request as its input.
     Target(usize, &'p analysis::Unit),
 }
 impl Bound<'_> {
@@ -109,7 +115,10 @@ impl Bound<'_> {
     fn target(&self) -> Option<usize> {
         match self {
             Self::Unrecognized | Self::Absent => None,
-            Self::Adapted(index) | Self::Undefined(index) | Self::Target(index, _) => Some(*index),
+            Self::Invalid(index)
+            | Self::Adapted(index)
+            | Self::Mapped(index)
+            | Self::Target(index, _) => Some(*index),
         }
     }
 }
@@ -200,13 +209,17 @@ impl<'a> Pull<'a> {
                     "target-absent",
                     "The source has no operation at the binding's path and method.",
                 )?,
+                Bound::Invalid(_) => unassessed(
+                    "binding-data-invalid",
+                    "The binding's data is not valid under the kind.",
+                )?,
                 Bound::Adapted(_) => unassessed(
                     "adaptation-unimplemented",
-                    "The binding carries value adaptation, which this implementation does not evaluate.",
+                    "The binding carries a JSONata expression, which this implementation does not evaluate.",
                 )?,
-                Bound::Undefined(_) => unassessed(
-                    "undefined-member",
-                    "The binding's data has members the kinds do not define, which this implementation does not accept.",
+                Bound::Mapped(_) => unassessed(
+                    "input-map-not-assessed",
+                    "The binding maps input members into the request; a pull compares only operations whose input is the native request.",
                 )?,
                 Bound::Target(index, unit) => self.judge(&binding.operation(), index, unit)?,
             };
@@ -231,13 +244,12 @@ impl<'a> Pull<'a> {
         let Some((index, _)) = self.prepared.unit(path, method) else {
             return Bound::Absent;
         };
-        let only = |members: &[&str]| analysis::object(data.view(), members).is_ok();
-        if only(&["path", "method"]) {
-            Bound::Target(index, &self.prepared.units[index])
-        } else if only(&["path", "method", "input", "output", "failure"]) {
-            Bound::Adapted(index)
-        } else {
-            Bound::Undefined(index)
+        // `media`, `failure` keys and `x-` members leave the input as the native request.
+        match BindingData::read(data.view()) {
+            Err(Unacted::Invalid) => Bound::Invalid(index),
+            Err(Unacted::Expression) => Bound::Adapted(index),
+            Ok(data) if data.input.is_some() => Bound::Mapped(index),
+            Ok(_) => Bound::Target(index, &self.prepared.units[index]),
         }
     }
 
