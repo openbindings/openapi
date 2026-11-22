@@ -12,7 +12,7 @@ use crate::{Error, ErrorKind, check};
 use dynamic_openapi_client::{
     Document, Operation, RequestBuilder, exact::Value, inspect::ServerDescription, uri,
 };
-use openbindings::{JsonKind, JsonRef, WorkControl};
+use openbindings::{JsonKind, JsonRef, JsonValue, WorkControl};
 use openbindings_invocation::InvocationError;
 use std::{
     borrow::Cow,
@@ -163,9 +163,12 @@ impl Lists {
         control: &dyn WorkControl,
     ) -> Result<Analyzed, Error> {
         // The first declaration of each URL, and whether every later declaration of that
-        // URL repeats its variables exactly. Later ones are dropped.
+        // URL repeats its variables as the same JSON value. Later ones are dropped.
         let mut consistent: Vec<Option<bool>> = vec![None; described.len()];
         let mut first = BTreeMap::new();
+        // A first declaration's variables as exact JSON, parsed once when a later
+        // declaration of its URL is written differently.
+        let mut parsed = BTreeMap::new();
         for (index, description) in described.iter().enumerate() {
             check(control)?;
             #[cfg(test)]
@@ -179,15 +182,18 @@ impl Lists {
                 }
                 Entry::Occupied(entry) => {
                     let earlier = *entry.get();
-                    let same = described[earlier].variables.as_ref().map(Value::raw)
-                        == description.variables.as_ref().map(Value::raw);
+                    let same = same_variables(
+                        described[earlier].variables.as_ref(),
+                        description.variables.as_ref(),
+                        parsed.entry(earlier).or_default(),
+                    );
                     if let Some(consistent) = &mut consistent[earlier] {
                         *consistent &= same;
                     }
                 }
             }
         }
-        drop(first);
+        drop((first, parsed));
         // Only a relative URL needs the base, which is looked up once for the list.
         let mut base: Option<Option<Arc<str>>> = None;
         let mut lookup = || {
@@ -220,6 +226,26 @@ impl Lists {
         } else {
             Err("server-profile-unimplemented")
         })
+    }
+}
+/// Whether two declarations of one URL declare the same `variables`: the same JSON value,
+/// whatever its member order, spacing or escapes. Equal text needs no parse; otherwise
+/// both are compared as exact JSON, `earlier` parsed once into `cache` for every later
+/// declaration of its URL. A value that cannot be compared is not the same.
+fn same_variables(
+    earlier: Option<&Value>,
+    later: Option<&Value>,
+    cache: &mut Option<Option<JsonValue>>,
+) -> bool {
+    match (earlier, later) {
+        (None, None) => true,
+        (Some(earlier), Some(later)) if earlier.raw() == later.raw() => true,
+        (Some(earlier), Some(later)) => {
+            let earlier = cache.get_or_insert_with(|| JsonValue::parse(earlier.raw()).ok());
+            let later = JsonValue::parse(later.raw()).ok();
+            matches!((earlier, later), (Some(a), Some(b)) if a.semantic_eq(&b) == Some(true))
+        }
+        _ => false,
     }
 }
 /// A value's identity among the prepared source's documents: the source text holding it

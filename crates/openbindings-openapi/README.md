@@ -180,8 +180,9 @@ The `<kind>.server` value is an object with optional members:
 
 A choice selects a declared destination; it is not an arbitrary override. A malformed or
 undeclared choice refuses before effects, and only an absent choice raises the server
-challenge. Several declarations of one URL count once when their variables are identical;
-with different variables, a URL cannot tell them apart, so that URL is not usable. Refused
+challenge. Several declarations of one URL count once when their variables are the same
+JSON value, however their members are ordered, spaced or escaped; with different
+variables, a URL cannot tell them apart, so that URL is not usable. Refused
 or unusable here, before any request: a server URL with a query or fragment, one that
 does not reach an `http` or `https` origin, a template variable without a declaration, a
 declaration without a string `default`, or an `enum` that is empty, holds a non-string

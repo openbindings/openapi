@@ -664,3 +664,41 @@ async fn server_declarations_this_implementation_cannot_send_to_are_refused() {
         );
     }
 }
+
+#[tokio::test]
+async fn declarations_of_one_url_with_equal_variables_count_once_however_written() {
+    for (kind, version, point, _) in KINDS {
+        // The same variables, written with another member order, spacing and escape.
+        let text = format!(
+            r#"{{"openapi":"{version}","info":{{"title":"Equal","version":"1"}},
+            "servers":[
+              {{"url":"https://{{region}}.example.test","variables":{{"region":{{"default":"eu","enum":["eu","us"]}}}}}},
+              {{"url":"https://{{region}}.example.test","variables":{{ "region" : {{ "enum" : [ "eu" , "us" ], "default" : "eu" }} }}}}
+            ],
+            "paths":{{"/ping":{{"get":{{"responses":{{"204":{{"description":"empty"}}}}}}}}}}}}"#
+        );
+        let src = Source {
+            kind: kind.into(),
+            data: json!({"document": text}).to_string(),
+        };
+        assert_eq!(
+            targets(&src, "/ping", "get", None).await.unwrap(),
+            "https://eu.example.test/ping",
+            "{version}"
+        );
+        let us = configured(point, json!({"variables": {"region": "us"}}));
+        assert_eq!(
+            targets(&src, "/ping", "get", Some(&us)).await.unwrap(),
+            "https://us.example.test/ping",
+            "{version}"
+        );
+        // Different variables still leave the URL unusable: a choice cannot tell them apart.
+        let differing = text.replacen(r#""default" : "eu""#, r#""default" : "us""#, 1);
+        assert_ne!(differing, text);
+        let src = Source {
+            kind: kind.into(),
+            data: json!({"document": differing}).to_string(),
+        };
+        unsupported(&src, "server-profile-unimplemented").await;
+    }
+}
