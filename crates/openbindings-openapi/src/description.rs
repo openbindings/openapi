@@ -138,7 +138,23 @@ fn binding_data() -> Value {
                     expression("A JSONata expression from the operation's input to the native request.")
                 ]
             },
-            "output": expression("A JSONata expression from a final 2xx response to the output value."),
+            "output": {
+                "title": "Output",
+                "description": "How a final 2xx response becomes the output value. Without it, the content's value is the output value.",
+                "oneOf": [
+                    {
+                        "title": "Member map",
+                        "description": "The response view's shape, each value naming the output member that holds it: body, the value the content becomes, or \"*\" for the members of an object value; header, field values by field name. The output value is an object; the status is never available.",
+                        "type": "object",
+                        "properties": {
+                            "body": {"type": "string"},
+                            "header": {"type": "object", "additionalProperties": {"type": "string"}}
+                        },
+                        "additionalProperties": false
+                    },
+                    expression("A JSONata expression from a final 2xx response to the output value.")
+                ]
+            },
             "failure": {
                 "title": "Failure",
                 "description": "Which final non-2xx responses become output values.",

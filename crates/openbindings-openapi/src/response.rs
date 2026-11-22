@@ -94,6 +94,123 @@ pub(crate) fn content(
         .map_err(Unread::error)
 }
 
+/// An output member map, owned: the member holding the value content becomes, or `None`
+/// for its members, and each header field's lowercase name with the member holding it.
+pub(crate) struct Output {
+    pub body: Option<Option<String>>,
+    pub header: Vec<(String, String)>,
+}
+impl Output {
+    pub fn of(map: &crate::binding::OutputMap<'_>) -> Self {
+        use crate::binding::Slot;
+        Self {
+            body: map.body.map(|slot| match slot {
+                Slot::Member(name) => Some(name.to_owned()),
+                _ => None,
+            }),
+            header: map
+                .header
+                .iter()
+                .map(|(field, member)| (field.clone(), (*member).to_owned()))
+                .collect(),
+        }
+    }
+    /// The output value a complete final 2xx becomes under this map: an object whose body
+    /// member holds `value`, omitted without content, or, for `"*"`, the members of an
+    /// object value; and whose header members hold the response view's field values,
+    /// each omitted when the field is absent. A value that is not an object under `"*"`,
+    /// or a spread member sharing a header member's name, cannot become a value. The
+    /// status is never available, and nothing is evaluated.
+    pub fn shape(
+        &self,
+        headers: &[Header],
+        value: Option<JsonValue>,
+    ) -> Result<JsonValue, InvocationError> {
+        let unreadable = crate::invocation::unreadable;
+        let mut members: Vec<(String, String)> = Vec::new();
+        match (&self.body, &value) {
+            (Some(Some(name)), Some(value)) => {
+                members.push((json_string(name)?, value.text().to_owned()));
+            }
+            (Some(None), Some(value)) => {
+                let spread = value.view().members().ok_or_else(unreadable)?;
+                for member in spread {
+                    let name = member.name.as_str().ok_or_else(unreadable)?;
+                    if self.header.iter().any(|(_, held)| held == name) {
+                        return Err(unreadable());
+                    }
+                    members.push((
+                        member.name.text().to_owned(),
+                        member.value.text().to_owned(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+        let view = view(headers);
+        for (field, member) in &self.header {
+            if let Some(value) = view.get(field) {
+                members.push((json_string(member)?, json_string(value)?));
+            }
+        }
+        let mut text = String::from("{");
+        for (i, (name, value)) in members.iter().enumerate() {
+            if i > 0 {
+                text.push(',');
+            }
+            text.push_str(name);
+            text.push(':');
+            text.push_str(value);
+        }
+        text.push('}');
+        JsonValue::parse(text).map_err(|_| InvocationError::execution_failed())
+    }
+}
+fn json_string(text: &str) -> Result<String, InvocationError> {
+    serde_json_compat::to_string(text).map_err(|_| InvocationError::execution_failed())
+}
+
+/// The response view's header fields: the final response's fields keyed by lowercase name,
+/// repeated field lines joined with `, ` in the order received, each octet of a value the
+/// character of the same number. `set-cookie`, the connection and framing fields,
+/// `content-length`, `content-encoding` and every field `Connection` nominates are absent,
+/// since hosts differ in exposing them.
+pub(crate) fn view(headers: &[Header]) -> std::collections::BTreeMap<String, String> {
+    const ABSENT: [&str; 9] = [
+        "set-cookie",
+        "connection",
+        "keep-alive",
+        "transfer-encoding",
+        "te",
+        "trailer",
+        "upgrade",
+        "content-length",
+        "content-encoding",
+    ];
+    let nominated: BTreeSet<String> = headers
+        .iter()
+        .filter(|h| h.name().eq_ignore_ascii_case("connection"))
+        .flat_map(|h| h.value().split(|&b| b == b','))
+        .map(|token| String::from_utf8_lossy(ows_trim(token)).to_ascii_lowercase())
+        .filter(|token| !token.is_empty())
+        .collect();
+    let mut view = std::collections::BTreeMap::<String, String>::new();
+    for header in headers {
+        let name = header.name().to_ascii_lowercase();
+        if ABSENT.contains(&name.as_str()) || nominated.contains(&name) {
+            continue;
+        }
+        let value: String = header.value().iter().map(|&b| char::from(b)).collect();
+        view.entry(name)
+            .and_modify(|joined| {
+                joined.push_str(", ");
+                joined.push_str(&value);
+            })
+            .or_insert(value);
+    }
+    view
+}
+
 /// Whether `Content-Encoding` lists a coding other than `identity`. Its field lines form
 /// one comma-separated list of codings in the order applied (RFC 9110 section 8.4).
 fn coded(headers: &[Header]) -> bool {

@@ -115,6 +115,8 @@ pub(crate) fn unreadable() -> InvocationError {
 struct Plan {
     /// The binding's `failure` response keys.
     failure: Vec<crate::binding::Selector>,
+    /// The binding's output member map, which shapes a complete final 2xx.
+    output: Option<response::Output>,
     /// What a final 401 to the first request asks for, when the target has a usable
     /// alternative that needs credentials at the destination.
     reauthentication: Option<Reauthentication>,
@@ -182,7 +184,16 @@ impl<T: Transport> InvocationFuture<'_, T> {
         let options = &self.provider.options;
         let read = || response::content(outcome, status, self.head, &options.limits);
         if (200..300).contains(&status) {
-            return read();
+            let value = read()?;
+            return match &plan.output {
+                Some(output) => {
+                    let headers = outcome
+                        .headers()
+                        .ok_or_else(InvocationError::execution_failed)?;
+                    output.shape(headers, value).map(Some)
+                }
+                None => Ok(value),
+            };
         }
         // A 401 that answers the invocation's only transmission asks for credentials for the
         // destination when the target can use some there; it never reaches `failure`. Only
@@ -554,6 +565,7 @@ fn prepare_request<T>(
         prepared,
         Plan {
             failure: data.failure,
+            output: data.output.as_ref().map(response::Output::of),
             reauthentication,
         },
     ))

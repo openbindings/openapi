@@ -1,10 +1,10 @@
 //! Binding data under the kinds: `{path, method, media?, input?, output?, failure?}`.
 //!
 //! The data is closed. Any other member makes it not valid under the kind, except members
-//! whose names begin with `x-`, which carry no meaning. `input` is a member map (an object)
-//! or a JSONata expression (a string); `output` is a JSONata expression; `failure` is an
-//! array of response keys or a JSONata expression. No evaluator is adopted, so the
-//! expression forms are valid data this implementation refuses before any effect.
+//! whose names begin with `x-`, which carry no meaning. `input` and `output` are each a
+//! member map (an object) or a JSONata expression (a string); `failure` is an array of
+//! response keys or a JSONata expression. No evaluator is adopted, so the expression forms
+//! are valid data this implementation refuses before any effect.
 use openbindings::{JsonKind, JsonRef};
 use std::collections::BTreeSet;
 
@@ -34,14 +34,75 @@ pub(crate) struct BindingData<'a> {
     pub input: Option<JsonRef<'a>>,
     /// The response keys `failure` maps, empty without `failure`.
     pub failure: Vec<Selector>,
+    /// The output member map, when `output` is one; without it a 2xx's value is the
+    /// output value.
+    pub output: Option<OutputMap<'a>>,
+}
+
+/// An output member map: the response view's shape with each value replaced by the name
+/// of the output member that holds it. Nothing is evaluated.
+pub(crate) struct OutputMap<'a> {
+    /// The output member holding the value the content becomes, or `"*"` for its members.
+    pub body: Option<Slot<'a>>,
+    /// Each header field's lowercase name, with the output member holding its value.
+    pub header: Vec<(String, &'a str)>,
+}
+impl<'a> OutputMap<'a> {
+    /// Read an `output` object: `body` names a member or is `"*"`; `header` maps field
+    /// names, tokens none of which is repeated ignoring case, to member names. No output
+    /// member is named twice.
+    fn read(map: JsonRef<'a>) -> Result<Self, Unacted> {
+        let mut output = Self {
+            body: None,
+            header: Vec::new(),
+        };
+        let mut members = BTreeSet::new();
+        for slot in map.members().ok_or(Unacted::Invalid)? {
+            match slot.name.as_str() {
+                Some("body") if output.body.is_none() => {
+                    let name = slot.value.as_str().ok_or(Unacted::Invalid)?;
+                    output.body = Some(if name == "*" {
+                        Slot::Rest
+                    } else {
+                        if !members.insert(name) {
+                            return Err(Unacted::Invalid);
+                        }
+                        Slot::Member(name)
+                    });
+                }
+                Some("header") if output.header.is_empty() => {
+                    let mut fields = BTreeSet::new();
+                    for field in slot.value.members().ok_or(Unacted::Invalid)? {
+                        let name = field.name.as_str().ok_or(Unacted::Invalid)?;
+                        let member = field.value.as_str().ok_or(Unacted::Invalid)?;
+                        let lower = name.to_ascii_lowercase();
+                        if !token(name) || !fields.insert(lower.clone()) || !members.insert(member)
+                        {
+                            return Err(Unacted::Invalid);
+                        }
+                        output.header.push((lower, member));
+                    }
+                }
+                _ => return Err(Unacted::Invalid),
+            }
+        }
+        Ok(output)
+    }
+}
+/// Whether `name` is a token (RFC 9110 section 5.6.2), as a field name must be.
+fn token(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 impl<'a> BindingData<'a> {
     /// Read binding data. An invalid member outranks an expression.
     pub fn read(data: JsonRef<'a>) -> Result<Self, Unacted> {
         let members = data.members().ok_or(Unacted::Invalid)?;
         let mut names = BTreeSet::new();
-        let (mut path, mut method, mut media, mut input, mut failure) =
-            (None, None, None, None, Vec::new());
+        let (mut path, mut method, mut media, mut input, mut failure, mut output) =
+            (None, None, None, None, Vec::new(), None);
         let mut expression = false;
         for member in members {
             let name = member.name.as_str().ok_or(Unacted::Invalid)?;
@@ -84,6 +145,7 @@ impl<'a> BindingData<'a> {
                 },
                 "output" => match value.kind() {
                     JsonKind::String => expression = true,
+                    JsonKind::Object => output = Some(OutputMap::read(value)?),
                     _ => return Err(Unacted::Invalid),
                 },
                 "failure" => match value.kind() {
@@ -119,6 +181,7 @@ impl<'a> BindingData<'a> {
             media,
             input,
             failure,
+            output,
         })
     }
 }
@@ -238,13 +301,32 @@ mod tests {
             read(r#"{"path":"/a","method":"get","media":"application/json"}"#),
             Ok(())
         );
+        for output in [
+            r#"{}"#,
+            r#"{"body":"task"}"#,
+            r#"{"body":"*","header":{"ETag":"etag","x-total":"total"}}"#,
+        ] {
+            assert_eq!(
+                read(&format!(
+                    r#"{{"path":"/a","method":"get","output":{output}}}"#
+                )),
+                Ok(()),
+                "{output}"
+            );
+        }
         for text in [
             r#"{"path":"/a","method":"get","faliure":["404"]}"#,
             r#"{"path":"/a","method":"GET"}"#,
             r#"{"path":"a","method":"get"}"#,
             r#"{"path":"/a"}"#,
             r#"{"path":"/a","method":"get","media":1}"#,
-            r#"{"path":"/a","method":"get","output":{}}"#,
+            r#"{"path":"/a","method":"get","output":[]}"#,
+            r#"{"path":"/a","method":"get","output":{"status":"s"}}"#,
+            r#"{"path":"/a","method":"get","output":{"body":1}}"#,
+            r#"{"path":"/a","method":"get","output":{"header":{"bad name":"a"}}}"#,
+            r#"{"path":"/a","method":"get","output":{"header":{"ETag":"a","etag":"b"}}}"#,
+            r#"{"path":"/a","method":"get","output":{"body":"a","header":{"etag":"a"}}}"#,
+            r#"{"path":"/a","method":"get","output":{"header":{"etag":"a","date":"a"}}}"#,
             r#"{"path":"/a","method":"get","failure":["default"]}"#,
             r#"{"path":"/a","method":"get","failure":["4xx"]}"#,
             r#"{"path":"/a","method":"get","failure":["600"]}"#,
