@@ -530,18 +530,19 @@ challenge describes.
 schema of its binding data, and one disclosure each for its check, its pull and, with a
 transport, its call. All three disclosures say `executes: false`: a check and a pull read
 the embedded document and the configured resources, and a call reaches a service the
-document declares. The source data schema accepts `document` (a JSON object whose
-`openapi` names the kind's minor version, or a string of JSON or YAML text), `location`
-(an absolute URI with no fragment) or both, and nothing else. The binding data schema
-accepts `path`, a lowercase `method` and the three adaptation members as strings. Both
-schemas describe the kinds, so they accept forms this implementation refuses as
-unimplemented, and every value they refuse is refused by the check or the call.
+document declares. The source data schema describes `document` (a JSON object whose
+`openapi` names the kind's minor version, or a string of JSON or YAML text) and
+`location` (an absolute URI with no fragment), at least one of them. The binding data
+schema describes `path`, a lowercase `method` and the three adaptation members as
+strings. Both schemas describe the kinds, not this implementation: they accept forms it
+refuses as unimplemented, and members the kinds do not define, which have no meaning and
+which it refuses as unsupported (`undefined-member`).
 
 A source check analyzes the proposed source exactly as a pull or a call would, without
 any request, and returns `{kind, data}` with the data exactly as proposed and no
-description. It never copies the request's context. Invalid data and forms this
-implementation does not support are rejected with `openbindings.openapi.<code>` and a
-fixed message; an exhausted budget or unreadable supplied resources are operational
+description. It never copies the request's context. Data outside the kind, such as a
+document of another OpenAPI version, and forms this implementation does not support are
+rejected with `openbindings.openapi.<code>` and a fixed message that tells the two apart; an exhausted budget or unreadable supplied resources are operational
 failures, and cancellation stops it.
 
 ## Pull and scope
@@ -602,9 +603,11 @@ target by its data, never by position:
 | Any other data | `unmatched`, `binding-data-unrecognized` |
 
 Comparisons follow the comparison profile with the source puller's reference rule: the
-input and output slots of operations that recognized bindings of the source realize are
-accounted for, and a difference only behind another reference makes the entry
-unassessed, as does a comparison that cannot finish. Annotations an author adds never make
+input and output slots of operations that recognized existing bindings of the source or
+added bindings realize, reused operations included, are accounted for, and a difference
+only behind another reference makes the entry unassessed, as does a comparison that
+cannot finish. Offered schemas carry no references, so no accounted slot changes a
+comparison this implementation makes. Annotations an author adds never make
 an entry stale.
 
 A target no existing binding of the source accounts for is offered. When its key already
