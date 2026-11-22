@@ -9,7 +9,7 @@ use openbindings::{ConformantDocument, Document, ExternalSchemas, JsonValue};
 use openbindings_invocation::{
     BindingInvoker, BindingRequest, CancellationToken, Context, DefaultOperationInvoker,
     Invocation, InvocationError, InvocationOutput, InvocationSupport, OperationRequest,
-    OutputEvent,
+    OutputEvent, WriteError,
 };
 use openbindings_json_schema_evaluator::DefaultEvaluator;
 use openbindings_openapi::OpenApi;
@@ -163,14 +163,23 @@ pub async fn call<P: BindingInvoker + InvocationSupport>(
         .map(|value| value.map(|v| v.text().to_owned()))
 }
 /// One finite call: send one value, which fits the default input queue, close input and
-/// drain. At most one value succeeds.
+/// drain. At most one value succeeds. A value the call does not accept, such as one over
+/// its `max_value_bytes`, ends the call unsent and refuses: it never runs without it.
 pub async fn finite<F: Future<Output = Result<(), InvocationError>>>(
     call: Invocation<F>,
     input: JsonValue,
 ) -> Result<Option<JsonValue>, InvocationError> {
+    let control = call.control();
     let (mut sender, mut output) = call.split();
-    // A refused send means the call ended; its terminal says how.
-    let _ = sender.send(input).await;
+    match sender.send(input).await {
+        // A closed input means the call ended; its terminal says how.
+        Ok(()) | Err(WriteError::Closed) => {}
+        // The value was not accepted, and the call would go on without it.
+        Err(_) => {
+            control.cancel();
+            return Err(InvocationError::refused());
+        }
+    }
     sender.close();
     let mut result = None;
     loop {
@@ -198,19 +207,30 @@ pub async fn event<F: Future<Output = Result<(), InvocationError>>>(
     }
 }
 /// Every value a call emits and its terminal. Inputs are sent while output drains, then
-/// input closes; a send refused by an ended call stops sending.
+/// input closes; a send refused by an ended call stops sending. A value the call does not
+/// accept, such as one over its `max_value_bytes`, ends the call, which refuses: it never
+/// goes on without that value.
 pub async fn drive<F: Future<Output = Result<(), InvocationError>>>(
     call: Invocation<F>,
     inputs: Vec<JsonValue>,
 ) -> (Vec<JsonValue>, Result<(), InvocationError>) {
+    let control = call.control();
     let (mut input, mut output) = call.split();
     let sending = async move {
         for value in inputs {
-            if input.send(value).await.is_err() {
-                break;
+            match input.send(value).await {
+                Ok(()) => {}
+                // The call ended; its terminal says how.
+                Err(WriteError::Closed) => break,
+                // Cancel before the input closes, so the call cannot run without it.
+                Err(_) => {
+                    control.cancel();
+                    return false;
+                }
             }
         }
         input.close();
+        true
     };
     let receiving = async {
         let mut values = vec![];
@@ -223,7 +243,10 @@ pub async fn drive<F: Future<Output = Result<(), InvocationError>>>(
             }
         }
     };
-    both(sending, receiving).await.1
+    match both(sending, receiving).await {
+        (true, received) => received,
+        (false, (values, _)) => (values, Err(InvocationError::refused())),
+    }
 }
 /// Poll two futures together until both finish, without an executor.
 async fn both<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {

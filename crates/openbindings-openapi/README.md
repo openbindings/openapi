@@ -702,7 +702,8 @@ from the repository root. Archive qualification additionally requires
 The maintained [external consumer](../../examples/openapi-json-path-consumer) shows
 pull, save/reload, explicit evaluator setup, received responses and followed redirects,
 and a finite call helper that preserves the actual terminal even if `send` reports
-closed admission. Its thin TypeScript probe passes JSON as text through Wasm. It is
+closed admission, and ends the call unsent when `send` refuses a value it does not
+accept. Its thin TypeScript probe passes JSON as text through Wasm. It is
 qualification code, not a published first-class TypeScript adapter API.
 
 The Wasm probes run in Node, not in a browser or a Worker runtime. Native HTTP and the

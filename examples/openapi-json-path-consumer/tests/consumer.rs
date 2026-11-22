@@ -206,3 +206,67 @@ async fn authenticated_consumers_and_lifetimes() {
     }
     assert_eq!(owners(), before);
 }
+
+#[tokio::test]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "Each test owns its Tokio runtime."
+)]
+async fn a_value_the_call_does_not_accept_ends_the_call_unsent() {
+    let _guard = OWNER_COUNTER_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    use openbindings_invocation::{BindingInvokerExt, InvocationLimits};
+    // An operation whose inputs are all optional: an empty native request is a valid call.
+    let description = r#"{"openapi":"3.1.2","info":{"title":"Optional","version":"1"},"servers":[{"url":"https://consumer.invalid"}],"paths":{"/items":{"get":{"parameters":[{"name":"q","in":"query","schema":{"type":"string"}}],"responses":{"204":{"description":"empty"}}}}}}"#;
+    let source = source(openbindings_openapi::KIND_31, description);
+    let binding = openbindings::JsonValue::parse(r#"{"path":"/items","method":"get"}"#).unwrap();
+    let entered = Rc::new(Cell::new(0));
+    let count = entered.clone();
+    let provider =
+        OpenApi::default().with_transport(move |request: PreparedRequest, cancel: Cancellation| {
+            let count = count.clone();
+            async move {
+                request
+                    .invoke(
+                        cancel,
+                        &HostCapabilities::programmable(),
+                        move |_, _| async move {
+                            count.set(count.get() + 1);
+                            reply("{}")
+                        },
+                    )
+                    .await
+            }
+        });
+    let limits = InvocationLimits {
+        max_value_bytes: Some(16),
+        ..InvocationLimits::default()
+    };
+    let oversized =
+        openbindings::JsonValue::parse(r#"{"query":{"q":"a value longer than sixteen bytes"}}"#)
+            .unwrap();
+    // The caller's value is refused by the call's own limit: the call ends unsent rather
+    // than going on without it.
+    let call = provider
+        .invoke_with_limits(source.request(&binding), CancellationToken::new(), limits)
+        .unwrap();
+    assert_eq!(
+        finite(call, oversized.clone()).await.unwrap_err().code(),
+        "ERR_REFUSED"
+    );
+    let call = provider
+        .invoke_with_limits(source.request(&binding), CancellationToken::new(), limits)
+        .unwrap();
+    let (values, terminal) = drive(call, vec![oversized]).await;
+    assert!(values.is_empty());
+    assert_eq!(terminal.unwrap_err().code(), "ERR_REFUSED");
+    assert_eq!(entered.get(), 0);
+    // A value within the limit is sent as usual.
+    let call = provider
+        .invoke_with_limits(source.request(&binding), CancellationToken::new(), limits)
+        .unwrap();
+    let fits = openbindings::JsonValue::parse(r#"{}"#).unwrap();
+    assert!(finite(call, fits).await.is_ok());
+    assert_eq!(entered.get(), 1);
+}

@@ -27,9 +27,11 @@ through the same roles, and the adapter checks source edition and kind independe
 numbers stay exact, pulls that source into a document holding only it and keeps every
 addition; `source` carries the description as JSON text. `invoker` pairs a saved document
 with the default operation invoker. `call` sends one native request, closes input and
-reads the authoritative terminal even after a refused send. It retains output until
-success; a successful call emits at most one value. `drive` sends several inputs while
-it drains output, as the bounded invocation channel requires. The panic/assert helpers
+reads the authoritative terminal even after a send refused because the call ended. It
+retains output until success; a successful call emits at most one value. `drive` sends
+several inputs while it drains output, as the bounded invocation channel requires. A
+value the call does not accept, such as one over its `max_value_bytes`, makes either
+helper cancel the call and refuse, so the call never goes on without that value. The panic/assert helpers
 around them are fixture setup, not a suggested production error policy. The adapter's
 package README documents its private kinds and capability limits.
 
