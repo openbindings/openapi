@@ -474,6 +474,16 @@ fn prepare_request<T>(
     };
     let mut input = unit.operation.request().cancellation(cancellation.clone());
     input = request::parameters(&native, profile, &options.limits, control, input)?;
+    // A request matches a concrete Paths key before a templated one, so a templated target
+    // whose path expands to a concrete key cannot be sent: the server would read it as
+    // the other operation.
+    if data.path.contains('{') && !p.concrete.is_empty() {
+        let path =
+            request::expanded_path(data.path, &native, &options.limits).ok_or_else(refused)?;
+        if p.concrete.contains(&analysis::uppercase_escapes(&path)) {
+            return Err(refused());
+        }
+    }
     let body = native
         .body
         .as_ref()
@@ -563,23 +573,6 @@ fn prepare_request<T>(
     // which would carry the serialized server URL.
     if url::Url::parse(prepared.target()).map_or(true, |url| url.as_str() != prepared.target()) {
         return Err(refused());
-    }
-    // A request matches a concrete Paths key before a templated one, so a templated target
-    // whose path expands to a concrete key cannot be sent: the server would read it as
-    // the other operation.
-    if data.path.contains('{') {
-        let base = server
-            .url(&choice, options.limits.target_bytes)
-            .ok_or_else(refused)?;
-        let base = base.strip_suffix('/').unwrap_or(&base);
-        let path = prepared
-            .target()
-            .strip_prefix(base)
-            .map(|rest| rest.split_once('?').map_or(rest, |(path, _)| path))
-            .ok_or_else(refused)?;
-        if p.concrete.contains(&analysis::uppercase_escapes(path)) {
-            return Err(refused());
-        }
     }
     let reauthentication =
         security::reauthenticates(profile, &destination).then(|| Reauthentication {

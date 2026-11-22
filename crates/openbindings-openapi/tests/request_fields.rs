@@ -237,3 +237,43 @@ async fn a_request_that_can_be_refused_is_refused_before_any_challenge() {
         assert_eq!(error.code(), "CONTEXT_REQUIRED");
     }
 }
+
+#[tokio::test]
+async fn a_templated_target_that_expands_to_a_concrete_key_is_refused_before_any_challenge() {
+    // A request matches a concrete Paths key before a templated one. The check is on the
+    // serialized path, and it comes before context is read, so no credential is asked
+    // for a request that cannot be sent.
+    for (kind, version) in KINDS {
+        let document = json!({
+            "openapi": version,
+            "info": {"title": "Precedence", "version": "1"},
+            "servers": [{"url": ORIGIN}],
+            "components": {"securitySchemes": {"Token": {"type": "http", "scheme": "bearer"}}},
+            "security": [{"Token": []}],
+            "paths": {
+                "/pets/{id}": {"get": {
+                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                    "responses": {"204": {"description": "empty"}}
+                }},
+                "/pets/mine": {"get": {"responses": {"204": {"description": "empty"}}}},
+                "/pets/caf%C3%A9": {"get": {"responses": {"204": {"description": "empty"}}}}
+            }
+        });
+        let src = source(kind, &document, None);
+        for id in ["mine", "café"] {
+            let input = json!({"path": {"id": id}}).to_string();
+            assert_eq!(
+                send(&src, "/pets/{id}", "get", &input).await.unwrap_err(),
+                "ERR_REFUSED",
+                "{version} {id}"
+            );
+        }
+        // Another value is asked for the credential, then sent.
+        let input = json!({"path": {"id": "rex"}}).to_string();
+        assert_eq!(
+            send(&src, "/pets/{id}", "get", &input).await.unwrap_err(),
+            "CONTEXT_REQUIRED",
+            "{version}"
+        );
+    }
+}

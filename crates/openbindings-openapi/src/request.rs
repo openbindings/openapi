@@ -235,6 +235,47 @@ pub(crate) fn parameters(
     }
 }
 
+/// The path a templated Paths key expands to with the native request's path values, each
+/// written as the client writes a scalar in `simple` style: its text, with every octet
+/// outside RFC 3986's unreserved set percent-encoded in uppercase. `None` when a value is
+/// not one this implementation sends, which [`parameters`] refuses.
+pub(crate) fn expanded_path(
+    template: &str,
+    native: &Native<'_>,
+    limits: &Limits,
+) -> Option<String> {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let close = rest[open..].find('}')? + open;
+        let name = &rest[open + 1..close];
+        let value = native
+            .parameters
+            .iter()
+            .find(|(location, n, _)| *location == "path" && *n == name)
+            .map(|(_, _, value)| *value)?;
+        let text = match value.kind() {
+            JsonKind::String => Cow::Borrowed(value.as_str()?),
+            JsonKind::Boolean => Cow::Borrowed(value.text()),
+            JsonKind::Number => {
+                crate::number::canonical(value.number_text()?, limits.number_conversion_chars)?
+            }
+            _ => return None,
+        };
+        for byte in text.bytes() {
+            if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                out.push(char::from(byte));
+            } else {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        rest = &rest[close + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
 /// Whether a parameter value is undefined in RFC 6570's sense: `null`, `[]` or `{}`.
 fn undefined(value: JsonRef<'_>) -> bool {
     match value.kind() {

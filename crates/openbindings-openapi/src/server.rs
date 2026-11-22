@@ -97,7 +97,7 @@ impl Server {
     }
     /// The absolute server URL this choice elects, after substitution and resolution, or
     /// `None` when it cannot be sent here.
-    pub fn url(&self, choice: &Choice<'_>, target_bytes: usize) -> Option<String> {
+    fn url(&self, choice: &Choice<'_>, target_bytes: usize) -> Option<String> {
         let supplied = |name: &str| {
             choice
                 .variables
