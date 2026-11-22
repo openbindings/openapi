@@ -23,16 +23,20 @@ data carries the entry `document`, embedded as a JSON object or as JSON text, an
 optional `location`; binding data carries `path`, lowercase `method` and, where the
 declarations do not decide it, the request `media`. Both are closed but for `x-` members.
 An operation's input is the native request, or a member map in the binding names the
-input member that fills each slot. A call reads context `server` and `security`, and
-credentials at `credentials[<destination origin>][<scheme name>]`, keyed by the canonical
-origin of the request's actual destination; a missing value is asked for with a
+input member that fills each slot; an output member map can likewise place a 2xx's
+content and header fields in one object. A call reads context `server` and `security`,
+and credentials at `credentials[<destination origin>][<scheme name>]`, keyed by the
+canonical origin of the request's actual destination; a missing value is asked for with a
 `{message, schema}` challenge. A final non-2xx completes with
 `openbindings.openapi.status` unless the binding's `failure` keys map it, and a response
-that cannot become a value with `openbindings.openapi.response`; a 401 to the first
-request asks for the destination's credentials again. A pull proposes one operation and
-one binding per operation it can represent and reports the source's existing bindings.
-Reloaded documents must pass SDK validation before invocation. It implements no
-published OpenAPI binding standard.
+that cannot become a value with `openbindings.openapi.response`; a 401 answering the
+call's only transmission asks for the destination's credentials again. A pull proposes
+one operation and one binding per operation it can represent and reports the source's
+existing bindings. Reloaded documents must pass SDK validation before invocation. It
+implements no published OpenAPI binding standard. The kinds follow the third revision of
+the project's candidate `openbindings.openapi-3.1@1` text, and its conformance corpus runs
+as a test: of 380 vectors, 229 pass and 151 are refused before any request, which the
+candidate allows; none fails.
 
 The finite profile admits GET, POST, PUT, PATCH and DELETE for OpenAPI 3.0 and 3.1,
 supplied references, declared servers with variables, scalar path/query parameters,

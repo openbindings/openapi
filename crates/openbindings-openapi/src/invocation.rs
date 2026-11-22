@@ -40,15 +40,30 @@ use std::{
 /// them follows a redirect to another origin.
 /// These guarantees cover the adapter, not HTTP behavior inside the host.
 ///
-/// Implementations must not follow redirects themselves: disable automatic redirects,
-/// replay/retries and ambient authentication (including cookies), apply their own
-/// capability admission before dispatch, and preserve the prepared target and
-/// headers. Dispatch through [`PreparedRequest::invoke`] with honest
+/// Implementations must not follow redirects themselves: disable automatic redirects and
+/// ambient authentication (including cookies), apply their own capability admission
+/// before dispatch, and preserve the prepared target and headers. Dispatch through
+/// [`PreparedRequest::invoke`] with honest
 /// [`dynamic_openapi_client::transport::HostCapabilities`] so the client's strict
 /// admission runs before the HTTP callback. A capability declaration is not proof that
 /// the underlying HTTP client obeys it; the adapter does not obtain or check the host's
 /// declaration itself. Report a redirect as the received 3xx with its complete header
 /// section, so the adapter can follow it.
+///
+/// The kinds let a request be sent again in two cases only: a request whose method is
+/// idempotent (RFC 9110 section 9.2.2) when no response to it was received, and any
+/// request the protocol shows was not processed (an HTTP/2 `REFUSED_STREAM`, or a stream
+/// above a `GOAWAY` frame's last stream identifier). A host whose platform resends only in
+/// those cases may admit it with
+/// [`PreparedRequest::invoke_with_replay`] and
+/// [`ReplayPolicy::AllowHostManaged`](dynamic_openapi_client::transport::ReplayPolicy::AllowHostManaged);
+/// any other host disables retries and declares `no_retries`. Since a host-managed resend
+/// may have sent the request twice, a 401 then never asks for credentials: the 401 rule
+/// needs the invocation's only transmission, which only a `no_retries` declaration shows.
+///
+/// A host that refuses a request before any I/O, by its destination policy for example,
+/// reports [`Outcome::not_dispatched`]: before the first request is sent the invocation is
+/// then refused, and after a redirect the exchange fails.
 ///
 /// Destination policy is also a host duty, at every hop: a redirect the adapter follows
 /// reaches [`Self::execute`] as a new request, and the host applies its admission and

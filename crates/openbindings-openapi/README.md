@@ -49,12 +49,20 @@ native hosts retain `Send` when their futures and captured state are `Send`.
 
 ## Kind contract
 
-This section states what the two kinds mean as this implementation applies them. Where
-the kinds allow something this implementation does not handle yet, it refuses before any
-request, and each part below says what it refuses for now. One rule waits on a client
+This section states what the two kinds mean as this implementation applies them. Their
+meaning is the third revision of the candidate `openbindings.openapi-3.1@1` text, at
+specification commit `2e1e696`. Where the kinds allow something this implementation does
+not handle yet, it refuses before any request, and each part below says what it refuses
+for now; the kinds allow any refusal before the first request. One rule waits on a client
 change; see [content codings on the native host](#content-codings-on-the-native-host).
-Two more need client changes to apply in full; see
+Others need client changes to apply in full; see
 [what waits on the client](#what-waits-on-the-client).
+
+The candidate's conformance corpus runs as a test, `tests/conformance.rs`, through the
+SDK's binding invoker with a scripted transport. Of its 380 vectors, 229 pass and 151 are
+refused before any request where the kinds send one or reach another outcome; none fails.
+Eight of those refusals wait on the client's explicit base URL. Every vector that does
+not pass is listed with its reason in `tests/fixtures/conformance/COVERAGE.txt`.
 
 ### Source data
 
@@ -106,16 +114,18 @@ surrogate escape; a source check refuses such proposed data as invalid. An absol
 the client cannot use as a document identity, such as one with user information, is
 refused as unsupported.
 
-Put additional `ResourceInput` values in `Options.resources`. Saving an OBI preserves its
-source; independent cold reload must re-supply external resources at the same identities.
-Untyped fragments also need the client's explicit `ResourceLayout` interpretation roots.
-That is a supplied-resource admission choice in this implementation, not a required
-mechanism of the kinds. The OBI does not embed the whole resource graph.
+Put additional `ResourceInput` values in `Options.resources`; a resource supplied for a
+URI counts as a reading of it. Saving an OBI preserves its source; independent cold reload
+must re-supply external resources at the same identities. Untyped fragments also need the
+client's explicit `ResourceLayout` interpretation roots. That is a supplied-resource
+admission choice in this implementation, not a required mechanism of the kinds. The OBI
+does not embed the whole resource graph. A server a referenced resource declares is live
+input, as [servers](#servers) describes.
 
 ### Binding data
 
 A binding's data names an exact Paths key and a lowercase Path Item method key, and may
-add the request media, a member map and response keys:
+add the request media, member maps and response keys:
 
 ```json
 {
@@ -123,6 +133,7 @@ add the request media, a member map and response keys:
   "method": "put",
   "media": "application/merge-patch+json",
   "input": {"path": {"parcelId": "id"}, "body": "changes"},
+  "output": {"body": "parcel", "header": {"ETag": "etag"}},
   "failure": ["404"]
 }
 ```
@@ -131,21 +142,23 @@ add the request media, a member map and response keys:
 | --- | --- | --- |
 | `path` | A string starting with `/` | An exact key of the entry document's Paths Object |
 | `method` | `get`, `put`, `post`, `delete`, `options`, `head`, `patch` or `trace` | The Path Item field holding the target |
-| `media` | A string | The request content's media type, when the declarations do not decide it ([request media](#request-media)) |
+| `media` | A concrete media type, with no `*`, CR, LF or `boundary` parameter | The request content's media type, when the declarations do not decide it ([request media](#request-media)) |
 | `input` | A member map, or a JSONata string | How the operation's input becomes the native request ([the native request](#the-native-request)) |
-| `output` | A JSONata string | A final 2xx's content to the output value |
-| `failure` | Response keys, or a JSONata string | Which final non-2xx responses become output values ([outcomes](#outcomes)) |
+| `output` | A member map, or a JSONata string | How a final 2xx becomes the output value ([outcomes](#outcomes)) |
+| `failure` | Distinct response keys for 3xx, 4xx or 5xx (`"404"`, `"4XX"`), or a JSONata string | Which final non-2xx responses become output values ([outcomes](#outcomes)) |
 
 The data is closed: any other member makes it not valid under the kind, so a misspelled
 `faliure` refuses rather than being ignored. Members whose names begin with `x-` carry no
-meaning. Mounted paths identify callable operations. Component pointers, `operationId`,
-and generated operation keys do not; [pull](#pull-and-scope) states how keys are
-generated.
+meaning. An `output` member map holds only `body` and `header`; its field names are tokens,
+none repeated ignoring case, and no output member is named twice. A `failure` key for a
+1xx or 2xx status, or one listed twice, is not valid. Mounted paths identify callable
+operations. Component pointers, `operationId`, and generated operation keys do not;
+[pull](#pull-and-scope) states how keys are generated.
 
-The JSONata forms, a string `input`, `output` and a string `failure`, need an evaluator.
-None is adopted, so a binding carrying any of them is refused before any request. A call
-refuses binding data that is not valid under the kind, or that carries an expression,
-before it reads its input or prepares the source.
+The JSONata forms, a string `input`, `output` and `failure`, need an evaluator. None is
+adopted, so a binding carrying any of them is refused before any request. A call refuses
+binding data that is not valid under the kind, or that carries an expression, before it
+reads its input or prepares the source.
 
 ### The native request
 
@@ -187,8 +200,10 @@ What the request carries:
 - `path` and `query` name declared parameters. An undeclared name or a parameter in
   another location refuses before any request.
 - No schema of the description is evaluated: a value is neither validated against its
-  parameter's declared type nor coerced, and a `default` supplies nothing. The value's
-  own JSON type decides how it is written. A string is its characters and a boolean is
+  parameter's declared type nor coerced, and a `default` supplies nothing, so a
+  parameter's schema, typed or not, in any dialect, never decides whether a call can be
+  made; it only decides what a pull can describe. The value's own JSON type decides how it
+  is written. A string is its characters and a boolean is
   `true` or `false`. A number is written as the plain decimal numeral of its exact value:
   an optional `-`, digits, and a fraction only when the value is not an integer, with no
   trailing zeros and no exponent. `1e2` and `100.0` are written `100`, `1.50` is `1.5`,
@@ -198,17 +213,24 @@ What the request carries:
   still carries its JSON text exactly. An operation's declared input contract, such as
   one a pull proposes, is checked by the operation invoker, not here.
 - A path value that would be an empty segment cannot be sent: an empty segment names
-  another resource.
+  another resource. Nor can a templated path whose expansion, as the URL Standard
+  serializes it, equals a concrete Paths key, since a request matches a concrete key
+  first: with `/pets/{id}` and `/pets/mine` declared, `{"path": {"id": "mine"}}` refuses.
 - `header` and `cookie` parameters are outside the supported profile, so no operation
   here declares one: a non-empty `header` or `cookie` member names nothing declared and
   refuses. An empty object contributes nothing.
 - An absent `body` sends no content; `"body": null` sends JSON null. A `body` on an
   operation that declares no request body refuses.
-- A null parameter value, an array or object parameter value, and a duplicate member name
+- `null`, `[]` and `{}` are undefined values (RFC 6570 section 2.3) and contribute
+  nothing: an optional query parameter so supplied sends no pair, and a required one,
+  every path parameter included, refuses. The empty string is not undefined: it sends
+  `name=` in the query.
+- Any other array or object parameter value, a parameter with `content`, a `style`
+  other than the location's default, or `allowReserved`, and a duplicate member name
   anywhere in the value refuse. The kinds allow these refusals.
 - Any other member refuses, including the earlier `parameters` wrapper.
-- A required parameter or a required request body that is absent refuses, before any
-  challenge: no context could make that request sendable.
+- A required parameter that is absent or undefined, or a required request body that is
+  absent, refuses before any challenge: no context could make that request sendable.
 
 One invocation makes one request, from its first input value, or from no value when
 input closes first. No value is the native request with nothing in it: no parameters and
@@ -217,15 +239,20 @@ required. Nothing is dispatched until input closes; a second value refuses befor
 
 ### Servers
 
-The effective servers are the operation's, else the Path Item's, else the document's.
-None, or an empty list, means one server at `/`. One effective server is used.
+The effective servers are the operation's, else the Path Item's, else the document's. An
+Operation or Path Item `servers` that is absent or empty defers to the next level; only
+the document's, absent or empty, means one server at `/`, against the entry document's
+`location`. The client elects the first list present and resolves an implied `/` against
+the document declaring the empty list, so a target whose empty Operation or Path Item list
+hides a later list, or is declared in another document, refuses before any request until
+the client takes an explicit base URL (`server-deferral-unimplemented`). One effective
+server is used.
 
 - A relative server URL resolves against the `location` of the document that declares
   it, including one that a supplied variable value makes relative when the default is
-  absolute. The implied `/` resolves against the `location` of the document that declares the
-  empty list, or against the source's `location` when no list is declared. A relative server with
-  no `location` cannot be used, and no challenge is offered for it: the only choice that
-  could satisfy it is a `baseUrl`, which this implementation refuses.
+  absolute. A relative server with no `location`, or one resolving to a URL that is not
+  `http` or `https`, cannot be used, and no challenge is offered for it: the only choice
+  that could satisfy it is a `baseUrl`, which this implementation refuses.
 - A variable takes the value supplied for it, else its `default`. A supplied value
   outside a declared `enum`, a non-string value, or a name the chosen server does not
   declare refuses before any request. A declared variable the URL does not use changes
@@ -243,31 +270,52 @@ The context's `server` is an object with optional members:
 ```
 
 - `url` names a declared server by its URL exactly as written. It is needed only when
-  there are several effective servers; when given, it must name one.
+  there are several effective servers, or for a server from a referenced resource on
+  another origin. A `url` naming no effective server, which the current document may no
+  longer declare, is asked for again with the declared URLs.
 - `variables` is an object of string values keyed by variable name. It applies with one
   server too.
 - `baseUrl`, an absolute `http` or `https` base URL of the caller's own, exclusive of the
   other two, is defined by the kinds but refused before any request here: the client
   has no API for it yet.
 
-A choice selects a declared destination; it is not an arbitrary override. A malformed or
-undeclared choice refuses before effects, and only an absent choice raises the server
-challenge. Several declarations of one URL count once when their variables are the same
-JSON value, however their members are ordered, spaced or escaped; with different
-variables, a URL cannot tell them apart, so that URL is not usable. Refused
-or unusable here, before any request: a server URL with a query or fragment, one that
-does not reach an `http` or `https` origin, one the URL Standard's parser rejects, a
-template variable without a declaration, a declaration without a string `default`, or an
-`enum` that is empty, holds a non-string or omits the default. An operation none of whose
-effective servers can be used is implementation-unsupported
-(`openbindings.openapi.server-profile-unimplemented`).
+A choice selects a declared destination; it is not an arbitrary override. A malformed
+choice refuses before effects. Several declarations of one URL count once when their
+variables are the same JSON value, however their members are ordered, spaced or escaped.
+With different variables, the URL elects a server only when the supplied variables make
+every declaration expand to the same URL; otherwise the challenge asks for that URL with
+the variables it uses that context has not supplied. Refused or unusable here, before any
+request: a server URL with a query or fragment, one that does not reach an `http` or
+`https` origin, one the URL Standard's parser rejects, a template variable without a
+declaration, a declaration without a string `default`, or an `enum` that is empty, holds
+a non-string or omits the default. An operation none of whose effective servers can be
+used is implementation-unsupported (`openbindings.openapi.server-profile-unimplemented`).
+
+The target sent is the URL Standard's serialization of the URL built: lowercase scheme
+and host, the default port dropped, IDNA A-labels, IPv4 and IPv6 in their one spelling.
+The client sends the server URL as written, so until it takes an explicit base URL a
+server URL the parser would rewrite, such as `HTTPS://API.Example.TEST/v1`,
+`https://api.example.test:443`, `http://127.1` or a U-label host, is not used
+(`server-profile-unimplemented`), and a template whose supplied value would be rewritten
+refuses at call time. No request goes to a target the kinds would not send. A Paths key
+holding a `.` or `..` segment, plain or percent-encoded, or a `\`, and two Paths keys with
+the same template hierarchy, such as `/pets/{petId}` and `/pets/{name}`, make their
+targets unusable (`path-dot-segment-unusable`, `path-template-ambiguous`).
+
+A server declared in a resource obtained by reference, such as a Path Item another
+document holds, is live input, whether the entry document is embedded or retrieved. It is
+the destination only when it is at the origin of the source's `location` as written, or
+when context names it: a `server.url` whose template begins with a literal scheme, with
+every variable of its scheme and authority supplied. Otherwise the call asks for that
+`server.url`, and those variables; a relative URL there, whose origin would come from the
+resource's own location, needs a base URL and refuses. Servers of the entry document
+apply as written.
 
 The destination origin is the origin of the server URL after election, variable
 substitution and relative resolution, written as its canonical origin: the ASCII
 serialization the URL Standard's parser gives (lowercase scheme and host, IDNA A-labels,
 a bracketed IPv6 address, and no port when it is the scheme's default). So
-`HTTPS://API.Example.TEST:443/v1` has the destination `https://api.example.test`, and
-`http://127.1` has `http://127.0.0.1`, as native and Fetch hosts read them.
+`https://api.example.test:8443/v1/` has the destination `https://api.example.test:8443`.
 
 Server URLs come from the document and are untrusted, so their analysis is linear in the
 declarations. Each distinct list is analyzed once per prepared source and shared by every
@@ -294,8 +342,12 @@ equivalent transport security carries it. The alternative used is:
    several are satisfied it asks which.
 
 All schemes of the chosen alternative apply together, and credentials of other
-alternatives are never sent. Equal alternatives count once. When no alternative is usable
-at the destination, the call cannot be sent and refuses.
+alternatives are never sent. Equal alternatives count once. A defect disables only the
+alternative that has it: an API key at a header name that is not a token, that cannot be
+sent, or that names a field the kinds own ([fields the kinds set](#fields-the-kinds-set)),
+or two credentials in one header. When no alternative is usable at the destination, the
+call cannot be sent and refuses; a target whose every alternative has a defect is not
+offered by a pull (`security-header-unusable`).
 [Authenticated calls](#authenticated-calls) describes the credentials themselves.
 
 ### Request media
@@ -310,13 +362,19 @@ before any request. So `[application/vnd.acme+json, */*]` sends
 and `[application/json, model/gltf+json]` need `media`.
 
 With `media`, a concrete media type, the applicable declared key is the most specific one
-matching it: the same type and subtype, else `type/*`, else `*/*`, and `Content-Type` is
-`media` as written. A `media` that is not a concrete media type, or that no declared key
-matches, makes the binding unusable, with or without a body. Types and subtypes compare
-ignoring ASCII case and parameters take no part, so two declared keys with one type and
-subtype, such as `application/json` and `Application/JSON`, or two `application/ld+json`
-keys with different `profile` parameters, make the request body unusable: no body is
-sent, with or without `media`.
+matching it (RFC 9110 section 12.5.1), and `Content-Type` is `media` as written. A key
+matches when its type and subtype equal `media`'s or are wildcards, and `media` carries
+each of the key's parameters with an equal value. `type/subtype` ranks before `type/*`,
+which ranks before `*/*`; within a rank, a key with more parameters is more specific, and
+two equally specific keys tie, so no body is sent. Types, subtypes, parameter names and a
+`charset` value compare ignoring ASCII case, other values exactly, and a quoted value
+equals the same unquoted one. So `"media": "application/ld+json; profile=\"p\""` applies
+the key with that profile, and a `media` carrying no profile matches neither of two keys
+that each carry one. A `media` that no declared key matches makes the binding unusable,
+with or without a body. Two declared keys equal under these comparisons, such as
+`application/json` and `Application/JSON`, and a key that does not parse, carries
+`boundary` or holds CR or LF, make the request body unusable: no body is sent, with or
+without `media`.
 
 Only JSON media are implemented: a body whose media is not `application/json` or a
 `+json` type refuses before any request. The client sends JSON only under an
@@ -333,16 +391,21 @@ such a body is sent when declared.
 
 ### Fields the kinds set
 
-- **`Accept`** lists the distinct media keys of the target's Response Objects, every
-  status and `default`, references resolved, in document order of first occurrence,
-  joined by `, ` without weights, and is omitted when none is declared. A response media
-  key that is not a media range makes the target unusable
-  (`openbindings.openapi.response-media-key-unusable`).
+- **`Accept`** lists the distinct media ranges of the target's Response Objects, every
+  status and `default`, references resolved, each in one spelling: lowercase type,
+  subtype and parameter names, a lowercase `charset` value, parameters in ascending order
+  of name, `; ` between, and a value quoted only when a token cannot hold it. Equal
+  spellings count once, and they go in ascending order of that spelling, joined by `, `
+  without weights, so declaration order never changes the field. It is omitted when none
+  is declared. A response media key that is not a media range, or that carries `q`, makes
+  the target unusable (`openbindings.openapi.response-media-key-unusable`).
 - **Header names an API key cannot use:** connection-specific fields (`Connection`,
-  `Keep-Alive`, `Proxy-Connection`), `Host`, `Content-Length`, `Transfer-Encoding`, `TE`,
-  `Trailer`, `Upgrade`, `Expect`, `Cookie` and every name beginning `Proxy-`. An
-  alternative using one is unsupported here, which excludes its operation as a whole
-  (`openbindings.openapi.security-header-unusable`).
+  `Keep-Alive`, `Proxy-Connection`), `Host`, `Transfer-Encoding`, `TE`, `Trailer`,
+  `Upgrade`, `Expect`, `Cookie` and every name beginning `Proxy-`; the fields the kinds
+  own, `Accept`, `Accept-Encoding`, `Content-Type`, `Content-Encoding` and
+  `Content-Length`; and `Content-Language` and `Content-Location`, which a redirect that
+  changes the method removes with the content. An alternative using one is unusable, and
+  other alternatives stay usable.
 - **Cookies:** no cookie parameter or cookie API key is supported, so the adapter adds no
   `Cookie` field, and a `Set-Cookie` never affects a later request. A host keeps no cookie
   jar.
@@ -356,30 +419,47 @@ a response is read. A final response counts only with complete evidence: the req
 dispatched with no execution error and no cancellation, the body is complete, and header
 delivery is `HeaderDelivery::Complete` with no header omitted. Without it, truncation, a
 transport failure or abandonment is an exchange failure: `ERR_EXECUTION_FAILED` with no
-value. A successful response emits at most one value.
+value. A request the host reports it never dispatched, through `Outcome::not_dispatched`
+or the client's admission, was not sent: on the first request the call refuses with
+`ERR_REFUSED`, and after a redirect the exchange fails. A successful response emits at
+most one value.
 
 | Final response | Outcome |
 | --- | --- |
-| Any 2xx | Success with the value its content becomes, none without content |
-| A 401 to the first request, with no redirect followed, on a target with a usable alternative that needs credentials at the destination | `CONTEXT_REQUIRED`, asking for that origin's credentials |
+| Any 2xx | Success with the value its content becomes, none without content, or the object an `output` member map makes of it |
+| A 401 answering the invocation's only transmission, with no redirect followed and a host that resends nothing, on a target with a usable alternative that needs credentials at the destination | `CONTEXT_REQUIRED`, asking for that origin's credentials |
 | A 407 | `openbindings.openapi.status` |
 | Any other non-2xx that a `failure` key matches | Success with the value its content becomes, none without content |
 | Any other non-2xx | `openbindings.openapi.status` |
 
-- **`failure` keys** are response keys in OpenAPI Responses syntax, other than
-  `default`: a status code such as `"404"` or a class such as `"4XX"`. A final non-2xx
-  that matches one is an answer the binding accepts, and its content becomes the output
-  value as a 2xx's would. Only the content crosses: the status never reaches the caller.
-  Every other 401, after a redirect or on a target with no alternative needing
-  credentials, and every 403, is an ordinary non-2xx that `failure` may map. A 407 comes
-  from a proxy and is never mapped. A first-request 401 never reaches `failure`.
+- **An `output` member map** has the response view's shape, each value naming the output
+  member that holds it: `{"body": "parcel", "header": {"ETag": "etag"}}` turns a 200 into
+  `{"etag": "\"v3\"", "parcel": {...}}`. The output value is an object. The `body` member
+  holds the value the content becomes, and is omitted without content; `"*"` places the
+  members of an object value instead. Each `header` member holds that field's value in
+  the response view, and is omitted when the field is absent. The view keys fields by
+  lowercase name, joins repeated field lines with `, ` in the order received, and leaves
+  out `set-cookie`, `connection`, `keep-alive`, `transfer-encoding`, `te`, `trailer`,
+  `upgrade`, `content-length`, `content-encoding` and every field `Connection` nominates.
+  A value that is not an object under `"*"`, or a spread member sharing a header member's
+  name, completes with `openbindings.openapi.response`. The status is never available,
+  and nothing is evaluated. The map shapes only a 2xx.
+- **`failure` keys** are response keys in OpenAPI Responses syntax for a 3xx, 4xx or 5xx
+  status, other than `default`: a status code such as `"404"` or a class such as
+  `"4XX"`. A final non-2xx that matches one is an answer the binding accepts, and its
+  content becomes the output value as a 2xx's would, unshaped by an `output` map. Only
+  the content crosses: the status never reaches the caller. Every other 401, and every
+  403, is an ordinary non-2xx that `failure` may map. A 407 comes from a proxy and is
+  never mapped. A first-request 401 never reaches `failure`.
 - **The first-request 401** completes with a challenge for the destination's credentials,
   offering each usable alternative that needs them. It carries nothing from the response:
   no content, no `WWW-Authenticate` parameters, no realm, and no credential the request
   carried. A challenge after credentials were supplied means they were rejected, so an
-  application acquires new ones rather than sending the same again. With one request and
-  no redirect, that request is the whole operation, which RFC 9110 section 15.5.2 says has
-  not been applied.
+  application acquires new ones rather than sending the same again. With one
+  transmission and no redirect, that request is the whole operation, which RFC 9110
+  section 15.5.2 says has not been applied. The rule needs the host's `no_retries`
+  declaration, which the outcome records: after a host that manages its own resending,
+  which may have sent the request twice, a 401 is an ordinary non-2xx.
 - **The kind's codes.** `openbindings.openapi.status` is a final non-2xx that nothing
   maps, including a 3xx that is not followed, which [redirects](#redirects) describe.
   `openbindings.openapi.response` is a complete final response that cannot become a
@@ -422,9 +502,9 @@ How content becomes a value:
   `Provenance::Decoded`, or `Provenance::HostDelivered` from a Fetch host whose platform
   removes codings, are read as delivered. The adapter adds no `Accept-Encoding` header;
   [invocation details](#invocation-details) state the host's duty.
-- **Headers never become values.** Nothing from a response header reaches the emitted
-  value. Under the kinds a header reaches a value only through an `output` or `failure`
-  expression, and none is supported yet.
+- **Headers become values only through an `output` member map.** Nothing else from a
+  response header reaches the emitted value; the JSONata expression forms, which could
+  read one too, are refused.
 
 A text or Base64 value, and JSON parsing, stay within the SDK's default JSON limits
 (32 MiB); JSON is also bounded by the client's `body_bytes`, `depth` and `nodes` limits,
@@ -522,8 +602,9 @@ whole context object to supply on the next attempt, and nothing outside it shoul
 supplied. It requires the server fields this attempt applied, once, as a `const`: only
 the recognized, non-secret fields that decided the destination, a `url` that named the
 server and the variables its URL substitutes, so a supplied value for a variable the URL
-does not use never reappears. Then it asks for what the step needs: a `server.url`, or one
-security alternative. A security alternative requires its exact `security` set and every
+does not use never reappears. Then it asks for what the step needs: a `server.url`, with
+the variables it still needs where one URL is declared twice or names a live server, or
+one security alternative. A security alternative requires its exact `security` set and every
 credential it names under the destination's canonical origin, whether or not some were
 supplied already; the anonymous alternative requires `security: []` alone. Alternatives
 are titled `oneOf` branches, told apart by their sets, so an answer to one never satisfies
@@ -569,14 +650,25 @@ adapter guarantees.
 A `Transport` implementation must enforce the same restrictions in its HTTP client. It
 must not follow redirects itself: the adapter follows them by repeated `execute` calls,
 and a host that followed them would bypass the credential rules and the chain limit. So it
-disables automatic redirects, replay/retries, ambient authentication and cookie jars,
-preserves the prepared target and headers, and reports a redirect as the received 3xx
-with its complete header section. It must perform its own capability
-admission before dispatch, using `PreparedRequest::invoke` with honest
-`HostCapabilities` to run the client's strict checks before the HTTP callback.
-The adapter does not obtain or check that declaration, and declarations alone do
-not prove the underlying HTTP client's behavior. Hosts also own honest outcome
-evidence, cancellation and cleanup.
+disables automatic redirects, ambient authentication and cookie jars, preserves the
+prepared target and headers, and reports a redirect as the received 3xx with its complete
+header section. It must perform its own capability admission before dispatch, using
+`PreparedRequest::invoke` with honest `HostCapabilities` to run the client's strict checks
+before the HTTP callback. The adapter does not obtain or check that declaration, and
+declarations alone do not prove the underlying HTTP client's behavior. Hosts also own
+honest outcome evidence, cancellation and cleanup. A host that refuses a request before
+any I/O, by its destination policy for example, reports `Outcome::not_dispatched`, which
+refuses the call when it is the first request.
+
+The kinds let a request be sent again in two cases only: a request whose method is
+idempotent (RFC 9110 section 9.2.2) when no response to it was received, and any request
+the protocol shows was not processed (an HTTP/2 `REFUSED_STREAM`, or a stream above a
+`GOAWAY` frame's last stream identifier, RFC 9113 section 8.7). A host whose platform
+resends only in those cases may admit it with
+`PreparedRequest::invoke_with_replay` and `ReplayPolicy::AllowHostManaged`; any other host
+disables retries and declares `no_retries`. The adapter itself never sends a request
+again. A host-managed resend may have sent the request twice, so after one a 401 asks for
+nothing: the 401 rule needs the `no_retries` declaration the outcome records.
 
 Content codings are a host duty too. The adapter removes no coding and adds no
 `Accept-Encoding` header, since browser and Worker Fetch hosts forbid setting it and the
@@ -688,20 +780,32 @@ challenge describes.
 
 ### What waits on the client
 
-The kinds define two request rules this implementation cannot apply in full until the
-pinned client changes; neither leaves a request unrefused that the kinds would refuse.
+Some rules of the kinds cannot be applied in full until the pinned client changes. Where
+the adapter could send a request the kinds would not, it refuses instead, which the kinds
+allow; none of these leaves a request unrefused that the kinds would refuse.
 
-- **The request target's spelling.** The kinds make the target URL the URL Standard's
-  serialization of the URL built, so every host sends the same target. The client builds
-  the target from the server URL as written and refuses one its RFC 3986 parser rejects,
-  such as a non-ASCII host, which the URL Standard would serialize with IDNA A-labels. The
-  adapter computes the destination origin, and so the credentials, as the URL Standard
-  does, and native and Fetch hosts parse the target the same way, but a custom host that
-  sends the prepared target verbatim may send `HTTPS://API.Example.TEST:443/v1/x` where
-  the kinds mean `https://api.example.test/v1/x`.
-- **Query pair order.** The kinds put query pairs in the native request's member order,
-  for a member map its slot order, then query API keys. The client writes them in the
-  order the operation declares its parameters.
+- **An explicit base URL.** With a client call that replaces an operation's effective
+  servers with one absolute URL, the adapter would pass the URL Standard's serialization
+  of the server it elects. Until then it refuses: a server URL the parser would rewrite
+  (capital letters, a default port, `127.1`, a U-label host), an empty Operation or Path
+  Item `servers` list that hides a later list or is declared in another document, a
+  relative server with no `location` or one resolving to a URL that is not `http` or
+  `https`, and every context `server.baseUrl`. The corpus records eight vectors waiting on
+  it.
+- **`+json` media under any type.** The client sends JSON only under an `application/`
+  type, so a request body in a `+json` type under another top-level type, such as
+  `model/gltf+json`, refuses. Responses in such types are already read as JSON.
+- **Describing an operation without its servers.** Each operation's description builds
+  every inherited server description, which costs time and memory on a document with many
+  operations; the result is unchanged.
+- **Query pair order.** The client writes query pairs in the effective parameter order,
+  the Path Item's parameters with each overridden one in place and then the Operation's,
+  as the kinds do. Query API keys, which would follow in ascending order of scheme name,
+  are not supported here yet.
+- **A redirect's next target.** The client resolves `Location` as RFC 3986 does and sends
+  the result as resolved; the kinds send its URL Standard serialization. Native and Fetch
+  hosts parse the target that way, but a custom host sending the prepared target verbatim
+  could send a `Location` host in capitals as written.
 
 ## Description and source checking
 
@@ -713,8 +817,8 @@ document declares. The source data schema describes `document` (a JSON object wh
 `openapi` names the kind's minor version, or a string of JSON or YAML text) and
 `location` (an absolute URI with no fragment), at least one of them, as an `anyOf` of
 `required` clauses. The binding data schema describes `path`, a lowercase `method`,
-`media`, `input` as a member map or a JSONata string, `output` as a JSONata string and
-`failure` as response keys or a JSONata string. Both schemas are closed but for members
+`media`, `input` and `output` each as a member map or a JSONata string, and `failure` as
+distinct 3xx, 4xx or 5xx response keys or a JSONata string. Both schemas are closed but for members
 beginning `x-`, matching what the kinds admit. They describe the kinds, not this
 implementation: they accept forms it refuses as unimplemented, such as YAML text and the
 JSONata strings.
@@ -814,9 +918,11 @@ when the supplied resources establish every interaction and no webhook or callba
 declared; otherwise its limitation is `openbindings.openapi.inventory-incomplete`, with
 the resources that would establish more. Strict eligibility is not full schema fidelity.
 
-For 3.0, nullable scalar parameters and parameter Schema Reference Objects are
-currently implementation-unsupported. A 3.0 Reference Object's sibling `type` does
-not establish a parameter type. The client resolves protocol references for
+A pull describes only scalar parameter types it can read. A target whose parameter
+schema has no `type`, a compound type, another dialect, or, in 3.0, a `nullable` or a
+Schema Reference Object, is not offered, with that reason, though a call of a binding
+naming it is made, each value written by its own JSON type. A 3.0 Reference Object's
+sibling `type` does not establish a parameter type. The client resolves protocol references for
 parameters, request bodies, responses and supplied Path Items using the source
 edition. Body schemas remain unprojected: 3.0 `nullable` and 3.1 null unions do not
 become copied OBI schemas. JSON null bodies retain their distinct entity meaning.
@@ -825,8 +931,8 @@ For 3.1 parameter types, this implementation accepts the OAS 3.1 base dialect
 (`https://spec.openapis.org/oas/3.1/dialect/base` or its `2024-11-10` identifier)
 and JSON Schema 2020-12. The client's lexical schema context determines the dialect,
 including schema-level overrides of `jsonSchemaDialect`. Other dialects produce
-`parameter-schema-dialect-unimplemented`; their raw `type` cannot establish a caller
-contract here. This guard does not translate schemas or validate source-schema constraints.
+`parameter-schema-dialect-unimplemented` in a pull; their raw `type` cannot establish a
+caller contract here. This guard does not translate schemas or validate source-schema constraints.
 Regression tests cover the 3.0 and 3.1 rules for GET and DELETE request bodies that
 [request media](#request-media) states.
 
@@ -835,9 +941,9 @@ with variables and relative URLs, scalar path and query parameters, finite reque
 bodies in JSON media, finite responses in any media, and supplied references. Forms,
 security acquisition, streaming delivery, richer parameter locations, callbacks,
 webhook services, ambiguous Path Item merges, and literal non-ASCII path templates
-are not implemented. A Paths key with a literal `.` or `..` segment, such as `/a/../b`,
-is implementation-unsupported (`path-dot-segment-unusable`): the client refuses such a
-path on every call. HEAD, OPTIONS and TRACE operations remain outside this
+are not implemented. A Paths key with a `.` or `..` segment, plain or percent-encoded,
+such as `/a/../b`, or a `\`, makes its targets unusable (`path-dot-segment-unusable`).
+HEAD, OPTIONS and TRACE operations remain outside this
 implementation's invocation profile. Percent-encoded Unicode paths preserve their
 spelling; the client gap for literal Unicode is tracked separately. Response
 declarations, `default` included, never make an operation unsupported, whatever media
@@ -869,7 +975,10 @@ performs no implicit retry or credential acquisition.
 
 ## Verification
 
-Run `cargo test --locked --offline` for the full adapter suite, including native HTTP.
+Run `cargo test --locked --offline` for the full adapter suite, including native HTTP and
+the candidate's conformance corpus (`--test conformance`, which prints its counts). After
+copying a newer corpus, `CONFORMANCE_BLESS=1` rewrites `COVERAGE.txt` for review, keeping
+the notes on unchanged lines.
 The consumer verification entry point is `python3 tools/verify-openapi-json-path.py --wasm`
 from the repository root. Archive qualification additionally requires
 `--archives --sdk-source <cached-sdk-checkout>` at the pinned revision.
