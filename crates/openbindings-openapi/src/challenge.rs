@@ -116,11 +116,13 @@ impl<'u> Challenge<'u> {
 }
 
 /// A challenge asking for `server.url`, one of `urls`, with the `variables` already
-/// supplied, as JSON text, required again unchanged.
+/// supplied, as JSON text, required again unchanged, or else the variables `named`, each a
+/// string, required.
 pub(crate) fn server(
     message: &str,
     urls: &[&str],
     variables: Option<&str>,
+    named: &[&str],
     limit: usize,
 ) -> InvocationError {
     let built = (|| {
@@ -133,6 +135,18 @@ pub(crate) fn server(
         if let Some(variables) = variables {
             w.raw(",\"variables\":{\"const\":")?;
             w.raw(variables)?;
+            w.raw("}},\"required\":[\"url\",\"variables\"]}")?;
+        } else if !named.is_empty() {
+            w.raw(",\"variables\":{\"type\":\"object\",\"properties\":{")?;
+            for (i, name) in named.iter().enumerate() {
+                if i > 0 {
+                    w.raw(",")?;
+                }
+                w.string(name)?;
+                w.raw(":{\"type\":\"string\"}")?;
+            }
+            w.raw("},\"required\":")?;
+            w.list(named.iter().copied())?;
             w.raw("}},\"required\":[\"url\",\"variables\"]}")?;
         } else {
             w.raw("},\"required\":[\"url\"]}")?;
@@ -291,11 +305,20 @@ mod tests {
     fn server_challenges_are_bounded_and_carry_supplied_variables() {
         let urls = ["https://one.test", "https://two.test"];
         assert_eq!(
-            server("Choose.", &urls, None, 4096).code(),
+            server("Choose.", &urls, None, &[], 4096).code(),
             "CONTEXT_REQUIRED"
         );
-        assert_eq!(server("Choose.", &urls, None, 64).code(), "ERR_REFUSED");
-        let with = schema(server("Choose.", &urls, Some(r#"{"region":"eu"}"#), 4096));
+        assert_eq!(
+            server("Choose.", &urls, None, &[], 64).code(),
+            "ERR_REFUSED"
+        );
+        let with = schema(server(
+            "Choose.",
+            &urls,
+            Some(r#"{"region":"eu"}"#),
+            &[],
+            4096,
+        ));
         assert_eq!(
             with["properties"]["server"],
             json!({

@@ -37,6 +37,9 @@ pub(crate) struct Server {
     destination: Option<Destination>,
     /// Whether this implementation can send to this declaration at all.
     usable: bool,
+    /// Whether the declaration is in a resource obtained by reference, not the entry
+    /// document. Such a server is live input: see [`Server::admits_live`].
+    live: bool,
 }
 struct Variable {
     default: String,
@@ -79,6 +82,14 @@ impl Server {
         if let Some(destination) = &self.destination {
             return Ok(destination.clone());
         }
+        self.url(choice, target_bytes)
+            .as_deref()
+            .and_then(Destination::of)
+            .ok_or_else(InvocationError::refused)
+    }
+    /// The absolute server URL this choice elects, after substitution and resolution, or
+    /// `None` when it cannot be sent here.
+    pub fn url(&self, choice: &Choice<'_>, target_bytes: usize) -> Option<String> {
         let supplied = |name: &str| {
             choice
                 .variables
@@ -89,12 +100,56 @@ impl Server {
             &self.url,
             |name| supplied(name).or_else(|| self.variable(name).map(|v| v.default.as_str())),
             target_bytes,
+        )?;
+        resolved(&url, self.base.as_deref()).filter(|url| serialized(url))
+    }
+    /// Whether the live-input rule lets the first request go to `destination`. A server
+    /// declared in a resource obtained by reference is live input, as a retrieved document
+    /// is: it may be the destination only when that is the origin of the source's
+    /// `location` as written, or when context names it, by a `server.url` whose template
+    /// fixes an absolute origin by literal text and variables context supplies. A server in
+    /// the entry document applies as written.
+    pub fn admits_live(
+        &self,
+        choice: &Choice<'_>,
+        destination: &Destination,
+        location: Option<&str>,
+    ) -> bool {
+        if !self.live || location == Some(destination.canonical.as_str()) {
+            return true;
+        }
+        choice.url == Some(self.url.as_str())
+            && self.authority_variables().is_some_and(|names| {
+                names.iter().all(|name| {
+                    choice
+                        .variables
+                        .and_then(|v| v.get(name))
+                        .is_some_and(|v| v.as_str().is_some())
+                })
+            })
+    }
+    /// The variables in the scheme and authority of an absolute URL template, `None` when
+    /// the template does not begin with a literal scheme, so its origin would come from a
+    /// base rather than the caller.
+    pub fn authority_variables(&self) -> Option<Vec<&str>> {
+        let (scheme, rest) = self.url.split_once("://")?;
+        if scheme.is_empty()
+            || !scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+        {
+            return None;
+        }
+        let authority = rest.split('/').next().unwrap_or(rest);
+        Some(
+            pieces(authority)?
+                .into_iter()
+                .filter_map(|piece| match piece {
+                    Piece::Variable(name) => Some(name),
+                    Piece::Literal(_) => None,
+                })
+                .collect(),
         )
-        .ok_or_else(InvocationError::refused)?;
-        resolved(&url, self.base.as_deref())
-            .as_deref()
-            .and_then(Destination::of)
-            .ok_or_else(InvocationError::refused)
     }
     /// Whether a choice's `variables` could apply to this server: it declares each of them
     /// with a value its `enum` allows.
@@ -240,6 +295,9 @@ impl Lists {
             }
         }
         drop((first, parsed));
+        // A list declared outside the entry document came from a resource obtained by
+        // reference, whose servers are live input.
+        let live = declaring.source_context().id != document.root().source_context().id;
         // Only a relative URL or a template needs the base, looked up once for the list.
         let mut base: Option<Option<Arc<str>>> = None;
         let mut lookup = || {
@@ -262,6 +320,7 @@ impl Lists {
                 control,
             )?;
             server.usable &= consistent;
+            server.live = live;
             charge(budget, server.retained_bytes())?;
             servers.push(server);
         }
@@ -329,6 +388,7 @@ fn declare(
         base: None,
         destination: None,
         usable: false,
+        live: false,
     };
     let Some(mut declared) = declared_variables(variables, control)? else {
         return Ok(server);
@@ -343,12 +403,15 @@ fn declare(
     // against the declaring document's location.
     let relative = fluent_uri::UriRef::parse(resolved.as_ref()).is_ok_and(|u| u.scheme().is_none());
     let base = if relative || templated { base() } else { None };
-    let Some(destination) = self::resolved(&resolved, base.as_deref())
-        .as_deref()
-        .and_then(Destination::of)
+    let Some((url, destination)) = self::resolved(&resolved, base.as_deref())
+        .and_then(|url| Destination::of(&url).map(|d| (url, d)))
     else {
         return Ok(server);
     };
+    // A URL without variables is checked once here; a template, once its values are known.
+    if !templated && !serialized(&url) {
+        return Ok(server);
+    }
     server.base = base;
     server.usable = true;
     if !templated {
@@ -501,6 +564,14 @@ fn substitute<'a>(
 ) -> Option<String> {
     join(&pieces(template)?, value, target_bytes).ok()
 }
+/// Whether a resolved server URL is already the URL Standard's serialization of itself,
+/// less one trailing `/`. The kinds send the serialization, lowercase host, default port
+/// dropped and IDNA A-labels; the client sends the URL as written, so a URL the parser would
+/// change cannot be sent here until the client takes an explicit base URL.
+fn serialized(url: &str) -> bool {
+    let with_slash = format!("{}/", url.strip_suffix('/').unwrap_or(url));
+    url::Url::parse(&with_slash).is_ok_and(|parsed| parsed.as_str() == with_slash)
+}
 /// A server URL as an absolute URL, resolving a relative URL against its base. A URL with
 /// a query or fragment has none.
 fn resolved(url: &str, base: Option<&str>) -> Option<String> {
@@ -577,9 +648,10 @@ fn object<'t>(members: impl Iterator<Item = (&'t str, &'t str)>) -> String {
 pub(crate) enum Chosen<'s, 'c> {
     /// One effective server, with the caller's values for it.
     Server(&'s Server, Choice<'c>),
-    /// Several servers are effective and `server.url` names none: the caller chooses among
-    /// these declared URLs, each of which admits the variables already supplied, which are
-    /// asked for again (as JSON text) when some offered URL substitutes them.
+    /// Several servers are effective and `server.url` names none, or it names no effective
+    /// server: the caller chooses among these declared URLs, each of which admits the
+    /// variables already supplied, which are asked for again (as JSON text) when some
+    /// offered URL substitutes them.
     Ask(Vec<&'s str>, Option<String>),
 }
 /// Choose one effective server from the caller's checked `server`. A `url` naming no
@@ -592,10 +664,13 @@ pub(crate) fn choose<'s, 'c>(
     let refused = InvocationError::refused;
     let url = point.and_then(|p| p.get("url")).and_then(|u| u.as_str());
     let variables = point.and_then(|p| p.get("variables"));
-    let server = match url {
-        Some(url) => servers.iter().find(|s| s.url == url).ok_or_else(refused)?,
+    let named = url.map(|url| servers.iter().find(|s| s.url == url));
+    let server = match named {
+        Some(Some(server)) => server,
         None if servers.len() == 1 => &servers[0],
-        None => {
+        // Several servers and none named, or a `url` naming no effective server, which
+        // the current document may no longer declare: the caller chooses again.
+        _ => {
             // Only declarations that admit the variables already supplied are offered, and
             // those variables are asked for again, so an answer keeps them.
             let offered: Vec<&Server> = servers

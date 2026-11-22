@@ -658,28 +658,22 @@ async fn contexts_statuses_and_finite_boundaries_hold_for_each_kind() {
             "not json",
             BodyState::Complete,
         ));
-        for (context, code) in [
-            (json("{}"), "CONTEXT_REQUIRED"),
-            (
-                json(
-                    &serde_json_compat::json!({"server":{"url":"https://unlisted.example.invalid"}})
-                        .to_string(),
-                ),
-                "ERR_REFUSED",
+        // No choice, and a `url` naming no declared server, both ask for the server.
+        for context in [
+            json("{}"),
+            json(
+                &serde_json_compat::json!({"server":{"url":"https://unlisted.example.invalid"}})
+                    .to_string(),
             ),
         ] {
             let error = invoke(&provider, &src, "/ping", "get", &["{}"], Some(&context))
                 .await
                 .unwrap_err();
-            assert_eq!(error.code(), code);
-            if code == "CONTEXT_REQUIRED" {
-                let challenge = error.data().unwrap().text();
-                assert!(challenge.contains("\"server\""));
-                assert!(!challenge.contains(kind));
-            } else {
-                assert!(error.context_required().is_none());
-                assert!(error.data().is_none());
-            }
+            assert_eq!(error.code(), "CONTEXT_REQUIRED");
+            let challenge = error.data().unwrap().text();
+            assert!(challenge.contains("\"server\""));
+            assert!(!challenge.contains(kind));
+            assert!(!challenge.contains("unlisted"));
             assert_eq!(count.get(), 0);
         }
         let context = json(

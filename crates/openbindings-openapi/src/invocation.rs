@@ -384,7 +384,8 @@ impl<T: Slot> InvocationSupport for OpenApi<T> {
         T::INVOKES && Kind::from_label(kind).is_some()
     }
 }
-const SERVER: &str = "The operation has several servers; choose the one to send the request to.";
+const SERVER: &str = "Choose the operation server to send the request to.";
+const LIVE: &str = "The operation's server comes from a referenced resource on another origin; name it to send the request there.";
 
 /// What can be refused before any input is read or the source is prepared: an unknown
 /// kind, retired labels included, and binding data that is not valid under the kind or
@@ -469,6 +470,7 @@ fn prepare_request<T>(
                 SERVER,
                 &urls,
                 variables.as_deref(),
+                &[],
                 options.result_bytes,
             ));
         }
@@ -476,6 +478,25 @@ fn prepare_request<T>(
     // The destination keys the credentials: the origin of the server URL after election,
     // variable substitution and relative resolution.
     let destination = server.destination(&choice, options.limits.target_bytes)?;
+    // A server from a referenced resource goes only to the origin of `location` as written
+    // unless context names it; otherwise context must, and an origin that comes from a
+    // base rather than the caller needs a base URL, which this implementation refuses.
+    let location = p
+        .data
+        .get("location")
+        .and_then(|l| l.as_str())
+        .and_then(|l| url::Url::parse(l).ok())
+        .map(|l| l.origin().ascii_serialization());
+    if !server.admits_live(&choice, &destination, location.as_deref()) {
+        let names = server.authority_variables().ok_or_else(refused)?;
+        return Err(challenge::server(
+            LIVE,
+            &[server.url.as_str()],
+            None,
+            &names,
+            options.result_bytes,
+        ));
+    }
     let applied = choice.applied(server);
     input = server::apply(server, &choice, input);
     if let Some((media, body)) = body {
@@ -498,6 +519,30 @@ fn prepare_request<T>(
     let prepared = dynamic_openapi_client::advanced::prepare(input)
         .0
         .map_err(|_| refused())?;
+    // The target URL is the URL Standard's serialization of the URL built, so every host
+    // sends the same target. The client sends the server URL as written, so a target the
+    // parser would change cannot be sent here: it waits on the client's explicit base URL,
+    // which would carry the serialized server URL.
+    if url::Url::parse(prepared.target()).map_or(true, |url| url.as_str() != prepared.target()) {
+        return Err(refused());
+    }
+    // A request matches a concrete Paths key before a templated one, so a templated target
+    // whose path expands to a concrete key cannot be sent: the server would read it as
+    // the other operation.
+    if data.path.contains('{') {
+        let base = server
+            .url(&choice, options.limits.target_bytes)
+            .ok_or_else(refused)?;
+        let base = base.strip_suffix('/').unwrap_or(&base);
+        let path = prepared
+            .target()
+            .strip_prefix(base)
+            .map(|rest| rest.split_once('?').map_or(rest, |(path, _)| path))
+            .ok_or_else(refused)?;
+        if p.concrete.contains(&analysis::uppercase_escapes(path)) {
+            return Err(refused());
+        }
+    }
     let reauthentication =
         security::reauthenticates(profile, &destination).then(|| Reauthentication {
             prepared: p.clone(),

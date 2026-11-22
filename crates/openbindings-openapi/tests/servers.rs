@@ -121,7 +121,7 @@ async fn no_servers_mean_one_server_at_the_location_root() {
 }
 
 #[tokio::test]
-async fn an_implied_root_resolves_against_the_document_declaring_the_empty_list() {
+async fn an_empty_list_defers_and_the_implied_root_is_the_entry_documents() {
     use dynamic_openapi_client::{graph::ReferenceKind, inspect::Edition};
     use openbindings_openapi::{Options, ResourceInput, ResourceLayout};
     const PIECES: &str = "https://pieces.example.test/shared/routes.json";
@@ -183,10 +183,13 @@ async fn an_implied_root_resolves_against_the_document_declaring_the_empty_list(
                     ("/own", true),
                     ("/inherits", false),
                 ] {
-                    // `/` resolves against the location of the document declaring the empty
-                    // list, or the entry document's when none is declared.
+                    // An empty list defers to the next level, and only the entry document
+                    // gives the default `/`, against its own location. The client resolves
+                    // an implied `/` against the document declaring the empty list, so an
+                    // empty list declared in another document waits on the client's
+                    // explicit base URL and is refused before any request.
                     let origin = if declared_elsewhere {
-                        Some("https://pieces.example.test")
+                        None
                     } else {
                         location.map(|_| "https://descriptions.example.test")
                     };
@@ -523,9 +526,6 @@ async fn several_servers_are_chosen_by_url_at_the_server_point() {
         }
         for choice in [
             json!("https://a.example.test/v1"),
-            json!({"url": "https://a.example.test/v1/"}),
-            json!({"url": "HTTPS://A.EXAMPLE.TEST/v1"}),
-            json!({"url": "https://c.example.test"}),
             json!({"url": null}),
             json!({"url": "https://a.example.test/v1", "variables": {"x": "y"}}),
             json!({"url": "https://a.example.test/v1", "other": 1}),
@@ -537,6 +537,22 @@ async fn several_servers_are_chosen_by_url_at_the_server_point() {
                     .code(),
                 "ERR_REFUSED",
                 "{version} {choice}"
+            );
+        }
+        // A `url` naming no effective server, as written, is asked for again among the
+        // declared ones: the document may no longer declare the server it named.
+        for url in [
+            "https://a.example.test/v1/",
+            "HTTPS://A.EXAMPLE.TEST/v1",
+            "https://c.example.test",
+        ] {
+            let error = targets(&src, "/ping", "get", Some(&served(json!({"url": url}))))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                sdk::server_choices(&challenge(&error)),
+                ["https://a.example.test/v1", "https://b.example.test"],
+                "{version} {url}"
             );
         }
         // Identical declarations are one server, so no choice is needed.
@@ -737,19 +753,15 @@ async fn a_relative_value_for_an_absolute_default_resolves_against_the_location(
 }
 
 #[tokio::test]
-async fn credentials_are_keyed_by_the_destinations_canonical_origin_however_it_is_written() {
+async fn credentials_are_keyed_by_the_destinations_canonical_origin() {
     for (kind, version) in KINDS {
         for (url, origin) in [
-            (
-                "HTTPS://API.Example.TEST:443/v1",
-                "https://api.example.test",
-            ),
             (
                 "https://api.example.test:8443/v1/",
                 "https://api.example.test:8443",
             ),
-            ("http://127.0.0.1:80/v1", "http://127.0.0.1"),
-            ("http://[0:0:0:0:0:0:0:1]:8080", "http://[::1]:8080"),
+            ("http://127.0.0.1/v1", "http://127.0.0.1"),
+            ("http://[::1]:8080", "http://[::1]:8080"),
         ] {
             let mut document = ping(version, Some(json!([{"url": url}])));
             document["components"] =
@@ -776,5 +788,162 @@ async fn credentials_are_keyed_by_the_destinations_canonical_origin_however_it_i
                 "{version} {url}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn a_server_url_the_url_standard_would_rewrite_waits_on_the_client() {
+    // The kinds send the URL Standard's serialization of the server URL: lowercase scheme
+    // and host, the default port dropped, IPv4 and IPv6 in their one spelling. The client
+    // sends the URL as written, so until it takes an explicit base URL such a server is
+    // not used, and no request is sent to a target the kinds would not send.
+    for (kind, version) in KINDS {
+        for url in [
+            "HTTPS://API.Example.TEST/v1",
+            "https://api.example.test:443/v1",
+            "http://127.0.0.1:80/v1",
+            "http://127.1/v1",
+            "http://[0:0:0:0:0:0:0:1]:8080",
+        ] {
+            let src = source(kind, &ping(version, Some(json!([{"url": url}]))), None);
+            assert_eq!(
+                targets(&src, "/ping", "get", None)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED",
+                "{version} {url}"
+            );
+            unsupported(&src, "server-profile-unimplemented").await;
+        }
+        // A template whose chosen value the parser would rewrite is refused at call time.
+        let document = ping(
+            version,
+            Some(
+                json!([{"url": "https://{host}.example.test", "variables": {"host": {"default": "api"}}}]),
+            ),
+        );
+        let src = source(kind, &document, None);
+        assert!(targets(&src, "/ping", "get", None).await.is_ok());
+        let context = served(json!({"variables": {"host": "API"}}));
+        assert_eq!(
+            targets(&src, "/ping", "get", Some(&context))
+                .await
+                .unwrap_err()
+                .code(),
+            "ERR_REFUSED",
+            "{version}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_server_from_a_referenced_resource_is_live_input() {
+    use dynamic_openapi_client::{graph::ReferenceKind, inspect::Edition};
+    use openbindings_openapi::{Options, ResourceInput, ResourceLayout};
+    const PIECES: &str = "https://pieces.example.test/shared/routes.json";
+    let get = || json!({"get": {"responses": empty()}});
+    for (kind, version) in KINDS {
+        let edition = if version.starts_with("3.0") {
+            Edition::OpenApi30
+        } else {
+            Edition::OpenApi31
+        };
+        let item = |servers: Value| {
+            let mut item = get();
+            item["servers"] = servers;
+            item
+        };
+        // Path Items in another document, each declaring its own servers.
+        let pieces = json!({
+            "Other": item(json!([{"url": "https://other.example.test/v1"}])),
+            "Home": item(json!([{"url": "https://descriptions.example.test/v2"}])),
+            "Relative": item(json!([{"url": "/v3"}])),
+            "Tenant": item(json!([{
+                "url": "https://{tenant}.example.test",
+                "variables": {"tenant": {"default": "acme"}}
+            }]))
+        });
+        let mut layout = ResourceLayout::new();
+        for name in ["/Other", "/Home", "/Relative", "/Tenant"] {
+            layout = layout.protocol(name, ReferenceKind::PathItem, edition);
+        }
+        let mut options = Options::default();
+        options.resources = vec![
+            ResourceInput::at(PIECES, pieces.to_string().into_bytes())
+                .unwrap()
+                .layout(layout),
+        ];
+        let document = json!({
+            "openapi": version,
+            "info": {"title": "Live servers", "version": "1"},
+            "servers": [{"url": "https://descriptions.example.test"}],
+            "paths": {
+                "/other": {"$ref": format!("{PIECES}#/Other")},
+                "/home": {"$ref": format!("{PIECES}#/Home")},
+                "/relative": {"$ref": format!("{PIECES}#/Relative")},
+                "/tenant": {"$ref": format!("{PIECES}#/Tenant")}
+            }
+        });
+        let src = source(kind, &document, Some(LOCATION));
+        let attempt = |path: &'static str, context: Option<Value>| {
+            let (options, src) = (options.clone(), &src);
+            async move {
+                let seen = Seen::default();
+                let provider = OpenApi::new(options)
+                    .unwrap()
+                    .with_transport(host(seen.clone()));
+                let result = call(&provider, src, path, "get", &["{}"], context.as_ref()).await;
+                let seen = seen.borrow();
+                result.map(|()| seen[0].target.clone())
+            }
+        };
+        // At the origin of `location` as written, the referenced server applies.
+        assert_eq!(
+            attempt("/home", None).await.unwrap(),
+            "https://descriptions.example.test/v2/home",
+            "{version}"
+        );
+        // Elsewhere, context must name it, and then it is the destination.
+        let error = attempt("/other", None).await.unwrap_err();
+        assert_eq!(
+            sdk::server_choices(&challenge(&error)),
+            ["https://other.example.test/v1"],
+            "{version}"
+        );
+        let named = served(json!({"url": "https://other.example.test/v1"}));
+        assert_eq!(
+            attempt("/other", Some(named)).await.unwrap(),
+            "https://other.example.test/v1/other",
+            "{version}"
+        );
+        // An origin written by a variable is named only with the variable supplied.
+        let error = attempt(
+            "/tenant",
+            Some(served(json!({"url": "https://{tenant}.example.test"}))),
+        )
+        .await
+        .unwrap_err();
+        let schema = &challenge(&error)["schema"]["properties"]["server"];
+        assert_eq!(
+            schema["properties"]["variables"]["required"],
+            json!(["tenant"]),
+            "{version}"
+        );
+        let named = served(
+            json!({"url": "https://{tenant}.example.test", "variables": {"tenant": "beta"}}),
+        );
+        assert_eq!(
+            attempt("/tenant", Some(named)).await.unwrap(),
+            "https://beta.example.test/tenant",
+            "{version}"
+        );
+        // An origin that comes from the resource's own location, not the caller, needs a
+        // base URL of the caller's own, which this implementation does not take yet.
+        assert_eq!(
+            attempt("/relative", None).await.unwrap_err().code(),
+            "ERR_REFUSED",
+            "{version}"
+        );
     }
 }

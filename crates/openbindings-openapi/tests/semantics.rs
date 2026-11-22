@@ -356,9 +356,10 @@ async fn destination_context_is_membership_and_new_attempt() {
             serde_json_compat::json!({"server": "https://beta.example.invalid/api"}),
             "ERR_REFUSED",
         ),
+        // A `url` naming no declared server is asked for again among the declared ones.
         (
             serde_json_compat::json!({"server": {"url": "https://evil.invalid"}}),
-            "ERR_REFUSED",
+            "CONTEXT_REQUIRED",
         ),
     ] {
         let (values, outcome) = sdk::operate(&invoker, health(&context), &["{}"]).await;

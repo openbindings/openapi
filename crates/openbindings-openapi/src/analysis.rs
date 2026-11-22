@@ -25,6 +25,10 @@ pub(crate) struct Prepared {
     index: Vec<usize>,
     pub exhaustive: bool,
     pub extra_interactions: bool,
+    /// The entry document's Paths keys that hold no template, which a request matches
+    /// before any templated key: a templated target whose path expands to one of them
+    /// cannot be sent. Kept with each percent-encoded triple's digits in uppercase.
+    pub concrete: BTreeSet<String>,
     /// Server declarations examined while preparing.
     #[cfg(test)]
     pub servers_examined: usize,
@@ -445,6 +449,24 @@ pub(crate) fn prepare(
             .ok_or_else(|| Error::new(ErrorKind::Limit, "result-limit"))?;
         unit.key = key;
     }
+    // Two Paths keys with the same template hierarchy are the same path to a server, so
+    // neither can be told apart from the other; their targets are unusable.
+    let mut hierarchies = BTreeMap::<String, usize>::new();
+    let mut concrete = BTreeSet::new();
+    let paths = root.get("paths");
+    for (key, _) in paths.iter().flat_map(|p| p.members().into_iter().flatten()) {
+        if key.contains('{') {
+            *hierarchies.entry(hierarchy(key)).or_default() += 1;
+        } else {
+            concrete.insert(uppercase_escapes(key));
+        }
+    }
+    for unit in &mut units {
+        let path = unit.operation.path();
+        if path.contains('{') && hierarchies.get(&hierarchy(path)).is_some_and(|n| *n > 1) {
+            unit.profile = Err("path-template-ambiguous");
+        }
+    }
     // Each target is enumerated once, so every path and method is in the index once.
     let mut index: Vec<usize> = (0..units.len()).collect();
     index.sort_unstable_by(|&a, &b| units[a].target().cmp(&units[b].target()));
@@ -456,6 +478,7 @@ pub(crate) fn prepare(
         index,
         exhaustive,
         extra_interactions,
+        concrete,
         #[cfg(test)]
         servers_examined: servers.examined,
         #[cfg(test)]
@@ -511,6 +534,50 @@ fn projected_type(
         return Err("parameter-shape-unimplemented");
     }
     Ok((scalar, constrained))
+}
+/// A Paths key's template hierarchy: the key with each template expression's name left
+/// out, so `/pets/{petId}` and `/pets/{name}` have the same one.
+fn hierarchy(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    let mut inside = false;
+    for c in key.chars() {
+        match c {
+            '{' => {
+                inside = true;
+                out.push('{');
+            }
+            '}' => {
+                inside = false;
+                out.push('}');
+            }
+            _ if inside => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+/// A path with each percent-encoded triple's hexadecimal digits in uppercase, so two
+/// spellings of one encoded octet compare equal.
+pub(crate) fn uppercase_escapes(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut out = String::with_capacity(path.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+            && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
+        {
+            out.push('%');
+            out.push(char::from(bytes[i + 1].to_ascii_uppercase()));
+            out.push(char::from(bytes[i + 2].to_ascii_uppercase()));
+            i += 3;
+        } else {
+            let c = path[i..].chars().next().unwrap_or_default();
+            out.push(c);
+            i += c.len_utf8();
+        }
+    }
+    out
 }
 /// Whether a parameter schema member restricts no value, so leaving it out of the native
 /// request projection loses no constraint: `type`, which is projected; the JSON Schema
@@ -595,13 +662,15 @@ fn profile(
     if !operation.path().is_ascii() {
         return Err("literal-unicode-path-unimplemented".into());
     }
-    // The client refuses a completed path holding a literal `.` or `..` segment. A segment
-    // that is exactly one in the Paths key stays one whatever is substituted, so every
-    // call would be refused; a segment formed by substitution is the client's to refuse.
-    if operation
-        .path()
-        .split('/')
-        .any(|segment| matches!(segment, "." | ".."))
+    // A Paths key holding a `.` or `..` segment, plain or percent-encoded, or a `\`, makes
+    // its targets unusable: the URL Standard's parser would remove the segment or read the
+    // backslash as a slash, so the target sent would not be the one the key names. A
+    // segment formed by substitution is checked on the target built.
+    if operation.path().contains('\\')
+        || operation.path().split('/').any(|segment| {
+            let decoded = segment.to_ascii_lowercase().replace("%2e", ".");
+            matches!(decoded.as_str(), "." | "..")
+        })
     {
         return Err("path-dot-segment-unusable".into());
     }
@@ -667,6 +736,28 @@ fn profile(
     // With every alternative unusable, no call of the target can be made.
     if !security.is_empty() && security.iter().all(|a| a.defective) {
         return Err("security-header-unusable".into());
+    }
+    // An Operation or Path Item `servers` that is empty defers to the next level, and only
+    // the entry document's gives the default `/`, against that document's base. The client
+    // elects the first list present and resolves an implied `/` against the document that
+    // declares the empty list, so a target whose empty list hides a later one, or is
+    // declared in another document, waits on the client's explicit base URL.
+    let empty = |list: &Value| list.elements().map(|mut e| e.next().is_none());
+    let root = document.root();
+    let levels = [
+        operation.value().get("servers"),
+        path_item.and_then(|chain| chain.iter().find_map(|item| item.get("servers"))),
+    ];
+    if let Some(first) = levels.iter().flatten().next()
+        && empty(first) == Some(true)
+        && (first.source_context().id != root.source_context().id
+            || levels
+                .iter()
+                .flatten()
+                .chain(root.get("servers").as_ref())
+                .any(|later| empty(later) == Some(false)))
+    {
+        return Err("server-deferral-unimplemented".into());
     }
     let servers = servers
         .effective(

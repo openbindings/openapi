@@ -290,8 +290,6 @@ async fn server_choices_refuse_invalid_values_and_challenge_only_when_absent() {
                 // A URL alone is not a `server`, which is an object.
                 json!(servers[0]),
                 json!({"url": 17}),
-                json!({"url": ""}),
-                json!({"url": "https://undeclared.example.test"}),
                 json!({"url": servers[0], "extra": true}),
                 json!({"url": servers[0], "variables": []}),
                 json!({"url": servers[0], "variables": {"undeclared": "x"}}),
@@ -308,6 +306,16 @@ async fn server_choices_refuse_invalid_values_and_challenge_only_when_absent() {
                     0,
                     "invalid choices must precede transport entry"
                 );
+            }
+            // A `url` naming no declared server is asked for again among the declared ones.
+            for url in ["", "https://undeclared.example.test"] {
+                let context = value(&json!({"server": {"url": url}}).to_string());
+                let error = call(&provider, &source, "{}", Some(&context))
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code(), "CONTEXT_REQUIRED");
+                assert!(!error.data().unwrap().text().contains("undeclared"));
+                assert_eq!(calls.get(), 0);
             }
             let empty_context = value("{}");
             for context in [None, Some(&empty_context)] {
