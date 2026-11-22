@@ -199,16 +199,18 @@ fn text<'a>(media: &MediaType<'_>, content: &'a [u8]) -> Option<&'a str> {
 /// Invalid JSON, including an escape denoting an unpaired surrogate, is `None`.
 fn json(content: &[u8], limits: &Limits) -> Option<JsonValue> {
     let content = content.strip_prefix(BYTE_ORDER_MARK).unwrap_or(content);
+    let values = limits.nodes;
     let sdk = JsonLimits::default();
-    // The client's response bounds, within the SDK's own: a member name and its value
-    // count as up to two parsed nodes where the client counts one value.
+    // The client's response bounds, within the SDK's own. The SDK also counts each member
+    // name as a parsed node, so the parse allows two nodes per value; the client's count
+    // of values is enforced on its own below.
     let limits = JsonLimits {
         max_bytes: limits.body_bytes.min(sdk.max_bytes),
         max_depth: limits.depth.min(sdk.max_depth),
         max_nodes: limits.nodes.saturating_mul(2).min(sdk.max_nodes),
     };
     let value = JsonValue::parse_with_limits(content, limits).ok()?;
-    if unpaired_surrogate_escape(content) {
+    if !within_values(value.view(), values) || unpaired_surrogate_escape(content) {
         return None;
     }
     if value.has_duplicate_names() {
@@ -216,6 +218,33 @@ fn json(content: &[u8], limits: &Limits) -> Option<JsonValue> {
     } else {
         Some(value)
     }
+}
+
+/// Whether `value` holds at most `maximum` JSON values, counting every element and member
+/// value at every depth but no member name. Containers are visited with one iterator per
+/// open level, so the work is bounded by the parse and the memory by its depth.
+fn within_values(value: JsonRef<'_>, maximum: usize) -> bool {
+    fn children<'a>(value: JsonRef<'a>) -> Option<Box<dyn Iterator<Item = JsonRef<'a>> + 'a>> {
+        match value.kind() {
+            JsonKind::Array => Some(Box::new(value.elements()?)),
+            JsonKind::Object => Some(Box::new(value.members()?.map(|m| m.value))),
+            _ => None,
+        }
+    }
+    let mut count = 1usize;
+    let mut open: Vec<_> = children(value).into_iter().collect();
+    while let Some(level) = open.last_mut() {
+        let Some(child) = level.next() else {
+            open.pop();
+            continue;
+        };
+        count += 1;
+        if count > maximum {
+            return false;
+        }
+        open.extend(children(child));
+    }
+    count <= maximum
 }
 
 /// Whether valid JSON text holds a `\u` escape denoting an unpaired UTF-16 surrogate: a
@@ -542,6 +571,32 @@ mod tests {
                 expected.map_err(|()| "ERR_EXECUTION_FAILED"),
                 "head={head} body={body} coding={coding:?}"
             );
+        }
+    }
+
+    #[test]
+    fn json_values_stay_within_the_client_node_limit() {
+        let limits = Limits {
+            nodes: 64,
+            ..Limits::default()
+        };
+        let array = |n: usize| format!("[{}]", vec!["1"; n].join(","));
+        let object = |n: usize| {
+            let members: Vec<_> = (0..n).map(|i| format!(r#""m{i}":{i}"#)).collect();
+            format!("{{{}}}", members.join(","))
+        };
+        // The client counts JSON values; member names are not values.
+        for (text, within) in [
+            (array(63), true),
+            (array(64), false),
+            (object(63), true),
+            (object(64), false),
+            (format!("[{},[1]]", vec!["1"; 61].join(",")), true),
+            (format!("[{},[1]]", vec!["1"; 62].join(",")), false),
+            ("[]".to_owned(), true),
+            ("7".to_owned(), true),
+        ] {
+            assert_eq!(json(text.as_bytes(), &limits).is_some(), within, "{text}");
         }
     }
 

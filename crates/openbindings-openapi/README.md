@@ -281,7 +281,7 @@ A successful response emits at most one value.
 
 A text or Base64 value, and JSON parsing, stay within the SDK's default JSON limits
 (32 MiB); JSON is also bounded by the client's `body_bytes`, `depth` and `nodes` limits,
-a member name and its value counting as up to two nodes.
+where `nodes` counts JSON values at every depth and a member name is not a value.
 
 A final non-2xx response completes unsuccessfully with `ERR_EXECUTION_FAILED` and no data.
 Under the kinds, a protocol outcome reaches the operation only through the binding's
