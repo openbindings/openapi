@@ -61,33 +61,24 @@ async fn a_large_list_that_many_operations_inherit_is_charged_once() {
         .map(sdk::operational)
         .unwrap();
         assert_eq!(error.code(), "result-limit", "{version}");
-        // Any declared URL can be chosen, except the one declared with other variables.
+        // Any declared URL can be chosen, the one declared again with other variables
+        // included: neither declaration's variables appear in it, so both expand alike.
         let seen = Seen::default();
         let provider = OpenApi::default().with_transport(host(seen.clone()));
         for (url, target) in [
             (
                 "https://s4999.example.test",
-                Some("https://s4999.example.test/r7"),
+                "https://s4999.example.test/r7",
             ),
-            (
-                "https://s0.example.test",
-                Some("https://s0.example.test/r7"),
-            ),
-            ("https://s7.example.test", None),
+            ("https://s0.example.test", "https://s0.example.test/r7"),
+            ("https://s7.example.test", "https://s7.example.test/r7"),
         ] {
             let sent = seen.borrow().len();
             let context = json!({"server": {"url": url}});
-            let result = call(&provider, &src, "/r7", "get", &["{}"], Some(&context)).await;
-            match target {
-                Some(target) => {
-                    result.unwrap();
-                    assert_eq!(seen.borrow()[sent].target, target);
-                }
-                None => {
-                    assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{version}");
-                    assert_eq!(seen.borrow().len(), sent);
-                }
-            }
+            call(&provider, &src, "/r7", "get", &["{}"], Some(&context))
+                .await
+                .unwrap();
+            assert_eq!(seen.borrow()[sent].target, target, "{version}");
         }
     }
 }
