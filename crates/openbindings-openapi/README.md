@@ -152,7 +152,8 @@ The effective servers are the operation's, else the Path Item's, else the docume
 None, or an empty list, means one server at `/`. One effective server is used.
 
 - A relative server URL resolves against the `location` of the document that declares
-  it. The implied `/` resolves against the `location` of the document that declares the
+  it, including one that a supplied variable value makes relative when the default is
+  absolute. The implied `/` resolves against the `location` of the document that declares the
   empty list, or against the source's `location` when no list is declared. A relative server with
   no `location` cannot be used, and no challenge is offered for it: the only choice that
   could satisfy it is a `baseUrl`, which this implementation refuses.

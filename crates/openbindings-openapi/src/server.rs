@@ -30,7 +30,8 @@ pub(crate) struct Server {
     /// The declared variables by name.
     variables: BTreeMap<String, Variable>,
     /// The base a relative URL resolves against: the location of the document declaring
-    /// it, shared by every server of its list.
+    /// it, shared by every server of its list. Kept for every template, whose chosen
+    /// expansion may be relative.
     base: Option<Arc<str>>,
     /// The resolved destination's origin, computed once when the URL has no variables.
     origin: Option<String>,
@@ -213,7 +214,7 @@ impl Lists {
             }
         }
         drop((first, parsed));
-        // Only a relative URL needs the base, which is looked up once for the list.
+        // Only a relative URL or a template needs the base, looked up once for the list.
         let mut base: Option<Option<Arc<str>>> = None;
         let mut lookup = || {
             base.get_or_insert_with(|| retrieval(document, declaring).map(Arc::from))
@@ -311,9 +312,11 @@ fn declare(
     let Some((resolved, templated)) = resolved? else {
         return Ok(server);
     };
-    // Only a relative URL needs its base.
+    // A relative URL needs its base, and so does a template: a supplied value can make the
+    // chosen URL relative even when the default is absolute, and the client resolves it
+    // against the declaring document's location.
     let relative = fluent_uri::UriRef::parse(resolved.as_ref()).is_ok_and(|u| u.scheme().is_none());
-    let base = if relative { base() } else { None };
+    let base = if relative || templated { base() } else { None };
     let Some(origin) = target_origin(&resolved, base.as_deref()) else {
         return Ok(server);
     };

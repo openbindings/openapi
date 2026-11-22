@@ -702,3 +702,51 @@ async fn declarations_of_one_url_with_equal_variables_count_once_however_written
         unsupported(&src, "server-profile-unimplemented").await;
     }
 }
+
+#[tokio::test]
+async fn a_relative_value_for_an_absolute_default_resolves_against_the_location() {
+    for (kind, version, point, security) in KINDS {
+        let servers = json!([{
+            "url": "{endpoint}",
+            "variables": {"endpoint": {"default": "https://api.example.test"}}
+        }]);
+        let mut document = ping(version, Some(servers));
+        let anonymous = source(kind, &document, Some(LOCATION));
+        let staging = configured(point, json!({"variables": {"endpoint": "/staging"}}));
+        // The client resolves the chosen relative URL against the declaring location.
+        assert_eq!(
+            targets(&anonymous, "/ping", "get", Some(&staging))
+                .await
+                .unwrap(),
+            "https://descriptions.example.test/staging/ping",
+            "{version}"
+        );
+        // So does the destination a credential's grant is checked against.
+        document["components"] =
+            json!({"securitySchemes": {"Token": {"type": "http", "scheme": "bearer"}}});
+        document["security"] = json!([{"Token": []}]);
+        let secured = source(kind, &document, Some(LOCATION));
+        let mut context = staging.clone();
+        context["credentials"] = json!({"Token": "fixture-token"});
+        context["configuration"][security] =
+            json!({"origins": {"Token": ["https://descriptions.example.test"]}});
+        assert_eq!(
+            targets(&secured, "/ping", "get", Some(&context))
+                .await
+                .unwrap(),
+            "https://descriptions.example.test/staging/ping",
+            "{version}"
+        );
+        // A grant for the default's origin does not cover the chosen one.
+        context["configuration"][security] =
+            json!({"origins": {"Token": ["https://api.example.test"]}});
+        assert_eq!(
+            targets(&secured, "/ping", "get", Some(&context))
+                .await
+                .unwrap_err()
+                .code(),
+            "ERR_REFUSED",
+            "{version}"
+        );
+    }
+}
