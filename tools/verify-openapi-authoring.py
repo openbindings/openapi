@@ -1,5 +1,5 @@
-"""Offline qualification for the independent OpenAPI inspection consumer."""
+"""Offline qualification for the independent OpenAPI authoring consumer."""
 from openapi_qualification import qualify
 
 if __name__ == "__main__":
-    qualify("inspection")
+    qualify("authoring")

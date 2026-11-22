@@ -1,7 +1,7 @@
 # OpenAPI adapter
 
-This optional crate implements the existing source inspector, interface synthesizer,
-and binding invoker interfaces for two private kinds in one `OpenApi<T>` provider:
+This optional crate implements the SDK's kind-description, source-checking, source-pull
+and binding-invocation roles for two private kinds in one `OpenApi<T>` provider:
 
 | Source kind | Documents | Exported constant | Main fixture version |
 | --- | --- | --- | --- |
@@ -11,30 +11,38 @@ and binding invoker interfaces for two private kinds in one `OpenApi<T>` provide
 The kinds are defined by this project for its own use. They are not a published binding
 standard, and this package does not implement a published OpenAPI binding specification.
 The earlier private labels `local.openapi-json-probe.r1` and `local.openapi30-json-probe.r1`
-are retired: their meaning stays frozen, they are never reused, and inspection, synthesis
-and invocation refuse them before any work, exactly as they refuse any other unknown kind.
+are retired: their meaning stays frozen, they are never reused, and every role refuses
+them before any work, exactly as it refuses any other unknown kind: a call refuses with
+`ERR_REFUSED`, a check rejects with `openbindings.openapi.unsupported-kind`, and a
+description or a pull fails with the native code `unsupported-kind`.
 
-Use `openbindings-invocation::operation::Invoker` for document-based operation selection
-and declared value contracts. Construct it with the `Conformant<Document>` returned
-by `document.validate()?.conformant()` after checking that proof exists. The checked
-synthesizer already returns conformance proof; saving and reloading requires fresh
-validation. A conformant operation's `input()` and `output()` hand out its value
-contracts, prepared with `prepare(&evaluator)` or `prepare_with(&evaluator, &resources)`;
-invoker `with_evaluator` is infallible. `PreparedValueContract::validate` is the cheap check:
-a failure carries a fixed message, no problems and incomplete detail. `explain` returns
-the same verdict with the library's first error. The invoker withholds a rejected value
-on its verdict; `with_validation_detail(Detail::Explain)` makes its validation failure
-carry that explanation. See
-[the migration record](../../PROVENANCE.md) for diagnostic and reference behavior.
-Core and the published interfaces do not depend on OpenAPI.
+| Role | Trait | What it does here |
+| --- | --- | --- |
+| Kind description | `KindDescriptor` | Lists both kinds and describes each: its overview, the schemas of its source data and binding data, and what its check, pull and call do. Nothing it describes executes anything the data names. |
+| Source checking | `SourceChecker` | Analyzes a proposed source as a pull or a call would and returns the entry unchanged, or rejects it with a code. Neither kind completes its data, so nothing is fetched or filled in. |
+| Source pull | `SourcePuller` | Proposes one operation and one binding for each operation it can represent, and reports the source's existing bindings and what it left out. |
+| Binding invocation | `BindingInvoker`, `InvocationSupport` | Sends one HTTP request for one binding, plus the redirects it follows, through the host's transport. |
 
-Both kinds share one implementation profile and the public interface APIs. The source
-kind must match the description's edition, including when reusing a prepared source.
-Patch-family admission is not a claim of testing every patch or every capability.
-Shared-subset 3.0.0/3.0.3 smoke cases complement the main 3.0.4 fixtures.
-Inspection and synthesis require no transport. Bind application-owned execution once
-with `OpenApi::with_transport` to invoke. Local non-`Send` hosts work on Wasm; native
-hosts retain `Send` when their futures and captured state are `Send`.
+`OpenApi::default()` describes, checks and pulls, and needs no transport. Bind
+application-owned execution once with `OpenApi::with_transport` to invoke. Listing and
+description claim `openbindings.binding-invoker.invokeBinding` exactly when a transport is
+bound, and `InvocationSupport::can_invoke` agrees: true for the two kinds only then.
+Preflight makes no prediction (`Ok(None)`); the live call's challenge is authoritative.
+
+Call the roles through the SDK's checked extensions: `KindDescriptorExt`,
+`SourceCheckerExt`, `SourcePullerExt` and `BindingInvokerExt`. For operation-name
+selection and declared value contracts, use `DefaultOperationInvoker` with an explicit
+evaluator and `ExternalSchemas`; it needs `InvocationSupport`, which this provider
+implements. Requests own a `ConformantDocument`; a document saved and reloaded must pass
+`Document::validate` again. The native error of description, checking and pull is
+`openbindings_openapi::Error`, whose `kind()` and `code()` name the refusal without
+repeating any source value. Core and the published interfaces do not depend on OpenAPI.
+
+Both kinds share one implementation profile. The source kind must match the
+description's edition, including when reusing a prepared source. Patch-family admission
+is not a claim of testing every patch or every capability. Shared-subset 3.0.0/3.0.3
+smoke cases complement the main 3.0.4 fixtures. Local non-`Send` hosts work on Wasm;
+native hosts retain `Send` when their futures and captured state are `Send`.
 
 ## Kind contract
 
@@ -43,19 +51,19 @@ the kinds allow something this implementation does not handle yet, it refuses be
 request, and each part below says what it refuses for now. One rule waits on a client
 change; see [content codings on the native host](#content-codings-on-the-native-host).
 
-### Source content
+### Source data
 
 ```json
 {
   "kind": "local.openapi-3.1.r2",
-  "content": {
+  "data": {
     "document": {"openapi": "3.1.2", "info": {"title": "Parcels", "version": "1"}, "paths": {}},
     "location": "https://descriptions.example/api.json"
   }
 }
 ```
 
-`content` is an object with `document`, `location` or both, and no other member.
+`data` is an object with `document`, `location` or both, and no other member.
 
 - `document` is the entry document, embedded either as a JSON object or as a string of
   JSON text. An embedded object reaches the client as that member's own exact JSON text,
@@ -74,7 +82,9 @@ Refused for now, as unsupported and before any request:
 
 Any other member, a `document` that is neither an object nor a string, or a `location`
 that is not an absolute URI (a scheme and no fragment, RFC 3986 section 4.3) is invalid
-content. An absolute URI the client cannot use as a document identity, such as one with
+source data. Absent data is not a source of either kind. A conformant document never
+carries data that repeats a member name or holds an unpaired surrogate escape; a source
+check refuses such proposed data as invalid. An absolute URI the client cannot use as a document identity, such as one with
 user information, is refused as unsupported.
 
 Put additional `ResourceInput` values in `Options.resources`. Saving an OBI preserves its
@@ -83,17 +93,16 @@ Untyped fragments also need the client's explicit `ResourceLayout` interpretatio
 That is a supplied-resource admission choice in this implementation, not a required
 mechanism of the kinds. The OBI does not embed the whole resource graph.
 
-### Binding content
+### Binding data
 
-A binding's content is an exact Paths key and a lowercase Path Item method key:
+A binding's data is an exact Paths key and a lowercase Path Item method key:
 
 ```json
 {"path":"/parcels/{parcelId}","method":"get"}
 ```
 
 Mounted paths identify callable operations. Component pointers, `operationId`, and
-generated operation keys do not; [synthesis](#synthesis-and-scope) states how keys
-are generated.
+generated operation keys do not; [pull](#pull-and-scope) states how keys are generated.
 
 The kinds also define the optional value adaptation members `input`, `output` and
 `failure`, written in JSONata. No evaluator is adopted yet, so a binding carrying any of
@@ -152,8 +161,8 @@ None, or an empty list, means one server at `/`. One effective server is used.
   declare refuses before any request. A declared variable the URL does not use changes
   nothing.
 - With several effective servers, the caller chooses one at `<kind>.server`. Without a
-  choice the result is a `config.value` challenge naming that point with path `/url` and
-  an `enum` of the declared URLs this implementation can use.
+  choice the result is a challenge asking for `url` at that point, with an `enum` of the
+  declared URLs this implementation can use.
 
 The `<kind>.server` value is an object with optional members:
 
@@ -196,10 +205,8 @@ every scheme has a credential in context:
 
 When nothing is satisfied and nothing is anonymous, the challenge asks for the missing
 credentials, one challenge alternative per security alternative, any one of which would
-do. A scheme has a credential when `credentials[name]` is present, or one of the
-interface's conveniences applies to it: `apiKeys[name]` for an API key, and the flat
-`bearerToken` or `apiKey` for an alternative with exactly one scheme of that kind. Equal
-alternatives count once. [Authenticated calls](#authenticated-calls) describes the
+do. A scheme has a credential when `credentials[name]` is present; no other context
+member supplies one. Equal alternatives count once. [Authenticated calls](#authenticated-calls) describes the
 credentials, origin grants and refusals that apply to the alternative used.
 
 ### Request media
@@ -212,9 +219,9 @@ several, it is the one JSON type when there is exactly one. Only concrete JSON k
 chooses it. So `[application/vnd.acme+json, */*]` sends `application/vnd.acme+json`,
 `[*/*]` sends `application/json`, and `[text/plain, */*]` asks the caller rather than
 sending JSON unasked. Otherwise the caller names one declared media key, exactly as
-written, at `<kind>.requestMedia`; without a choice the result is a `config.value`
-challenge at that point with path `""` and an `enum` of the declared keys this
-implementation can send, ranges included.
+written, at `<kind>.requestMedia`; without a choice the result is a challenge asking for
+that point's value, with an `enum` of the declared keys this implementation can send,
+ranges included.
 
 Only JSON media are implemented. A choice naming no declared key, or a key whose media
 is not JSON, refuses before any request. The client matches `application/json` and
@@ -227,7 +234,7 @@ consulted. JSON Patch and Merge Patch are `+json` media types, so a PATCH body i
 is sent as its JSON text.
 
 In the 3.0 kind a request body on GET, HEAD or DELETE has no meaning: it is never sent, a
-supplied `body` refuses, and the synthesized input schema has no `body`. In the 3.1 kind
+supplied `body` refuses, and the proposed input schema has no `body`. In the 3.1 kind
 such a body is sent when declared.
 
 ### Outcomes
@@ -336,7 +343,15 @@ A redirect that is not followed:
   workerd probe, that its Worker Fetch profile does too; this adapter has not been run on
   a Worker host.
 
-### Configuration points
+### Context
+
+The kinds read two members of the context object an attempt supplies, and give no
+meaning to any other member:
+
+| Member | Holds |
+| --- | --- |
+| `credentials` | An object of credential strings keyed by security scheme name. |
+| `configuration` | An object of configuration point values keyed by point name. |
 
 Each kind names its configuration points by its own label, so one context can serve
 bindings of both kinds:
@@ -351,9 +366,18 @@ The other kind's points, and the retired labels' points, select nothing. A missi
 destination is challenged first, then the request media, then security selection, then
 credentials and their origin grants. No host is entered before a challenge or refusal.
 Context applies to the one attempt it is passed with: supply corrected context in a
-deliberate new invocation. The adapter neither stores choices nor retries. A challenge's
-opaque `target` distinguishes the source `location`, operation, effective choices and
-kind; it is not a trusted cache key or authority, and applications own persistence.
+deliberate new invocation. The adapter neither stores choices nor retries.
+
+A challenge is the context interface's `{message, schema}`. Its `schema` describes the
+context object to supply next: it requires exactly the members still missing, nested
+under `credentials` and `configuration` as above, and leaves every other member open, so
+a caller adds them to the context it already supplied. Alternatives are titled `oneOf`
+branches; a single alternative is the schema itself. Credentials are `writeOnly` strings
+whose `description` says whether a bearer token or an API key is meant. An origin grant
+is an array of origins whose `examples` holds the request's destination origin, which is
+never a granted value. The message is fixed text and repeats no source value. Security
+challenges are written incrementally within `Options.result_bytes`; one that would not fit
+refuses with `ERR_REFUSED` and is never offered truncated.
 
 ### Content codings on the native host
 
@@ -431,8 +455,9 @@ anonymous operation.
 ## Authenticated calls
 
 The two private kinds support HTTP bearer tokens and API keys declared in headers.
-The application supplies already obtained credentials through the existing interface
-context; it owns acquisition, storage, trust, TLS and transport policy. The adapter
+The application supplies already obtained credentials in the attempt's context, at
+`credentials[<scheme name>]`; it owns acquisition, storage, trust, TLS and transport
+policy. The adapter
 never logs in, refreshes, retries, verifies token claims, or caches credentials.
 
 ```json
@@ -447,21 +472,20 @@ never logs in, refreshes, retries, verifies token claims, or caches credentials.
 }
 ```
 
-Pass this value with the existing `operation::Request::with_context` or
-`BindingRequest.context`. The constants are `SECURITY_POINT_31` and `SECURITY_POINT_30`;
-the latter names `local.openapi-3.0.r2.security`. Ordinary operation inputs
-remain the native request. Neither the OBI nor synthesis needs or stores secrets.
+Admit this value with `Context::try_from` and pass it with
+`OperationRequest::with_context` or `BindingRequest::with_context`. The constants are
+`SECURITY_POINT_31` and `SECURITY_POINT_30`; the latter names
+`local.openapi-3.0.r2.security`. Ordinary operation inputs remain the native request.
+Neither the OBI nor a pull needs or stores secrets.
 
 `schemes` is an exact set of source-declared names, with no duplicate names or array
 ordering requirement, and it is optional: without it the alternative is chosen by the
 credentials supplied, as [security selection](#security-selection) describes. `[]`
 selects a declared anonymous alternative. All schemes in a chosen alternative apply
 together. Unselected credentials are never forwarded. Equivalent duplicate alternatives
-share a choice; there is no fallback to another choice after failure.
-Named `credentials` is the primary API. Existing `bearerToken`, `apiKey`, and
-`apiKeys[name]` inputs work when unambiguous; conflicting applicable values refuse.
-API-key strings are opaque: empty strings are preserved, while the client's HTTP
-field validation rejects malformed values. An empty bearer token is invalid under
+share a choice; there is no fallback to another choice after failure. A credential that
+is not a string refuses. API-key strings are opaque: empty strings are preserved, while
+the client's HTTP field validation rejects malformed values. An empty bearer token is invalid under
 that mechanism. The adapter does not judge whether a server will accept a key.
 
 Each selected credential needs caller-approved `origins`. Scheme/host/effective-port
@@ -471,13 +495,13 @@ grant. The source `location` does not authorize release. Applications must decid
 origins are appropriate independently. Explicit nonmatching grants refuse rather
 than prompting to widen access. Custom hosts remain trusted application code.
 A followed redirect keeps the credential only on the request's own origin; on another
-origin it is removed, as [redirects](#redirects) describe. The adapter declares no
-preflight hook, so an advisory preflight makes no prediction and does not prove
-authentication readiness.
+origin it is removed, as [redirects](#redirects) describe. Preflight makes no
+prediction and does not prove authentication readiness.
 
 Whenever the adapter reads the context, it first admits the **whole encoded context**
-under `Options.context_bytes` (default 64 KiB), including unrelated fields, and a member
-name repeated at any depth refuses before any request. Every invocation that gets as far
+under `Options.context_bytes` (default 64 KiB), including unrelated fields. The SDK admits
+no context that repeats a member name at any depth, and the adapter refuses one too
+before any request. Every invocation that gets as far
 as choosing its server reads a supplied context, since `<kind>.server` applies even with
 one server, so secured and unsecured operations agree; an unsecured operation still reads
 no credentials. Public security metadata and incrementally constructed challenges are
@@ -492,20 +516,39 @@ and statically unusable credential-header combinations remain unsupported. Any
 unsupported effective alternative excludes that operation as a whole in this profile.
 This includes case-insensitive collisions, invalid HTTP field names, and keys using
 Content-Type on an operation with a body. Other supported operations survive.
-Synthesis reports runtime prerequisites under the security point and keeps
-AND/OR structure in nonsecret coverage details. Missing runtime credentials are not
-schema loss or a reason to exclude an otherwise supported operation.
+Missing runtime credentials are not schema loss or a reason to exclude an otherwise
+supported operation; a pull reports no runtime prerequisites, which the call's
+challenge describes.
 
-## Synthesis and scope
+## Description and source checking
 
-Synthesis builds typed parts and commits metadata and the complete operations,
-sources and bindings maps in one atomic `Document::edit` batch. A checked result
-exposes `Conformant<Document>`; use `as_document()` for exact bytes and consume
-`into_inner()` to edit it, then establish conformance again.
+`describeKind` returns, for each kind, an overview, the schema of its source data, the
+schema of its binding data, and one disclosure each for its check, its pull and, with a
+transport, its call. All three disclosures say `executes: false`: a check and a pull read
+the embedded document and the configured resources, and a call reaches a service the
+document declares. The source data schema accepts `document` (a JSON object whose
+`openapi` names the kind's minor version, or a string of JSON or YAML text), `location`
+(an absolute URI with no fragment) or both, and nothing else. The binding data schema
+accepts `path`, a lowercase `method` and the three adaptation members as strings. Both
+schemas describe the kinds, so they accept forms this implementation refuses as
+unimplemented, and every value they refuse is refused by the check or the call.
 
-Synthesis and inspection name operations alike: each inspection target's
-`operationKey` suggestion is the key synthesis gives that operation. Keys are
-computed over every operation the source enumerates, including
+A source check analyzes the proposed source exactly as a pull or a call would, without
+any request, and returns `{kind, data}` with the data exactly as proposed and no
+description. It never copies the request's context. Invalid data and forms this
+implementation does not support are rejected with `openbindings.openapi.<code>` and a
+fixed message; an exhausted budget or unreadable supplied resources are operational
+failures, and cancellation stops it.
+
+## Pull and scope
+
+A pull reads one source of either kind and returns additions to the original document and
+a report; it changes neither the document nor the source and sends no request. Each
+operation this implementation can represent is offered as an operation and a binding, both
+under the operation's generated key, the binding naming the pulled source with data
+`{path, method}`.
+
+Keys are computed over every operation the source enumerates, including
 implementation-unsupported ones, so a change in what this implementation supports
 moves no other operation's key, and no key depends on document order. A non-empty
 string `operationId` that no other enumerated operation shares (exact comparison)
@@ -520,29 +563,59 @@ of `_` and trims them from both ends; a segment left empty contributes nothing.
 Operations that would share a key each take their derived key, `_`, and the first 8
 lowercase hexadecimal digits of the 64-bit FNV-1a hash of the UTF-8 string
 `"{lowercase method} {exact Paths key}"`. A suffixed key that still collides uses all
-16 digits. One that collides even then has no key: synthesis reports it as
-implementation-unsupported with `openbindings.openapi.operation-key-unresolved`, and
-inspection suggests none. No aliases are generated, and each binding key equals its
-operation key. Generated keys are author-owned and may be renamed consistently.
+16 digits. One that collides even then has no key: the pull omits it as
+implementation-unsupported with `openbindings.openapi.operation-key-unresolved` and no
+`item`. No aliases are generated, and each binding key equals its operation key.
+Generated keys are author-owned and may be renamed consistently.
 
-Generated operations and inspection's operation framing carry metadata from the
-Operation Object's own fields, never the Path Item's. A non-empty `summary` and
-`description` become the `description`, joined by a blank line; either alone is used
-as is. `deprecated` is carried only when it is `true`. String `tags` are carried in
-order without duplicates, and omitted when none remain. `idempotent` is never set,
-and `externalDocs`, examples and extensions are not carried.
+An offered operation carries metadata from the Operation Object's own fields, never the
+Path Item's. A non-empty `summary` and `description` become the `description`, joined by a
+blank line; either alone is used as is. `deprecated` is carried only when it is `true`.
+String `tags` are carried in order without duplicates, and omitted when none remain.
+`idempotent` is never set, and `externalDocs`, examples and extensions are not carried.
+Its input schema describes the native request: `path` and `query` objects naming the
+declared parameters with their scalar types, `required` lists and
+`additionalProperties: false`, plus `body` when a request body is declared. A location
+member is required when any parameter in it is required, and `body` when the request
+body is. The schema describes only the locations an operation can carry here, so it has
+no `header` or `cookie` member. No output schema is projected. An added entry whose
+source declares value constraints, response schemas or response headers this projection
+leaves out carries one `lossy` disclosure, `openbindings.openapi.schema-contract-not-projected`.
 
-Zero sources produce a skeleton; one source is preserved, its content carried unchanged;
-composition of multiple sources is currently unsupported. A generated input schema
-describes the native request: `path` and `query` objects naming the declared parameters
-with their scalar types, `required` lists and `additionalProperties: false`, plus `body`
-when a request body is declared. A location member is required when any parameter in it
-is required, and `body` when the request body is. The schema describes only the
-locations an operation can carry here, so it has no `header` or `cookie` member. Supply a
-schema evaluator to the generic operation invoker when invoking those declared contracts.
-Source schema constraints and output schemas are not translated: coverage reports
-projection loss. Callable targets, unsupported known targets, and unestablished
-inventory are distinguished. Strict eligibility is not full schema fidelity.
+The report accounts for every existing binding naming the pulled source, matched to a
+target by its data, never by position:
+
+| Existing binding | Status |
+| --- | --- |
+| Data `{path, method}` for a target, operation input equal to the native request under the comparison profile, no output schema | `current` |
+| The same, with another input where the projection is exact | `stale`, proposing the native request as `input`, `change: dangerous` |
+| The same, with another input where the projection leaves source constraints out | `unassessed`, `schema-contract-not-projected` |
+| An operation declaring an output schema | `unassessed`, `output-not-projected` |
+| A target this implementation cannot represent | `unassessed`, with its reason |
+| Data carrying an adaptation member | `unassessed`, `adaptation-unimplemented` |
+| `{path, method}` naming no target the source enumerates | `unmatched`, `target-absent` |
+| Any other data | `unmatched`, `binding-data-unrecognized` |
+
+Comparisons follow the comparison profile with the source puller's reference rule: the
+input and output slots of operations that recognized bindings of the source realize are
+accounted for, and a difference only behind another reference makes the entry
+unassessed, as does a comparison that cannot finish. Annotations an author adds never make
+an entry stale.
+
+A target no existing binding of the source accounts for is offered. When its key already
+identifies an operation of the document, as a key or an alias, the pull compares the
+offered input and absent output with that operation's: equal, it adds only the binding,
+realizing the existing operation, with `reused: true`; different, it omits the target as
+a `conflict` carrying the offered input; unable to compare, it omits it as
+implementation-unsupported. When the document already has a binding under the target's
+key, the target is omitted as implementation-unsupported with
+`openbindings.openapi.binding-key-occupied`; the key is never changed to avoid it.
+Implementation-unsupported omissions carry the target's operation pointer as
+`details.target` and, when it has one, its key as `item`. Callable targets, unsupported
+known targets and unestablished inventory are distinguished: a report is exhaustive only
+when the supplied resources establish every interaction and no webhook or callback is
+declared; otherwise its limitation is `openbindings.openapi.inventory-incomplete`, with
+the resources that would establish more. Strict eligibility is not full schema fidelity.
 
 For 3.0, nullable scalar parameters and parameter Schema Reference Objects are
 currently implementation-unsupported. A 3.0 Reference Object's sibling `type` does
@@ -569,17 +642,15 @@ are not implemented. HEAD, OPTIONS and TRACE operations remain outside this
 implementation's invocation profile. Percent-encoded Unicode paths preserve their
 spelling; the client gap for literal Unicode is tracked separately. Response
 declarations, `default` included, never make an operation unsupported, whatever media
-or headers they declare. Coverage discloses as projection loss the media and headers a
-non-2xx response declares, since none of it reaches the caller, and the headers and
-schemas a success or `default` response declares, since headers never become values and
-no output schema is projected. The
+or headers they declare. The
 [CRUD consumer](../../examples/openapi-json-path-consumer/src/crud.rs) exercises both
-manually authored and synthesized documents through binding and operation invocation,
+manually authored and pulled documents through binding and operation invocation,
 including an authenticated PATCH.
 
 `Options` owns immutable client/graph budgets and supplied resources. The adapter
-caches one prepared source by kind and content and charges retained metadata, a server
-list shared by several operations once. Alternating
+caches one prepared source by kind and data and charges retained metadata, a server
+list shared by several operations once. `result_bytes` also bounds a pull's encoded
+additions (`pull-result-limit`) and every challenge. Alternating
 sources on one provider re-analyzes each source. A cache miss evicts the previous
 entry, then analysis runs outside the cache lock before inserting its bounded result.
 Concurrent misses may compute identical results more than once; the last completed
@@ -600,10 +671,10 @@ from the repository root. Archive qualification additionally requires
 `--archives --sdk-source <cached-sdk-checkout>` at the pinned revision.
 
 The maintained [external consumer](../../examples/openapi-json-path-consumer) shows
-inspection, synthesis, save/reload, explicit evaluator setup, received responses and
-followed redirects, and a finite call helper that preserves the actual terminal even if
-`write` reports closed admission. Its thin TypeScript probe passes JSON as text through
-Wasm. It is qualification code, not a published first-class TypeScript adapter API.
+pull, save/reload, explicit evaluator setup, received responses and followed redirects,
+and a finite call helper that preserves the actual terminal even if `send` reports
+closed admission. Its thin TypeScript probe passes JSON as text through Wasm. It is
+qualification code, not a published first-class TypeScript adapter API.
 
 The Wasm probes run in Node, not in a browser or a Worker runtime. Native HTTP and the
 Node/Wasm seam qualification do not establish browser or Worker network support,
