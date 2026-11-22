@@ -1,0 +1,157 @@
+# The conformance corpus vectors this adapter does not pass, one per line:
+# <vector> <class> <the adapter's reason> [-- note]
+# A reason is a source check's or a pull's code for the binding, or `call` for a
+# refusal at call time, which carries no code; its note says why. `needs client
+# change:` names the change to the HTTP client a vector waits on.
+# Written by tests/conformance.rs under CONFORMANCE_BLESS=1.
+Q002 profile call -- an array value is outside this implementation's profile, which sends scalar values
+Q003 profile call -- an object value is outside this implementation's profile, which sends scalar values
+Q004 profile parameter-representation-unimplemented
+Q005 profile parameter-representation-unimplemented
+Q006 profile parameter-representation-unimplemented
+Q007 profile parameter-representation-unimplemented
+Q008 profile parameter-representation-unimplemented
+Q012 profile call -- an array value is outside this implementation's profile, which sends scalar values
+Q013 profile call -- an object value is outside this implementation's profile, which sends scalar values
+Q014 profile call -- an object value is outside this implementation's profile, which sends scalar values
+Q016 profile parameter-representation-unimplemented
+Q017 profile parameter-representation-unimplemented
+Q018 profile parameter-representation-unimplemented
+Q019 profile parameter-representation-unimplemented
+Q022 profile parameter-location-unimplemented
+Q027 profile parameter-location-unimplemented
+Q042 profile adaptation-unimplemented
+Q043 profile adaptation-unimplemented
+Q044 profile adaptation-unimplemented
+Q045 profile adaptation-unimplemented
+Q052 profile document-admission
+Q056 profile unqualified-method
+Q058 profile request-media-unimplemented
+Q059 profile request-media-unimplemented
+Q060 profile request-media-unimplemented
+Q064 profile request-media-unimplemented
+Q069 profile call -- this implementation sends JSON bodies only
+Q072 profile request-media-unimplemented
+Q073 profile request-media-unimplemented
+Q074 profile request-media-unimplemented
+Q076 profile request-media-unimplemented
+Q079 profile parameter-representation-unimplemented
+Q083 profile needs client change: explicit base URL -- an empty Operation servers list defers to the document's list; the client elects the first list present
+Q088 profile needs client change: explicit base URL -- only a caller's base URL can satisfy a relative server with no base
+Q089 profile needs client change: explicit base URL -- the caller's base URL replaces the effective servers
+Q091 profile needs client change: explicit base URL -- the target is the URL Standard serialization of the server URL; the client sends it as written
+Q092 profile needs client change: explicit base URL -- the target is the URL Standard serialization of the server URL; the client sends it as written
+Q097 profile document-retrieval-unimplemented
+Q098 profile document-retrieval-unimplemented
+Q099 profile document-retrieval-unimplemented
+Q100 profile target-absent
+Q111 profile security-unimplemented
+Q112 profile security-unimplemented
+Q118 profile security-unimplemented
+Q119 profile security-roles-unimplemented
+Q120 profile security-unimplemented
+Q123 profile parameter-location-unimplemented
+Q127 profile document-retrieval-unimplemented
+Q128 profile request-media-unimplemented
+Q129 profile request-media-unimplemented
+Q130 profile request-media-unimplemented
+Q131 profile request-media-unimplemented
+Q132 profile unqualified-method
+Q133 profile request-media-unimplemented
+Q134 profile request-media-unimplemented
+Q135 profile security-unimplemented
+Q136 profile security-unimplemented
+Q137 profile security-unimplemented
+Q145 profile request-media-unimplemented
+Q146 profile parameter-location-unimplemented
+Q154 profile request-media-unimplemented
+Q157 profile parameter-location-unimplemented
+Q158 profile request-encoding-unimplemented
+Q160 profile call -- an object value is outside this implementation's profile, which sends scalar values
+Q165 profile parameter-representation-unimplemented
+Q166 profile operation-description-unavailable
+Q168 profile adaptation-unimplemented
+Q169 profile adaptation-unimplemented
+Q170 profile document-retrieval-unimplemented
+Q172 profile parameter-representation-unimplemented
+Q173 profile call -- an array value is outside this implementation's profile, which sends scalar values
+Q174 profile security-unimplemented
+Q177 profile operation-description-unavailable
+Q178 profile request-media-unimplemented
+Q179 profile request-media-unimplemented
+Q180 profile request-media-unimplemented
+Q181 profile request-media-unimplemented
+Q182 profile parameter-location-unimplemented
+Q183 profile unqualified-method
+Q186 profile adaptation-unimplemented
+Q189 profile document-retrieval-unimplemented
+Q190 profile parameter-representation-unimplemented
+Q191 profile request-media-unimplemented
+Q194 profile request-media-unimplemented
+Q203 profile needs client change: explicit base URL -- the target carries the A-label host; the client refuses a server URL with a U-label host
+Q204 profile needs client change: explicit base URL -- the target is the URL Standard serialization of the server URL; the client sends it as written
+Q209 profile security-unimplemented
+Q215 profile security-unimplemented
+Q216 profile parameter-representation-unimplemented
+Q220 profile request-media-unimplemented
+Q221 profile target-absent
+Q230 profile security-unimplemented
+Q231 profile security-unimplemented
+Q232 profile request-media-unimplemented
+Q239 profile call -- the worked example's fields array is outside this implementation's profile, which sends scalar values
+Q242 profile request-media-unimplemented
+Q243 profile parameter-location-unimplemented
+Q248 profile literal-unicode-path-unimplemented
+Q254 profile document-retrieval-unimplemented
+Q257 profile request-encoding-unimplemented
+Q262 profile request-media-unimplemented
+Q263 profile request-media-unimplemented
+Q266 profile security-unimplemented
+Q270 profile security-unimplemented
+Q271 profile security-unimplemented
+Q273 profile parameter-location-unimplemented
+Q275 profile adaptation-unimplemented
+Q279 profile needs client change: explicit base URL -- only a caller's base URL can satisfy a relative server resolving to a non-HTTP URL
+Q284 profile callbacks-unimplemented
+S024 profile unqualified-method
+S027 profile adaptation-unimplemented
+S028 profile adaptation-unimplemented
+S029 profile adaptation-unimplemented
+S030 profile adaptation-unimplemented
+S031 profile adaptation-unimplemented
+S032 profile adaptation-unimplemented
+S033 profile adaptation-unimplemented
+S034 profile adaptation-unimplemented
+S035 profile adaptation-unimplemented
+S036 profile adaptation-unimplemented
+S037 profile adaptation-unimplemented
+S038 profile adaptation-unimplemented
+S039 profile adaptation-unimplemented
+S040 profile adaptation-unimplemented
+S041 profile adaptation-unimplemented
+S042 profile adaptation-unimplemented
+S043 profile adaptation-unimplemented
+S044 profile adaptation-unimplemented
+S047 profile adaptation-unimplemented
+S048 profile adaptation-unimplemented
+S049 profile adaptation-unimplemented
+S050 profile adaptation-unimplemented
+S051 profile adaptation-unimplemented
+S052 profile adaptation-unimplemented
+S053 profile adaptation-unimplemented
+S054 profile adaptation-unimplemented
+S063 profile adaptation-unimplemented
+S064 profile adaptation-unimplemented
+S065 profile adaptation-unimplemented
+S066 profile adaptation-unimplemented
+S068 profile adaptation-unimplemented
+S069 profile adaptation-unimplemented
+S070 profile adaptation-unimplemented
+S074 profile adaptation-unimplemented
+S080 profile adaptation-unimplemented
+S081 profile adaptation-unimplemented
+S082 profile adaptation-unimplemented
+S083 profile adaptation-unimplemented
+S089 profile adaptation-unimplemented
+S092 profile call -- the worked example's fields array is outside this implementation's profile, which sends scalar values
+S095 profile adaptation-unimplemented
