@@ -223,8 +223,8 @@ pub(crate) fn apply(
 }
 /// A challenge offering `alternatives`, each with everything the next attempt needs to
 /// use it: every credential it names and, at the security point, its exact scheme set and
-/// a grant for each scheme, after the points this attempt already used. Each branch
-/// requires its own scheme set, so an answer to one never satisfies another.
+/// a grant for each scheme. The points this attempt already used are required beside them.
+/// Each branch requires its own scheme set, so an answer to one never satisfies another.
 fn challenge(
     message: &str,
     alternatives: &BTreeMap<Vec<&str>, usize>,
@@ -233,7 +233,12 @@ fn challenge(
     options: &Options,
     work: &dyn WorkControl,
 ) -> Result<InvocationError, InvocationError> {
-    let mut challenge = Challenge::new(message, alternatives.len(), options.result_bytes)?;
+    let used: Vec<_> = target
+        .used
+        .iter()
+        .map(|(point, value)| (*point, Point::Same(*value)))
+        .collect();
+    let mut challenge = Challenge::new(message, &used, alternatives.len(), options.result_bytes)?;
     for (names, &index) in alternatives {
         if work.is_cancelled() {
             return Err(InvocationError::cancelled());
@@ -242,16 +247,12 @@ fn challenge(
             .iter()
             .map(|(name, family)| (name.as_str(), family.description()))
             .collect();
-        let mut points: Vec<_> = target
-            .used
-            .iter()
-            .map(|(point, value)| (*point, Point::Same(*value)))
-            .collect();
-        points.push((
-            target.kind.security_point(),
-            Point::Security(names, target.origin),
-        ));
-        challenge.branch(Some(&title(names)), &credentials, &points)?;
+        let point = Point::Security(names, target.origin);
+        challenge.branch(
+            Some(&title(names)),
+            &credentials,
+            &[(target.kind.security_point(), point)],
+        )?;
     }
     challenge.finish()
 }

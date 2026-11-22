@@ -347,8 +347,8 @@ fn prepare_request<T>(
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        let points = [(p.kind.server_point(), Point::Server(&choices))];
-        return Err(challenge::configuration(SERVER, &points, limit));
+        let choice = (p.kind.server_point(), Point::Server(&choices));
+        return Err(challenge::configuration(SERVER, &[], choice, limit));
     };
     used.extend(server_point.map(|value| (p.kind.server_point(), value)));
     input = crate::server::apply(server, &choice, input);
@@ -361,12 +361,12 @@ fn prepare_request<T>(
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            let mut points: Vec<_> = used
+            let used: Vec<_> = used
                 .iter()
                 .map(|(point, value)| (*point, Point::Same(*value)))
                 .collect();
-            points.push((p.kind.request_media_point(), Point::Media(&choices)));
-            return Err(challenge::configuration(MEDIA, &points, limit));
+            let choice = (p.kind.request_media_point(), Point::Media(&choices));
+            return Err(challenge::configuration(MEDIA, &used, choice, limit));
         };
         used.extend(media_point.map(|value| (p.kind.request_media_point(), value)));
         input = input.media(elected).json_exact(

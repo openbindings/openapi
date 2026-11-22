@@ -1,6 +1,6 @@
 //! A strict caller supplies exactly what each challenge's schema asks and nothing else, as
-//! the context interface tells it to. Each answer is the least object the chosen branch
-//! accepts, with fake secrets, and satisfies the challenge's whole schema. Every scenario
+//! the context interface tells it to. Each answer is the least object the schema and its
+//! chosen branch accept, with fake secrets, and satisfies the challenge's whole schema. Every scenario
 //! reaches the transport: each further challenge asks for the previous answer again, so no
 //! strict caller loops.
 #[path = "support/sdk.rs"]
@@ -30,8 +30,18 @@ const KINDS: [(&str, &str, [&str; 3]); 2] = [
 ];
 const ONE: &str = "https://one.example.test";
 const TWO: &str = "https://two.example.test";
+const TEMPLATED: &str = "https://{region}.example.test";
 
-fn document(version: &str, servers: &[&str]) -> Value {
+/// Declared servers with these URLs; the templated one has a `region` variable.
+fn servers(urls: &[&str]) -> Vec<Value> {
+    urls.iter()
+        .map(|url| match *url {
+            TEMPLATED => json!({"url": url, "variables": {"region": {"default": "one", "enum": ["one", "two"]}}}),
+            _ => json!({"url": url}),
+        })
+        .collect()
+}
+fn document(version: &str, urls: &[&str]) -> Value {
     let secured = |security: Value| json!({"security": security, "responses": {"204": {"description": "empty"}}});
     let mut post = secured(json!([{"Token": []}]));
     post["requestBody"] = json!({"content": {
@@ -41,7 +51,7 @@ fn document(version: &str, servers: &[&str]) -> Value {
     json!({
         "openapi": version,
         "info": {"title": "Strict caller", "version": "1"},
-        "servers": servers.iter().map(|url| json!({"url": url})).collect::<Vec<_>>(),
+        "servers": servers(urls),
         "components": {"securitySchemes": {
             "Token": {"type": "http", "scheme": "bearer"},
             "Key": {"type": "apiKey", "in": "header", "name": "X-Key"},
@@ -49,6 +59,8 @@ fn document(version: &str, servers: &[&str]) -> Value {
         }},
         "paths": {
             "/one": {"get": secured(json!([{"Token": []}]))},
+            "/either": {"get": secured(json!([{"Token": []}, {"Key": []}]))},
+            "/either-or-anonymous": {"get": secured(json!([{"Token": []}, {"Key": []}, {}]))},
             "/pair-or-key": {"get": secured(json!([{"Key": [], "Second": []}, {"Key": []}]))},
             "/items": {"post": post}
         }
@@ -89,6 +101,39 @@ fn least(schema: &Value, name: &str) -> Value {
     }
 }
 
+/// The least answer to branch `pick` of a challenge, or to its only alternative: what the
+/// schema requires beside its `oneOf`, with what the branch requires.
+fn answer(challenge: &Value, pick: usize) -> Value {
+    let schema = &challenge["schema"];
+    let Some(branches) = schema["oneOf"].as_array() else {
+        return least(schema, "");
+    };
+    let mut answer = match schema.get("type") {
+        Some(_) => least(schema, ""),
+        None => json!({}),
+    };
+    merge(
+        &mut answer,
+        least(&branches[pick.min(branches.len() - 1)], ""),
+    );
+    answer
+}
+fn merge(into: &mut Value, from: Value) {
+    match (into, from) {
+        (Value::Object(into), Value::Object(from)) => {
+            for (name, value) in from {
+                match into.get_mut(&name) {
+                    Some(existing) => merge(existing, value),
+                    None => {
+                        into.insert(name, value);
+                    }
+                }
+            }
+        }
+        (into, from) => *into = from,
+    }
+}
+
 /// Whether every member `earlier` holds, at any depth, `later` holds with the same value.
 fn contains(later: &Value, earlier: &Value) -> bool {
     match (later, earlier) {
@@ -125,8 +170,7 @@ async fn strictly(
                     !answered.contains(&challenge),
                     "{path}: a challenge repeats"
                 );
-                let offered = alternatives(&challenge);
-                let answer = least(&offered[pick.min(offered.len() - 1)], "");
+                let answer = answer(&challenge, pick);
                 assert!(
                     satisfies(&value(&challenge["schema"]), &answer.to_string()),
                     "{path}: {answer} does not satisfy {challenge}"
@@ -243,5 +287,87 @@ async fn overlapping_alternatives_take_exactly_one_answer_each() {
                 );
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn a_templated_server_with_supplied_variables() {
+    for (kind, version, [server, _, security]) in KINDS {
+        // One templated server: the supplied variables are asked for again, and the grant
+        // example is the origin they resolve to.
+        let src = source(kind, &document(version, &[TEMPLATED]), None);
+        let start = json!({"configuration": {server: {"variables": {"region": "two"}}}});
+        let (wire, answered) = strictly(&src, "/one", "get", "{}", Some(start), 0).await;
+        assert_eq!(answered.len(), 1, "{version}");
+        let configuration = &answered[0]["schema"]["properties"]["configuration"];
+        assert_eq!(
+            configuration["properties"][server],
+            json!({"const": {"variables": {"region": "two"}}})
+        );
+        assert_eq!(
+            configuration["properties"][security]["properties"]["origins"]["properties"]["Token"]["examples"],
+            json!([["https://two.example.test:443"]])
+        );
+        assert!(wire.target.starts_with(TWO), "{}", wire.target);
+        assert_eq!(wire.header("authorization"), Some("Bearer fixture-Token"));
+        // Two servers and two alternatives: the chosen server, variables included, is
+        // required once beside the branches, and every answer keeps it.
+        let src = source(kind, &document(version, &[TEMPLATED, ONE]), None);
+        let start =
+            json!({"configuration": {server: {"url": TEMPLATED, "variables": {"region": "two"}}}});
+        for (pick, expected) in [
+            (0, (None, Some("fixture-Key"))),
+            (1, (Some("Bearer fixture-Token"), None)),
+        ] {
+            let (wire, answered) =
+                strictly(&src, "/either", "get", "{}", Some(start.clone()), pick).await;
+            assert_eq!(answered.len(), 1, "{version}");
+            let schema = &answered[0]["schema"];
+            assert_eq!(
+                schema["properties"]["configuration"]["properties"][server],
+                json!({"const": {"url": TEMPLATED, "variables": {"region": "two"}}})
+            );
+            for branch in schema["oneOf"].as_array().unwrap() {
+                assert!(
+                    branch["properties"]["configuration"]["properties"]
+                        .get(server)
+                        .is_none()
+                );
+            }
+            assert!(wire.target.starts_with(TWO), "{}", wire.target);
+            assert_eq!(
+                (wire.header("authorization"), wire.header("x-key")),
+                expected,
+                "{version} {pick}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_large_server_choice_is_required_once() {
+    for (kind, version, [server, _, _]) in KINDS {
+        let mut document = document(version, &[]);
+        document["servers"] = json!([{
+            "url": "https://one.example.test/{prefix}",
+            "variables": {"prefix": {"default": "v1"}}
+        }]);
+        let src = source(kind, &document, None);
+        let prefix = "p".repeat(40 << 10);
+        let start = json!({"configuration": {server: {"variables": {"prefix": prefix}}}});
+        // Two alternatives each need everything, but the supplied server choice is required
+        // once beside them, so the challenge stays inside the SDK's default 64 KiB terminal
+        // error limit instead of failing the call.
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        let error = call(&provider, &src, "/either", "get", &["{}"], Some(&start))
+            .await
+            .unwrap_err();
+        let challenge = challenge(&error);
+        assert_eq!(alternatives(&challenge).len(), 2, "{version}");
+        let text = challenge.to_string();
+        assert_eq!(text.matches(&prefix).count(), 1);
+        assert!(text.len() < 64 << 10, "{}", text.len());
+        assert!(seen.borrow().is_empty());
     }
 }

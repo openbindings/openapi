@@ -5,7 +5,9 @@
 //! already used, unchanged, and everything the step that challenges needs. The kinds read
 //! two context members: `credentials`, keyed by security scheme name, and
 //! `configuration`, keyed by configuration point. Alternatives are titled `oneOf`
-//! branches, and each requires its own exact scheme set, so no answer satisfies two.
+//! branches, and each requires its own exact scheme set, so no answer satisfies two. The
+//! points already used are required once, beside the branches, so a large supplied value
+//! is not repeated in each.
 //!
 //! Every challenge is written incrementally through a writer bounded by
 //! `Options.result_bytes`: no repeated-origin tree is built first, and no truncated
@@ -27,23 +29,38 @@ pub(crate) enum Point<'a> {
 }
 
 /// A challenge under construction: one titled branch per alternative.
-pub(crate) struct Challenge {
+pub(crate) struct Challenge<'u> {
     writer: Bounded,
+    /// The points the attempt already used, each asked for again unchanged.
+    used: &'u [(&'u str, Point<'u>)],
     branches: usize,
     written: usize,
 }
-impl Challenge {
-    /// Begin a challenge with `branches` alternatives within `limit` bytes.
-    pub fn new(message: &str, branches: usize, limit: usize) -> Result<Self, InvocationError> {
+impl<'u> Challenge<'u> {
+    /// Begin a challenge with `branches` alternatives within `limit` bytes. With several,
+    /// the points already `used` are required once, beside the `oneOf`; a single
+    /// alternative is the whole schema and requires them itself.
+    pub fn new(
+        message: &str,
+        used: &'u [(&'u str, Point<'u>)],
+        branches: usize,
+        limit: usize,
+    ) -> Result<Self, InvocationError> {
         let mut writer = Bounded::new(limit);
         writer.raw("{\"message\":")?;
         writer.string(message)?;
-        writer.raw(",\"schema\":")?;
+        writer.raw(",\"schema\":{")?;
         if branches > 1 {
-            writer.raw("{\"oneOf\":[")?;
+            if !used.is_empty() {
+                writer.raw("\"type\":\"object\",\"properties\":{")?;
+                writer.configuration(used.iter())?;
+                writer.raw("},\"required\":[\"configuration\"],")?;
+            }
+            writer.raw("\"oneOf\":[")?;
         }
         Ok(Self {
             writer,
+            used,
             branches,
             written: 0,
         })
@@ -60,8 +77,11 @@ impl Challenge {
             self.writer.raw(",")?;
         }
         self.written += 1;
+        let used = if self.branches == 1 { self.used } else { &[] };
         let w = &mut self.writer;
-        w.raw("{")?;
+        if self.branches > 1 {
+            w.raw("{")?;
+        }
         if let Some(title) = title {
             w.raw("\"title\":")?;
             w.string(title)?;
@@ -73,11 +93,11 @@ impl Challenge {
             w.credentials(credentials)?;
             required.push("credentials");
         }
-        if !points.is_empty() {
+        if !used.is_empty() || !points.is_empty() {
             if !required.is_empty() {
                 w.raw(",")?;
             }
-            w.configuration(points)?;
+            w.configuration(used.iter().chain(points))?;
             required.push("configuration");
         }
         w.raw("},\"required\":")?;
@@ -101,14 +121,15 @@ impl Challenge {
 }
 
 /// A challenge with one alternative that asks for configuration alone: the points already
-/// used, then the choice this attempt needs.
+/// `used`, then the choice this attempt needs.
 pub(crate) fn configuration(
     message: &str,
-    points: &[(&str, Point<'_>)],
+    used: &[(&str, Point<'_>)],
+    choice: (&str, Point<'_>),
     limit: usize,
 ) -> InvocationError {
-    let built = Challenge::new(message, 1, limit).and_then(|mut challenge| {
-        challenge.branch(None, &[], points)?;
+    let built = Challenge::new(message, used, 1, limit).and_then(|mut challenge| {
+        challenge.branch(None, &[], &[choice])?;
         challenge.finish()
     });
     match built {
@@ -179,9 +200,12 @@ impl Bounded {
         self.raw("}")
     }
     /// `"configuration"`: each point with what it needs there, all required.
-    fn configuration(&mut self, points: &[(&str, Point<'_>)]) -> Result<(), InvocationError> {
+    fn configuration<'p>(
+        &mut self,
+        points: impl Iterator<Item = &'p (&'p str, Point<'p>)> + Clone,
+    ) -> Result<(), InvocationError> {
         self.raw("\"configuration\":{\"type\":\"object\",\"properties\":{")?;
-        for (i, (name, point)) in points.iter().enumerate() {
+        for (i, (name, point)) in points.clone().enumerate() {
             if i > 0 {
                 self.raw(",")?;
             }
@@ -190,7 +214,7 @@ impl Bounded {
             self.point(point)?;
         }
         self.raw("},\"required\":")?;
-        self.list(points.iter().map(|(name, _)| *name))?;
+        self.list(points.map(|(name, _)| *name))?;
         self.raw("}")
     }
     fn point(&mut self, point: &Point<'_>) -> Result<(), InvocationError> {
@@ -265,7 +289,7 @@ mod tests {
         serde_json_compat::from_str(data.value().value().get("schema").unwrap().text()).unwrap()
     }
     fn challenge(limit: usize) -> Result<InvocationError, InvocationError> {
-        let mut c = Challenge::new("Supply a token.", 1, limit)?;
+        let mut c = Challenge::new("Supply a token.", &[], 1, limit)?;
         c.branch(
             Some("Token"),
             &[("Token", "A bearer token.")],
@@ -284,12 +308,15 @@ mod tests {
     #[test]
     fn configuration_challenges_are_bounded_too() {
         let urls = ["https://one.test", "https://two.test"];
-        let points = [("server", Point::Server(&urls))];
+        let choice = || ("server", Point::Server(&urls));
         assert_eq!(
-            configuration("Choose.", &points, 4096).code(),
+            configuration("Choose.", &[], choice(), 4096).code(),
             "CONTEXT_REQUIRED"
         );
-        assert_eq!(configuration("Choose.", &points, 64).code(), "ERR_REFUSED");
+        assert_eq!(
+            configuration("Choose.", &[], choice(), 64).code(),
+            "ERR_REFUSED"
+        );
     }
     #[test]
     fn repeated_origins_stop_at_the_incremental_limit() {
@@ -301,23 +328,27 @@ mod tests {
     }
     #[test]
     fn branches_require_their_exact_scheme_sets_after_the_points_already_used() {
-        let used = JsonValue::parse(r#"{"url":"https://two.test"}"#).unwrap();
-        let mut c = Challenge::new("Choose.", 2, 4096).unwrap();
+        let value = JsonValue::parse(r#"{"url":"https://two.test"}"#).unwrap();
+        let used = [("server", Point::Same(value.view()))];
+        let mut c = Challenge::new("Choose.", &used, 2, 4096).unwrap();
         for names in [&["A"][..], &[]] {
-            let points = [
-                ("server", Point::Same(used.view())),
-                ("security", Point::Security(names, "https://two.test:443")),
-            ];
+            let points = [("security", Point::Security(names, "https://two.test:443"))];
             let credentials: Vec<_> = names.iter().map(|n| (*n, "A key.")).collect();
             c.branch(Some("title"), &credentials, &points).unwrap();
         }
         let schema = schema(c.finish().unwrap());
-        let configuration = |i: usize| schema["oneOf"][i]["properties"]["configuration"].clone();
-        assert_eq!(configuration(0)["required"], json!(["server", "security"]));
+        // The point already used is required once, beside the branches.
+        assert_eq!(schema["required"], json!(["configuration"]));
         assert_eq!(
-            configuration(0)["properties"]["server"],
-            json!({"const": {"url": "https://two.test"}})
+            schema["properties"]["configuration"],
+            json!({
+                "type": "object",
+                "properties": {"server": {"const": {"url": "https://two.test"}}},
+                "required": ["server"]
+            })
         );
+        let configuration = |i: usize| schema["oneOf"][i]["properties"]["configuration"].clone();
+        assert_eq!(configuration(0)["required"], json!(["security"]));
         let security = configuration(0)["properties"]["security"].clone();
         assert_eq!(security["required"], json!(["schemes", "origins"]));
         assert_eq!(
@@ -335,8 +366,22 @@ mod tests {
         );
         assert_eq!(schema["oneOf"][1]["required"], json!(["configuration"]));
         // A challenge whose branches were not all written is never offered.
-        let mut short = Challenge::new("Choose.", 2, 4096).unwrap();
+        let mut short = Challenge::new("Choose.", &[], 2, 4096).unwrap();
         short.branch(Some("A"), &[], &[]).unwrap();
         assert!(short.finish().is_err());
+    }
+    #[test]
+    fn a_large_point_already_used_is_written_once() {
+        let large = format!(r#"{{"variables":{{"host":"{}"}}}}"#, "h".repeat(20000));
+        let value = JsonValue::parse(&large).unwrap();
+        let used = [("server", Point::Same(value.view()))];
+        let mut c = Challenge::new("Choose.", &used, 3, 1 << 20).unwrap();
+        for names in [&["A"][..], &["B"], &[]] {
+            let points = [("security", Point::Security(names, "https://h.test:443"))];
+            c.branch(Some("title"), &[], &points).unwrap();
+        }
+        let text = c.finish().unwrap().to_json().unwrap().text().to_owned();
+        assert_eq!(text.matches(&"h".repeat(20000)).count(), 1);
+        assert!(text.len() < 20000 + 4096, "{}", text.len());
     }
 }
