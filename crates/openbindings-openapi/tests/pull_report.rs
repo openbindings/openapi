@@ -203,6 +203,14 @@ async fn bindings_naming_no_target_are_unmatched_and_adapted_ones_unassessed() {
                 &["bindings", "adapted"],
                 binding(json!({"path": "/health", "method": "get", "output": "$"})),
             ),
+            Edit::set(
+                &["bindings", "undefined"],
+                binding(json!({"path": "/health", "method": "get", "operationId": "health"})),
+            ),
+            Edit::set(
+                &["bindings", "gone-undefined"],
+                binding(json!({"path": "/gone", "method": "get", "operationId": "gone"})),
+            ),
         ],
     );
     let (result, pulled) = report(changed).await;
@@ -236,8 +244,18 @@ async fn bindings_naming_no_target_are_unmatched_and_adapted_ones_unassessed() {
             Some("openbindings.openapi.adaptation-unimplemented")
         )
     );
+    // A member the kinds do not define has no meaning: the data still names its target,
+    // which this implementation cannot judge, since it refuses such data.
+    assert_eq!(
+        status("undefined"),
+        ("unassessed", Some("openbindings.openapi.undefined-member"))
+    );
+    assert_eq!(
+        status("gone-undefined"),
+        ("unmatched", Some("openbindings.openapi.target-absent"))
+    );
     assert_eq!(status("health"), ("current", None));
-    assert_eq!(entries.len(), 7);
+    assert_eq!(entries.len(), 9);
     assert!(sdk::added(&pulled.result).is_empty());
 }
 

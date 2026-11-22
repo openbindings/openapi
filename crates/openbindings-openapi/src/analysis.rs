@@ -154,6 +154,9 @@ impl Prepared {
             .collect()
     }
 }
+/// Check that `value` is an object whose members are among `allowed`, each once. A member
+/// the kinds do not define has no meaning, so it is valid data this implementation
+/// does not support; a repeated name makes the data invalid.
 pub(crate) fn object(value: JsonRef<'_>, allowed: &[&str]) -> Result<(), Error> {
     let members = value
         .members()
@@ -164,11 +167,11 @@ pub(crate) fn object(value: JsonRef<'_>, allowed: &[&str]) -> Result<(), Error> 
             .name
             .as_str()
             .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "invalid-member-name"))?;
-        if !allowed.contains(&name) || !names.insert(name) {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "unknown-or-duplicate-member",
-            ));
+        if !names.insert(name) {
+            return Err(Error::new(ErrorKind::InvalidInput, "duplicate-member"));
+        }
+        if !allowed.contains(&name) {
+            return Err(Error::new(ErrorKind::Unsupported, "undefined-member"));
         }
     }
     Ok(())

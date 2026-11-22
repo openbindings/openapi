@@ -311,21 +311,22 @@ async fn data_members_and_forms_outside_the_kind_are_refused() {
             "invalid",
             "document-invalid",
         ),
-        // The earlier carrier's identity member has no meaning under these kinds.
+        // The earlier carrier's identity member, like any member the kinds do not define,
+        // has no meaning; this implementation refuses it as unsupported.
         (
             format!(r#"{{"document":{text},"retrievalUri":"{LOCATION}"}}"#),
-            "invalid",
-            "unknown-or-duplicate-member",
+            "unsupported",
+            "undefined-member",
         ),
         (
             format!(r#"{{"document":{object},"surprise":true}}"#),
-            "invalid",
-            "unknown-or-duplicate-member",
+            "unsupported",
+            "undefined-member",
         ),
         (
             format!(r#"{{"document":{text},"document":{text}}}"#),
             "invalid",
-            "unknown-or-duplicate-member",
+            "duplicate-member",
         ),
         (
             format!(r#"{{"document":{object},"location":17}}"#),

@@ -122,12 +122,23 @@ async fn the_source_data_schema_agrees_with_what_the_kinds_admit() {
                 assert!(code.ends_with("-unimplemented"), "{code}");
             }
         }
-        // Data the schema refuses is refused by the check as well.
+        // A member the kinds do not define satisfies the schema and has no meaning; this
+        // implementation refuses it as unsupported.
+        let undefined = json!({"document": text, "surprise": true}).to_string();
+        assert!(satisfies(&schema, &undefined), "{kind}");
+        assert_eq!(
+            sdk::rejected(&provider, kind, &undefined).await,
+            (
+                "openbindings.openapi.undefined-member".to_owned(),
+                "The source is within the kind, but this implementation does not support it."
+                    .to_owned()
+            )
+        );
+        // A sample of data the schema refuses, each refused by the check as well.
         for data in [
             "null".to_owned(),
             "{}".to_owned(),
             r#"{"document":7}"#.to_owned(),
-            json!({"document": text, "surprise": true}).to_string(),
             json!({"document": text, "location": "relative/api.json"}).to_string(),
             json!({"document": text, "location": format!("{LOCATION}#top")}).to_string(),
             r#"{"document":{"info":{}}}"#.to_owned(),
@@ -145,21 +156,30 @@ async fn the_binding_data_schema_agrees_with_what_invocation_admits() {
     let schema = describe(&provider, KIND_31).await.binding_data().unwrap();
     let target = json!({"path": "/ping", "method": "get"});
     assert!(satisfies(&schema, &target.to_string()));
-    // The adaptation members are the kinds' own; this implementation refuses them.
-    for member in ["input", "output", "failure"] {
-        let mut adapted = target.clone();
-        adapted[member] = json!("$");
-        assert!(satisfies(&schema, &adapted.to_string()), "{member}");
+    // The adaptation members are the kinds' own, and a member the kinds do not define has
+    // no meaning; both satisfy the schema, and this implementation refuses both.
+    for member in ["input", "output", "failure", "operationId"] {
+        let mut extended = target.clone();
+        extended[member] = json!("$");
+        assert!(satisfies(&schema, &extended.to_string()), "{member}");
     }
-    for data in [
-        json!(null),
-        json!({"path": "/ping"}),
-        json!({"path": "/ping", "method": "GET"}),
-        json!({"path": "ping", "method": "get"}),
-        json!({"path": "/ping", "method": "get", "operationId": "ping"}),
-        json!({"path": "/ping", "method": "get", "input": 7}),
-    ] {
-        assert!(!satisfies(&schema, &data.to_string()), "{data}");
+    let refused = [
+        (
+            json!({"path": "/ping", "method": "get", "output": "$"}),
+            true,
+        ),
+        (
+            json!({"path": "/ping", "method": "get", "operationId": "ping"}),
+            true,
+        ),
+        (json!(null), false),
+        (json!({"path": "/ping"}), false),
+        (json!({"path": "/ping", "method": "GET"}), false),
+        (json!({"path": "ping", "method": "get"}), false),
+        (json!({"path": "/ping", "method": "get", "input": 7}), false),
+    ];
+    for (data, valid) in refused {
+        assert_eq!(satisfies(&schema, &data.to_string()), valid, "{data}");
         let host = OpenApi::default().with_transport(
             |_: dynamic_openapi_client::transport::PreparedRequest, _| async {
                 unreachable!("refused before any request") as dynamic_openapi_client::Outcome

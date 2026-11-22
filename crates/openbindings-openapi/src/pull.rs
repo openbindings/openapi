@@ -88,6 +88,8 @@ enum Bound<'p> {
     Absent,
     /// A target with value adaptation members this implementation does not evaluate.
     Adapted(usize),
+    /// A target with members the kinds do not define, which this implementation refuses.
+    Undefined(usize),
     /// Exactly the target form for this operation.
     Target(usize, &'p analysis::Unit),
 }
@@ -169,6 +171,13 @@ impl<'a> Pull<'a> {
                         "The binding carries value adaptation, which this implementation does not evaluate.",
                     )?
                 }
+                Bound::Undefined(index) => {
+                    bound.insert(index);
+                    unassessed(
+                        "undefined-member",
+                        "The binding's data has members the kinds do not define, which this implementation does not accept.",
+                    )?
+                }
                 Bound::Target(index, unit) => {
                     bound.insert(index);
                     self.judge(&binding.operation(), unit)?
@@ -188,20 +197,16 @@ impl<'a> Pull<'a> {
         let (Some(path), Some(method)) = (target("path"), target("method")) else {
             return Bound::Unrecognized;
         };
-        if analysis::object(
-            data.view(),
-            &["path", "method", "input", "output", "failure"],
-        )
-        .is_err()
-        {
-            return Bound::Unrecognized;
-        }
-        match self.targets.get(&(path, method)) {
-            None => Bound::Absent,
-            Some(&index) if analysis::object(data.view(), &["path", "method"]).is_ok() => {
-                Bound::Target(index, &self.prepared.units[index])
-            }
-            Some(&index) => Bound::Adapted(index),
+        let Some(&index) = self.targets.get(&(path, method)) else {
+            return Bound::Absent;
+        };
+        let only = |members: &[&str]| analysis::object(data.view(), members).is_ok();
+        if only(&["path", "method"]) {
+            Bound::Target(index, &self.prepared.units[index])
+        } else if only(&["path", "method", "input", "output", "failure"]) {
+            Bound::Adapted(index)
+        } else {
+            Bound::Undefined(index)
         }
     }
 

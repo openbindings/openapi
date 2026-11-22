@@ -597,7 +597,8 @@ target by its data, never by position:
 | An operation declaring an output schema | `unassessed`, `output-not-projected` |
 | A target this implementation cannot represent | `unassessed`, with its reason |
 | Data carrying an adaptation member | `unassessed`, `adaptation-unimplemented` |
-| `{path, method}` naming no target the source enumerates | `unmatched`, `target-absent` |
+| Data naming a target with a member the kinds do not define | `unassessed`, `undefined-member` |
+| A `path` and `method` naming no target the source enumerates | `unmatched`, `target-absent` |
 | Any other data | `unmatched`, `binding-data-unrecognized` |
 
 Comparisons follow the comparison profile with the source puller's reference rule: the

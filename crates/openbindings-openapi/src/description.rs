@@ -38,9 +38,9 @@ impl Kind {
         format!(
             "OpenAPI {minor} descriptions, read under OpenAPI {text}. A source embeds the entry \
              document, optionally with its location; a binding names one operation by its exact \
-             Paths key and lowercase method, and the operation's input is the native HTTP request \
-             {{path, query, header, cookie, body}}. A private kind of the OpenBindings OpenAPI \
-             adapter, not a published standard."
+             Paths key and lowercase method. Without an input adaptation in the binding, the \
+             operation's input is the native HTTP request {{path, query, header, cookie, body}}. \
+             A private kind of the OpenBindings OpenAPI adapter, not a published standard."
         )
     }
     /// The schema of this kind's source data: `document`, `location`, or both.
@@ -70,13 +70,14 @@ impl Kind {
                     "pattern": "^[A-Za-z][A-Za-z0-9+.-]*:[^#]*$"
                 }
             },
-            "minProperties": 1,
-            "additionalProperties": false
+            "minProperties": 1
         })
     }
 }
 
 /// The schema of both kinds' binding data: the target, plus the JSONata adaptation members.
+/// Like the source data schema, it describes the kinds, so a member they do not define is
+/// allowed and has no meaning; this implementation refuses one as unsupported.
 fn binding_data() -> Value {
     let adaptation = |text: &str| json!({"type": "string", "description": text});
     json!({
@@ -97,8 +98,7 @@ fn binding_data() -> Value {
             "output": adaptation("A JSONata expression from a final 2xx response to the output value."),
             "failure": adaptation("A JSONata expression from a final non-2xx response to an output value; producing nothing leaves the call unsuccessful.")
         },
-        "required": ["path", "method"],
-        "additionalProperties": false
+        "required": ["path", "method"]
     })
 }
 
