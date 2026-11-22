@@ -1,6 +1,7 @@
 use crate::{Error, ErrorKind, Kind, Options, check, json};
 use dynamic_openapi_client::{
-    Document, Operation, ParameterLocation,
+    Diagnostic, Document, Operation, ParameterLocation,
+    diagnostics::Code,
     exact::{Value, ValueKind},
     graph::{DocumentBuilder, ResourceInput},
     inspect::Method,
@@ -229,9 +230,10 @@ pub(crate) fn prepare(
     let mut limits = options.limits.clone();
     limits.redirects = limits.redirects.min(crate::redirect::MAX);
     let mut builder = DocumentBuilder::new(limits, options.graph_limits.clone());
-    let entry = builder
-        .add(input)
-        .map_err(|_| Error::new(ErrorKind::InvalidInput, "document-admission"))?;
+    let entry = builder.add(input).map_err(|diagnostic| {
+        limited(&diagnostic, "document-limit")
+            .unwrap_or_else(|| Error::new(ErrorKind::InvalidInput, "document-admission"))
+    })?;
     for resource in &options.resources {
         check(control)?;
         builder
@@ -412,6 +414,11 @@ fn restricts_nothing(kind: Kind, keyword: &str, value: &Value) -> bool {
     ) || keyword.starts_with("x-")
         || (kind == Kind::OpenApi30 && keyword == "nullable" && value.as_bool() == Some(false))
 }
+/// A client diagnostic of an exhausted budget, as this adapter's operational failure with
+/// the fixed `code`: a budget is not a verdict on the source. `None` for any other.
+fn limited(diagnostic: &Diagnostic, code: &'static str) -> Option<Error> {
+    (diagnostic.code() == Code::Limit).then(|| Error::new(ErrorKind::Limit, code))
+}
 /// Why [`profile`] has no profile for an operation.
 enum NoProfile {
     /// The operation is unsupported, for this reason.
@@ -459,9 +466,12 @@ fn profile(
     {
         return Err("callbacks-unimplemented".into());
     }
-    let d = operation
-        .describe()
-        .map_err(|_| "operation-description-unavailable")?;
+    let d = operation.describe().map_err(|diagnostic| {
+        limited(&diagnostic, "description-limit").map_or(
+            NoProfile::Unsupported("operation-description-unavailable"),
+            NoProfile::Stopped,
+        )
+    })?;
     let security = d
         .security
         .iter()

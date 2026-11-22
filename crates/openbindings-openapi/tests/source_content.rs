@@ -434,3 +434,77 @@ async fn data_members_and_forms_outside_the_kind_are_refused() {
         assert!(seen.borrow().is_empty());
     }
 }
+
+/// The provider's own error of a source check that fails operationally.
+async fn check_failure(checker: &OpenApi, kind: &str, data: &str) -> openbindings_openapi::Error {
+    use openbindings_kind_description::{
+        CancellationToken, CheckFailure, CheckSourceRequest, KindError, SourceCheckerExt,
+    };
+    let request =
+        CheckSourceRequest::new(kind, Some(JsonValue::parse(data).unwrap()), None).unwrap();
+    match checker
+        .check_source(request, CancellationToken::new())
+        .await
+    {
+        Err(KindError::Provider(CheckFailure::Operational(error))) => error,
+        Ok(_) => panic!("the source is accepted"),
+        Err(_) => panic!("the check fails without an operational failure"),
+    }
+}
+
+#[tokio::test]
+async fn an_exhausted_client_budget_is_an_operational_failure_not_a_verdict() {
+    for (kind, version) in [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")] {
+        let document = serde_json_compat::json!({
+            "openapi": version,
+            "info": {"title": "Budgets", "version": "1"},
+            "servers": [{"url": "https://budgets.example.test"}],
+            "paths": {"/items/{id}": {"get": {
+                "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                "responses": {"200": {"description": "JSON", "content": {"application/json": {}}}}
+            }}}
+        });
+        let data = serde_json_compat::json!({"document": document.to_string()}).to_string();
+        let src = source(kind, &data);
+        // An entry longer than the client's document budget, though within source_bytes,
+        // and an operation whose description exceeds the client's descriptor budget.
+        let mut small_document = Options::default();
+        small_document.limits.document_bytes = 64;
+        let mut small_description = Options::default();
+        small_description.limits.descriptor_work = 2;
+        for (options, code) in [
+            (small_document, "document-limit"),
+            (small_description, "description-limit"),
+        ] {
+            let checker = OpenApi::new(options.clone()).unwrap();
+            let error = check_failure(&checker, kind, &data).await;
+            assert_eq!(
+                (error.kind(), error.code()),
+                (ErrorKind::Limit, code),
+                "{version}"
+            );
+            let error = sdk::pull(&checker, sdk::empty(kind, &data), sdk::SOURCE)
+                .await
+                .err()
+                .map(sdk::operational)
+                .unwrap();
+            assert_eq!(
+                (error.kind(), error.code()),
+                (ErrorKind::Limit, code),
+                "{version}"
+            );
+            let seen = Seen::default();
+            let provider = OpenApi::new(options)
+                .unwrap()
+                .with_transport(host(seen.clone()));
+            assert_eq!(
+                call(&provider, &src, "/items/{id}", r#"{"path":{"id":"a"}}"#)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED"
+            );
+            assert!(seen.borrow().is_empty());
+        }
+    }
+}
