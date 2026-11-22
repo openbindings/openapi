@@ -396,14 +396,15 @@ fn prepare_request<T>(
         .0
         .map_err(|_| refused())
 }
-/// A context the adapter reads is admitted whole, whichever point is read: within
-/// `Options.context_bytes`, and with no member name repeated at any depth. Both are
-/// bounded queries of the parsed value, not walks of it.
+/// A context the adapter reads is admitted whole, whichever point is read, within
+/// `Options.context_bytes`. No member name repeats at any depth: the SDK's `Context` admits
+/// none, and its only constructor checks, so even a direct call of the hook carries an
+/// admitted context.
 fn admit_context<'c>(
     context: &'c JsonValue,
     options: &crate::Options,
 ) -> Result<&'c JsonValue, InvocationError> {
-    if context.bytes().len() > options.context_bytes || context.has_duplicate_names() {
+    if context.bytes().len() > options.context_bytes {
         return Err(InvocationError::refused());
     }
     Ok(context)

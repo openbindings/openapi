@@ -124,9 +124,8 @@ async fn invoke<P: BindingInvoker>(
 }
 #[tokio::test]
 async fn preflight_makes_no_prediction_without_dispatch() {
-    // The adapter keeps the provider's default preflight hook, which declares
-    // none; the facade admits the request, finds no hook and predicts nothing,
-    // without dispatching.
+    // The adapter's preflight hook makes no prediction: the checked call admits the
+    // request and returns no challenge, without dispatching.
     let count = Rc::new(Cell::new(0));
     let provider = OpenApi::default().with_transport(transport(
         count.clone(),

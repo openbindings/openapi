@@ -504,8 +504,8 @@ prediction and does not prove authentication readiness.
 
 Whenever the adapter reads the context, it first admits the **whole encoded context**
 under `Options.context_bytes` (default 64 KiB), including unrelated fields. The SDK admits
-no context that repeats a member name at any depth, and the adapter refuses one too
-before any request. Every invocation that gets as far
+no context that repeats a member name at any depth, so none reaches the adapter, even
+through a direct call of its hook. Every invocation that gets as far
 as choosing its server reads a supplied context, since `<kind>.server` applies even with
 one server, so secured and unsecured operations agree; an unsecured operation still reads
 no credentials. Public security metadata and incrementally constructed challenges are
