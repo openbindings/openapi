@@ -27,7 +27,8 @@ pub(crate) struct Prepared {
     pub extra_interactions: bool,
     /// The entry document's Paths keys that hold no template, which a request matches
     /// before any templated key: a templated target whose path expands to one of them
-    /// cannot be sent. Kept with each percent-encoded triple's digits in uppercase.
+    /// cannot be sent. Kept as the URL Standard serializes a path, with each
+    /// percent-encoded triple's digits in uppercase, as the target's path is compared.
     pub concrete: BTreeSet<String>,
     /// Server declarations examined while preparing.
     #[cfg(test)]
@@ -457,8 +458,9 @@ pub(crate) fn prepare(
     for (key, _) in paths.iter().flat_map(|p| p.members().into_iter().flatten()) {
         if key.contains('{') {
             *hierarchies.entry(hierarchy(key)).or_default() += 1;
-        } else {
-            concrete.insert(uppercase_escapes(key));
+        } else if let Ok(url) = url::Url::parse(&format!("http://paths.invalid{key}")) {
+            // The key as the URL Standard serializes a path, as the target's path is.
+            concrete.insert(uppercase_escapes(url.path()));
         }
     }
     for unit in &mut units {
