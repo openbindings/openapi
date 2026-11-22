@@ -1,5 +1,6 @@
 //! Authenticated calls shared by native and local Wasm qualification: security
-//! alternatives, credential origins, challenges, server choice and context bounds.
+//! alternatives, credentials keyed by the destination's canonical origin, challenges,
+//! server choice and context bounds.
 use crate::wire_json::{Value, json};
 use crate::{Source, call, conformant, drive, event, invoker, pull};
 use dynamic_openapi_client::{
@@ -14,13 +15,15 @@ use openbindings_invocation::{
     BindingInvoker, BindingInvokerExt, CancellationToken, Context, ContextShapeError,
     InvocationError, InvocationSupport, OutputEvent,
 };
-use openbindings_openapi::{OpenApi, Options};
+use openbindings_openapi::{CODE_RESPONSE, CODE_STATUS, OpenApi, Options};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
     sync::Arc,
 };
 pub const OUTPUT: &str = r#"{"ok":true,"n":9007199254740993,"label":"雪"}"#;
+/// The canonical origin of the fixtures' one server, which keys their credentials.
+pub const ORIGIN: &str = "https://api.example.test";
 pub fn value(v: Value) -> JsonValue {
     JsonValue::parse(v.to_string()).unwrap()
 }
@@ -61,17 +64,9 @@ pub fn alternatives(challenge: &Value) -> Vec<Value> {
         None => vec![schema.clone()],
     }
 }
-/// What an alternative asks for at the configuration point `point`.
-pub fn at_point<'a>(alternative: &'a Value, point: &str) -> &'a Value {
-    &alternative["properties"]["configuration"]["properties"][point]
-}
-/// The credential names an alternative asks for.
+/// The credential names an alternative asks for, under the fixtures' origin.
 pub fn asked_credentials(alternative: &Value) -> Vec<String> {
-    names(&alternative["properties"]["credentials"]["required"])
-}
-/// The scheme names whose origin grants an alternative asks for at `point`.
-pub fn asked_grants(alternative: &Value, point: &str) -> Vec<String> {
-    names(&at_point(alternative, point)["properties"]["origins"]["required"])
+    names(&alternative["properties"]["credentials"]["properties"][ORIGIN]["required"])
 }
 fn names(list: &Value) -> Vec<String> {
     list.as_array()
@@ -90,9 +85,10 @@ pub fn unadmitted(text: &str) {
         Err(ContextShapeError::DuplicateMember)
     ));
 }
-pub fn context(kind: &str, names: &[&str]) -> Value {
+/// A context choosing the alternative of exactly these schemes, with a credential for each
+/// under the fixtures' origin.
+pub fn context(names: &[&str]) -> Value {
     let mut credentials = crate::wire_json::Map::new();
-    let mut origins = crate::wire_json::Map::new();
     for n in names {
         credentials.insert(
             (*n).into(),
@@ -102,9 +98,8 @@ pub fn context(kind: &str, names: &[&str]) -> Value {
                 "fixture-key-A"
             }),
         );
-        origins.insert((*n).into(), json!(["https://api.example.test"]));
     }
-    json!({"credentials":credentials,"configuration":{format!("{kind}.security"):{"schemes":names,"origins":origins}}})
+    json!({"security":names,"credentials":{ORIGIN:credentials}})
 }
 #[derive(Default)]
 pub struct Seen {
@@ -239,7 +234,6 @@ fn assert_wire(seen: &Seen, row: &Value) {
 pub async fn suite(v30: bool) {
     let (kind, text, manual, variants) = edition(v30);
     let src = source(kind, text);
-    let point = format!("{kind}.security");
     let oracle: Value =
         crate::wire_json::from_str(include_str!("auth-fixtures/wire-oracle.json")).unwrap();
     let (result, generated) = pull(&OpenApi::default(), src.alone("api"), "api").await;
@@ -282,8 +276,8 @@ pub async fn suite(v30: bool) {
             .iter()
             .map(|n| n.as_str().unwrap())
             .collect();
-        let mut c = context(kind, &names);
-        c["credentials"] = row["credentials"].clone();
+        let mut c = context(&names);
+        c["credentials"] = json!({ORIGIN: row["credentials"]});
         let c = value(c);
         let path = row["path"].as_str().unwrap();
         let method = row["method"].as_str().unwrap().to_lowercase();
@@ -338,7 +332,7 @@ pub async fn suite(v30: bool) {
                 &s,
                 "/items",
                 "get",
-                Some(&value(context(kind, &["ServiceToken"]))),
+                Some(&value(context(&["ServiceToken"]))),
                 &["{}"]
             )
             .await
@@ -362,12 +356,9 @@ pub async fn suite(v30: bool) {
         ("reordered", vec!["PartnerKey"]),
     ] {
         let s = source(kind, &variants[n].to_string());
-        let mut c = context(kind, &names);
+        let mut c = context(&names);
         if n == "duplicate-alternatives" {
-            c["configuration"][&point]
-                .as_object_mut()
-                .unwrap()
-                .remove("schemes");
+            c.as_object_mut().unwrap().remove("security");
         }
         let seen = Rc::new(Seen::default());
         let p = OpenApi::default().with_transport(host(seen.clone(), 200, OUTPUT));
@@ -392,7 +383,7 @@ pub async fn suite(v30: bool) {
                 &s,
                 "/items",
                 "get",
-                Some(&value(context(kind, &names))),
+                Some(&value(context(&names))),
                 &["{}"]
             )
             .await
@@ -402,8 +393,10 @@ pub async fn suite(v30: bool) {
         );
         assert_eq!(seen.calls.get(), 0);
     }
-    let good = context(kind, &["ServiceToken"]);
+    let good = context(&["ServiceToken"]);
     let mut contexts: Vec<(Value, &str)> = vec![(json!({}), "CONTEXT_REQUIRED")];
+    // A credential not in its scheme's form, or one the bearer mechanism cannot carry,
+    // refuses rather than counting as absent.
     for v in [
         Value::Null,
         json!(23),
@@ -412,54 +405,49 @@ pub async fn suite(v30: bool) {
         json!("fixture-bearer-A\r\ninject: x"),
     ] {
         let mut c = good.clone();
-        c["credentials"]["ServiceToken"] = v;
+        c["credentials"][ORIGIN]["ServiceToken"] = v;
         contexts.push((c, "ERR_REFUSED"));
     }
-    for v in [
-        json!(null),
-        json!([]),
-        json!([23]),
-        json!(["not-a-url"]),
-        json!(["https://api.example.test", "not-a-url"]),
-        json!(["http://api.example.test"]),
-        json!(["https://api.example.test:444"]),
-        json!(["https://source.example.test"]),
+    // A key that is not a canonical origin refuses; a canonical origin of another
+    // destination holds nothing for this one, so the chosen alternative's credential is
+    // asked for.
+    for (key, code) in [
+        ("https://api.example.test/", "ERR_REFUSED"),
+        ("https://api.example.test/tenant", "ERR_REFUSED"),
+        ("https://api.example.test:443", "ERR_REFUSED"),
+        ("HTTPS://API.EXAMPLE.TEST", "ERR_REFUSED"),
+        ("not-a-url", "ERR_REFUSED"),
+        ("ServiceToken", "ERR_REFUSED"),
+        ("http://api.example.test", "CONTEXT_REQUIRED"),
+        ("https://api.example.test:444", "CONTEXT_REQUIRED"),
+        ("https://source.example.test", "CONTEXT_REQUIRED"),
     ] {
         let mut c = good.clone();
-        c["configuration"][&point]["origins"]["ServiceToken"] = v;
-        contexts.push((c, "ERR_REFUSED"));
+        c["credentials"] = json!({key: {"ServiceToken": "fixture-bearer-A"}});
+        contexts.push((c, code));
     }
-    for v in [
-        json!(["Unknown"]),
-        json!(["ServiceToken", "ServiceToken"]),
-        json!(null),
-        json!([]),
+    // A set naming no alternative asks for `security` again; one the kinds cannot read
+    // refuses.
+    for (v, code) in [
+        (json!(["Unknown"]), "CONTEXT_REQUIRED"),
+        (json!([]), "CONTEXT_REQUIRED"),
+        (json!(["ServiceToken", "ServiceToken"]), "ERR_REFUSED"),
+        (json!(null), "ERR_REFUSED"),
+        (json!("ServiceToken"), "ERR_REFUSED"),
     ] {
         let mut c = good.clone();
-        c["configuration"][&point]["schemes"] = v;
-        contexts.push((c, "ERR_REFUSED"));
+        c["security"] = v;
+        contexts.push((c, code));
     }
     let mut missing = good.clone();
     missing["credentials"] = json!({});
     contexts.push((missing, "CONTEXT_REQUIRED"));
-    let mut missing = good.clone();
-    missing["configuration"][&point]
-        .as_object_mut()
-        .unwrap()
-        .remove("origins");
-    contexts.push((missing, "CONTEXT_REQUIRED"));
-    let wrong_kind = if v30 {
-        openbindings_openapi::KIND_31
-    } else {
-        openbindings_openapi::KIND_30
-    };
-    contexts.push((context(wrong_kind, &["ServiceToken"]), "CONTEXT_REQUIRED"));
     let seen = Rc::new(Seen::default());
     let p = OpenApi::default().with_transport(host(seen.clone(), 200, OUTPUT));
     // Same provider: A then B then absent. Context is never retained in its cache.
     for token in ["fixture-bearer-A", "fixture-bearer-B"] {
         let mut c = good.clone();
-        c["credentials"]["ServiceToken"] = json!(token);
+        c["credentials"][ORIGIN]["ServiceToken"] = json!(token);
         assert!(
             binding_call(&p, &src, "/items", "get", Some(&value(c)), &["{}"])
                 .await
@@ -479,22 +467,22 @@ pub async fn suite(v30: bool) {
     }
     // A context repeating a member name never becomes an attempt's context.
     for c in [
-        r#"{"credentials":{"ServiceToken":"fixture-bearer-A","ServiceToken":"fixture-bearer-B"}}"#
-            .to_owned(),
-        format!(r#"{{"configuration":{{"{point}":{{"schemes":["ServiceToken"],"schemes":[]}}}}}}"#),
+        format!(
+            r#"{{"credentials":{{"{ORIGIN}":{{"ServiceToken":"fixture-bearer-A","ServiceToken":"fixture-bearer-B"}}}}}}"#
+        ),
+        r#"{"security":["ServiceToken"],"security":[]}"#.to_owned(),
     ] {
         unadmitted(&c);
         assert_eq!(seen.calls.get(), before);
     }
-    // Canonical origins; members the kinds do not define change nothing.
+    // Members the kinds do not define change nothing: the earlier interface's flat
+    // convenience supplies no credential, and beside the credential it is ignored.
     for alias in ["bearerToken", "equal"] {
         let mut c = good.clone();
         c["bearerToken"] = json!("fixture-CONFLICT");
         if alias != "equal" {
             c.as_object_mut().unwrap().remove("credentials");
         }
-        c["configuration"][&point]["origins"]["ServiceToken"] =
-            json!(["HTTPS://API.EXAMPLE.TEST:443"]);
         let before = seen.calls.get();
         let result = binding_call(&p, &src, "/items", "get", Some(&value(c)), &["{}"]).await;
         if alias == "equal" {
@@ -509,7 +497,6 @@ pub async fn suite(v30: bool) {
                 .clone();
             assert_eq!(sent, "Bearer fixture-bearer-A");
         } else {
-            // The earlier interface's flat convenience supplies no credential.
             let e = result.unwrap_err();
             let offered = alternatives(&challenge(&e));
             assert_eq!(asked_credentials(&offered[0]), ["ServiceToken"]);
@@ -517,7 +504,7 @@ pub async fn suite(v30: bool) {
         }
     }
     for alias in ["apiKey", "apiKeys"] {
-        let mut c = context(kind, &["PartnerKey"]);
+        let mut c = context(&["PartnerKey"]);
         c.as_object_mut().unwrap().remove("credentials");
         c[alias] = if alias == "apiKey" {
             json!("fixture-key-A")
@@ -540,32 +527,33 @@ pub async fn suite(v30: bool) {
         assert_eq!(seen.calls.get(), before);
     }
     for path in ["/choice", "/optional"] {
+        // A credential for another origin satisfies nothing here, so the anonymous
+        // alternative is used and no credential is sent.
         let before = seen.calls.get();
-        let e = binding_call(
+        binding_call(
             &p,
             &src,
             path,
             "get",
             Some(&value(
-                json!({"credentials":{"ServiceToken":"fixture-bearer-A"}}),
+                json!({"credentials":{"https://elsewhere.example.test":{"ServiceToken":"fixture-bearer-A"}}}),
             )),
             &["{}"],
         )
         .await
-        .unwrap_err();
-        assert_eq!(e.code(), "CONTEXT_REQUIRED");
-        assert_eq!(seen.calls.get(), before);
+        .unwrap();
+        assert_eq!(seen.calls.get(), before + 1);
         assert!(
-            binding_call(
-                &p,
-                &src,
-                path,
-                "get",
-                Some(&value(context(kind, &[]))),
-                &["{}"]
-            )
-            .await
-            .is_ok()
+            seen.wires.borrow().last().unwrap()["headers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|h| h[0] != "authorization")
+        );
+        assert!(
+            binding_call(&p, &src, path, "get", Some(&value(context(&[]))), &["{}"])
+                .await
+                .is_ok()
         );
     }
     let two = source(kind, &variants["two-servers"].to_string());
@@ -573,20 +561,27 @@ pub async fn suite(v30: bool) {
         .await
         .unwrap_err();
     let encoded = e.to_json().unwrap().text().to_owned();
-    assert!(encoded.contains(&format!("{kind}.server")));
+    assert!(encoded.contains("\"server\""));
+    assert!(!encoded.contains(kind));
     // The server is chosen first; no credential is asked for yet.
     assert!(!encoded.contains("\"credentials\""));
     let mut c = good.clone();
-    c["configuration"][format!("{kind}.server")] = json!({"url": "https://api.example.test"});
+    c["server"] = json!({"url": "https://api.example.test"});
     assert!(
         binding_call(&p, &two, "/items", "get", Some(&value(c)), &["{}"])
             .await
             .is_ok()
     );
-    // A final non-2xx completes unsuccessfully with no data, after its one request. The
-    // host's 302 carries no `Location`, so it is a final response, not a redirect to
-    // follow; `crate::responses` follows redirects that carry one.
-    for status in [401, 403, 302] {
+    // A final non-2xx completes unsuccessfully with no data, after its one request: a 401
+    // to that first request asks for the destination's credentials again, and any other
+    // status no `failure` maps completes with the kind's status code. The host's 302
+    // carries no `Location`, so it is a final response, not a redirect to follow;
+    // `crate::responses` follows redirects that carry one.
+    for (status, code) in [
+        (401, "CONTEXT_REQUIRED"),
+        (403, CODE_STATUS),
+        (302, CODE_STATUS),
+    ] {
         let seen = Rc::new(Seen::default());
         let p = OpenApi::default().with_transport(host(seen.clone(), status, OUTPUT));
         assert_eq!(
@@ -601,7 +596,7 @@ pub async fn suite(v30: bool) {
             .await
             .unwrap_err()
             .code(),
-            "ERR_EXECUTION_FAILED"
+            code
         );
         assert_eq!(seen.calls.get(), 1);
     }
@@ -619,7 +614,7 @@ pub async fn suite(v30: bool) {
         .await
         .unwrap_err()
         .code(),
-        "ERR_EXECUTION_FAILED"
+        CODE_RESPONSE
     );
     assert_eq!(seen.calls.get(), 1);
     // One request per invocation: from no value when input closes first, never from two.
@@ -742,12 +737,13 @@ pub async fn cycle(v30: bool) {
     use std::task::Poll;
     let (kind, text, _, _) = edition(v30);
     let src = source(kind, text);
-    let good = value(context(kind, &["ServiceToken"]));
+    let good = value(context(&["ServiceToken"]));
     for (ctx, status, body, code, effects) in [
         (Some(&good), 200, OUTPUT, None, 1),
         (None, 200, OUTPUT, Some("CONTEXT_REQUIRED"), 0),
-        (Some(&good), 401, OUTPUT, Some("ERR_EXECUTION_FAILED"), 1),
-        (Some(&good), 200, "{", Some("ERR_EXECUTION_FAILED"), 1),
+        (Some(&good), 401, OUTPUT, Some("CONTEXT_REQUIRED"), 1),
+        (Some(&good), 403, OUTPUT, Some(CODE_STATUS), 1),
+        (Some(&good), 200, "{", Some(CODE_RESPONSE), 1),
     ] {
         let seen = Rc::new(Seen::default());
         let p = OpenApi::default().with_transport(host(seen.clone(), status, body));
@@ -758,9 +754,8 @@ pub async fn cycle(v30: bool) {
         }
         assert_eq!(seen.calls.get(), effects);
     }
-    let mut wrong = context(kind, &["ServiceToken"]);
-    wrong["configuration"][format!("{kind}.security")]["origins"]["ServiceToken"] =
-        json!(["https://wrong.test"]);
+    let mut wrong = context(&["ServiceToken"]);
+    wrong["credentials"] = json!({"https://wrong.test": {"ServiceToken": "fixture-bearer-A"}});
     let seen = Rc::new(Seen::default());
     assert_eq!(
         binding_call(
@@ -774,7 +769,7 @@ pub async fn cycle(v30: bool) {
         .await
         .unwrap_err()
         .code(),
-        "ERR_REFUSED"
+        "CONTEXT_REQUIRED"
     );
     assert_eq!(seen.calls.get(), 0);
     struct Guard(Rc<Cell<usize>>);
@@ -841,8 +836,8 @@ pub async fn cycle(v30: bool) {
         }
         assert_eq!(live.get(), 1);
         assert_eq!(effects.get(), 1);
-        let mut sibling = context(kind, &["ServiceToken"]);
-        sibling["credentials"]["ServiceToken"] = json!("fixture-bearer-B");
+        let mut sibling = context(&["ServiceToken"]);
+        sibling["credentials"][ORIGIN]["ServiceToken"] = json!("fixture-bearer-B");
         assert!(
             binding_call(&p, &src, "/items", "get", Some(&value(sibling)), &["{}"])
                 .await
@@ -878,7 +873,7 @@ pub async fn cycle(v30: bool) {
 pub async fn bounds(v30: bool) {
     let (kind, text, _, _) = edition(v30);
     let src = source(kind, text);
-    let context = value(context(kind, &["ServiceToken"]));
+    let context = value(context(&["ServiceToken"]));
     // Exact retained metadata budget is measured from the observable acceptance edge.
     let mut lo = 0;
     let mut hi = 65536;
@@ -993,10 +988,9 @@ pub async fn additional_admission(v30: bool) {
         "implementation-unsupported".to_owned()
     )));
     let src = source(kind, text);
-    let point = format!("{kind}.security");
     for token in ["", " ", "bad\r\nheader"] {
-        let mut c = context(kind, &["PartnerKey"]);
-        c["credentials"]["PartnerKey"] = json!(token);
+        let mut c = context(&["PartnerKey"]);
+        c["credentials"][ORIGIN]["PartnerKey"] = json!(token);
         let seen = Rc::new(Seen::default());
         let result = binding_call(
             OpenApi::default().with_transport(host(seen.clone(), 200, OUTPUT)),
@@ -1016,11 +1010,8 @@ pub async fn additional_admission(v30: bool) {
         }
     }
     // Credentials for two alternatives leave the choice to the caller.
-    let mut both = context(kind, &["ServiceToken", "PartnerKey"]);
-    both["configuration"][&point]
-        .as_object_mut()
-        .unwrap()
-        .remove("schemes");
+    let mut both = context(&["ServiceToken", "PartnerKey"]);
+    both.as_object_mut().unwrap().remove("security");
     let e = binding_call(
         OpenApi::default().with_transport(host(Rc::new(Seen::default()), 200, OUTPUT)),
         &src,
@@ -1034,8 +1025,8 @@ pub async fn additional_admission(v30: bool) {
     let offered = alternatives(&challenge(&e));
     assert_eq!(offered.len(), 3);
     for alt in offered {
-        // Each alternative is one exact scheme set at the security point.
-        let schema = &at_point(&alt, &point)["properties"]["schemes"];
+        // Each alternative is one exact scheme set at `security`.
+        let schema = &alt["properties"]["security"];
         assert!(schema.is_object());
         if schema.get("const").is_none() {
             assert_eq!(schema["uniqueItems"], true);

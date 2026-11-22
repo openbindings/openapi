@@ -1,7 +1,7 @@
 //! Literal acceptance cases for authenticated calls: every scheme of an alternative,
-//! challenges and new attempts, server choice and credential grants, supplied resources,
-//! context members the kinds do not define, the pull report, incomplete delivery and the
-//! context limit.
+//! challenges and new attempts, server choice and the origin credentials are keyed by,
+//! supplied resources, context members the kinds do not define, the pull report,
+//! incomplete delivery and the context limit.
 use crate::{Source, conformant, event, pull};
 use crate::{
     auth::*,
@@ -31,6 +31,15 @@ fn header(seen: &Seen, name: &str, expected: &str) {
     assert_eq!(values.len(), 1);
     assert_eq!(values[0][1], expected);
 }
+/// The credential names an alternative asks for under `origin`.
+fn names_under(alternative: &Value, origin: &str) -> Vec<String> {
+    alternative["properties"]["credentials"]["properties"][origin]["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_str().unwrap().to_owned())
+        .collect()
+}
 fn reset(seen: &Seen) {
     seen.calls.set(0);
     seen.wires.borrow_mut().clear();
@@ -55,7 +64,6 @@ pub async fn suite(v30: bool) {
     let (kind, text, _, variants) = edition(v30);
     let variants: Value = crate::wire_json::from_str(variants).unwrap();
     let src = source(kind, text);
-    let point = format!("{kind}.security");
     let seen = Rc::new(Seen::default());
     let provider = OpenApi::default().with_transport(host(seen.clone(), 200, OUTPUT));
 
@@ -84,7 +92,7 @@ pub async fn suite(v30: bool) {
                     &s,
                     path,
                     method,
-                    Some(&value(context(kind, &ordered))),
+                    Some(&value(context(&ordered))),
                     &[input]
                 )
                 .await
@@ -108,22 +116,18 @@ pub async fn suite(v30: bool) {
             );
         }
         for name in &names {
-            for omit_grant in [false, true] {
-                let mut c = context(kind, &names);
-                let map = if omit_grant {
-                    &mut c["configuration"][&point]["origins"]
-                } else {
-                    &mut c["credentials"]
-                };
-                map.as_object_mut().unwrap().remove(*name);
-                reset(&seen);
-                let e = binding_call(&provider, &s, path, method, Some(&value(c)), &[input])
-                    .await
-                    .unwrap_err();
-                assert_eq!(e.code(), "CONTEXT_REQUIRED");
-                assert_eq!(seen.calls.get(), 0);
-                assert!(seen.wires.borrow().is_empty());
-            }
+            let mut c = context(&names);
+            c["credentials"][ORIGIN]
+                .as_object_mut()
+                .unwrap()
+                .remove(*name);
+            reset(&seen);
+            let e = binding_call(&provider, &s, path, method, Some(&value(c)), &[input])
+                .await
+                .unwrap_err();
+            assert_eq!(e.code(), "CONTEXT_REQUIRED");
+            assert_eq!(seen.calls.get(), 0);
+            assert!(seen.wires.borrow().is_empty());
         }
     }
     // An alternative is chosen by its schemes, wherever the description lists it.
@@ -139,7 +143,7 @@ pub async fn suite(v30: bool) {
             s,
             path,
             "get",
-            Some(&value(context(kind, &["ServiceToken"]))),
+            Some(&value(context(&["ServiceToken"]))),
             &["{}"],
         )
         .await
@@ -148,11 +152,8 @@ pub async fn suite(v30: bool) {
         assert_eq!(seen.calls.get(), 1);
     }
     reset(&seen);
-    let mut both = context(kind, &["ServiceToken", "PartnerKey"]);
-    both["configuration"][&point]
-        .as_object_mut()
-        .unwrap()
-        .remove("schemes");
+    let mut both = context(&["ServiceToken", "PartnerKey"]);
+    both.as_object_mut().unwrap().remove("security");
     assert_eq!(
         binding_call(
             &provider,
@@ -185,9 +186,9 @@ pub async fn suite(v30: bool) {
     };
     let asked = alternatives(&challenge(&e));
     assert!(asked_credentials(&asked[0]).contains(&"ServiceToken".to_owned()));
-    let secret = &asked[0]["properties"]["credentials"]["properties"]["ServiceToken"];
+    let secret =
+        &asked[0]["properties"]["credentials"]["properties"][ORIGIN]["properties"]["ServiceToken"];
     assert_eq!(secret["writeOnly"], true);
-    assert!(asked_grants(&asked[0], &point).contains(&"ServiceToken".to_owned()));
     assert_eq!(seen.calls.get(), 0);
     assert!(failed.next().await.is_none());
     binding_call(
@@ -195,7 +196,7 @@ pub async fn suite(v30: bool) {
         &src,
         "/items",
         "get",
-        Some(&value(context(kind, &["ServiceToken"]))),
+        Some(&value(context(&["ServiceToken"]))),
         &["{}"],
     )
     .await
@@ -207,7 +208,7 @@ pub async fn suite(v30: bool) {
         "CONTEXT_REQUIRED"
     );
 
-    // A chosen server never inherits another server's credential grant.
+    // A chosen server's credentials are keyed by its own origin, never another server's.
     let two = source(kind, &variants["two-servers"].to_string());
     reset(&seen);
     let e = binding_call(&provider, &two, "/items", "get", None, &["{}"])
@@ -217,9 +218,8 @@ pub async fn suite(v30: bool) {
     assert_eq!(seen.calls.get(), 0);
     // The server is chosen first; no credential is asked for yet.
     assert!(!e.to_json().unwrap().text().contains("\"credentials\""));
-    let mut c = context(kind, &["ServiceToken"]);
-    let server_point = format!("{kind}.server");
-    c["configuration"][&server_point] = json!({"url": "https://api.example.test"});
+    let mut c = context(&["ServiceToken"]);
+    c["server"] = json!({"url": "https://api.example.test"});
     binding_call(
         &provider,
         &two,
@@ -234,25 +234,23 @@ pub async fn suite(v30: bool) {
         seen.wires.borrow()[0]["target"],
         "https://api.example.test/items"
     );
-    c["configuration"][&server_point] = json!({"url": "https://second.example.test"});
+    // The credential for the first server's origin is not the second's: it is asked for.
+    c["server"] = json!({"url": "https://second.example.test"});
     reset(&seen);
-    assert_eq!(
-        binding_call(
-            &provider,
-            &two,
-            "/items",
-            "get",
-            Some(&value(c.clone())),
-            &["{}"]
-        )
-        .await
-        .unwrap_err()
-        .code(),
-        "ERR_REFUSED"
-    );
+    let e = binding_call(
+        &provider,
+        &two,
+        "/items",
+        "get",
+        Some(&value(c.clone())),
+        &["{}"],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code(), "CONTEXT_REQUIRED");
+    assert!(!e.to_json().unwrap().text().contains("fixture-bearer"));
     assert_eq!(seen.calls.get(), 0);
-    let selected_only =
-        value(json!({"configuration":{&server_point:{"url":"https://second.example.test"}}}));
+    let selected_only = value(json!({"server":{"url":"https://second.example.test"}}));
     let e = binding_call(
         &provider,
         &two,
@@ -265,11 +263,12 @@ pub async fn suite(v30: bool) {
     .unwrap_err();
     assert_eq!(e.code(), "CONTEXT_REQUIRED");
     assert_eq!(seen.calls.get(), 0);
+    let asked = &alternatives(&challenge(&e))[0];
     assert_eq!(
-        asked_credentials(&alternatives(&challenge(&e))[0]),
+        names_under(asked, "https://second.example.test"),
         ["ServiceToken"]
     );
-    c["configuration"][&point]["origins"]["ServiceToken"] = json!(["https://second.example.test"]);
+    c["credentials"] = json!({"https://second.example.test": {"ServiceToken": "fixture-bearer-A"}});
     binding_call(&provider, &two, "/items", "get", Some(&value(c)), &["{}"])
         .await
         .unwrap();
@@ -293,8 +292,8 @@ pub async fn suite(v30: bool) {
         let mut d: Value = crate::wire_json::from_str(t).unwrap();
         d["info"]["title"] = json!(format!("public-source-{index}"));
         let s = source(k, &d.to_string());
-        let mut c = context(k, &["ServiceToken"]);
-        c["credentials"]["ServiceToken"] = json!(token);
+        let mut c = context(&["ServiceToken"]);
+        c["credentials"][ORIGIN]["ServiceToken"] = json!(token);
         reset(&seen);
         binding_call(&provider, &s, "/items", "get", Some(&value(c)), &["{}"])
             .await
@@ -344,7 +343,7 @@ pub async fn suite(v30: bool) {
                 &source(kind, &d.to_string()),
                 "/items",
                 "get",
-                Some(&value(context(kind, &["ServiceToken"]))),
+                Some(&value(context(&["ServiceToken"]))),
                 &["{}"]
             )
             .await
@@ -372,7 +371,7 @@ pub async fn suite(v30: bool) {
             &source(kind, &d.to_string()),
             "/items/new",
             "post",
-            Some(&value(context(kind, &["PartnerKey"]))),
+            Some(&value(context(&["PartnerKey"]))),
             &[r#"{"body":null}"#]
         )
         .await
@@ -385,7 +384,7 @@ pub async fn suite(v30: bool) {
         ("apiKey", json!("fixture-conflicting-key")),
         ("apiKeys", json!({"PartnerKey":"fixture-conflicting-key"})),
     ] {
-        let mut c = context(kind, &["PartnerKey"]);
+        let mut c = context(&["PartnerKey"]);
         c[alias] = supplied;
         reset(&seen);
         assert_eq!(
@@ -473,7 +472,7 @@ pub async fn suite(v30: bool) {
             &src,
             "/items",
             "get",
-            Some(&value(context(kind, &["ServiceToken"]))),
+            Some(&value(context(&["ServiceToken"]))),
             &["{}"]
         )
         .await
@@ -484,11 +483,11 @@ pub async fn suite(v30: bool) {
     assert_eq!(seen.calls.get(), 1);
 
     // A large credential fits the encoded context limit exactly; one more byte refuses.
-    let mut c = context(kind, &["PartnerKey"]);
-    c["credentials"]["PartnerKey"] = json!("");
+    let mut c = context(&["PartnerKey"]);
+    c["credentials"][ORIGIN]["PartnerKey"] = json!("");
     let overhead = value(c.clone()).bytes().len();
     for extra in [0, 1] {
-        c["credentials"]["PartnerKey"] = json!("a".repeat(65536 - overhead + extra));
+        c["credentials"][ORIGIN]["PartnerKey"] = json!("a".repeat(65536 - overhead + extra));
         let c = value(c.clone());
         assert_eq!(c.bytes().len(), 65536 + extra);
         reset(&seen);

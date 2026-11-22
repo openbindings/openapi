@@ -110,7 +110,6 @@ fn factory(
     let input = fixture.input.clone();
     let body = fixture.body.clone();
     let mut credentials = serde_json::Map::new();
-    let mut origins = serde_json::Map::new();
     let mut names = vec![];
     if authenticated {
         for name in match mechanism {
@@ -120,10 +119,13 @@ fn factory(
         } {
             names.push(name);
             credentials.insert(name.into(), serde_json::json!("a".repeat(token_bytes)));
-            origins.insert(name.into(), serde_json::json!(["https://measure.invalid"]));
         }
     }
-    let context=JsonValue::parse(serde_json::json!({"credentials":credentials,"configuration":{format!("{kind}.security"):{"schemes":names,"origins":origins}}}).to_string()).unwrap();
+    let context = JsonValue::parse(
+        serde_json::json!({"security":names,"credentials":{"https://measure.invalid":credentials}})
+            .to_string(),
+    )
+    .unwrap();
     if authenticated {
         context_bytes = context.bytes().len();
     }
@@ -164,6 +166,8 @@ fn factory(
                     for name in &names {
                         let raw = context
                             .get("credentials")
+                            .unwrap()
+                            .get("https://measure.invalid")
                             .unwrap()
                             .get(name)
                             .unwrap()

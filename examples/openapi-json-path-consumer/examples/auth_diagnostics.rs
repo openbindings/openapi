@@ -76,12 +76,13 @@ fn main() {
                 0,
             ),
             (
+                // A credential for another origin is not this destination's.
                 "wrong-origin",
                 "/items",
                 Some(
-                    serde_json::json!({"credentials":{"ServiceToken":"fixture-bearer-A"},"configuration":{format!("{kind}.security"):{"schemes":["ServiceToken"],"origins":{"ServiceToken":["https://elsewhere.invalid"]}}}}),
+                    serde_json::json!({"security":["ServiceToken"],"credentials":{"https://elsewhere.invalid":{"ServiceToken":"fixture-bearer-A"}}}),
                 ),
-                Some("ERR_REFUSED"),
+                Some("CONTEXT_REQUIRED"),
                 0,
             ),
             (
@@ -89,7 +90,7 @@ fn main() {
                 "security-selection",
                 "/choice",
                 Some(
-                    serde_json::json!({"credentials":{"ServiceToken":"fixture-bearer-A","PartnerKey":"fixture-key-A"}}),
+                    serde_json::json!({"credentials":{auth::ORIGIN:{"ServiceToken":"fixture-bearer-A","PartnerKey":"fixture-key-A"}}}),
                 ),
                 Some("CONTEXT_REQUIRED"),
                 0,
@@ -97,7 +98,7 @@ fn main() {
             (
                 "anonymous-selection",
                 "/optional",
-                Some(auth::context(kind, &[])),
+                Some(auth::context(&[])),
                 None,
                 1,
             ),

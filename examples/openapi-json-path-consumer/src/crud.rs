@@ -72,7 +72,13 @@ pub async fn suite(v30: bool) {
                         && data.get("method").and_then(|v| v.as_str()) == Some(&method)
                 })
                 .unwrap();
-            let context = context(&JsonValue::parse(serde_json::json!({"credentials":{"Token":"crud-token"},"configuration":{format!("{kind}.security"):{"origins":{"Token":["https://crud.example.test"]}}}}).to_string()).unwrap());
+            let context = context(
+                &JsonValue::parse(
+                    serde_json::json!({"credentials":{"https://crud.example.test":{"Token":"crud-token"}}})
+                        .to_string(),
+                )
+                .unwrap(),
+            );
             for operation_path in [false, true] {
                 let calls = Rc::new(Cell::new(0));
                 let recorded = calls.clone();
