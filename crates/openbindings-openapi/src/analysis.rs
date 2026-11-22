@@ -8,7 +8,7 @@ use dynamic_openapi_client::{
     schema::SchemaProfile,
     source::SourceFormat,
 };
-use openbindings::{JsonKind, JsonRef, JsonValue, WorkControl};
+use openbindings::{JsonKind, JsonLimits, JsonRef, JsonValue, WorkControl};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -16,6 +16,7 @@ use std::{
 
 pub(crate) struct Prepared {
     pub kind: Kind,
+    /// The source data, holding its own exact text alone: see [`detached`].
     pub data: JsonValue,
     pub document: Document,
     pub units: Vec<Unit>,
@@ -383,7 +384,7 @@ pub(crate) fn prepare(
     }
     Ok(Prepared {
         kind,
-        data: data.clone(),
+        data: detached(data)?,
         document,
         units,
         exhaustive,
@@ -418,6 +419,23 @@ fn restricts_nothing(kind: Kind, keyword: &str, value: &Value) -> bool {
 /// the fixed `code`: a budget is not a verdict on the source. `None` for any other.
 fn limited(diagnostic: &Diagnostic, code: &'static str) -> Option<Error> {
     (diagnostic.code() == Code::Limit).then(|| Error::new(ErrorKind::Limit, code))
+}
+/// The source data as the prepared source keeps it: a value holding its own exact text
+/// alone. Data taken from a larger value shares that value's storage (a source check
+/// request's data shares it with the request's context, a source with its whole
+/// document), and a cached analysis must not keep the rest alive, so it is copied out.
+/// The text was admitted already, so it is parsed again without further limits.
+fn detached(data: &JsonValue) -> Result<JsonValue, Error> {
+    if data.original_source().len() == data.bytes().len() {
+        return Ok(data.clone());
+    }
+    let unbounded = JsonLimits {
+        max_bytes: usize::MAX,
+        max_depth: usize::MAX,
+        max_nodes: u32::MAX as usize,
+    };
+    JsonValue::parse_with_limits(data.bytes(), unbounded)
+        .map_err(|_| Error::new(ErrorKind::Limit, "source-limit"))
 }
 /// Why [`profile`] has no profile for an operation.
 enum NoProfile {

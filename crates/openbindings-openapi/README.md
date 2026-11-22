@@ -674,7 +674,9 @@ including an authenticated PATCH.
 
 `Options` owns immutable client/graph budgets and supplied resources. The adapter
 caches one prepared source by kind and data and charges retained metadata, a server
-list shared by several operations once. `result_bytes` also bounds a pull's encoded
+list shared by several operations once. The cache keeps its own copy of the source
+data's exact text, never the document or request the data came in, so a check
+request's context or the rest of a pulled document is not kept alive with it. `result_bytes` also bounds a pull's encoded
 additions (`pull-result-limit`) and every challenge. Alternating
 sources on one provider re-analyzes each source. A cache miss evicts the previous
 entry, then analysis runs outside the cache lock before inserting its bounded result.

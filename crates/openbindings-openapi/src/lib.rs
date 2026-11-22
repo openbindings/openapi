@@ -365,6 +365,62 @@ mod cache_tests {
     }
 
     #[test]
+    fn the_cache_retains_the_source_data_alone() {
+        use openbindings_kind_description::{CheckSourceRequest, Context, SourceChecker};
+        let provider = OpenApi::default();
+        let source = data("https://a.invalid/doc.json");
+        // A source check request carries its data and its context in one value.
+        let secret = "context-only-credential-0123456789";
+        let context = Context::try_from(
+            json(&serde_json_compat::json!({"credentials": {"Token": secret}})).unwrap(),
+        )
+        .unwrap();
+        let request =
+            CheckSourceRequest::new(KIND_31, Some(source.clone()), Some(context)).unwrap();
+        assert!(
+            provider
+                .handle_check_source(request, CancellationToken::new())
+                .into_inner()
+                .is_ok()
+        );
+        let cached = provider.cached.lock().unwrap().clone().unwrap();
+        // Once the request is gone, the cache holds the source data's text and nothing else.
+        let retained = cached.data.original_source();
+        assert!(
+            !String::from_utf8_lossy(retained).contains(secret),
+            "the cache retains the request's context"
+        );
+        assert!(retained == source.text().as_bytes());
+        // A pull's source data is part of the whole document; that is not retained either.
+        let document = format!(
+            r#"{{"openbindings":"0.2.0","operations":{{}},"x-unrelated":"{}","sources":{{"api":{{"kind":"{KIND_31}","data":{}}}}}}}"#,
+            "u".repeat(4096),
+            data("https://b.invalid/doc.json").text()
+        );
+        let document = openbindings::Document::parse(&document)
+            .unwrap()
+            .validate()
+            .unwrap()
+            .conformant()
+            .unwrap();
+        let request = openbindings_source_pull::PullRequest::new(document, "api");
+        assert!(
+            openbindings_source_pull::SourcePuller::handle_pull_source(
+                &provider,
+                request,
+                CancellationToken::new()
+            )
+            .into_inner()
+            .is_ok()
+        );
+        let cached = provider.cached.lock().unwrap().clone().unwrap();
+        assert!(
+            cached.data.original_source() == cached.data.text().as_bytes(),
+            "the cache retains the whole document"
+        );
+    }
+
+    #[test]
     fn different_documents_analyze_concurrently_without_the_cache_lock() {
         let provider = OpenApi::default();
         let sources = [
