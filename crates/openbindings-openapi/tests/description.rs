@@ -218,3 +218,43 @@ async fn a_checked_source_is_the_proposed_entry_unchanged() {
         assert!(provider.check_source(request, cancelled).await.is_err());
     }
 }
+
+#[tokio::test]
+async fn documents_outside_a_kind_are_invalid_data_and_unimplemented_forms_unsupported() {
+    let provider = OpenApi::default();
+    const INVALID: &str = "The source data is not valid under this kind.";
+    const UNSUPPORTED: &str =
+        "The source is within the kind, but this implementation does not support it.";
+    for (kind, version) in KINDS {
+        let other = if version.starts_with("3.1") {
+            "3.0.4"
+        } else {
+            "3.1.2"
+        };
+        // Another OpenAPI minor version, no OpenAPI document at all, or Swagger 2.0.
+        for data in [
+            format!(r#"{{"document":{}}}"#, document(other)),
+            r#"{"document":"{}"}"#.to_owned(),
+            r#"{"document":{"swagger":"2.0","info":{"title":"S","version":"1"},"paths":{}}}"#
+                .to_owned(),
+        ] {
+            assert_eq!(
+                sdk::rejected(&provider, kind, &data).await,
+                (
+                    "openbindings.openapi.unqualified-description".to_owned(),
+                    INVALID.to_owned()
+                ),
+                "{kind} {data}"
+            );
+        }
+        // Forms within the kind that this implementation does not read.
+        for data in [
+            json!({"location": LOCATION}).to_string(),
+            json!({"document": format!("openapi: {version}\npaths: {{}}\n")}).to_string(),
+        ] {
+            let (code, message) = sdk::rejected(&provider, kind, &data).await;
+            assert!(code.ends_with("-unimplemented"), "{code}");
+            assert_eq!(message, UNSUPPORTED);
+        }
+    }
+}

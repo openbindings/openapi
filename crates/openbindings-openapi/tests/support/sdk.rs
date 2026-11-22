@@ -363,6 +363,15 @@ pub async fn rejection<C: openbindings_kind_description::SourceChecker>(
     kind: &str,
     data: &str,
 ) -> String {
+    rejected(checker, kind, data).await.0
+}
+
+/// The code and message with which a check rejects `data` under `kind`.
+pub async fn rejected<C: openbindings_kind_description::SourceChecker>(
+    checker: &C,
+    kind: &str,
+    data: &str,
+) -> (String, String) {
     use openbindings_kind_description::{CheckFailure, KindError, SourceCheckerExt};
     let data = JsonValue::parse(data).unwrap();
     let request =
@@ -371,9 +380,10 @@ pub async fn rejection<C: openbindings_kind_description::SourceChecker>(
         .check_source(request, CancellationToken::new())
         .await
     {
-        Err(KindError::Provider(CheckFailure::Rejected(rejection))) => {
-            rejection.code().as_str().unwrap().to_owned()
-        }
+        Err(KindError::Provider(CheckFailure::Rejected(rejection))) => (
+            rejection.code().as_str().unwrap().to_owned(),
+            rejection.message().as_str().unwrap().to_owned(),
+        ),
         Ok(_) => panic!("the source is accepted"),
         Err(_) => panic!("the check fails without a rejection"),
     }

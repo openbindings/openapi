@@ -241,9 +241,10 @@ pub(crate) fn prepare(
             "yaml-document-unimplemented",
         ));
     }
+    // A document that is not OpenAPI of the kind's minor version is outside the kind.
     if document.format() != SourceFormat::Json || document.edition().ok() != Some(kind.edition()) {
         return Err(Error::new(
-            ErrorKind::Unsupported,
+            ErrorKind::InvalidInput,
             "unqualified-description",
         ));
     }
