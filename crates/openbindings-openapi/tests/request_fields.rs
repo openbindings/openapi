@@ -9,7 +9,7 @@ mod sdk;
 mod wire;
 use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
 use serde_json_compat::{Value, json};
-use wire::{Seen, Source, Wire, call, host, source};
+use wire::{Seen, Source, Wire, call, challenge, host, source};
 
 const KINDS: [(&str, &str); 2] = [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")];
 const ORIGIN: &str = "https://fields.example.test";
@@ -93,24 +93,34 @@ async fn a_response_media_key_that_is_not_a_media_range_makes_the_target_unusabl
     }
 }
 
+/// Header names an API key cannot be sent at: fields that cannot be sent as a parameter or
+/// API key, and fields the kinds own, including those Fetch removes with content.
+const UNSENDABLE: [&str; 19] = [
+    "Host",
+    "Connection",
+    "Keep-Alive",
+    "Proxy-Connection",
+    "Content-Length",
+    "Transfer-Encoding",
+    "TE",
+    "Trailer",
+    "Upgrade",
+    "Expect",
+    "Cookie",
+    "Proxy-Authorization",
+    "proxy-anything",
+    "Accept",
+    "accept-encoding",
+    "Content-Type",
+    "Content-Encoding",
+    "Content-Language",
+    "Content-Location",
+];
+
 #[tokio::test]
-async fn an_api_key_at_a_field_that_cannot_be_sent_excludes_its_operation() {
+async fn an_operation_whose_only_alternative_has_an_unsendable_api_key_is_unusable() {
     for (kind, version) in KINDS {
-        for name in [
-            "Host",
-            "Connection",
-            "Keep-Alive",
-            "Proxy-Connection",
-            "Content-Length",
-            "Transfer-Encoding",
-            "TE",
-            "Trailer",
-            "Upgrade",
-            "Expect",
-            "Cookie",
-            "Proxy-Authorization",
-            "proxy-anything",
-        ] {
+        for name in UNSENDABLE {
             let document = json!({
                 "openapi": version,
                 "info": {"title": "Keys", "version": "1"},
@@ -142,6 +152,55 @@ async fn an_api_key_at_a_field_that_cannot_be_sent_excludes_its_operation() {
             call(&provider, &src, "/open", "get", &["{}"], None)
                 .await
                 .unwrap();
+            assert_eq!(seen.borrow().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_defect_disables_only_the_alternative_that_has_it() {
+    for (kind, version) in KINDS {
+        for name in UNSENDABLE {
+            // One alternative's API key cannot be sent; the other's can, and so can two
+            // credentials that would share one header only in a third alternative.
+            let document = json!({
+                "openapi": version,
+                "info": {"title": "Keys", "version": "1"},
+                "servers": [{"url": ORIGIN}],
+                "components": {"securitySchemes": {
+                    "Bad": {"type": "apiKey", "in": "header", "name": name},
+                    "Good": {"type": "apiKey", "in": "header", "name": "X-Good"},
+                    "Same": {"type": "apiKey", "in": "header", "name": "x-good"}
+                }},
+                "paths": {
+                    "/keyed": {"get": {
+                        "security": [{"Bad": []}, {"Good": []}, {"Good": [], "Same": []}],
+                        "responses": {"204": {"description": "empty"}}
+                    }}
+                }
+            });
+            let src = source(kind, &document, None);
+            let seen = Seen::default();
+            let provider = OpenApi::default().with_transport(host(seen.clone()));
+            // Credentials for every scheme satisfy only the usable alternative.
+            let context = json!({"credentials": {ORIGIN: {"Bad": "b", "Good": "g", "Same": "s"}}});
+            call(&provider, &src, "/keyed", "get", &["{}"], Some(&context))
+                .await
+                .unwrap();
+            let wire = seen.borrow()[0].clone();
+            assert_eq!(wire.header("x-good"), Some("g"), "{version} {name}");
+            // Electing an unusable alternative asks for the usable one instead.
+            for elected in [json!(["Bad"]), json!(["Good", "Same"])] {
+                let context = json!({"security": elected, "credentials": {ORIGIN: {"Bad": "b", "Good": "g", "Same": "s"}}});
+                let error = call(&provider, &src, "/keyed", "get", &["{}"], Some(&context))
+                    .await
+                    .unwrap_err();
+                let offered: Vec<_> = sdk::alternatives(&challenge(&error))
+                    .iter()
+                    .map(sdk::selected)
+                    .collect();
+                assert_eq!(offered, vec![vec!["Good".to_owned()]], "{version} {name}");
+            }
             assert_eq!(seen.borrow().len(), 1);
         }
     }

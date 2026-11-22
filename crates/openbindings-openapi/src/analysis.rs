@@ -163,7 +163,7 @@ impl Profile {
             .map_or(0, crate::media::RequestMedia::retained_bytes)
             .saturating_add(self.accept.as_ref().map_or(0, String::len));
         let security = self.security.iter().fold(media, |n, a| {
-            a.keys().fold(n.saturating_add(64), |n, k| {
+            a.schemes.keys().fold(n.saturating_add(64), |n, k| {
                 n.saturating_add(k.len()).saturating_add(64)
             })
         });
@@ -630,54 +630,44 @@ fn profile(
         .security
         .iter()
         .map(|a| {
+            use crate::security::{Alternative, Family};
+            use dynamic_openapi_client::inspect::SecurityScheme;
+            let mut alternative = Alternative::default();
             let mut headers = BTreeSet::new();
-            a.requirements
-                .iter()
-                .map(|r| {
-                    use crate::security::Family;
-                    use dynamic_openapi_client::inspect::SecurityScheme;
-                    // OpenAPI lists scope names (OAuth) or role names (other schemes)
-                    // here; either kind of requirement is not implemented.
-                    if !r.scopes.is_empty() {
-                        return Err("security-roles-unimplemented");
-                    }
-                    let wire_name = match &r.scheme {
-                        SecurityScheme::Bearer { .. } => Some("authorization"),
-                        SecurityScheme::ApiKey {
-                            name,
-                            location: ParameterLocation::Header,
-                        } => Some(name.as_str()),
-                        _ => None,
-                    };
-                    if let Some(name) = wire_name
-                        && (name.is_empty()
-                            || !name.bytes().all(|b| {
-                                b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
-                            })
-                            || unsendable_header(name)
-                            || (d.request_body.is_some()
-                                && name.eq_ignore_ascii_case("content-type")))
-                    {
-                        return Err("security-header-unusable");
-                    }
-                    if let Some(name) = wire_name
-                        && !headers.insert(name.to_ascii_lowercase())
-                    {
-                        return Err("security-header-collision-unimplemented");
-                    }
-                    let family = match &r.scheme {
-                        SecurityScheme::Bearer { .. } => Family::Bearer,
-                        SecurityScheme::ApiKey {
-                            location: ParameterLocation::Header,
-                            ..
-                        } => Family::Key,
-                        _ => return Err("security-unimplemented"),
-                    };
-                    Ok((r.name.clone(), family))
-                })
-                .collect::<Result<crate::security::Alternative, _>>()
+            for r in &a.requirements {
+                // OpenAPI lists scope names (OAuth) or role names (other schemes) here;
+                // either kind of requirement is not implemented.
+                if !r.scopes.is_empty() {
+                    return Err("security-roles-unimplemented");
+                }
+                let (family, header) = match &r.scheme {
+                    SecurityScheme::Bearer { .. } => (Family::Bearer, "authorization"),
+                    SecurityScheme::ApiKey {
+                        name,
+                        location: ParameterLocation::Header,
+                    } => (Family::Key, name.as_str()),
+                    _ => return Err("security-unimplemented"),
+                };
+                // An API key at a name that is not a token, cannot be sent, or names a
+                // field the kinds own, and two credentials in one header, make the
+                // alternative unusable; other alternatives stay usable.
+                alternative.defective |= (family == Family::Key
+                    && (header.is_empty()
+                        || !header.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+                        })
+                        || unsendable_header(header)
+                        || owned_header(header)))
+                    || !headers.insert(header.to_ascii_lowercase());
+                alternative.schemes.insert(r.name.clone(), family);
+            }
+            Ok(alternative)
         })
         .collect::<Result<Vec<_>, _>>()?;
+    // With every alternative unusable, no call of the target can be made.
+    if !security.is_empty() && security.iter().all(|a| a.defective) {
+        return Err("security-header-unusable".into());
+    }
     let servers = servers
         .effective(
             document,
@@ -837,6 +827,20 @@ fn unsendable_header(name: &str) -> bool {
     ];
     let lower = name.to_ascii_lowercase();
     NAMES.contains(&lower.as_str()) || lower.starts_with("proxy-")
+}
+/// Header names the kinds own, so an API key cannot be sent at one: the representation
+/// fields and the fields Fetch removes with content when a redirect changes the method.
+fn owned_header(name: &str) -> bool {
+    const NAMES: [&str; 7] = [
+        "accept",
+        "accept-encoding",
+        "content-type",
+        "content-encoding",
+        "content-length",
+        "content-language",
+        "content-location",
+    ];
+    NAMES.contains(&name.to_ascii_lowercase().as_str())
 }
 /// Whether `value` is an HTTP field value (RFC 9110 section 5.5): visible characters,
 /// space and tab, obs-text, and no leading or trailing space or tab. Empty is one.

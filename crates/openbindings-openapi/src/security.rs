@@ -34,7 +34,15 @@ impl Family {
         }
     }
 }
-pub(crate) type Alternative = BTreeMap<String, Family>;
+/// One security alternative: each scheme name with its credential's family, and whether a
+/// kind rule makes the alternative unusable (an API key at a header name that cannot be
+/// sent or that the kinds own, or two credentials in one header). A defect disables only
+/// the alternative that has it.
+#[derive(Default)]
+pub(crate) struct Alternative {
+    pub schemes: BTreeMap<String, Family>,
+    pub defective: bool,
+}
 
 /// What security is selected for: the target, the checked context, where the request goes,
 /// and the server fields this attempt applied, which a challenge asks for again.
@@ -54,7 +62,7 @@ fn alternatives(profile: &Profile) -> Vec<(Vec<&str>, Option<usize>)> {
     }
     let mut distinct: Vec<(Vec<&str>, Option<usize>)> = Vec::new();
     for (index, alternative) in profile.security.iter().enumerate() {
-        let names: Vec<&str> = alternative.keys().map(String::as_str).collect();
+        let names: Vec<&str> = alternative.schemes.keys().map(String::as_str).collect();
         if !distinct.iter().any(|(n, _)| *n == names) {
             distinct.push((names, Some(index)));
         }
@@ -62,15 +70,18 @@ fn alternatives(profile: &Profile) -> Vec<(Vec<&str>, Option<usize>)> {
     distinct.sort();
     distinct
 }
-/// Whether an alternative can be used at the destination: one needing a bearer token
-/// only at an `https` or loopback origin.
+/// Whether an alternative can be used at the destination: one no kind rule disables, and
+/// one needing a bearer token only at an `https` or loopback origin.
 fn usable(profile: &Profile, index: Option<usize>, destination: &Destination) -> bool {
-    destination.secure
-        || index.is_none_or(|i| {
-            profile.security[i]
-                .values()
-                .all(|family| *family != Family::Bearer)
-        })
+    index.is_none_or(|i| {
+        let alternative = &profile.security[i];
+        !alternative.defective
+            && (destination.secure
+                || alternative
+                    .schemes
+                    .values()
+                    .all(|family| *family != Family::Bearer))
+    })
 }
 
 const UNMATCHED: &str =
@@ -101,7 +112,7 @@ pub(crate) fn apply(
     // than counting as absent and letting another alternative run.
     if let Some(entry) = entry {
         for alternative in &profile.security {
-            for name in alternative.keys() {
+            for name in alternative.schemes.keys() {
                 if work.is_cancelled() {
                     return Err(InvocationError::cancelled());
                 }
@@ -167,7 +178,7 @@ pub(crate) fn apply(
     let Some(index) = index.filter(|_| !names.is_empty()) else {
         return Ok(input);
     };
-    let alternative = &profile.security[index];
+    let alternative = &profile.security[index].schemes;
     if !names.iter().all(|name| credential(name).is_some()) {
         let one = [chosen];
         return Err(
@@ -245,6 +256,7 @@ fn challenge(
         let schemes: Vec<_> = index
             .map(|i| {
                 profile.security[i]
+                    .schemes
                     .iter()
                     .map(|(name, family)| (name.as_str(), family.description()))
                     .collect()
