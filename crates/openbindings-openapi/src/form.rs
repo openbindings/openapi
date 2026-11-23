@@ -26,7 +26,10 @@
 //!
 //! In `multipart/form-data`, each media-branch field is a part carrying its media type,
 //! with `filename="blob"` when that media type falls in the content table's last row; the
-//! client frames the parts and chooses a boundary that occurs in none of them. Each pair a
+//! client frames the parts and chooses a boundary that occurs in none of them. Under OAS's
+//! default the client chooses a part's media type itself, so it is given the part's value,
+//! and a part whose media type it would choose otherwise than the kinds cannot be sent
+//! here (see [`client_media`]). Each pair a
 //! style-branch member emits is a part carrying its name and the value's octets, with no
 //! `Content-Type` and no percent-encoding: the adapter checks and charges the pairs, and the
 //! client serializes the member's value into them. A part name that is not ASCII, or holds
@@ -36,11 +39,8 @@
 //!
 //! A `contentType` that is not a media type, or holds CR or LF, makes the request body
 //! unusable. Not implemented here, and refused before sending: a property, `items` or Media
-//! Type schema reached through `$ref`, a schema of another dialect, a
-//! `multipart/form-data` member whose media type OAS's defaults take from its value (no
-//! property schema, or a `type` naming no row of the default table), since the client
-//! chooses a part's media type from the declarations alone, and an Encoding header of
-//! `multipart/form-data` reached through `$ref`, which may be required.
+//! Type schema reached through `$ref`, a schema of another dialect, and an Encoding header
+//! of `multipart/form-data` reached through `$ref`, which may be required.
 //!
 //! Under the 3.0 kind the same rules apply with OAS 3.0.4's differences (OA30-014 to
 //! OA30-020): in `multipart/form-data` an Encoding Object's `style`, `explode` and
@@ -56,7 +56,7 @@ use dynamic_openapi_client::{
     exact::{Value, ValueKind},
 };
 use openbindings::{JsonKind, JsonRef};
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::BTreeSet};
 
 /// How a member's value becomes octets in the media branch.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -72,13 +72,19 @@ enum Kind {
 }
 
 /// One media-branch field or part: its media type and its octets.
-pub(crate) struct Piece {
+struct Piece {
     /// The Encoding Object's `contentType` as written, or OAS's default.
-    pub media: String,
-    pub octets: Vec<u8>,
+    media: String,
+    octets: Vec<u8>,
+    /// How the value became the octets: `Json`, `Text` or `Octets`.
+    kind: Kind,
+}
+impl Piece {
     /// Whether the media type falls in the content table's last row, whose octets come
     /// from Base64 and whose part carries `filename="blob"`.
-    pub binary: bool,
+    fn binary(&self) -> bool {
+        self.kind == Kind::Octets
+    }
 }
 
 /// One `multipart/form-data` member: its name and what the client frames for it.
@@ -90,12 +96,30 @@ pub(crate) struct Field {
 pub(crate) enum FieldContent {
     /// A media-branch member's parts in order, each with its media type. `array` when the
     /// member's value is an array whose items are each a part.
-    Parts { parts: Vec<Piece>, array: bool },
+    Parts { parts: Vec<MediaPart>, array: bool },
     /// A style-branch member's value as compact JSON text, its object members in order and
     /// its numbers canonical. The client serializes it by the member's Encoding Object, as
     /// a query would, into parts that carry no `Content-Type` and no percent-encoding
     /// (OA31-077, OA31-082); the adapter has checked the pairs it emits.
     Styled(String),
+}
+/// One media-branch part of a `multipart/form-data` member: its media type, what the client
+/// writes as its content, and whether it carries `filename="blob"`.
+pub(crate) struct MediaPart {
+    pub media: String,
+    pub payload: Payload,
+    pub binary: bool,
+}
+/// What the client writes as a media-branch part's content.
+pub(crate) enum Payload {
+    /// These octets, as they are: a binary part's, or any part under a declared
+    /// `contentType`.
+    Octets(Vec<u8>),
+    /// This exact value, for a part under OAS's default media type, which the client
+    /// chooses from the declarations or, where none decides, from the value's JSON type:
+    /// a text part's text as a JSON string, or a JSON part's compact JSON text. Its content
+    /// is that text, and its media type the one the adapter chose ([`client_media`]).
+    Value(Value),
 }
 
 /// How one member is written.
@@ -103,10 +127,13 @@ enum Plan {
     /// The style branch, under its Encoding Object.
     Styled(Value),
     /// The media branch: the declared `contentType` as written with its kind, or else OAS's
-    /// default kind; for an array value, each item's.
+    /// default kind; for an array value, each item's. Without a declared `contentType`, a
+    /// `multipart/form-data` part also carries the schema the client reads for it
+    /// ([`client_schema`]), by which it chooses the part's media type.
     Media {
         declared: Option<(String, Kind)>,
         kind: Kind,
+        client: Option<Value>,
     },
 }
 
@@ -253,7 +280,7 @@ pub(crate) fn urlencoded(body: JsonRef<'_>, form: Form<'_>, limits: &Limits) -> 
     for (name, value, plan) in plan(body, form, limits, false)? {
         match plan {
             Plan::Styled(encoding) => styled_fields(name, value, &encoding, limits, &mut out)?,
-            Plan::Media { declared, kind } => {
+            Plan::Media { declared, kind, .. } => {
                 for (item, kind) in items(value, kind) {
                     let piece = piece(
                         item,
@@ -284,8 +311,12 @@ pub(crate) fn multipart(body: JsonRef<'_>, form: Form<'_>, limits: &Limits) -> O
     let mut budget = Budget::new(limits);
     let mut fields = Vec::new();
     for (name, value, plan) in plan(body, form, limits, true)? {
-        let (declared, kind) = match plan {
-            Plan::Media { declared, kind } => (declared, kind),
+        let (declared, kind, client) = match plan {
+            Plan::Media {
+                declared,
+                kind,
+                client,
+            } => (declared, kind, client),
             Plan::Styled(encoding) => {
                 if let Some(value) = styled_parts(name, value, &encoding, limits, &mut budget)? {
                     fields.push(Field {
@@ -315,7 +346,36 @@ pub(crate) fn multipart(body: JsonRef<'_>, form: Form<'_>, limits: &Limits) -> O
             budget.part()?;
             budget.bytes(piece.octets.len())?;
             budget.metadata(name.len().saturating_add(piece.media.len()))?;
-            parts.push(piece);
+            let binary = piece.binary();
+            let payload = match (&declared, piece.kind) {
+                (Some(_), _) | (None, Kind::Octets) => Payload::Octets(piece.octets),
+                (None, Kind::Json) => {
+                    Payload::Value(Value::parse(&piece.octets, limits.clone()).ok()?)
+                }
+                (None, _) => {
+                    let text = std::str::from_utf8(&piece.octets).ok()?;
+                    let json = serde_json_compat::to_string(text).ok()?;
+                    Payload::Value(Value::parse(json.as_bytes(), limits.clone()).ok()?)
+                }
+            };
+            // Under OAS's default, the client chooses the part's media type itself; where
+            // its choice is not the one the kinds make, the part cannot be sent here.
+            if declared.is_none() {
+                let given = match &payload {
+                    Payload::Octets(_) => None,
+                    Payload::Value(value) => Some(value.kind()),
+                };
+                if client_media(client.as_ref(), given, form.openapi30)
+                    != Some(piece.media.as_str())
+                {
+                    return None;
+                }
+            }
+            parts.push(MediaPart {
+                media: piece.media,
+                payload,
+                binary,
+            });
         }
         if parts.is_empty() {
             continue;
@@ -420,7 +480,7 @@ fn items(value: JsonRef<'_>, kind: Kind) -> impl Iterator<Item = (JsonRef<'_>, K
 /// RFC 2046's US-ASCII. A media type in another row can be sent; one that does not parse
 /// cannot.
 fn text_sendable(piece: &Piece) -> bool {
-    if piece.binary {
+    if piece.binary() {
         return true;
     }
     let Some(media) = Media::parse(&piece.media) else {
@@ -447,7 +507,7 @@ fn plan<'a>(
     limits: &Limits,
     multipart: bool,
 ) -> Option<Vec<(&'a str, JsonRef<'a>, Plan)>> {
-    let (rules, properties) = readable(form, multipart)?;
+    let (rules, schema, properties) = readable(form, multipart)?;
     let mut members = Vec::new();
     for member in body.members()? {
         if member.value.kind() != JsonKind::Null {
@@ -467,16 +527,17 @@ fn plan<'a>(
             encoding,
             value.kind() == JsonKind::Array,
             rules,
+            || selected(schema, property.as_ref(), rules),
         )?;
         out.push((name, value, plan));
     }
     Some(out)
 }
 
-/// The rules a form body is written under and its schema's `properties`, or `None` when no
-/// body can be sent under it: a Media Type schema this implementation does not read, or
-/// reaches through `$ref`, or an Encoding Object that makes the body unusable.
-fn readable(form: Form<'_>, multipart: bool) -> Option<(Rules, Option<Value>)> {
+/// The rules a form body is written under, its schema and the schema's `properties`, or
+/// `None` when no body can be sent under it: a Media Type schema this implementation does
+/// not read, or reaches through `$ref`, or an Encoding Object that makes the body unusable.
+fn readable(form: Form<'_>, multipart: bool) -> Option<(Rules, Option<&Value>, Option<Value>)> {
     let rules = Rules {
         multipart,
         openapi30: form.openapi30,
@@ -487,7 +548,43 @@ fn readable(form: Form<'_>, multipart: bool) -> Option<(Rules, Option<Value>)> {
     {
         return None;
     }
-    Some((rules, form.schema.and_then(|s| s.get("properties"))))
+    Some((
+        rules,
+        form.schema,
+        form.schema.and_then(|s| s.get("properties")),
+    ))
+}
+
+/// The schema the client selects for a media-branch member of a `multipart/form-data` body
+/// (`property`, its entry in `properties`), from which it chooses the member's default media
+/// type: that entry, or else an `additionalProperties` schema; `Some(None)` when it selects
+/// none, and `None` when it refuses the member: under the 3.1 kind a body schema with
+/// `patternProperties` or `unevaluatedProperties`, whose members it does not resolve, and an
+/// `additionalProperties` that is neither a schema nor a boolean.
+fn selected(
+    schema: Option<&Value>,
+    property: Option<&Value>,
+    rules: Rules,
+) -> Option<Option<Value>> {
+    let Some(schema) = schema else {
+        return Some(None);
+    };
+    if !rules.openapi30
+        && (schema
+            .get("patternProperties")
+            .is_some_and(|p| p.members().is_none_or(|mut m| m.next().is_some()))
+            || schema.get("unevaluatedProperties").is_some())
+    {
+        return None;
+    }
+    if let Some(property) = property {
+        return Some(Some(property.clone()));
+    }
+    match schema.get("additionalProperties") {
+        Some(additional) if additional.kind() == ValueKind::Object => Some(Some(additional)),
+        Some(additional) if additional.kind() != ValueKind::Boolean => None,
+        _ => Some(None),
+    }
 }
 
 /// How one member is written, from its property schema and Encoding Object, `array` when
@@ -495,12 +592,15 @@ fn readable(form: Form<'_>, multipart: bool) -> Option<(Rules, Option<Value>)> {
 /// property or `items` schema reached through `$ref`, which this implementation does not
 /// read; a `contentType` that is a list, a range or a form; in multipart a `string` with
 /// `contentEncoding` (3.1, OA31-084) or `format: byte` (3.0, OA30-019); and in multipart a
-/// member whose media type its value would decide, which the client does not choose.
+/// media-branch member the client refuses whatever its value: one for which `selected`, the
+/// schema the client selects ([`selected`]), is `None`, or one under OAS's default whose
+/// schema for each part ([`client_schema`]) it does not read.
 fn member(
     property: Option<&Value>,
     encoding: Option<Value>,
     array: bool,
     rules: Rules,
+    selected: impl FnOnce() -> Option<Option<Value>>,
 ) -> Option<Plan> {
     let Rules {
         multipart,
@@ -512,6 +612,8 @@ fn member(
     if property.is_some_and(|p| p.get("$ref").is_some()) {
         return None;
     }
+    // The client selects a schema for every media-branch part, whatever its media type.
+    let selected = if multipart { selected()? } else { None };
     // A multipart string member with `contentEncoding` (3.1) would need a
     // `Content-Transfer-Encoding`, which RFC 7578 deprecates (OA31-084).
     if multipart
@@ -557,13 +659,148 @@ fn member(
         };
         (declared, kind)
     };
-    // The client chooses a multipart part's media type only from the declarations, never
-    // from the value, so a part the kinds type by its value, with no property schema or a
-    // `type` that names no row of the default table, is not sent here.
-    if multipart && declared.is_none() && kind == Kind::ByValue {
+    // Under OAS's default the client chooses each part's media type from the schema it reads
+    // for the part, which must be one it reads; whether its choice is the kinds' is decided
+    // for each part, by its value ([`client_media`]).
+    let client = if multipart && declared.is_none() {
+        let client = client_schema(selected.as_ref(), array, openapi30)?;
+        if client
+            .as_ref()
+            .is_some_and(|s| client_types(s, openapi30) == ClientTypes::Unread)
+        {
+            return None;
+        }
+        client
+    } else {
+        None
+    };
+    Some(Plan::Media {
+        declared,
+        kind,
+        client,
+    })
+}
+
+/// The schema the client reads to choose one part's default media type, from the schema it
+/// selects for the member (`selected`): that schema, or for an array value, whose items are
+/// each a part, its `items`, whatever its `type`. `Some(None)` when there is none, and the
+/// client goes by the value. `None` when the client refuses the parts: under the 3.1 kind
+/// an array member with `prefixItems`, whose items it does not type alike, an `items` that
+/// is not a schema, and a schema it reaches through `$ref`, which this implementation does
+/// not read.
+fn client_schema(selected: Option<&Value>, array: bool, openapi30: bool) -> Option<Option<Value>> {
+    let Some(selected) = selected else {
+        return Some(None);
+    };
+    let schema = if array {
+        if !openapi30 && selected.get("prefixItems").is_some() {
+            return None;
+        }
+        match selected.get("items") {
+            None => return Some(None),
+            Some(items) if items.kind() == ValueKind::Object => items,
+            Some(items) if !openapi30 && items.kind() == ValueKind::Boolean => items,
+            Some(_) => return None,
+        }
+    } else {
+        selected.clone()
+    };
+    if schema.get("$ref").is_some() {
         return None;
     }
-    Some(Plan::Media { declared, kind })
+    Some(Some(schema))
+}
+
+/// What a schema's own `type` tells the client of a part's default media type.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClientTypes {
+    /// A `type` the client does not read: a name outside JSON Schema's seven, a repeated or
+    /// empty list, a list under the 3.0 kind, or `null` under the 3.0 kind.
+    Unread,
+    /// No `type`, or non-null types in different rows of OAS's default table: the client
+    /// goes by what it is given.
+    Undecided,
+    /// Only `null`, for which the default table has no row.
+    Null,
+    /// The one row the non-null types share.
+    Decided(&'static str),
+}
+
+/// What `schema`'s own `type` tells the client of its parts' default media type: `string`,
+/// `number`, `integer` and `boolean` are `text/plain`, `object` and `array` are
+/// `application/json`, and `null` decides nothing. Under the 3.0 kind `type` is one name,
+/// and a `string` whose `format` is `binary` or `byte` is `application/octet-stream`.
+fn client_types(schema: &Value, openapi30: bool) -> ClientTypes {
+    if openapi30
+        && schema
+            .get("nullable")
+            .is_some_and(|n| n.as_bool().is_none())
+    {
+        return ClientTypes::Unread;
+    }
+    let Some(declared) = schema.get("type") else {
+        return ClientTypes::Undecided;
+    };
+    let names: Vec<String> = match (declared.as_str(), declared.elements()) {
+        (Some(name), _) => vec![name.to_owned()],
+        (None, Some(names)) if !openapi30 => {
+            match names.map(|n| n.as_str().map(str::to_owned)).collect() {
+                Some(names) => names,
+                None => return ClientTypes::Unread,
+            }
+        }
+        _ => return ClientTypes::Unread,
+    };
+    if names.is_empty() || names.iter().collect::<BTreeSet<_>>().len() != names.len() {
+        return ClientTypes::Unread;
+    }
+    let mut decided = None;
+    let mut undecided = false;
+    for name in &names {
+        let media = match name.as_str() {
+            "null" if openapi30 => return ClientTypes::Unread,
+            "null" => continue,
+            "string" | "number" | "integer" | "boolean" => "text/plain",
+            "object" | "array" => "application/json",
+            _ => return ClientTypes::Unread,
+        };
+        undecided |= decided.is_some_and(|previous| previous != media);
+        decided = Some(media);
+    }
+    match decided {
+        _ if undecided => ClientTypes::Undecided,
+        None => ClientTypes::Null,
+        Some(_)
+            if openapi30
+                && names[0] == "string"
+                && matches!(format(schema).as_deref(), Some("binary" | "byte")) =>
+        {
+            ClientTypes::Decided("application/octet-stream")
+        }
+        Some(media) => ClientTypes::Decided(media),
+    }
+}
+
+/// The media type the client gives a part sent under OAS's default, from the schema it reads
+/// for the part (`schema`, [`client_schema`]) and what it is given (`given`, the value's
+/// JSON type, or `None` for octets): the row the schema's types decide, else by what it is
+/// given, octets being `application/octet-stream`, an object or array `application/json`,
+/// and any other value `text/plain`. `None` when the client refuses the part.
+fn client_media(
+    schema: Option<&Value>,
+    given: Option<ValueKind>,
+    openapi30: bool,
+) -> Option<&'static str> {
+    let by_value = match given {
+        None => "application/octet-stream",
+        Some(ValueKind::Object | ValueKind::Array) => "application/json",
+        Some(_) => "text/plain",
+    };
+    match schema.map_or(ClientTypes::Undecided, |s| client_types(s, openapi30)) {
+        ClientTypes::Unread | ClientTypes::Null => None,
+        ClientTypes::Undecided => Some(by_value),
+        ClientTypes::Decided(media) => Some(media),
+    }
 }
 
 /// How a pull projects one declared member of a form body: as its schema says, or as a
@@ -581,21 +818,33 @@ pub(crate) enum Projected {
 /// be sent under ([`plan`] refuses every one), and each declared member is projected by how
 /// [`member`] writes it, an array-typed one taking an array. In `multipart/form-data` every
 /// declared member must also be one a part can carry, its media type one the client
-/// chooses: so the schema must declare its `properties`, every member must plan, a
-/// style-branch member must name a combination OAS defines under a part name that can be
-/// sent, and a media-branch member's name must be one a part can carry.
+/// chooses: so every member must plan, a style-branch member must name a combination OAS
+/// defines under a part name that can be sent, and a media-branch member's name must be one
+/// a part can carry. A multipart schema that declares no `properties` holds only members
+/// whose values choose their media types, so the client must select for them a schema it
+/// reads ([`selected`]).
 pub(crate) fn projected<'f>(form: Form<'f>, multipart: bool) -> Option<Vec<(String, Projected)>> {
-    let (rules, properties) = readable(form, multipart)?;
-    let declared = match properties.as_ref().and_then(Value::members) {
-        Some(declared) => declared,
-        None if multipart => return None,
-        None => return Some(Vec::new()),
+    let (rules, schema, properties) = readable(form, multipart)?;
+    let declared = match properties.as_ref().map(Value::members) {
+        Some(Some(declared)) => declared,
+        Some(None) if multipart => return None,
+        Some(None) => return Some(Vec::new()),
+        None => {
+            if multipart {
+                let additional = selected(schema, None, rules)?;
+                let array = rules.property_type(additional.as_ref()) == Some("array");
+                member(None, None, array, rules, || Some(additional))?;
+            }
+            return Some(Vec::new());
+        }
     };
     let mut out = Vec::new();
     for (name, property) in declared {
         let encoding = form.encoding.and_then(|e| e.get(name));
         let array = rules.property_type(Some(&property)) == Some("array");
-        let plan = member(Some(&property), encoding, array, rules);
+        let plan = member(Some(&property), encoding, array, rules, || {
+            selected(schema, Some(&property), rules)
+        });
         let projected = match plan {
             Some(Plan::Styled(encoding)) => {
                 if multipart && !(part_name(name) && style_defined(name, &encoding)) {
@@ -603,7 +852,7 @@ pub(crate) fn projected<'f>(form: Form<'f>, multipart: bool) -> Option<Vec<(Stri
                 }
                 Projected::AsDeclared
             }
-            Some(Plan::Media { kind, declared }) => {
+            Some(Plan::Media { kind, declared, .. }) => {
                 if multipart
                     && (!part_name(name)
                         || declared
@@ -797,7 +1046,7 @@ fn piece(
     (octets.len() <= remaining).then_some(Piece {
         media,
         octets,
-        binary: kind == Kind::Octets,
+        kind,
     })
 }
 

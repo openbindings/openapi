@@ -962,16 +962,28 @@ async fn a_pull_offers_a_multipart_target_whose_every_member_can_be_sent() {
 
 #[tokio::test]
 async fn a_multipart_member_a_part_cannot_carry_keeps_its_target_from_being_offered() {
-    // A member whose media type its value would decide, which the client does not choose
-    // from the declarations, or a multipart schema declaring no members, is no body a pull
-    // offers: a required one omits the target, and an optional one is left out.
-    for (kind, version, member) in [
-        (KIND_31, "3.1.2", json!({"type": ["string", "integer"]})),
-        (KIND_30, "3.0.4", json!({"description": "no type"})),
+    // A member no part can carry, or one the client refuses whatever its value, is no body
+    // a pull offers: a required one omits the target, and an optional one is left out.
+    let properties = |member: Value| json!({"type": "object", "properties": {"title": {"type": "string"}, "m": member}});
+    for (kind, version, schema) in [
+        (
+            KIND_31,
+            "3.1.2",
+            properties(json!({"type": "string", "contentEncoding": "base64"})),
+        ),
         (
             KIND_30,
             "3.0.4",
-            json!({"type": "string", "format": "byte"}),
+            properties(json!({"type": "string", "format": "byte"})),
+        ),
+        // The client reads no type name `file`, and selects no schema for a member of a
+        // body schema with `patternProperties`.
+        (KIND_31, "3.1.2", properties(json!({"type": "file"}))),
+        (
+            KIND_31,
+            "3.1.2",
+            json!({"type": "object", "properties": {"title": {"type": "string"}},
+                "patternProperties": {"^x-": {"type": "string"}}}),
         ),
     ] {
         for required in [true, false] {
@@ -981,7 +993,7 @@ async fn a_multipart_member_a_part_cannot_carry_keeps_its_target_from_being_offe
                 "servers": [{"url": "https://api.example.test"}],
                 "paths": {"/uploads": {"post": {"operationId": "upload",
                     "requestBody": {"required": required, "content": {"multipart/form-data": {
-                        "schema": {"type": "object", "properties": {"title": {"type": "string"}, "m": member}}
+                        "schema": schema
                     }}},
                     "responses": {"204": {"description": "empty"}}}}}
             })
@@ -996,36 +1008,69 @@ async fn a_multipart_member_a_part_cannot_carry_keeps_its_target_from_being_offe
                         "implementation-unsupported".to_owned(),
                         "openbindings.openapi.form-body-unimplemented".to_owned()
                     )],
-                    "{kind} {member}"
+                    "{kind} {schema}"
                 );
             } else {
-                assert!(omitted.is_empty(), "{kind} {member}");
+                assert!(omitted.is_empty(), "{kind} {schema}");
                 let result = sdk::result_json(&pulled.result);
                 let data = &result["additions"]["bindings"]["upload.api"]["data"];
-                assert_eq!(data["input"], json!({}), "{kind} {member}");
+                assert_eq!(data["input"], json!({}), "{kind} {schema}");
             }
         }
     }
     // With another key beside it, the multipart key that cannot carry its members is
     // passed over for the next one.
-    let description = json!({
-        "openapi": "3.1.2",
-        "info": {"title": "Uploads", "version": "1"},
-        "servers": [{"url": "https://api.example.test"}],
-        "paths": {"/uploads": {"post": {"operationId": "upload",
-            "requestBody": {"required": true, "content": {
-                "multipart/form-data": {"schema": {"type": "object"}},
-                "text/plain": {}
-            }},
-            "responses": {"204": {"description": "empty"}}}}}
-    })
-    .to_string();
-    let pulled = pulled(KIND_31, &description).await;
-    let result = sdk::result_json(&pulled.result);
-    assert_eq!(
-        result["additions"]["bindings"]["upload.api"]["data"]["media"],
-        "text/plain"
-    );
+    let description = |schema: Value| {
+        json!({
+            "openapi": "3.1.2",
+            "info": {"title": "Uploads", "version": "1"},
+            "servers": [{"url": "https://api.example.test"}],
+            "paths": {"/uploads": {"post": {"operationId": "upload",
+                "requestBody": {"required": true, "content": {
+                    "multipart/form-data": {"schema": schema},
+                    "text/plain": {}
+                }},
+                "responses": {"204": {"description": "empty"}}}}}
+        })
+        .to_string()
+    };
+    let media = |pulled: &sdk::Pulled| {
+        sdk::result_json(&pulled.result)["additions"]["bindings"]["upload.api"]["data"]["media"]
+            .clone()
+    };
+    let patterned = pulled(
+        KIND_31,
+        &description(json!({"type": "object", "patternProperties": {"^x-": {}}})),
+    )
+    .await;
+    assert_eq!(media(&patterned), "text/plain");
+    // A member whose value chooses its part's media type is one the client sends, so a
+    // body of such members, a schema declaring none included, is offered as declared.
+    let open = pulled(KIND_31, &description(json!({"type": "object"}))).await;
+    assert_eq!(media(&open), "multipart/form-data");
+    for (kind, version, member) in [
+        (KIND_31, "3.1.2", json!({"type": ["string", "integer"]})),
+        (KIND_30, "3.0.4", json!({"description": "no type"})),
+    ] {
+        let description = json!({
+            "openapi": version,
+            "info": {"title": "Uploads", "version": "1"},
+            "servers": [{"url": "https://api.example.test"}],
+            "paths": {"/uploads": {"post": {"operationId": "upload",
+                "requestBody": {"required": true, "content": {"multipart/form-data": {
+                    "schema": {"type": "object", "properties": {"m": member}}
+                }}},
+                "responses": {"204": {"description": "empty"}}}}}
+        })
+        .to_string();
+        let typed = pulled(kind, &description).await;
+        assert!(sdk::omissions(&typed.result).is_empty(), "{kind} {member}");
+        let operations = sdk::added_operations(&typed.result);
+        assert_eq!(
+            operations["upload"]["input"]["properties"]["body"]["properties"]["m"], member,
+            "{kind}"
+        );
+    }
 }
 
 #[tokio::test]

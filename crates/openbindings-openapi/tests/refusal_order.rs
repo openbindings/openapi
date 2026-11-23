@@ -571,10 +571,10 @@ async fn a_member_map_that_can_fill_no_required_value_makes_the_binding_unusable
 async fn an_openapi_30_multipart_member_takes_the_media_branch_whatever_its_encoding() {
     // OA30-015: in OpenAPI 3.0 an Encoding Object's `style`, `explode` and `allowReserved`
     // are ignored in `multipart/form-data`, so every member takes the media branch. A member
-    // whose media type its value would decide, here with no schema at all, waits on the
-    // client, which chooses a part's media type from the declarations alone: it is refused
-    // before any challenge, as the 3.1 kind refuses such a member.
-    for ask in ASKS {
+    // with no schema at all takes its part's media type from its value (OA30-016): an array
+    // is one text part per item, not the one part `a,b` the style would make. Nothing
+    // refuses it, so the call goes on to its challenge.
+    let target = |ask: Ask| {
         let mut target = document(
             ask,
             "/upload",
@@ -588,21 +588,49 @@ async fn an_openapi_30_multipart_member_takes_the_media_branch_whatever_its_enco
             None,
         );
         target["openapi"] = json!("3.0.4");
-        let data = sdk::source_data(&target, None);
-        let binding = json!({"path": "/upload", "method": "post"});
+        target
+    };
+    let binding = json!({"path": "/upload", "method": "post"});
+    let value = JsonValue::parse(r#"{"body":{"tags":["a","b"]}}"#).unwrap();
+    for ask in ASKS {
+        let data = sdk::source_data(&target(ask), None);
         let request = sdk::request(openbindings_openapi::KIND_30, &data, &binding, None);
-        let value = JsonValue::parse(r#"{"body":{"tags":["a","b"]}}"#).unwrap();
         let decided = OpenApi::default().pre_request(&request, Some(&value));
         assert!(
-            matches!(decided, Ok(PreRequest::Refused("body-unsendable"))),
+            matches!(decided, Ok(PreRequest::Challenge(_))),
             "{ask:?}: {decided:?}"
         );
-        let seen = Seen::default();
-        let calling = OpenApi::default().with_transport(host(seen.clone()));
-        let (_, terminal) = sdk::drive(&calling, request, &[value.text()]).await;
-        assert_eq!(terminal.unwrap_err().code(), "ERR_REFUSED", "{ask:?}");
-        assert!(seen.borrow().is_empty(), "{ask:?}");
     }
+    // With one server and no security, the parts are sent.
+    let mut open = target(Ask::Credential);
+    open.as_object_mut().unwrap().remove("security");
+    let data = sdk::source_data(&open, None);
+    let request = sdk::request(openbindings_openapi::KIND_30, &data, &binding, None);
+    let seen = Seen::default();
+    let calling = OpenApi::default().with_transport(host(seen.clone()));
+    let (_, terminal) = sdk::drive(&calling, request, &[value.text()]).await;
+    assert!(terminal.is_ok(), "{terminal:?}");
+    let seen = seen.borrow();
+    let wire = &seen[0];
+    let boundary = wire
+        .header("content-type")
+        .unwrap()
+        .strip_prefix("multipart/form-data; boundary=")
+        .unwrap()
+        .to_owned();
+    let part = |content: &str| {
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"tags\"\r\nContent-Type: text/plain\r\n\r\n{content}\r\n"
+        )
+    };
+    assert_eq!(
+        wire.body.as_deref(),
+        Some(
+            [part("a"), part("b"), format!("--{boundary}--\r\n")]
+                .concat()
+                .as_str()
+        )
+    );
 }
 
 #[tokio::test]

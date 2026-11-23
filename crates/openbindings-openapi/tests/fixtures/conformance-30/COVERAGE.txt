@@ -7,9 +7,7 @@
 Q30-003 profile document-admission
 Q30-009 profile call -- a form property schema reached through a Reference Object is not read by this implementation
 Q30-011 profile call -- a form property schema reached through a Reference Object is not read by this implementation
-Q30-024 profile call -- needs client change: the client chooses a multipart part's media type from the declarations alone, where OA30-016 lets the value decide for a property schema with no type or a type naming no row
-Q30-027 profile call -- needs client change: the client chooses a multipart part's media type from the declarations alone, where OA30-016 lets the value decide for a property schema with no type or a type naming no row
-Q30-034 profile call -- needs client change: the client chooses a multipart part's media type from the declarations alone, where OA30-016 lets the value decide for a property schema with no type or a type naming no row
+Q30-034 profile call -- needs client change: the client refuses a 3.0 property schema whose type is not one type name as an invalid declaration, where OA30-016 and OA30-017 let the value decide its part's media type
 Q30-040 profile operation-description-unavailable
 Q30-042 profile security-unimplemented
 S30-004 profile adaptation-unimplemented

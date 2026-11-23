@@ -4,7 +4,7 @@ use crate::{
     challenge,
     content::Content,
     context::{Destination, Supplied},
-    form::FieldContent,
+    form::{FieldContent, Payload},
     redirect, request, response,
     sealed::Slot,
     security, server,
@@ -784,9 +784,10 @@ fn prepare_request<T>(
         Some((media, Sent::Octets(octets))) => input = input.media(media).raw_body(octets),
         Some((media, Sent::Multipart(fields))) => {
             // Each media-branch field's parts, which the builder copies as it admits the
-            // fields: a part carries its media type, and a binary one `filename="blob"`. A
-            // style-branch field is its exact value, which the client serializes into parts
-            // without `Content-Type`.
+            // fields: a part carries its media type, and a binary one `filename="blob"`; its
+            // content is octets, or under OAS's default a value whose media type the client
+            // chooses as the adapter did. A style-branch field is its exact value, which the
+            // client serializes into parts without `Content-Type`.
             let mut parts: Vec<Vec<Part<'_>>> = Vec::with_capacity(fields.len());
             let mut styled: Vec<Option<Value>> = Vec::with_capacity(fields.len());
             for field in &fields {
@@ -796,8 +797,11 @@ fn prepare_request<T>(
                             pieces
                                 .iter()
                                 .map(|piece| {
-                                    let part = Part::bytes(piece.octets.as_slice())
-                                        .media_type(piece.media.as_str());
+                                    let part = match &piece.payload {
+                                        Payload::Octets(octets) => Part::bytes(octets.as_slice()),
+                                        Payload::Value(value) => Part::value(value.clone()),
+                                    }
+                                    .media_type(piece.media.as_str());
                                     if piece.binary {
                                         part.filename("blob")
                                     } else {

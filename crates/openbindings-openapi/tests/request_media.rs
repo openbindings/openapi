@@ -560,17 +560,9 @@ async fn multipart_bodies_are_parts_in_name_order_framed_by_the_client() {
         let src = source(kind, &document, None);
         let body = r#"{"body":{"tag":["red",null,"blue"],"file":"AAE=","meta":{"z":1.50,"a":"x"},"n":1e2,"png":"AAE=","csv":"a,é","skip":null,"files":[]}}"#;
         if version.starts_with("3.0") {
-            // In 3.0 a property schema without `type` follows the value (OA30-016), and the
-            // client chooses a part's media type from the declarations alone, so a body
-            // carrying `file` is refused here. Without it, the parts are 3.1's.
-            assert_eq!(
-                send(&src, "/upload", "post", None, body)
-                    .await
-                    .unwrap_err()
-                    .code(),
-                "ERR_REFUSED"
-            );
-            let body = r#"{"body":{"tag":["red",null,"blue"],"meta":{"z":1.50,"a":"x"},"n":1e2,"png":"AAE=","csv":"a,é","skip":null}}"#;
+            // In 3.0 a property schema without `type` follows the value (OA30-016), so
+            // `file`, a string, is a text part carrying the string itself. The other parts
+            // are 3.1's.
             let wire = send(&src, "/upload", "post", None, body).await.unwrap();
             let boundary = wire
                 .header("content-type")
@@ -585,6 +577,7 @@ async fn multipart_bodies_are_parts_in_name_order_framed_by_the_client() {
             };
             let expected = [
                 part(r#"name="csv""#, "text/csv; charset=utf-8", "a,é"),
+                part(r#"name="file""#, "text/plain", "AAE="),
                 part(r#"name="meta""#, "application/json", r#"{"a":"x","z":1.5}"#),
                 part(r#"name="n""#, "text/plain", "100"),
                 part(r#"name="png"; filename="blob""#, "image/png", "\u{0}\u{1}"),
@@ -855,22 +848,244 @@ async fn a_member_with_a_null_type_or_no_property_schema_takes_its_media_from_th
         wire.body.as_deref(),
         Some("j=%7B%22k%22%3A%5B1%5D%7D&n=7&o=%7B%22a%22%3Atrue%2C%22b%22%3A1.5%7D&s=y&t=x")
     );
-    // The client chooses no multipart part media type by value, so a member without a
-    // property schema is refused here, before any credential is asked for.
-    for (path, input) in [
-        ("/nullable/multipart", r#"{"body":{"s":"y"}}"#),
-        ("/nullable/multipart", r#"{"body":{"j":{"k":[1]}}}"#),
-        ("/nullable/secured", r#"{"body":{"s":"y"}}"#),
+    // A multipart member without a property schema takes its part's media type from its
+    // value too: an object or array JSON, a string, number or boolean text, an array one
+    // part per item and a null item none.
+    let wire = send(
+        &src,
+        "/nullable/multipart",
+        "post",
+        None,
+        r#"{"body":{"j":{"k":[1.0]},"n":7,"s":"y","a":["x",{"k":1},null,[2],false]}}"#,
+    )
+    .await
+    .unwrap();
+    let content_type = wire.header("content-type").unwrap();
+    let boundary = content_type
+        .strip_prefix("multipart/form-data; boundary=")
+        .unwrap();
+    let part = |name: &str, media: &str, content: &str| {
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\nContent-Type: {media}\r\n\r\n{content}\r\n"
+        )
+    };
+    let expected = [
+        part("a", "text/plain", "x"),
+        part("a", "application/json", r#"{"k":1}"#),
+        part("a", "application/json", "[2]"),
+        part("a", "text/plain", "false"),
+        part("j", "application/json", r#"{"k":[1]}"#),
+        part("n", "text/plain", "7"),
+        part("s", "text/plain", "y"),
+        format!("--{boundary}--\r\n"),
+    ]
+    .concat();
+    assert_eq!(wire.body.as_deref(), Some(expected.as_str()));
+    // Such a body is sendable, so a secured target asks for its credential.
+    assert_eq!(
+        send(
+            &src,
+            "/nullable/secured",
+            "post",
+            None,
+            r#"{"body":{"s":"y"}}"#
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        "CONTEXT_REQUIRED"
+    );
+}
+
+#[tokio::test]
+async fn a_part_the_value_types_is_refused_before_any_challenge_where_the_client_types_it_otherwise()
+ {
+    // OA31-078 and OA30-016 let a multipart member's value choose its part's media type when
+    // no declaration does: no property schema, a `type` of several names, or one naming no
+    // row of the default table. The client chooses from the declared types whenever they
+    // agree, and from `additionalProperties` for a member `properties` does not name. Where
+    // the two differ, a value its own declared types do not admit, the part cannot be sent
+    // here, and it is refused before the credential is asked for; where they agree it is
+    // sent.
+    for (kind, version) in KINDS {
+        let mut document = document(version);
+        document["components"] =
+            json!({"securitySchemes": {"Token": {"type": "http", "scheme": "bearer"}}});
+        let properties = if version.starts_with("3.0") {
+            json!({"listed": {"type": "array"}, "any": {}})
+        } else {
+            json!({
+                "several": {"type": ["string", "integer"]},
+                "mixed": {"type": ["string", "object"]},
+                "listed": {"type": "array"},
+                "none": {"type": "null"},
+                "any": {}
+            })
+        };
+        let schema = json!({
+            "type": "object",
+            "properties": properties,
+            "additionalProperties": {"type": "integer"}
+        });
+        let paths = document["paths"].as_object_mut().unwrap();
+        paths.insert(
+            "/secured".into(),
+            json!({"post": {
+                "security": [{"Token": []}],
+                "requestBody": {"content": {"multipart/form-data": {"schema": schema}}},
+                "responses": {"204": {"description": "empty"}}
+            }}),
+        );
+        let src = source(kind, &document, None);
+        let mut sendable = vec![
+            r#"{"body":{"listed":["x",{"k":1}]}}"#,
+            r#"{"body":{"extra":3}}"#,
+            r#"{"body":{"extra":"x"}}"#,
+        ];
+        let mut refused = vec![
+            r#"{"body":{"listed":"x"}}"#,
+            r#"{"body":{"extra":{"k":1}}}"#,
+        ];
+        if version.starts_with("3.1") {
+            // An array's items take the client's media from the property's `items`, which
+            // `several` lacks, so its items go by their values in both.
+            sendable.extend([
+                r#"{"body":{"several":5}}"#,
+                r#"{"body":{"several":"x"}}"#,
+                r#"{"body":{"several":[{"k":1}]}}"#,
+                r#"{"body":{"mixed":{"k":1}}}"#,
+                r#"{"body":{"mixed":"x"}}"#,
+                r#"{"body":{"none":null}}"#,
+            ]);
+            refused.extend([
+                r#"{"body":{"several":{"k":1}}}"#,
+                r#"{"body":{"none":"x"}}"#,
+            ]);
+        } else {
+            sendable.push(r#"{"body":{"any":{"k":1}}}"#);
+        }
+        for input in sendable {
+            assert_eq!(
+                send(&src, "/secured", "post", None, input)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "CONTEXT_REQUIRED",
+                "{version} {input}"
+            );
+        }
+        for input in refused {
+            assert_eq!(
+                send(&src, "/secured", "post", None, input)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED",
+                "{version} {input}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_part_is_refused_before_any_challenge_where_the_client_reads_another_schema_for_it() {
+    // The client types an array member's parts by the property's `items`, whatever the
+    // property's own `type`, where the kinds take the property's row for each item of a
+    // property not typed `array` (OA31-078, OA31-080); and it selects no schema at all for a
+    // member of a 3.1 body schema with `patternProperties`. A part whose media type it would
+    // choose otherwise than the kinds is refused here, before the credential is asked for,
+    // and one it chooses alike is sent.
+    let mut document = document("3.1.2");
+    document["components"] =
+        json!({"securitySchemes": {"Token": {"type": "http", "scheme": "bearer"}}});
+    let paths = document["paths"].as_object_mut().unwrap();
+    let secured = |schema: Value| {
+        json!({"post": {
+            "security": [{"Token": []}],
+            "requestBody": {"content": {"multipart/form-data": {"schema": schema}}},
+            "responses": {"204": {"description": "empty"}}
+        }})
+    };
+    paths.insert(
+        "/typed".into(),
+        secured(json!({"type": "object", "properties": {
+            "text": {"type": "string"},
+            "meta": {"type": "object"},
+            "raw": {"items": {"type": "string"}}
+        }})),
+    );
+    paths.insert(
+        "/patterned".into(),
+        secured(json!({
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "patternProperties": {"^x-": {"type": "string"}}
+        })),
+    );
+    paths.insert(
+        "/open".into(),
+        json!({"post": {
+            "requestBody": {"content": {"multipart/form-data": {"schema": {"type": "object", "properties": {
+                "text": {"type": "string"}
+            }}}}},
+            "responses": {"204": {"description": "empty"}}
+        }}),
+    );
+    let src = source(KIND_31, &document, None);
+    for (path, input, code) in [
+        (
+            "/typed",
+            r#"{"body":{"text":["a",1.50]}}"#,
+            "CONTEXT_REQUIRED",
+        ),
+        (
+            "/typed",
+            r#"{"body":{"meta":[{"k":1}]}}"#,
+            "CONTEXT_REQUIRED",
+        ),
+        ("/typed", r#"{"body":{"meta":["x"]}}"#, "ERR_REFUSED"),
+        ("/typed", r#"{"body":{"raw":["AAE="]}}"#, "ERR_REFUSED"),
+        ("/typed", r#"{"body":{"raw":"AAE="}}"#, "CONTEXT_REQUIRED"),
+        ("/patterned", r#"{"body":{"text":"a"}}"#, "ERR_REFUSED"),
     ] {
         assert_eq!(
             send(&src, path, "post", None, input)
                 .await
                 .unwrap_err()
                 .code(),
-            "ERR_REFUSED",
+            code,
             "{path} {input}"
         );
     }
+    // Each item of a `string` member is a text part, numbers as their canonical numerals.
+    let wire = send(
+        &src,
+        "/open",
+        "post",
+        None,
+        r#"{"body":{"text":["a",1.50]}}"#,
+    )
+    .await
+    .unwrap();
+    let boundary = wire
+        .header("content-type")
+        .unwrap()
+        .strip_prefix("multipart/form-data; boundary=")
+        .unwrap()
+        .to_owned();
+    let part = |content: &str| {
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"text\"\r\nContent-Type: text/plain\r\n\r\n{content}\r\n"
+        )
+    };
+    assert_eq!(
+        wire.body.as_deref(),
+        Some(
+            [part("a"), part("1.5"), format!("--{boundary}--\r\n")]
+                .concat()
+                .as_str()
+        )
+    );
 }
 
 #[tokio::test]

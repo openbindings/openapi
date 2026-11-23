@@ -611,8 +611,9 @@ A multipart body has the same members, each a part in the same order: a media-br
 member's part carries `Content-Disposition: form-data; name="<name>"`, with
 `filename="blob"` when its media type falls in the content table's last row, and
 `Content-Type` with that media type; its content is the value's octets under it, text as
-written. The adapter gives the client each part's name, media type and octets, and the
-client frames them and chooses a boundary that occurs in none of them. A style-branch
+written. The adapter gives the client each part's name, media type and octets, or under
+OAS's default its value, and the client frames them and chooses a boundary that occurs in
+none of them. A style-branch
 member is serialized as in a form-urlencoded body, and each pair is a part carrying
 `Content-Disposition` with the pair's name (`tags`, a member name of an exploded object,
 or `filter[a]` under `deepObject`) and the value's octets, with no `Content-Type` and no
@@ -630,10 +631,15 @@ US-ASCII, and non-ASCII text under `charset=us-ascii` cannot be sent; text with 
 reads in the form's charset. A property `type` that includes
 `"null"` chooses by its other type. A required Encoding header other than `Content-Type`
 makes the request body unusable, and so, in either form, does a `contentType` that is not
-a media type, even for a member not sent. Refused for now: an Encoding header reached
-through `$ref`, which may be required; a member whose media type OAS's defaults take from
-its value, with no property schema or a `type` naming no row of the default table, which
-the client does not choose a part media type for; and the same schema forms as
+a media type, even for a member not sent. A member whose media type OAS's defaults take
+from its value, with no property schema or a `type` naming no row of the default table,
+is a part under that value's media type: an object or array `application/json`, any other
+value `text/plain`, an array member one part per item by each item's value. Under OAS's
+default the client chooses each part's media type itself, and the adapter gives it the
+part's value, its text as a JSON string or its compact JSON, so that it chooses the
+adapter's; where it would choose another, the part is refused before any challenge (see
+[what waits on the client](#what-waits-on-the-client)). Refused for now: an Encoding
+header reached through `$ref`, which may be required, and the same schema forms as
 form-urlencoded.
 
 In the 3.0 kind a request body on GET, HEAD, DELETE, OPTIONS or TRACE has no meaning
@@ -653,8 +659,9 @@ Base64 octets, `string`, `number`, `integer` or `boolean` text, an array's items
 schema without `type` as octets. A `string` with `format: byte` is sent as its own text in
 form-urlencoded content, whatever its `contentType`, and cannot be sent in multipart,
 where `contentEncoding` carries no meaning. `jsonSchemaDialect` and `$schema` carry no
-meaning either. The same refusals for now apply: a property or `items` schema behind a
-Reference Object, and a multipart member whose media type its value decides.
+meaning either. The same refusal for now applies to a property or `items` schema behind a
+Reference Object, and a multipart member whose media type its value decides is a part as
+in 3.1.
 
 ### Fields the kinds set
 
@@ -1083,15 +1090,26 @@ allow; none of these leaves a request unrefused that the kinds would refuse. The
 item is the exception: a followed redirect's next request is the client's to derive, and
 the adapter cannot refuse it without refusing a redirect the kinds follow.
 
-- **Multipart parts.** The client chooses a part's media type from the declarations alone,
-  so for a member with no property schema, a `type` of several names, or in the 3.0 kind a
-  schema without `type` or with a `type` naming none of OAS 3.0's six types, it defaults
-  to `application/octet-stream` or refuses, where the kinds decide by the value (OA31-078,
-  OA30-016). A multipart body with such a member refuses here, before any challenge. The
-  client would need to take the part media type the adapter elects whenever the
-  declarations decide none. The client also takes a part only in UTF-8, so a part whose
-  media type names `charset=us-ascii`, which the kinds send when its text is ASCII, refuses
-  here before any challenge too, and a pull does not offer a multipart body declaring one.
+- **Multipart parts.** Under OAS's default the client chooses a part's media type from the
+  schema it selects for the part, and by the value's JSON type only where that schema's
+  `type` decides none. It selects otherwise than the kinds in four places: where a
+  property's non-null types agree on one row of the default table, which then decides
+  even for a value of another JSON type, where the kinds go by the value (OA31-078,
+  OA30-016); for an array member's items it reads the property's `items`, whatever the
+  property's `type`, where the kinds take a property not typed `array` for each item
+  (OA31-080); for a member `properties` does not name it reads `additionalProperties`;
+  and it reads a 3.0 `type` that is not one name, and a `type` naming only `null`, as
+  declarations it refuses, and selects nothing in a 3.1 body schema with
+  `patternProperties` or `unevaluatedProperties`. The adapter reads the same schemas'
+  own `type` and refuses a part whose media type the client would choose otherwise,
+  before any challenge, and a pull does not offer a multipart body it refuses whatever
+  the value. A `type` the client derives through `allOf` or another applicator is not
+  read here; the adapter elects each part's media type, so such a part is refused by the
+  client after any challenge, never sent otherwise. The client would need to take the
+  part media type the adapter elects whenever no `contentType` is declared. It also takes
+  a part only in UTF-8, so a part whose media type names `charset=us-ascii`, which the
+  kinds send when its text is ASCII, refuses here before any challenge too, and a pull does
+  not offer a multipart body declaring one.
 - **A redirect's next target.** The client resolves `Location` as RFC 3986 does and writes
   the result in the normal form of an http URI: scheme and host in lowercase, a default or
   empty port left out, an empty path as `/`, path and query as written. The kinds send its
@@ -1194,11 +1212,12 @@ multipart, text or any other type, passing over a form no body is offered under;
 a range, `*/*` or `application/*` as `application/json` and `text/*` as `text/plain`. A
 form-urlencoded body is offered unless this implementation sends nothing under it, whatever
 its members, such as one whose schema is reached through `$ref`. A `multipart/form-data`
-body is offered only when its schema declares its members and every one can be sent as a
-part: a member whose media type its value would decide, which the client does not choose,
-or one in a part it cannot carry (a 3.1 `contentEncoding` string, a 3.0 `format: byte`
-string, a name outside printable ASCII, a style combination OAS does not define) keeps it
-from being offered. Another `multipart` type, which the kinds exclude, is never written. A
+body is offered only when every member its schema declares can be sent as a part: one in
+a part it cannot carry (a 3.1 `contentEncoding` string, a 3.0 `format: byte` string, a
+name outside printable ASCII, a style combination OAS does not define) or one the client
+refuses whatever its value ([what waits on the client](#what-waits-on-the-client)) keeps
+it from being offered. A schema that declares no `properties` is offered when the client
+reads a schema for its members. Another `multipart` type, which the kinds exclude, is never written. A
 target whose request media nothing can choose is omitted as `request-media-unchosen`,
 though a binding naming a media type is still called. When the kinds' own choice is a form
 no body is offered under, the only key declared, a required body omits the target as
