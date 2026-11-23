@@ -36,8 +36,6 @@ Q073 profile request-media-unimplemented
 Q074 profile request-media-unimplemented
 Q076 profile request-media-unimplemented
 Q079 profile parameter-representation-unimplemented
-Q088 profile needs client change: explicit base URL -- only a caller's base URL can satisfy a relative server with no base
-Q089 profile needs client change: explicit base URL -- the caller's base URL replaces the effective servers
 Q097 profile document-retrieval-unimplemented
 Q098 profile document-retrieval-unimplemented
 Q099 profile document-retrieval-unimplemented
@@ -106,7 +104,6 @@ Q270 profile security-unimplemented
 Q271 profile security-unimplemented
 Q273 profile parameter-location-unimplemented
 Q275 profile adaptation-unimplemented
-Q279 profile needs client change: explicit base URL -- only a caller's base URL can satisfy a relative server resolving to a non-HTTP URL
 Q284 profile callbacks-unimplemented
 S024 profile unqualified-method
 S027 profile adaptation-unimplemented

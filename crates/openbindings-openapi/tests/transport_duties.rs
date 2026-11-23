@@ -293,7 +293,7 @@ async fn server_choices_refuse_invalid_values_and_challenge_only_when_absent() {
                 json!({"url": servers[0], "extra": true}),
                 json!({"url": servers[0], "variables": []}),
                 json!({"url": servers[0], "variables": {"undeclared": "x"}}),
-                json!({"baseUrl": "https://mine.example.test"}),
+                json!({"baseUrl": "https://mine.example.test", "url": servers[0]}),
             ] {
                 let context = value(&json!({"server": choice}).to_string());
                 let error = call(&provider, &source, "{}", Some(&context))

@@ -54,11 +54,14 @@ fn document(version: &str, urls: &[&str]) -> Value {
 }
 
 /// The least object `schema` accepts: constants as given, the first of an enumeration,
-/// an exact scheme set as listed, a fake secret named by its member, and an object of its
-/// required members alone.
+/// an exact scheme set as listed, a fake secret named by its member, an object of its
+/// required members alone, and the least of a nested `oneOf`'s first branch.
 fn least(schema: &Value, name: &str) -> Value {
     if let Some(constant) = schema.get("const") {
         return constant.clone();
+    }
+    if let (Some(branches), None) = (schema["oneOf"].as_array(), schema.get("type")) {
+        return least(&branches[0], name);
     }
     if let Some(choices) = schema.get("enum") {
         return choices[0].clone();
@@ -406,8 +409,9 @@ async fn supplied_variables_survive_a_server_choice() {
             strictly(&src, "/either-or-anonymous", "get", "{}", Some(start), 0).await;
         assert_eq!(answered.len(), 1, "{version}");
         assert_eq!(
-            answered[0]["schema"]["properties"]["server"],
+            answered[0]["schema"]["properties"]["server"]["oneOf"][0],
             json!({
+                "title": "A declared server",
                 "type": "object",
                 "properties": {
                     "url": {"type": "string", "enum": ["https://{region}.a.test", "https://{region}.b.test"]},

@@ -115,9 +115,14 @@ impl<'u> Challenge<'u> {
     }
 }
 
+/// The `server` branch of a base URL of the caller's own, which replaces the effective
+/// servers.
+const BASE_URL: &str = "{\"title\":\"A base URL of the caller's own\",\"type\":\"object\",\"properties\":{\"baseUrl\":{\"type\":\"string\",\"format\":\"uri\",\"description\":\"An absolute http or https URL with no userinfo, query or fragment; it replaces the operation's servers.\"}},\"required\":[\"baseUrl\"]}";
+
 /// A challenge asking for `server.url`, one of `urls`, with the `variables` already
 /// supplied, as JSON text, required again unchanged, or else the variables `named`, each a
-/// string, required.
+/// string, required; or for a base URL of the caller's own instead. The two are titled
+/// `oneOf` branches, and a `server` holding both satisfies neither alone.
 pub(crate) fn server(
     message: &str,
     urls: &[&str],
@@ -129,7 +134,7 @@ pub(crate) fn server(
         let mut w = Bounded::new(limit);
         w.raw("{\"message\":")?;
         w.string(message)?;
-        w.raw(",\"schema\":{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"enum\":")?;
+        w.raw(",\"schema\":{\"type\":\"object\",\"properties\":{\"server\":{\"oneOf\":[{\"title\":\"A declared server\",\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"enum\":")?;
         w.list(urls.iter().copied())?;
         w.raw("}")?;
         if let Some(variables) = variables {
@@ -151,6 +156,25 @@ pub(crate) fn server(
         } else {
             w.raw("},\"required\":[\"url\"]}")?;
         }
+        w.raw(",")?;
+        w.raw(BASE_URL)?;
+        w.raw("]}},\"required\":[\"server\"]}}")?;
+        finish(w)
+    })();
+    match built {
+        Ok(challenge) | Err(challenge) => challenge,
+    }
+}
+
+/// A challenge asking for a base URL of the caller's own, the only server that can stand
+/// for a relative server URL with no base an HTTP request can be sent from.
+pub(crate) fn base_url(message: &str, limit: usize) -> InvocationError {
+    let built = (|| {
+        let mut w = Bounded::new(limit);
+        w.raw("{\"message\":")?;
+        w.string(message)?;
+        w.raw(",\"schema\":{\"type\":\"object\",\"properties\":{\"server\":")?;
+        w.raw(BASE_URL)?;
         w.raw("},\"required\":[\"server\"]}}")?;
         finish(w)
     })();
@@ -320,8 +344,9 @@ mod tests {
             4096,
         ));
         assert_eq!(
-            with["properties"]["server"],
+            with["properties"]["server"]["oneOf"][0],
             json!({
+                "title": "A declared server",
                 "type": "object",
                 "properties": {
                     "url": {"type": "string", "enum": urls},
@@ -330,6 +355,22 @@ mod tests {
                 "required": ["url", "variables"]
             })
         );
+        // A base URL of the caller's own is the other branch, and the only one when the
+        // server needs it.
+        let base = serde_json_compat::from_str::<Value>(BASE_URL).unwrap();
+        assert_eq!(with["properties"]["server"]["oneOf"][1], base);
+        assert_eq!(
+            with["properties"]["server"]["oneOf"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let only = schema(base_url("Supply a base URL.", 4096));
+        assert_eq!(only["properties"]["server"], base);
+        assert_eq!(only["required"], json!(["server"]));
+        assert_eq!(base["required"], json!(["baseUrl"]));
+        assert_eq!(base_url("Supply a base URL.", 64).code(), "ERR_REFUSED");
     }
     #[test]
     fn branches_require_their_exact_scheme_sets_after_the_server_applied() {

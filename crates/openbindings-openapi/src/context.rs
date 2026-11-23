@@ -13,8 +13,12 @@ use std::{collections::BTreeSet, net::Ipv6Addr};
 
 /// What a context supplies, checked.
 pub(crate) struct Supplied<'c> {
-    /// `server`: an object holding `url`, `variables` or both.
+    /// `server`: an object holding `url`, `variables` or both, when it names a declared
+    /// server.
     pub server: Option<JsonRef<'c>>,
+    /// `server.baseUrl`, as the URL Standard serializes it, when it replaces the effective
+    /// servers; and as supplied, as JSON text.
+    pub base_url: Option<(String, &'c str)>,
     /// `security`: an exact set of scheme names; empty selects the anonymous alternative.
     pub security: Option<BTreeSet<&'c str>>,
     /// `credentials`: objects of credentials keyed by scheme name, keyed by canonical origin.
@@ -33,6 +37,7 @@ impl<'c> Supplied<'c> {
         let Some(context) = context else {
             return Ok(Self {
                 server: None,
+                base_url: None,
                 security: None,
                 credentials: None,
             });
@@ -41,9 +46,10 @@ impl<'c> Supplied<'c> {
             return Err(refused());
         }
         let root = context.view();
-        let server = root.get("server");
-        if let Some(server) = server {
-            check_server(server)?;
+        let mut server = root.get("server");
+        let base_url = server.map(check_server).transpose()?.flatten();
+        if base_url.is_some() {
+            server = None;
         }
         let security = root
             .get("security")
@@ -68,6 +74,7 @@ impl<'c> Supplied<'c> {
         }
         Ok(Self {
             server,
+            base_url,
             security,
             credentials,
         })
@@ -78,11 +85,14 @@ impl<'c> Supplied<'c> {
     }
 }
 
-/// A `server` the kinds define: `url`, `variables` or both, or `baseUrl` alone, which this
-/// implementation refuses; `variables` maps distinct names to strings.
-fn check_server(server: JsonRef<'_>) -> Result<(), InvocationError> {
+/// A `server` the kinds define: `url`, `variables` or both, or `baseUrl` alone;
+/// `variables` maps distinct names to strings. A `baseUrl` is an absolute `http` or `https`
+/// URL with no userinfo, query or fragment, whose path the URL Standard's parser reads
+/// unchanged; it is returned serialized, with its JSON text as supplied.
+fn check_server(server: JsonRef<'_>) -> Result<Option<(String, &str)>, InvocationError> {
     let refused = InvocationError::refused;
     let mut names = BTreeSet::new();
+    let mut base_url = None;
     for member in server.members().ok_or_else(refused)? {
         let name = member.name.as_str().ok_or_else(refused)?;
         if !names.insert(name) {
@@ -90,6 +100,11 @@ fn check_server(server: JsonRef<'_>) -> Result<(), InvocationError> {
         }
         match name {
             "url" if member.value.kind() == JsonKind::String => {}
+            "baseUrl" => {
+                let written = member.value.as_str().ok_or_else(refused)?;
+                let serialized = crate::server::normalized(written).ok_or_else(refused)?;
+                base_url = Some((serialized, member.value.text()));
+            }
             "variables" => {
                 let mut variables = BTreeSet::new();
                 for variable in member.value.members().ok_or_else(refused)? {
@@ -100,12 +115,14 @@ fn check_server(server: JsonRef<'_>) -> Result<(), InvocationError> {
                     }
                 }
             }
-            // The kinds accept a base URL of the caller's own; this implementation has no
-            // client support for it yet.
             _ => return Err(refused()),
         }
     }
-    Ok(())
+    // A base URL replaces the effective servers, so nothing else may elect one.
+    if base_url.is_some() && names.len() > 1 {
+        return Err(refused());
+    }
+    Ok(base_url)
 }
 
 /// Whether `key` is a canonical origin: the ASCII serialization of the origin of the URL it

@@ -34,6 +34,9 @@ pub(crate) struct Server {
     target: Option<(String, Destination)>,
     /// Whether this implementation can send to this declaration at all.
     usable: bool,
+    /// Whether the URL is relative with no base, or resolves against its base to a URL
+    /// that is not `http` or `https`: only a base URL of the caller's own can stand for it.
+    needs_base: bool,
     /// Whether the declaration is in a resource obtained by reference, not the entry
     /// document. Such a server is live input: see [`Server::admits_live`].
     live: bool,
@@ -49,9 +52,6 @@ struct Variable {
     used: bool,
 }
 impl Server {
-    pub fn usable(&self) -> bool {
-        self.usable
-    }
     /// What the server retains, apart from the base its list shares.
     fn retained_bytes(&self) -> usize {
         let variables = |declared: &BTreeMap<String, Variable>, n: usize| {
@@ -433,7 +433,7 @@ impl Lists {
         if let Some(Some(base)) = &base {
             charge(budget, base.len())?;
         }
-        Ok(if servers.iter().any(Server::usable) {
+        Ok(if servers.iter().any(|s| s.usable || s.needs_base) {
             Ok(Arc::from(servers))
         } else {
             Err("server-profile-unimplemented")
@@ -513,6 +513,7 @@ fn declare(
         base: None,
         target: None,
         usable: false,
+        needs_base: false,
         live: false,
         duplicates: Vec::new(),
     };
@@ -530,10 +531,19 @@ fn declare(
     let relative = !absolute(&resolved);
     let base = if relative || templated { base() } else { None };
     // A URL without variables is checked once here; a template, once its values are known.
-    let Some(target) = self::resolved(&resolved, base.as_deref())
-        .and_then(|url| normalized(&url))
+    let absolute = self::resolved(&resolved, base.as_deref());
+    let Some(target) = absolute
+        .as_deref()
+        .and_then(normalized)
         .and_then(|url| Destination::of(&url).map(|d| (url, d)))
     else {
+        // A relative URL with no base, or one resolving to another scheme, needs a base URL.
+        server.needs_base = relative
+            && fluent_uri::UriRef::parse(resolved.as_ref())
+                .is_ok_and(|u| u.query().is_none() && u.fragment().is_none())
+            && absolute.as_deref().is_none_or(|url| {
+                url::Url::parse(url).is_ok_and(|u| !matches!(u.scheme(), "http" | "https"))
+            });
         return Ok(server);
     };
     server.base = base;
@@ -802,8 +812,10 @@ pub(crate) enum Chosen<'s, 'c> {
     /// Several servers are effective and `server.url` names none, or it names no effective
     /// server: the caller chooses among these declared URLs, each of which admits the
     /// variables already supplied, which are asked for again (as JSON text) when some
-    /// offered URL substitutes them.
+    /// offered URL substitutes them, or supplies a base URL of its own.
     Ask(Vec<&'s str>, Option<String>),
+    /// The server elected, or the only kind offered, needs a base URL of the caller's own.
+    BaseUrl,
 }
 /// Choose one effective server from the caller's checked `server`. A `url` naming no
 /// usable effective server, or a variable the chosen server does not declare or whose
@@ -829,7 +841,11 @@ pub(crate) fn choose<'s, 'c>(
                 .filter(|s| s.usable && s.admits(variables))
                 .collect();
             if offered.is_empty() {
-                return Err(refused());
+                return if servers.iter().any(|s| s.needs_base && s.admits(variables)) {
+                    Ok(Chosen::BaseUrl)
+                } else {
+                    Err(refused())
+                };
             }
             let kept: Vec<_> = variables
                 .into_iter()
@@ -853,7 +869,13 @@ pub(crate) fn choose<'s, 'c>(
             return Ok(Chosen::Ask(urls, kept));
         }
     };
-    if !server.usable || !server.admits(variables) {
+    if !server.admits(variables) {
+        return Err(refused());
+    }
+    if server.needs_base {
+        return Ok(Chosen::BaseUrl);
+    }
+    if !server.usable {
         return Err(refused());
     }
     Ok(Chosen::Server(server, Choice { url, variables }))
@@ -1086,7 +1108,7 @@ mod tests {
             &control,
         )
         .unwrap();
-        assert!(server.usable());
+        assert!(server.usable);
         assert_eq!(server.variables.len(), N);
         assert!(server.variables.values().all(|v| v.used));
         // Unresolved until the choice is known, the destination follows the supplied value.

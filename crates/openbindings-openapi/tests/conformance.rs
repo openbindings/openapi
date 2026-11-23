@@ -656,8 +656,13 @@ fn requirement_differs(
     };
     let alternatives = sdk::alternatives(&challenge);
     if let Some(server) = requires.get("server") {
-        if boolean(server, "requireBaseUrl", false) {
-            return Some("the challenge does not ask for server.baseUrl".into());
+        if boolean(server, "requireBaseUrl", false)
+            && !(sdk::base_url_offered(&challenge) && sdk::server_choices(&challenge).is_empty())
+        {
+            return Some("the challenge does not ask for server.baseUrl alone".into());
+        }
+        if boolean(server, "allowBaseUrl", false) && !sdk::base_url_offered(&challenge) {
+            return Some("the challenge does not accept server.baseUrl".into());
         }
         if let Some(urls) = server.get("declaredUrls") {
             let mut want = names(urls);

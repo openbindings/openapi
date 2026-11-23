@@ -51,6 +51,19 @@ async fn targets(
         }
     }
 }
+/// Assert that the target needs a base URL of the caller's own, asked for alone, and goes
+/// where one sends it.
+async fn needs_base_url(src: &Source, context: Option<&Value>) {
+    let error = targets(src, "/ping", "get", context).await.unwrap_err();
+    let challenge = challenge(&error);
+    assert!(sdk::base_url_offered(&challenge), "{challenge}");
+    assert!(sdk::server_choices(&challenge).is_empty(), "{challenge}");
+    let base = served(json!({"baseUrl": "https://mine.example.test/base/"}));
+    assert_eq!(
+        targets(src, "/ping", "get", Some(&base)).await.unwrap(),
+        "https://mine.example.test/base/ping"
+    );
+}
 async fn unsupported(src: &Source, reason: &str) {
     let result = sdk::pulled(&OpenApi::default(), &src.kind, &src.data).await;
     assert!(sdk::omissions(&result).contains(&(
@@ -110,12 +123,9 @@ async fn no_servers_mean_one_server_at_the_location_root() {
                 "https://descriptions.example.test/ping",
                 "{version} {servers:?}"
             );
-            // Without a `location`, the implied `/` has nothing to resolve against.
-            unsupported(
-                &source(kind, &document, None),
-                "server-profile-unimplemented",
-            )
-            .await;
+            // Without a `location`, the implied `/` has nothing to resolve against, so only a
+            // base URL of the caller's own can stand for it.
+            needs_base_url(&source(kind, &document, None), None).await;
         }
     }
 }
@@ -197,11 +207,7 @@ async fn an_empty_list_defers_and_the_implied_root_is_the_entry_documents() {
                         _ => location.map(|_| "https://descriptions.example.test"),
                     };
                     let case = format!("{version} {path} {location:?} {document_servers:?}");
-                    assert_eq!(
-                        sdk::binding_for(&pulled, path, "get").is_some(),
-                        origin.is_some(),
-                        "{case}"
-                    );
+                    assert!(sdk::binding_for(&pulled, path, "get").is_some(), "{case}");
                     let seen = Seen::default();
                     let provider = OpenApi::new(options.clone())
                         .unwrap()
@@ -216,8 +222,12 @@ async fn an_empty_list_defers_and_the_implied_root_is_the_entry_documents() {
                                 "{case}"
                             );
                         }
+                        // With no base, only a base URL of the caller's own can stand
+                        // for the implied `/`.
                         None => {
-                            assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{case}");
+                            let challenge = challenge(&result.unwrap_err());
+                            assert!(sdk::base_url_offered(&challenge), "{case}");
+                            assert!(sdk::server_choices(&challenge).is_empty(), "{case}");
                             assert!(seen.borrow().is_empty(), "{case}");
                         }
                     }
@@ -252,14 +262,10 @@ async fn relative_server_urls_resolve_against_the_location() {
                 target,
                 "{version} {url}"
             );
-            unsupported(
-                &source(kind, &document, None),
-                "server-profile-unimplemented",
-            )
-            .await;
+            needs_base_url(&source(kind, &document, None), None).await;
         }
         // Beside an absolute server, a relative one without a `location` is offered as no
-        // choice and refused when named.
+        // declared choice, and named it needs a base URL of the caller's own.
         let document = ping(
             version,
             Some(json!([{"url": "/v2"}, {"url": "https://absolute.example.test"}])),
@@ -270,13 +276,7 @@ async fn relative_server_urls_resolve_against_the_location() {
             sdk::server_choices(&challenge(&error)),
             ["https://absolute.example.test"]
         );
-        assert_eq!(
-            targets(&src, "/ping", "get", Some(&served(json!({"url": "/v2"}))))
-                .await
-                .unwrap_err()
-                .code(),
-            "ERR_REFUSED"
-        );
+        needs_base_url(&src, Some(&served(json!({"url": "/v2"})))).await;
         assert_eq!(
             targets(
                 &src,
@@ -499,19 +499,28 @@ async fn several_servers_are_chosen_by_url_at_the_server_point() {
                 .await
                 .unwrap_err();
             let challenge = challenge(&error);
+            let schema = &challenge["schema"];
+            assert_eq!(schema["type"], "object");
+            assert_eq!(schema["required"], json!(["server"]));
+            // A declared server, or a base URL of the caller's own.
             assert_eq!(
-                challenge["schema"],
+                schema["properties"]["server"]["oneOf"][0],
                 json!({
+                    "title": "A declared server",
                     "type": "object",
-                    "properties": {"server": {
-                        "type": "object",
-                        "properties": {"url": {"type": "string", "enum": ["https://a.example.test/v1", "https://b.example.test"]}},
-                        "required": ["url"]
-                    }},
-                    "required": ["server"]
+                    "properties": {"url": {"type": "string", "enum": ["https://a.example.test/v1", "https://b.example.test"]}},
+                    "required": ["url"]
                 }),
                 "{version} {context:?}"
             );
+            assert_eq!(
+                schema["properties"]["server"]["oneOf"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
+            assert!(sdk::base_url_offered(&challenge));
         }
         for (url, target) in [
             (
@@ -589,41 +598,59 @@ async fn several_servers_are_chosen_by_url_at_the_server_point() {
 }
 
 #[tokio::test]
-async fn a_base_url_of_the_callers_own_is_refused_by_this_implementation() {
+async fn a_base_url_of_the_callers_own_replaces_the_effective_servers() {
     for (kind, version) in KINDS {
         for servers in [
-            json!([{"url": "https://only.example.test"}]),
-            json!([{"url": "https://a.example.test"}, {"url": "https://b.example.test"}]),
+            Some(json!([{"url": "https://only.example.test"}])),
+            Some(json!([{"url": "https://a.example.test"}, {"url": "https://b.example.test"}])),
+            // An implied `/` that has no `location` to resolve against.
+            None,
         ] {
-            let src = source(kind, &ping(version, Some(servers)), None);
-            for choice in [
-                json!({"baseUrl": "https://mine.example.test"}),
-                json!({"baseUrl": "https://mine.example.test", "url": "https://a.example.test"}),
-                json!({"baseUrl": 7}),
+            let src = source(kind, &ping(version, servers.clone()), None);
+            // The URL Standard's serialization of the base URL, less one trailing `/`, is
+            // where the path is appended.
+            for (base, target) in [
+                (
+                    "https://mine.example.test",
+                    "https://mine.example.test/ping",
+                ),
+                (
+                    "HTTPS://Mine.Example.TEST:443/v1/",
+                    "https://mine.example.test/v1/ping",
+                ),
+                ("http://127.1:8080/v1", "http://127.0.0.1:8080/v1/ping"),
             ] {
                 assert_eq!(
-                    targets(&src, "/ping", "get", Some(&served(choice)))
+                    targets(
+                        &src,
+                        "/ping",
+                        "get",
+                        Some(&served(json!({"baseUrl": base})))
+                    )
+                    .await
+                    .unwrap(),
+                    target,
+                    "{version} {servers:?} {base}"
+                );
+            }
+            // Nothing may elect a server beside it, and it is a URL the kinds can send to.
+            for choice in [
+                json!({"baseUrl": "https://mine.example.test", "url": "https://a.example.test"}),
+                json!({"baseUrl": "https://mine.example.test", "variables": {}}),
+                json!({"baseUrl": 7}),
+                json!({"baseUrl": "mine.example.test"}),
+                json!({"baseUrl": "https://mine.example.test/?a=1"}),
+            ] {
+                assert_eq!(
+                    targets(&src, "/ping", "get", Some(&served(choice.clone())))
                         .await
                         .unwrap_err()
                         .code(),
-                    "ERR_REFUSED"
+                    "ERR_REFUSED",
+                    "{version} {servers:?} {choice}"
                 );
             }
         }
-        // Not even for an implied `/` that has no `location` to resolve against.
-        let src = source(kind, &ping(version, None), None);
-        assert_eq!(
-            targets(
-                &src,
-                "/ping",
-                "get",
-                Some(&served(json!({"baseUrl": "https://mine.example.test"})))
-            )
-            .await
-            .unwrap_err()
-            .code(),
-            "ERR_REFUSED"
-        );
     }
 }
 
@@ -708,7 +735,7 @@ async fn declarations_of_one_url_with_equal_variables_count_once_however_written
             data: json!({"document": differing}).to_string(),
         };
         let error = targets(&src, "/ping", "get", None).await.unwrap_err();
-        let schema = &challenge(&error)["schema"]["properties"]["server"];
+        let schema = &challenge(&error)["schema"]["properties"]["server"]["oneOf"][0];
         assert_eq!(
             schema["properties"]["url"]["enum"],
             json!(["https://{region}.example.test"]),
@@ -971,7 +998,7 @@ async fn a_server_from_a_referenced_resource_is_live_input() {
         )
         .await
         .unwrap_err();
-        let schema = &challenge(&error)["schema"]["properties"]["server"];
+        let schema = &challenge(&error)["schema"]["properties"]["server"]["oneOf"][0];
         assert_eq!(
             schema["properties"]["variables"]["required"],
             json!(["tenant"]),
@@ -986,10 +1013,14 @@ async fn a_server_from_a_referenced_resource_is_live_input() {
             "{version}"
         );
         // An origin that comes from the resource's own location, not the caller, needs a
-        // base URL of the caller's own, which this implementation does not take yet.
+        // base URL of the caller's own, and one sends the request there.
+        let challenge = challenge(&attempt("/relative", None).await.unwrap_err());
+        assert!(sdk::base_url_offered(&challenge), "{version}");
+        assert!(sdk::server_choices(&challenge).is_empty(), "{version}");
+        let base = served(json!({"baseUrl": "https://mine.example.test"}));
         assert_eq!(
-            attempt("/relative", None).await.unwrap_err().code(),
-            "ERR_REFUSED",
+            attempt("/relative", Some(base)).await.unwrap(),
+            "https://mine.example.test/relative",
             "{version}"
         );
     }

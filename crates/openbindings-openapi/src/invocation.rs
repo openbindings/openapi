@@ -411,6 +411,8 @@ impl<T: Slot> InvocationSupport for OpenApi<T> {
     }
 }
 const SERVER: &str = "Choose the operation server to send the request to.";
+const BASE: &str = "The operation's server URL is relative and has no base an HTTP request can be sent from; supply a base URL of your own.";
+const LIVE_BASE: &str = "The operation's server comes from a referenced resource on another origin, which also gives its origin; supply a base URL of your own to send the request there.";
 const LIVE: &str = "The operation's server comes from a referenced resource on another origin; name it to send the request there.";
 
 /// What can be refused before any input is read or the source is prepared: an unknown
@@ -428,6 +430,70 @@ fn admit(request: &BindingRequest) -> Result<(), InvocationError> {
     BindingData::read(data.view())
         .map(|_| ())
         .map_err(|_: Unacted| InvocationError::refused())
+}
+
+/// Elect an effective server from the caller's `server`, or the challenge or refusal the
+/// kinds give instead: the base URL the client builds the target from, as the URL Standard
+/// serializes it, its destination, and the server fields applied, as JSON text.
+fn elect(
+    p: &analysis::Prepared,
+    profile: &analysis::Profile,
+    supplied: &Supplied<'_>,
+    options: &crate::Options,
+) -> Result<(String, Destination, Option<String>), InvocationError> {
+    let (server, choice) = match server::choose(&profile.servers, supplied.server)? {
+        server::Chosen::Server(server, choice) => (server, choice),
+        server::Chosen::Ask(urls, variables) => {
+            return Err(challenge::server(
+                SERVER,
+                &urls,
+                variables.as_deref(),
+                &[],
+                options.result_bytes,
+            ));
+        }
+        server::Chosen::BaseUrl => return Err(challenge::base_url(BASE, options.result_bytes)),
+    };
+    // One URL declared with different variables elects a server only when the supplied
+    // variables make every declaration expand alike; otherwise they are asked for.
+    let undecided = server.undecided(&choice, options.limits.target_bytes);
+    if !undecided.is_empty() {
+        return Err(challenge::server(
+            SERVER,
+            &[server.url.as_str()],
+            None,
+            &undecided,
+            options.result_bytes,
+        ));
+    }
+    // The destination keys the credentials: the origin of the server URL after election,
+    // variable substitution and relative resolution. The client builds the target from the
+    // URL Standard's serialization of that server URL.
+    let (base, destination) = server.target(&choice, options.limits.target_bytes)?;
+    // A server from a referenced resource goes only to the origin of `location` as written
+    // unless context names it; otherwise context must, by its URL and the variables of its
+    // origin, or by a base URL of the caller's own.
+    let location = p
+        .data
+        .get("location")
+        .and_then(|l| l.as_str())
+        .and_then(|l| url::Url::parse(l).ok())
+        .map(|l| l.origin().ascii_serialization());
+    if !server.admits_live(&choice, &destination, location.as_deref()) {
+        // An origin a relative server takes from its document's base is named only by a
+        // base URL of the caller's own.
+        let Some(names) = server.authority_variables() else {
+            return Err(challenge::base_url(LIVE_BASE, options.result_bytes));
+        };
+        return Err(challenge::server(
+            LIVE,
+            &[server.url.as_str()],
+            None,
+            &names,
+            options.result_bytes,
+        ));
+    }
+    Ok((base, destination, choice.applied(server)))
 }
 
 fn prepare_request<T>(
@@ -499,54 +565,16 @@ fn prepare_request<T>(
         request.context.as_ref().map(|c| c.value().value()),
         options.context_bytes,
     )?;
-    let (server, choice) = match server::choose(&profile.servers, supplied.server)? {
-        server::Chosen::Server(server, choice) => (server, choice),
-        server::Chosen::Ask(urls, variables) => {
-            return Err(challenge::server(
-                SERVER,
-                &urls,
-                variables.as_deref(),
-                &[],
-                options.result_bytes,
-            ));
+    let (base, destination, applied) = match &supplied.base_url {
+        // A base URL of the caller's own replaces the effective servers and names the
+        // destination itself.
+        Some((base, written)) => {
+            let destination = Destination::of(base).ok_or_else(refused)?;
+            let applied = format!("{{\"baseUrl\":{written}}}");
+            (base.clone(), destination, Some(applied))
         }
+        None => elect(&p, profile, &supplied, options)?,
     };
-    // One URL declared with different variables elects a server only when the supplied
-    // variables make every declaration expand alike; otherwise they are asked for.
-    let undecided = server.undecided(&choice, options.limits.target_bytes);
-    if !undecided.is_empty() {
-        return Err(challenge::server(
-            SERVER,
-            &[server.url.as_str()],
-            None,
-            &undecided,
-            options.result_bytes,
-        ));
-    }
-    // The destination keys the credentials: the origin of the server URL after election,
-    // variable substitution and relative resolution. The client builds the target from the
-    // URL Standard's serialization of that server URL.
-    let (base, destination) = server.target(&choice, options.limits.target_bytes)?;
-    // A server from a referenced resource goes only to the origin of `location` as written
-    // unless context names it; otherwise context must, and an origin that comes from a
-    // base rather than the caller needs a base URL, which this implementation refuses.
-    let location = p
-        .data
-        .get("location")
-        .and_then(|l| l.as_str())
-        .and_then(|l| url::Url::parse(l).ok())
-        .map(|l| l.origin().ascii_serialization());
-    if !server.admits_live(&choice, &destination, location.as_deref()) {
-        let names = server.authority_variables().ok_or_else(refused)?;
-        return Err(challenge::server(
-            LIVE,
-            &[server.url.as_str()],
-            None,
-            &names,
-            options.result_bytes,
-        ));
-    }
-    let applied = choice.applied(server);
     input = input.base_url(&base);
     if let Some((media, body)) = body {
         input = input.media(media).json_exact(&body);

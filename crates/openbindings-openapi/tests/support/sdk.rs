@@ -224,9 +224,33 @@ pub fn selected(alternative: &Value) -> Vec<String> {
     names(&schemes["items"]["enum"])
 }
 
+/// The schemas a challenge accepts at `server`: its `oneOf` branches, or the schema itself.
+pub fn server_branches(challenge: &Value) -> Vec<Value> {
+    let server = &challenge["schema"]["properties"]["server"];
+    match server.get("oneOf") {
+        Some(branches) => branches.as_array().unwrap().clone(),
+        None => vec![server.clone()],
+    }
+}
+
 /// The server URLs a server challenge offers.
 pub fn server_choices(challenge: &Value) -> Vec<String> {
-    names(&challenge["schema"]["properties"]["server"]["properties"]["url"]["enum"])
+    server_branches(challenge)
+        .iter()
+        .flat_map(|branch| names(&branch["properties"]["url"]["enum"]))
+        .collect()
+}
+
+/// Whether a server challenge accepts a base URL of the caller's own: a branch that
+/// requires `baseUrl`, a string, and nothing else at `server`.
+pub fn base_url_offered(challenge: &Value) -> bool {
+    server_branches(challenge).iter().any(|branch| {
+        branch["required"] == serde_json_compat::json!(["baseUrl"])
+            && branch["properties"]["baseUrl"]["type"] == "string"
+            && branch["properties"]
+                .as_object()
+                .is_some_and(|p| p.len() == 1)
+    })
 }
 
 fn names(list: &Value) -> Vec<String> {

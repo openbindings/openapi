@@ -187,8 +187,16 @@ async fn members_the_kinds_cannot_read_refuse_before_any_challenge() {
             json!({"server": {"variables": {"region": 1}}}),
             json!({"server": {"variables": []}}),
             json!({"server": {"href": A}}),
-            // The kinds define a base URL of the caller's own; this implementation refuses it.
-            json!({"server": {"baseUrl": "https://mine.example.test"}}),
+            // A base URL must be an absolute http or https URL with no userinfo, query or
+            // fragment, and replaces the effective servers, so nothing may stand beside it.
+            json!({"server": {"baseUrl": 7}}),
+            json!({"server": {"baseUrl": "/relative"}}),
+            json!({"server": {"baseUrl": "ftp://mine.example.test"}}),
+            json!({"server": {"baseUrl": "https://user@mine.example.test"}}),
+            json!({"server": {"baseUrl": "https://mine.example.test/?a=1"}}),
+            json!({"server": {"baseUrl": "https://mine.example.test/#top"}}),
+            json!({"server": {"baseUrl": "https://mine.example.test", "url": A}}),
+            json!({"server": {"baseUrl": "https://mine.example.test", "variables": {}}}),
             json!({"security": "Token"}),
             json!({"security": [1]}),
             json!({"security": ["Token", "Token"]}),
