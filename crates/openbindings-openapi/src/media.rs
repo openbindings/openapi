@@ -303,8 +303,9 @@ enum Schema {
     /// A schema a form body reads: in OAS 3.1's own dialect or JSON Schema 2020-12 under the
     /// 3.1 kind, or an OAS 3.0 Schema Object under the 3.0 kind, which has no dialect.
     Readable(Value),
-    /// A schema of another dialect that declares no property, whose default media types for
-    /// form members are not OAS's, which this implementation does not read.
+    /// A schema of another dialect, whose default media types for form members are not
+    /// OAS's, which this implementation does not read, where OA31-079 does not apply: one
+    /// that declares no property, or one under a key no form is read under.
     Unreadable,
     /// Under the 3.1 kind, a schema whose members have property schemas of another dialect
     /// than those a form reads ([`DIALECTS`]), its own or an embedded resource's, which

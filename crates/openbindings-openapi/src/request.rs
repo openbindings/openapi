@@ -350,6 +350,9 @@ pub(crate) fn constants(
     }
 }
 
+/// The parameters that contribute something, by location and the name they compare by.
+type Defined<'n> = BTreeSet<(&'static str, Cow<'n, str>)>;
+
 /// Each of the native request's parameters checked and serialized in turn, given to `place`
 /// in its location with the exact value the client takes, after the checks that need no
 /// context: each names a parameter the target declares in its location; a null value, an
@@ -364,7 +367,7 @@ fn checked<'n>(
     limits: &Limits,
     control: &dyn WorkControl,
     mut place: impl FnMut(ParameterLocation, &str, &Value),
-) -> Result<(BTreeSet<(&'static str, Cow<'n, str>)>, Totals), Stop> {
+) -> Result<(Defined<'n>, Totals), Stop> {
     let unsendable = || refuse("parameter-value-unsendable");
     if native.parameters.len() > limits.reference_steps {
         return Err(refuse("parameter-limit"));
