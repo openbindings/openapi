@@ -76,14 +76,16 @@ The `internet` service allows `local` addresses only.
 
 ## Observed
 
-On 2026-11-23, with workerd 1.20260410.1 on darwin-arm64, at adapter revision `cdb95d9`
-with the client at `90b9724`, all 148 checks passed, with timings within a few percent of
-the tables below and a release module of 11,946,575 bytes, 3,122,472 gzipped. The runs
-before it that day with the same client, at `cfb65ef` and `c42ac66`, also passed all 148,
-with modules of 11,939,932 and 11,925,399 bytes. The tables come from the run earlier that
-day at `b58566e` with the client at `e7830c1`, which also passed all 148. The Mac has 10
-cores and was shared: its load average was about 3 to 5 during the three later runs and 5
-to 7 during the earlier. The
+On 2026-11-23, with workerd 1.20260410.1 on darwin-arm64, at adapter revision `1234153`
+with the client at `90b9724`, all 148 checks passed, with a release module of 11,950,058
+bytes, 3,124,139 gzipped. Its scripted lanes were within 5 percent of the tables below and
+its Fetch lanes within about 10 percent (a warm binding call over Fetch 0.41 ms, a prepared
+call 0.37 ms), with the shared Mac's load average about 5 to 6. The runs before it that
+day with the same client, at `cdb95d9`, `cfb65ef` and `c42ac66`, also passed all 148,
+within a few percent of the tables, with modules of 11,946,575, 11,939,932 and 11,925,399
+bytes. The tables come from the run earlier that day at `b58566e` with the client at
+`e7830c1`, which also passed all 148. The Mac has 10 cores and was shared: its load average
+was about 3 to 5 during the three runs before the last and 5 to 7 during the earlier. The
 run before those, at `7db39aa` with the client at `76e711b`, also passed 148, with timings
 within a few percent of these. The first run, at
 `05cd6d6`, passed its 145 checks; the 401 rule and the pulled operations have changed
