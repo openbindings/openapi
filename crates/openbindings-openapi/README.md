@@ -1163,8 +1163,9 @@ the adapter cannot refuse it without refusing a redirect the kinds follow.
   an object, and each Encoding header but `Content-Type` as a Header Object, with no `name`
   or `in`. The adapter refuses each of these before any challenge, an Encoding Object or
   header for any member, and a pull does not offer a required body holding one and offers
-  an optional one without its body; a member the schema does not declare is refused when
-  sent, so a schema declaring none offers no body. One index refusal is left to the
+  an optional one without its body; a member the schema does not declare, for which the
+  client reads such a schema, is refused when sent, so a schema declaring no member then
+  offers no body. One index refusal is left to the
   client, after any challenge: a relative `$id` with no base to resolve against, such as
   one in a document embedded without `location`. It also takes
   a part, and frames a body, only in UTF-8, so a part whose media type names
