@@ -1820,57 +1820,72 @@ async fn a_property_schema_of_another_dialect_makes_a_form_body_unusable() {
     // OA31-079 reads a member's property schema under its effective dialect, and a dialect
     // other than OAS's own or JSON Schema 2020-12 makes the request body unusable. A
     // property schema, or its `items`, that is an embedded resource (`$id`) declaring
-    // another dialect's `$schema` is one, in either form media type: a body is refused
-    // before any challenge, a pull does not offer a required body and offers an optional
-    // one without it. One declaring JSON Schema 2020-12 is read as usual, and under the 3.0
-    // kind `$id` and `$schema` carry no meaning (OA30-017).
+    // another dialect's `$schema` is one, and so is every property schema of a Media Type
+    // schema of another dialect, in either form media type: a body is refused before any
+    // challenge under a reason naming the rule, a pull does not offer a required body,
+    // reporting the rule, and offers an optional one without it. A Media Type schema of
+    // another dialect that declares no property is no case of the rule, and is this
+    // implementation's limit. One declaring JSON Schema 2020-12 is read as usual, and under
+    // the 3.0 kind `$id` and `$schema` carry no meaning (OA30-017).
+    const DRAFT07: &str = "http://json-schema.org/draft-07/schema#";
     let draft07 = |schema: Value| {
         let mut schema = schema;
         schema["$id"] = json!("https://example.test/p");
-        schema["$schema"] = json!("http://json-schema.org/draft-07/schema#");
+        schema["$schema"] = json!(DRAFT07);
         schema
     };
     let string = json!({"type": "string"});
+    let of =
+        |property: Value| json!({"type": "object", "properties": {"p": property, "w": string}});
+    const RULE: Option<&str> = Some("request-body-dialect-unusable");
+    const LIMIT: Option<&str> = Some("form-body-unimplemented");
+    let urlencoded = "application/x-www-form-urlencoded";
+    let multipart = "multipart/form-data";
     let cases = [
+        ("3.1.2", urlencoded, of(draft07(string.clone())), RULE),
+        ("3.1.2", multipart, of(draft07(string.clone())), RULE),
         (
             "3.1.2",
-            "application/x-www-form-urlencoded",
-            draft07(string.clone()),
-            true,
-        ),
-        (
-            "3.1.2",
-            "multipart/form-data",
-            draft07(string.clone()),
-            true,
+            urlencoded,
+            of(json!({"type": "array", "items": draft07(string.clone())})),
+            RULE,
         ),
         (
             "3.1.2",
-            "application/x-www-form-urlencoded",
-            json!({"type": "array", "items": draft07(string.clone())}),
-            true,
+            multipart,
+            of(json!({"type": "array", "items": draft07(string.clone())})),
+            RULE,
         ),
         (
             "3.1.2",
-            "multipart/form-data",
-            json!({"type": "array", "items": draft07(string.clone())}),
-            true,
+            urlencoded,
+            json!({"$schema": DRAFT07, "type": "object", "properties": {"p": string, "w": string}}),
+            RULE,
         ),
         (
             "3.1.2",
-            "application/x-www-form-urlencoded",
-            json!({"$id": "https://example.test/p", "$schema": "https://json-schema.org/draft/2020-12/schema", "type": "string"}),
-            false,
+            multipart,
+            json!({"$schema": DRAFT07, "type": "object", "properties": {"p": string, "w": string}}),
+            RULE,
         ),
         (
-            "3.0.4",
-            "application/x-www-form-urlencoded",
-            draft07(string.clone()),
-            false,
+            "3.1.2",
+            urlencoded,
+            json!({"$schema": DRAFT07, "type": "object"}),
+            LIMIT,
         ),
+        (
+            "3.1.2",
+            urlencoded,
+            of(
+                json!({"$id": "https://example.test/p", "$schema": "https://json-schema.org/draft/2020-12/schema", "type": "string"}),
+            ),
+            None,
+        ),
+        ("3.0.4", urlencoded, of(draft07(string.clone())), None),
     ];
-    for (version, key, property, unusable) in cases {
-        let array = property["type"] == "array";
+    for (version, key, schema, unusable) in cases {
+        let array = schema["properties"]["p"]["type"] == "array";
         let value = if array {
             r#"{"body":{"p":["a b"]}}"#
         } else {
@@ -1882,16 +1897,14 @@ async fn a_property_schema_of_another_dialect_makes_a_form_body_unusable() {
                 "/upload",
                 "post",
                 json!({
-                    "requestBody": {"content": {key: {
-                        "schema": {"type": "object", "properties": {"p": property, "w": string}}
-                    }}},
+                    "requestBody": {"content": {key: {"schema": schema}}},
                     "responses": {"204": {"description": "empty"}}
                 }),
                 None,
             );
             target["openapi"] = json!(version);
-            let name = format!("{ask:?} {version} {key} {property}");
-            if unusable {
+            let name = format!("{ask:?} {version} {key} {schema}");
+            if let Some(reason) = unusable {
                 check(Case {
                     name: &name,
                     document: target.clone(),
@@ -1899,19 +1912,28 @@ async fn a_property_schema_of_another_dialect_makes_a_form_body_unusable() {
                     context: None,
                     refused: Some(r#"{"body":{"w":"x"}}"#),
                     challenged: Some("{}"),
-                    reason: "body-unsendable",
+                    reason: if reason == "form-body-unimplemented" {
+                        "body-unsendable"
+                    } else {
+                        reason
+                    },
                     every_input: false,
                 })
                 .await;
                 assert!(offered_without_body(&target).await, "{name}");
                 target["paths"]["/upload"]["post"]["requestBody"]["required"] = json!(true);
+                let entry = omission(&target, "/paths/~1upload/post").await;
+                assert_eq!(entry["status"], "implementation-unsupported", "{name}");
                 assert_eq!(
-                    omitted(&target).await,
-                    [(
-                        "/paths/~1upload/post".to_owned(),
-                        "openbindings.openapi.form-body-unimplemented".to_owned()
-                    )],
-                    "{name}"
+                    entry["reasonCode"],
+                    format!("openbindings.openapi.{reason}"),
+                    "{name}: {entry}"
+                );
+                let message = entry["message"].as_str().unwrap();
+                assert_eq!(
+                    message.contains("(OA31-079)"),
+                    unusable == RULE,
+                    "{name}: {entry}"
                 );
             } else {
                 let data = sdk::source_data(&target, None);

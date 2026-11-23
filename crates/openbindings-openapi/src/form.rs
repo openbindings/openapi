@@ -47,12 +47,14 @@
 //! unusable.
 //!
 //! A `contentType` that is not a media type, or holds CR or LF, makes the request body
-//! unusable, and so, under the 3.1 kind, does a property schema, or its `items`, that is an
-//! embedded resource of another dialect than OAS's own or JSON Schema 2020-12 (OA31-079),
-//! which the declared key's [`Form`] reports as unreadable. Not implemented here, and
-//! refused before sending: a property, `items` or Media Type schema reached through a
-//! reference ([`referenced`]), a Media Type schema of another dialect, and an Encoding
-//! header of `multipart/form-data` reached through `$ref`, which may be required.
+//! unusable, and so, under the 3.1 kind, does a property schema of another dialect than
+//! OAS's own or JSON Schema 2020-12 (OA31-079): one, or its `items`, that is an embedded
+//! resource of another, or any of a Media Type schema of another, which the declared key's
+//! [`Form`] reports as unreadable, for that rule. Not implemented here, and refused before
+//! sending: a property, `items` or Media Type schema reached through a reference
+//! ([`referenced`]), a Media Type schema of another dialect that declares no property, and
+//! an Encoding header of `multipart/form-data` reached through `$ref`, which may be
+//! required.
 //!
 //! Under the 3.0 kind the same rules apply with OAS 3.0.4's differences (OA30-014 to
 //! OA30-020): in `multipart/form-data` an Encoding Object's `style`, `explode` and
@@ -2048,6 +2050,7 @@ mod tests {
         Form {
             schema,
             unreadable: false,
+            dialect: false,
             encoding,
             openapi30: false,
         }
@@ -2302,6 +2305,7 @@ mod tests {
             let form = Form {
                 schema: Some(&schema),
                 unreadable: false,
+                dialect: false,
                 encoding: Some(&encoding),
                 openapi30: version.starts_with("3.0"),
             };
@@ -2344,6 +2348,7 @@ mod tests {
         let form = Form {
             schema: Some(&schema),
             unreadable: false,
+            dialect: false,
             encoding: Some(&empty),
             openapi30: false,
         };

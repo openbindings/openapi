@@ -1142,7 +1142,16 @@ impl<'a> Projector<'a> {
                 .as_ref()
                 .and_then(|(written, ..)| requested.projected(written.as_deref()));
             if projected.is_none() && declared.required {
-                return Ok(Err(FORM_UNIMPLEMENTED));
+                // A form a property schema of another dialect makes unusable names its rule
+                // (OA31-079).
+                let dialect = chosen.as_ref().is_some_and(|(_, index, row)| {
+                    matches!(row, Row::Form | Row::Multipart) && requested.dialect(*index)
+                });
+                return Ok(Err(if dialect {
+                    crate::pull::BODY_DIALECT
+                } else {
+                    FORM_UNIMPLEMENTED
+                }));
             }
             let (written, index, row) = chosen.unwrap_or((None, usize::MAX, Row::Other));
             // The chosen key's schema, from the client's description of the keys it reads.

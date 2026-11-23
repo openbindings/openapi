@@ -35,6 +35,10 @@ pub(crate) const MEDIA_EXCLUDED: &str = "request-media-excluded";
 /// not a media type, carries `boundary`, holds CR or LF or repeats another, which makes the
 /// body unusable (OA31-035).
 pub(crate) const MEDIA_UNUSABLE: &str = "request-media-unusable";
+/// The reason a target is not offered when its required request body is a form whose
+/// member has a property schema of another dialect than OAS's own or JSON Schema 2020-12,
+/// which makes the body unusable (OA31-079).
+pub(crate) const BODY_DIALECT: &str = "request-body-dialect-unusable";
 const MEDIA_EXCLUDED_MESSAGE: &str = "The request body is required and declares only multipart media other than multipart/form-data, which the kind excludes.";
 /// The exclusions of the kinds' table (OA31-132) a target can meet, by reason: the rule that
 /// applies each, which the 3.0 kind incorporates, and what the report says.
@@ -1113,7 +1117,7 @@ fn profile_message(reason: &str) -> &'static str {
 
 /// The reasons a kind rule gives for leaving a target out, short of an exclusion, with what
 /// the report says of each; and the reasons a kind rule or this implementation may give.
-const KIND_RULES: [(&str, &str); 14] = [
+const KIND_RULES: [(&str, &str); 15] = [
     (
         "path-key-unusable",
         "The Paths key holds text the URL parser would change or reject, so no target URL built from it can be sent (OA31-091, OA31-093).",
@@ -1165,6 +1169,10 @@ const KIND_RULES: [(&str, &str); 14] = [
     (
         "server-profile-unimplemented",
         "No effective server can be used: each is one this implementation cannot send to, or one a kind rule makes unusable.",
+    ),
+    (
+        BODY_DIALECT,
+        "A member of the required request body's form has a property schema of a dialect other than OAS's own or JSON Schema 2020-12, which makes the body unusable (OA31-079).",
     ),
     (
         crate::projection::FORM_UNIMPLEMENTED,

@@ -277,11 +277,13 @@ enum Schema {
     /// A schema a form body reads: in OAS 3.1's own dialect or JSON Schema 2020-12 under the
     /// 3.1 kind, or an OAS 3.0 Schema Object under the 3.0 kind, which has no dialect.
     Readable(Value),
-    /// A schema of another dialect, whose default media types for form members are not
-    /// OAS's, which this implementation does not read; or, under the 3.1 kind, one whose
-    /// member has a property schema of another dialect, which makes a form body unusable
-    /// (OA31-079).
+    /// A schema of another dialect that declares no property, whose default media types for
+    /// form members are not OAS's, which this implementation does not read.
     Unreadable,
+    /// Under the 3.1 kind, a schema whose members have property schemas of another dialect
+    /// than those a form reads ([`DIALECTS`]), its own or an embedded resource's, which
+    /// makes a form body unusable (OA31-079).
+    Dialect,
 }
 /// The dialects a form body's schemas are read under in the 3.1 kind: OAS's own and JSON
 /// Schema 2020-12 (OA31-079).
@@ -297,10 +299,10 @@ fn form_read(media: &Media) -> bool {
         || media.is("multipart", "form-data")
         || (!media.concrete() && matches!(media.kind(), "*" | "application" | "multipart"))
 }
-/// Whether a form schema's member has a property schema of another dialect than those a
-/// form reads ([`DIALECTS`]): one that is, or whose `items` is, an embedded resource (`$id`)
-/// whose `$schema` names another, which makes the request body unusable (OA31-079). `Err`
-/// when `control` cancels the work, which is checked once per property.
+/// Whether a form schema read under a dialect a form reads has a member whose property
+/// schema is of another ([`DIALECTS`]): one that is, or whose `items` is, an embedded
+/// resource (`$id`) whose `$schema` names another, which makes the request body unusable
+/// (OA31-079). `Err` when `control` cancels the work, which is checked once per property.
 fn embeds_dialect(schema: &Value, control: &dyn WorkControl) -> Result<bool, Error> {
     let other = |schema: &Value| {
         schema.get("$id").is_some()
@@ -319,6 +321,14 @@ fn embeds_dialect(schema: &Value, control: &dyn WorkControl) -> Result<bool, Err
     }
     Ok(false)
 }
+/// Whether a form schema of another dialect than those a form reads declares a property,
+/// whose schema that dialect is then the effective dialect of (OA31-079).
+fn declares_property(schema: &Value) -> bool {
+    schema
+        .get("properties")
+        .and_then(|p| p.members().map(|mut m| m.next().is_some()))
+        .unwrap_or(false)
+}
 /// A form body's Media Type Object, as the content writer reads it.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Form<'a> {
@@ -327,6 +337,9 @@ pub(crate) struct Form<'a> {
     /// Whether a declared `schema` is one this implementation does not read, under which
     /// no form body is sent.
     pub unreadable: bool,
+    /// Whether that is because a member's property schema is of a dialect other than OAS's
+    /// own or JSON Schema 2020-12, which makes the request body unusable (OA31-079).
+    pub dialect: bool,
     pub encoding: Option<&'a Value>,
     /// Whether the body is read under the 3.0 kind, whose form rules differ (OA30-014 to
     /// OA30-020): multipart has no style branch, and a member's default media type is keyed
@@ -421,10 +434,19 @@ impl RequestMedia {
                         // A form reads its members' property schemas under their own
                         // dialects too.
                         if form_read(&key.media) && embeds_dialect(&schema.value, control)? {
-                            Schema::Unreadable
+                            Schema::Dialect
                         } else {
                             Schema::Readable(schema.value.clone())
                         }
+                    }
+                    // Every property schema of a form schema of another dialect is of that
+                    // dialect too.
+                    SchemaProfile::JsonSchema { .. }
+                        if !openapi30
+                            && form_read(&key.media)
+                            && declares_property(&schema.value) =>
+                    {
+                        Schema::Dialect
                     }
                     _ => Schema::Unreadable,
                 },
@@ -481,6 +503,13 @@ impl RequestMedia {
     /// `application/x*y`: a call that chooses it refuses, and a pull never writes it.
     pub fn unreadable(&self) -> bool {
         self.keys.iter().any(|key| !key.media.client_reads())
+    }
+    /// Whether a form body under the key at `index` is unusable because a member's property
+    /// schema is of another dialect than OAS's own or JSON Schema 2020-12 (OA31-079).
+    pub fn dialect(&self, index: usize) -> bool {
+        self.keys
+            .get(index)
+            .is_some_and(|key| matches!(key.schema, Schema::Dialect))
     }
     /// The position of the key at `index` among the keys the client describes, whose
     /// description holds its schema; `None` for a key the client cannot read.
@@ -566,14 +595,16 @@ impl RequestMedia {
     /// The key at `index` as a form body reads it.
     fn form(&self, index: usize) -> Form<'_> {
         let key = &self.keys[index];
-        let (schema, unreadable) = match &key.schema {
-            Schema::Absent => (None, false),
-            Schema::Readable(schema) => (Some(schema), false),
-            Schema::Unreadable => (None, true),
+        let (schema, unreadable, dialect) = match &key.schema {
+            Schema::Absent => (None, false, false),
+            Schema::Readable(schema) => (Some(schema), false, false),
+            Schema::Unreadable => (None, true, false),
+            Schema::Dialect => (None, true, true),
         };
         Form {
             schema,
             unreadable,
+            dialect,
             encoding: key.encoding.as_ref(),
             openapi30: self.openapi30,
         }

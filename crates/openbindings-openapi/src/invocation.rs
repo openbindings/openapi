@@ -873,8 +873,15 @@ fn content<'p>(
         .ok_or_else(|| refuse("request-media-unchosen"))?;
     // A media type the client's parser cannot read, such as `application/x*y`, which RFC
     // 9110 admits, is this implementation's limit.
-    if !crate::media::Media::parse(sent).is_some_and(|m| m.client_reads()) {
-        return Err(refuse("request-media-unimplemented"));
+    let parsed = crate::media::Media::parse(sent)
+        .filter(crate::media::Media::client_reads)
+        .ok_or_else(|| refuse("request-media-unimplemented"))?;
+    // A form body whose member has a property schema of another dialect than OAS's own or
+    // JSON Schema 2020-12 is unusable (OA31-079).
+    if form.dialect
+        && (parsed.row() == crate::media::Row::Form || parsed.is("multipart", "form-data"))
+    {
+        return Err(refuse(crate::pull::BODY_DIALECT));
     }
     let unsendable = || refuse("body-unsendable");
     let content =

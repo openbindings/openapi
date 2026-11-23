@@ -646,11 +646,12 @@ charset other than UTF-8 or US-ASCII cannot be sent. The client's own form write
 line break as written, so the adapter writes these octets itself, within the client's
 limits as it goes ([limits](#embedding)). In the 3.1 kind a member's property schema is
 read under its own dialect (OA31-079): one, or its `items`, that is an embedded resource
-(`$id`) whose `$schema` names a dialect other than OAS's own or JSON Schema 2020-12 makes
-the request body unusable, in either form, so no body is sent and a pull offers none.
-Refused for now: a property or `items` schema reached through `$ref`, or in the 3.1 kind
-`$dynamicRef`, a Media Type schema of another dialect, and a `contentType` list or range,
-which the kinds exclude.
+(`$id`) whose `$schema` names a dialect other than OAS's own or JSON Schema 2020-12, and
+every property schema of a Media Type schema of such a dialect, makes the request body
+unusable, in either form, so no body is sent (`request-body-dialect-unusable`) and a pull
+offers none. Refused for now: a property or `items` schema reached through `$ref`, or in
+the 3.1 kind `$dynamicRef`, a Media Type schema of another dialect that declares no
+property, and a `contentType` list or range, which the kinds exclude.
 
 A multipart body has the same members, each a part in the same order: a media-branch
 member's part carries `Content-Disposition: form-data; name="<name>"`, with
@@ -1321,8 +1322,9 @@ the way, though a binding naming a media type is still called; an optional one i
 out of the input and the binding and disclosed as `request-body-not-sendable`. When the
 kinds' own choice is a form
 no body is offered under, the only key declared, a required body omits the target as
-`form-body-unimplemented`, and an optional one is left out of the input and the binding
-and disclosed as `request-body-not-sendable`. The pull's choice and its projection ask the
+`form-body-unimplemented`, or as `request-body-dialect-unusable`, naming OA31-079, when a
+property schema of another dialect makes the body unusable, and an optional one is left
+out of the input and the binding and disclosed as `request-body-not-sendable`. The pull's choice and its projection ask the
 one test the content writer answers, and a call and a pull's repair proposals check a
 binding's member map and `media` through one test too. The body member's schema follows
 the chosen media type's row of the content table: a JSON type's schema, a form's object
@@ -1413,8 +1415,8 @@ alternative naming an http scheme other than basic or bearer under `OA31-098`
 combination OAS marks `n/a` under `OA31-059` (`parameter-style-unusable`). A TRACE target
 stays implementation-unsupported (`unqualified-method`), whatever its body. An
 implementation-unsupported omission whose reason is a kind rule short of an exclusion, a
-"cannot be sent" pin or an unusable declaration such as `path-key-unusable` (OA31-091),
-names that rule in its message; one whose reason may be a kind rule's or this
+"cannot be sent" pin or an unusable declaration such as `path-key-unusable` (OA31-091) or
+`request-body-dialect-unusable` (OA31-079), names that rule in its message; one whose reason may be a kind rule's or this
 implementation's (`server-profile-unimplemented`, `form-body-unimplemented`) says so; and
 only a reason of this implementation's alone says that no kind rule declares the target
 invalid or excludes it. A report is exhaustive when the
