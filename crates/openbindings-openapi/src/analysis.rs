@@ -951,7 +951,11 @@ fn profile(
             )
     });
     let body = request_body
-        .map(|body| crate::media::RequestMedia::declared(body, kind == Kind::OpenApi30))
+        .map(|body| {
+            crate::media::RequestMedia::declared(body, kind == Kind::OpenApi30, stop.control)
+        })
+        .transpose()
+        .map_err(NoProfile::Stopped)?
         .transpose()?;
     // The received response alone decides how it is read, so response declarations only
     // inform coverage and `Accept`. A media key that is not a media range, or that carries

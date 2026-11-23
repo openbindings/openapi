@@ -15,9 +15,11 @@
 //! Otherwise a body cannot be sent. Two declared keys equal under these comparisons, and a
 //! key that is not a media type or range, carries `boundary` or holds CR or LF, make the
 //! request body unusable.
+use crate::Error;
 use dynamic_openapi_client::{
     exact::Value, inspect::RequestBodyDescription, schema::SchemaProfile,
 };
+use openbindings::WorkControl;
 
 /// Whether `b` is a token character (RFC 9110 section 5.6.2).
 fn token_char(b: u8) -> bool {
@@ -154,19 +156,30 @@ impl Media {
     fn defective(&self) -> bool {
         self.repeated || self.parameter("boundary").is_some()
     }
-    /// The same parameters, in any order.
-    fn same(&self, other: &Self) -> bool {
-        self.kind == other.kind
-            && self.subtype == other.subtype
-            && self.parameters.len() == other.parameters.len()
-            && self
-                .parameters
-                .iter()
-                .all(|(n, v)| other.parameter(n) == Some(v.as_str()))
+    /// An order of keys under which two keys are equal exactly when OA31-035's comparisons
+    /// make them equal: by type, subtype, number of parameters, then the parameters in
+    /// ascending order of name. A key repeating a parameter name is [`Self::defective`]
+    /// and takes no part.
+    fn identity(&self, other: &Self) -> std::cmp::Ordering {
+        #[cfg(test)]
+        KEYS.with(|c| c.set(c.get() + 1));
+        self.kind
+            .cmp(&other.kind)
+            .then_with(|| self.subtype.cmp(&other.subtype))
+            .then_with(|| self.parameters.len().cmp(&other.parameters.len()))
+            .then_with(|| self.sorted().cmp(other.sorted()))
+    }
+    /// Each parameter's name and first value, in ascending order of name.
+    fn sorted(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.index
+            .iter()
+            .map(|(name, &at)| (name.as_str(), self.parameters[at].1.as_str()))
     }
     /// How specifically this declared key matches the concrete `media`: its rank, a range
     /// below a concrete type, then its number of parameters. `None` when it does not match.
     fn rank(&self, media: &Self) -> Option<(u8, usize)> {
+        #[cfg(test)]
+        KEYS.with(|c| c.set(c.get() + 1));
         let matches = (self.kind == "*" || self.kind == media.kind)
             && (self.subtype == "*" || self.subtype == media.subtype)
             && self
@@ -278,12 +291,20 @@ impl RequestMedia {
     /// Admit a declared request body. Under the 3.1 kind a form body reads its Media Type
     /// Object's schema only under OAS's own dialect or JSON Schema 2020-12; under the 3.0
     /// kind (`openapi30`) its schema is an OAS 3.0 Schema Object, which has no dialect to
-    /// choose, so `jsonSchemaDialect` and `$schema` carry no meaning (OA30-017).
-    pub fn declared(body: &RequestBodyDescription, openapi30: bool) -> Result<Self, &'static str> {
+    /// choose, so `jsonSchemaDialect` and `$schema` carry no meaning (OA30-017). `Err` when
+    /// `control` cancels the work, which is checked once per key.
+    pub fn declared(
+        body: &RequestBodyDescription,
+        openapi30: bool,
+        control: &dyn WorkControl,
+    ) -> Result<Result<Self, &'static str>, Error> {
         if body.media_unrestricted {
-            return Err("request-media-unimplemented");
+            return Ok(Err("request-media-unimplemented"));
         }
-        let mut media = Self::from_keys(body.media.iter().map(|media| media.media_type.as_str()));
+        let mut media = Self::from_keys(
+            body.media.iter().map(|media| media.media_type.as_str()),
+            control,
+        )?;
         media.openapi30 = openapi30;
         // The client describes only the keys that are media types; a declared key it left
         // out is not one, and makes the request body unusable (OA31-035).
@@ -295,7 +316,7 @@ impl RequestMedia {
         media.unusable |= declared.is_some_and(|keys| keys != body.media.len());
         // A body declaring no media key this implementation reads cannot be sent.
         if media.keys.is_empty() {
-            return Err("request-media-unimplemented");
+            return Ok(Err("request-media-unimplemented"));
         }
         // `multipart/*` types other than `multipart/form-data` are outside the kinds
         // (OA31-132, applied by OA31-073). A required body whose every key is such a type
@@ -309,7 +330,7 @@ impl RequestMedia {
                 .iter()
                 .all(|key| key.media.kind == "multipart" && key.media.subtype != "form-data")
         {
-            return Err(crate::pull::MEDIA_EXCLUDED);
+            return Ok(Err(crate::pull::MEDIA_EXCLUDED));
         }
         for (key, declared) in media.keys.iter_mut().zip(&body.media) {
             key.encoding = declared.encoding.clone();
@@ -332,17 +353,26 @@ impl RequestMedia {
                 },
             };
         }
-        Ok(media)
+        Ok(Ok(media))
     }
-    fn from_keys<'k>(declared: impl ExactSizeIterator<Item = &'k str>) -> Self {
+    /// The keys as read, with whether one makes the body unusable: a key that is not a media
+    /// type or range, a defective one, or one equal to another. Equal keys are found by
+    /// sorting the keys by [`Media::identity`], in `n log n` comparisons, never by comparing
+    /// each key with every earlier one; no hash table keyed by document text is built.
+    /// `Err` when `control` cancels the work, which is checked once per key.
+    fn from_keys<'k>(
+        declared: impl ExactSizeIterator<Item = &'k str>,
+        control: &dyn WorkControl,
+    ) -> Result<Self, Error> {
         let mut keys: Vec<Key> = Vec::with_capacity(declared.len());
         let mut unusable = false;
         for written in declared {
+            crate::check(control)?;
             let Some(media) = Media::parse(written) else {
                 unusable = true;
                 continue;
             };
-            unusable |= media.defective() || keys.iter().any(|k| k.media.same(&media));
+            unusable |= media.defective();
             keys.push(Key {
                 written: written.to_owned(),
                 media,
@@ -350,11 +380,19 @@ impl RequestMedia {
                 encoding: None,
             });
         }
-        Self {
+        if !unusable {
+            let mut order: Vec<&Media> = keys.iter().map(|key| &key.media).collect();
+            order.sort_unstable_by(|a, b| a.identity(b));
+            crate::check(control)?;
+            unusable = order
+                .windows(2)
+                .any(|pair| pair[0].identity(pair[1]).is_eq());
+        }
+        Ok(Self {
             keys,
             unusable,
             openapi30: false,
-        }
+        })
     }
     /// Whether a declared key makes the request body unusable (OA31-035): one that is not a
     /// media type or range, carries `boundary` or holds CR or LF, or one equal to another.
@@ -435,38 +473,44 @@ impl RequestMedia {
     /// applicable key's `schema` and `encoding`.
     pub fn elect<'a>(&'a self, media: Option<&'a str>) -> Option<(&'a str, Form<'a>)> {
         let (sent, index) = self.elect_key(media)?;
+        Some((sent, self.form(index)))
+    }
+    /// The key at `index` as a form body reads it.
+    fn form(&self, index: usize) -> Form<'_> {
         let key = &self.keys[index];
         let (schema, unreadable) = match &key.schema {
             Schema::Absent => (None, false),
             Schema::Readable(schema) => (Some(schema), false),
             Schema::Unreadable => (None, true),
         };
-        Some((
-            sent,
-            Form {
-                schema,
-                unreadable,
-                encoding: key.encoding.as_ref(),
-                openapi30: self.openapi30,
-            },
-        ))
-    }
-    /// Whether a pull offers a body under the media `media` elects: always, but for a form
-    /// body. A form-urlencoded body is offered unless this implementation sends nothing
-    /// under it, whatever its members (its schema reached through `$ref` or unreadable here,
-    /// or an Encoding Object it cannot use); a `multipart/form-data` body only when its media
-    /// type names no charset but UTF-8 and every member its schema declares can be sent as a
-    /// part ([`crate::form::projected`]); and
-    /// another `multipart` type, which the kinds exclude, never. The one test a pull's
-    /// choice and its projection make.
-    pub fn sendable(&self, media: Option<&str>) -> bool {
-        self.projected(media).is_some()
+        Form {
+            schema,
+            unreadable,
+            encoding: key.encoding.as_ref(),
+            openapi30: self.openapi30,
+        }
     }
     /// How a pull projects each member a form body's schema declares, under the media
     /// `media` elects: `Some` of none for a body that is not a form, and `None` when the
-    /// body is not offered ([`Self::sendable`]).
+    /// body is not offered. A body is offered always, but for a form body. A
+    /// form-urlencoded body is offered unless this implementation sends nothing under it,
+    /// whatever its members (its schema reached through `$ref` or unreadable here, or an
+    /// Encoding Object it cannot use); a `multipart/form-data` body only when its media type
+    /// names no charset but UTF-8 and every member its schema declares can be sent as a part
+    /// ([`crate::form::projected`]); and another `multipart` type, which the kinds exclude,
+    /// never. The one test a pull's choice and its projection make.
     pub fn projected(&self, media: Option<&str>) -> Option<Vec<(String, crate::form::Projected)>> {
-        let (sent, form) = self.elect(media)?;
+        let (sent, index) = self.elect_key(media)?;
+        self.projected_at(sent, index)
+    }
+    /// How a pull projects each member under the `Content-Type` `sent`, whose applicable key
+    /// is at `index`, as [`Self::projected`] says.
+    fn projected_at(
+        &self,
+        sent: &str,
+        index: usize,
+    ) -> Option<Vec<(String, crate::form::Projected)>> {
+        let form = self.form(index);
         let parsed = Media::parse(sent)?;
         match parsed.row() {
             Row::Form => crate::form::projected(form, false),
@@ -485,40 +529,71 @@ impl RequestMedia {
     /// key's position and the content table row of what is sent. Without `media`, the
     /// kinds' own choice stands. Otherwise the first concrete declared key that can be sent
     /// is written, a JSON type before a form-urlencoded, multipart, text or any other type,
-    /// a form no body is offered under ([`Self::sendable`]) passed over; then a range: a
+    /// a form no body is offered under ([`Self::projected`]) passed over; then a range: a
     /// `*/*` or `application/*` as `application/json`, a `text/*` as `text/plain`. A
     /// `multipart` type other than `multipart/form-data`, which the kinds exclude, is never
-    /// written. `None` when nothing can be chosen.
-    pub fn choose(&self) -> Option<(Option<String>, usize, Row)> {
+    /// written. `Ok(None)` when nothing can be chosen, and `Err` when `control` cancels the
+    /// work, which is checked once per candidate.
+    ///
+    /// Its work is linear in the keys. A concrete key's own text applies that key, since no
+    /// other key matches it as specifically unless the two are equal, which makes the body
+    /// unusable; so no candidate is matched against every key, and only the two media types
+    /// ranges stand for are, once each.
+    pub fn choose(
+        &self,
+        control: &dyn WorkControl,
+    ) -> Result<Option<(Option<String>, usize, Row)>, Error> {
         if let Some((sent, index)) = self.elect_key(None) {
-            let parsed = Media::parse(sent)?;
+            let Some(parsed) = Media::parse(sent) else {
+                return Ok(None);
+            };
             let row = parsed.row();
             let excluded = row == Row::Multipart && !parsed.is("multipart", "form-data");
-            return (!excluded).then_some((None, index, row));
+            return Ok((!excluded).then_some((None, index, row)));
         }
-        let concrete = [Row::Json, Row::Form, Row::Multipart, Row::Text, Row::Other]
-            .into_iter()
-            .flat_map(|row| {
-                self.keys
-                    .iter()
-                    .filter(move |k| k.media.concrete() && k.media.row() == row)
-                    .map(|k| k.written.trim_matches([' ', '\t']).to_owned())
-            });
-        let ranges = self
-            .keys
-            .iter()
-            .filter_map(|k| match k.media.kind.as_str() {
-                _ if k.media.concrete() => None,
-                "*" | "application" => Some("application/json".to_owned()),
-                "text" => Some("text/plain".to_owned()),
-                _ => None,
-            });
-        concrete.chain(ranges).find_map(|candidate| {
-            let (sent, index) = self.elect_key(Some(&candidate))?;
-            let row = Media::parse(sent)?.row();
-            let form = matches!(row, Row::Form | Row::Multipart);
-            (!form || self.sendable(Some(sent))).then(|| (Some(sent.to_owned()), index, row))
-        })
+        if self.unusable {
+            return Ok(None);
+        }
+        // A form is written only when a body is offered under it.
+        let offered = |sent: &str, index: usize, row: Row| {
+            !matches!(row, Row::Form | Row::Multipart) || self.projected_at(sent, index).is_some()
+        };
+        for row in [Row::Json, Row::Form, Row::Multipart, Row::Text, Row::Other] {
+            for (index, key) in self.keys.iter().enumerate() {
+                if !(key.media.concrete() && key.media.row() == row) {
+                    continue;
+                }
+                crate::check(control)?;
+                let sent = key.written.trim_matches([' ', '\t']);
+                if offered(sent, index, row) {
+                    return Ok(Some((Some(sent.to_owned()), index, row)));
+                }
+            }
+        }
+        let mut tried: Vec<&str> = Vec::with_capacity(2);
+        for key in &self.keys {
+            let candidate = match key.media.kind.as_str() {
+                _ if key.media.concrete() => continue,
+                "*" | "application" => "application/json",
+                "text" => "text/plain",
+                _ => continue,
+            };
+            if tried.contains(&candidate) {
+                continue;
+            }
+            tried.push(candidate);
+            crate::check(control)?;
+            let Some((sent, index)) = self.elect_key(Some(candidate)) else {
+                continue;
+            };
+            let Some(row) = Media::parse(sent).map(|m| m.row()) else {
+                continue;
+            };
+            if offered(sent, index, row) {
+                return Ok(Some((Some(sent.to_owned()), index, row)));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -558,11 +633,13 @@ impl Media {
 thread_local! {
     /// Parameter names compared or looked up while reading and matching media types.
     static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Declared keys compared with another key or with a media type.
+    static KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{COMPARED, Media, RequestMedia, accept, valid};
+    use super::{COMPARED, KEYS, Media, RequestMedia, accept, valid};
 
     #[test]
     fn many_parameters_are_read_and_matched_in_linear_work() {
@@ -582,8 +659,54 @@ mod tests {
         assert!(!valid(&format!("{concrete}; p{}=w", N / 2)));
     }
 
+    #[test]
+    fn many_declared_keys_are_compared_in_n_log_n_work() {
+        // A document within the client's default limits can declare over 100,000 request
+        // media keys. Each is compared with the others by sorting, never with every earlier
+        // one, and a pull passes over each form no body is offered under in constant work.
+        const K: usize = 4096;
+        let keys: Vec<String> = (0..K)
+            .map(|i| format!("multipart/form-data; charset=latin1; v={i}"))
+            .collect();
+        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+        KEYS.with(|c| c.set(0));
+        let declared = media(&keys);
+        assert!(!declared.unusable());
+        let compared = KEYS.with(std::cell::Cell::get);
+        let bound = 2 * K * (K.ilog2() as usize + 1);
+        assert!(compared <= bound, "{compared} comparisons for {K} keys");
+        KEYS.with(|c| c.set(0));
+        assert!(matches!(declared.choose(&Running), Ok(None)));
+        let chosen = KEYS.with(std::cell::Cell::get);
+        assert!(
+            chosen <= 4 * K,
+            "{chosen} comparisons choosing among {K} keys"
+        );
+        // A key equal to another, wherever it is, still makes the body unusable.
+        let mut repeated = keys.clone();
+        repeated.push("Multipart/Form-Data; v=\"17\"; charset=LATIN1");
+        assert!(media(&repeated).unusable());
+        // Both stop when the caller cancels.
+        assert!(RequestMedia::from_keys(keys.iter().copied(), &Cancelled).is_err());
+        assert!(declared.choose(&Cancelled).is_err());
+    }
+
     fn media(keys: &[&str]) -> RequestMedia {
-        RequestMedia::from_keys(keys.iter().copied())
+        RequestMedia::from_keys(keys.iter().copied(), &Running).unwrap()
+    }
+    /// Work no caller cancels.
+    struct Running;
+    impl openbindings::WorkControl for Running {
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+    }
+    /// Work its caller has cancelled.
+    struct Cancelled;
+    impl openbindings::WorkControl for Cancelled {
+        fn is_cancelled(&self) -> bool {
+            true
+        }
     }
     impl RequestMedia {
         /// The `Content-Type` alone.

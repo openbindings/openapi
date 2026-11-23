@@ -1114,7 +1114,7 @@ impl<'a> Projector<'a> {
             // No media can be chosen for a body: a required one leaves the target nothing
             // this implementation can call, and an optional one is left out of the input and
             // the binding, as an optional form no body is offered under is.
-            let chosen = requested.choose();
+            let chosen = requested.choose(self.control)?;
             if chosen.is_none() && declared.required {
                 return Ok(Err(if requested.unusable() {
                     crate::pull::MEDIA_UNUSABLE
