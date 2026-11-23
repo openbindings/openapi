@@ -13,7 +13,8 @@
 //!   choose, and a member map naming each slot's member.
 //! - **Output.** What the kinds' response reading yields for the documented 2xx responses,
 //!   by exact code, then `2XX`, then `default` when no 2xx is declared: one schema, or an
-//!   `anyOf` of the distinct ones.
+//!   `anyOf` of the distinct ones. A media range, whose content may be read in more than
+//!   one way, gives any value.
 //! - **Schemas.** Every schema a reference reaches is relocated under the OBI's `schemas`,
 //!   each reference rewritten to `#/schemas/<key>`. `readOnly` properties are left out of
 //!   request-side schemas and `writeOnly` properties out of response-side ones; a schema
@@ -182,7 +183,7 @@ pub(crate) fn loss_message(code: &str) -> &'static str {
             "The success responses declare headers, which the operation's output does not carry."
         }
         MEDIA_LOSS => {
-            "A success response declares a schema for content that reaches the caller as a string."
+            "A success response declares a schema the operation's output does not carry: its content reaches the caller as a string, or its media range admits content read in more than one way."
         }
         CALLBACKS_LOSS => {
             "The operation declares callbacks, requests the API makes, which no operation here represents."
@@ -1339,50 +1340,41 @@ impl<'a> Projector<'a> {
             _ => Some(J::obj(vec![("anyOf", J::Arr(schemas))])),
         })
     }
-    /// What content under one declared response media key becomes, by the content table.
+    /// What content under one declared response media key becomes, read as the kinds read
+    /// a response (OA31-121): JSON media as its JSON value, text, or any type with a
+    /// `charset`, as a string, and any other type as a string in Base64. A media range
+    /// matches a `+json` subtype and a type with a `charset` alike, so content it admits
+    /// may be read in more than one way, and its value is unconstrained.
     fn response_media(
         &mut self,
         media: &MediaDescription,
         emit: &mut Emit,
         losses: &mut BTreeSet<&'static str>,
     ) -> Result<J, Error> {
-        let Some(parsed) = Media::parse(&media.media_type) else {
+        let Some(parsed) = Media::parse(&media.media_type).filter(Media::concrete) else {
+            if media.schema.is_some() {
+                losses.insert(MEDIA_LOSS);
+            }
             return Ok(J::any());
         };
-        let row = if parsed.concrete() {
-            Some(parsed.row())
-        } else if parsed.kind() == "text" || parsed.parameter("charset").is_some() {
-            Some(Row::Text)
-        } else if matches!(parsed.kind(), "*" | "application") {
-            None
-        } else {
-            Some(Row::Other)
-        };
-        Ok(match row {
-            Some(Row::Json) => match &media.schema {
+        if parsed.json() {
+            return Ok(match &media.schema {
                 Some(schema) => self.root(&schema.value, Side::Response, emit)?,
                 None => J::any(),
-            },
-            None => {
-                if media.schema.is_some() {
-                    losses.insert(MEDIA_LOSS);
-                }
-                J::any()
-            }
-            Some(row) => {
-                if let Some(schema) = &media.schema
-                    && schema
-                        .value
-                        .get("type")
-                        .and_then(|t| t.as_str().map(str::to_owned))
-                        .as_deref()
-                        != Some("string")
-                {
-                    losses.insert(MEDIA_LOSS);
-                }
-                J::string(row != Row::Text)
-            }
-        })
+            });
+        }
+        if let Some(schema) = &media.schema
+            && schema
+                .value
+                .get("type")
+                .and_then(|t| t.as_str().map(str::to_owned))
+                .as_deref()
+                != Some("string")
+        {
+            losses.insert(MEDIA_LOSS);
+        }
+        let text = parsed.kind() == "text" || parsed.parameter("charset").is_some();
+        Ok(J::string(!text))
     }
 }
 
@@ -1567,6 +1559,59 @@ mod tests {
         let profile = unit.profile.as_ref().unwrap();
         let projection = projector.project(unit, profile).unwrap().unwrap();
         (projector, projection)
+    }
+
+    #[test]
+    fn an_output_is_what_reading_the_response_yields_and_a_range_is_unconstrained() {
+        let base64 = json!({"type": "string", "contentEncoding": "base64"});
+        for (content, output, lossy) in [
+            // A range admits a `+json` subtype and any type with a `charset`, whose content
+            // is read as JSON or as text, so it says nothing of the value.
+            (json!({"image/*": {}}), json!({}), false),
+            (json!({"text/*": {}}), json!({}), false),
+            (
+                json!({"image/*": {"schema": {"type": "object"}}}),
+                json!({}),
+                true,
+            ),
+            (json!({"text/plain": {}, "image/*": {}}), json!({}), false),
+            // Any concrete type with a `charset` is read as text, a form or multipart too.
+            (
+                json!({"application/x-www-form-urlencoded; charset=utf-8": {}}),
+                json!({"type": "string"}),
+                false,
+            ),
+            (
+                json!({"multipart/form-data; charset=utf-8": {}}),
+                json!({"type": "string"}),
+                false,
+            ),
+            (
+                json!({"application/x-www-form-urlencoded": {}}),
+                base64.clone(),
+                false,
+            ),
+            (json!({"image/png": {}}), base64.clone(), false),
+            (json!({"text/plain": {}}), json!({"type": "string"}), false),
+            // A `+json` subtype is JSON under any type.
+            (
+                json!({"text/vnd.example+json": {"schema": {"type": "integer"}}}),
+                json!({"type": "integer"}),
+                false,
+            ),
+        ] {
+            let description = json!({
+                "openapi": "3.1.2",
+                "info": {"title": "Outputs", "version": "1"},
+                "servers": [{"url": "https://api.example.test"}],
+                "paths": {"/items": {"get": {"responses": {"200": {"description": "ok", "content": content}}}}}
+            });
+            let (_, projection) = project(&prepared(&description));
+            let written: Json =
+                serde_json_compat::from_str(projection.output.as_deref().unwrap()).unwrap();
+            assert_eq!(written, output, "{content}");
+            assert_eq!(projection.losses.contains(&MEDIA_LOSS), lossy, "{content}");
+        }
     }
 
     #[test]

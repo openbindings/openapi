@@ -997,10 +997,13 @@ base64` for any other type.
 
 The output comes from the documented success responses: each exact 2xx code in
 ascending order, then `2XX`, and `default` only when no 2xx is declared. Each response's
-media keys give what the kinds' response reading yields for them: a JSON type its schema
-(any value without one), text `{"type": "string"}`, and any other type
-`{"type": "string", "contentEncoding": "base64"}`; a `*/*` or `application/*` range gives
-any value. A 204 or 205, and every response to HEAD, contributes nothing, so an operation
+media keys give what the kinds' response reading (OA31-121) yields for content of that
+type: a JSON type, `application/json` or any `+json` subtype, its schema (any value
+without one); `text/*`, or any other type with a `charset` parameter, a form or multipart
+type included, `{"type": "string"}`; and any other type
+`{"type": "string", "contentEncoding": "base64"}`. A media range gives any value, since
+the types it matches include a `+json` subtype and types with a `charset`, whose content
+is read differently. A 204 or 205, and every response to HEAD, contributes nothing, so an operation
 whose successes carry no content has no output. One schema is the output; several distinct
 ones are an `anyOf`. No `failure` mapping is written: a declared error response is an
 outcome a binding may later map, not part of the output, and is not reported as a loss.
@@ -1030,7 +1033,8 @@ than OAS 3.1's or JSON Schema 2020-12 (written as `{}`), or a keyword value JSON
 
 Other disclosures, each once per addition: `response-headers-not-projected` when the
 success responses declare headers, which no output carries; `response-schema-not-projected`
-when a success response declares a schema for content that reaches the caller as a string;
+when a success response declares a schema for content that reaches the caller as a string,
+or under a media range;
 `callbacks-not-represented` for an operation's callbacks; `parameter-not-sendable` for a
 parameter left out because its value could not be sent.
 
