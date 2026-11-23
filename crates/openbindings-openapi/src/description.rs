@@ -193,7 +193,7 @@ fn describe<T: Slot>(kind: Kind) -> Result<KindDescription, Error> {
     });
     if T::INVOKES {
         value["invoke"] = disclosure(
-            "Sends one HTTP request to a server the document declares, through the host's transport, plus the redirects it follows, with credentials only for the destination's origin.",
+            "Sends one HTTP request to a server the document declares, or to a base URL the caller's context supplies, through the host's transport, plus the redirects it follows, with credentials only for the destination's origin.",
         );
     }
     KindDescription::from_json(crate::json(&value)?)

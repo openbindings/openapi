@@ -53,7 +53,10 @@ automatic retry or full OpenAPI coverage is claimed. YAML documents and bindings
 JSONata expressions are refused for now. TRACE, streaming delivery and literal Unicode
 path templates remain outside the invocation profile. See the
 [complete package guide](crates/openbindings-openapi/README.md) for the kind contract,
-each role, what is refused for now, budgets, security policy and pull reports.
+each role, what is refused for now, budgets, security policy and pull reports; its
+[embedding](crates/openbindings-openapi/README.md#embedding) section, first, says how a
+native or Worker host binds a transport, enforces destinations, records evidence and
+answers a challenge, with an example of each host.
 
 The incremental-auth performance check remains unresolved and deferred with
 its original budgets unchanged. The stopped measurement examples are compiled and
