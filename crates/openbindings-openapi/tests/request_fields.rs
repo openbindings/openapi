@@ -355,3 +355,51 @@ async fn header_parameters_are_one_field_line_each_named_ignoring_case() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_cookie_parameter_is_one_pair_of_one_scalar() {
+    for (kind, version) in KINDS {
+        let cookie = |name: &str, required: bool| json!({"name": name, "in": "cookie", "required": required, "schema": {}});
+        let get = |parameters: Value| json!({"get": {"parameters": parameters, "responses": {"204": {"description": "empty"}}}});
+        let mut document = document(version);
+        let paths = document["paths"].as_object_mut().unwrap();
+        paths.insert(
+            "/cookies".into(),
+            get(json!([cookie("theme", false), cookie("pref", false)])),
+        );
+        paths.insert("/required-odd".into(), get(json!([cookie("a b", true)])));
+        let src = source(kind, &document, None);
+        // Pairs in effective parameter order, values percent-encoded as in a path.
+        let wire = send(
+            &src,
+            "/cookies",
+            "get",
+            r#"{"cookie":{"pref":"a/b c","theme":7}}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            wire.header("cookie"),
+            Some("theme=7; pref=a%2Fb%20c"),
+            "{version}"
+        );
+        // An array or object would be several pairs or hold a `,`.
+        for input in [
+            r#"{"cookie":{"theme":["a","b"]}}"#,
+            r#"{"cookie":{"theme":{"a":1}}}"#,
+        ] {
+            assert_eq!(
+                send(&src, "/cookies", "get", input).await.unwrap_err(),
+                "ERR_REFUSED",
+                "{version} {input}"
+            );
+        }
+        // A required cookie whose name is not a token makes the target unusable.
+        assert_eq!(
+            send(&src, "/required-odd", "get", r#"{"cookie":{"a b":"x"}}"#)
+                .await
+                .unwrap_err(),
+            "ERR_REFUSED"
+        );
+    }
+}

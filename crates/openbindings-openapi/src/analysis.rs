@@ -127,8 +127,9 @@ pub(crate) struct Profile {
     /// Each location's declared parameters by name, with whether each is required. Header
     /// names are kept in lowercase, as they compare ignoring ASCII case.
     pub parameters: BTreeMap<&'static str, BTreeMap<String, bool>>,
-    /// The optional header parameters, in lowercase, a value for which cannot be sent.
-    pub unsendable: BTreeSet<String>,
+    /// The optional header and cookie parameters, by location and compared name, a value
+    /// for which cannot be sent.
+    pub unsendable: BTreeSet<(&'static str, String)>,
     /// The path parameters in `simple` style, whose expansion can be empty.
     pub simple_paths: BTreeSet<String>,
     /// The declared request body's media, when the operation has a request body.
@@ -811,7 +812,7 @@ fn profile(
             ParameterLocation::Path => "path",
             ParameterLocation::Query => "query",
             ParameterLocation::Header => "header",
-            _ => return Err("parameter-location-unimplemented".into()),
+            ParameterLocation::Cookie => "cookie",
         };
         let raw = param.resolved().target;
         // The styles OAS defines for the location; `simple` and `form` are the defaults.
@@ -820,7 +821,7 @@ fn profile(
             .map(|v| v.as_str().map(str::to_owned))
             .unwrap_or_else(|| {
                 Some(
-                    (if location == "query" {
+                    (if matches!(location, "query" | "cookie") {
                         "form"
                     } else {
                         "simple"
@@ -834,6 +835,7 @@ fn profile(
                 style,
                 "form" | "spaceDelimited" | "pipeDelimited" | "deepObject"
             ),
+            "cookie" => style == "form",
             _ => style == "simple",
         });
         // Header names compare ignoring ASCII case. A header parameter naming a field the
@@ -852,10 +854,19 @@ fn profile(
                 if param.required() {
                     return Err("header-parameter-unusable".into());
                 }
-                unsendable.insert(lower.clone());
+                unsendable.insert(("header", lower.clone()));
             }
             lower
         } else {
+            // A cookie pair carries its declared name unchanged, which must be a token. The
+            // client percent-encodes a cookie name outside RFC 3986's unreserved set, so a
+            // value for such a cookie is refused here too.
+            if location == "cookie" && !(token(param.name()) && unreserved(param.name())) {
+                if param.required() {
+                    return Err("cookie-parameter-unusable".into());
+                }
+                unsendable.insert(("cookie", param.name().to_owned()));
+            }
             param.name().to_owned()
         };
         if raw.get("content").is_some()

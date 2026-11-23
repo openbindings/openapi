@@ -5,7 +5,7 @@
 # change:` names the change to the HTTP client a vector waits on.
 # Written by tests/conformance.rs under CONFORMANCE_BLESS=1.
 Q019 profile parameter-representation-unimplemented
-Q027 profile parameter-location-unimplemented
+Q027 profile parameter-representation-unimplemented
 Q042 profile adaptation-unimplemented
 Q043 profile adaptation-unimplemented
 Q044 profile adaptation-unimplemented
@@ -20,7 +20,7 @@ Q100 profile target-absent
 Q111 profile call -- a query API key is elected: needs client change, since the client's redirect step re-adds it on a same-origin redirect and removes its pairs from Location
 Q120 profile security-unimplemented
 Q127 profile document-retrieval-unimplemented
-Q135 profile parameter-location-unimplemented
+Q135 profile call -- a query API key is elected: needs client change, since the client's redirect step re-adds it on a same-origin redirect and removes its pairs from Location
 Q136 profile call -- a query API key is elected: needs client change, since the client's redirect step re-adds it on a same-origin redirect and removes its pairs from Location
 Q137 profile call -- a query API key is elected: needs client change, since the client's redirect step re-adds it on a same-origin redirect and removes its pairs from Location
 Q157 profile parameter-representation-unimplemented
@@ -34,20 +34,16 @@ Q174 profile parameter-representation-unimplemented
 Q177 profile operation-description-unavailable
 Q179 profile request-media-unimplemented
 Q181 profile call -- a form property schema reached through $ref is not read by this implementation
-Q182 profile parameter-location-unimplemented
 Q186 profile adaptation-unimplemented
 Q189 profile document-retrieval-unimplemented
 Q190 profile parameter-representation-unimplemented
 Q194 profile request-media-unimplemented
 Q209 profile call -- a query API key is elected: needs client change, since the client's redirect step re-adds it on a same-origin redirect and removes its pairs from Location
-Q215 profile parameter-location-unimplemented
 Q216 profile parameter-representation-unimplemented
 Q220 profile request-media-unimplemented
 Q221 profile target-absent
 Q230 profile call -- a query API key is elected: needs client change, since the client's redirect step re-adds it on a same-origin redirect and removes its pairs from Location
-Q231 profile parameter-location-unimplemented
 Q242 profile request-media-unimplemented
-Q243 profile parameter-location-unimplemented
 Q248 profile literal-unicode-path-unimplemented
 Q254 profile document-retrieval-unimplemented
 Q263 profile request-media-unimplemented

@@ -204,17 +204,21 @@ pub(crate) fn parameters(
         if undefined(*value) {
             continue;
         }
-        // Header names compare ignoring ASCII case; a value for a header parameter whose
-        // field cannot be sent is refused.
+        // Header names compare ignoring ASCII case; a value for a header or cookie parameter
+        // whose field or pair cannot be sent is refused. A cookie parameter is one pair, so
+        // it carries one scalar.
         let compared = if *location == "header" {
-            let lower = name.to_ascii_lowercase();
-            if profile.unsendable.contains(&lower) {
-                return Err(refused());
-            }
-            Cow::Owned(lower)
+            Cow::Owned(name.to_ascii_lowercase())
         } else {
             Cow::Borrowed(*name)
         };
+        if profile
+            .unsendable
+            .contains(&(*location, compared.to_string()))
+            || (*location == "cookie" && matches!(value.kind(), JsonKind::Array | JsonKind::Object))
+        {
+            return Err(refused());
+        }
         defined.push((*location, compared));
         // A `simple` path expansion that is empty names another resource.
         if *location == "path"
