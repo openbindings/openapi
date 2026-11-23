@@ -40,6 +40,65 @@ impl Body<'_> {
     }
 }
 
+/// What the client counts over all of a call's input values, which it refuses past its
+/// limits after any challenge: the octets of each value's JSON source text, of each
+/// parameter's and form field's name, of the media type and of each header line and base URL,
+/// against `document_bytes`, and the JSON values the sources hold against `nodes`. Context's
+/// values count too; the adapter sums those it holds before reading context.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Totals {
+    bytes: usize,
+    nodes: usize,
+}
+impl Totals {
+    /// Octets the client counts with no value, such as a name.
+    pub fn text(&mut self, octets: usize) {
+        self.bytes = self.bytes.saturating_add(octets);
+    }
+    /// A value the client takes, read from its own JSON source text.
+    pub fn value(&mut self, value: &Value) {
+        self.text(value.source().len());
+        self.nodes = self.nodes.saturating_add(json_nodes(value.source()));
+    }
+    pub fn add(&mut self, other: Self) {
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        self.nodes = self.nodes.saturating_add(other.nodes);
+    }
+    /// Whether the client takes values of these totals.
+    pub fn within(&self, limits: &Limits) -> bool {
+        self.bytes <= limits.document_bytes && self.nodes <= limits.nodes
+    }
+}
+
+/// The JSON values in valid JSON text, as the client counts a value's nodes: the value, and
+/// every value an array or object holds at any depth. Outside strings, an array's or
+/// object's first value opens a container that is not empty, and each later one follows a
+/// `,`. Linear in the text: whitespace after an opening bracket is looked through once.
+fn json_nodes(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut nodes = 1usize;
+    let mut string = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match (string, bytes[i]) {
+            (true, b'\\') => i += 1,
+            (_, b'"') => string = !string,
+            (false, b',') => nodes += 1,
+            (false, b'[' | b'{') => {
+                let next = bytes[i + 1..]
+                    .iter()
+                    .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
+                if !matches!(next, Some(b']' | b'}')) {
+                    nodes += 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    nodes
+}
+
 /// One native request: its parameters in the order it presents them, and its body.
 pub(crate) struct Native<'a> {
     parameters: Vec<(&'static str, &'a str, JsonRef<'a>)>,
@@ -225,16 +284,17 @@ pub(crate) fn emitted<'a>(native: &Native<'a>, profile: &Profile) -> BTreeSet<&'
 
 /// Give the native request's parameters to the builder, after the checks that need no
 /// context ([`checked`]): every required parameter is present and defined, and a body is
-/// present exactly where the target declares one and requires it, or allows it.
+/// present exactly where the target declares one and requires it, or allows it. With the
+/// builder, what the client counts of the parameters ([`Totals`]).
 pub(crate) fn parameters(
     native: &Native<'_>,
     profile: &Profile,
     limits: &Limits,
     control: &dyn WorkControl,
     input: RequestBuilder,
-) -> Result<RequestBuilder, Stop> {
+) -> Result<(RequestBuilder, Totals), Stop> {
     let mut input = Some(input);
-    let defined = checked(native, profile, limits, control, |location, name, value| {
+    let (defined, totals) = checked(native, profile, limits, control, |location, name, value| {
         input = input
             .take()
             .map(|input| input.parameter_exact(location, name, value));
@@ -251,7 +311,7 @@ pub(crate) fn parameters(
     match (&native.body, &profile.body, input) {
         (Some(_), None, _) => Err(refuse("body-undeclared")),
         (None, Some(_), _) if profile.body_required => Err(refuse("body-required-absent")),
-        (_, _, Some(input)) => Ok(input),
+        (_, _, Some(input)) => Ok((input, totals)),
         (_, _, None) => Err(refuse("request-unbuildable")),
     }
 }
@@ -259,14 +319,15 @@ pub(crate) fn parameters(
 /// The checks [`parameters`] makes of a member map's constants, which every call of its
 /// binding supplies (`constants`, the native request [`mapped`] takes from no input): a
 /// constant that cannot be sent, or that leaves a required parameter undefined, refuses
-/// every call, whatever its input. A parameter a member fills is not judged here.
+/// every call, whatever its input. A parameter a member fills is not judged here. Returns
+/// what the client counts of the constants ([`Totals`]).
 pub(crate) fn constants(
     constants: &Native<'_>,
     profile: &Profile,
     limits: &Limits,
     control: &dyn WorkControl,
-) -> Result<(), Stop> {
-    let defined = checked(constants, profile, limits, control, |_, _, _| {})?;
+) -> Result<Totals, Stop> {
+    let (defined, totals) = checked(constants, profile, limits, control, |_, _, _| {})?;
     for (location, name, _) in &constants.parameters {
         let compared = if *location == "header" {
             Cow::Owned(name.to_ascii_lowercase())
@@ -285,7 +346,7 @@ pub(crate) fn constants(
     }
     match (&constants.body, &profile.body) {
         (Some(_), None) => Err(refuse("body-undeclared")),
-        _ => Ok(()),
+        _ => Ok(totals),
     }
 }
 
@@ -295,18 +356,20 @@ pub(crate) fn constants(
 /// empty array and an empty object are undefined and contribute nothing; a value with a
 /// style is a scalar, or an array or object of scalars; a `content` parameter's value is
 /// its representation; and a path value that would be an empty segment cannot be sent.
-/// Returns the parameters that contribute something, by location and compared name.
+/// Returns the parameters that contribute something, by location and compared name, and
+/// what the client counts of their names and values ([`Totals`]).
 fn checked<'n>(
     native: &Native<'n>,
     profile: &Profile,
     limits: &Limits,
     control: &dyn WorkControl,
     mut place: impl FnMut(ParameterLocation, &str, &Value),
-) -> Result<BTreeSet<(&'static str, Cow<'n, str>)>, Stop> {
+) -> Result<(BTreeSet<(&'static str, Cow<'n, str>)>, Totals), Stop> {
     let unsendable = || refuse("parameter-value-unsendable");
     if native.parameters.len() > limits.reference_steps {
         return Err(refuse("parameter-limit"));
     }
+    let mut totals = Totals::default();
     // The parameters that contribute something: a null value, an empty array and an empty
     // object are undefined (RFC 6570 section 2.3) and contribute nothing.
     // Kept as a set, so checking each required parameter against them is one lookup.
@@ -369,6 +432,8 @@ fn checked<'n>(
             let text =
                 represented(*value, content, location, limits, budget).ok_or_else(unsendable)?;
             let value = Value::parse(text.as_bytes(), limits.clone()).map_err(|_| unsendable())?;
+            totals.text(name.len());
+            totals.value(&value);
             place(parameter_location, name, &value);
             continue;
         }
@@ -399,9 +464,11 @@ fn checked<'n>(
         let text = canonical(*value, *location == "header", reserved, limits, budget)
             .ok_or_else(unsendable)?;
         let value = Value::parse(text.as_bytes(), limits.clone()).map_err(|_| unsendable())?;
+        totals.text(name.len());
+        totals.value(&value);
         place(parameter_location, name, &value);
     }
-    Ok(defined)
+    Ok((defined, totals))
 }
 
 /// The path a templated Paths key expands to with the native request's path values, each
@@ -1253,7 +1320,7 @@ mod tests {
                 let control = std::sync::atomic::AtomicBool::new(false);
                 // A value the adapter refuses before expanding, such as an empty `simple`
                 // expansion, is not expanded at all.
-                let Ok(given) = parameters(
+                let Ok((given, _)) = parameters(
                     &native,
                     profile,
                     &limits,
@@ -1286,6 +1353,36 @@ mod tests {
             }
         }
         assert!(compared >= 50, "{compared} expansions compared");
+    }
+
+    #[test]
+    fn json_values_are_counted_as_the_client_counts_them() {
+        // The least `nodes` under which the client reads each text is its count of values.
+        for text in [
+            "0",
+            r#""a,b[c{""#,
+            "[]",
+            "{ \n}",
+            "[ ]",
+            "[1,[2,3],{}]",
+            r#"{"a":1,"b":{"c":[true,null]}}"#,
+            r#"["\"]",",{\\","[\\\"",{"":[]}]"#,
+            " [ [ ] , { \"k\" : [ 1 , 2 ] } , \"\\u005b\" ] ",
+        ] {
+            let count = json_nodes(text);
+            let reads = |nodes| {
+                Value::parse(
+                    text.as_bytes(),
+                    Limits {
+                        nodes,
+                        ..Limits::default()
+                    },
+                )
+                .is_ok()
+            };
+            assert!(reads(count), "{text}: {count}");
+            assert!(!reads(count - 1), "{text}: {count}");
+        }
     }
 
     #[test]

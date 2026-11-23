@@ -2150,3 +2150,140 @@ async fn a_multipart_schema_or_encoding_the_client_refuses_is_refused_first() {
         }
     }
 }
+
+#[tokio::test]
+async fn input_values_past_the_clients_request_totals_are_refused_first() {
+    // The client sums every value a call hands it, with the parameter and form field names,
+    // the media type and each header line: their source octets against
+    // `limits.document_bytes` and their JSON values against `limits.nodes`. Values each
+    // within those limits whose totals pass them are refused before any challenge, and
+    // totals within them meet the challenge.
+    let pre = |provider: &OpenApi, document: &Value, input: &str, context: Option<&Value>| {
+        let data = sdk::source_data(document, None);
+        let request = sdk::request(
+            KIND_31,
+            &data,
+            &json!({"path": "/upload", "method": "post"}),
+            context,
+        );
+        provider.pre_request(&request, Some(&JsonValue::parse(input).unwrap()))
+    };
+    // Two multipart JSON parts of 1,202 values each pass 2,000 values together, though each
+    // is within it.
+    let multipart = json!({
+        "requestBody": {"required": true, "content": {"multipart/form-data": {
+            "schema": {"type": "object", "properties": {
+                "a": {"type": "object"}, "b": {"type": "object"}
+            }}
+        }}},
+        "responses": {"204": {"description": "empty"}}
+    });
+    let parts = |n: usize| json!({"body": {"a": {"k": vec![0; n]}, "b": {"k": vec![0; n]}}});
+    let few = limited(|l| l.nodes = 2000);
+    // A header parameter's text and a JSON body each within 4,096 octets, which together,
+    // with the parameter's name and the media type, pass it.
+    let header = json!({
+        "parameters": [{"name": "X-Note", "in": "header", "schema": {"type": "string"}}],
+        "requestBody": {"required": true, "content": {"application/json": {}}},
+        "responses": {"204": {"description": "empty"}}
+    });
+    let noted = |note: usize, body: usize| json!({"header": {"X-Note": "a".repeat(note)}, "body": "b".repeat(body)});
+    let small = limited(|l| l.document_bytes = 4096);
+    let cases = [
+        (&few, &multipart, parts(1200), parts(900)),
+        (&small, &header, noted(2500, 2000), noted(1500, 1500)),
+    ];
+    for (provider, operation, refused, challenged) in cases {
+        for ask in ASKS {
+            let target = document(ask, "/upload", "post", operation.clone(), None);
+            let decided = pre(provider, &target, &refused.to_string(), None);
+            assert!(
+                matches!(decided, Ok(PreRequest::Refused("input-limit"))),
+                "{ask:?} {operation}: {decided:?}"
+            );
+            let decided = pre(provider, &target, &challenged.to_string(), None);
+            assert!(
+                matches!(decided, Ok(PreRequest::Challenge(_))),
+                "{ask:?} {operation}: {decided:?}"
+            );
+        }
+    }
+    // The base URL counts too. Values ten octets short of the limit are within it until the
+    // server's 27-octet base URL is added: once it is elected, before the credential
+    // challenge, the call is refused. When context names the server, its answer adds the
+    // base URL, and the refusal after it is inherent: those octets did not exist before.
+    let close = noted(2060, 2000).to_string();
+    let target = document(Ask::Credential, "/upload", "post", header.clone(), None);
+    let decided = pre(&small, &target, &close, None);
+    assert!(
+        matches!(decided, Ok(PreRequest::Refused("input-limit"))),
+        "{decided:?}"
+    );
+    let target = document(Ask::Server, "/upload", "post", header.clone(), None);
+    let decided = pre(&small, &target, &close, None);
+    assert!(
+        matches!(decided, Ok(PreRequest::Challenge(_))),
+        "{decided:?}"
+    );
+    let decided = pre(
+        &small,
+        &target,
+        &close,
+        Some(&json!({"server": {"url": ORIGIN}})),
+    );
+    assert!(
+        matches!(decided, Ok(PreRequest::Refused("input-limit"))),
+        "{decided:?}"
+    );
+    // With nothing to ask for, values whose totals equal the limits are built and ready to
+    // send, and one less refuses: two parts of 902 values each; and the name, the header
+    // text with its quotes, the media type, the body's text and the base URL.
+    let at = |operation: &Value,
+              input: &Value,
+              limits: &dyn Fn(&mut openbindings_openapi::Limits, usize),
+              total: usize| {
+        let mut open = document(Ask::Credential, "/upload", "post", operation.clone(), None);
+        open.as_object_mut().unwrap().remove("security");
+        for (limit, ready) in [(total, true), (total - 1, false)] {
+            let provider = limited(|l| limits(l, limit));
+            let decided = pre(&provider, &open, &input.to_string(), None);
+            if ready {
+                assert!(
+                    matches!(decided, Ok(PreRequest::Ready)),
+                    "{limit}: {decided:?}"
+                );
+            } else {
+                assert!(
+                    matches!(decided, Ok(PreRequest::Refused("input-limit"))),
+                    "{limit}: {decided:?}"
+                );
+            }
+        }
+    };
+    at(&multipart, &parts(900), &|l, n| l.nodes = n, 2 * 902);
+    let base = format!("{ORIGIN}/").len();
+    let bytes = "X-Note".len() + 1502 + "application/json".len() + 1502 + base;
+    at(
+        &header,
+        &noted(1500, 1500),
+        &|l, n| l.document_bytes = n,
+        bytes,
+    );
+    // A member map's constants are in every call, so constants past the totals make a
+    // preflight refuse.
+    let target = document(Ask::Credential, "/upload", "post", header, None);
+    let data = sdk::source_data(&target, None);
+    let binding = json!({"path": "/upload", "method": "post", "input": {
+        "header": {"X-Note": {"const": "a".repeat(2500)}},
+        "body": {"const": "b".repeat(2000)}
+    }});
+    let calling = limited(|l| l.document_bytes = 4096).with_transport(host(Seen::default()));
+    let predicted = calling
+        .preflight(
+            sdk::request(KIND_31, &data, &binding, None),
+            CancellationToken::new(),
+        )
+        .unwrap()
+        .await;
+    assert_eq!(predicted.map(|_| ()).unwrap_err().code(), "ERR_REFUSED");
+}

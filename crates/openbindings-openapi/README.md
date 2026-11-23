@@ -99,10 +99,10 @@ not offered, with `openbindings.openapi.*` codes.
 | Setting | Default | Bounds | Past it |
 | --- | --- | --- | --- |
 | `source_bytes` | 16 MiB | Encoded source data, its document included | `source-limit`; a call is refused |
-| `limits.document_bytes` | 8 MiB | The entry document, below `source_bytes`; each header or cookie parameter's text | `document-limit`; a call is refused |
+| `limits.document_bytes` | 8 MiB | The entry document, below `source_bytes`; each header or cookie parameter's text; and a call's values together, as the client takes them: each parameter's name and text, the media type, a JSON body's text or each multipart field's name and value, the `Accept` line, the base URL, and context's credentials | `document-limit`; a call is refused (`input-limit`; see below) |
 | `limits.operations` | 20,000 | Operations in one document | the source is refused |
 | `limits.depth` | 128 | Nesting of a document, of JSON response content, and of JSON written into form content | the source is refused; a response fails as `ERR_EXECUTION_FAILED`; a call is refused |
-| `limits.nodes` | 500,000 | JSON values in a document, and in JSON response content | the source is refused; a response fails as `ERR_EXECUTION_FAILED` |
+| `limits.nodes` | 500,000 | JSON values in a document, in JSON response content, and in a call's values together, as the client takes them | the source is refused; a response fails as `ERR_EXECUTION_FAILED`; a call is refused (`input-limit`) |
 | `result_bytes` | 8 MiB | Retained analysis, a pull's additions, separately its report, and each challenge | `result-limit`, `pull-result-limit`, `pull-report-limit`; a challenge that does not fit refuses the call, or fails it after a 401 |
 | `context_bytes` | 64 KiB | One attempt's encoded context | the call is refused |
 | `limits.target_bytes` | 64 KiB | One request target, each path or query parameter's text, and the expansions of one server URL declared several times | the call is refused |
@@ -114,6 +114,16 @@ not offered, with `openbindings.openapi.*` codes.
 | `limits.boundary_attempts` | 16 | The boundaries the client tries for a multipart body, each one its parts must not hold | the call is refused |
 | `limits.redirects` | 20 | Redirects followed in one call, never more than 20 | the call fails as `ERR_EXECUTION_FAILED` |
 | `graph_limits.resources` | 256 | Supplied resources | `resource-admission` |
+
+A call's values count together against `limits.document_bytes` and `limits.nodes`, as the
+client counts every value it takes. The adapter sums the input's values, the media type
+and the `Accept` line before it reads context, and refuses past either limit before any
+challenge (`input-limit`); it adds the base URL once the server is elected, before any
+credential is asked for. Context's own values can still pass a limit after the answer that
+supplies them: a base URL or server variables context names, refused then as
+`input-limit`, and credentials, which the client refuses (`request-unbuildable`). Those
+values did not exist before the challenge, so no earlier refusal could know them, and the
+adapter reserves no room for them, which would refuse calls the client sends.
 
 ## Roles and kinds
 

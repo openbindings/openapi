@@ -731,8 +731,9 @@ fn prepare_request<T>(
         Some(map) => request::mapped(map, value)?,
         None => request::identity(value)?,
     };
-    let mut input = unit.operation.request().cancellation(cancellation.clone());
-    input = request::parameters(&native, profile, &options.limits, control, input)?;
+    let input = unit.operation.request().cancellation(cancellation.clone());
+    let (mut input, mut totals) =
+        request::parameters(&native, profile, &options.limits, control, input)?;
     // A request matches a concrete Paths key before a templated one, so a templated target
     // whose path expands to a concrete key cannot be sent: the server would read it as the
     // other operation. The path is expanded here, within the target budget, before any
@@ -751,6 +752,17 @@ fn prepare_request<T>(
         .as_ref()
         .map(|body| content(body, profile, data.media, &options.limits))
         .transpose()?;
+    // The client's totals over the call's values, so far as they are known before context:
+    // the parameters, the body and the `Accept` line.
+    if let Some((_, _, taken)) = &body {
+        totals.add(*taken);
+    }
+    if let Some(accept) = &profile.accept {
+        totals.text("Accept".len().saturating_add(accept.len()));
+    }
+    if !totals.within(&options.limits) {
+        return Err(refuse("input-limit"));
+    }
     // The context is admitted whole and checked before any member is used.
     let supplied = Supplied::read(
         request.context.as_ref().map(|c| c.value().value()),
@@ -763,11 +775,18 @@ fn prepare_request<T>(
         return Err(refuse("credential-collision"));
     }
     let (base, destination, applied) = destination(&p, profile, &supplied, options)?;
+    // The base URL counts too, and is known before any credential is asked for. Past this
+    // point only context's own values, credentials, add to the totals, and a refusal for
+    // them comes after the answer that supplies them.
+    totals.text(base.len());
+    if !totals.within(&options.limits) {
+        return Err(refuse("input-limit"));
+    }
     input = input.base_url(&base);
     match body {
-        Some((media, Sent::Json(body))) => input = input.media(media).json_exact(&body),
-        Some((media, Sent::Octets(octets))) => input = input.media(media).raw_body(octets),
-        Some((media, Sent::Multipart(fields))) => {
+        Some((media, Sent::Json(body), _)) => input = input.media(media).json_exact(&body),
+        Some((media, Sent::Octets(octets), _)) => input = input.media(media).raw_body(octets),
+        Some((media, Sent::Multipart(fields), _)) => {
             // Each media-branch field's parts, which the builder copies as it admits the
             // fields, and each style-branch field's exact value, which the client serializes
             // into parts without `Content-Type`.
@@ -836,13 +855,15 @@ fn prepare_request<T>(
 
 /// A body's content under the media type chosen, by the content table's first row that
 /// matches, with the `Content-Type` it is sent with: the media `media` names, or the
-/// declarations' own choice, which must be one the client reads.
+/// declarations' own choice, which must be one the client reads. With them, what the client
+/// counts of the media type and the body's values ([`request::Totals`]): a JSON body's
+/// text, each multipart field's name and each value it is given, and nothing of octets.
 fn content<'p>(
     body: &request::Body<'_>,
     profile: &'p analysis::Profile,
     media: Option<&'p str>,
     limits: &dynamic_openapi_client::Limits,
-) -> Result<(&'p str, Sent), Stop> {
+) -> Result<(&'p str, Sent, request::Totals), Stop> {
     let declared = profile
         .body
         .as_ref()
@@ -858,20 +879,40 @@ fn content<'p>(
     let unsendable = || refuse("body-unsendable");
     let content =
         crate::content::content(sent, body.view(), form, limits).ok_or_else(unsendable)?;
+    let mut totals = request::Totals::default();
+    totals.text(sent.len());
     let content = match content {
         Content::Json => {
-            Sent::Json(Value::parse(body.text(), limits.clone()).map_err(|_| unsendable())?)
+            let value = Value::parse(body.text(), limits.clone()).map_err(|_| unsendable())?;
+            totals.value(&value);
+            Sent::Json(value)
         }
         Content::Octets(octets) => Sent::Octets(octets),
-        Content::Multipart(fields) => Sent::Multipart(fields),
+        Content::Multipart(fields) => {
+            for field in &fields {
+                totals.text(field.name.len());
+                match &field.content {
+                    crate::form::FieldContent::Parts { parts, .. } => {
+                        for part in parts {
+                            if let crate::form::Payload::Value(value) = &part.payload {
+                                totals.value(value);
+                            }
+                        }
+                    }
+                    crate::form::FieldContent::Styled(value) => totals.value(value),
+                }
+            }
+            Sent::Multipart(fields)
+        }
     };
-    Ok((sent, content))
+    Ok((sent, content, totals))
 }
 
 /// What every call of a binding meets at step 3, whatever its input: its member map's
 /// constants checked and serialized as a call checks them, a templated path they alone
-/// expand to a concrete Paths key, and a constant body's content. The query names the
-/// constants emit, which a credential cannot share, are returned.
+/// expand to a concrete Paths key, a constant body's content, and the client's totals over
+/// the constants. The query names the constants emit, which a credential cannot share, are
+/// returned.
 fn constant_defects<'d>(
     data: &BindingData<'d>,
     p: &analysis::Prepared,
@@ -883,7 +924,7 @@ fn constant_defects<'d>(
         return Ok(BTreeSet::new());
     };
     let constants = request::mapped(map, None)?;
-    request::constants(&constants, profile, &options.limits, control)?;
+    let mut totals = request::constants(&constants, profile, &options.limits, control)?;
     if data.path.contains('{')
         && request::expanded_path(data.path, &constants, profile, &options.limits)?
             .is_some_and(|path| p.concrete.contains(&path))
@@ -891,7 +932,13 @@ fn constant_defects<'d>(
         return Err(refuse("path-concrete-collision"));
     }
     if let Some(body) = &constants.body {
-        content(body, profile, data.media, &options.limits)?;
+        totals.add(content(body, profile, data.media, &options.limits)?.2);
+    }
+    if let Some(accept) = &profile.accept {
+        totals.text("Accept".len().saturating_add(accept.len()));
+    }
+    if !totals.within(&options.limits) {
+        return Err(refuse("input-limit"));
     }
     Ok(request::emitted(&constants, profile))
 }
