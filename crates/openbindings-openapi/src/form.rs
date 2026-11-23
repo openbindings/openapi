@@ -21,7 +21,8 @@
 //! alphanumerics and `*-._` as themselves, every other octet `%HH`, and a line break in a
 //! text value sent as `%0D%0A`. A `string` member with `contentEncoding` is its own text.
 //! Text under a declared `charset` other than UTF-8 or US-ASCII cannot be sent, and
-//! US-ASCII text holds only ASCII; without a `charset`, text is sent as UTF-8.
+//! US-ASCII text holds only ASCII; without a `charset`, text is sent as UTF-8, in either form
+//! media type and either branch (OA31-074, ruling R3-7).
 //!
 //! In `multipart/form-data`, each media-branch field is a part carrying its media type,
 //! with `filename="blob"` when that media type falls in the content table's last row; the
@@ -30,9 +31,8 @@
 //! `Content-Type` and no percent-encoding: the adapter checks and charges the pairs, and the
 //! client serializes the member's value into them. A part name that is not ASCII, or holds
 //! `"`, `\`, or a control character, and a `string` member with `contentEncoding`, cannot be
-//! sent; neither can text in a charset other than UTF-8 or US-ASCII, nor a non-ASCII text
-//! part without `charset=utf-8`, a style-branch part's included, since it can carry none. A
-//! required Encoding header other than `Content-Type` makes the request body unusable.
+//! sent. A required Encoding header other than `Content-Type` makes the request body
+//! unusable.
 //!
 //! A `contentType` that is not a media type, or holds CR or LF, makes the request body
 //! unusable. Not implemented here, and refused before sending: a property, `items` or Media
@@ -254,7 +254,7 @@ pub(crate) fn urlencoded(body: JsonRef<'_>, form: Form<'_>, limits: &Limits) -> 
                         out.budget.remaining(),
                         true,
                     )?;
-                    if !urlencoded_text(&piece) {
+                    if !text_sendable(&piece) {
                         return None;
                     }
                     out.field()?;
@@ -300,7 +300,7 @@ pub(crate) fn multipart(body: JsonRef<'_>, form: Form<'_>, limits: &Limits) -> O
                 budget.remaining(),
                 false,
             )?;
-            if !piece.binary && !text_part(&piece.media, &piece.octets)? {
+            if !text_sendable(&piece) {
                 return None;
             }
             budget.part()?;
@@ -330,11 +330,11 @@ fn part_name(name: &str) -> bool {
 
 /// A style-branch `multipart/form-data` member's value as compact JSON text for the client
 /// to serialize, after checking and charging each part its pairs make: its name, `name[key]`
-/// for a `deepObject` member, can be sent; its content, read as `text/plain` since the part
-/// carries no `Content-Type` (RFC 7578 section 4.4), is ASCII, as OA31-074 asks of text
-/// without `charset=utf-8`; and each part counts against `form_parts`, its content against
-/// `body_bytes` and its name against `form_metadata_bytes`. `Some(None)` when the member
-/// emits no pair; `None` when it cannot be sent here.
+/// for a `deepObject` member, can be sent; and each part counts against `form_parts`, its
+/// content against `body_bytes` and its name against `form_metadata_bytes`. Its content is
+/// the value's UTF-8 octets, which a part without `Content-Type` carries in the form's
+/// charset (OA31-077, RFC 7578 sections 4.4 and 5.1.2). `Some(None)` when the member emits
+/// no pair; `None` when it cannot be sent here.
 fn styled_parts(
     name: &str,
     value: JsonRef<'_>,
@@ -351,9 +351,6 @@ fn styled_parts(
         let delimiters = pair.pieces.len().saturating_sub(1);
         let mut octets = delimiters;
         for (piece, _) in &pair.pieces {
-            if !piece.is_ascii() {
-                return None;
-            }
             octets = octets.saturating_add(piece.len());
         }
         let brackets = if pair.key.is_some() { 2 } else { 0 };
@@ -398,11 +395,14 @@ fn items(value: JsonRef<'_>, kind: Kind) -> impl Iterator<Item = (JsonRef<'_>, K
         .map(move |v| (v, kind))
 }
 
-/// Whether text in `application/x-www-form-urlencoded` content can be sent under its media
-/// type: a declared `charset` other than UTF-8 or US-ASCII cannot be, and US-ASCII text
-/// holds only ASCII (OA31-074). Without a `charset`, text is sent as UTF-8, as the URL
-/// Standard's serializer encodes it.
-fn urlencoded_text(piece: &Piece) -> bool {
+/// Whether a media-branch field or part can be sent under its media type when that type
+/// falls in the content table's text row: a declared `charset` other than UTF-8 or US-ASCII
+/// cannot be, and US-ASCII text holds only ASCII (OA31-074). Without a `charset`, a form
+/// member's text is sent as UTF-8 (ruling R3-7): the URL Standard's serializer encodes UTF-8,
+/// and RFC 7578 gives a part the form's charset, UTF-8 when nothing names one, in place of
+/// RFC 2046's US-ASCII. A media type in another row can be sent; one that does not parse
+/// cannot.
+fn text_sendable(piece: &Piece) -> bool {
     if piece.binary {
         return true;
     }
@@ -417,21 +417,6 @@ fn urlencoded_text(piece: &Piece) -> bool {
         Some("us-ascii") => piece.octets.is_ascii(),
         Some(_) => false,
     }
-}
-
-/// Whether a part's octets can be sent under its media type when that type falls in the
-/// text row: in a `charset` of UTF-8 or US-ASCII, and non-ASCII only under `charset=utf-8`.
-/// `Some(true)` for a media type in another row, `None` when the type does not parse.
-fn text_part(media: &str, octets: &[u8]) -> Option<bool> {
-    let media = Media::parse(media)?;
-    if media.row() != crate::media::Row::Text {
-        return Some(true);
-    }
-    Some(match media.parameter("charset") {
-        Some("utf-8") => true,
-        Some("us-ascii") | None => octets.is_ascii(),
-        Some(_) => false,
-    })
 }
 
 /// The members of a form body in ascending order of their names' UTF-16 code units, each

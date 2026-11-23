@@ -117,7 +117,8 @@ impl Metadata {
 pub(crate) enum Representation {
     Json,
     /// `text/plain`; `utf8` when it carries `charset=utf-8`, without which a non-ASCII
-    /// string cannot be sent.
+    /// string cannot be sent in a header or cookie. In a path or query, text with no
+    /// `charset` is sent as UTF-8 (ruling R3-7).
     Text {
         utf8: bool,
     },

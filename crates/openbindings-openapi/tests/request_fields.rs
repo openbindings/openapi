@@ -484,12 +484,23 @@ async fn a_content_parameter_is_its_representation_placed_by_location() {
         .await
         .unwrap();
         assert_eq!(wire.target, format!("{ORIGIN}/content/%22x%22?q=100"));
+        // Text with no `charset` is sent as UTF-8 in a query, which carries its octets
+        // percent-encoded (OA31-074, ruling R3-7).
+        let wire = send(
+            &src,
+            "/content/{p}",
+            "get",
+            &call(json!({"query": {"q": "é"}})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(wire.target, format!("{ORIGIN}/content/%22x%22?q=%C3%A9"));
         // Cannot be sent: an object under text, a non-ASCII string under text without
-        // `charset=utf-8`, a header value that is not visible US-ASCII, a cookie value that
-        // is not cookie-octets, a form media type, and a path representation that is empty.
+        // `charset=utf-8` in a header, a header value that is not visible US-ASCII, a cookie
+        // value that is not cookie-octets, a form media type, and a path representation that
+        // is empty.
         for input in [
             json!({"query": {"q": {"a": 1}}}),
-            json!({"query": {"q": "é"}}),
             json!({"header": {"x-text": "é"}}),
             json!({"header": {"x-text": " a"}}),
             json!({"cookie": {"c": "a b"}}),

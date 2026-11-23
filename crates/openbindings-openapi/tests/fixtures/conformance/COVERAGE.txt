@@ -29,9 +29,6 @@ Q254 profile document-retrieval-unimplemented
 Q263 profile call -- a form property schema reached through $ref is not read by this implementation
 Q270 profile security-unimplemented
 Q275 profile adaptation-unimplemented
-Q289 profile call -- a non-ASCII multipart text part with no charset is refused until R3-7 is applied
-Q290 profile call -- a non-ASCII style-branch multipart part is refused until R3-7 is applied
-Q292 profile call -- a non-ASCII content query parameter with no charset is refused until R3-7 is applied
 S027 profile adaptation-unimplemented
 S028 profile adaptation-unimplemented
 S029 profile adaptation-unimplemented

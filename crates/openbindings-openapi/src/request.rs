@@ -815,11 +815,13 @@ fn represented(
 
 /// A `content` parameter's representation, and whether it is JSON text. `None` when it
 /// cannot be sent: an array or object under text, a non-ASCII string under text without
-/// `charset=utf-8`, a path representation that is empty, `.` or `..`, a header
-/// representation that is not a field value a header parameter can carry, or a cookie
-/// representation that is not cookie-octets. In a query, a line break in text is first made
-/// CR LF, as a media-branch form value's is (OA31-081). The representation is charged
-/// against `budget`, and JSON text is never written past it nor past the client's depth.
+/// `charset=utf-8` in a header or cookie (OA31-074; in a path or query, text with no
+/// `charset` is sent as UTF-8, which the URL carries percent-encoded, ruling R3-7), a path
+/// representation that is empty, `.` or `..`, a header representation that is not a field
+/// value a header parameter can carry, or a cookie representation that is not
+/// cookie-octets. In a query, a line break in text is first made CR LF, as a media-branch
+/// form value's is (OA31-081). The representation is charged against `budget`, and JSON text
+/// is never written past it nor past the client's depth.
 fn representation<'v>(
     value: JsonRef<'v>,
     content: Representation,
@@ -835,7 +837,7 @@ fn representation<'v>(
         }
         Representation::Text { utf8 } => {
             let text = text(value, chars)?;
-            if !utf8 && !text.is_ascii() {
+            if !utf8 && !text.is_ascii() && matches!(location, "header" | "cookie") {
                 return None;
             }
             let text = if location == "query" && text.contains(['\r', '\n']) {

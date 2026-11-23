@@ -604,13 +604,33 @@ async fn multipart_bodies_are_parts_in_name_order_framed_by_the_client() {
         ]
         .concat();
         assert_eq!(wire.body.as_deref(), Some(expected.as_str()), "{version}");
-        // Cannot be sent: a string member with `contentEncoding`, a part name holding `"` or
-        // a non-ASCII character, and a non-ASCII text part without `charset=utf-8`.
+        // A text part with no `charset` is sent as UTF-8 (OA31-074, ruling R3-7): RFC 7578
+        // gives a part the form's charset, UTF-8 when nothing names one.
+        let wire = send(&src, "/upload", "post", None, r#"{"body":{"n":"é"}}"#)
+            .await
+            .unwrap();
+        let boundary = wire
+            .header("content-type")
+            .unwrap()
+            .strip_prefix("multipart/form-data; boundary=")
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            wire.body.as_deref(),
+            Some(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"n\"\r\nContent-Type: text/plain\r\n\r\né\r\n--{boundary}--\r\n"
+                )
+                .as_str()
+            ),
+            "{version}"
+        );
+        // Cannot be sent: a string member with `contentEncoding`, and a part name holding `"`
+        // or a non-ASCII character.
         for input in [
             r#"{"body":{"coded":"AA=="}}"#,
             r#"{"body":{"a\"b":"x"}}"#,
             r#"{"body":{"é":"x"}}"#,
-            r#"{"body":{"n":"é"}}"#,
         ] {
             assert_eq!(
                 send(&src, "/upload", "post", None, input)
@@ -709,13 +729,30 @@ async fn a_style_branch_multipart_member_is_its_pairs_as_parts_without_content_t
     ]
     .concat();
     assert_eq!(wire.body.as_deref(), Some(expected.as_str()));
+    // A part without `Content-Type` carries the form's charset (RFC 7578 sections 4.4 and
+    // 5.1.2), so non-ASCII text is sent as its UTF-8 octets (OA31-077, ruling R3-7).
+    let wire = send(&src, "/styled", "post", None, r#"{"body":{"v":"é"}}"#)
+        .await
+        .unwrap();
+    let boundary = wire
+        .header("content-type")
+        .unwrap()
+        .strip_prefix("multipart/form-data; boundary=")
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        wire.body.as_deref(),
+        Some(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"v\"\r\n\r\né\r\n--{boundary}--\r\n"
+            )
+            .as_str()
+        )
+    );
     // Data holding its style's delimiter cannot be sent, as in a query: a space under
     // `spaceDelimited`, `|` under `pipeDelimited`, and `[` or `]` in a `deepObject` member
-    // name; nor can an item that is not a scalar. A part without `Content-Type` is read as
-    // `text/plain` (RFC 7578 section 4.4), so, as for a media-branch text part, non-ASCII
-    // text is not sent without `charset=utf-8`, which such a part cannot carry.
+    // name; nor can an item that is not a scalar.
     for input in [
-        r#"{"body":{"v":"é"}}"#,
         r#"{"body":{"s":["x y"]}}"#,
         r#"{"body":{"p":["x|y"]}}"#,
         r#"{"body":{"d":{"a]":"x"}}}"#,

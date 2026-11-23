@@ -156,14 +156,14 @@ native hosts retain `Send` when their futures and captured state are `Send`.
 
 This section states what the two kinds mean as this implementation applies them. Their
 meaning is the third revision of the candidate `openbindings.openapi-3.1@1` text, at
-specification commit `f2c9671`, which carries rulings R3-1, R3-2 and R3-4 to R3-6. Where the
+specification commit `5398dce`, which carries rulings R3-1, R3-2 and R3-4 to R3-8. Where the
 kinds allow something this implementation does not handle yet, it refuses before any
 request, and each part below says what it refuses for now; the kinds allow any refusal
 before the first request. Some rules need client changes to apply in full; see
 [what waits on the client](#what-waits-on-the-client).
 
 The candidate's conformance corpus runs as a test, `tests/conformance.rs`, through the
-SDK's binding invoker with a scripted transport. Of its 385 vectors, 318 pass and 67 are
+SDK's binding invoker with a scripted transport. Of its 390 vectors, 323 pass and 67 are
 refused before any request where the kinds send one or reach another outcome; none fails.
 The 3.0 kind's delta corpus runs beside it: of its 47 vectors, 27 pass and 20 are refused,
 and none fails. Every vector that does not pass is listed with its reason in
@@ -363,8 +363,10 @@ What the request carries:
   `name=` in the query.
 - A parameter with `content` is its value represented under its one media type: JSON as
   compact JSON text, its members sorted and its numbers canonical; `text/plain` as a
-  string's characters or a number's or boolean's text, a non-ASCII string only under
-  `charset=utf-8`. The representation is percent-encoded once in a path, where it cannot
+  string's characters or a number's or boolean's text. Text with no `charset` is sent as
+  UTF-8 in a path or query, which carries its octets percent-encoded, and a non-ASCII
+  string needs `charset=utf-8` in a header or cookie (ruling R3-7). The representation is
+  percent-encoded once in a path, where it cannot
   be empty, `.` or `..`; takes the URL Standard's form serializer in a query, its name
   with it as one pair (a space `+`, `*` as written, `~` `%7E`, a line break `%0D%0A`;
   ruling R3-6); and goes as it is in a header, which
@@ -568,9 +570,10 @@ by the value's JSON type), with JSON compact and its members sorted; its name an
 take the URL Standard's `application/x-www-form-urlencoded` serializer: a space `+`, ASCII
 alphanumerics and `*-._` as themselves, every other octet `%HH`, and a line break in text
 `%0D%0A` (ruling R3-5). An array member is one field per item under its media type,
-whatever that is, and null contributes nothing. Text under an explicit `charset` holds
-only what that charset can: US-ASCII text only ASCII, and any charset other than UTF-8 or
-US-ASCII cannot be sent. The client's own form writer spells these the same way, but it refuses a
+whatever that is, and null contributes nothing. A member's text with no `charset` is sent
+as UTF-8, in this form and in multipart, in either branch (ruling R3-7). Text under an
+explicit `charset` holds only what that charset can: US-ASCII text only ASCII, and any
+charset other than UTF-8 or US-ASCII cannot be sent. The client's own form writer spells these the same way, but it refuses a
 `contentEncoding` member and a Base64 octet member, which the kinds send, and leaves a
 line break as written, so the adapter writes these octets itself, within the client's
 limits as it goes ([limits](#embedding)). Refused for now: a property or `items` schema
@@ -590,8 +593,9 @@ percent-encoding: an exploded `["1","2"]` is two parts `1` and `2`, and a non-ex
 one part `1,2`. The adapter checks and charges the pairs, and gives the client the
 member's value to serialize. A part name that is not ASCII or holds `"`, `\` or a control
 character, a `string` member with `contentEncoding`, text in a charset other than UTF-8 or
-US-ASCII, and a non-ASCII text part without `charset=utf-8`, a style-branch part's
-included since it carries no charset, cannot be sent. A property `type` that includes
+US-ASCII, and non-ASCII text under `charset=us-ascii` cannot be sent; text with no
+`charset`, a style-branch part's included, is sent as its UTF-8 octets, which RFC 7578
+reads in the form's charset. A property `type` that includes
 `"null"` chooses by its other type. A required Encoding header other than `Content-Type`
 makes the request body unusable, and so, in either form, does a `contentType` that is not
 a media type, even for a member not sent. Refused for now: an Encoding header reached
