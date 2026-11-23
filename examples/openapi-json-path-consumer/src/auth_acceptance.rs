@@ -354,32 +354,40 @@ pub async fn suite(v30: bool) {
         assert_eq!(seen.calls.get(), 0);
     }
 
-    // A non-empty API-key requirement array is unsupported, and a member the kinds do not
-    // define supplies no credential.
+    // Role names in an API-key requirement never change the request in OpenAPI 3.1, so the
+    // target is offered and sends its key; OpenAPI 3.0 allows such a list only for OAuth and
+    // OpenID Connect, so there it leaves the target unsupported.
     let mut d: Value = crate::wire_json::from_str(text).unwrap();
     d["paths"]["/items/new"]["post"]["security"] = json!([{"PartnerKey":["writer"]}]);
     let (requirement_saved, requirement_report) = authored(&source(kind, &d.to_string())).await;
-    assert!(omitted(&requirement_report).contains(&(
+    let unsupported = omitted(&requirement_report).contains(&(
         "/paths/~1items~1new/post".to_owned(),
-        "implementation-unsupported".to_owned()
-    )));
-    assert!(offered(&conformant(&requirement_saved), "/items/new", "post").is_none());
-    reset(&seen);
+        "implementation-unsupported".to_owned(),
+    ));
+    assert_eq!(unsupported, v30);
     assert_eq!(
-        binding_call(
-            &provider,
-            &source(kind, &d.to_string()),
-            "/items/new",
-            "post",
-            Some(&value(context(&["PartnerKey"]))),
-            &[r#"{"body":null}"#]
-        )
-        .await
-        .unwrap_err()
-        .code(),
-        "ERR_REFUSED"
+        offered(&conformant(&requirement_saved), "/items/new", "post").is_none(),
+        v30
     );
-    assert_eq!(seen.calls.get(), 0);
+    reset(&seen);
+    let result = binding_call(
+        &provider,
+        &source(kind, &d.to_string()),
+        "/items/new",
+        "post",
+        Some(&value(context(&["PartnerKey"]))),
+        &[r#"{"body":null}"#],
+    )
+    .await;
+    if v30 {
+        assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+        assert_eq!(seen.calls.get(), 0);
+    } else {
+        assert_eq!(result.unwrap(), [OUTPUT]);
+        assert_eq!(seen.calls.get(), 1);
+        header(&seen, "x-partner-key", "fixture-key-A");
+    }
+    // A member the kinds do not define supplies no credential.
     for (alias, supplied) in [
         ("apiKey", json!("fixture-conflicting-key")),
         ("apiKeys", json!({"PartnerKey":"fixture-conflicting-key"})),

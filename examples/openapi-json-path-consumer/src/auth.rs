@@ -311,18 +311,79 @@ pub async fn suite(v30: bool) {
         }
     }
     let variants: Value = crate::wire_json::from_str(variants).unwrap();
+    // Role names (OpenAPI 3.1 only; 3.0 allows them for OAuth and OpenID Connect alone),
+    // cookie API keys and oauth2 and openIdConnect tokens are sent; a query API key is
+    // offered and refused when elected, since the client's redirect step would re-add it
+    // where the kinds add nothing.
+    for (n, names, field, sent) in [
+        (
+            "roles",
+            ["ServiceToken"],
+            "authorization",
+            Some("Bearer fixture-bearer-A"),
+        ),
+        ("cookie", ["Other"], "cookie", Some("key=fixture-key-A")),
+        (
+            "oauth",
+            ["Other"],
+            "authorization",
+            Some("Bearer fixture-key-A"),
+        ),
+        (
+            "oidc",
+            ["Other"],
+            "authorization",
+            Some("Bearer fixture-key-A"),
+        ),
+        ("query", ["Other"], "authorization", None),
+    ] {
+        if n == "roles" && v30 {
+            continue;
+        }
+        let s = source(kind, &variants[n].to_string());
+        let seen = Rc::new(Seen::default());
+        let p = OpenApi::default().with_transport(host(seen.clone(), 200, OUTPUT));
+        let result = binding_call(
+            p,
+            &s,
+            "/items",
+            "get",
+            Some(&value(context(&names))),
+            &["{}"],
+        )
+        .await;
+        match sent {
+            Some(sent) => {
+                assert_eq!(result.unwrap(), [OUTPUT], "{n}");
+                let wires = seen.wires.borrow();
+                let headers = wires[0]["headers"].as_array().unwrap();
+                assert!(headers.iter().any(|h| h[0] == field && h[1] == sent), "{n}");
+            }
+            None => {
+                assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{n}");
+                assert_eq!(seen.calls.get(), 0);
+            }
+        }
+        let (result, _) = pull(&OpenApi::default(), s.alone("api"), "api").await;
+        assert!(
+            !omitted(&result).contains(&(
+                "/paths/~1items/get".to_owned(),
+                "implementation-unsupported".to_owned()
+            )),
+            "{n}"
+        );
+    }
+    let roles_in_30 = v30.then_some("roles");
     for n in [
         "mixed-unsupported",
-        "roles",
-        "query",
-        "cookie",
-        "oauth",
-        "oidc",
         "unknown",
         "mtls",
         "collision",
         "key-collision",
-    ] {
+    ]
+    .into_iter()
+    .chain(roles_in_30)
+    {
         let s = source(kind, &variants[n].to_string());
         let seen = Rc::new(Seen::default());
         let p = OpenApi::default().with_transport(host(seen.clone(), 200, OUTPUT));

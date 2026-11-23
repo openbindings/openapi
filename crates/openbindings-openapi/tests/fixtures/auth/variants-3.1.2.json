@@ -184,7 +184,7 @@
           },
           "security": [
             {
-              "LegacyBasic": []
+              "LegacyDigest": []
             }
           ]
         }
@@ -202,9 +202,9 @@
           "in": "header",
           "name": "X-Partner-Key"
         },
-        "LegacyBasic": {
+        "LegacyDigest": {
           "type": "http",
-          "scheme": "basic"
+          "scheme": "digest"
         },
         "SecondKey": {
           "type": "apiKey",
@@ -403,7 +403,7 @@
           },
           "security": [
             {
-              "LegacyBasic": []
+              "LegacyDigest": []
             }
           ]
         }
@@ -421,9 +421,9 @@
           "in": "header",
           "name": "X-Partner-Key"
         },
-        "LegacyBasic": {
+        "LegacyDigest": {
           "type": "http",
-          "scheme": "basic"
+          "scheme": "digest"
         }
       }
     },
@@ -616,7 +616,7 @@
           },
           "security": [
             {
-              "LegacyBasic": []
+              "LegacyDigest": []
             }
           ]
         }
@@ -634,9 +634,9 @@
           "in": "header",
           "name": "X-Partner-Key"
         },
-        "LegacyBasic": {
+        "LegacyDigest": {
           "type": "http",
-          "scheme": "basic"
+          "scheme": "digest"
         }
       }
     },
@@ -824,7 +824,7 @@
           },
           "security": [
             {
-              "LegacyBasic": []
+              "LegacyDigest": []
             }
           ]
         }
@@ -842,9 +842,9 @@
           "in": "header",
           "name": "X-Partner-Key"
         },
-        "LegacyBasic": {
+        "LegacyDigest": {
           "type": "http",
-          "scheme": "basic"
+          "scheme": "digest"
         }
       }
     },
@@ -886,7 +886,7 @@
               "ServiceToken": []
             },
             {
-              "LegacyBasic": []
+              "LegacyDigest": []
             }
           ]
         }
@@ -1037,7 +1037,7 @@
           },
           "security": [
             {
-              "LegacyBasic": []
+              "LegacyDigest": []
             }
           ]
         }
@@ -1055,9 +1055,9 @@
           "in": "header",
           "name": "X-Partner-Key"
         },
-        "LegacyBasic": {
+        "LegacyDigest": {
           "type": "http",
-          "scheme": "basic"
+          "scheme": "digest"
         }
       }
     },
@@ -1249,7 +1249,7 @@
           },
           "security": [
             {
-              "LegacyBasic": []
+              "LegacyDigest": []
             }
           ]
         }
@@ -1267,9 +1267,9 @@
           "in": "header",
           "name": "X-Partner-Key"
         },
-        "LegacyBasic": {
+        "LegacyDigest": {
           "type": "http",
-          "scheme": "basic"
+          "scheme": "digest"
         }
       }
     },
@@ -1459,7 +1459,7 @@
           },
           "security": [
             {
-              "LegacyBasic": []
+              "LegacyDigest": []
             }
           ]
         }
@@ -1477,9 +1477,9 @@
           "in": "header",
           "name": "X-Partner-Key"
         },
-        "LegacyBasic": {
+        "LegacyDigest": {
           "type": "http",
-          "scheme": "basic"
+          "scheme": "digest"
         },
         "Other": {
           "type": "apiKey",
@@ -1674,7 +1674,7 @@
           },
           "security": [
             {
-              "LegacyBasic": []
+              "LegacyDigest": []
             }
           ]
         }
@@ -1692,9 +1692,9 @@
           "in": "header",
           "name": "X-Partner-Key"
         },
-        "LegacyBasic": {
+        "LegacyDigest": {
           "type": "http",
-          "scheme": "basic"
+          "scheme": "digest"
         },
         "Other": {
           "type": "apiKey",
@@ -1889,7 +1889,7 @@
           },
           "security": [
             {
-              "LegacyBasic": []
+              "LegacyDigest": []
             }
           ]
         }
@@ -1907,9 +1907,9 @@
           "in": "header",
           "name": "X-Partner-Key"
         },
-        "LegacyBasic": {
+        "LegacyDigest": {
           "type": "http",
-          "scheme": "basic"
+          "scheme": "digest"
         },
         "Other": {
           "type": "oauth2",
@@ -2108,7 +2108,7 @@
           },
           "security": [
             {
-              "LegacyBasic": []
+              "LegacyDigest": []
             }
           ]
         }
@@ -2126,9 +2126,9 @@
           "in": "header",
           "name": "X-Partner-Key"
         },
-        "LegacyBasic": {
+        "LegacyDigest": {
           "type": "http",
-          "scheme": "basic"
+          "scheme": "digest"
         },
         "Other": {
           "type": "openIdConnect",
@@ -2322,7 +2322,7 @@
           },
           "security": [
             {
-              "LegacyBasic": []
+              "LegacyDigest": []
             }
           ]
         }
@@ -2340,9 +2340,9 @@
           "in": "header",
           "name": "X-Partner-Key"
         },
-        "LegacyBasic": {
+        "LegacyDigest": {
           "type": "http",
-          "scheme": "basic"
+          "scheme": "digest"
         },
         "Other": {
           "type": "future"
@@ -2535,7 +2535,7 @@
           },
           "security": [
             {
-              "LegacyBasic": []
+              "LegacyDigest": []
             }
           ]
         }
@@ -2553,9 +2553,9 @@
           "in": "header",
           "name": "X-Partner-Key"
         },
-        "LegacyBasic": {
+        "LegacyDigest": {
           "type": "http",
-          "scheme": "basic"
+          "scheme": "digest"
         },
         "Other": {
           "type": "mutualTLS"
@@ -2749,7 +2749,7 @@
           },
           "security": [
             {
-              "LegacyBasic": []
+              "LegacyDigest": []
             }
           ]
         }
@@ -2767,9 +2767,9 @@
           "in": "header",
           "name": "X-Partner-Key"
         },
-        "LegacyBasic": {
+        "LegacyDigest": {
           "type": "http",
-          "scheme": "basic"
+          "scheme": "digest"
         },
         "Other": {
           "type": "apiKey",
@@ -2965,7 +2965,7 @@
           },
           "security": [
             {
-              "LegacyBasic": []
+              "LegacyDigest": []
             }
           ]
         }
@@ -2983,9 +2983,9 @@
           "in": "header",
           "name": "X-Partner-Key"
         },
-        "LegacyBasic": {
+        "LegacyDigest": {
           "type": "http",
-          "scheme": "basic"
+          "scheme": "digest"
         },
         "Other": {
           "type": "apiKey",
@@ -3183,7 +3183,7 @@
           },
           "security": [
             {
-              "LegacyBasic": []
+              "LegacyDigest": []
             }
           ]
         }
@@ -3201,9 +3201,9 @@
           "in": "header",
           "name": "X-Partner-Key"
         },
-        "LegacyBasic": {
+        "LegacyDigest": {
           "type": "http",
-          "scheme": "basic"
+          "scheme": "digest"
         }
       }
     },
@@ -3404,7 +3404,7 @@
           },
           "security": [
             {
-              "LegacyBasic": []
+              "LegacyDigest": []
             }
           ]
         }
@@ -3422,9 +3422,9 @@
           "in": "header",
           "name": "X-Partner-Key"
         },
-        "LegacyBasic": {
+        "LegacyDigest": {
           "type": "http",
-          "scheme": "basic"
+          "scheme": "digest"
         },
         "Key0": {
           "type": "apiKey",
@@ -3656,7 +3656,7 @@
           },
           "security": [
             {
-              "LegacyBasic": []
+              "LegacyDigest": []
             }
           ]
         }
@@ -3672,9 +3672,9 @@
           "in": "header",
           "name": "X-Partner-Key"
         },
-        "LegacyBasic": {
+        "LegacyDigest": {
           "type": "http",
-          "scheme": "basic"
+          "scheme": "digest"
         }
       }
     },

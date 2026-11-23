@@ -177,7 +177,7 @@
         },
         "security": [
           {
-            "LegacyBasic": []
+            "LegacyDigest": []
           }
         ]
       }
@@ -195,9 +195,9 @@
         "in": "header",
         "name": "X-Partner-Key"
       },
-      "LegacyBasic": {
+      "LegacyDigest": {
         "type": "http",
-        "scheme": "basic"
+        "scheme": "digest"
       }
     }
   },
