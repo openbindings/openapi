@@ -36,9 +36,10 @@
 //! `Content-Type` and no percent-encoding: the adapter checks and charges the pairs, and the
 //! client serializes the member's value into them. A part name that is not ASCII, or holds
 //! `"`, `\`, or a control character, and a part whose schema, the member's property schema
-//! or an array member's `items`, declares `contentEncoding` whatever its `type`, in either
-//! branch (OA31-084, rulings R3-10 and R3-11), cannot be sent. A required Encoding header
-//! other than `Content-Type` makes the request body unusable.
+//! or, for a member whose value is an array, its `items`, declares `contentEncoding`
+//! whatever their `type`, in either branch (OA31-084, rulings R3-10 to R3-12), cannot be
+//! sent. A required Encoding header other than `Content-Type` makes the request body
+//! unusable.
 //!
 //! A `contentType` that is not a media type, or holds CR or LF, makes the request body
 //! unusable. Not implemented here, and refused before sending: a property, `items` or Media
@@ -52,8 +53,8 @@
 //! media type is keyed on its Schema Object's one `type` name and `format` (`binary` is
 //! octets), a schema without `type` following the value; a `string` with `format: byte` is
 //! sent as its own text in form-urlencoded content, whatever its `contentType`, and a
-//! multipart part whose schema declares `format: byte` cannot be sent (OA30-019); and `contentEncoding`, `jsonSchemaDialect` and `$schema` carry no
-//! meaning.
+//! multipart part whose schema declares `format: byte` cannot be sent (OA30-019, ruling
+//! R3-12); and `contentEncoding`, `jsonSchemaDialect` and `$schema` carry no meaning.
 use crate::media::{Form, Media};
 use dynamic_openapi_client::{
     Limits,
@@ -635,11 +636,12 @@ fn referenced(schema: &Value, openapi30: bool) -> bool {
 }
 
 /// How one member is written, from its property schema and Encoding Object, `array` when
-/// its value is an array, or `None` when it cannot be sent here whatever its value: a
+/// its value is an array, or `None` when it cannot be sent here with such a value: a
 /// property or `items` schema reached through a reference ([`referenced`]), which this
 /// implementation does not read, in multipart in either branch; a `contentType` that is a list, a range or a form;
-/// in multipart a part whose schema declares a content coding ([`coded`]), in either branch
-/// (ruling R3-11); and in multipart a media-branch member the
+/// in multipart a part whose schema declares a content coding ([`coded`]), the property
+/// schema's or, for an array value, its `items`, in either branch (rulings R3-11 and
+/// R3-12); and in multipart a media-branch member the
 /// client refuses whatever its value: one for which `selected`, the schema the client
 /// selects ([`selected`]), is `None`, one whose schema for each part ([`client_schema`]) it
 /// cannot read or declares a content coding, and one under OAS's default whose part schema's
@@ -655,12 +657,11 @@ fn member(
         multipart,
         openapi30,
     } = rules;
-    // The schema of each part an array member makes.
-    let array_items = property
-        .filter(|_| rules.property_type(property) == Some("array"))
-        .and_then(|p| p.get("items"));
+    // The schema of each part an array member makes: a member whose value is an array,
+    // whatever its property schema's `type` (ruling R3-12).
+    let array_items = property.filter(|_| array).and_then(|p| p.get("items"));
     // A multipart part whose schema declares a content coding, the member's property schema
-    // or an array member's `items` whatever `type` it declares, would need a
+    // or an array member's `items` whatever `type` they declare, would need a
     // `Content-Transfer-Encoding`, which RFC 7578 deprecates (OA31-084, OA30-019, ruling
     // R3-10), in either branch (ruling R3-11).
     let coded_part =
@@ -884,7 +885,8 @@ pub(crate) enum Projected {
 /// How a pull projects each member a form body's schema declares, by name, or `None` when
 /// the body is not one a pull offers. In form-urlencoded content that is a body no value can
 /// be sent under ([`plan`] refuses every one), and each declared member is projected by how
-/// [`member`] writes it, an array-typed one taking an array. In `multipart/form-data` every
+/// [`member`] writes it, an array-typed one taking an array and another a value that is not,
+/// which it can carry even where an array value would refuse (ruling R3-12). In `multipart/form-data` every
 /// declared member must also be one a part can carry, its media type one the client
 /// chooses: so every member must plan, a style-branch member must name a combination OAS
 /// defines under a part name that can be sent, and a media-branch member's name must be one

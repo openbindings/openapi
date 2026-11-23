@@ -1436,3 +1436,123 @@ async fn a_deep_object_pair_name_never_shares_a_usable_api_keys_name() {
         assert_eq!(offered, [vec!["Token".to_owned()]], "{context}");
     }
 }
+
+/// Whether a pull offers the one target of `document` with its request body.
+async fn offered_with_body(document: &Value) -> bool {
+    let data = sdk::source_data(document, None);
+    let result = sdk::pulled(&OpenApi::default(), kind_of(document), &data).await;
+    let json = sdk::result_json(&result);
+    sdk::omissions(&result).is_empty()
+        && json["additions"]["operations"]
+            .as_object()
+            .and_then(|o| o.values().next())
+            .is_some_and(|operation| operation["input"]["properties"].get("body").is_some())
+}
+
+#[tokio::test]
+async fn an_array_value_reads_its_items_coding_whatever_the_property_type() {
+    // Ruling R3-12: OA31-084's and OA30-019's array member is a member whose value is an
+    // array, whatever its property schema's `type`, so its `items` is the schema of each
+    // part it makes, in either branch. An array value whose `items` declares
+    // `contentEncoding` (3.1) or `format: byte` (3.0) is refused before any challenge, and a
+    // value that is not an array is sent under its property schema alone. A pull still
+    // offers a body whose property is not typed `array`, since such a member can be sent.
+    let coded31 = json!({"type": "string", "contentEncoding": "base64"});
+    let coded30 = json!({"type": "string", "format": "byte"});
+    for (version, property, encoding, challenged) in [
+        // Q296's shape: the style branch, a property with no `type`.
+        (
+            "3.1.2",
+            json!({"items": coded31}),
+            Some(json!({"style": "form", "explode": true})),
+            r#"{"body":{"v":"AAE="}}"#,
+        ),
+        // A `type` that names no array.
+        (
+            "3.1.2",
+            json!({"type": ["string", "array"], "items": coded31}),
+            Some(json!({"style": "form", "explode": true})),
+            r#"{"body":{"v":"AAE="}}"#,
+        ),
+        // The media branch, which the client mirror already refused.
+        (
+            "3.1.2",
+            json!({"items": coded31}),
+            None,
+            r#"{"body":{"w":"abc"}}"#,
+        ),
+        // Q30-044's shape: 3.0, whose multipart parts take the media branch.
+        (
+            "3.0.4",
+            json!({"items": coded30}),
+            None,
+            r#"{"body":{"w":"abc"}}"#,
+        ),
+    ] {
+        let mut media = json!({"schema": {"type": "object", "properties": {"v": property, "w": {"type": "string"}}}});
+        if let Some(encoding) = &encoding {
+            media["encoding"] = json!({"v": encoding});
+        }
+        for ask in ASKS {
+            let mut target = document(
+                ask,
+                "/upload",
+                "post",
+                json!({
+                    "requestBody": {"required": true, "content": {"multipart/form-data": media}},
+                    "responses": {"204": {"description": "empty"}}
+                }),
+                None,
+            );
+            target["openapi"] = json!(version);
+            check(Case {
+                name: &format!("{ask:?} {version} {media}"),
+                document: target.clone(),
+                binding: json!({"path": "/upload", "method": "post"}),
+                context: None,
+                refused: Some(r#"{"body":{"v":["AAE="]}}"#),
+                challenged: Some(challenged),
+                reason: "body-unsendable",
+                every_input: false,
+            })
+            .await;
+            assert!(offered_with_body(&target).await, "{version} {media}");
+        }
+    }
+    // A property typed `array` whose `items` declares a coding: a value that is not an
+    // array is sent under the property schema, which declares none; a pull still offers no
+    // body, since every value its input schema admits is an array.
+    for ask in ASKS {
+        let target = document(
+            ask,
+            "/upload",
+            "post",
+            json!({
+                "requestBody": {"required": true, "content": {"multipart/form-data": {
+                    "schema": {"type": "object", "properties": {"v": {"type": "array", "items": coded31}}},
+                    "encoding": {"v": {"style": "form", "explode": true}}
+                }}},
+                "responses": {"204": {"description": "empty"}}
+            }),
+            None,
+        );
+        check(Case {
+            name: &format!("{ask:?} typed array"),
+            document: target.clone(),
+            binding: json!({"path": "/upload", "method": "post"}),
+            context: None,
+            refused: Some(r#"{"body":{"v":["AAE="]}}"#),
+            challenged: Some(r#"{"body":{"v":"AAE="}}"#),
+            reason: "body-unsendable",
+            every_input: false,
+        })
+        .await;
+        assert_eq!(
+            omitted(&target).await,
+            [(
+                "/paths/~1upload/post".to_owned(),
+                "openbindings.openapi.form-body-unimplemented".to_owned()
+            )]
+        );
+    }
+}

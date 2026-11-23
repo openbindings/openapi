@@ -645,9 +645,9 @@ member or its member name holding `[` or `]`, cannot be sent, with or without
 `allowReserved`; a percent-encoded triple is data. The adapter checks and charges the
 pairs, and gives the client the member's value to serialize. A part name that is not
 ASCII or holds `"`, `\` or a control
-character, a part whose schema declares `contentEncoding`, the member's property schema or
-an array member's `items` whatever `type` it declares, in either branch (OA31-084, rulings
-R3-10 and R3-11), text in a
+character, a part whose schema declares `contentEncoding`, the member's property schema or,
+for a member whose value is an array, its `items`, whatever `type` they declare, in either
+branch (OA31-084, rulings R3-10 to R3-12), text in a
 charset other than UTF-8 or US-ASCII, and non-ASCII text under `charset=us-ascii` cannot be sent; text with no
 `charset`, a style-branch part's included, is sent as its UTF-8 octets, which RFC 7578
 reads in the form's charset. A property `type` that includes
@@ -684,8 +684,8 @@ Base64 octets, `string`, `number`, `integer` or `boolean` text, an array's items
 `items`, and no schema, no `type` or another `type` following the value, where 3.1 sends a
 schema without `type` as octets. A `string` with `format: byte` is sent as its own text in
 form-urlencoded content, whatever its `contentType`, and a multipart part whose schema,
-the member's property schema or an array member's `items`, declares `format: byte` cannot
-be sent (OA30-019, ruling R3-10), where `contentEncoding` carries no meaning. `jsonSchemaDialect` and `$schema` carry no
+the member's property schema or, for a member whose value is an array, its `items`,
+declares `format: byte` cannot be sent (OA30-019, rulings R3-10 and R3-12), where `contentEncoding` carries no meaning. `jsonSchemaDialect` and `$schema` carry no
 meaning either. The same refusal for now applies to a property or `items` schema behind a
 Reference Object, and a multipart member whose media type its value decides is a part as
 in 3.1.
@@ -1149,9 +1149,9 @@ the adapter cannot refuse it without refusing a redirect the kinds follow.
   type or subtype, which RFC 9110 admits, and its coding fact reads a 3.0 `format` that
   is not a string as an invalid declaration of any part; such parts refuse here before any
   challenge as well. Two refusals here go beyond the client's, which the kinds allow: a
-  multipart member whose array-typed property schema itself declares `contentEncoding`,
-  where OA31-084 names only its `items`, and a 3.0 part schema with a `nullable` that is
-  not a boolean and no `type`.
+  multipart member whose value is an array and whose property schema itself declares
+  `contentEncoding`, where OA31-084 names only its `items`, and a 3.0 part schema with a
+  `nullable` that is not a boolean and no `type`.
 - **A redirect's next target.** The client resolves `Location` as RFC 3986 does and writes
   the result in the normal form of an http URI: scheme and host in lowercase, a default or
   empty port left out, an empty path as `/`, path and query as written. The kinds send its
@@ -1257,11 +1257,14 @@ a range, `*/*` or `application/*` as `application/json` and `text/*` as `text/pl
 form-urlencoded body is offered unless this implementation sends nothing under it, whatever
 its members, such as one whose schema is reached through `$ref`. A `multipart/form-data`
 body is offered only when every member its schema declares can be sent as a part: one in
-a part it cannot carry (one whose schema or `items` declares `contentEncoding` in 3.1,
-in either branch, or `format: byte` in 3.0, a name outside printable ASCII, a style combination OAS does not define) or one the client
+a part it cannot carry (one whose schema, or an array-typed one's `items`, declares
+`contentEncoding` in 3.1, in either branch, or `format: byte` in 3.0, a name outside
+printable ASCII, a style combination OAS does not define) or one the client
 refuses whatever its value ([what waits on the client](#what-waits-on-the-client)), such
 as one whose schema or `items` holds an applicator or is `false`, or a media-branch member
-of a body schema that does, keeps it from being offered. A schema that declares no
+of a body schema that does, keeps it from being offered. A member not typed `array` whose `items` declares a coding
+is offered, since a value that is not an array can be sent; an array value refuses
+(ruling R3-12). A schema that declares no
 `properties` is offered when the client reads a schema for its members. Another `multipart` type, which the kinds exclude, is never written. A
 target whose required request body nothing can choose media for is omitted as
 `request-media-unchosen`, or `request-media-unusable` when a declared key makes the body
