@@ -3,7 +3,7 @@
 `README.md`, `format.json`, `requests.json` and `responses.json` are unchanged copies of
 the delta conformance corpus beside the OpenAPI 3.0 kind candidate,
 `binding-specs/openapi-3.0/conformance/` in the OpenBindings specification repository, at
-commit `f2c967158638aa559e33ffc068882c6815d2ddcd` (branch `feat/openapi-kind`, 2026-11-22,
+commit `5398dceebe3eb220fe1d8f9237022388bb6f7a17` (branch `feat/openapi-kind`, 2026-11-23,
 unchanged since `5cc9f67`), the same commit as the OpenAPI 3.1 corpus in `../conformance/`. The corpus is informative:
 where it and the defining document differ, the document governs. It is a delta: it covers
 the differences the 3.0 kind states and a few ordinary calls, and the 3.1 corpus exercises
