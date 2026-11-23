@@ -26,9 +26,9 @@ pub(crate) struct Supplied<'c> {
 }
 impl<'c> Supplied<'c> {
     /// Read a context admitted whole within `context_bytes`. Every member the kinds read is
-    /// checked here: a `server` of `url` and string `variables` (this implementation
-    /// refuses `baseUrl`), a `security` array of distinct names, and `credentials` objects
-    /// under canonical origins.
+    /// checked here: a `server` of `url` and string `variables`, or `baseUrl` alone, a
+    /// `security` array of distinct names, and `credentials` objects under canonical
+    /// origins, every string decoding.
     pub fn read(
         context: Option<&'c JsonValue>,
         context_bytes: usize,
@@ -86,7 +86,8 @@ impl<'c> Supplied<'c> {
 }
 
 /// A `server` the kinds define: `url`, `variables` or both, or `baseUrl` alone;
-/// `variables` maps distinct names to strings. A `baseUrl` is an absolute `http` or `https`
+/// `variables` maps distinct names to strings. Every string decodes: one holding an unpaired
+/// surrogate refuses, and is never read as absent. A `baseUrl` is an absolute `http` or `https`
 /// URL with no userinfo, query or fragment, whose path the URL Standard's parser reads
 /// unchanged; it is returned serialized, with its JSON text as supplied.
 fn check_server(server: JsonRef<'_>) -> Result<Option<(String, &str)>, InvocationError> {
@@ -99,7 +100,9 @@ fn check_server(server: JsonRef<'_>) -> Result<Option<(String, &str)>, Invocatio
             return Err(refused());
         }
         match name {
-            "url" if member.value.kind() == JsonKind::String => {}
+            // A string that does not decode, holding an unpaired surrogate, is malformed,
+            // never absent.
+            "url" if member.value.as_str().is_some() => {}
             "baseUrl" => {
                 let written = member.value.as_str().ok_or_else(refused)?;
                 let serialized = crate::server::normalized(written).ok_or_else(refused)?;
@@ -109,8 +112,7 @@ fn check_server(server: JsonRef<'_>) -> Result<Option<(String, &str)>, Invocatio
                 let mut variables = BTreeSet::new();
                 for variable in member.value.members().ok_or_else(refused)? {
                     let variable_name = variable.name.as_str().ok_or_else(refused)?;
-                    if variable.value.kind() != JsonKind::String || !variables.insert(variable_name)
-                    {
+                    if variable.value.as_str().is_none() || !variables.insert(variable_name) {
                         return Err(refused());
                     }
                 }

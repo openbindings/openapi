@@ -291,3 +291,62 @@ async fn without_a_context_nothing_is_checked() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_string_holding_an_unpaired_surrogate_refuses_rather_than_counting_as_absent() {
+    // A member the kinds read that holds a string with an unpaired surrogate cannot be sent
+    // (OA31-127), and so cannot a credential in such a string under the destination origin,
+    // for any scheme the effective security names: none is read as absent, so neither the
+    // one server, a variable's default nor another alternative stands in.
+    for (kind, version) in KINDS {
+        let mut document = document(version);
+        document["paths"]["/variable"] = json!({"get": {
+            "servers": [{"url": "https://{region}.example.test", "variables": {"region": {"default": "us"}}}],
+            "responses": {"204": {"description": "empty"}}
+        }});
+        document["paths"]["/either"] = json!({"get": {
+            "servers": [{"url": ONLY}],
+            "security": [{"Token": []}, {"Key": []}, {}],
+            "responses": {"204": {"description": "empty"}}
+        }});
+        document["components"]["securitySchemes"]["Key"] =
+            json!({"type": "apiKey", "in": "header", "name": "X-Key"});
+        let src = source(kind, &document, None);
+        for (path, context) in [
+            ("/one", r#"{"server":{"url":"\uD800"}}"#),
+            (
+                "/variable",
+                r#"{"server":{"variables":{"region":"\uDC00"}}}"#,
+            ),
+            (
+                "/either",
+                r#"{"credentials":{"https://only.example.test":{"Key":"\uD800x"}}}"#,
+            ),
+            (
+                "/either",
+                r#"{"security":[],"credentials":{"https://only.example.test":{"Token":"a\uDBFF"}}}"#,
+            ),
+        ] {
+            let outcome = send(Options::default(), &src, path, "get", "{}", Some(context)).await;
+            assert_eq!(
+                outcome.unwrap_err().code(),
+                "ERR_REFUSED",
+                "{version} {path} {context}"
+            );
+        }
+        // The same members in decodable strings proceed.
+        for (path, context) in [
+            ("/one", format!(r#"{{"server":{{"url":"{ONLY}"}}}}"#)),
+            (
+                "/variable",
+                r#"{"server":{"variables":{"region":"eu"}}}"#.to_owned(),
+            ),
+            ("/either", r#"{"security":[]}"#.to_owned()),
+        ] {
+            let sent = send(Options::default(), &src, path, "get", "{}", Some(&context))
+                .await
+                .unwrap();
+            assert_eq!(sent.len(), 1, "{version} {path}");
+        }
+    }
+}

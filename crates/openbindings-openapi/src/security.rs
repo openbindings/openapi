@@ -16,7 +16,7 @@ use crate::{
     context::{Destination, Supplied},
 };
 use dynamic_openapi_client::{Credential, RequestBuilder};
-use openbindings::{JsonKind, JsonRef, WorkControl};
+use openbindings::{JsonRef, WorkControl};
 use openbindings_invocation::InvocationError;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -63,18 +63,19 @@ impl Family {
         }
     }
     /// Whether a supplied credential is in this family's form: `{username, password}`, two
-    /// strings, for HTTP Basic, and a string otherwise.
+    /// strings, for HTTP Basic, and a string otherwise. A string holding an unpaired
+    /// surrogate does not decode, so it is in no form.
     fn in_form(self, value: JsonRef<'_>) -> bool {
         match self {
             Self::Basic => value.members().is_some_and(|members| {
                 let mut names = BTreeSet::new();
                 members.into_iter().all(|m| {
                     matches!(m.name.as_str(), Some("username" | "password"))
-                        && m.value.kind() == JsonKind::String
+                        && m.value.as_str().is_some()
                         && names.insert(m.name.text())
                 }) && names.len() == 2
             }),
-            _ => value.kind() == JsonKind::String,
+            _ => value.as_str().is_some(),
         }
     }
     /// The client credential for a supplied value in this family's form, released to
