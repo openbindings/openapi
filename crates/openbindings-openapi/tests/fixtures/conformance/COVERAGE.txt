@@ -27,8 +27,6 @@ Q098 profile document-retrieval-unimplemented
 Q099 profile document-retrieval-unimplemented
 Q100 profile target-absent
 Q111 profile call -- a query API key is elected: needs client change, since the client's redirect step re-adds it on a same-origin redirect and removes its pairs from Location
-Q118 profile security-unimplemented
-Q119 profile security-roles-unimplemented
 Q120 profile security-unimplemented
 Q127 profile document-retrieval-unimplemented
 Q128 profile request-media-unimplemented

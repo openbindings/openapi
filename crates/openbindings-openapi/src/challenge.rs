@@ -27,6 +27,8 @@ pub(crate) struct Secret<'a> {
     pub description: &'a str,
     /// Whether the credential is `{username, password}` rather than a string.
     pub basic: bool,
+    /// The context interface's `oauth2` annotation, as JSON text, for an access token.
+    pub oauth2: Option<&'a str>,
 }
 
 /// A challenge under construction: one titled branch per security alternative.
@@ -273,6 +275,10 @@ impl Bounded {
                 self.raw(":{\"type\":\"string\",\"writeOnly\":true,\"description\":")?;
             }
             self.string(secret.description)?;
+            if let Some(annotation) = secret.oauth2 {
+                self.raw(",\"oauth2\":")?;
+                self.raw(annotation)?;
+            }
             self.raw("}")?;
         }
         self.raw("},\"required\":")?;
@@ -295,6 +301,7 @@ mod tests {
         Secret {
             description,
             basic: false,
+            oauth2: None,
         }
     }
     fn challenge(limit: usize) -> Result<InvocationError, InvocationError> {

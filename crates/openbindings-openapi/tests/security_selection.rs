@@ -592,3 +592,65 @@ async fn http_basic_takes_a_user_name_and_password_in_normalization_form_c() {
         assert_eq!(credential["properties"]["password"]["writeOnly"], true);
     }
 }
+
+#[tokio::test]
+async fn oauth2_and_openid_connect_send_bearer_tokens_and_annotate_their_challenges() {
+    for (kind, version) in KINDS {
+        let mut document = document(version);
+        document["components"]["securitySchemes"]["OAuth"] = json!({"type": "oauth2", "flows": {
+            "authorizationCode": {
+                "authorizationUrl": "https://auth.example.test/authorize",
+                "tokenUrl": "https://auth.example.test/token",
+                "scopes": {"read": "Read things", "write": "Change things"}
+            },
+            "clientCredentials": {"tokenUrl": "https://auth.example.test/machine", "scopes": {}}
+        }});
+        document["components"]["securitySchemes"]["Oidc"] = json!({"type": "openIdConnect", "openIdConnectUrl": "https://auth.example.test/.well-known/openid-configuration"});
+        let get = |security: Value| json!({"get": {"security": security, "responses": {"204": {"description": "empty"}}}});
+        let paths = document["paths"].as_object_mut().unwrap();
+        // Scopes never change the request: the two OAuth alternatives are one.
+        paths.insert(
+            "/oauth".into(),
+            get(json!([{"OAuth": ["read"]}, {"OAuth": ["write"]}])),
+        );
+        paths.insert("/oidc".into(), get(json!([{"Oidc": ["openid"]}])));
+        let src = source(kind, &document, None);
+        let token = |name: &str| json!({"credentials": {ORIGIN: {name: "fixture-token"}}});
+        for (path, name) in [("/oauth", "OAuth"), ("/oidc", "Oidc")] {
+            let wire = send(&src, path, Some(&token(name))).await.unwrap();
+            assert_eq!(
+                wire.header("authorization"),
+                Some("Bearer fixture-token"),
+                "{version} {path}"
+            );
+        }
+        let mut annotations = vec![];
+        for (path, name) in [("/oauth", "OAuth"), ("/oidc", "Oidc")] {
+            let challenge = challenge(&send(&src, path, None).await.unwrap_err());
+            let alternatives = alternatives(&challenge);
+            assert_eq!(alternatives.len(), 1, "{version} {path}");
+            annotations.push(
+                alternatives[0]["properties"]["credentials"]["properties"][ORIGIN]["properties"]
+                    [name]["oauth2"]
+                    .clone(),
+            );
+        }
+        assert_eq!(
+            annotations[0],
+            json!({
+                "authorizationUrl": "https://auth.example.test/authorize",
+                "tokenUrl": "https://auth.example.test/token",
+                "scopes": {"read": "Read things"}
+            }),
+            "{version}"
+        );
+        assert_eq!(
+            annotations[1],
+            json!({
+                "metadataUrl": "https://auth.example.test/.well-known/openid-configuration",
+                "scopes": {"openid": ""}
+            }),
+            "{version}"
+        );
+    }
+}

@@ -115,6 +115,8 @@ pub(crate) struct Alternative {
     /// Where its credentials go: each location and the name compared there (a header name
     /// in lowercase).
     pub fields: BTreeSet<(&'static str, String)>,
+    /// Each OAuth 2.0 or OpenID Connect scheme's `oauth2` annotation, as JSON text.
+    pub oauth2: BTreeMap<String, String>,
     pub defective: bool,
     /// Whether this implementation cannot send its credentials as the kinds do: a query API
     /// key, or a cookie API key whose name the client would percent-encode. It stays an
@@ -337,6 +339,7 @@ fn challenge(
                         let secret = Secret {
                             description: family.description(),
                             basic: *family == Family::Basic,
+                            oauth2: profile.security[i].oauth2.get(name).map(String::as_str),
                         };
                         (name.as_str(), secret)
                     })

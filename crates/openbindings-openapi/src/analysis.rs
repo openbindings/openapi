@@ -180,9 +180,12 @@ impl Profile {
             .map_or(0, crate::media::RequestMedia::retained_bytes)
             .saturating_add(self.accept.as_ref().map_or(0, String::len));
         let security = self.security.iter().fold(media, |n, a| {
-            a.schemes.keys().fold(n.saturating_add(64), |n, k| {
-                n.saturating_add(k.len()).saturating_add(64)
-            })
+            let annotations = a.oauth2.values().map(String::len).sum::<usize>();
+            a.schemes
+                .keys()
+                .fold(n.saturating_add(64 + annotations), |n, k| {
+                    n.saturating_add(k.len()).saturating_add(64)
+                })
         });
         self.parameters.values().flat_map(|p| p.keys()).fold(
             security.saturating_add(self.input_schema.bytes().len()),
@@ -719,13 +722,22 @@ fn profile(
             use dynamic_openapi_client::inspect::SecurityScheme;
             let mut alternative = Alternative::default();
             for r in &a.requirements {
-                // OpenAPI lists scope names (OAuth) or role names (other schemes) here;
-                // either kind of requirement is not implemented.
-                if !r.scopes.is_empty() {
-                    return Err("security-roles-unimplemented");
-                }
+                // A requirement's scope or role names never change the request; an OAuth
+                // or OpenID Connect scheme's facts go to the challenge's `oauth2` annotation.
                 let (family, location, name) = match &r.scheme {
                     SecurityScheme::Bearer { .. } => (Family::Bearer, "header", "authorization"),
+                    SecurityScheme::OAuth2 { flows } => {
+                        alternative
+                            .oauth2
+                            .insert(r.name.clone(), oauth2(flows, None, &r.scopes));
+                        (Family::Bearer, "header", "authorization")
+                    }
+                    SecurityScheme::OpenIdConnect { url } => {
+                        alternative
+                            .oauth2
+                            .insert(r.name.clone(), oauth2(&[], Some(url), &r.scopes));
+                        (Family::Bearer, "header", "authorization")
+                    }
                     SecurityScheme::Basic => (Family::Basic, "header", "authorization"),
                     SecurityScheme::ApiKey { name, location } => {
                         let location = match location {
@@ -998,6 +1010,50 @@ fn owned_header(name: &str) -> bool {
         "content-location",
     ];
     NAMES.contains(&name.to_ascii_lowercase().as_str())
+}
+/// The context interface's `oauth2` annotation for an OAuth 2.0 or OpenID Connect scheme,
+/// as JSON text: the authorization server's endpoints from the scheme's flows (the
+/// authorization code flow's, else the implicit flow's authorization endpoint and the
+/// client credentials or password flow's token endpoint), OpenID Connect's discovery
+/// document as `metadataUrl`, and the scopes the alternative names, each with the
+/// description a flow gives it. These are the document's facts; nothing is fetched.
+fn oauth2(
+    flows: &[dynamic_openapi_client::inspect::OAuthFlowDescription],
+    metadata: Option<&str>,
+    scopes: &[String],
+) -> String {
+    let flow = |name: &str| flows.iter().find(|f| f.flow == name);
+    let authorization = ["authorizationCode", "implicit"]
+        .into_iter()
+        .find_map(|name| flow(name)?.authorization_url.clone());
+    let token = ["authorizationCode", "clientCredentials", "password"]
+        .into_iter()
+        .find_map(|name| flow(name)?.token_url.clone());
+    let mut annotation = serde_json_compat::Map::new();
+    if let Some(url) = authorization {
+        annotation.insert("authorizationUrl".into(), url.into());
+    }
+    if let Some(url) = token {
+        annotation.insert("tokenUrl".into(), url.into());
+    }
+    if let Some(url) = metadata {
+        annotation.insert("metadataUrl".into(), url.into());
+    }
+    if !scopes.is_empty() {
+        let described: serde_json_compat::Map<_, _> = scopes
+            .iter()
+            .map(|scope| {
+                let description = flows
+                    .iter()
+                    .find_map(|f| f.scopes.get(scope))
+                    .cloned()
+                    .unwrap_or_default();
+                (scope.clone(), description.into())
+            })
+            .collect();
+        annotation.insert("scopes".into(), described.into());
+    }
+    serde_json_compat::Value::Object(annotation).to_string()
 }
 /// Whether every character of `text` is in RFC 3986's unreserved set, which the client's
 /// percent-encoding leaves unchanged.
