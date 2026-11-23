@@ -23,14 +23,38 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Family {
     Bearer,
-    Key,
+    /// An API key, in the location the scheme declares: `header`, `query` or `cookie`.
+    Key(&'static str),
 }
 impl Family {
     /// What a challenge says the credential is.
     fn description(self) -> &'static str {
         match self {
             Self::Bearer => "A bearer token, sent in the Authorization header.",
-            Self::Key => "An API key, sent in the header the scheme declares.",
+            Self::Key("query") => "An API key, sent in the query parameter the scheme declares.",
+            Self::Key("cookie") => "An API key, sent in the cookie the scheme declares.",
+            Self::Key(_) => "An API key, sent in the header the scheme declares.",
+        }
+    }
+    /// Whether a credential value can be sent in this family's place: a bearer token is a
+    /// `b64token` (RFC 6750 section 2.1); an API key in a header is a field value (RFC 9110
+    /// section 5.5) and in a cookie is cookie-octets (RFC 6265 section 4.1.1), each sent
+    /// unchanged; one in the query is encoded as query values are. The client
+    /// percent-encodes a cookie value, so this implementation sends only cookie-octets it
+    /// leaves unchanged: RFC 3986's unreserved characters.
+    fn sendable(self, value: &str) -> bool {
+        match self {
+            Self::Bearer => {
+                let token = value.trim_end_matches('=');
+                !token.is_empty()
+                    && token
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
+            }
+            Self::Key("header") => crate::analysis::field_value(value),
+            // Cookie-octets the client's percent-encoding leaves unchanged.
+            Self::Key("cookie") => crate::analysis::unreserved(value),
+            Self::Key(_) => true,
         }
     }
 }
@@ -45,6 +69,10 @@ pub(crate) struct Alternative {
     /// in lowercase).
     pub fields: BTreeSet<(&'static str, String)>,
     pub defective: bool,
+    /// Whether this implementation cannot send its credentials as the kinds do: a query API
+    /// key, or a cookie API key whose name the client would percent-encode. It stays an
+    /// alternative, and is refused when elected.
+    pub unimplemented: bool,
 }
 
 /// What security is selected for: the target, the checked context, where the request goes,
@@ -181,6 +209,9 @@ pub(crate) fn apply(
     let Some(index) = index.filter(|_| !names.is_empty()) else {
         return Ok(input);
     };
+    if profile.security[index].unimplemented {
+        return Err(refused());
+    }
     let alternative = &profile.security[index].schemes;
     if !names.iter().all(|name| credential(name).is_some()) {
         let one = [chosen];
@@ -191,12 +222,15 @@ pub(crate) fn apply(
     }
     for (name, family) in alternative {
         let value = credential(name).ok_or_else(refused)?;
+        if !family.sendable(value) {
+            return Err(refused());
+        }
         // The client releases the credential to the destination origin alone, and checks
         // the actual request target against it.
         let origins = vec![destination.client.clone()];
         let value = match family {
             Family::Bearer => Credential::bearer(value, origins),
-            Family::Key => Credential::api_key(value, origins),
+            Family::Key(_) => Credential::api_key(value, origins),
         };
         input = input.credential(name, value);
     }

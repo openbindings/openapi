@@ -26,7 +26,7 @@ Q097 profile document-retrieval-unimplemented
 Q098 profile document-retrieval-unimplemented
 Q099 profile document-retrieval-unimplemented
 Q100 profile target-absent
-Q111 profile security-unimplemented
+Q111 profile call -- a query API key is elected: needs client change, since the client's redirect step re-adds it on a same-origin redirect and removes its pairs from Location
 Q112 profile security-unimplemented
 Q118 profile security-unimplemented
 Q119 profile security-roles-unimplemented
@@ -39,9 +39,9 @@ Q131 profile request-media-unimplemented
 Q132 profile unqualified-method
 Q133 profile request-media-unimplemented
 Q134 profile request-media-unimplemented
-Q135 profile security-unimplemented
-Q136 profile security-unimplemented
-Q137 profile security-unimplemented
+Q135 profile parameter-location-unimplemented
+Q136 profile call -- a query API key is elected: needs client change, since the client's redirect step re-adds it on a same-origin redirect and removes its pairs from Location
+Q137 profile call -- a query API key is elected: needs client change, since the client's redirect step re-adds it on a same-origin redirect and removes its pairs from Location
 Q145 profile request-media-unimplemented
 Q154 profile request-media-unimplemented
 Q157 profile parameter-representation-unimplemented
@@ -52,7 +52,7 @@ Q168 profile adaptation-unimplemented
 Q169 profile adaptation-unimplemented
 Q170 profile document-retrieval-unimplemented
 Q172 profile parameter-representation-unimplemented
-Q174 profile security-unimplemented
+Q174 profile parameter-representation-unimplemented
 Q177 profile operation-description-unavailable
 Q178 profile request-media-unimplemented
 Q179 profile request-media-unimplemented
@@ -65,13 +65,13 @@ Q189 profile document-retrieval-unimplemented
 Q190 profile parameter-representation-unimplemented
 Q191 profile request-media-unimplemented
 Q194 profile request-media-unimplemented
-Q209 profile security-unimplemented
-Q215 profile security-unimplemented
+Q209 profile call -- a query API key is elected: needs client change, since the client's redirect step re-adds it on a same-origin redirect and removes its pairs from Location
+Q215 profile parameter-location-unimplemented
 Q216 profile parameter-representation-unimplemented
 Q220 profile request-media-unimplemented
 Q221 profile target-absent
-Q230 profile security-unimplemented
-Q231 profile security-unimplemented
+Q230 profile call -- a query API key is elected: needs client change, since the client's redirect step re-adds it on a same-origin redirect and removes its pairs from Location
+Q231 profile parameter-location-unimplemented
 Q232 profile request-media-unimplemented
 Q242 profile request-media-unimplemented
 Q243 profile parameter-location-unimplemented
@@ -80,9 +80,9 @@ Q254 profile document-retrieval-unimplemented
 Q257 profile request-encoding-unimplemented
 Q262 profile request-media-unimplemented
 Q263 profile request-media-unimplemented
-Q266 profile security-unimplemented
+Q266 profile call -- a query API key is elected: needs client change, since the client's redirect step re-adds it on a same-origin redirect and removes its pairs from Location
 Q270 profile security-unimplemented
-Q271 profile security-unimplemented
+Q271 profile call -- a query API key is elected: needs client change, since the client's redirect step re-adds it on a same-origin redirect and removes its pairs from Location
 Q273 profile request-media-unimplemented
 Q275 profile adaptation-unimplemented
 Q284 profile callbacks-unimplemented

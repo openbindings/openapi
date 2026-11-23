@@ -718,31 +718,46 @@ fn profile(
             use crate::security::{Alternative, Family};
             use dynamic_openapi_client::inspect::SecurityScheme;
             let mut alternative = Alternative::default();
-            let mut headers = BTreeSet::new();
             for r in &a.requirements {
                 // OpenAPI lists scope names (OAuth) or role names (other schemes) here;
                 // either kind of requirement is not implemented.
                 if !r.scopes.is_empty() {
                     return Err("security-roles-unimplemented");
                 }
-                let (family, header) = match &r.scheme {
-                    SecurityScheme::Bearer { .. } => (Family::Bearer, "authorization"),
-                    SecurityScheme::ApiKey {
-                        name,
-                        location: ParameterLocation::Header,
-                    } => (Family::Key, name.as_str()),
+                let (family, location, name) = match &r.scheme {
+                    SecurityScheme::Bearer { .. } => (Family::Bearer, "header", "authorization"),
+                    SecurityScheme::ApiKey { name, location } => {
+                        let location = match location {
+                            ParameterLocation::Header => "header",
+                            ParameterLocation::Query => "query",
+                            ParameterLocation::Cookie => "cookie",
+                            _ => return Err("security-unimplemented"),
+                        };
+                        (Family::Key(location), location, name.as_str())
+                    }
                     _ => return Err("security-unimplemented"),
                 };
-                // An API key at a name that is not a token, cannot be sent, or names a
-                // field the kinds own, and two credentials in one header, make the
-                // alternative unusable; other alternatives stay usable.
-                alternative.defective |= (family == Family::Key
-                    && (!token(header) || unsendable_header(header) || owned_header(header)))
-                    || !headers.insert(header.to_ascii_lowercase());
+                // An API key whose name is not a token, a header API key at a field that
+                // cannot be sent or that the kinds own, and two credentials at one name of a
+                // location, make the alternative unusable; other alternatives stay usable.
+                // Header names compare ignoring case; query and cookie names exactly.
+                let compared = if location == "header" {
+                    name.to_ascii_lowercase()
+                } else {
+                    name.to_owned()
+                };
+                alternative.defective |= (matches!(family, Family::Key(_))
+                    && (!token(name)
+                        || (location == "header"
+                            && (unsendable_header(name) || owned_header(name)))))
+                    || !alternative.fields.insert((location, compared));
                 alternative.schemes.insert(r.name.clone(), family);
-                alternative
-                    .fields
-                    .insert(("header", header.to_ascii_lowercase()));
+                // The client re-adds a query API key on a same-origin redirect and removes
+                // its pairs from a `Location`, where the kinds add and remove none, and it
+                // percent-encodes a cookie API key's name and value, which the kinds send
+                // unchanged. Such an alternative is refused when elected.
+                alternative.unimplemented |=
+                    location == "query" || (location == "cookie" && !unreserved(name));
             }
             Ok(alternative)
         })
@@ -983,6 +998,12 @@ fn owned_header(name: &str) -> bool {
     ];
     NAMES.contains(&name.to_ascii_lowercase().as_str())
 }
+/// Whether every character of `text` is in RFC 3986's unreserved set, which the client's
+/// percent-encoding leaves unchanged.
+pub(crate) fn unreserved(text: &str) -> bool {
+    text.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+}
 /// Whether `name` is a token (RFC 9110 section 5.6.2).
 pub(crate) fn token(name: &str) -> bool {
     !name.is_empty()
@@ -992,7 +1013,7 @@ pub(crate) fn token(name: &str) -> bool {
 }
 /// Whether `value` is an HTTP field value (RFC 9110 section 5.5): visible characters,
 /// space and tab, obs-text, and no leading or trailing space or tab. Empty is one.
-fn field_value(value: &str) -> bool {
+pub(crate) fn field_value(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes
         .iter()

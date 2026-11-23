@@ -492,3 +492,51 @@ async fn an_unsecured_operation_reads_no_credentials() {
         assert!(credentials(&wire).is_empty());
     }
 }
+
+#[tokio::test]
+async fn query_and_cookie_api_keys_are_alternatives_and_cookies_go_unchanged() {
+    for (kind, version) in KINDS {
+        let mut document = document(version);
+        document["components"]["securitySchemes"]["Cookie"] =
+            json!({"type": "apiKey", "in": "cookie", "name": "sid"});
+        document["components"]["securitySchemes"]["Query"] =
+            json!({"type": "apiKey", "in": "query", "name": "key"});
+        let get = |security: Value| json!({"get": {"security": security, "responses": {"204": {"description": "empty"}}}});
+        let paths = document["paths"].as_object_mut().unwrap();
+        paths.insert("/cookie".into(), get(json!([{"Cookie": []}])));
+        paths.insert(
+            "/query-or-key".into(),
+            get(json!([{"Query": []}, {"Key": []}])),
+        );
+        let src = source(kind, &document, None);
+        let cookie = |value: &str| json!({"credentials": {ORIGIN: {"Cookie": value}}});
+        let wire = send(&src, "/cookie", Some(&cookie("abc-1.2_x~")))
+            .await
+            .unwrap();
+        assert_eq!(wire.header("cookie"), Some("sid=abc-1.2_x~"), "{version}");
+        // The client would percent-encode other cookie-octets, which the kinds send
+        // unchanged, so this implementation refuses them.
+        assert_eq!(
+            send(&src, "/cookie", Some(&cookie("x=y")))
+                .await
+                .unwrap_err()
+                .code(),
+            "ERR_REFUSED"
+        );
+        // A query API key's alternative is offered and elected as the kinds say, and is
+        // refused when elected; the other alternative still goes.
+        let error = send(&src, "/query-or-key", None).await.unwrap_err();
+        assert_eq!(alternatives(&challenge(&error)).len(), 2, "{version}");
+        assert_eq!(
+            send(&src, "/query-or-key", Some(&context(&["Query"])))
+                .await
+                .unwrap_err()
+                .code(),
+            "ERR_REFUSED"
+        );
+        let wire = send(&src, "/query-or-key", Some(&context(&["Key"])))
+            .await
+            .unwrap();
+        assert_eq!(wire.header("x-key"), Some("fixture-Key"), "{version}");
+    }
+}
