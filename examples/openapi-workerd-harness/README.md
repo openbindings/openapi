@@ -76,10 +76,13 @@ The `internet` service allows `local` addresses only.
 
 ## Observed
 
-On 2026-11-23, with workerd 1.20260410.1 on darwin-arm64, at adapter revision `b58566e`
-with the client at `e7830c1`, all 148 checks passed. The Mac has 10 cores and was shared:
-its load average was 5 to 7 during the run. The run before, at `7db39aa` with the client at
-`76e711b`, also passed 148, with timings within a few percent of these. The first run, at
+On 2026-11-23, with workerd 1.20260410.1 on darwin-arm64, at adapter revision `c42ac66`
+with the client at `90b9724`, all 148 checks passed, with timings within a few percent of
+the tables below and a release module of 11,925,399 bytes, 3,113,623 gzipped. The tables
+come from the run earlier that day at `b58566e` with the client at `e7830c1`, which also
+passed all 148. The Mac has 10 cores and was shared: its load average was about 4 during
+the later run and 5 to 7 during the earlier. The run before those, at `7db39aa` with the
+client at `76e711b`, also passed 148, with timings within a few percent of these. The first run, at
 `05cd6d6`, passed its 145 checks; the 401 rule and the pulled operations have changed
 since, as below.
 
