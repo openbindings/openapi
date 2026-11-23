@@ -439,7 +439,7 @@ async fn a_content_parameter_is_its_representation_placed_by_location() {
         );
         paths.insert(
             "/spaced".into(),
-            get(json!([param("a b", "query", "text/plain", false)])),
+            get(json!([param("a b*~", "query", "text/plain", false)])),
         );
         let src = source(kind, &document, None);
         let call = |input: Value| {
@@ -526,13 +526,25 @@ async fn a_content_parameter_is_its_representation_placed_by_location() {
             entry.to_string().contains("parameter-not-sendable"),
             "{version}"
         );
+        // A query name takes the form serializer with its value, as one pair (R3-6).
+        let wire = send(
+            &src,
+            "/spaced",
+            "get",
+            &json!({"query": {"a b*~": "c d*~"}}).to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            wire.target,
+            format!("{ORIGIN}/spaced?a+b*%7E=c+d*%7E"),
+            "{version}"
+        );
         // A required parameter whose media type is a form makes the target unusable; text
-        // other than `text/plain`, and a query name the client would form-encode, are this
-        // implementation's to refuse.
+        // other than `text/plain` is this implementation's to refuse.
         for (path, code) in [
             ("/form-required", "content-parameter-unusable"),
             ("/csv", "parameter-representation-unimplemented"),
-            ("/spaced", "parameter-representation-unimplemented"),
         ] {
             assert_eq!(
                 send(&src, path, "get", "{}").await.unwrap_err(),

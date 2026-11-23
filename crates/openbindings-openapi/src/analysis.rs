@@ -811,7 +811,7 @@ fn profile(
             param.name().to_owned()
         };
         if let Some(declared) = raw.get("content") {
-            match representation(&declared, location, param.name())? {
+            match representation(&declared)? {
                 Some(representation) => {
                     content.insert((location, name.clone()), representation);
                 }
@@ -912,13 +912,11 @@ fn profile(
 /// How a `content` parameter's one media type represents its value, `Ok(None)` when the
 /// kinds say it cannot be sent: a form media type, whose representation holds its own
 /// encoding, or text in a charset other than UTF-8 or US-ASCII. The client represents JSON,
-/// and `text/plain` without a charset or in UTF-8; another media type, or a query name the
-/// client would form-encode where a query name is percent-encoded (a space, `*` or `~`), is
-/// this implementation's to refuse.
+/// and `text/plain` without a charset or in UTF-8; another media type is this
+/// implementation's to refuse. In a query the client form-serializes the name with the
+/// value, one pair in one spelling, as the kinds do (R3-6).
 fn representation(
     declared: &dynamic_openapi_client::exact::Value,
-    location: &str,
-    name: &str,
 ) -> Result<Option<Representation>, NoProfile> {
     const UNIMPLEMENTED: &str = "parameter-representation-unimplemented";
     let mut keys = declared.members().ok_or(UNIMPLEMENTED)?;
@@ -928,9 +926,6 @@ fn representation(
     let media = crate::media::Media::parse(key)
         .filter(crate::media::Media::concrete)
         .ok_or(UNIMPLEMENTED)?;
-    if location == "query" && name.contains([' ', '*', '~']) {
-        return Err(UNIMPLEMENTED.into());
-    }
     let charset = media.parameter("charset");
     Ok(match media.row() {
         crate::media::Row::Json if charset.is_none_or(|c| c == "utf-8") => {

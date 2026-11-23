@@ -339,15 +339,15 @@ What the request carries:
   compact JSON text, its members sorted and its numbers canonical; `text/plain` as a
   string's characters or a number's or boolean's text, a non-ASCII string only under
   `charset=utf-8`. The representation is percent-encoded once in a path, where it cannot
-  be empty, `.` or `..`; takes the URL Standard's form serializer in a query (a space `+`,
-  `*` as written, `~` `%7E`, a line break `%0D%0A`); and goes as it is in a header, which
+  be empty, `.` or `..`; takes the URL Standard's form serializer in a query, its name
+  with it as one pair (a space `+`, `*` as written, `~` `%7E`, a line break `%0D%0A`;
+  ruling R3-6); and goes as it is in a header, which
   then takes only visible US-ASCII, space and tab, or a cookie, which takes only
   cookie-octets. A form media type, or text in a charset other than UTF-8 or US-ASCII,
   cannot be sent: a required such parameter makes the target unusable
   (`content-parameter-unusable`), and a value for an optional one refuses.
 - Refused for now, before any request: a `content` media type other than JSON and
-  `text/plain`, or `text/plain` in US-ASCII, which the client does not represent, and a
-  `content` query parameter whose name holds a space, `*` or `~`
+  `text/plain`, or `text/plain` in US-ASCII, which the client does not represent
   (`parameter-representation-unimplemented`); `allowReserved`, which the client applies to
   `'` where the kinds keep it encoded; and a duplicate member name anywhere in the value.
   The kinds allow these refusals.
@@ -1005,10 +1005,6 @@ derive, and the adapter cannot refuse it without refusing a redirect the kinds f
   where the kinds send none, and chooses no part media type for a member without a
   property schema or one whose `type` includes `"null"`, where the kinds decide by the
   value or by the other type. A body needing one of these refuses here.
-- **A `content` query parameter's name.** The client form-encodes the name as it does the
-  value, a space `+`, `*` as written and `~` `%7E`, where the kinds percent-encode every
-  query name as RFC 3986 does. Such a parameter whose name holds a space, `*` or `~`
-  refuses here.
 - **A 303 after a GET with content.** The client's redirect step turns every method but
   HEAD into GET without content, so a 3.1 GET that carries content is followed without its
   content and content fields, where the kinds repeat them. The redirect test
