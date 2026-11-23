@@ -1118,6 +1118,8 @@ impl<'a> Projector<'a> {
             if chosen.is_none() && declared.required {
                 return Ok(Err(if requested.unusable() {
                     crate::pull::MEDIA_UNUSABLE
+                } else if requested.unreadable() {
+                    "request-media-unimplemented"
                 } else {
                     "request-media-unchosen"
                 }));
@@ -1133,7 +1135,11 @@ impl<'a> Projector<'a> {
                 return Ok(Err(FORM_UNIMPLEMENTED));
             }
             let (written, index, row) = chosen.unwrap_or((None, usize::MAX, Row::Other));
-            let schema = declared.media.get(index).and_then(|m| m.schema.as_ref());
+            // The chosen key's schema, from the client's description of the keys it reads.
+            let schema = requested
+                .described(index)
+                .and_then(|at| declared.media.get(at))
+                .and_then(|m| m.schema.as_ref());
             let member = match (row, schema, projected) {
                 (_, _, None) => {
                     losses.insert(BODY_LOSS);

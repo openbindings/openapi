@@ -1556,3 +1556,112 @@ async fn an_array_value_reads_its_items_coding_whatever_the_property_type() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_media_type_with_a_star_inside_a_token_is_an_implementation_limit() {
+    // RFC 9110 admits `*` inside a type or subtype token, so `application/x*y` is a media
+    // type, which the kinds send; the client's parser refuses one. A binding `media` or a
+    // declared key holding one is refused before any challenge as this implementation's
+    // limit, never as a body OA31-035 makes unusable, and a pull does not offer it.
+    let body = |required: bool, keys: &[&str]| {
+        let content: serde_json_compat::Map<String, Value> =
+            keys.iter().map(|k| ((*k).to_owned(), json!({}))).collect();
+        json!({
+            "requestBody": {"required": required, "content": content},
+            "responses": {"204": {"description": "empty"}}
+        })
+    };
+    for ask in ASKS {
+        // A binding `media` under a range key, with an optional body: a call with a body
+        // refuses, and one without meets the challenge.
+        for (key, media) in [("application/*", "application/x*y"), ("*/*", "ap*p/json")] {
+            check(Case {
+                name: &format!("{ask:?} {key} {media}"),
+                document: document(ask, "/upload", "post", body(false, &[key]), None),
+                binding: json!({"path": "/upload", "method": "post", "media": media}),
+                context: None,
+                refused: Some(r#"{"body":"AAE="}"#),
+                challenged: Some("{}"),
+                reason: "request-media-unimplemented",
+                every_input: false,
+            })
+            .await;
+        }
+        // The declared key the kinds choose without `media`.
+        let target = document(
+            ask,
+            "/upload",
+            "post",
+            body(true, &["application/x*y"]),
+            None,
+        );
+        check(Case {
+            name: &format!("{ask:?} declared"),
+            document: target.clone(),
+            binding: json!({"path": "/upload", "method": "post"}),
+            context: None,
+            refused: Some(r#"{"body":"AAE="}"#),
+            challenged: None,
+            reason: "request-media-unimplemented",
+            every_input: false,
+        })
+        .await;
+        assert_eq!(
+            omitted(&target).await,
+            [(
+                "/paths/~1upload/post".to_owned(),
+                "openbindings.openapi.request-media-unimplemented".to_owned()
+            )]
+        );
+        let optional = document(
+            ask,
+            "/upload",
+            "post",
+            body(false, &["application/x*y"]),
+            None,
+        );
+        assert!(offered_without_body(&optional).await);
+        // Beside it, another key is chosen and sent as usual.
+        let beside = document(
+            ask,
+            "/upload",
+            "post",
+            body(true, &["application/json", "application/x*y"]),
+            None,
+        );
+        let data = sdk::source_data(&beside, None);
+        let request = sdk::request(
+            KIND_31,
+            &data,
+            &json!({"path": "/upload", "method": "post"}),
+            None,
+        );
+        let decided = OpenApi::default().pre_request(
+            &request,
+            Some(&JsonValue::parse(r#"{"body":{"a":1}}"#).unwrap()),
+        );
+        assert!(
+            matches!(decided, Ok(PreRequest::Challenge(_))),
+            "{ask:?} beside: {decided:?}"
+        );
+        assert!(offered_with_body(&beside).await, "{ask:?} beside");
+        // And a pull writes `media` for a key it can send in place of one it cannot.
+        let other = document(
+            ask,
+            "/upload",
+            "post",
+            body(true, &["application/x*y", "text/plain"]),
+            None,
+        );
+        let data = sdk::source_data(&other, None);
+        let result = sdk::pulled(&OpenApi::default(), KIND_31, &data).await;
+        let bindings = sdk::result_json(&result)["additions"]["bindings"].clone();
+        let written: Vec<&Value> = bindings
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|b| &b["data"]["media"])
+            .collect();
+        assert_eq!(written, [&json!("text/plain")], "{ask:?}");
+    }
+}

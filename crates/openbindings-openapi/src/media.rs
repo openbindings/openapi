@@ -135,11 +135,14 @@ impl Media {
     pub fn concrete(&self) -> bool {
         self.kind != "*" && self.subtype != "*"
     }
-    /// Whether the client's media parser reads this concrete media type too. RFC 9110 admits
-    /// a parameter named twice and a `*` inside a type or subtype token, which the client
-    /// refuses, so a part declaring one is refused before any challenge.
+    /// Whether the client's media parser reads this media type or range too. RFC 9110 admits
+    /// a parameter named twice, and a `*` inside a type or subtype token other than a range's
+    /// own `*`, as in `application/x*y`, both of which the client refuses. Such a media type
+    /// is one the kinds send, so a part, a binding `media` or a declared key holding one is
+    /// this implementation's limit, refused before any challenge.
     pub fn client_reads(&self) -> bool {
-        !self.repeated && !self.kind.contains('*') && !self.subtype.contains('*')
+        let inside = |token: &str| token != "*" && token.contains('*');
+        !self.repeated && !inside(&self.kind) && !inside(&self.subtype)
     }
     /// The lowercase top-level type.
     pub fn kind(&self) -> &str {
@@ -234,8 +237,9 @@ impl Media {
 }
 
 /// Whether binding data's `media` is a media type the kinds can read: one concrete media
-/// type, with no `*`, no `boundary` parameter and no CR or LF. Whether it matches a
-/// declared key is the target's to say.
+/// type, no range, with no `boundary` parameter and no CR or LF. Whether it matches a
+/// declared key is the target's to say, and whether the client reads it ([`Media::client_reads`])
+/// a call's, when it sends a body under it.
 pub(crate) fn valid(media: &str) -> bool {
     Media::parse(media).is_some_and(|m| m.concrete() && !m.defective())
 }
@@ -257,12 +261,14 @@ pub(crate) fn accept<'k>(keys: impl Iterator<Item = &'k str>) -> Result<Option<S
 }
 
 /// One declared key: as written, and as read, with its Media Type Object's `schema` and
-/// `encoding`, which a form body reads.
+/// `encoding`, which a form body reads, and its position among the keys the client
+/// describes, which are those its media parser reads.
 struct Key {
     written: String,
     media: Media,
     schema: Schema,
     encoding: Option<Value>,
+    described: Option<usize>,
 }
 /// A Media Type Object's `schema` as a form body reads it.
 enum Schema {
@@ -313,19 +319,35 @@ impl RequestMedia {
         if body.media_unrestricted {
             return Ok(Err("request-media-unimplemented"));
         }
-        let mut media = Self::from_keys(
-            body.media.iter().map(|media| media.media_type.as_str()),
-            control,
-        )?;
+        // The declared keys as written, the Request Body Object's `content` member names in
+        // order, of which the client describes those its media parser reads.
+        let content = body.declaration.target.get("content");
+        let written: Vec<&str> = match content.as_ref().and_then(Value::members) {
+            Some(members) => members.map(|(name, _)| name).collect(),
+            None => body.media.iter().map(|m| m.media_type.as_str()).collect(),
+        };
+        let mut media = Self::from_keys(written.into_iter(), control)?;
         media.openapi30 = openapi30;
-        // The client describes only the keys that are media types; a declared key it left
-        // out is not one, and makes the request body unusable (OA31-035).
-        let declared = body
-            .declaration
-            .target
-            .get("content")
-            .and_then(|content| content.members().map(Iterator::count));
-        media.unusable |= declared.is_some_and(|keys| keys != body.media.len());
+        // Each key the client describes, in order. A key it leaves out is not a media type,
+        // which makes the request body unusable (OA31-035), or one it cannot read, such as
+        // `application/x*y` ([`Media::client_reads`]), which is kept for the kinds' choice
+        // and refused if chosen. When every key is a media type, the described keys are the
+        // others in order; any other difference makes the parsers disagree, and no key is
+        // chosen.
+        let mut next = 0;
+        for key in &mut media.keys {
+            if body
+                .media
+                .get(next)
+                .is_some_and(|described| described.media_type == key.written)
+            {
+                key.described = Some(next);
+                next += 1;
+            } else if key.media.client_reads() {
+                media.unusable = true;
+            }
+        }
+        media.unusable |= next != body.media.len();
         // A body declaring no media key this implementation reads cannot be sent; one whose
         // every key is unusable is a body no media can be chosen for, as any unusable one is.
         if media.keys.is_empty() && !media.unusable {
@@ -345,7 +367,10 @@ impl RequestMedia {
         {
             return Ok(Err(crate::pull::MEDIA_EXCLUDED));
         }
-        for (key, declared) in media.keys.iter_mut().zip(&body.media) {
+        for key in &mut media.keys {
+            let Some(declared) = key.described.map(|at| &body.media[at]) else {
+                continue;
+            };
             key.encoding = declared.encoding.clone();
             key.schema = match &declared.schema {
                 None => Schema::Absent,
@@ -391,6 +416,7 @@ impl RequestMedia {
                 media,
                 schema: Schema::Absent,
                 encoding: None,
+                described: None,
             });
         }
         if !unusable {
@@ -411,6 +437,16 @@ impl RequestMedia {
     /// media type or range, carries `boundary` or holds CR or LF, or one equal to another.
     pub fn unusable(&self) -> bool {
         self.unusable
+    }
+    /// Whether a declared key is a media type the client cannot read, such as
+    /// `application/x*y`: a call that chooses it refuses, and a pull never writes it.
+    pub fn unreadable(&self) -> bool {
+        self.keys.iter().any(|key| !key.media.client_reads())
+    }
+    /// The position of the key at `index` among the keys the client describes, whose
+    /// description holds its schema; `None` for a key the client cannot read.
+    pub fn described(&self, index: usize) -> Option<usize> {
+        self.keys.get(index).and_then(|key| key.described)
     }
     pub fn retained_bytes(&self) -> usize {
         self.keys.iter().fold(0usize, |n, key| {
@@ -545,8 +581,9 @@ impl RequestMedia {
     /// a form no body is offered under ([`Self::projected`]) passed over; then a range: a
     /// `*/*` or `application/*` as `application/json`, a `text/*` as `text/plain`. A
     /// `multipart` type other than `multipart/form-data`, which the kinds exclude, is never
-    /// written. `Ok(None)` when nothing can be chosen, and `Err` when `control` cancels the
-    /// work, which is checked once per candidate.
+    /// written, nor a key the client cannot read ([`Media::client_reads`]); when the kinds'
+    /// own choice is one, no body can be chosen. `Ok(None)` when nothing can be chosen, and
+    /// `Err` when `control` cancels the work, which is checked once per candidate.
     ///
     /// Its work is linear in the keys. A concrete key's own text applies that key, since no
     /// other key matches it as specifically unless the two are equal, which makes the body
@@ -562,7 +599,7 @@ impl RequestMedia {
             };
             let row = parsed.row();
             let excluded = row == Row::Multipart && !parsed.is("multipart", "form-data");
-            return Ok((!excluded).then_some((None, index, row)));
+            return Ok((!excluded && parsed.client_reads()).then_some((None, index, row)));
         }
         if self.unusable {
             return Ok(None);
@@ -573,7 +610,7 @@ impl RequestMedia {
         };
         for row in [Row::Json, Row::Form, Row::Multipart, Row::Text, Row::Other] {
             for (index, key) in self.keys.iter().enumerate() {
-                if !(key.media.concrete() && key.media.row() == row) {
+                if !(key.media.concrete() && key.media.client_reads() && key.media.row() == row) {
                     continue;
                 }
                 crate::check(control)?;
@@ -881,5 +918,24 @@ mod tests {
         );
         assert!(Media::parse("*/json").is_none());
         assert!(Media::parse("text/plain; a=\"x\ty\"").is_some());
+    }
+
+    #[test]
+    fn the_client_reads_ranges_but_no_star_inside_a_token() {
+        for (text, read) in [
+            ("application/json", true),
+            ("application/*", true),
+            ("*/*", true),
+            ("application/x*y", false),
+            ("ap*p/json", false),
+            ("application/*x", false),
+            ("te*xt/*", false),
+            ("text/plain; a=1; A=2", false),
+        ] {
+            let media = Media::parse(text).unwrap();
+            assert_eq!(media.client_reads(), read, "{text}");
+        }
+        // Such a media type is one the kinds read: valid binding data.
+        assert!(valid("application/x*y"));
     }
 }

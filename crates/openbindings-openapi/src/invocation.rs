@@ -882,7 +882,7 @@ fn prepare_request<T>(
 
 /// A body's content under the media type chosen, by the content table's first row that
 /// matches, with the `Content-Type` it is sent with: the media `media` names, or the
-/// declarations' own choice.
+/// declarations' own choice, which must be one the client reads.
 fn content<'p>(
     body: &request::Body<'_>,
     profile: &'p analysis::Profile,
@@ -896,6 +896,11 @@ fn content<'p>(
     let (sent, form) = declared
         .elect(media)
         .ok_or_else(|| refuse("request-media-unchosen"))?;
+    // A media type the client's parser cannot read, such as `application/x*y`, which RFC
+    // 9110 admits, is this implementation's limit.
+    if !crate::media::Media::parse(sent).is_some_and(|m| m.client_reads()) {
+        return Err(refuse("request-media-unimplemented"));
+    }
     let unsendable = || refuse("body-unsendable");
     let content =
         crate::content::content(sent, body.view(), form, limits).ok_or_else(unsendable)?;

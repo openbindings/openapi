@@ -257,7 +257,7 @@ add the request media, member maps and response keys:
 | --- | --- | --- |
 | `path` | A string starting with `/` | An exact key of the entry document's Paths Object |
 | `method` | `get`, `put`, `post`, `delete`, `options`, `head`, `patch` or `trace` | The Path Item field holding the target |
-| `media` | A concrete media type, with no `*`, CR, LF or `boundary` parameter | The request content's media type, when the declarations do not decide it ([request media](#request-media)) |
+| `media` | A concrete media type, not a range, with no CR, LF or `boundary` parameter | The request content's media type, when the declarations do not decide it ([request media](#request-media)) |
 | `input` | A member map, or a JSONata string | How the operation's input becomes the native request ([the native request](#the-native-request)) |
 | `output` | A member map, or a JSONata string | How a final 2xx becomes the output value ([outcomes](#outcomes)) |
 | `failure` | Distinct response keys for 3xx, 4xx or 5xx (`"404"`, `"4XX"`), or a JSONata string | Which final non-2xx responses become output values ([outcomes](#outcomes)) |
@@ -579,8 +579,15 @@ that each carry one. A `media` that no declared key matches makes the binding un
 with or without a body. Two declared keys equal under these comparisons, such as
 `application/json` and `Application/JSON`, and a key that does not parse, carries
 `boundary` or holds CR or LF, make the request body unusable: no body is sent, with or
-without `media`. The client describes only the keys that parse, so the adapter counts the
-declared keys against the ones described.
+without `media`. The client describes only the keys its parser reads, so the adapter
+matches the declared keys with the ones described, in order. A media type with a `*`
+inside its type or subtype, such as `application/x*y`, is one RFC 9110 admits and the
+client's parser refuses: it is this implementation's limit, not a key that makes the body
+unusable, so a call that would send it, under a binding's `media` or as the declarations'
+own choice, refuses before any challenge (`request-media-unimplemented`), another key is
+sent as usual, and a pull never writes one: a required body that only such a key could
+carry omits its target as `request-media-unimplemented`, and an optional one is offered
+without its body.
 
 The body becomes content by the first row of the kinds' content table that matches the
 media type chosen:
@@ -1152,6 +1159,10 @@ the adapter cannot refuse it without refusing a redirect the kinds follow.
   multipart member whose value is an array and whose property schema itself declares
   `contentEncoding`, where OA31-084 names only its `items`, and a 3.0 part schema with a
   `nullable` that is not a boolean and no `type`.
+- **A `*` inside a media type token.** The client's media parser refuses a type or subtype
+  holding `*` other than a range's own, which RFC 9110 admits. A binding `media`, a
+  declared request key or a part `contentType` such as `application/x*y` is refused here
+  before any challenge, and a pull does not write one.
 - **A redirect's next target.** The client resolves `Location` as RFC 3986 does and writes
   the result in the normal form of an http URI: scheme and host in lowercase, a default or
   empty port left out, an empty path as `/`, path and query as written. The kinds send its
@@ -1268,7 +1279,8 @@ is offered, since a value that is not an array can be sent; an array value refus
 `properties` is offered when the client reads a schema for its members. Another `multipart` type, which the kinds exclude, is never written. A
 target whose required request body nothing can choose media for is omitted as
 `request-media-unchosen`, or `request-media-unusable` when a declared key makes the body
-unusable, though a binding naming a media type is still called; an optional one is left
+unusable, or `request-media-unimplemented` when a key the client cannot read stands in
+the way, though a binding naming a media type is still called; an optional one is left
 out of the input and the binding and disclosed as `request-body-not-sendable`. When the
 kinds' own choice is a form
 no body is offered under, the only key declared, a required body omits the target as
