@@ -35,7 +35,7 @@
 //! default the client chooses a part's media type itself, so it is given the part's value,
 //! and a part whose media type it would choose otherwise than the kinds cannot be sent
 //! here (see [`client_media`]). Nor can a media-branch member whose body schema, or whose
-//! own part schema, the client cannot read ([`composed`]). Each pair a
+//! own part schema, the client cannot read ([`composed`], [`indexed`]). Each pair a
 //! style-branch member emits is a part carrying its name and the value's octets, with no
 //! `Content-Type` and no percent-encoding: the adapter checks and charges the pairs, and the
 //! client serializes the member's value into them. A part name that is not ASCII, or holds
@@ -899,7 +899,7 @@ fn readable(form: Form<'_>, multipart: bool) -> Option<(Rules, Option<&Value>, O
 /// which it reads for every media-branch member, under the 3.1 kind one with
 /// `patternProperties` or `unevaluatedProperties`, whose members it does not resolve, an
 /// `additionalProperties` that is neither a schema nor a boolean, and a selected schema it
-/// cannot read.
+/// cannot read ([`composed`], [`indexed`]).
 fn selected(
     schema: Option<&Value>,
     property: Option<&Value>,
@@ -920,12 +920,13 @@ fn selected(
         return None;
     }
     if let Some(property) = property {
-        return (!composed(property)).then(|| Some(property.clone()));
+        return (!composed(property) && indexed(property, rules.openapi30))
+            .then(|| Some(property.clone()));
     }
     match schema.get("additionalProperties") {
-        Some(additional) if additional.kind() == ValueKind::Object => {
-            (!composed(&additional)).then_some(Some(additional))
-        }
+        Some(additional) if additional.kind() == ValueKind::Object => (!composed(&additional)
+            && indexed(&additional, rules.openapi30))
+        .then_some(Some(additional)),
         Some(additional) if additional.kind() != ValueKind::Boolean => None,
         _ => Some(None),
     }
@@ -940,6 +941,49 @@ fn composed(schema: &Value) -> bool {
         || ["allOf", "anyOf", "oneOf", "not", "if", "then", "else"]
             .into_iter()
             .any(|keyword| schema.get(keyword).is_some())
+}
+
+/// Whether the client's schema index admits a schema it reads for a `multipart/form-data`
+/// part, which it refuses after any challenge otherwise: under the 3.0 kind an object;
+/// under the 3.1 kind an object or a boolean, whose `$id`, when present, is a string naming
+/// a URI reference with no user information and no fragment, which alone lets it hold
+/// `$schema`, and whose `$anchor` and `$dynamicAnchor` are anchor names. The index also
+/// resolves a relative `$id` against the schema's base, which this implementation does not
+/// track, so a relative one with no base is left to the client.
+fn indexed(schema: &Value, openapi30: bool) -> bool {
+    match schema.kind() {
+        ValueKind::Object => {}
+        ValueKind::Boolean => return !openapi30,
+        _ => return false,
+    }
+    if openapi30 {
+        return true;
+    }
+    let named = |id: &str| {
+        fluent_uri::UriRef::parse(id).is_ok_and(|uri| {
+            uri.authority().is_none_or(|a| a.userinfo().is_none())
+                && uri.fragment().is_none_or(|f| f.as_str().is_empty())
+        })
+    };
+    let resource = match schema.get("$id") {
+        None => false,
+        Some(id) if id.as_str().is_some_and(named) => true,
+        Some(_) => return false,
+    };
+    // An anchor name: a letter or `_`, then letters, digits, `-`, `_` and `.`.
+    let anchor = |name: &str| {
+        let mut chars = name.chars();
+        chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    (resource || schema.get("$schema").is_none())
+        && ["$anchor", "$dynamicAnchor"].into_iter().all(|keyword| {
+            schema
+                .get(keyword)
+                .is_none_or(|a| a.as_str().is_some_and(anchor))
+        })
 }
 
 /// Whether a form's schema is reached through a reference, which this implementation does not
@@ -1064,7 +1108,7 @@ fn member(
 /// each a part, its `items`, whatever its `type`. `Some(None)` when there is none, and the
 /// client goes by the value. `None` when the client refuses the parts: under the 3.1 kind
 /// an array member with `prefixItems`, whose items it does not type alike, an `items` that
-/// is not a schema or that it cannot read ([`composed`]), under the 3.0 kind a schema whose
+/// is not a schema or that it cannot read ([`composed`], [`indexed`]), under the 3.0 kind a schema whose
 /// `format` is not a string, which its coding fact reads for every part, and a schema it
 /// reaches through a reference, which this implementation does not read.
 fn client_schema(selected: Option<&Value>, array: bool, openapi30: bool) -> Option<Option<Value>> {
@@ -1086,6 +1130,7 @@ fn client_schema(selected: Option<&Value>, array: bool, openapi30: bool) -> Opti
     };
     if referenced(&schema, openapi30)
         || composed(&schema)
+        || !indexed(&schema, openapi30)
         || (openapi30 && schema.get("format").is_some_and(|f| f.as_str().is_none()))
     {
         return None;
@@ -1203,16 +1248,18 @@ pub(crate) enum Projected {
 /// declared member must also be one a part can carry, its media type one the client
 /// chooses: so every member must plan, a style-branch member must name a combination OAS
 /// defines under a part name that can be sent, and a media-branch member's name must be one
-/// a part can carry. A multipart schema that declares no `properties` holds only members
-/// whose values choose their media types, so the client must select for them a schema it
-/// reads ([`selected`]).
+/// a part can carry. A multipart schema that declares no member, with no `properties` or
+/// an empty one, holds only members whose values choose their media types, so the client
+/// must select for them a schema it reads ([`selected`]), or every member is refused.
 pub(crate) fn projected<'f>(form: Form<'f>, multipart: bool) -> Option<Vec<(String, Projected)>> {
     let (rules, schema, properties) = readable(form, multipart)?;
     let declared = match properties.as_ref().map(Value::members) {
-        Some(Some(declared)) => declared,
+        Some(Some(declared)) if declared.len() > 0 => declared,
         Some(None) if multipart => return None,
         Some(None) => return Some(Vec::new()),
-        None => {
+        // With no member declared, every member a body holds is one whose value chooses its
+        // media type, so in multipart the client must select a schema it reads for it.
+        _ => {
             if multipart {
                 let additional = selected(schema, None, rules)?;
                 let array = rules.property_type(additional.as_ref()) == Some("array");
@@ -1385,13 +1432,19 @@ fn byte_string(property: Option<&Value>) -> bool {
 /// map cannot be read. A media-branch `contentType` that is not one or more media types,
 /// or holds CR or LF, makes it unusable; in `multipart/form-data` so does a required
 /// Encoding header other than `Content-Type`, and this implementation counts one reached
-/// through `$ref` among them, since it may be required.
+/// through `$ref` among them, since it may be required. An entry that is not an object,
+/// and in multipart a header other than `Content-Type` that is not a Header Object (an
+/// object with no `name` or `in`), are not read here, and the client refuses them.
 fn encodings_usable(encoding: Option<&Value>, rules: Rules) -> Option<bool> {
     let multipart = rules.multipart;
     let Some(encoding) = encoding else {
         return Some(true);
     };
     for (_, entry) in encoding.members()? {
+        // The client reads an Encoding Object it applies as an object.
+        if entry.kind() != ValueKind::Object {
+            return Some(false);
+        }
         if !rules.styled(Some(&entry))
             && let Some(declared) = entry.get("contentType")
         {
@@ -1405,7 +1458,12 @@ fn encodings_usable(encoding: Option<&Value>, rules: Rules) -> Option<bool> {
                 if name.eq_ignore_ascii_case("content-type") {
                     continue;
                 }
-                if header.get("$ref").is_some()
+                // The client reads each other header as a Header Object: an object with no
+                // `name` or `in`.
+                if header.kind() != ValueKind::Object
+                    || header.get("name").is_some()
+                    || header.get("in").is_some()
+                    || header.get("$ref").is_some()
                     || header
                         .get("required")
                         .is_some_and(|r| r.as_bool() != Some(false))

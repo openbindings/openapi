@@ -1932,3 +1932,221 @@ async fn a_property_schema_of_another_dialect_makes_a_form_body_unusable() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_multipart_schema_or_encoding_the_client_refuses_is_refused_first() {
+    // The client reads each schema it selects for a media-branch part through its schema
+    // index, which refuses a node that is not a schema (an object, or in 3.1 a boolean), and
+    // in 3.1 one holding `$schema` where no resource begins, an `$id` that is not a string
+    // or names a fragment, or an `$anchor` or `$dynamicAnchor` that is not an anchor name.
+    // It reads each Encoding Object it applies, and each Encoding header but `Content-Type`
+    // as a Header Object. Each is refused before any challenge; a pull does not offer a
+    // required body holding one and offers an optional one without it.
+    let string = json!({"type": "string"});
+    let dialect = "https://json-schema.org/draft/2020-12/schema";
+    let body = |properties: Value, extra: Value| {
+        let mut schema = json!({"type": "object", "properties": properties});
+        for (k, v) in extra.as_object().unwrap() {
+            schema[k] = v.clone();
+        }
+        schema
+    };
+    // The member's schema, the body schema's other members, its encoding, and an input the
+    // client refuses.
+    let mut cases = vec![
+        (
+            "3.1.2",
+            json!({"p": {"$schema": dialect, "type": "string"}, "w": string}),
+            json!({}),
+            None,
+            r#"{"body":{"p":"a"}}"#,
+        ),
+        (
+            "3.1.2",
+            json!({"p": {"$id": 5, "type": "string"}, "w": string}),
+            json!({}),
+            None,
+            r#"{"body":{"p":"a"}}"#,
+        ),
+        (
+            "3.1.2",
+            json!({"p": {"$id": "https://example.test/p#part", "type": "string"}, "w": string}),
+            json!({}),
+            None,
+            r#"{"body":{"p":"a"}}"#,
+        ),
+        (
+            "3.1.2",
+            json!({"p": {"$anchor": "1st", "type": "string"}, "w": string}),
+            json!({}),
+            None,
+            r#"{"body":{"p":"a"}}"#,
+        ),
+        (
+            "3.1.2",
+            json!({"p": {"$dynamicAnchor": 5, "type": "string"}, "w": string}),
+            json!({}),
+            None,
+            r#"{"body":{"p":"a"}}"#,
+        ),
+        (
+            "3.1.2",
+            json!({"p": 5, "w": string}),
+            json!({}),
+            None,
+            r#"{"body":{"p":"AAE="}}"#,
+        ),
+        (
+            "3.0.4",
+            json!({"p": true, "w": string}),
+            json!({}),
+            None,
+            r#"{"body":{"p":"a"}}"#,
+        ),
+        (
+            "3.1.2",
+            json!({"p": {"type": "array", "items": {"$schema": dialect, "type": "string"}}, "w": string}),
+            json!({}),
+            None,
+            r#"{"body":{"p":["a"]}}"#,
+        ),
+        (
+            "3.1.2",
+            json!({"w": string}),
+            json!({"additionalProperties": {"$schema": dialect, "type": "string"}}),
+            None,
+            r#"{"body":{"p":"a"}}"#,
+        ),
+        (
+            "3.0.4",
+            json!({"w": string}),
+            json!({"additionalProperties": {"type": "array", "items": 5}}),
+            None,
+            r#"{"body":{"p":["a"]}}"#,
+        ),
+    ];
+    // Encoding Objects and headers the client cannot read make the body unusable here,
+    // whatever is sent.
+    for encoding in [
+        json!({"p": "text/plain"}),
+        json!({"p": {"headers": {"X-Trace": 5}}}),
+        json!({"p": {"headers": {"X-Trace": {"name": "X-Trace", "schema": string}}}}),
+        json!({"p": {"headers": {"X-Trace": {"in": "header"}}}}),
+    ] {
+        cases.push((
+            "3.1.2",
+            json!({"p": string, "w": string}),
+            json!({}),
+            Some(encoding),
+            r#"{"body":{"w":"a"}}"#,
+        ));
+    }
+    for (version, properties, extra, encoding, refused) in cases {
+        let mut media = json!({"schema": body(properties, extra)});
+        if let Some(encoding) = encoding {
+            media["encoding"] = encoding;
+        }
+        for ask in ASKS {
+            let mut target = document(
+                ask,
+                "/upload",
+                "post",
+                json!({
+                    "requestBody": {"required": true, "content": {"multipart/form-data": media}},
+                    "responses": {"204": {"description": "empty"}}
+                }),
+                None,
+            );
+            target["openapi"] = json!(version);
+            let whole = media.get("encoding").is_some();
+            check(Case {
+                name: &format!("{ask:?} {version} {media}"),
+                document: target.clone(),
+                binding: json!({"path": "/upload", "method": "post"}),
+                context: None,
+                refused: Some(refused),
+                challenged: (!whole).then_some(r#"{"body":{"w":"abc"}}"#),
+                reason: "body-unsendable",
+                every_input: false,
+            })
+            .await;
+            // A member the schema does not declare is refused, but a body holding declared
+            // members alone is sent, so a pull offers it.
+            if media["schema"].get("additionalProperties").is_some() {
+                assert!(offered_with_body(&target).await, "{version} {media}");
+                continue;
+            }
+            assert_eq!(
+                omitted(&target).await,
+                [(
+                    "/paths/~1upload/post".to_owned(),
+                    "openbindings.openapi.form-body-unimplemented".to_owned()
+                )],
+                "{version} {media}"
+            );
+            target["paths"]["/upload"]["post"]["requestBody"]["required"] = json!(false);
+            assert!(offered_without_body(&target).await, "{version} {media}");
+        }
+    }
+    // A body whose schema declares no member but leaves the client no schema it reads for
+    // one is refused for every member: a pull offers none of it.
+    for schema in [
+        json!({"type": "object", "properties": {}, "oneOf": [{"required": ["a"]}]}),
+        json!({"type": "object", "properties": {}, "additionalProperties": {"anyOf": [string]}}),
+    ] {
+        let target = document(
+            Ask::Credential,
+            "/upload",
+            "post",
+            json!({
+                "requestBody": {"required": true, "content": {"multipart/form-data": {"schema": schema}}},
+                "responses": {"204": {"description": "empty"}}
+            }),
+            None,
+        );
+        assert_eq!(
+            omitted(&target).await,
+            [(
+                "/paths/~1upload/post".to_owned(),
+                "openbindings.openapi.form-body-unimplemented".to_owned()
+            )],
+            "{schema}"
+        );
+    }
+    // Schemas the client reads are still sent: an embedded resource of JSON Schema 2020-12,
+    // and an anchor.
+    for property in [
+        json!({"$id": "https://example.test/p", "$schema": dialect, "type": "string"}),
+        json!({"$anchor": "part", "type": "string"}),
+    ] {
+        for ask in ASKS {
+            let target = document(
+                ask,
+                "/upload",
+                "post",
+                json!({
+                    "requestBody": {"required": true, "content": {"multipart/form-data": {
+                        "schema": {"type": "object", "properties": {"p": property}}
+                    }}},
+                    "responses": {"204": {"description": "empty"}}
+                }),
+                None,
+            );
+            let data = sdk::source_data(&target, None);
+            let request = sdk::request(
+                KIND_31,
+                &data,
+                &json!({"path": "/upload", "method": "post"}),
+                None,
+            );
+            let decided = OpenApi::default().pre_request(
+                &request,
+                Some(&JsonValue::parse(r#"{"body":{"p":"a"}}"#).unwrap()),
+            );
+            assert!(
+                matches!(decided, Ok(PreRequest::Challenge(_))),
+                "{ask:?} {property}: {decided:?}"
+            );
+        }
+    }
+}

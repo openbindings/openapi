@@ -1155,9 +1155,18 @@ the adapter cannot refuse it without refusing a redirect the kinds follow.
   every media-branch member, and of each part's schema whatever its media type, and
   reads none of a schema holding `allOf`, `anyOf`, `oneOf`, `not`, `if`, `then` or `else`
   or of a `false` schema, so it refuses such a member, which the kinds send; and it
-  follows a 3.1 `$dynamicRef`, which the adapter does not read. The adapter refuses each
-  of these before any challenge, and a pull does not offer a required body holding one
-  and offers an optional one without its body. It also takes
+  follows a 3.1 `$dynamicRef`, which the adapter does not read. Its schema index refuses
+  each such schema that is not a schema node (an object, or in 3.1 a boolean) and, in 3.1,
+  one holding `$schema` where no resource begins, an `$id` that is not a string naming a
+  URI reference with no user information and no fragment, or an `$anchor` or
+  `$dynamicAnchor` that is not an anchor name. It reads each Encoding Object it applies as
+  an object, and each Encoding header but `Content-Type` as a Header Object, with no `name`
+  or `in`. The adapter refuses each of these before any challenge, an Encoding Object or
+  header for any member, and a pull does not offer a required body holding one and offers
+  an optional one without its body; a member the schema does not declare is refused when
+  sent, so a schema declaring none offers no body. One index refusal is left to the
+  client, after any challenge: a relative `$id` with no base to resolve against, such as
+  one in a document embedded without `location`. It also takes
   a part, and frames a body, only in UTF-8, so a part whose media type names
   `charset=us-ascii`, which the kinds send when its text is ASCII, and a body whose
   `multipart/form-data` media type names any charset but UTF-8, refuse here before any
@@ -1285,8 +1294,9 @@ refuses whatever its value ([what waits on the client](#what-waits-on-the-client
 as one whose schema or `items` holds an applicator or is `false`, or a media-branch member
 of a body schema that does, keeps it from being offered. A member not typed `array` whose `items` declares a coding
 is offered, since a value that is not an array can be sent; an array value refuses
-(ruling R3-12). A schema that declares no
-`properties` is offered when the client reads a schema for its members. Another `multipart` type, which the kinds exclude, is never written. A
+(ruling R3-12). A schema that declares no member, with no `properties` or an empty one, is
+offered only when the client reads a schema for its members, since every member sent
+would otherwise refuse. Another `multipart` type, which the kinds exclude, is never written. A
 target whose required request body nothing can choose media for is omitted as
 `request-media-unchosen`, or `request-media-unusable` when a declared key makes the body
 unusable, or `request-media-unimplemented` when a key the client cannot read stands in
