@@ -1,8 +1,8 @@
 //! Redirects. A 301, 302, 303, 307 or 308 with a usable `Location` is followed, up to 20
 //! times, each hop a separate `Transport::execute` call: 303 makes every method but GET and
 //! HEAD a GET without content, 301 and 302 turn POST into GET without content, and
-//! otherwise the method and content are repeated (a 303 to a GET with content waits on a
-//! client change). Credentials stay on the original origin. An https to http hop, a 3xx
+//! otherwise the method and content are repeated, a 3.1 GET's content on a 303 included.
+//! Credentials stay on the original origin. An https to http hop, a 3xx
 //! without `Location` and an unusable `Location` are not followed: that 3xx is the final
 //! response, a non-2xx no `failure` maps. More redirects than the limit, incomplete header
 //! evidence and an opaque redirect are exchange failures.
@@ -865,7 +865,6 @@ async fn dropping_the_invocation_cancels_a_pending_hop() {
 }
 
 #[tokio::test]
-#[ignore = "needs client change: the client's redirect step makes a 303 to a GET drop its content and content fields"]
 async fn a_303_keeps_a_get_and_its_content() {
     // OA31-113 and OA31-114: a 303 after GET or HEAD keeps the method, so the content and
     // the content fields a 3.1 GET carries are repeated, `Content-Language` included.

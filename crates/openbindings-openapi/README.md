@@ -712,9 +712,8 @@ the adapter does not repeat:
 - **Methods and content.** A 303 changes every method but GET and HEAD to GET without
   content; 301 and 302 turn POST into GET without content; otherwise the method and
   content are repeated. Dropping the content also drops `Content-Type`,
-  `Content-Encoding`, `Content-Language` and `Content-Location`. The pinned client still
-  drops a GET's content on a 303, so a 3.1 GET that carries content is followed without it
-  ([what waits on the client](#what-waits-on-the-client)).
+  `Content-Encoding`, `Content-Language` and `Content-Location`, so a 3.1 GET that
+  carries content keeps it, and its content fields, on a 303.
 - **Target.** `Location` resolves against the request's target as a URI reference, and
   its fragment is dropped. The result is the next target exactly: no query pair is added
   or removed, so a query API key reaches the next request only when `Location` carries
@@ -995,9 +994,9 @@ challenge describes.
 
 Some rules of the kinds cannot be applied in full until the pinned client changes. Where
 the adapter could send a request the kinds would not, it refuses instead, which the kinds
-allow; none of these leaves a request unrefused that the kinds would refuse. The two
-redirect items are the exception: a followed redirect's next request is the client's to
-derive, and the adapter cannot refuse it without refusing a redirect the kinds follow.
+allow; none of these leaves a request unrefused that the kinds would refuse. The redirect
+item is the exception: a followed redirect's next request is the client's to derive, and
+the adapter cannot refuse it without refusing a redirect the kinds follow.
 
 - **`allowReserved`.** The client's reserved expansion passes `'`, where the kinds encode
   it, so a parameter or form member with `allowReserved` refuses here.
@@ -1005,14 +1004,14 @@ derive, and the adapter cannot refuse it without refusing a redirect the kinds f
   where the kinds send none, and chooses no part media type for a member without a
   property schema or one whose `type` includes `"null"`, where the kinds decide by the
   value or by the other type. A body needing one of these refuses here.
-- **A 303 after a GET with content.** The client's redirect step turns every method but
-  HEAD into GET without content, so a 3.1 GET that carries content is followed without its
-  content and content fields, where the kinds repeat them. The redirect test
-  `a_303_keeps_a_get_and_its_content` is ignored until the client changes.
-- **A redirect's next target.** The client resolves `Location` as RFC 3986 does and sends
-  the result as resolved; the kinds send its URL Standard serialization. Native and Fetch
-  hosts parse the target that way, but a custom host sending the prepared target verbatim
-  could send a `Location` host in capitals as written.
+- **A redirect's next target.** The client resolves `Location` as RFC 3986 does and writes
+  the result in the normal form of an http URI: scheme and host in lowercase, a default or
+  empty port left out, an empty path as `/`, path and query as written. The kinds send its
+  URL Standard serialization, which differs for a `'` in the query, a percent-encoded dot
+  segment, an IPv4 shorthand, an uncompressed IPv6 address or a percent-encoded host.
+  Native and Fetch hosts refuse a target their URL parser would change, so there such a
+  redirect fails as an exchange failure where the kinds follow it; a custom host sending
+  the prepared target verbatim sends it as the client wrote it.
 
 ## Description and source checking
 
