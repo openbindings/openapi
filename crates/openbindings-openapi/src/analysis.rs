@@ -747,8 +747,15 @@ fn profile(
                     }
                     // An `http` scheme other than `basic` and `bearer` makes its alternative
                     // unusable (OA31-098), a scheme the kinds exclude (OA31-132); other
-                    // alternatives stay usable.
-                    SecurityScheme::Unsupported { type_name } if type_name.starts_with("http:") => {
+                    // alternatives stay usable. The scheme's own `type` decides: the client
+                    // labels such a scheme `http:<scheme>` but passes any other `type` it
+                    // does not know through as written, which may read the same.
+                    SecurityScheme::Unsupported { .. }
+                        if r.declaration
+                            .target
+                            .get("type")
+                            .is_some_and(|t| t.as_str() == Some("http")) =>
+                    {
                         alternative.defective = true;
                         alternative.excluded = true;
                         alternative.schemes.insert(r.name.clone(), Family::Excluded);

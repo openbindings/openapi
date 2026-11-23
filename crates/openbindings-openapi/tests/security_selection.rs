@@ -839,3 +839,36 @@ async fn an_http_scheme_other_than_basic_or_bearer_disables_its_alternative() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_security_scheme_typed_like_the_clients_http_label_is_not_an_http_scheme() {
+    // The client labels an `http` scheme it does not implement `http:<scheme>`, and passes any
+    // other `type` it does not know through as written. A scheme whose `type` is the string
+    // `http:digest` is no `http` scheme at all, so OA31-098's exclusion does not apply to it:
+    // the target stays implementation-unsupported, as for any `type` this implementation does
+    // not implement, and is never reported excluded.
+    for (kind, version) in KINDS {
+        let mut document = document(version);
+        document["components"]["securitySchemes"]["Odd"] = json!({"type": "http:digest"});
+        document["paths"].as_object_mut().unwrap().insert(
+            "/odd".into(),
+            json!({"get": {"security": [{"Odd": []}], "responses": {"204": {"description": "empty"}}}}),
+        );
+        let src = source(kind, &document, None);
+        let result = sdk::pulled(&OpenApi::default(), &src.kind, &src.data).await;
+        let report = sdk::result_json(&result)["report"].clone();
+        let entry = report["omitted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["details"]["target"] == "/paths/~1odd/get")
+            .cloned()
+            .unwrap();
+        assert_eq!(entry["status"], "implementation-unsupported", "{version}");
+        assert_eq!(
+            entry["reasonCode"], "openbindings.openapi.security-unimplemented",
+            "{version}"
+        );
+        assert!(entry.get("rule").is_none(), "{version}");
+    }
+}
