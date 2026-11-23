@@ -592,8 +592,9 @@ and values percent-encoded as in a query (a space `%20`, `*` `%2A`, `~` as writt
 under `allowReserved` its values as a query parameter's are. Any
 other member is its value under its Encoding Object's `contentType`, or OAS's default for
 its property schema (`object` JSON, `string`, `number`, `integer` or `boolean` text, a
-`string` with `contentEncoding` its own text, a schema without `type` Base64 octets, none
-by the value's JSON type), with JSON compact and its members sorted; its name and value
+`string` or a schema without `type` declaring `contentEncoding` its own text (OA31-085,
+ruling R3-10), any other schema without `type` Base64 octets, none by the value's JSON
+type), with JSON compact and its members sorted; its name and value
 take the URL Standard's `application/x-www-form-urlencoded` serializer: a space `+`, ASCII
 alphanumerics and `*-._` as themselves, every other octet `%HH`, and a line break in text
 `%0D%0A` (ruling R3-5). An array member is one field per item under its media type,
@@ -625,8 +626,9 @@ member or its member name holding `[` or `]`, cannot be sent, with or without
 `allowReserved`; a percent-encoded triple is data. The adapter checks and charges the
 pairs, and gives the client the member's value to serialize. A part name that is not
 ASCII or holds `"`, `\` or a control
-character, a `string` member with `contentEncoding`, text in a charset other than UTF-8 or
-US-ASCII, and non-ASCII text under `charset=us-ascii` cannot be sent; text with no
+character, a part whose schema declares `contentEncoding`, the member's property schema or
+an array member's `items` whatever `type` it declares (OA31-084, ruling R3-10), text in a
+charset other than UTF-8 or US-ASCII, and non-ASCII text under `charset=us-ascii` cannot be sent; text with no
 `charset`, a style-branch part's included, is sent as its UTF-8 octets, which RFC 7578
 reads in the form's charset. A property `type` that includes
 `"null"` chooses by its other type. A required Encoding header other than `Content-Type`
@@ -657,8 +659,9 @@ is keyed on its Schema Object's `type`, a string naming one of OAS 3.0's six typ
 Base64 octets, `string`, `number`, `integer` or `boolean` text, an array's items by
 `items`, and no schema, no `type` or another `type` following the value, where 3.1 sends a
 schema without `type` as octets. A `string` with `format: byte` is sent as its own text in
-form-urlencoded content, whatever its `contentType`, and cannot be sent in multipart,
-where `contentEncoding` carries no meaning. `jsonSchemaDialect` and `$schema` carry no
+form-urlencoded content, whatever its `contentType`, and a multipart part whose schema,
+the member's property schema or an array member's `items`, declares `format: byte` cannot
+be sent (OA30-019, ruling R3-10), where `contentEncoding` carries no meaning. `jsonSchemaDialect` and `$schema` carry no
 meaning either. The same refusal for now applies to a property or `items` schema behind a
 Reference Object, and a multipart member whose media type its value decides is a part as
 in 3.1.
@@ -1213,8 +1216,8 @@ a range, `*/*` or `application/*` as `application/json` and `text/*` as `text/pl
 form-urlencoded body is offered unless this implementation sends nothing under it, whatever
 its members, such as one whose schema is reached through `$ref`. A `multipart/form-data`
 body is offered only when every member its schema declares can be sent as a part: one in
-a part it cannot carry (a 3.1 `contentEncoding` string, a 3.0 `format: byte` string, a
-name outside printable ASCII, a style combination OAS does not define) or one the client
+a part it cannot carry (one whose schema or `items` declares `contentEncoding` in 3.1 or
+`format: byte` in 3.0, a name outside printable ASCII, a style combination OAS does not define) or one the client
 refuses whatever its value ([what waits on the client](#what-waits-on-the-client)) keeps
 it from being offered. A schema that declares no `properties` is offered when the client
 reads a schema for its members. Another `multipart` type, which the kinds exclude, is never written. A

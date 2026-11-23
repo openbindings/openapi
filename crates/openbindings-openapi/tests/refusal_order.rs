@@ -86,7 +86,8 @@ async fn check(case: Case<'_>) {
         every_input,
     } = case;
     let data = sdk::source_data(&document, None);
-    let request = || sdk::request(KIND_31, &data, &binding, context.as_ref());
+    let kind = kind_of(&document);
+    let request = || sdk::request(kind, &data, &binding, context.as_ref());
     let parse = |text: Option<&str>| text.map(|t| JsonValue::parse(t).unwrap());
     let provider = OpenApi::default();
     // The reason outside the portable record.
@@ -131,10 +132,22 @@ async fn check(case: Case<'_>) {
     }
 }
 
+/// The kind a document's `openapi` version names.
+fn kind_of(document: &Value) -> &'static str {
+    if document["openapi"]
+        .as_str()
+        .is_some_and(|v| v.starts_with("3.0"))
+    {
+        openbindings_openapi::KIND_30
+    } else {
+        KIND_31
+    }
+}
+
 /// The pull's omissions for a document: each target pointer with its reason code.
 async fn omitted(document: &Value) -> Vec<(String, String)> {
     let data = sdk::source_data(document, None);
-    let result = sdk::pulled(&OpenApi::default(), KIND_31, &data).await;
+    let result = sdk::pulled(&OpenApi::default(), kind_of(document), &data).await;
     sdk::omissions(&result)
         .into_iter()
         .map(|(target, _, code)| (target, code))
@@ -663,5 +676,70 @@ async fn a_multipart_part_whose_media_names_a_charset_the_client_refuses_is_refu
             every_input: false,
         })
         .await;
+    }
+}
+
+#[tokio::test]
+async fn a_multipart_part_whose_schema_declares_a_content_coding_is_refused_first() {
+    // OA31-084 and OA30-019, as ruling R3-10 reads them: a `multipart/form-data` part whose
+    // schema declares `contentEncoding` (3.1) or `format: byte` (3.0) cannot be sent, the
+    // schema being the member's property schema or, for an array member, its `items`,
+    // whatever `type` it declares. Such a part is refused before any challenge, and a pull
+    // offers no body holding one.
+    for (version, coded) in [
+        (
+            "3.1.2",
+            json!({"type": "array", "items": {"type": "string", "contentEncoding": "base64"}}),
+        ),
+        ("3.1.2", json!({"contentEncoding": "base64"})),
+        (
+            "3.1.2",
+            json!({"type": "integer", "contentEncoding": "base64"}),
+        ),
+        (
+            "3.0.4",
+            json!({"type": "array", "items": {"type": "string", "format": "byte"}}),
+        ),
+        ("3.0.4", json!({"format": "byte"})),
+    ] {
+        for ask in ASKS {
+            let mut target = document(
+                ask,
+                "/upload",
+                "post",
+                json!({
+                    "requestBody": {"required": true, "content": {"multipart/form-data": {
+                        "schema": {"type": "object", "properties": {"v": coded, "w": {"type": "string"}}}
+                    }}},
+                    "responses": {"204": {"description": "empty"}}
+                }),
+                None,
+            );
+            target["openapi"] = json!(version);
+            let value = if coded["type"] == "array" {
+                r#"{"body":{"v":["AAE="]}}"#
+            } else {
+                r#"{"body":{"v":"AAE="}}"#
+            };
+            check(Case {
+                name: &format!("{ask:?} {version} {coded}"),
+                document: target.clone(),
+                binding: json!({"path": "/upload", "method": "post"}),
+                context: None,
+                refused: Some(value),
+                challenged: Some(r#"{"body":{"w":"abc"}}"#),
+                reason: "body-unsendable",
+                every_input: false,
+            })
+            .await;
+            assert_eq!(
+                omitted(&target).await,
+                [(
+                    "/paths/~1upload/post".to_owned(),
+                    "openbindings.openapi.form-body-unimplemented".to_owned()
+                )],
+                "{version} {coded}"
+            );
+        }
     }
 }

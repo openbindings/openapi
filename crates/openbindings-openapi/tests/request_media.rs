@@ -1089,6 +1089,42 @@ async fn a_part_is_refused_before_any_challenge_where_the_client_reads_another_s
 }
 
 #[tokio::test]
+async fn a_form_urlencoded_member_declaring_content_encoding_is_its_own_text() {
+    // OA31-085, as ruling R3-10 reads OA31-084: in form-urlencoded content a member or item
+    // whose schema declares `contentEncoding` is sent as its own text, a schema without
+    // `type` included, which would otherwise be Base64 octets (OA31-078).
+    let mut document = document("3.1.2");
+    document["paths"].as_object_mut().unwrap().insert(
+        "/coded".into(),
+        json!({"post": {
+            "requestBody": {"content": {"application/x-www-form-urlencoded": {"schema": {
+                "type": "object",
+                "properties": {
+                    "c": {"contentEncoding": "base64"},
+                    "cs": {"type": "array", "items": {"contentEncoding": "base64"}},
+                    "raw": {}
+                }
+            }}}},
+            "responses": {"204": {"description": "empty"}}
+        }}),
+    );
+    let src = source(KIND_31, &document, None);
+    let wire = send(
+        &src,
+        "/coded",
+        "post",
+        None,
+        r#"{"body":{"c":"AAE=","cs":["AAE=","AQ=="],"raw":"AAE="}}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        wire.body.as_deref(),
+        Some("c=AAE%3D&cs=AAE%3D&cs=AQ%3D%3D&raw=%00%01")
+    );
+}
+
+#[tokio::test]
 async fn a_form_array_member_is_one_field_per_item_under_its_media_type() {
     // OA31-080: an array member is one field per item, each with the media type OA31-078
     // gives it, a declared `contentType` included; a null item contributes nothing. An item
