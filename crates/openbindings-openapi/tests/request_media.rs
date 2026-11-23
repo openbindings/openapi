@@ -595,12 +595,11 @@ async fn multipart_bodies_are_parts_in_name_order_framed_by_the_client() {
         }
         // A required Encoding header other than `Content-Type`, and a `contentType` that is
         // not a media type, make the request body unusable, even when that member is not
-        // sent. A style-branch part is refused here: the client gives it a `Content-Type`.
+        // sent.
         for (path, input) in [
             ("/required-header", r#"{"body":{"g":"x"}}"#),
             ("/bad-type/multipart", r#"{"body":{"g":"x"}}"#),
             ("/bad-type/application", r#"{"body":{"g":"x"}}"#),
-            ("/styled", r#"{"body":{"v":"x"}}"#),
         ] {
             assert_eq!(
                 send(&src, path, "post", None, input)
@@ -611,6 +610,176 @@ async fn multipart_bodies_are_parts_in_name_order_framed_by_the_client() {
                 "{version} {path}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn a_style_branch_multipart_member_is_its_pairs_as_parts_without_content_type() {
+    // OA31-077 and OA31-082: a member whose Encoding Object sets `style`, `explode` or
+    // `allowReserved` is serialized as a query parameter with those fields would be, its
+    // `contentType` ignored, and each name/value pair is a part whose `Content-Disposition`
+    // carries the name and whose content is the value's UTF-8 octets, not percent-encoded,
+    // with no `Content-Type`. Object members go in name order and numbers are canonical.
+    let mut document = document("3.1.2");
+    document["paths"].as_object_mut().unwrap().insert(
+        "/styled".into(),
+        json!({"post": {
+            "requestBody": {"content": {"multipart/form-data": {
+                "schema": {"type": "object", "properties": {
+                    "v": {"type": "string"},
+                    "e": {"type": "array", "items": {"type": "string"}},
+                    "j": {"type": "array", "items": {"type": "string"}},
+                    "s": {"type": "array", "items": {"type": "string"}},
+                    "p": {"type": "array", "items": {"type": "string"}},
+                    "d": {"type": "object"},
+                    "o": {"type": "object"},
+                    "m": {"type": "object"}
+                }},
+                "encoding": {
+                    "v": {"style": "form", "contentType": "application/json"},
+                    "e": {"explode": true},
+                    "j": {"style": "form", "explode": false},
+                    "s": {"style": "spaceDelimited", "explode": false},
+                    "p": {"style": "pipeDelimited", "explode": false},
+                    "d": {"style": "deepObject", "explode": true},
+                    "o": {"style": "form"},
+                    "m": {"contentType": "application/json"}
+                }
+            }}},
+            "responses": {"204": {"description": "empty"}}
+        }}),
+    );
+    let src = source(KIND_31, &document, None);
+    let body = r#"{"body":{"v":"a b/c","e":["1","2"],"j":["a","b"],"s":["x","y"],"p":["x","y"],"d":{"b":1.50,"a":"x y"},"o":{"k":"v"},"m":{"n":1e2}}}"#;
+    let wire = send(&src, "/styled", "post", None, body).await.unwrap();
+    let content_type = wire.header("content-type").unwrap();
+    let boundary = content_type
+        .strip_prefix("multipart/form-data; boundary=")
+        .unwrap();
+    let part = |name: &str, content: &str| {
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{content}\r\n"
+        )
+    };
+    let expected = [
+        part("d[a]", "x y"),
+        part("d[b]", "1.5"),
+        part("e", "1"),
+        part("e", "2"),
+        part("j", "a,b"),
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"m\"\r\nContent-Type: application/json\r\n\r\n{{\"n\":100}}\r\n"
+        ),
+        part("k", "v"),
+        part("p", "x|y"),
+        part("s", "x y"),
+        part("v", "a b/c"),
+        format!("--{boundary}--\r\n"),
+    ]
+    .concat();
+    assert_eq!(wire.body.as_deref(), Some(expected.as_str()));
+    // Data holding its style's delimiter cannot be sent, as in a query: a space under
+    // `spaceDelimited`, `|` under `pipeDelimited`, and `[` or `]` in a `deepObject` member
+    // name; nor can an item that is not a scalar. A part without `Content-Type` is read as
+    // `text/plain` (RFC 7578 section 4.4), so, as for a media-branch text part, non-ASCII
+    // text is not sent without `charset=utf-8`, which such a part cannot carry.
+    for input in [
+        r#"{"body":{"v":"é"}}"#,
+        r#"{"body":{"s":["x y"]}}"#,
+        r#"{"body":{"p":["x|y"]}}"#,
+        r#"{"body":{"d":{"a]":"x"}}}"#,
+        r#"{"body":{"e":[["x"]]}}"#,
+    ] {
+        assert_eq!(
+            send(&src, "/styled", "post", None, input)
+                .await
+                .unwrap_err()
+                .code(),
+            "ERR_REFUSED",
+            "{input}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_member_with_a_null_type_or_no_property_schema_takes_its_media_from_the_rest() {
+    // OA31-078 and OA31-079: a property schema's `type` is one type name or one with
+    // `"null"`, which chooses by the other name; a member without a property schema takes
+    // its media type from its value's JSON type, by the first four rows.
+    let mut document = document("3.1.2");
+    document["components"] =
+        json!({"securitySchemes": {"Token": {"type": "http", "scheme": "bearer"}}});
+    let paths = document["paths"].as_object_mut().unwrap();
+    let schema = json!({"type": "object", "properties": {
+        "t": {"type": ["string", "null"]},
+        "o": {"type": ["null", "object"]}
+    }});
+    for media in ["multipart/form-data", "application/x-www-form-urlencoded"] {
+        paths.insert(
+            format!("/nullable/{}", media.split('/').next().unwrap()),
+            json!({"post": {
+                "requestBody": {"content": {media: {"schema": schema}}},
+                "responses": {"204": {"description": "empty"}}
+            }}),
+        );
+    }
+    paths.insert(
+        "/nullable/secured".into(),
+        json!({"post": {
+            "security": [{"Token": []}],
+            "requestBody": {"content": {"multipart/form-data": {"schema": schema}}},
+            "responses": {"204": {"description": "empty"}}
+        }}),
+    );
+    let src = source(KIND_31, &document, None);
+    let wire = send(
+        &src,
+        "/nullable/multipart",
+        "post",
+        None,
+        r#"{"body":{"t":"x","o":{"b":1.50,"a":true}}}"#,
+    )
+    .await
+    .unwrap();
+    let content_type = wire.header("content-type").unwrap();
+    let boundary = content_type
+        .strip_prefix("multipart/form-data; boundary=")
+        .unwrap();
+    let part = |name: &str, media: &str, content: &str| {
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\nContent-Type: {media}\r\n\r\n{content}\r\n"
+        )
+    };
+    let expected = [
+        part("o", "application/json", r#"{"a":true,"b":1.5}"#),
+        part("t", "text/plain", "x"),
+        format!("--{boundary}--\r\n"),
+    ]
+    .concat();
+    assert_eq!(wire.body.as_deref(), Some(expected.as_str()));
+    let body = r#"{"body":{"t":"x","o":{"b":1.50,"a":true},"s":"y","n":7,"j":{"k":[1]}}}"#;
+    let wire = send(&src, "/nullable/application", "post", None, body)
+        .await
+        .unwrap();
+    assert_eq!(
+        wire.body.as_deref(),
+        Some("j=%7B%22k%22%3A%5B1%5D%7D&n=7&o=%7B%22a%22%3Atrue%2C%22b%22%3A1.5%7D&s=y&t=x")
+    );
+    // The client chooses no multipart part media type by value, so a member without a
+    // property schema is refused here, before any credential is asked for.
+    for (path, input) in [
+        ("/nullable/multipart", r#"{"body":{"s":"y"}}"#),
+        ("/nullable/multipart", r#"{"body":{"j":{"k":[1]}}}"#),
+        ("/nullable/secured", r#"{"body":{"s":"y"}}"#),
+    ] {
+        assert_eq!(
+            send(&src, path, "post", None, input)
+                .await
+                .unwrap_err()
+                .code(),
+            "ERR_REFUSED",
+            "{path} {input}"
+        );
     }
 }
 

@@ -25,18 +25,22 @@
 //!
 //! In `multipart/form-data`, each media-branch field is a part carrying its media type,
 //! with `filename="blob"` when that media type falls in the content table's last row; the
-//! client frames the parts and chooses a boundary that occurs in none of them. A part name
-//! that is not ASCII, or holds `"`, `\`, or a control character, and a `string` member with
-//! `contentEncoding`, cannot be sent; neither can text in a charset other than UTF-8 or
-//! US-ASCII, nor a non-ASCII text part without `charset=utf-8`. A required Encoding header
-//! other than `Content-Type` makes the request body unusable.
+//! client frames the parts and chooses a boundary that occurs in none of them. Each pair a
+//! style-branch member emits is a part carrying its name and the value's octets, with no
+//! `Content-Type` and no percent-encoding: the adapter checks and charges the pairs, and the
+//! client serializes the member's value into them. A part name that is not ASCII, or holds
+//! `"`, `\`, or a control character, and a `string` member with `contentEncoding`, cannot be
+//! sent; neither can text in a charset other than UTF-8 or US-ASCII, nor a non-ASCII text
+//! part without `charset=utf-8`, a style-branch part's included, since it can carry none. A
+//! required Encoding header other than `Content-Type` makes the request body unusable.
 //!
 //! A `contentType` that is not a media type, or holds CR or LF, makes the request body
 //! unusable. Not implemented here, and refused before sending: a property, `items` or Media
 //! Type schema reached through `$ref`, a schema of another dialect, `allowReserved`, a
-//! style-branch member of `multipart/form-data`, whose part the client gives a
-//! `Content-Type` the kinds leave out, and an Encoding header of `multipart/form-data`
-//! reached through `$ref`, which may be required.
+//! `multipart/form-data` member whose media type OAS's defaults take from its value (no
+//! property schema, or a `type` of several names), since the client chooses a part's media
+//! type from the declarations alone, and an Encoding header of `multipart/form-data` reached
+//! through `$ref`, which may be required.
 use crate::media::Media;
 use dynamic_openapi_client::{
     Limits,
@@ -68,12 +72,21 @@ pub(crate) struct Piece {
     pub binary: bool,
 }
 
-/// One `multipart/form-data` field: a member's name and its parts in order. `array` when
-/// the member's value is an array whose items are each a part.
+/// One `multipart/form-data` member: its name and what the client frames for it.
 pub(crate) struct Field {
     pub name: String,
-    pub parts: Vec<Piece>,
-    pub array: bool,
+    pub content: FieldContent,
+}
+/// What one `multipart/form-data` member gives the client.
+pub(crate) enum FieldContent {
+    /// A media-branch member's parts in order, each with its media type. `array` when the
+    /// member's value is an array whose items are each a part.
+    Parts { parts: Vec<Piece>, array: bool },
+    /// A style-branch member's value as compact JSON text, its object members in order and
+    /// its numbers canonical. The client serializes it by the member's Encoding Object, as
+    /// a query would, into parts that carry no `Content-Type` and no percent-encoding
+    /// (OA31-077, OA31-082); the adapter has checked the pairs it emits.
+    Styled(String),
 }
 
 /// How one member is written.
@@ -243,13 +256,19 @@ pub(crate) fn multipart(
     let mut budget = Budget::new(limits);
     let mut fields = Vec::new();
     for (name, value, plan) in plan(body, schema, encoding, limits, true)? {
-        let Plan::Media { declared, kind } = plan else {
-            return None;
+        let (declared, kind) = match plan {
+            Plan::Media { declared, kind } => (declared, kind),
+            Plan::Styled(encoding) => {
+                if let Some(value) = styled_parts(name, value, &encoding, limits, &mut budget)? {
+                    fields.push(Field {
+                        name: name.to_owned(),
+                        content: FieldContent::Styled(value),
+                    });
+                }
+                continue;
+            }
         };
-        if !name
-            .bytes()
-            .all(|b| (0x20..0x7F).contains(&b) && !matches!(b, b'"' | b'\\'))
-        {
+        if !part_name(name) {
             return None;
         }
         let mut parts = Vec::new();
@@ -275,11 +294,73 @@ pub(crate) fn multipart(
         }
         fields.push(Field {
             name: name.to_owned(),
-            parts,
-            array: value.kind() == JsonKind::Array,
+            content: FieldContent::Parts {
+                parts,
+                array: value.kind() == JsonKind::Array,
+            },
         });
     }
     Some(fields)
+}
+
+/// Whether a part name can be sent: ASCII, with no `"`, `\` or control character (OA31-082).
+fn part_name(name: &str) -> bool {
+    name.bytes()
+        .all(|b| (0x20..0x7F).contains(&b) && !matches!(b, b'"' | b'\\'))
+}
+
+/// A style-branch `multipart/form-data` member's value as compact JSON text for the client
+/// to serialize, after checking and charging each part its pairs make: its name, `name[key]`
+/// for a `deepObject` member, can be sent; its content, read as `text/plain` since the part
+/// carries no `Content-Type` (RFC 7578 section 4.4), is ASCII, as OA31-074 asks of text
+/// without `charset=utf-8`; and each part counts against `form_parts`, its content against
+/// `body_bytes` and its name against `form_metadata_bytes`. `Some(None)` when the member
+/// emits no pair; `None` when it cannot be sent here.
+fn styled_parts(
+    name: &str,
+    value: JsonRef<'_>,
+    encoding: &Value,
+    limits: &Limits,
+    budget: &mut Budget<'_>,
+) -> Option<Option<String>> {
+    let mut emitted = false;
+    styled_pairs(name, value, encoding, limits, |pair| {
+        let key = pair.key.unwrap_or_default();
+        if !part_name(pair.name) || !part_name(key) {
+            return None;
+        }
+        let delimiters = pair.pieces.len().saturating_sub(1);
+        let mut octets = delimiters;
+        for piece in &pair.pieces {
+            if !piece.is_ascii() {
+                return None;
+            }
+            octets = octets.saturating_add(piece.len());
+        }
+        let brackets = if pair.key.is_some() { 2 } else { 0 };
+        budget.part()?;
+        budget.bytes(octets)?;
+        budget.metadata(
+            pair.name
+                .len()
+                .saturating_add(key.len())
+                .saturating_add(brackets),
+        )?;
+        emitted = true;
+        Some(())
+    })?;
+    if !emitted {
+        return Some(None);
+    }
+    // The JSON text the client reads is no content itself, and is longer than the content
+    // charged above by at most its escapes and punctuation, so it is held to `body_bytes`.
+    let text = compact(
+        value,
+        limits.number_conversion_chars,
+        limits.depth,
+        limits.body_bytes,
+    )?;
+    Some(Some(text))
 }
 
 /// What a media-branch member contributes in order: an array's items, each with the kind
@@ -391,18 +472,26 @@ fn plan<'a>(
         // A declared `contentType` applies to the member, and to each item of an array.
         // Otherwise an array's items take the media type its `items` schema gives them
         // under an array property schema, and the property schema's own otherwise.
+        let governing = if value.kind() == JsonKind::Array
+            && property_type(property.as_ref()).as_deref() == Some("array")
+        {
+            let items = property.as_ref().and_then(|p| p.get("items"));
+            if items.as_ref().is_some_and(|i| i.get("$ref").is_some()) {
+                return None;
+            }
+            items
+        } else {
+            property
+        };
+        // The client chooses a multipart part's media type only from the declarations, never
+        // from the value, so a part the kinds type by its value, with no property schema or
+        // with a `type` of several names, is not sent here.
+        if multipart && declared.is_none() && by_value(governing.as_ref()) {
+            return None;
+        }
         let kind = match &declared {
             Some((_, kind)) => *kind,
-            None if value.kind() == JsonKind::Array
-                && property_type(property.as_ref()).as_deref() == Some("array") =>
-            {
-                let items = property.as_ref().and_then(|p| p.get("items"));
-                if items.as_ref().is_some_and(|i| i.get("$ref").is_some()) {
-                    return None;
-                }
-                default_kind(items.as_ref())
-            }
-            None => default_kind(property.as_ref()),
+            None => default_kind(governing.as_ref()),
         };
         out.push((name, value, Plan::Media { declared, kind }));
     }
@@ -512,6 +601,12 @@ fn property_type(property: Option<&Value>) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Whether OAS's default media type for a member follows its value's JSON type: no
+/// property schema, or a `type` that is neither one type name nor one with `"null"`.
+fn by_value(property: Option<&Value>) -> bool {
+    property.is_none_or(|p| p.get("type").is_some() && property_type(Some(p)).is_none())
 }
 
 /// OAS's default media type for a member's property schema, by the first row that
@@ -673,16 +768,56 @@ impl Compact {
     }
 }
 
-/// The fields a style-branch member contributes, written as a `query` parameter with its
-/// Encoding Object's `style` and `explode` would be, each name and value encoded as in a
-/// query. `allowReserved` is not implemented here. A nested value, a combination OAS marks
-/// `n/a`, and data holding its style's delimiter cannot be sent.
-fn styled_fields(
-    name: &str,
-    value: JsonRef<'_>,
+/// One name/value pair a style-branch member's serialization emits (OA31-077): its name,
+/// with a `deepObject` member's name in brackets after it as `key`, and its value, one
+/// scalar's text or several joined by `delimiter`.
+struct Pair<'v> {
+    name: &'v str,
+    key: Option<&'v str>,
+    pieces: Vec<Cow<'v, str>>,
+    delimiter: Delimiter,
+}
+/// The delimiter a non-exploded `form`, `spaceDelimited` or `pipeDelimited` value joins its
+/// pieces with.
+#[derive(Clone, Copy)]
+enum Delimiter {
+    Comma,
+    Space,
+    Pipe,
+}
+impl Delimiter {
+    /// The delimiter as data holds it.
+    fn raw(self) -> char {
+        match self {
+            Self::Comma => ',',
+            Self::Space => ' ',
+            Self::Pipe => '|',
+        }
+    }
+    /// The delimiter as a query writes it: `,` as itself, a space and `|` percent-encoded.
+    fn in_query(self) -> &'static str {
+        match self {
+            Self::Comma => ",",
+            Self::Space => "%20",
+            Self::Pipe => "%7C",
+        }
+    }
+}
+
+/// The pairs a style-branch member emits, in order, each given to `pair`: serialized as a
+/// `query` parameter with its Encoding Object's `style` and `explode` would be (OA31-076),
+/// an object's members in ascending order of their names' UTF-16 code units and each number
+/// its canonical numeral. Undefined values, `[]` and `{}`, emit none. `None` when the member
+/// cannot be sent here: `allowReserved`, which is not implemented here, a nested or null
+/// item or member value, a combination OAS marks `n/a`, and data holding its style's
+/// delimiter (a space under `spaceDelimited`, `|` under `pipeDelimited`, `[` or `]` in a
+/// `deepObject` member name).
+fn styled_pairs<'v>(
+    name: &'v str,
+    value: JsonRef<'v>,
     encoding: &Value,
     limits: &Limits,
-    out: &mut Urlencoded<'_>,
+    mut pair: impl FnMut(Pair<'v>) -> Option<()>,
 ) -> Option<()> {
     let chars = limits.number_conversion_chars;
     if encoding
@@ -722,91 +857,108 @@ fn styled_fields(
         }
         _ => None,
     };
-    // An array's items, or an object's names and values in turn, each a scalar's text.
-    let pieces =
-        || -> Box<dyn Iterator<Item = Option<Cow<'_, str>>> + '_> {
-            match (value.kind(), &members) {
-                (JsonKind::Array, _) => Box::new(
-                    value
-                        .elements()
-                        .into_iter()
-                        .flatten()
-                        .map(move |item| scalar(item, chars)),
-                ),
-                (_, Some(members)) => Box::new(members.iter().flat_map(move |m| {
-                    [m.name.as_str().map(Cow::Borrowed), scalar(m.value, chars)]
-                })),
-                _ => Box::new(std::iter::empty()),
-            }
-        };
     let collection = matches!(value.kind(), JsonKind::Array | JsonKind::Object);
+    let one = |name: &'v str, key: Option<&'v str>, piece: Cow<'v, str>| Pair {
+        name,
+        key,
+        pieces: vec![piece],
+        delimiter: Delimiter::Comma,
+    };
     match (style.as_str(), explode) {
-        ("form", _) if !collection => {
-            let text = scalar(value, chars)?;
-            out.field()?;
-            out.encoded(name.as_bytes())?;
-            out.raw("=")?;
-            out.encoded(text.as_bytes())?;
-        }
+        ("form", _) if !collection => pair(one(name, None, scalar(value, chars)?)),
         ("form", true) if value.kind() == JsonKind::Array => {
-            for item in pieces() {
-                let item = item?;
-                out.field()?;
-                out.encoded(name.as_bytes())?;
-                out.raw("=")?;
-                out.encoded(item.as_bytes())?;
+            for item in value.elements()? {
+                pair(one(name, None, scalar(item, chars)?))?;
             }
+            Some(())
         }
         ("form", true) => {
-            for member in members.iter().flatten() {
-                let value = scalar(member.value, chars)?;
-                out.field()?;
-                out.encoded(member.name.as_str()?.as_bytes())?;
-                out.raw("=")?;
-                out.encoded(value.as_bytes())?;
+            for member in members? {
+                pair(one(
+                    member.name.as_str()?,
+                    None,
+                    scalar(member.value, chars)?,
+                ))?;
             }
+            Some(())
         }
         (joined @ ("form" | "spaceDelimited" | "pipeDelimited"), false) => {
-            let (raw, spelled) = match joined {
-                "spaceDelimited" => (Some(' '), "%20"),
-                "pipeDelimited" => (Some('|'), "%7C"),
-                _ => (None, ","),
+            let delimiter = match joined {
+                "spaceDelimited" => Delimiter::Space,
+                "pipeDelimited" => Delimiter::Pipe,
+                _ => Delimiter::Comma,
             };
             if !collection {
                 return None;
             }
-            out.field()?;
-            out.encoded(name.as_bytes())?;
-            out.raw("=")?;
-            for (i, piece) in pieces().enumerate() {
-                let piece = piece?;
-                if raw.is_some_and(|raw| piece.contains(raw)) {
-                    return None;
+            // An array's items, or an object's names and values in turn, each a scalar's text.
+            let mut pieces = Vec::new();
+            match &members {
+                Some(members) => {
+                    for member in members {
+                        pieces.push(Cow::Borrowed(member.name.as_str()?));
+                        pieces.push(scalar(member.value, chars)?);
+                    }
                 }
-                if i > 0 {
-                    out.raw(spelled)?;
+                None => {
+                    for item in value.elements()? {
+                        pieces.push(scalar(item, chars)?);
+                    }
                 }
-                out.encoded(piece.as_bytes())?;
             }
+            if !matches!(delimiter, Delimiter::Comma)
+                && pieces.iter().any(|p| p.contains(delimiter.raw()))
+            {
+                return None;
+            }
+            pair(Pair {
+                name,
+                key: None,
+                pieces,
+                delimiter,
+            })
         }
         ("deepObject", true) => {
-            for member in members.as_ref()? {
+            for member in members? {
                 let key = member.name.as_str()?;
                 if key.contains(['[', ']']) {
                     return None;
                 }
-                let value = scalar(member.value, chars)?;
-                out.field()?;
-                out.encoded(name.as_bytes())?;
-                out.raw("%5B")?;
-                out.encoded(key.as_bytes())?;
-                out.raw("%5D=")?;
-                out.encoded(value.as_bytes())?;
+                pair(one(name, Some(key), scalar(member.value, chars)?))?;
             }
+            Some(())
         }
-        _ => return None,
+        _ => None,
     }
-    Some(())
+}
+
+/// The fields a style-branch member contributes to `application/x-www-form-urlencoded`
+/// content: each pair it emits, its name and value encoded as in a query, a `deepObject`
+/// name's brackets and a joined value's space or `|` delimiter percent-encoded.
+fn styled_fields(
+    name: &str,
+    value: JsonRef<'_>,
+    encoding: &Value,
+    limits: &Limits,
+    out: &mut Urlencoded<'_>,
+) -> Option<()> {
+    styled_pairs(name, value, encoding, limits, |pair| {
+        out.field()?;
+        out.encoded(pair.name.as_bytes())?;
+        if let Some(key) = pair.key {
+            out.raw("%5B")?;
+            out.encoded(key.as_bytes())?;
+            out.raw("%5D")?;
+        }
+        out.raw("=")?;
+        for (i, piece) in pair.pieces.iter().enumerate() {
+            if i > 0 {
+                out.raw(pair.delimiter.in_query())?;
+            }
+            out.encoded(piece.as_bytes())?;
+        }
+        Some(())
+    })
 }
 
 #[cfg(test)]
@@ -852,14 +1004,41 @@ mod tests {
             ..Limits::default()
         };
         let copied = 64 * (1024 + "text/plain".len());
+        let parts = |fields: Vec<Field>| match &fields[0].content {
+            FieldContent::Parts { parts, .. } => parts.len(),
+            FieldContent::Styled(_) => 0,
+        };
+        let schema = Value::parse(
+            format!(
+                r#"{{"type":"object","properties":{{"{}":{{"type":"array","items":{{"type":"integer"}}}}}}}}"#,
+                "n".repeat(1024)
+            ),
+            Limits::default(),
+        )
+        .unwrap();
+        let schema = Some(&schema);
         assert_eq!(
-            multipart(body.view(), None, None, &metadata(64, copied)).unwrap()[0]
-                .parts
-                .len(),
+            parts(multipart(body.view(), schema, None, &metadata(64, copied)).unwrap()),
             64
         );
-        assert!(multipart(body.view(), None, None, &metadata(63, copied)).is_none());
-        assert!(multipart(body.view(), None, None, &metadata(64, copied - 1)).is_none());
+        assert!(multipart(body.view(), schema, None, &metadata(63, copied)).is_none());
+        assert!(multipart(body.view(), schema, None, &metadata(64, copied - 1)).is_none());
+        // A style-branch member's parts are charged alike, each with the name it carries.
+        let styled = 64 * 1024;
+        assert!(
+            multipart(body.view(), None, Some(&encoding), &metadata(64, styled))
+                .is_some_and(|fields| matches!(fields[0].content, FieldContent::Styled(_)))
+        );
+        assert!(multipart(body.view(), None, Some(&encoding), &metadata(63, styled)).is_none());
+        assert!(
+            multipart(
+                body.view(),
+                None,
+                Some(&encoding),
+                &metadata(64, styled - 1)
+            )
+            .is_none()
+        );
         // More contributing members than `form_fields` cannot be sent.
         let wide = JsonValue::parse(r#"{"a":1,"b":2,"c":null}"#).unwrap();
         let fields = |form_fields| Limits {

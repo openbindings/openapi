@@ -4,6 +4,7 @@ use crate::{
     challenge,
     content::Content,
     context::{Destination, Supplied},
+    form::FieldContent,
     redirect, request, response,
     sealed::Slot,
     security, server,
@@ -621,32 +622,52 @@ fn prepare_request<T>(
         Some((media, Sent::Json(body))) => input = input.media(media).json_exact(&body),
         Some((media, Sent::Octets(octets))) => input = input.media(media).raw_body(octets),
         Some((media, Sent::Multipart(fields))) => {
-            // Each field's parts, which the builder copies as it admits the fields: a part
-            // carries its media type, and a binary one `filename="blob"`.
-            let parts: Vec<Vec<Part<'_>>> = fields
-                .iter()
-                .map(|field| {
-                    field
-                        .parts
-                        .iter()
-                        .map(|piece| {
-                            let part = Part::bytes(piece.octets.as_slice())
-                                .media_type(piece.media.as_str());
-                            if piece.binary {
-                                part.filename("blob")
-                            } else {
-                                part
-                            }
-                        })
-                        .collect()
-                })
-                .collect();
-            let form = fields.iter().zip(&parts).map(|(field, parts)| {
-                match (field.array, parts.as_slice()) {
-                    (false, [one]) => FormField::part(field.name.as_str(), one.clone()),
-                    _ => FormField::parts(field.name.as_str(), parts.as_slice()),
+            // Each media-branch field's parts, which the builder copies as it admits the
+            // fields: a part carries its media type, and a binary one `filename="blob"`. A
+            // style-branch field is its exact value, which the client serializes into parts
+            // without `Content-Type`.
+            let mut parts: Vec<Vec<Part<'_>>> = Vec::with_capacity(fields.len());
+            let mut styled: Vec<Option<Value>> = Vec::with_capacity(fields.len());
+            for field in &fields {
+                match &field.content {
+                    FieldContent::Parts { parts: pieces, .. } => {
+                        parts.push(
+                            pieces
+                                .iter()
+                                .map(|piece| {
+                                    let part = Part::bytes(piece.octets.as_slice())
+                                        .media_type(piece.media.as_str());
+                                    if piece.binary {
+                                        part.filename("blob")
+                                    } else {
+                                        part
+                                    }
+                                })
+                                .collect(),
+                        );
+                        styled.push(None);
+                    }
+                    FieldContent::Styled(text) => {
+                        parts.push(Vec::new());
+                        styled.push(Some(
+                            Value::parse(text.as_bytes(), options.limits.clone())
+                                .map_err(|_| refused())?,
+                        ));
+                    }
                 }
-            });
+            }
+            let form =
+                fields
+                    .iter()
+                    .zip(&parts)
+                    .zip(styled)
+                    .map(|((field, parts), styled)| match (&field.content, styled) {
+                        (_, Some(value)) => FormField::exact(field.name.as_str(), value),
+                        (FieldContent::Parts { array: false, .. }, None) if parts.len() == 1 => {
+                            FormField::part(field.name.as_str(), parts[0].clone())
+                        }
+                        _ => FormField::parts(field.name.as_str(), parts.as_slice()),
+                    });
             input = input.media(media).form_fields(form);
         }
         None => {}

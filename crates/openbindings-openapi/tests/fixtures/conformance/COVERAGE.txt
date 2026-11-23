@@ -23,14 +23,12 @@ Q169 profile adaptation-unimplemented
 Q170 profile document-retrieval-unimplemented
 Q174 profile parameter-representation-unimplemented
 Q177 profile operation-description-unavailable
-Q179 profile call -- a style-branch multipart part: needs client change, since the client gives it Content-Type: text/plain, which the kinds leave out
 Q181 profile call -- a form property schema reached through $ref is not read by this implementation
 Q186 profile adaptation-unimplemented
 Q189 profile document-retrieval-unimplemented
 Q190 profile parameter-representation-unimplemented
 Q216 profile parameter-representation-unimplemented
 Q221 profile target-absent
-Q242 profile call -- a style-branch multipart part: needs client change, since the client gives it Content-Type: text/plain, which the kinds leave out
 Q248 profile literal-unicode-path-unimplemented
 Q254 profile document-retrieval-unimplemented
 Q263 profile call -- a form property schema reached through $ref is not read by this implementation

@@ -555,17 +555,22 @@ member's part carries `Content-Disposition: form-data; name="<name>"`, with
 `filename="blob"` when its media type falls in the content table's last row, and
 `Content-Type` with that media type; its content is the value's octets under it, text as
 written. The adapter gives the client each part's name, media type and octets, and the
-client frames them and chooses a boundary that occurs in none of them. A part name that is
-not ASCII or holds `"`, `\` or a control character, a `string` member with
-`contentEncoding`, text in a charset other than UTF-8 or US-ASCII, and a non-ASCII text
-part without `charset=utf-8` cannot be sent. A required Encoding header other than
-`Content-Type` makes the request body unusable, and so, in either form, does a
-`contentType` that is not a media type, even for a member not sent. Refused for now: a
-style-branch member, since the client gives its part `Content-Type: text/plain` where the
-kinds send none; an Encoding header reached through `$ref`, which may be required; a
-member the description declares no property schema for, or whose `type` includes
-`"null"`, which the client does not choose a part media type for; and the same schema
-forms as form-urlencoded.
+client frames them and chooses a boundary that occurs in none of them. A style-branch
+member is serialized as in a form-urlencoded body, and each pair is a part carrying
+`Content-Disposition` with the pair's name (`tags`, a member name of an exploded object,
+or `filter[a]` under `deepObject`) and the value's octets, with no `Content-Type` and no
+percent-encoding: an exploded `["1","2"]` is two parts `1` and `2`, and a non-exploded
+one part `1,2`. The adapter checks and charges the pairs, and gives the client the
+member's value to serialize. A part name that is not ASCII or holds `"`, `\` or a control
+character, a `string` member with `contentEncoding`, text in a charset other than UTF-8 or
+US-ASCII, and a non-ASCII text part without `charset=utf-8`, a style-branch part's
+included since it carries no charset, cannot be sent. A property `type` that includes
+`"null"` chooses by its other type. A required Encoding header other than `Content-Type`
+makes the request body unusable, and so, in either form, does a `contentType` that is not
+a media type, even for a member not sent. Refused for now: an Encoding header reached
+through `$ref`, which may be required; a member whose media type OAS's defaults take from
+its value, with no property schema or a `type` of several names, which the client does not
+choose a part media type for; and the same schema forms as form-urlencoded.
 
 In the 3.0 kind a request body on GET, HEAD, DELETE, OPTIONS or TRACE has no meaning
 (OA30-013): it is never sent, a supplied `body` refuses, and the proposed input schema has
@@ -1000,10 +1005,10 @@ the adapter cannot refuse it without refusing a redirect the kinds follow.
 
 - **`allowReserved`.** The client's reserved expansion passes `'`, where the kinds encode
   it, so a parameter or form member with `allowReserved` refuses here.
-- **Multipart parts.** The client gives a style-branch part `Content-Type: text/plain`,
-  where the kinds send none, and chooses no part media type for a member without a
-  property schema or one whose `type` includes `"null"`, where the kinds decide by the
-  value or by the other type. A body needing one of these refuses here.
+- **Multipart parts.** The client chooses a part's media type from the declarations alone,
+  so for a member with no property schema, or a `type` of several names, it defaults to
+  `application/octet-stream` or refuses, where the kinds decide by the value. A multipart
+  body with such a member refuses here, before any challenge.
 - **A redirect's next target.** The client resolves `Location` as RFC 3986 does and writes
   the result in the normal form of an http URI: scheme and host in lowercase, a default or
   empty port left out, an empty path as `/`, path and query as written. The kinds send its
