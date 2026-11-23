@@ -437,8 +437,9 @@ impl RequestMedia {
     /// Whether a pull offers a body under the media `media` elects: always, but for a form
     /// body. A form-urlencoded body is offered unless this implementation sends nothing
     /// under it, whatever its members (its schema reached through `$ref` or unreadable here,
-    /// or an Encoding Object it cannot use); a `multipart/form-data` body only when every
-    /// member its schema declares can be sent as a part ([`crate::form::projected`]); and
+    /// or an Encoding Object it cannot use); a `multipart/form-data` body only when its media
+    /// type names no charset but UTF-8 and every member its schema declares can be sent as a
+    /// part ([`crate::form::projected`]); and
     /// another `multipart` type, which the kinds exclude, never. The one test a pull's
     /// choice and its projection make.
     pub fn sendable(&self, media: Option<&str>) -> bool {
@@ -453,7 +454,10 @@ impl RequestMedia {
         match parsed.row() {
             Row::Form => crate::form::projected(form, false),
             Row::Multipart if parsed.is("multipart", "form-data") => {
-                crate::form::projected(form, true)
+                // The client frames multipart content only in UTF-8.
+                crate::form::client_charset(sent)
+                    .then(|| crate::form::projected(form, true))
+                    .flatten()
             }
             Row::Multipart => None,
             _ => Some(Vec::new()),

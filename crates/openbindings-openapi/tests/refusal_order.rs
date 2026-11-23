@@ -743,3 +743,58 @@ async fn a_multipart_part_whose_schema_declares_a_content_coding_is_refused_firs
         }
     }
 }
+
+#[tokio::test]
+async fn a_multipart_body_whose_media_names_a_charset_the_client_refuses_is_refused_first() {
+    // The client frames `multipart/form-data` content only in UTF-8, refusing a body media
+    // type that names another charset, and `charset` there names no charset the kinds send
+    // parts in other than UTF-8 or US-ASCII (OA31-074). Such a body is refused before any
+    // challenge, whether a declared key or the binding's `media` names the charset, and a
+    // pull offers no body under it.
+    for charset in ["us-ascii", "iso-8859-1"] {
+        for ask in ASKS {
+            let media = format!("multipart/form-data; charset={charset}");
+            for (key, binding) in [
+                (media.clone(), json!({"path": "/upload", "method": "post"})),
+                (
+                    "multipart/form-data".to_owned(),
+                    json!({"path": "/upload", "method": "post", "media": media}),
+                ),
+            ] {
+                let target = document(
+                    ask,
+                    "/upload",
+                    "post",
+                    json!({
+                        "requestBody": {"required": true, "content": {key.as_str(): {
+                            "schema": {"type": "object", "properties": {"v": {"type": "string"}}}
+                        }}},
+                        "responses": {"204": {"description": "empty"}}
+                    }),
+                    None,
+                );
+                check(Case {
+                    name: &format!("{ask:?} {key} {binding}"),
+                    document: target.clone(),
+                    binding,
+                    context: None,
+                    refused: Some(r#"{"body":{"v":"abc"}}"#),
+                    challenged: None,
+                    reason: "body-unsendable",
+                    every_input: false,
+                })
+                .await;
+                if key != "multipart/form-data" {
+                    assert_eq!(
+                        omitted(&target).await,
+                        [(
+                            "/paths/~1upload/post".to_owned(),
+                            "openbindings.openapi.form-body-unimplemented".to_owned()
+                        )],
+                        "{key}"
+                    );
+                }
+            }
+        }
+    }
+}

@@ -1110,9 +1110,10 @@ the adapter cannot refuse it without refusing a redirect the kinds follow.
   read here; the adapter elects each part's media type, so such a part is refused by the
   client after any challenge, never sent otherwise. The client would need to take the
   part media type the adapter elects whenever no `contentType` is declared. It also takes
-  a part only in UTF-8, so a part whose media type names `charset=us-ascii`, which the
-  kinds send when its text is ASCII, refuses here before any challenge too, and a pull does
-  not offer a multipart body declaring one.
+  a part, and frames a body, only in UTF-8, so a part whose media type names
+  `charset=us-ascii`, which the kinds send when its text is ASCII, and a body whose
+  `multipart/form-data` media type names any charset but UTF-8, refuse here before any
+  challenge too, and a pull does not offer a multipart body declaring either.
 - **A redirect's next target.** The client resolves `Location` as RFC 3986 does and writes
   the result in the normal form of an http URI: scheme and host in lowercase, a default or
   empty port left out, an empty path as `/`, path and query as written. The kinds send its

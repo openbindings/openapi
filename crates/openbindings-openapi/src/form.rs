@@ -393,11 +393,12 @@ pub(crate) fn multipart(body: JsonRef<'_>, form: Form<'_>, limits: &Limits) -> O
     Some(fields)
 }
 
-/// Whether the client takes a part under this media type: one that names no `charset`, or
-/// `charset=utf-8`. The kinds send ASCII text under `charset=us-ascii` (OA31-074), which the
-/// client refuses in a part, so such a part waits on the client and is refused here, before
-/// any challenge.
-fn client_charset(media: &str) -> bool {
+/// Whether the client takes a part, or a `multipart/form-data` body, under this media type:
+/// one that names no `charset`, or `charset=utf-8`. The kinds send ASCII text under
+/// `charset=us-ascii` (OA31-074), which the client refuses in a part and in a body's media
+/// type, so such a part or body waits on the client and is refused here, before any
+/// challenge.
+pub(crate) fn client_charset(media: &str) -> bool {
     Media::parse(media).is_some_and(|m| m.parameter("charset").is_none_or(|c| c == "utf-8"))
 }
 
