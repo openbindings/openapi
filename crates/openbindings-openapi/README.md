@@ -234,9 +234,8 @@ What the request carries:
   optional one refuses. A declared `User-Agent` is sent as supplied.
 - A cookie parameter is one `name=value` pair of one scalar, its value percent-encoded as
   in a path, in one `Cookie` field in effective parameter order, then the elected
-  alternative's cookie API keys. A required cookie whose name is not a token makes the
-  target unusable (`cookie-parameter-unusable`); this implementation also refuses a value
-  for a cookie whose name the client would percent-encode.
+  alternative's cookie API keys. The name goes unchanged, and a required cookie whose
+  name is not a token makes the target unusable (`cookie-parameter-unusable`).
 - An absent `body` sends no content; `"body": null` sends JSON null. A `body` on an
   operation that declares no request body refuses.
 - `null`, `[]` and `{}` are undefined values (RFC 6570 section 2.3) and contribute
@@ -574,10 +573,12 @@ repeat them:
   Dropping the content also drops `Content-Type`, `Content-Encoding`, `Content-Language`
   and `Content-Location`.
 - **Target.** `Location` resolves against the request's target as a URI reference, and
-  its fragment is dropped.
+  its fragment is dropped. The result is the next target exactly: no query pair is added
+  or removed, so a query API key reaches the next request only when `Location` carries
+  it.
 - **Credentials.** A credential goes only on requests to the destination origin. On the
   same origin (scheme, host and effective port, compared lowercase) the request keeps its
-  credentials. On another origin every credential the request carries is removed,
+  header and cookie credentials. On another origin every credential the request carries is removed,
   wherever it was applied, together with every `Authorization` and `Cookie` field, and it
   does not return on a later hop back to the original origin. Other header fields,
   `Accept` included, and the content of a followed 307 or 308 are repeated.
@@ -752,8 +753,7 @@ anonymous operation.
 ## Authenticated calls
 
 The two private kinds support HTTP bearer and Basic credentials, `oauth2` and
-`openIdConnect` access tokens, and API keys declared in headers and cookies; query API
-keys are read and refused when elected ([what waits on the client](#what-waits-on-the-client)). The
+`openIdConnect` access tokens, and API keys declared in headers, queries and cookies. The
 application supplies already obtained credentials in the attempt's context, under the
 canonical origin of the request's destination, then the scheme name; it owns acquisition,
 storage, trust, TLS and transport policy. The adapter never logs in, refreshes, retries,
@@ -789,10 +789,10 @@ nor a pull needs or stores secrets.
 - **Forms.** An API key, an http bearer token and an `oauth2` or `openIdConnect` access
   token are each a string; HTTP Basic is `{"username": <string>, "password": <string>}`
   and nothing else. A credential for the destination whose value is not its scheme's form
-  refuses before any request. A header API key must be an HTTP field value, sent
-  unchanged; a cookie API key is sent unchanged, and since the client percent-encodes a
-  cookie's name and value, this implementation sends one only when both are RFC 3986
-  unreserved characters. A bearer or access token must be an RFC 6750 `b64token`, sent as
+  refuses before any request. A header API key must be an HTTP field value and a cookie
+  API key cookie-octets (RFC 6265 section 4.1.1, so not in double quotes), each sent
+  unchanged under its declared name; a query API key is a pair after the query
+  parameters, encoded as query values are. A bearer or access token must be an RFC 6750 `b64token`, sent as
   `Authorization: Bearer <token>`. Basic normalizes each string to Unicode Normalization
   Form C, and the client joins them as `username:password`, encoded as UTF-8 and Base64
   (RFC 7617 section 2); a user name holding `:`, or either string holding a control
@@ -848,13 +848,6 @@ Some rules of the kinds cannot be applied in full until the pinned client change
 the adapter could send a request the kinds would not, it refuses instead, which the kinds
 allow; none of these leaves a request unrefused that the kinds would refuse.
 
-- **Query API keys on a redirect.** The client's redirect step re-adds a query API key on
-  a same-origin redirect and removes the key's pairs from `Location`, where the kinds add
-  and remove none. So an elected alternative with a query API key refuses before any
-  request; the alternative still takes part in election and challenges.
-- **Cookie API key and cookie parameter names, and cookie key values.** The client
-  percent-encodes them, where the kinds send them unchanged, so this implementation sends
-  only those made of RFC 3986 unreserved characters and refuses the rest.
 - **Content parameters and `allowReserved`.** The client's query encoding of a `content`
   parameter spells a space `+` and `~` `%7E`, and its reserved expansion passes `'`, where
   the kinds encode `%20`, keep `~` and encode `'`. Both refuse here.

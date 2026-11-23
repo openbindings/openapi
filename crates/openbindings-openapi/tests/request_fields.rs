@@ -368,6 +368,7 @@ async fn a_cookie_parameter_is_one_pair_of_one_scalar() {
             get(json!([cookie("theme", false), cookie("pref", false)])),
         );
         paths.insert("/required-odd".into(), get(json!([cookie("a b", true)])));
+        paths.insert("/token-name".into(), get(json!([cookie("a+b~!", true)])));
         let src = source(kind, &document, None);
         // Pairs in effective parameter order, values percent-encoded as in a path.
         let wire = send(
@@ -394,12 +395,17 @@ async fn a_cookie_parameter_is_one_pair_of_one_scalar() {
                 "{version} {input}"
             );
         }
-        // A required cookie whose name is not a token makes the target unusable.
+        // A required cookie whose name is not a token makes the target unusable. A token
+        // name goes unchanged.
         assert_eq!(
             send(&src, "/required-odd", "get", r#"{"cookie":{"a b":"x"}}"#)
                 .await
                 .unwrap_err(),
             "ERR_REFUSED"
         );
+        let wire = send(&src, "/token-name", "get", r#"{"cookie":{"a+b~!":"x y"}}"#)
+            .await
+            .unwrap();
+        assert_eq!(wire.header("cookie"), Some("a+b~!=x%20y"), "{version}");
     }
 }

@@ -49,7 +49,8 @@ fn source(kind: &'static str, version: &str) -> Source {
         "servers": [{"url": ORIGIN}],
         "components": {"securitySchemes": {
             "Token": {"type": "http", "scheme": "bearer"},
-            "Key": {"type": "apiKey", "in": "header", "name": "X-Key"}
+            "Key": {"type": "apiKey", "in": "header", "name": "X-Key"},
+            "Query": {"type": "apiKey", "in": "query", "name": "api_key"}
         }},
         "paths": {
             "/items": {
@@ -60,7 +61,8 @@ fn source(kind: &'static str, version: &str) -> Source {
                 "delete": {"responses": ok}
             },
             "/token": {"get": {"security": [{"Token": []}], "responses": ok}},
-            "/key": {"get": {"security": [{"Key": []}], "responses": ok}}
+            "/key": {"get": {"security": [{"Key": []}], "responses": ok}},
+            "/query": {"get": {"security": [{"Query": []}], "responses": ok}}
         }
     });
     Source {
@@ -569,6 +571,43 @@ async fn credentials_stay_on_the_same_origin_and_never_reach_another() {
                 }
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn a_followed_redirect_targets_its_location_and_adds_no_query_key() {
+    for (kind, version) in KINDS {
+        let src = source(kind, version);
+        let context = credentials("Query");
+        // The first request carries the key as a query pair. Each next target is the
+        // resolved Location exactly: a key the Location does not carry is not added, one it
+        // carries goes as written, and nothing is removed, on either origin.
+        let (result, log) = run(
+            &src,
+            "/query",
+            "get",
+            "{}",
+            Some(&context),
+            vec![
+                Reply::to(302, "/moved?page=2"),
+                Reply::to(307, "/again?api_key=fixture-credential&page=3"),
+                Reply::to(302, "https://other.example.test/landing?api_key=OTHER"),
+                Reply::ok(),
+            ],
+        )
+        .await;
+        assert_eq!(result.unwrap().as_deref(), Some(OK), "{version}");
+        let targets: Vec<_> = log.dispatched().into_iter().map(|h| h.target).collect();
+        assert_eq!(
+            targets,
+            [
+                format!("{ORIGIN}/query?api_key=fixture-credential"),
+                format!("{ORIGIN}/moved?page=2"),
+                format!("{ORIGIN}/again?api_key=fixture-credential&page=3"),
+                "https://other.example.test/landing?api_key=OTHER".to_owned(),
+            ],
+            "{version}"
+        );
     }
 }
 

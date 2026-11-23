@@ -499,40 +499,67 @@ async fn query_and_cookie_api_keys_are_alternatives_and_cookies_go_unchanged() {
         let mut document = document(version);
         document["components"]["securitySchemes"]["Cookie"] =
             json!({"type": "apiKey", "in": "cookie", "name": "sid"});
+        document["components"]["securitySchemes"]["Plus"] =
+            json!({"type": "apiKey", "in": "cookie", "name": "a+b"});
         document["components"]["securitySchemes"]["Query"] =
             json!({"type": "apiKey", "in": "query", "name": "key"});
         let get = |security: Value| json!({"get": {"security": security, "responses": {"204": {"description": "empty"}}}});
         let paths = document["paths"].as_object_mut().unwrap();
         paths.insert("/cookie".into(), get(json!([{"Cookie": []}])));
+        paths.insert("/plus".into(), get(json!([{"Plus": []}])));
         paths.insert(
             "/query-or-key".into(),
             get(json!([{"Query": []}, {"Key": []}])),
         );
         let src = source(kind, &document, None);
-        let cookie = |value: &str| json!({"credentials": {ORIGIN: {"Cookie": value}}});
-        let wire = send(&src, "/cookie", Some(&cookie("abc-1.2_x~")))
+        let cookie = |name: &str, value: &str| json!({"credentials": {ORIGIN: {name: value}}});
+        // A cookie API key's name and value go unchanged, any cookie-octets included.
+        for value in ["abc-1.2_x~", "x=y", "DUMMY+/=%"] {
+            let wire = send(&src, "/cookie", Some(&cookie("Cookie", value)))
+                .await
+                .unwrap();
+            assert_eq!(
+                wire.header("cookie"),
+                Some(format!("sid={value}").as_str()),
+                "{version}"
+            );
+        }
+        let wire = send(&src, "/plus", Some(&cookie("Plus", "v")))
             .await
             .unwrap();
-        assert_eq!(wire.header("cookie"), Some("sid=abc-1.2_x~"), "{version}");
-        // The client would percent-encode other cookie-octets, which the kinds send
-        // unchanged, so this implementation refuses them.
-        assert_eq!(
-            send(&src, "/cookie", Some(&cookie("x=y")))
-                .await
-                .unwrap_err()
-                .code(),
-            "ERR_REFUSED"
-        );
-        // A query API key's alternative is offered and elected as the kinds say, and is
-        // refused when elected; the other alternative still goes.
+        assert_eq!(wire.header("cookie"), Some("a+b=v"), "{version}");
+        // A value that is not cookie-octets cannot be sent: a space, a quote, `;`, `,`, a
+        // backslash or a non-ASCII character, and a double-quoted value too.
+        for value in ["a b", "a\"b", "a;b", "a,b", "a\\b", "é", "\"abc\""] {
+            assert_eq!(
+                send(&src, "/cookie", Some(&cookie("Cookie", value)))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED",
+                "{version} {value}"
+            );
+        }
+        // A query API key's alternative is offered and elected as the kinds say, and its
+        // key goes as a query pair encoded as query values are.
         let error = send(&src, "/query-or-key", None).await.unwrap_err();
         assert_eq!(alternatives(&challenge(&error)).len(), 2, "{version}");
+        let wire = send(&src, "/query-or-key", Some(&context(&["Query"])))
+            .await
+            .unwrap();
         assert_eq!(
-            send(&src, "/query-or-key", Some(&context(&["Query"])))
-                .await
-                .unwrap_err()
-                .code(),
-            "ERR_REFUSED"
+            wire.target,
+            format!("{ORIGIN}/query-or-key?key=fixture-Query"),
+            "{version}"
+        );
+        assert_eq!(credentials(&wire), [], "{version}");
+        let mut spaced = cookie("Query", "a b~");
+        spaced["security"] = json!(["Query"]);
+        let wire = send(&src, "/query-or-key", Some(&spaced)).await.unwrap();
+        assert_eq!(
+            wire.target,
+            format!("{ORIGIN}/query-or-key?key=a%20b~"),
+            "{version}"
         );
         let wire = send(&src, "/query-or-key", Some(&context(&["Key"])))
             .await

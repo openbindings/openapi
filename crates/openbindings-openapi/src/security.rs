@@ -44,9 +44,7 @@ impl Family {
     /// Whether a credential value can be sent in this family's place: a bearer token is a
     /// `b64token` (RFC 6750 section 2.1); an API key in a header is a field value (RFC 9110
     /// section 5.5) and in a cookie is cookie-octets (RFC 6265 section 4.1.1), each sent
-    /// unchanged; one in the query is encoded as query values are. The client
-    /// percent-encodes a cookie value, so this implementation sends only cookie-octets it
-    /// leaves unchanged: RFC 3986's unreserved characters.
+    /// unchanged; one in the query is encoded as query values are.
     fn sendable(self, value: &str) -> bool {
         match self {
             Self::Basic => false,
@@ -58,8 +56,9 @@ impl Family {
                         .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
             }
             Self::Key("header") => crate::analysis::field_value(value),
-            // Cookie-octets the client's percent-encoding leaves unchanged.
-            Self::Key("cookie") => crate::analysis::unreserved(value),
+            // The client also takes a cookie-value in double quotes, which is not
+            // cookie-octets.
+            Self::Key("cookie") => crate::analysis::cookie_octets(value),
             Self::Key(_) => true,
         }
     }
@@ -118,10 +117,6 @@ pub(crate) struct Alternative {
     /// Each OAuth 2.0 or OpenID Connect scheme's `oauth2` annotation, as JSON text.
     pub oauth2: BTreeMap<String, String>,
     pub defective: bool,
-    /// Whether this implementation cannot send its credentials as the kinds do: a query API
-    /// key, or a cookie API key whose name the client would percent-encode. It stays an
-    /// alternative, and is refused when elected.
-    pub unimplemented: bool,
 }
 
 /// What security is selected for: the target, the checked context, where the request goes,
@@ -255,9 +250,6 @@ pub(crate) fn apply(
     let Some(index) = index.filter(|_| !names.is_empty()) else {
         return Ok(input);
     };
-    if profile.security[index].unimplemented {
-        return Err(refused());
-    }
     let alternative = &profile.security[index].schemes;
     if !names.iter().all(|name| credential(name).is_some()) {
         let one = [chosen];

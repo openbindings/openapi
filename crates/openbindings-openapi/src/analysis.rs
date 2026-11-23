@@ -668,12 +668,6 @@ fn profile(
                             && (unsendable_header(name) || owned_header(name)))))
                     || !alternative.fields.insert((location, compared));
                 alternative.schemes.insert(r.name.clone(), family);
-                // The client re-adds a query API key on a same-origin redirect and removes
-                // its pairs from a `Location`, where the kinds add and remove none, and it
-                // percent-encodes a cookie API key's name and value, which the kinds send
-                // unchanged. Such an alternative is refused when elected.
-                alternative.unimplemented |=
-                    location == "query" || (location == "cookie" && !unreserved(name));
             }
             Ok(alternative)
         })
@@ -742,10 +736,8 @@ fn profile(
             }
             lower
         } else {
-            // A cookie pair carries its declared name unchanged, which must be a token. The
-            // client percent-encodes a cookie name outside RFC 3986's unreserved set, so a
-            // value for such a cookie is refused here too.
-            if location == "cookie" && !(token(param.name()) && unreserved(param.name())) {
+            // A cookie pair carries its declared name unchanged, which must be a token.
+            if location == "cookie" && !token(param.name()) {
                 if param.required() {
                     return Err("cookie-parameter-unusable".into());
                 }
@@ -898,11 +890,12 @@ fn oauth2(
     }
     serde_json_compat::Value::Object(annotation).to_string()
 }
-/// Whether every character of `text` is in RFC 3986's unreserved set, which the client's
-/// percent-encoding leaves unchanged.
-pub(crate) fn unreserved(text: &str) -> bool {
-    text.bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+/// Whether `value` is cookie-octets (RFC 6265 section 4.1.1): US-ASCII characters other
+/// than controls, whitespace, `"`, `,`, `;` and `\`, which a cookie pair carries unchanged.
+pub(crate) fn cookie_octets(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| matches!(b, 0x21 | 0x23..=0x2B | 0x2D..=0x3A | 0x3C..=0x5B | 0x5D..=0x7E))
 }
 /// Whether `name` is a token (RFC 9110 section 5.6.2).
 pub(crate) fn token(name: &str) -> bool {

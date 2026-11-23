@@ -312,30 +312,24 @@ pub async fn suite(v30: bool) {
     }
     let variants: Value = crate::wire_json::from_str(variants).unwrap();
     // Role names (OpenAPI 3.1 only; 3.0 allows them for OAuth and OpenID Connect alone),
-    // cookie API keys and oauth2 and openIdConnect tokens are sent; a query API key is
-    // offered and refused when elected, since the client's redirect step would re-add it
-    // where the kinds add nothing.
+    // cookie and query API keys and oauth2 and openIdConnect tokens are sent. A query API
+    // key is a pair in the target, which the row checks in place of a header.
     for (n, names, field, sent) in [
         (
             "roles",
             ["ServiceToken"],
             "authorization",
-            Some("Bearer fixture-bearer-A"),
+            "Bearer fixture-bearer-A",
         ),
-        ("cookie", ["Other"], "cookie", Some("key=fixture-key-A")),
+        ("cookie", ["Other"], "cookie", "key=fixture-key-A"),
+        ("oauth", ["Other"], "authorization", "Bearer fixture-key-A"),
+        ("oidc", ["Other"], "authorization", "Bearer fixture-key-A"),
         (
-            "oauth",
+            "query",
             ["Other"],
-            "authorization",
-            Some("Bearer fixture-key-A"),
+            "target",
+            "https://api.example.test/items?key=fixture-key-A",
         ),
-        (
-            "oidc",
-            ["Other"],
-            "authorization",
-            Some("Bearer fixture-key-A"),
-        ),
-        ("query", ["Other"], "authorization", None),
     ] {
         if n == "roles" && v30 {
             continue;
@@ -352,17 +346,13 @@ pub async fn suite(v30: bool) {
             &["{}"],
         )
         .await;
-        match sent {
-            Some(sent) => {
-                assert_eq!(result.unwrap(), [OUTPUT], "{n}");
-                let wires = seen.wires.borrow();
-                let headers = wires[0]["headers"].as_array().unwrap();
-                assert!(headers.iter().any(|h| h[0] == field && h[1] == sent), "{n}");
-            }
-            None => {
-                assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{n}");
-                assert_eq!(seen.calls.get(), 0);
-            }
+        assert_eq!(result.unwrap(), [OUTPUT], "{n}");
+        let wire = seen.wires.borrow()[0].clone();
+        if field == "target" {
+            assert_eq!(wire["target"], sent, "{n}");
+        } else {
+            let headers = wire["headers"].as_array().unwrap();
+            assert!(headers.iter().any(|h| h[0] == field && h[1] == sent), "{n}");
         }
         let (result, _) = pull(&OpenApi::default(), s.alone("api"), "api").await;
         assert!(
