@@ -363,7 +363,6 @@ pub(crate) fn multipart(body: JsonRef<'_>, form: Form<'_>, limits: &Limits) -> O
         if !part_name(name) {
             return None;
         }
-        charges.collide(name.as_bytes(), limits.boundary_attempts);
         let mut parts = Vec::new();
         for (item, kind) in items(value, kind) {
             let piece = piece(
@@ -441,6 +440,8 @@ pub(crate) fn multipart(body: JsonRef<'_>, form: Form<'_>, limits: &Limits) -> O
         if parts.is_empty() {
             continue;
         }
+        // Every part's header holds the name.
+        charges.collide(name.as_bytes(), limits.boundary_attempts);
         let array = value.kind() == JsonKind::Array;
         // The field, then [`client_fields`]' choice: a member that is not an array and makes
         // one part is planned twice, the part as the field's value and again as itself;
@@ -2151,6 +2152,13 @@ mod tests {
                 serde_json_compat::json!({}),
                 serde_json_compat::json!({"s": style("form", true)}),
                 serde_json_compat::json!({"s": [boundary(0), boundary(1)], "t": "x"}),
+            ),
+            // A name holds a boundary only where a part carries it.
+            (
+                "3.1.2",
+                serde_json_compat::json!({}),
+                serde_json_compat::json!({}),
+                serde_json_compat::json!({boundary(0): "x", boundary(1): [null], "t": "y"}),
             ),
         ];
         for (version, properties, encoding, body) in cases {
