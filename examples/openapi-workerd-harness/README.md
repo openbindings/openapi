@@ -76,16 +76,18 @@ The `internet` service allows `local` addresses only.
 
 ## Observed
 
-On 2026-11-23, with workerd 1.20260410.1 on darwin-arm64, at adapter revision `1234153`
-with the client at `90b9724`, all 148 checks passed, with a release module of 11,950,058
-bytes, 3,124,139 gzipped. Its scripted lanes were within 5 percent of the tables below and
-its Fetch lanes within about 10 percent (a warm binding call over Fetch 0.41 ms, a prepared
-call 0.37 ms), with the shared Mac's load average about 5 to 6. The runs before it that
-day with the same client, at `cdb95d9`, `cfb65ef` and `c42ac66`, also passed all 148,
-within a few percent of the tables, with modules of 11,946,575, 11,939,932 and 11,925,399
-bytes. The tables come from the run earlier that day at `b58566e` with the client at
-`e7830c1`, which also passed all 148. The Mac has 10 cores and was shared: its load average
-was about 3 to 5 during the three runs before the last and 5 to 7 during the earlier. The
+On 2026-11-23, with workerd 1.20260410.1 on darwin-arm64, at adapter revision `dcd3932`
+with the client at `90b9724`, all 148 checks passed, with a release module of 11,949,042
+bytes, 3,122,583 gzipped. Its scripted lanes were within 1 percent of the tables below and
+its Fetch lanes within 7 percent (a warm binding call over Fetch 0.385 ms, a prepared call
+0.34 ms), and the cold steps within 2 ms of them, but for workerd's ready time, a median
+of 29 ms over runs of 21.9 to 30.6, with the shared Mac's load average about 2 to 4.5. The
+runs before it that day with the same client, at `1234153`, `cdb95d9`, `cfb65ef` and
+`c42ac66`, also passed all 148, within about 10 percent of the tables, with modules of
+11,950,058, 11,946,575, 11,939,932 and 11,925,399 bytes. The tables come from the run
+earlier that day at `b58566e` with the client at `e7830c1`, which also passed all 148. The
+Mac has 10 cores and was shared: its load average was about 3 to 6 during the runs at
+`c42ac66` to `1234153` and 5 to 7 during the earlier. The
 run before those, at `7db39aa` with the client at `76e711b`, also passed 148, with timings
 within a few percent of these. The first run, at
 `05cd6d6`, passed its 145 checks; the 401 rule and the pulled operations have changed
