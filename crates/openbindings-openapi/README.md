@@ -1169,10 +1169,13 @@ the adapter cannot refuse it without refusing a redirect the kinds follow.
   reads none of a schema holding `allOf`, `anyOf`, `oneOf`, `not`, `if`, `then` or `else`
   or of a `false` schema, so it refuses such a member, which the kinds send; and it
   follows a 3.1 `$dynamicRef`, which the adapter does not read. Its schema index refuses
-  each such schema that is not a schema node (an object, or in 3.1 a boolean) and, in 3.1,
-  one holding `$schema` where no resource begins, an `$id` that is not a string naming a
-  URI reference with no user information and no fragment, or an `$anchor` or
-  `$dynamicAnchor` that is not an anchor name. It reads each Encoding Object it applies as
+  each such schema, the body schema included, that is not a schema node (an object, or in
+  3.1 a boolean) and, in 3.1, one holding `$schema` where no resource begins, or where one
+  begins (at the body schema or beside `$id`) naming a dialect it does not read, which is
+  any but JSON Schema 2020-12, OAS 3.1's two and OAS 3.2's, an `$id` that is not a string
+  naming a URI reference with no user information and no fragment, or an `$anchor` or
+  `$dynamicAnchor` that is not an anchor name. Under a concrete form key the client's
+  description already refuses such a body schema, so only a range key reaches it. It reads each Encoding Object it applies as
   an object, and each Encoding header but `Content-Type` as a Header Object, with no `name`
   or `in`. The adapter refuses each of these before any challenge, an Encoding Object or
   header for any member, and a pull does not offer a required body holding one and offers

@@ -923,7 +923,7 @@ fn selected(
     let Some(schema) = schema else {
         return Some(None);
     };
-    if composed(schema) {
+    if composed(schema) || !indexed(schema, rules.openapi30, true) {
         return None;
     }
     if !rules.openapi30
@@ -935,12 +935,12 @@ fn selected(
         return None;
     }
     if let Some(property) = property {
-        return (!composed(property) && indexed(property, rules.openapi30))
+        return (!composed(property) && indexed(property, rules.openapi30, false))
             .then(|| Some(property.clone()));
     }
     match schema.get("additionalProperties") {
         Some(additional) if additional.kind() == ValueKind::Object => (!composed(&additional)
-            && indexed(&additional, rules.openapi30))
+            && indexed(&additional, rules.openapi30, false))
         .then_some(Some(additional)),
         Some(additional) if additional.kind() != ValueKind::Boolean => None,
         _ => Some(None),
@@ -958,14 +958,25 @@ fn composed(schema: &Value) -> bool {
             .any(|keyword| schema.get(keyword).is_some())
 }
 
+/// The dialects the client reads a schema under: JSON Schema 2020-12, OAS 3.1's two and OAS
+/// 3.2's. It refuses a fact of a schema of any other.
+const CLIENT_DIALECTS: [&str; 4] = [
+    "https://json-schema.org/draft/2020-12/schema",
+    "https://spec.openapis.org/oas/3.1/dialect/base",
+    "https://spec.openapis.org/oas/3.1/dialect/2024-11-10",
+    "https://spec.openapis.org/oas/3.2/dialect/2026-02-26",
+];
+
 /// Whether the client's schema index admits a schema it reads for a `multipart/form-data`
-/// part, which it refuses after any challenge otherwise: under the 3.0 kind an object;
-/// under the 3.1 kind an object or a boolean, whose `$id`, when present, is a string naming
-/// a URI reference with no user information and no fragment, which alone lets it hold
-/// `$schema`, and whose `$anchor` and `$dynamicAnchor` are anchor names. The index also
-/// resolves a relative `$id` against the schema's base, which this implementation does not
-/// track, so a relative one with no base is left to the client.
-fn indexed(schema: &Value, openapi30: bool) -> bool {
+/// part, the Media Type schema (`entry`) included, which it refuses after any challenge
+/// otherwise: under the 3.0 kind an object; under the 3.1 kind an object or a boolean, whose
+/// `$id`, when present, is a string naming a URI reference with no user information and no
+/// fragment, and whose `$anchor` and `$dynamicAnchor` are anchor names. `$schema` may stand
+/// only where a resource begins, at the Media Type schema or beside `$id`, and there names a
+/// dialect the client reads ([`CLIENT_DIALECTS`]). The index also resolves a relative `$id`
+/// against the schema's base, which this implementation does not track, so a relative one
+/// with no base is left to the client.
+fn indexed(schema: &Value, openapi30: bool, entry: bool) -> bool {
     match schema.kind() {
         ValueKind::Object => {}
         ValueKind::Boolean => return !openapi30,
@@ -993,7 +1004,13 @@ fn indexed(schema: &Value, openapi30: bool) -> bool {
             .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
             && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     };
-    (resource || schema.get("$schema").is_none())
+    let dialect = schema.get("$schema").is_none_or(|dialect| {
+        (entry || resource)
+            && dialect
+                .as_str()
+                .is_some_and(|d| CLIENT_DIALECTS.contains(&d))
+    });
+    dialect
         && ["$anchor", "$dynamicAnchor"].into_iter().all(|keyword| {
             schema
                 .get(keyword)
@@ -1151,7 +1168,7 @@ fn client_schema(selected: Option<&Value>, array: bool, openapi30: bool) -> Opti
     };
     if referenced(&schema, openapi30)
         || composed(&schema)
-        || !indexed(&schema, openapi30)
+        || !indexed(&schema, openapi30, false)
         || (openapi30 && schema.get("format").is_some_and(|f| f.as_str().is_none()))
     {
         return None;

@@ -2346,3 +2346,147 @@ async fn a_style_branch_value_is_held_only_to_what_the_client_charges_it() {
     assert_eq!(sent.len(), 424);
     assert!(sent.contains(&vec!["a"; 150].join(",")));
 }
+
+#[tokio::test]
+async fn a_body_or_additional_schema_the_client_cannot_index_is_refused_first() {
+    // The client reads the Media Type schema for every media-branch member of a multipart
+    // body, and the `additionalProperties` schema, or its `items`, for a member `properties`
+    // does not name, through its schema index. At the Media Type schema `$schema` names the
+    // dialect, which must be a string; an embedded resource there may declare only a
+    // dialect the client reads (JSON Schema 2020-12, OAS 3.1's two and OAS 3.2's). Under a
+    // concrete form key the client's description already refuses a bad body schema, so a
+    // range key and a binding's `media` reach it. Each is refused before any challenge.
+    let draft07 = "http://json-schema.org/draft-07/schema#";
+    let string = json!({"type": "string"});
+    let resource = |dialect: &str| json!({"$id": "https://example.test/a", "$schema": dialect, "type": "string"});
+    let root = |extra: Value| {
+        let mut schema = json!({"type": "object", "properties": {"a": string}});
+        for (k, v) in extra.as_object().unwrap() {
+            schema[k] = v.clone();
+        }
+        schema
+    };
+    // The key, the binding's `media`, the schema, an input refused and one challenged.
+    let mut cases = Vec::new();
+    for extra in [
+        json!({"$anchor": "1st"}),
+        json!({"$dynamicAnchor": 5}),
+        json!({"$id": "https://example.test/b#x"}),
+        json!({"$schema": 5}),
+        json!({"$schema": "dialect"}),
+    ] {
+        cases.push((
+            "*/*",
+            Some("multipart/form-data"),
+            root(extra),
+            r#"{"body":{"a":"x"}}"#,
+            r#"{"body":{}}"#,
+        ));
+    }
+    for additional in [
+        resource(draft07),
+        json!({"type": "array", "items": resource(draft07)}),
+    ] {
+        let array = additional["type"] == "array";
+        cases.push((
+            "multipart/form-data",
+            None,
+            json!({"type": "object", "properties": {"w": string}, "additionalProperties": additional}),
+            if array {
+                r#"{"body":{"note":["hi"]}}"#
+            } else {
+                r#"{"body":{"note":"hi"}}"#
+            },
+            r#"{"body":{"w":"hi"}}"#,
+        ));
+    }
+    for (key, media, schema, refused, challenged) in cases {
+        let mut binding = json!({"path": "/upload", "method": "post"});
+        if let Some(media) = media {
+            binding["media"] = json!(media);
+        }
+        for ask in ASKS {
+            let target = document(
+                ask,
+                "/upload",
+                "post",
+                json!({
+                    "requestBody": {"required": true, "content": {key: {"schema": schema}}},
+                    "responses": {"204": {"description": "empty"}}
+                }),
+                None,
+            );
+            check(Case {
+                name: &format!("{ask:?} {key} {schema}"),
+                document: target,
+                binding: binding.clone(),
+                context: None,
+                refused: Some(refused),
+                challenged: Some(challenged),
+                reason: "body-unsendable",
+                every_input: false,
+            })
+            .await;
+        }
+    }
+    // A body declaring no member holds only members the client reads that schema for, so a
+    // pull offers none of it.
+    let target = document(
+        Ask::Credential,
+        "/upload",
+        "post",
+        json!({
+            "requestBody": {"required": true, "content": {"multipart/form-data": {"schema":
+                {"type": "object", "additionalProperties": resource(draft07)}
+            }}},
+            "responses": {"204": {"description": "empty"}}
+        }),
+        None,
+    );
+    assert_eq!(
+        omitted(&target).await,
+        [(
+            "/paths/~1upload/post".to_owned(),
+            "openbindings.openapi.form-body-unimplemented".to_owned()
+        )]
+    );
+    // Dialects the client reads are sent: an `additionalProperties` resource of OAS 3.2's,
+    // and a Media Type schema naming JSON Schema 2020-12.
+    for (key, media, schema) in [
+        (
+            "multipart/form-data",
+            None,
+            json!({"type": "object", "properties": {"w": string}, "additionalProperties": resource("https://spec.openapis.org/oas/3.2/dialect/2026-02-26")}),
+        ),
+        (
+            "*/*",
+            Some("multipart/form-data"),
+            root(json!({"$schema": "https://json-schema.org/draft/2020-12/schema"})),
+        ),
+    ] {
+        let mut binding = json!({"path": "/upload", "method": "post"});
+        if let Some(media) = media {
+            binding["media"] = json!(media);
+        }
+        let target = document(
+            Ask::Credential,
+            "/upload",
+            "post",
+            json!({
+                "requestBody": {"required": true, "content": {key: {"schema": schema}}},
+                "responses": {"204": {"description": "empty"}}
+            }),
+            None,
+        );
+        let data = sdk::source_data(&target, None);
+        let request = sdk::request(KIND_31, &data, &binding, None);
+        let decided = OpenApi::default().pre_request(
+            &request,
+            Some(&JsonValue::parse(r#"{"body":{"a":"x","note":"hi"}}"#).unwrap()),
+        );
+        assert!(
+            matches!(decided, Ok(PreRequest::Challenge(_))),
+            "{schema}: {decided:?}"
+        );
+    }
+}
