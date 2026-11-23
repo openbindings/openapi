@@ -19,6 +19,12 @@
 //! - **failed**: anything else, such as a different request, a request where the
 //!   specification refuses, or a different value or outcome.
 //!
+//! A vector that ends in a challenge passes only when the challenge describes what its
+//! `requires` says a context that proceeds holds, each variable and credential in the
+//! required lists of the branch that offers it, and when a strict answer, holding exactly
+//! what the challenge's schema requires, proceeds: it is never refused, and the request it
+//! sends goes to the destination the answer names, with the credentials it supplies.
+//!
 //! Every vector that does not pass is listed with its reason in its corpus's
 //! `COVERAGE.txt`, so a change in coverage shows in review. The test fails on any failed
 //! vector that file does not account for, and on any difference from it. A line whose reason
@@ -364,6 +370,11 @@ struct Run {
 }
 
 async fn invoke(vector: JsonRef<'_>) -> Result<Run, String> {
+    invoke_with(vector, None).await
+}
+
+/// Invoke the vector, with `answer` in place of its context when one is given.
+async fn invoke_with(vector: JsonRef<'_>, answer: Option<&JsonValue>) -> Result<Run, String> {
     let obi = translated(vector)?;
     let document = openbindings::Document::parse(&obi)
         .map_err(|_| "the OBI does not parse".to_owned())?
@@ -371,7 +382,10 @@ async fn invoke(vector: JsonRef<'_>) -> Result<Run, String> {
         .map_err(|_| "the OBI does not validate".to_owned())?
         .conformant()
         .ok_or_else(|| "the OBI is not conformant".to_owned())?;
-    let context = vector.get("context").unwrap().to_owned();
+    let context = match answer {
+        Some(answer) => answer.clone(),
+        None => vector.get("context").unwrap().to_owned(),
+    };
     let context = Context::try_from(context).map_err(|_| "the context is not admitted")?;
     let request = BindingRequest::new(document, BINDING).with_context(context);
 
@@ -732,19 +746,59 @@ fn requirement_differs(
             }
         }
         if let Some(variables) = server.get("requireVariables") {
+            // Each variable is required by the declared-server branch that offers the URLs:
+            // named in its `variables` schema's `required` list, or fixed by its `const`.
+            let declared = sdk::server_branches(&challenge)
+                .into_iter()
+                .find(|branch| branch["properties"].get("url").is_some());
+            let Some(declared) = declared else {
+                return Some("the challenge offers no declared server".into());
+            };
+            let schema = &declared["properties"]["variables"];
+            let branch_required = |name: &str| {
+                declared["required"]
+                    .as_array()
+                    .is_some_and(|r| r.iter().any(|n| n == "variables"))
+                    && (schema["required"]
+                        .as_array()
+                        .is_some_and(|r| r.iter().any(|n| n == name))
+                        || schema["const"].get(name).is_some())
+            };
             for name in names(variables) {
-                if !text.contains(&format!("\"{name}\"")) {
-                    return Some(format!("the challenge does not ask for variable {name}"));
+                if !branch_required(&name) {
+                    return Some(format!("the challenge does not require variable {name}"));
                 }
             }
         }
     }
     if let Some(origin) = string(requires, "credentialOrigin") {
+        // Every alternative that needs credentials asks for them under the destination origin,
+        // and the anonymous one asks for none.
         for alternative in &alternatives {
-            if let Some(have) = sdk::credential_origin(alternative)
-                && have != origin
-            {
-                return Some(format!("credentials for {have} where {origin} is expected"));
+            match (
+                sdk::selected(alternative).is_empty(),
+                sdk::credential_origin(alternative),
+            ) {
+                (false, Some(have)) if have != origin => {
+                    return Some(format!("credentials for {have} where {origin} is expected"));
+                }
+                (false, None) => {
+                    return Some(format!(
+                        "an alternative asks for no credentials where {origin} is expected"
+                    ));
+                }
+                (true, Some(have)) => {
+                    return Some(format!(
+                        "the anonymous alternative asks for credentials for {have}"
+                    ));
+                }
+                _ => {}
+            }
+            let required = alternative["required"]
+                .as_array()
+                .is_some_and(|r| r.iter().any(|n| n == "credentials"));
+            if !sdk::selected(alternative).is_empty() && !required {
+                return Some("an alternative does not require its credentials".into());
             }
         }
     }
@@ -870,6 +924,170 @@ fn compare_terminal(run: &Run, expected: JsonRef<'_>, vector: JsonRef<'_>) -> Op
     None
 }
 
+/// A secret no vector holds, for the credentials of a strict answer.
+const SECRET: &str = "conformance-secret";
+
+/// The context a strict caller answers `challenge` with, holding exactly what its schema
+/// requires, and the origin that answer names as the destination when it names one. For a
+/// server: the first declared URL with its variables as the schema has them (each `const`
+/// kept, each other required variable given a fixed value), or a base URL of its own when
+/// that is the only choice. For credentials: the first alternative that needs them, each a
+/// fixed secret (a user name and password for HTTP Basic), with any server the schema fixes.
+fn strict_answer(challenge: &serde_json_compat::Value) -> Option<(JsonValue, Option<String>)> {
+    use serde_json_compat::{Map, Value, json};
+    let schema = &challenge["schema"];
+    let origin_of = |url: &str| {
+        url::Url::parse(url)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .map(|u| u.origin().ascii_serialization())
+    };
+    if schema["properties"]
+        .get("server")
+        .is_some_and(|s| s.get("const").is_none())
+    {
+        let branches = sdk::server_branches(challenge);
+        if let Some(declared) = branches
+            .iter()
+            .find(|branch| branch["properties"].get("url").is_some())
+        {
+            let url = declared["properties"]["url"]["enum"][0]
+                .as_str()?
+                .to_owned();
+            let declared_variables = &declared["properties"]["variables"];
+            let mut variables = Map::new();
+            if let Some(kept) = declared_variables.get("const") {
+                variables = kept.as_object()?.clone();
+            } else {
+                for name in declared_variables["required"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    let name = name.as_str()?;
+                    let value = declared_variables["properties"][name]
+                        .get("const")
+                        .cloned()
+                        .unwrap_or_else(|| json!("conformance"));
+                    variables.insert(name.to_owned(), value);
+                }
+            }
+            let mut expanded = url.clone();
+            for (name, value) in &variables {
+                expanded = expanded.replace(&format!("{{{name}}}"), value.as_str()?);
+            }
+            let mut server = json!({"url": url});
+            if !variables.is_empty() {
+                server["variables"] = Value::Object(variables);
+            }
+            let answer = json!({"server": server});
+            return Some((
+                JsonValue::parse(answer.to_string()).ok()?,
+                origin_of(&expanded),
+            ));
+        }
+        let base = "https://retry.example.test/base";
+        let answer = json!({"server": {"baseUrl": base}});
+        return Some((JsonValue::parse(answer.to_string()).ok()?, origin_of(base)));
+    }
+    let alternatives = sdk::alternatives(challenge);
+    let alternative = alternatives
+        .iter()
+        .find(|a| !sdk::selected(a).is_empty())
+        .or_else(|| alternatives.first())?;
+    let mut answer = Map::new();
+    let server = schema["properties"]["server"]
+        .get("const")
+        .or_else(|| alternative["properties"]["server"].get("const"));
+    if let Some(server) = server {
+        answer.insert("server".into(), server.clone());
+    }
+    answer.insert("security".into(), json!(sdk::selected(alternative)));
+    let origin = sdk::credential_origin(alternative);
+    if let Some(origin) = &origin {
+        let declared = &alternative["properties"]["credentials"]["properties"][origin.as_str()];
+        let mut credentials = Map::new();
+        for name in sdk::credentials(alternative) {
+            let basic = declared["properties"][name.as_str()]["type"] == "object";
+            let value = if basic {
+                json!({"username": "conformance", "password": SECRET})
+            } else {
+                json!(SECRET)
+            };
+            credentials.insert(name, value);
+        }
+        answer.insert("credentials".into(), json!({origin.as_str(): credentials}));
+    }
+    Some((
+        JsonValue::parse(Value::Object(answer).to_string()).ok()?,
+        origin,
+    ))
+}
+
+/// Why a strict answer to the challenge a vector ends in does not proceed where it names, or
+/// `None`. The answer may meet a further challenge, for credentials after a server, which
+/// must then name the same destination; it may never be refused, and a request it sends goes
+/// to the destination it names, carrying the credentials it supplies.
+async fn retry_differs(vector: JsonRef<'_>, error: &InvocationError) -> Option<String> {
+    let challenge = sdk::challenge(error);
+    let Some((answer, destination)) = strict_answer(&challenge) else {
+        return Some("the challenge has no answer a strict caller can give".into());
+    };
+    let retry = match invoke_with(vector, Some(&answer)).await {
+        Ok(retry) => retry,
+        Err(why) => return Some(format!("the strict answer {}: {why}", answer.text())),
+    };
+    let supplies_credentials = answer.get("credentials").is_some();
+    match retry.sent.first() {
+        Some(request) => {
+            let origin = url::Url::parse(&request.target)
+                .ok()
+                .map(|u| u.origin().ascii_serialization());
+            if destination.is_some() && origin != destination {
+                return Some(format!(
+                    "the strict answer {} sent the request to {} where {} is named",
+                    answer.text(),
+                    request.target,
+                    destination.unwrap_or_default()
+                ));
+            }
+            let carried = request.target.contains(SECRET)
+                || request.headers.iter().any(|(_, v)| {
+                    let value = String::from_utf8_lossy(v);
+                    value.contains(SECRET) || value.starts_with("Basic ")
+                });
+            if supplies_credentials && !carried {
+                return Some(format!(
+                    "the strict answer {} sent no credential",
+                    answer.text()
+                ));
+            }
+            None
+        }
+        None => match &retry.terminal {
+            Err(again) if again.code() == "CONTEXT_REQUIRED" && !supplies_credentials => {
+                let further = sdk::challenge(again);
+                let named: Vec<_> = sdk::alternatives(&further)
+                    .iter()
+                    .filter_map(sdk::credential_origin)
+                    .collect();
+                match (&destination, named.first()) {
+                    (Some(destination), Some(named)) if named != destination => Some(format!(
+                        "the strict answer {} asks for credentials for {named} where {destination} is named",
+                        answer.text()
+                    )),
+                    _ => None,
+                }
+            }
+            terminal => Some(format!(
+                "the strict answer {} ends {:?} with no request",
+                answer.text(),
+                terminal.as_ref().err().map(InvocationError::code)
+            )),
+        },
+    }
+}
+
 fn refused_before_sending(run: &Run) -> bool {
     run.sent.is_empty()
         && run
@@ -970,6 +1188,14 @@ async fn classify(vector: JsonRef<'_>, requests: bool) -> Class {
         request_class(vector, &run)
     } else {
         response_class(vector, &run)
+    };
+    // A challenge the vector expects is answered strictly once, and must proceed where the
+    // answer names.
+    let checked = match (checked, &run.terminal) {
+        (Ok(()), Err(error)) if error.code() == "CONTEXT_REQUIRED" => {
+            retry_differs(vector, error).await.map_or(Ok(()), Err)
+        }
+        (checked, _) => checked,
     };
     match checked {
         Ok(()) => Class::Passed,
