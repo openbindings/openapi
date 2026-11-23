@@ -3,10 +3,19 @@
 //! (`Limits::redirects`, 20 by default and never more than [`MAX`]). The adapter sends that
 //! request through the same `Transport::execute` as a separate call, and this module maps
 //! the step's answer onto the kinds' outcomes.
+//!
+//! The kinds decide whether a redirect is followed before its ceiling applies (OA31-113):
+//! a `Location` that is not a URI reference, or that resolves to a URL that cannot be sent
+//! (OA31-093: the URL Standard's parser rejects it, its scheme is not `http` or `https`, it
+//! holds userinfo, or its serialization is not an RFC 3986 URI), and a redirect from
+//! `https` to `http`, leave the 3xx as the final response. This module classifies those with
+//! the kinds' URL rules before asking the client's step, so neither a ceiling nor the
+//! client's own reading of a URL changes the outcome.
 use dynamic_openapi_client::{
     Outcome,
     diagnostics::{Code, DiagnosticReason, RedirectRefusal},
-    transport::{BodyState, DispatchEvidence, PreparedRequest},
+    transport::{BodyState, DispatchEvidence, HeaderDelivery, PreparedRequest},
+    uri,
 };
 
 /// The most redirects the kinds follow in one invocation, the Fetch standard's limit. A
@@ -32,6 +41,9 @@ pub(crate) fn step(sent: &PreparedRequest, outcome: &Outcome) -> Result<Prepared
     {
         return Err(End::Failed);
     }
+    if unfollowable(sent, outcome) {
+        return Err(End::Final);
+    }
     let refusal = match sent.follow_redirect(outcome) {
         Ok(Some(next)) => return Ok(next),
         // No response, a status that is not a redirect to follow (300, 304 and 305
@@ -56,6 +68,55 @@ pub(crate) fn step(sent: &PreparedRequest, outcome: &Outcome) -> Result<Prepared
         // client cannot admit.
         _ => End::Failed,
     })
+}
+
+/// Whether `outcome` is a redirect the kinds do not follow, its 3xx the final response: one
+/// `Location` field that is not a URI reference or resolves to a URL that cannot be sent,
+/// several `Location` field lines, or a redirect from `https` to `http`. A status that is not
+/// a redirect, header evidence that is not complete, and no `Location` are the client
+/// step's to answer.
+fn unfollowable(sent: &PreparedRequest, outcome: &Outcome) -> bool {
+    let (Some(status), Some(headers)) = (outcome.status(), outcome.headers()) else {
+        return false;
+    };
+    if !matches!(status, 301 | 302 | 303 | 307 | 308)
+        || outcome.header_delivery() != Some(HeaderDelivery::Complete)
+        || outcome.omitted_header_lines() != Some(0)
+    {
+        return false;
+    }
+    let mut locations = headers
+        .iter()
+        .filter(|h| h.name().eq_ignore_ascii_case("location"));
+    let Some(location) = locations.next() else {
+        return false;
+    };
+    if locations.next().is_some() {
+        return true;
+    }
+    let Some(next) = std::str::from_utf8(location.value())
+        .ok()
+        .and_then(|reference| next_target(reference, sent.target()))
+    else {
+        return true;
+    };
+    sent.target().starts_with("https:") && next.scheme() == "http"
+}
+
+/// The URL a `Location` reference leads to: resolved against the target URL of the request
+/// it answers (RFC 3986 section 5.2), without its fragment. `None` when it cannot be sent
+/// (OA31-093).
+fn next_target(reference: &str, target: &str) -> Option<url::Url> {
+    let resolved = uri::resolve(reference, target).ok()?;
+    let resolved = resolved
+        .split_once('#')
+        .map_or(resolved.as_str(), |(url, _)| url);
+    let url = url::Url::parse(resolved).ok()?;
+    let sendable = matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && fluent_uri::Uri::parse(url.as_str()).is_ok();
+    sendable.then_some(url)
 }
 
 #[cfg(test)]

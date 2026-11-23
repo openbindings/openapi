@@ -562,3 +562,48 @@ async fn a_304_has_no_content_whatever_its_coding() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_redirect_that_cannot_be_followed_is_final_whatever_the_ceiling() {
+    // OA31-113: an https to http redirect, and a `Location` resolving to a URL the parser
+    // rejects (OA31-093), are not followed: the 3xx is the final response, decided before
+    // the ceiling applies. Only a redirect that could be followed meets the ceiling.
+    for (kind, version) in KINDS {
+        let data = json!({"document": document(version)}).to_string();
+        for (redirects, location, followable) in [
+            (0, "http://outcomes.example.test/next", false),
+            (20, "http://outcomes.example.test/next", false),
+            (0, "https://999.999.999.999/x", false),
+            (20, "https://999.999.999.999/x", false),
+            (20, "https://[::1/x", false),
+            (0, "/next", true),
+        ] {
+            for failure in [None, Some(json!(["3XX"]))] {
+                let mut options = openbindings_openapi::Options::default();
+                options.limits.redirects = redirects;
+                let seen = Seen::default();
+                let provider = OpenApi::new(options).unwrap().with_transport(host(
+                    vec![redirect(302, location), reply(200, r#"{"ok":true}"#)],
+                    seen.clone(),
+                ));
+                let mut binding = json!({"path": "/open", "method": "get"});
+                if let Some(failure) = &failure {
+                    binding["failure"] = failure.clone();
+                }
+                let request = sdk::request(kind, &data, &binding, None);
+                let result = sdk::values(&provider, request, &["{}"]).await;
+                let case = format!("{version} {redirects} {location} {failure:?}");
+                if followable {
+                    // At a ceiling of zero a redirect that could be followed fails the exchange.
+                    assert_eq!(code(&result), "ERR_EXECUTION_FAILED", "{case}");
+                    continue;
+                }
+                assert_eq!(seen.borrow().len(), 1, "{case}");
+                match failure {
+                    None => assert_eq!(code(&result), CODE_STATUS, "{case}"),
+                    Some(_) => assert_eq!(result.unwrap(), Vec::<String>::new(), "{case}"),
+                }
+            }
+        }
+    }
+}
