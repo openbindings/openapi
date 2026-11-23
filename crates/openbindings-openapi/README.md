@@ -1144,7 +1144,9 @@ the adapter cannot refuse it without refusing a redirect the kinds follow.
 schema of its binding data, and one disclosure each for its check, its pull and, with a
 transport, its call. All three disclosures say `executes: false`: a check and a pull read
 the embedded document and the configured resources, and a call reaches a service the
-document declares. The source data schema describes `document` (a JSON object whose
+document declares. The call's disclosure also says that a server variable the document
+declares without `enum` takes the caller's value, so the caller can choose the host
+([destinations](#embedding)). The source data schema describes `document` (a JSON object whose
 `openapi` names the kind's minor version, or a string of JSON or YAML text) and
 `location` (an absolute URI with no fragment), at least one of them, as an `anyOf` of
 `required` clauses. The binding data schema describes `path`, a lowercase `method`,

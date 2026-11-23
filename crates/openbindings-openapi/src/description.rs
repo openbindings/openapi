@@ -193,9 +193,9 @@ fn describe<T: Slot>(kind: Kind, caller_base_url: bool) -> Result<KindDescriptio
     });
     if T::INVOKES {
         value["invoke"] = disclosure(if caller_base_url {
-            "Sends one HTTP request to a server the document declares, or to a base URL the caller's context supplies, through the host's transport, plus the redirects it follows, with credentials only for the destination's origin."
+            "Sends one HTTP request to a server the document declares, or to a base URL the caller's context supplies, through the host's transport, plus the redirects it follows, with credentials only for the destination's origin. A server variable the document declares without enum takes the value the caller's context supplies, so the caller can choose the host."
         } else {
-            "Sends one HTTP request to a server the document declares through the host's transport, plus the redirects it follows, with credentials only for the destination's origin."
+            "Sends one HTTP request to a server the document declares through the host's transport, plus the redirects it follows, with credentials only for the destination's origin. A server variable the document declares without enum takes the value the caller's context supplies, so the caller can choose the host."
         });
     }
     KindDescription::from_json(crate::json(&value)?)

@@ -59,7 +59,9 @@ async fn descriptions_disclose_each_role_and_nothing_executes() {
         assert!(description.source_data().is_some());
         assert!(description.binding_data().is_some());
     }
-    // The call disclosure names a caller's base URL only where the provider accepts one.
+    // The call disclosure names a caller's base URL only where the provider accepts one, and
+    // says, either way, that a server variable without `enum` lets the caller choose the
+    // host (OA31-089).
     let mut strict = openbindings_openapi::Options::default();
     strict.caller_base_url = false;
     for (provider, base_url) in [
@@ -84,6 +86,10 @@ async fn descriptions_disclose_each_role_and_nothing_executes() {
         assert!(!invoke.executes());
         let text = invoke.description().as_str().unwrap().to_owned();
         assert_eq!(text.contains("base URL"), base_url, "{text}");
+        assert!(
+            text.contains("A server variable the document declares without enum takes the value the caller's context supplies"),
+            "{text}"
+        );
     }
 }
 
