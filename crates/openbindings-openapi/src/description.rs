@@ -181,7 +181,7 @@ fn disclosure(text: &str) -> Value {
     json!({"description": text, "executes": false})
 }
 
-fn describe<T: Slot>(kind: Kind) -> Result<KindDescription, Error> {
+fn describe<T: Slot>(kind: Kind, caller_base_url: bool) -> Result<KindDescription, Error> {
     let mut value = json!({
         "kind": kind.label(),
         "description": kind.description(),
@@ -192,9 +192,11 @@ fn describe<T: Slot>(kind: Kind) -> Result<KindDescription, Error> {
         "bindingData": binding_data()
     });
     if T::INVOKES {
-        value["invoke"] = disclosure(
-            "Sends one HTTP request to a server the document declares, or to a base URL the caller's context supplies, through the host's transport, plus the redirects it follows, with credentials only for the destination's origin.",
-        );
+        value["invoke"] = disclosure(if caller_base_url {
+            "Sends one HTTP request to a server the document declares, or to a base URL the caller's context supplies, through the host's transport, plus the redirects it follows, with credentials only for the destination's origin."
+        } else {
+            "Sends one HTTP request to a server the document declares through the host's transport, plus the redirects it follows, with credentials only for the destination's origin."
+        });
     }
     KindDescription::from_json(crate::json(&value)?)
         .map_err(|_| Error::new(ErrorKind::Limit, "result-limit"))
@@ -240,7 +242,7 @@ impl<T: Slot> KindDescriptor for OpenApi<T> {
                 .as_str()
                 .and_then(Kind::from_label)
                 .ok_or_else(|| Error::new(ErrorKind::Unsupported, "unsupported-kind"))?;
-            describe::<T>(kind)
+            describe::<T>(kind, self.options.caller_base_url)
         };
         ready(described())
     }

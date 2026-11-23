@@ -517,6 +517,16 @@ fn elect(
     supplied: &Supplied<'_>,
     options: &crate::Options,
 ) -> Result<(String, Destination, Option<String>), Stop> {
+    // A host that refuses a caller's base URL has no challenge offer one, and refuses a
+    // server only one could stand for.
+    let base_url = options.caller_base_url;
+    let needs_base_url = |message| {
+        if base_url {
+            challenge::base_url(message, options.result_bytes)
+        } else {
+            refuse("server-needs-base-url")
+        }
+    };
     let (server, choice) = match server::choose(&profile.servers, supplied.server)? {
         server::Chosen::Server(server, choice) => (server, choice),
         server::Chosen::Ask(urls, kept) => {
@@ -525,10 +535,11 @@ fn elect(
                 &urls,
                 &kept,
                 &[],
+                base_url,
                 options.result_bytes,
             ));
         }
-        server::Chosen::BaseUrl => return Err(challenge::base_url(BASE, options.result_bytes)),
+        server::Chosen::BaseUrl => return Err(needs_base_url(BASE)),
     };
     // One URL declared with different variables elects a server only when the supplied
     // variables make every declaration expand alike; otherwise the missing ones are asked
@@ -540,6 +551,7 @@ fn elect(
             &[server.url.as_str()],
             &choice.kept(server),
             &undecided,
+            base_url,
             options.result_bytes,
         ));
     }
@@ -560,7 +572,7 @@ fn elect(
         // An origin a relative server takes from its document's base is named only by a
         // base URL of the caller's own.
         let Some(names) = server.authority_variables() else {
-            return Err(challenge::base_url(LIVE_BASE, options.result_bytes));
+            return Err(needs_base_url(LIVE_BASE));
         };
         // The origin's variables not yet supplied are asked for, and every variable already
         // chosen is required again unchanged.
@@ -573,6 +585,7 @@ fn elect(
             &[server.url.as_str()],
             &choice.kept(server),
             &missing,
+            base_url,
             options.result_bytes,
         ));
     }
@@ -673,6 +686,8 @@ fn prepare_request<T>(
         options.context_bytes,
     )?;
     let (base, destination, applied) = match &supplied.base_url {
+        // A host may refuse a base URL of the caller's own.
+        Some(_) if !options.caller_base_url => return Err(refuse("caller-base-url-refused")),
         // A base URL of the caller's own replaces the effective servers and names the
         // destination itself.
         Some((base, written)) => {

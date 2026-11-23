@@ -1182,3 +1182,105 @@ async fn a_supplied_value_must_be_allowed_by_every_declaration_of_its_url() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_host_can_refuse_a_callers_base_url_and_never_offer_one() {
+    // With `Options.caller_base_url` false, a context naming a base URL of the caller's own
+    // refuses, no server challenge offers one, and a server that only one could stand for
+    // refuses instead of asking for it. The default allows them.
+    let mut options = openbindings_openapi::Options::default();
+    options.caller_base_url = false;
+    let strict = || OpenApi::new(options.clone()).unwrap();
+    for (kind, version) in KINDS {
+        let several = source(
+            kind,
+            &ping(
+                version,
+                Some(
+                    json!([{"url": "https://one.example.test"}, {"url": "https://two.example.test"}]),
+                ),
+            ),
+            None,
+        );
+        let relative = source(kind, &ping(version, Some(json!([{"url": "/v1"}]))), None);
+        let call_with = |provider: OpenApi, src: &Source, context: Option<Value>| {
+            let src = Source {
+                kind: src.kind.clone(),
+                data: src.data.clone(),
+            };
+            async move {
+                let seen = Seen::default();
+                let provider = provider.with_transport(host(seen.clone()));
+                let result = call(&provider, &src, "/ping", "get", &["{}"], context.as_ref()).await;
+                assert!(seen.borrow().is_empty() || result.is_ok());
+                result.map(|()| seen.borrow()[0].target.clone())
+            }
+        };
+        let base = served(json!({"baseUrl": "https://mine.example.test/"}));
+        // Allowed by default.
+        assert_eq!(
+            call_with(OpenApi::default(), &several, Some(base.clone()))
+                .await
+                .unwrap(),
+            "https://mine.example.test/ping",
+            "{version}"
+        );
+        // Refused, with its reason, when the host refuses it.
+        assert_eq!(
+            call_with(strict(), &several, Some(base.clone()))
+                .await
+                .unwrap_err()
+                .code(),
+            "ERR_REFUSED",
+            "{version}"
+        );
+        let request = sdk::request(
+            kind,
+            &several.data,
+            &json!({"path": "/ping", "method": "get"}),
+            Some(&base),
+        );
+        assert!(
+            matches!(
+                strict().pre_request(&request, None),
+                Ok(openbindings_openapi::PreRequest::Refused(
+                    "caller-base-url-refused"
+                ))
+            ),
+            "{version}"
+        );
+        // A server choice offers the declared servers alone.
+        let error = call_with(strict(), &several, None).await.unwrap_err();
+        let asked = challenge(&error);
+        assert!(!sdk::base_url_offered(&asked), "{version} {asked}");
+        assert_eq!(
+            sdk::server_choices(&asked),
+            ["https://one.example.test", "https://two.example.test"],
+            "{version}"
+        );
+        // A relative server with no base needs a base URL, which no challenge may ask for.
+        assert_eq!(
+            call_with(strict(), &relative, None)
+                .await
+                .unwrap_err()
+                .code(),
+            "ERR_REFUSED",
+            "{version}"
+        );
+        let request = sdk::request(
+            kind,
+            &relative.data,
+            &json!({"path": "/ping", "method": "get"}),
+            None,
+        );
+        assert!(
+            matches!(
+                strict().pre_request(&request, None),
+                Ok(openbindings_openapi::PreRequest::Refused(
+                    "server-needs-base-url"
+                ))
+            ),
+            "{version}"
+        );
+    }
+}

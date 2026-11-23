@@ -59,22 +59,32 @@ async fn descriptions_disclose_each_role_and_nothing_executes() {
         assert!(description.source_data().is_some());
         assert!(description.binding_data().is_some());
     }
-    let invoker = OpenApi::default().with_transport(
-        |_: dynamic_openapi_client::transport::PreparedRequest, _| async {
-            unreachable!("describing performs nothing") as dynamic_openapi_client::Outcome
-        },
-    );
-    let invoke = invoker
-        .describe_kind(
-            DescribeKindRequest::new(KIND_31).unwrap(),
-            CancellationToken::new(),
-        )
-        .await
-        .ok()
-        .unwrap()
-        .invoke()
-        .unwrap();
-    assert!(!invoke.executes());
+    // The call disclosure names a caller's base URL only where the provider accepts one.
+    let mut strict = openbindings_openapi::Options::default();
+    strict.caller_base_url = false;
+    for (provider, base_url) in [
+        (OpenApi::default(), true),
+        (OpenApi::new(strict).unwrap(), false),
+    ] {
+        let invoker = provider.with_transport(
+            |_: dynamic_openapi_client::transport::PreparedRequest, _| async {
+                unreachable!("describing performs nothing") as dynamic_openapi_client::Outcome
+            },
+        );
+        let invoke = invoker
+            .describe_kind(
+                DescribeKindRequest::new(KIND_31).unwrap(),
+                CancellationToken::new(),
+            )
+            .await
+            .ok()
+            .unwrap()
+            .invoke()
+            .unwrap();
+        assert!(!invoke.executes());
+        let text = invoke.description().as_str().unwrap().to_owned();
+        assert_eq!(text.contains("base URL"), base_url, "{text}");
+    }
 }
 
 #[tokio::test]

@@ -50,7 +50,10 @@ request returns `Outcome::not_dispatched`: before the first request the call is 
 (`ERR_REFUSED`), and after a redirect it fails (`ERR_EXECUTION_FAILED`). Server URLs come
 from the document and are untrusted, and `server.baseUrl` in a caller's context replaces
 the effective servers of any binding, so a host that passes a caller's context on lets the
-caller choose the destination and must check it. Credentials stay keyed by the
+caller choose the destination and must check it, or set `Options.caller_base_url` to
+`false`: a context naming a base URL is then refused (`caller-base-url-refused`), no
+challenge offers one, and a server only one could stand for, such as a relative server URL
+with no `location`, refuses (`server-needs-base-url`). Credentials stay keyed by the
 destination's canonical origin, so none reaches such a destination unless the caller
 supplied it for that origin.
 
@@ -422,7 +425,8 @@ The context's `server` is an object with optional members:
 `url` and `variables` select a declared destination. `baseUrl` is the caller's own
 destination: it replaces the effective servers of any binding, so a host that passes a
 caller's context on lets the caller choose where the request goes, and restricts
-destinations in its transport ([embedding](#embedding)). A malformed choice refuses before
+destinations in its transport or refuses base URLs with `Options.caller_base_url`
+([embedding](#embedding)). A malformed choice refuses before
 effects. Several declarations of one URL count once when their
 variables are the same JSON value, however their members are ordered, spaced or escaped.
 With different variables, the URL elects a server only when the supplied variables make

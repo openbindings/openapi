@@ -106,6 +106,13 @@ pub struct Options {
     /// Maximum encoded per-attempt context, admitted whole whenever an invocation reads the
     /// context, secured or not. No retained-arena/RSS guarantee.
     pub context_bytes: usize,
+    /// Whether a caller's context may name a base URL of its own (`server.baseUrl`), which
+    /// replaces the effective servers of any binding and so lets the caller choose where the
+    /// request goes. Allowed by default. A host that passes an untrusted caller's context
+    /// on without restricting destinations in its transport sets this to `false`: a context
+    /// naming one is then refused (`caller-base-url-refused`), no challenge offers one, and
+    /// a server that only one could stand for refuses (`server-needs-base-url`).
+    pub caller_base_url: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -116,6 +123,7 @@ impl Default for Options {
             source_bytes: 16 << 20,
             result_bytes: 8 << 20,
             context_bytes: 64 << 10,
+            caller_base_url: true,
         }
     }
 }

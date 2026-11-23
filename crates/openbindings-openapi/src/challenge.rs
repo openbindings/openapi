@@ -141,22 +141,28 @@ const BASE_URL: &str = "{\"title\":\"A base URL of the caller's own\",\"type\":\
 
 /// A challenge asking for `server.url`, one of `urls`, with the variables already chosen,
 /// `kept` (each name and value as JSON text), required again unchanged and the variables
-/// `named`, each a string, required beside them; or for a base URL of the caller's own
-/// instead. With nothing named, the kept variables are the whole `variables` value. The two
-/// are titled `oneOf` branches, and a `server` holding both satisfies neither alone, so an
-/// answer keeps every choice already made (OA31-131).
+/// `named`, each a string, required beside them; or, when `base_url` allows it, for a base
+/// URL of the caller's own instead. With nothing named, the kept variables are the whole
+/// `variables` value. The two are titled `oneOf` branches, and a `server` holding both
+/// satisfies neither alone, so an answer keeps every choice already made (OA31-131).
+/// Without a base URL the declared server is the whole `server` schema.
 pub(crate) fn server(
     message: &str,
     urls: &[&str],
     kept: &[(&str, &str)],
     named: &[&str],
+    base_url: bool,
     limit: usize,
 ) -> Stop {
     let built = (|| {
         let mut w = Bounded::new(limit);
         w.raw("{\"message\":")?;
         w.string(message)?;
-        w.raw(",\"schema\":{\"type\":\"object\",\"properties\":{\"server\":{\"oneOf\":[{\"title\":\"A declared server\",\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"enum\":")?;
+        w.raw(",\"schema\":{\"type\":\"object\",\"properties\":{\"server\":")?;
+        if base_url {
+            w.raw("{\"oneOf\":[")?;
+        }
+        w.raw("{\"title\":\"A declared server\",\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"enum\":")?;
         w.list(urls.iter().copied())?;
         w.raw("}")?;
         if named.is_empty() && !kept.is_empty() {
@@ -205,9 +211,12 @@ pub(crate) fn server(
         } else {
             w.raw("},\"required\":[\"url\"]}")?;
         }
-        w.raw(",")?;
-        w.raw(BASE_URL)?;
-        w.raw("]}},\"required\":[\"server\"]}}")?;
+        if base_url {
+            w.raw(",")?;
+            w.raw(BASE_URL)?;
+            w.raw("]}")?;
+        }
+        w.raw("},\"required\":[\"server\"]}}")?;
         finish(w)
     })();
     offered(built)
@@ -388,7 +397,7 @@ mod tests {
     #[test]
     fn server_challenges_are_bounded_and_carry_supplied_variables() {
         let server = |message, urls, kept, named, limit| {
-            InvocationError::from(server(message, urls, kept, named, limit))
+            InvocationError::from(server(message, urls, kept, named, true, limit))
         };
         let base_url = |message, limit| InvocationError::from(base_url(message, limit));
         let urls = ["https://one.test", "https://two.test"];
