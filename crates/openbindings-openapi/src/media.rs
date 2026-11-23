@@ -326,8 +326,9 @@ impl RequestMedia {
             .get("content")
             .and_then(|content| content.members().map(Iterator::count));
         media.unusable |= declared.is_some_and(|keys| keys != body.media.len());
-        // A body declaring no media key this implementation reads cannot be sent.
-        if media.keys.is_empty() {
+        // A body declaring no media key this implementation reads cannot be sent; one whose
+        // every key is unusable is a body no media can be chosen for, as any unusable one is.
+        if media.keys.is_empty() && !media.unusable {
             return Ok(Err("request-media-unimplemented"));
         }
         // `multipart/*` types other than `multipart/form-data` are outside the kinds

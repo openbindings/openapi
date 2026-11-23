@@ -595,7 +595,9 @@ no media is chosen. A request body whose only keys are `multipart/*` types other
 target is not offered: a pull reports it `excluded` under rule `OA31-073`, which applies
 that exclusion of OA31-132 (`openbindings.openapi.request-media-excluded`). When it is
 optional, a call without a body is sent (OA31-055) and a pull offers the target without
-its body; a body with a key that does not parse is unusable, which is no exclusion.
+its body; a body with a key that does not parse is unusable (OA31-035), which is no
+exclusion, and so is one none of whose keys parses: when required its target is not
+offered (`request-media-unusable`), and when optional it is offered without its body.
 
 A form body is fields in ascending order of the member names' UTF-16 code units, a
 member's own fields in order. A member whose Encoding Object sets `style`, `explode` or

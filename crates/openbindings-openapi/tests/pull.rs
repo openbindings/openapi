@@ -645,3 +645,92 @@ async fn only_a_required_body_of_excluded_multipart_types_excludes_its_target() 
         ))
     ));
 }
+
+#[tokio::test]
+async fn a_body_whose_every_key_is_not_a_media_type_is_unusable() {
+    // OA31-035: a key that is not a media type makes the request body unusable, which is a
+    // kind rule, when no key is one as well. A required such body leaves the target nothing to
+    // call, reported under that rule; an optional one is offered without its body, as an
+    // optional body beside one good key is.
+    for version in ["3.1.2", "3.0.4"] {
+        let kind = if version.starts_with("3.0") {
+            openbindings_openapi::KIND_30
+        } else {
+            KIND_31
+        };
+        let document = json!({
+            "openapi": version,
+            "info": {"title": "Unparsed", "version": "1"},
+            "servers": [{"url": "https://api.example.test"}],
+            "paths": {
+                "/required": {"post": {
+                    "operationId": "required",
+                    "requestBody": {"required": true, "content": {"not a media type": {}}},
+                    "responses": {"204": {"description": "empty"}}
+                }},
+                "/optional": {"post": {
+                    "operationId": "optional",
+                    "requestBody": {"content": {"not a media type": {}, "neither": {}}},
+                    "responses": {"204": {"description": "empty"}}
+                }}
+            }
+        })
+        .to_string();
+        let result = sdk::pulled(&OpenApi::default(), kind, &data(&document)).await;
+        let json = sdk::result_json(&result);
+        let omitted = json["report"]["omitted"].as_array().unwrap();
+        assert_eq!(omitted.len(), 1, "{version}: {omitted:?}");
+        let required = &omitted[0];
+        assert_eq!(required["details"]["target"], "/paths/~1required/post");
+        assert_eq!(
+            required["status"], "implementation-unsupported",
+            "{version}"
+        );
+        assert_eq!(
+            required["reasonCode"], "openbindings.openapi.request-media-unusable",
+            "{version}"
+        );
+        assert!(
+            required["message"].as_str().unwrap().contains("OA31-035"),
+            "{version}: {required}"
+        );
+        let binding = &json["additions"]["bindings"]["optional.api"]["data"];
+        assert_eq!(binding["input"], json!({}), "{version}");
+        let lossy = sdk::added(&result)
+            .iter()
+            .flat_map(|a| a["lossy"].as_array().cloned().unwrap_or_default())
+            .any(|l| l["reasonCode"] == "openbindings.openapi.request-body-not-sendable");
+        assert!(lossy, "{version}");
+        // A call sends no body under either, and the optional target is called without one.
+        let value = JsonValue::parse(r#"{"body":"AAE="}"#).unwrap();
+        for (path, without) in [
+            ("/required", Some("body-required-absent")),
+            ("/optional", None),
+        ] {
+            let request = sdk::request(
+                kind,
+                &data(&document),
+                &json!({"path": path, "method": "post"}),
+                None,
+            );
+            let provider = OpenApi::default();
+            assert!(matches!(
+                provider.pre_request(&request, Some(&value)),
+                Ok(openbindings_openapi::PreRequest::Refused(
+                    "request-media-unchosen"
+                ))
+            ));
+            let decided = provider.pre_request(&request, None);
+            match without {
+                Some(reason) => assert!(
+                    matches!(decided, Ok(openbindings_openapi::PreRequest::Refused(r)) if r == reason),
+                    "{version} {path}: {decided:?}"
+                ),
+                None => assert!(
+                    matches!(decided, Ok(openbindings_openapi::PreRequest::Ready)),
+                    "{version} {path}: {decided:?}"
+                ),
+            }
+        }
+    }
+}
