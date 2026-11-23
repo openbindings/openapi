@@ -2,8 +2,9 @@
 // the Worker and before any request, as a Workers deployment would at isolate startup.
 // The warm-up runs the first-request steps on a small document of its own in a second
 // instance of the same compiled module (a second copy of the generated bindings under
-// warm/), then lets that instance go. Code V8 compiled for it stays with the module, so the
-// first request's instance starts with that code compiled, but with none of its state.
+// warm/), then leaves that instance idle. Code V8 compiled for it stays with the module,
+// so the first request's instance starts with that code compiled, but with none of its
+// state.
 // Workers forbid random values, timers and I/O outside a request, so a step that needs
 // one fails here; the report says which step failed, and whether a request for random
 // values was refused. The source is analyzed before the document is validated, so a
@@ -70,7 +71,7 @@ function smallParts() {
   return { document: JSON.stringify(document), data: JSON.stringify(data) };
 }
 
-export const report = { ran: [], failed: null, error: null, randomValues: null, randomCaller: null };
+export const report = { ran: [], failed: null, error: null, randomValues: null, randomCaller: null, memoryBytes: null };
 // Record whether the platform refused random values during the warm-up, why, and the
 // Wasm frames that asked (named when the module keeps its name section).
 const getRandomValues = crypto.getRandomValues.bind(crypto);
@@ -92,13 +93,18 @@ crypto.getRandomValues = (array) => {
     throw error;
   }
 };
+// The warm-up instance stays referenced by its bindings module for the isolate's life,
+// so its linear memory is reported too.
+let exports;
 async function warmUp() {
   const step = async (name, run) => {
     await run();
     report.ran.push(name);
   };
   try {
-    await step('instantiate', () => warm.initSync({ module: wasmModule }));
+    await step('instantiate', () => {
+      exports = warm.initSync({ module: wasmModule });
+    });
     const context = JSON.stringify({ security: ['ApiKey'], credentials: { [ORIGIN]: { ApiKey: 'fake-key-0000' } } });
     const scripted = JSON.stringify({ scripted: { status: 200, headers: [['content-type', 'application/json']], body: ITEM } });
     const small = smallParts();
@@ -123,6 +129,7 @@ async function warmUp() {
   }
 }
 await warmUp();
+report.memoryBytes = exports?.memory.buffer.byteLength ?? null;
 crypto.getRandomValues = getRandomValues;
 
 export default {

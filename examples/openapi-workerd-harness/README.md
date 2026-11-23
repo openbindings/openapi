@@ -186,7 +186,9 @@ batches of calls. Cold minus warm is what the isolate pays once.
   operation schemas are prepared and no values validated.
 - `--warmup` serves `warmup.mjs`, which runs the steps on a small document of its own at
   module evaluation, before any request, in a second instance of the same compiled module.
-  Code compiled for it stays with the module; its state goes with the instance.
+  Code compiled for it stays with the module; its state stays with that instance, which
+  its bindings module keeps for the isolate's life: 1.9 MiB of linear memory here, 2.7 MiB
+  when the whole warm-up runs, beside the serving instance's 8.3 MiB.
 
 ### What the first request costs
 
