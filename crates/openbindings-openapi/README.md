@@ -892,12 +892,17 @@ as such a failure; it is not a verdict on the source or the operation.
 ## Pull and scope
 
 A pull reads one source of either kind and returns additions to the original document and
-a report; it changes neither the document nor the source and sends no request. Each
-operation this implementation can represent is offered as an operation and a binding, both
-under the operation's generated key, the binding naming the pulled source with data
-`{path, method}`.
+a report; it changes neither the document nor the source and sends no request. The kinds
+fix only the inventory: a source's targets are the Operation Objects under the entry
+document's `paths`, webhooks never, and an operation with callbacks is a target. How a
+target is offered is this implementation's projection, described here. Each target it can
+represent is offered as a natural operation that runs with no evaluator: a closed input of
+the parameters' own names and `body`, a binding whose member map places those members in
+the request, an output from the success responses, and the schemas both refer to.
 
-Keys are computed over every operation the source enumerates, including
+### Keys and metadata
+
+Operation keys are computed over every operation the source enumerates, including
 implementation-unsupported ones, so a change in what this implementation supports
 moves no other operation's key, and no key depends on document order. A non-empty
 string `operationId` that no other enumerated operation shares (exact comparison)
@@ -914,85 +919,146 @@ lowercase hexadecimal digits of the 64-bit FNV-1a hash of the UTF-8 string
 `"{lowercase method} {exact Paths key}"`. A suffixed key that still collides uses all
 16 digits. One that collides even then has no key: the pull omits it as
 implementation-unsupported with `openbindings.openapi.operation-key-unresolved` and no
-`item`. No aliases are generated, and each binding key equals its operation key.
-Generated keys are author-owned and may be renamed consistently.
+`item`. No aliases are generated. The binding key is the operation key, `.` and the
+source key, `getTask.tasks`, so a second source can bind the same operation. Generated
+keys are author-owned and may be renamed consistently.
 
 An offered operation carries metadata from the Operation Object's own fields, never the
 Path Item's. A non-empty `summary` and `description` become the `description`, joined by a
 blank line; either alone is used as is. `deprecated` is carried only when it is `true`.
 String `tags` are carried in order without duplicates, and omitted when none remain.
 `idempotent` is never set, and `externalDocs`, examples and extensions are not carried.
-Its input schema describes the native request, and its binding carries no member map:
-`path` and `query` objects, and `header` and `cookie` objects when such parameters are
-declared, naming the declared parameters with their scalar types,
-`required` lists and `additionalProperties: false`, plus `body` when a request body is
-declared. A location
-member is required when any parameter in it is required, and `body` when the request
-body is. A parameter whose schema is not one scalar type, such as an array or object,
-leaves the input undescribed and the target unoffered, though a call may still send it.
-No output schema is projected. An added entry whose
-source declares value constraints, response schemas or response headers this projection
-leaves out carries one `lossy` disclosure, `openbindings.openapi.schema-contract-not-projected`.
-A parameter schema member that restricts no value is not such a constraint: the JSON
-Schema annotations (`title`, `description`, `$comment`, `default`, `examples`,
-`deprecated`, `readOnly`, `writeOnly`), OpenAPI's `example`, `externalDocs` and `xml`,
-specification extensions, and 3.0's `nullable: false`.
+
+### Input and binding data
+
+The input is a closed object (`additionalProperties: false`). Each effective parameter is
+one member under its declared name, required as declared, its schema carried as the
+schemas below are, with the parameter's `description` and `deprecated: true` as
+annotations. A name two locations share is qualified by location for the later one only,
+in the native request's order path, query, header, cookie: a path `id` stays `id` and a
+query `id` becomes `query_id` (then `query_id_2` should that be taken too); a parameter is
+never renamed because of another's qualified name. A declared request body is the member
+`body`, required when the Request Body Object is, and a parameter named `body` is
+qualified beside it. A required parameter whose schema admits exactly one value, a
+`const` (3.1) or an `enum` of one item, is no member: its slot is that constant, as an
+`api-version` usually is. An optional header or cookie parameter whose value could not
+be sent under the kinds, such as one named `Host`, is left out and disclosed. OpenAPI's
+own `Accept`, `Content-Type` and `Authorization` header parameters are not effective and
+never appear.
+
+The binding data is `{path, method, input}`, `input` being the member map that places
+each member: `{"path": {"id": "id"}, "query": {"id": "query_id"}, "body": "body"}`, with
+`{"const": ...}` for a constant slot and `{}` when the target takes nothing. `media` is
+written only when the kinds' media rules would not choose a request media type: then the
+first concrete declared key that can be sent, a JSON type before a form, text or any
+other type, and then a range, `*/*` or `application/*` as `application/json` and `text/*`
+as `text/plain`. A target whose request media nothing can choose is omitted as
+`request-media-unchosen`, though a binding naming a media type is still called. The body
+member's schema follows the chosen media type's row of the content table: a JSON type's
+schema, a form's object schema, a string for text, and a string with `contentEncoding:
+base64` for any other type.
+
+### Output
+
+The output comes from the documented success responses: each exact 2xx code in
+ascending order, then `2XX`, and `default` only when no 2xx is declared. Each response's
+media keys give what the kinds' response reading yields for them: a JSON type its schema
+(any value without one), text `{"type": "string"}`, and any other type
+`{"type": "string", "contentEncoding": "base64"}`; a `*/*` or `application/*` range gives
+any value. A 204 or 205, and every response to HEAD, contributes nothing, so an operation
+whose successes carry no content has no output. One schema is the output; several distinct
+ones are an `anyOf`. No `failure` mapping is written: a declared error response is an
+outcome a binding may later map, not part of the output, and is not reported as a loss.
+
+### Schemas
+
+Every schema a reference reaches is relocated under the document's `schemas` and the
+reference rewritten to `#/schemas/<key>`: a component under its own name, made to fit the
+key grammar; a whole resource under its file name; anything else under the last name in
+its pointer, `_2` and so on resolving a clash. The entry document's components claim their
+names first, in document order. `readOnly` properties are left out of request-side
+schemas and `writeOnly` properties out of response-side ones, with their entries in
+`required`; a schema whose request or response side differs from it, itself or through a
+schema it reaches, is relocated again under `<key>-Input` or `<key>-Output`, so
+`StorageAccount-Input` omits the server's `id` and `StorageAccount-Output` the client's
+secret, while a schema neither side changes is written once. No `$id`, `$anchor`,
+`$dynamicAnchor`, `$schema`, `$defs` or network reference is ever written, and OpenAPI's
+`discriminator`, whose mapping holds OpenAPI references, is left out. OpenAPI 3.0 schemas
+are written as JSON Schema 2020-12: `nullable: true` beside a `type` adds `"null"`,
+boolean `exclusiveMinimum` and `exclusiveMaximum` take their numeric form, a Reference
+Object's siblings are dropped, and keywords 3.0 does not define are not written, so none
+gains a meaning it did not have. What cannot be carried is left out and the addition
+discloses it as `openbindings.openapi.schema-not-projected`: a reference that does not
+resolve here, a dynamic reference that needs runtime scope, a schema in a dialect other
+than OAS 3.1's or JSON Schema 2020-12 (written as `{}`), or a keyword value JSON Schema
+2020-12's meta-schemas reject.
+
+Other disclosures, each once per addition: `response-headers-not-projected` when the
+success responses declare headers, which no output carries; `response-schema-not-projected`
+when a success response declares a schema for content that reaches the caller as a string;
+`callbacks-not-represented` for an operation's callbacks; `parameter-not-sendable` for a
+parameter left out because its value could not be sent.
+
+The client resolves protocol references for parameters, request bodies, responses and
+supplied Path Items using the source edition, and each schema's lexical context decides
+its dialect, schema-level overrides of `jsonSchemaDialect` included. No schema of the
+description is evaluated on the request side: a schema a pull leaves out never stops a
+call, which writes each value by its own JSON type. Regression tests cover the 3.0 and
+3.1 rules for GET and DELETE request bodies that [request media](#request-media) states.
+
+### Reports
+
+A target no existing binding of the source accounts for is offered. When its key already
+identifies an operation of the document, as a key or an alias, the pull compares the
+offered input and output with that operation's: equal, it adds only the binding,
+realizing the existing operation, with `reused: true`; different, it omits the target as
+a `conflict` carrying the offered input and output; unable to compare, it omits it as
+implementation-unsupported. An offered operation never claims the author's shape: when a
+schema it needs is held in the document under the same key with another shape, it is
+omitted as a `conflict` (`schema-conflict`) naming that entry. When the document already
+has a binding under the target's binding key, the target is omitted as
+implementation-unsupported with `openbindings.openapi.binding-key-occupied`; the key is
+never changed to avoid it. Implementation-unsupported omissions carry the target's
+operation pointer as `details.target` and, when it has one, its key as `item`. Each
+webhook is reported as `excluded` under rule `OA31-025`. A report is exhaustive when the
+supplied resources establish every interaction; otherwise its limitation is
+`openbindings.openapi.inventory-incomplete`, with the resources that would establish
+more.
 
 The report accounts for every existing binding naming the pulled source, matched to a
-target by its data, never by position:
+target by its `path` and `method`, never by position, and judges it side by side. The input
+side is pull's when its member map is one pull writes: `body` named `body`, and each
+parameter slot a constant or its parameter's own name, qualified by location or not. The
+output side is pull's when the binding has no `output` or `failure`. A side an author
+shaped is kept as written, and pull proposes for it only what the wire now requires.
 
 | Existing binding | Status |
 | --- | --- |
-| Data `{path, method}` for a target, optionally with `media`, `failure` keys or `x-` members, operation input equal to the native request under the comparison profile, no output schema | `current` |
-| The same, with another input where the projection is exact | `stale`, proposing the native request as `input`, `change: dangerous` |
-| The same, with another input where the projection leaves source constraints out | `unassessed`, `schema-contract-not-projected` |
-| An operation declaring an output schema | `unassessed`, `output-not-projected` |
+| Member map, data and schemas as pull would write them now, `x-` members and the author's response adaptation aside | `current` |
+| A side pull writes that differs | `stale`, proposing that side's binding data and schemas whole |
+| An author's member map whose slots name a parameter the target no longer declares, or lack a newly required parameter or body, or whose `media` the declarations now reject or need | `stale`, proposing only that change to the data, `change: breaking` |
+| An author's member map, or input passed as the native request, needing nothing | `unassessed`, `input-map-not-assessed` or `input-not-mapped` |
+| Responses the binding adapts, with an operation output that differs from the projection | `unassessed`, `output-adapted` |
+| A pull-written side whose schema differs where the projection leaves part of a source schema out | `unassessed`, `schema-contract-not-projected` |
 | A target this implementation cannot represent | `unassessed`, with its reason |
 | Data carrying a JSONata expression | `unassessed`, `adaptation-unimplemented` |
-| Data with a member map, whose input is not the native request | `unassessed`, `input-map-not-assessed` |
 | Data naming a target that is not valid under the kind, such as one with a member the kinds do not define | `unassessed`, `binding-data-invalid` |
 | A `path` and `method` naming no target the source enumerates | `unmatched`, `target-absent` |
 | Any other data | `unmatched`, `binding-data-unrecognized` |
 
-Comparisons follow the comparison profile's identical mode with the source puller's
-reference rule. That rule keeps a reference unexpanded only when both sides spell it at
-the same place; the offered schemas carry no references and a pull offers no `schemas`
-entries, so every reference is followed. A comparison that cannot finish, such as one
-through a reference cycle, makes the entry unassessed. Annotations an author adds never make
-an entry stale.
-
-A target no existing binding of the source accounts for is offered. When its key already
-identifies an operation of the document, as a key or an alias, the pull compares the
-offered input and absent output with that operation's: equal, it adds only the binding,
-realizing the existing operation, with `reused: true`; different, it omits the target as
-a `conflict` carrying the offered input; unable to compare, it omits it as
-implementation-unsupported. When the document already has a binding under the target's
-key, the target is omitted as implementation-unsupported with
-`openbindings.openapi.binding-key-occupied`; the key is never changed to avoid it.
-Implementation-unsupported omissions carry the target's operation pointer as
-`details.target` and, when it has one, its key as `item`. Callable targets, unsupported
-known targets and unestablished inventory are distinguished: a report is exhaustive only
-when the supplied resources establish every interaction and no webhook or callback is
-declared; otherwise its limitation is `openbindings.openapi.inventory-incomplete`, with
-the resources that would establish more. Strict eligibility is not full schema fidelity.
-
-A pull describes only scalar parameter types it can read. A target whose parameter
-schema has no `type`, a compound type, another dialect, or, in 3.0, a `nullable` or a
-Schema Reference Object, is not offered, with that reason, though a call of a binding
-naming it is made, each value written by its own JSON type. A 3.0 Reference Object's
-sibling `type` does not establish a parameter type. The client resolves protocol references for
-parameters, request bodies, responses and supplied Path Items using the source
-edition. Body schemas remain unprojected: 3.0 `nullable` and 3.1 null unions do not
-become copied OBI schemas. JSON null bodies retain their distinct entity meaning.
-These limitations do not declare the corresponding OpenAPI features invalid.
-For 3.1 parameter types, this implementation accepts the OAS 3.1 base dialect
-(`https://spec.openapis.org/oas/3.1/dialect/base` or its `2024-11-10` identifier)
-and JSON Schema 2020-12. The client's lexical schema context determines the dialect,
-including schema-level overrides of `jsonSchemaDialect`. Other dialects produce
-`parameter-schema-dialect-unimplemented` in a pull; their raw `type` cannot establish a
-caller contract here. This guard does not translate schemas or validate source-schema constraints.
-Regression tests cover the 3.0 and 3.1 rules for GET and DELETE request bodies that
-[request media](#request-media) states.
+A proposal's `change` is `non-breaking` when the new input only adds optional members, or
+an output appears where none was declared; `breaking` when it leaves out a member,
+requires a new one, removes the output, or changes an author's data; `dangerous`
+otherwise. A proposal never carries the operation's `description`, the binding's
+`preference` or `idempotent`, or the author's `x-` members and response adaptation, which
+it keeps. Each `schemas` entry the document already holds under a key a report entry
+relies on is listed too: `current`, or `stale` with the schema pull would write
+(`dangerous`). Comparisons follow the comparison profile's identical mode with the source
+puller's reference rule: a reference to a relocated key, spelled the same at the same
+place on both sides, is a leaf, so a change behind it is reported once, at the schema's
+own entry; every other reference is followed. A comparison that cannot finish, such as one
+through a reference cycle, makes the entry unassessed. Annotations an author adds never
+make an entry stale.
 
 The supported profile uses GET, POST, PUT, PATCH, DELETE, HEAD and OPTIONS, declared
 HTTP(S) servers with variables and relative URLs or a caller's base URL, path, query,

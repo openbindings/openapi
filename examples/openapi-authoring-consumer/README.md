@@ -9,9 +9,9 @@ binding keys; an unknown schema dialect and exact numeric data survive. Sources 
 `location`. The tests author from both carriers, and the OBI keeps the carrier it was
 given; the object's own text is the description the client reads. A supplied resource
 recovers a target mounted by a reference relative to the `location`. Binding data uses
-`path` and lowercase `method`; the consumer selects a target by its operation pointer in
-the source and authors the binding data the pull offers for it, keeping none of the
-pull's additions. `examples/author.rs` authors from an embedded object.
+`path`, lowercase `method` and, as a pull offers it, a member map for the operation's
+natural input; the consumer selects a target by its operation pointer in the source and
+authors the binding data the pull offers for it, keeping none of the pull's additions. `examples/author.rs` authors from an embedded object.
 
 Run `python3 tools/verify-openapi-authoring.py --wasm` from the repository root.
 For extracted packages, add `--archives --sdk-source <cached-sdk-checkout>` at the

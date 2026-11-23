@@ -12,7 +12,7 @@ python3 tools/verify-openapi-json-path.py --wasm
 ```
 
 The consumer follows exact JSON through the adapter's public facades: descriptions,
-native requests and response values keep their numbers exactly, natively and through
+input values and response values keep their numbers exactly, natively and through
 the TypeScript/Node Wasm bridge, where JSON never passes through a JavaScript Number.
 The full adapter tests run native loopback HTTP. This qualifier runs the public consumer
 tests, serial logical-owner checks and the Node/Wasm probe. The Wasm host uses Rc state
@@ -26,7 +26,7 @@ through the same roles, and the adapter checks source edition and kind independe
 `author` embeds the description in its source as a JSON object, spliced in as text so its
 numbers stay exact, pulls that source into a document holding only it and keeps every
 addition; `source` carries the description as JSON text. `invoker` pairs a saved document
-with the default operation invoker. `call` sends one native request, closes input and
+with the default operation invoker. `call` sends one input value, closes input and
 reads the authoritative terminal even after a send refused because the call ended. It
 retains output until success; a successful call emits at most one value. `drive` sends
 several inputs while it drains output, as the bounded invocation channel requires. A
@@ -38,7 +38,9 @@ package README documents its private kinds and capability limits.
 `src/crud.rs` adds a six-operation records service. Independently authored OBI documents,
 which carry the description as JSON text, and literal exchanges live in
 `src/crud-fixtures`. Both manual and pulled documents are reloaded, then invoked through
-the binding and operation invokers on 3.0.4 and 3.1.2; the empty 202 and 204 responses
+the binding and operation invokers on 3.0.4 and 3.1.2: the manual bindings take each
+exchange's native request, the pulled ones its natural input, which their member maps
+place; the empty 202 and 204 responses
 emit no value. PATCH supplies a caller-owned bearer token. PUT, PATCH and
 DELETE also run over native loopback HTTP in the adapter's maintained tests.
 

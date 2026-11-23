@@ -31,22 +31,26 @@ canonical origin of the request's actual destination; a missing value is asked f
 `{message, schema}` challenge. A final non-2xx completes with
 `openbindings.openapi.status` unless the binding's `failure` keys map it, and a response
 that cannot become a value with `openbindings.openapi.response`; a 401 answering the
-call's only transmission asks for the destination's credentials again. A pull proposes
-one operation and one binding per operation it can represent and reports the source's
-existing bindings. Reloaded documents must pass SDK validation before invocation. It
+call's only transmission asks for the destination's credentials again. A pull offers each
+operation it can represent as a natural operation that runs with no evaluator: a closed
+input of the parameters' own names and `body`, a binding under `<operation>.<source>`
+whose member map places those members, an output from the success responses, and the
+schemas they refer to, relocated; it judges the source's existing bindings side by side.
+Reloaded documents must pass SDK validation before invocation. It
 implements no published OpenAPI binding standard. The kinds follow the third revision of
 the project's candidate `openbindings.openapi-3.1@1` text, and its conformance corpus runs
 as a test: of 383 vectors, 294 pass and 89 are refused before any request, which the
 candidate allows; none fails.
 
-The finite profile admits GET, POST, PUT, PATCH and DELETE for OpenAPI 3.0 and 3.1,
-supplied references, declared servers with variables, scalar path/query parameters,
-finite JSON request bodies, finite responses read by their received media, followed
-redirects, and caller-supplied bearer and header API-key credentials.
-No schema-constraint translation, security acquisition, implicit fetching, automatic
-retry or full OpenAPI coverage is claimed. YAML documents and bindings carrying JSONata
-expressions are refused for now. HEAD/OPTIONS/TRACE, richer encodings, streaming
-delivery and literal Unicode path templates remain outside the invocation profile. See the
+The finite profile admits GET, POST, PUT, PATCH, DELETE, HEAD and OPTIONS for OpenAPI 3.0
+and 3.1, supplied references, declared servers with variables or a caller's base URL,
+path, query, header and cookie parameters, JSON, text, Base64 and form-urlencoded request
+bodies, finite responses read by their received media, followed redirects, and
+caller-supplied API keys, HTTP Basic credentials and bearer, OAuth 2 and OpenID Connect
+tokens. No request schema is evaluated, and no security acquisition, implicit fetching,
+automatic retry or full OpenAPI coverage is claimed. YAML documents and bindings carrying
+JSONata expressions are refused for now. Multipart bodies, TRACE, streaming delivery and
+literal Unicode path templates remain outside the invocation profile. See the
 [complete package guide](crates/openbindings-openapi/README.md) for the kind contract,
 each role, what is refused for now, budgets, security policy and pull reports.
 
