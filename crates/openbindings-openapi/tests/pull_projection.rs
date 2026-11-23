@@ -798,11 +798,48 @@ async fn a_form_body_nothing_can_be_sent_under_is_omitted_when_required_and_left
     }
 }
 
+/// Each description fixture's pull: `pulled` when the SDK's checked pull admits the result
+/// and the pulled document validates, or the code of the refusal it is permitted.
+const FIXTURE_PULLS: &[(&str, &str)] = &[
+    ("auth/parts-3.0.4.json", "pulled"),
+    ("auth/parts-3.1.2.json", "pulled"),
+    ("auth/service-3.0.4.json", "pulled"),
+    ("auth/service-3.1.2.json", "pulled"),
+    ("contrast-30.json", "pulled"),
+    ("duplicate-ids.json", "pulled"),
+    ("empty.json", "pulled"),
+    ("future-patch.json", "pulled"),
+    ("identity-31.json", "pulled"),
+    ("invalid-paths.json", "pulled"),
+    ("malformed-neighbor-31.json", "pulled"),
+    ("malformed-only.json", "pulled"),
+    ("method-conflict.json", "pulled"),
+    ("minimal-31.json", "pulled"),
+    ("missing-resource-31.json", "pulled"),
+    ("mounted-31.json", "pulled"),
+    ("parcels/destinations.json", "pulled"),
+    ("parcels/mounted.json", "pulled"),
+    ("parcels/nested-entry.json", "pulled"),
+    ("parcels/nested-parameters.json", "pulled"),
+    ("parcels/nested-parts.json", "pulled"),
+    ("parcels/parcels.json", "pulled"),
+    ("parcels/parts.json", "pulled"),
+    ("pull/inventory-3.0.json", "pulled"),
+    ("pull/issues-3.1.json", "pulled"),
+    ("pull/regional-3.1.json", "pulled"),
+    ("pull/storage-3.1.json", "pulled"),
+    ("schema-boundary-31.json", "pulled"),
+    ("subordinate-defects.json", "pulled"),
+    ("supplied-paths-31.json", "pulled"),
+    ("unknown-path-field.json", "pulled"),
+    ("v30/entry.json", "pulled"),
+];
+
 #[tokio::test]
 async fn every_description_fixture_pulls_into_a_conformant_document() {
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let mut pulled_any = 0;
-    let mut stack = vec![fixtures];
+    let mut outcomes = std::collections::BTreeMap::new();
+    let mut stack = vec![fixtures.clone()];
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -825,23 +862,35 @@ async fn every_description_fixture_pulls_into_a_conformant_document() {
             // The SDK's checked pull admits the result and validates the pulled document;
             // a description outside this implementation's reach still pulls, with gaps.
             let data = json!({"document": text, "location": "https://descriptions.example.invalid/root.json"}).to_string();
-            if sdk::pull_new(&OpenApi::default(), kind, &data)
+            let outcome = if sdk::pull_new(&OpenApi::default(), kind, &data)
                 .await
                 .is_ok()
             {
-                pulled_any += 1;
+                "pulled".to_owned()
             } else {
                 // Only a document the kinds' load gates or this implementation refuse.
                 let document = sdk::empty(kind, &data);
-                let error = sdk::pull(&OpenApi::default(), document, sdk::SOURCE)
+                sdk::pull(&OpenApi::default(), document, sdk::SOURCE)
                     .await
                     .err()
-                    .map(sdk::operational);
-                assert!(error.is_some(), "{}", path.display());
-            }
+                    .map(sdk::operational)
+                    .map_or_else(|| "pulled unchecked".to_owned(), |e| e.code().to_owned())
+            };
+            let relative = path.strip_prefix(&fixtures).unwrap().to_string_lossy();
+            outcomes.insert(relative.replace('\\', "/"), outcome);
         }
     }
-    assert!(pulled_any >= 20, "{pulled_any}");
+    // Every fixture keeps its recorded outcome: one that pulled never starts to fail, and a
+    // refusal keeps its code. A new fixture is recorded here first.
+    let expected: std::collections::BTreeMap<String, String> = FIXTURE_PULLS
+        .iter()
+        .map(|(path, outcome)| ((*path).to_owned(), (*outcome).to_owned()))
+        .collect();
+    let table: String = outcomes
+        .iter()
+        .map(|(path, outcome)| format!("    (\"{path}\", \"{outcome}\"),\n"))
+        .collect();
+    assert_eq!(outcomes, expected, "actual outcomes:\n{table}");
 }
 
 /// Everything a first pull of `text` offers, adopted.
