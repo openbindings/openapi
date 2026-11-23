@@ -1080,7 +1080,8 @@ shaped is kept as written, and pull proposes for it only what the wire now requi
 | --- | --- |
 | Member map, data and schemas as pull would write them now, `x-` members and the author's response adaptation aside | `current` |
 | A side pull writes that differs | `stale`, proposing that side's binding data and schemas whole |
-| An author's member map whose slots name a parameter the target no longer declares, or lack a newly required parameter or body, or whose `media` the declarations now reject or need | `stale`, proposing only that change to the data, `change: breaking` |
+| An author's member map whose slots name a parameter the target no longer declares, or lack a newly required parameter or body, or whose `media` the declarations now reject or need | `stale`, proposing only that change to the data, `change: breaking`; a `media` goes with the request body |
+| An author's member map that such a change would still leave unusable, as a call admits a binding | `unassessed`, `binding-repair-unavailable` |
 | An author's member map, or input passed as the native request, needing nothing | `unassessed`, `input-map-not-assessed` or `input-not-mapped` |
 | Responses the binding adapts, with an operation output that differs from the projection | `unassessed`, `output-adapted` |
 | A pull-written side whose schema differs where the projection leaves part of a source schema out | `unassessed`, `schema-contract-not-projected` |

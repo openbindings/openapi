@@ -1045,6 +1045,68 @@ async fn a_generated_side_is_proposed_whole_and_an_authored_one_only_what_the_wi
 }
 
 #[tokio::test]
+async fn a_repair_of_an_authored_binding_leaves_it_usable() {
+    // An authored member map with a body slot and `media`, for a target that has since
+    // lost its request body.
+    let api = json!({
+        "openapi": "3.1.2",
+        "info": {"title": "Pets", "version": "1"},
+        "servers": [{"url": "https://api.example.test"}],
+        "paths": {"/pets/{petId}": {"post": {
+            "parameters": [{"name": "petId", "in": "path", "required": true, "schema": {"type": "string"}}],
+            "responses": {"204": {"description": "empty"}}
+        }}}
+    });
+    let document = sdk::conformant(
+        &json!({
+            "openbindings": "0.2.0",
+            "operations": {"update": {"input": {
+                "type": "object",
+                "properties": {"custom": {"type": "string"}, "body": {}},
+                "required": ["custom"]
+            }}},
+            "sources": {"api": {"kind": KIND_31, "data": {"document": api.to_string()}}},
+            "bindings": {"update.api": {"operation": "update", "source": "api", "data": {
+                "path": "/pets/{petId}", "method": "post", "media": "application/json",
+                "input": {"path": {"petId": "custom"}, "body": "body"}
+            }}}
+        })
+        .to_string(),
+    );
+    let (result, _) = report(document.clone()).await;
+    let update = entry(&result, "update.api");
+    assert_eq!(update["status"], "stale", "{result}");
+    assert_eq!(update["change"], "breaking");
+    // The body goes, and with it the media type no declared key now matches.
+    let proposed = &update["proposal"]["data"];
+    assert_eq!(
+        proposed,
+        &json!({"path": "/pets/{petId}", "method": "post", "input": {"path": {"petId": "custom"}}})
+    );
+    // Applied, the binding runs.
+    let applied = edit(
+        &document,
+        &[Edit::set(
+            &["bindings", "update.api", "data"],
+            value(proposed),
+        )],
+    );
+    let (wire, values) = run(
+        &applied,
+        "update",
+        r#"{"custom":"7"}"#,
+        None,
+        reply(204, None, ""),
+    )
+    .await;
+    assert_eq!(
+        (wire.method.as_str(), wire.target.as_str()),
+        ("POST", "https://api.example.test/pets/7")
+    );
+    assert!(wire.body.is_none() && values.is_empty());
+}
+
+#[tokio::test]
 async fn adapted_responses_and_native_inputs_are_the_authors() {
     let document = adopted(KIND_31, ISSUES).await;
     let changed = edit(

@@ -537,9 +537,14 @@ impl<'a> Pull<'a> {
                 self.needed.extend(reached);
             }
         } else {
-            match wire(raw.view(), &data, profile, projection) {
+            match wire(raw.view(), &data, profile, projection).map(|fixed| fixed.text()) {
+                // A repair is proposed only when a call would admit the binding it leaves.
+                Some(fixed) if !usable(&fixed, profile) => proposal.unassessed(
+                    "binding-repair-unavailable",
+                    "The binding no longer fits the target, and this implementation has no repair of its authored member map that a call would admit.",
+                ),
                 Some(fixed) => {
-                    proposal.data = Some(fixed.text());
+                    proposal.data = Some(fixed);
                     proposal.change(Change::Breaking);
                 }
                 None if data.input.is_none() => proposal.unassessed(
@@ -1119,7 +1124,7 @@ fn with_authored(data: JsonRef<'_>, written: JsonRef<'_>) -> Result<String, Erro
 /// when it needs nothing: slots naming parameters the target no longer declares, and a
 /// `body` slot without a request body, are removed; each required parameter without a slot,
 /// and a required body, gets the slot pull would write; `media` is set or removed where
-/// the declarations now need or reject it.
+/// the declarations now need or reject it, and removed with the request body.
 fn wire(
     raw: JsonRef<'_>,
     data: &BindingData<'_>,
@@ -1198,10 +1203,16 @@ fn wire(
             .input
             .is_none_or(|map| map.get("body").is_some() || profile.body_required);
     let projected_media = projection.data.get("media").and_then(|m| m.as_str());
+    // A `media` no declared key matches makes the binding unusable, so it goes, with the
+    // request body or alone; where content can still be sent, pull's own choice replaces it.
     let media = match (data.media, &profile.body) {
-        (Some(media), Some(body)) if content && !body.matches(media) => {
+        (Some(_), None) => {
             changed = true;
-            projected_media
+            None
+        }
+        (Some(media), Some(body)) if !body.matches(media) => {
+            changed = true;
+            projected_media.filter(|_| content)
         }
         (None, Some(_)) if content && projected_media.is_some() => {
             changed = true;
@@ -1235,6 +1246,25 @@ fn wire(
         }
     }
     Some(J::Obj(members))
+}
+
+/// Whether a call would admit binding data, given as JSON text, for the target: data the
+/// kind and this implementation act on, a member map whose parameter slots name declared
+/// parameters and whose `body` slot needs a declared request body, and a `media` that a
+/// declared key matches. These are the checks a call makes of a binding before it reads
+/// its input.
+fn usable(data: &str, profile: &analysis::Profile) -> bool {
+    let Ok(value) = JsonValue::parse(data) else {
+        return false;
+    };
+    let Ok(data) = BindingData::read(value.view()) else {
+        return false;
+    };
+    data.input
+        .is_none_or(|map| crate::request::usable(map, profile))
+        && data
+            .media
+            .is_none_or(|media| profile.body.as_ref().is_some_and(|b| b.matches(media)))
 }
 
 /// Whether the target requires a parameter of this name in `location`, a header's name
@@ -1364,6 +1394,86 @@ mod tests {
             .unwrap()
             .conformant()
             .unwrap()
+    }
+
+    #[test]
+    fn a_repair_is_usable_only_as_a_call_would_admit_it() {
+        let description = serde_json_compat::json!({
+            "openapi": "3.1.2",
+            "info": {"title": "Pets", "version": "1"},
+            "servers": [{"url": "https://api.example.test"}],
+            "paths": {"/pets/{petId}": {
+                "post": {
+                    "parameters": [{"name": "petId", "in": "path", "required": true, "schema": {"type": "string"}}],
+                    "requestBody": {"content": {"application/json": {}}},
+                    "responses": {"204": {"description": "empty"}}
+                },
+                "delete": {"responses": {"204": {"description": "empty"}}}
+            }}
+        });
+        let data =
+            crate::json(&serde_json_compat::json!({"document": description.to_string()})).unwrap();
+        let prepared = analysis::prepare(
+            crate::Kind::OpenApi31,
+            &data,
+            &crate::Options::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+            &dynamic_openapi_client::Cancellation::default(),
+        )
+        .unwrap();
+        let profile = |method| {
+            prepared
+                .unit("/pets/{petId}", method)
+                .unwrap()
+                .1
+                .profile
+                .as_ref()
+                .unwrap()
+        };
+        for (method, data, admitted) in [
+            (
+                "post",
+                r#"{"path":"/pets/{petId}","method":"post","input":{"path":{"petId":"id"},"body":"body"}}"#,
+                true,
+            ),
+            (
+                "post",
+                r#"{"path":"/pets/{petId}","method":"post","media":"application/json"}"#,
+                true,
+            ),
+            (
+                "post",
+                r#"{"path":"/pets/{petId}","method":"post","input":{"query":{"petId":"id"}}}"#,
+                false,
+            ),
+            (
+                "post",
+                r#"{"path":"/pets/{petId}","method":"post","media":"text/plain"}"#,
+                false,
+            ),
+            (
+                "post",
+                r#"{"path":"/pets/{petId}","method":"post","input":"$"}"#,
+                false,
+            ),
+            (
+                "delete",
+                r#"{"path":"/pets/{petId}","method":"delete","input":{"body":"body"}}"#,
+                false,
+            ),
+            (
+                "delete",
+                r#"{"path":"/pets/{petId}","method":"delete","media":"application/json"}"#,
+                false,
+            ),
+            (
+                "delete",
+                r#"{"path":"/pets/{petId}","method":"delete","input":{}}"#,
+                true,
+            ),
+        ] {
+            assert_eq!(usable(data, profile(method)), admitted, "{data}");
+        }
     }
 
     #[test]
