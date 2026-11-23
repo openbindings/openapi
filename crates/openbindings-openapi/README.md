@@ -119,15 +119,15 @@ A call's values count together against `limits.document_bytes` and `limits.nodes
 client counts every value it takes. The adapter sums the input's values, the media type
 and the `Accept` line before it reads context, and refuses past either limit before any
 challenge (`input-limit`); it adds the base URL once the server is elected, and before it
-asks for a credential, each credential's scheme name and the origin it is released to,
-which the client counts too: those of the alternative asked for or, when a challenge
-offers several, the least any of them adds. A preflight sums a member map's constants, the
-`Accept` line and the base URL the same way. Context's own values can still pass a limit
-after the answer that supplies them: a base URL or server variables context names,
-refused then as `input-limit`, and a credential's value, which the client refuses
-(`request-unbuildable`). Those values did not exist before the challenge, so no earlier
-refusal could know them, and the adapter reserves no room for them, which would refuse
-calls the client sends. The challenge a first request's 401 completes with is not held to
+asks for a credential or gives the client one, what the client counts of each credential:
+its scheme name, the origin it is released to and any value context already holds for it,
+for the alternative asked for or elected or, when a challenge offers several, the least any
+of them adds. A preflight sums a member map's constants, the `Accept` line, the base URL
+and the credentials the same way. Values an answer supplies can still pass a limit on the
+next attempt: a base URL or server variables context names, and a credential value, each
+refused then as `input-limit`. Those values did not exist before the challenge, so no
+earlier refusal could know them, and the adapter reserves no room for them, which would
+refuse calls the client sends. The challenge a first request's 401 completes with is not held to
 these totals: an answer past them is refused when the next attempt is built.
 
 ## Roles and kinds

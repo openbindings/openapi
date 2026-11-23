@@ -86,6 +86,24 @@ impl Family {
             _ => value.as_str().is_some(),
         }
     }
+    /// The octets the client counts of a supplied value in this family's form, as it is
+    /// given the value ([`Self::credential`]): HTTP Basic's user name and password, each in
+    /// Unicode Normalization Form C, and otherwise the string.
+    fn counted(self, value: JsonRef<'_>) -> usize {
+        match self {
+            Self::Basic => {
+                let nfc = icu_normalizer::ComposingNormalizerBorrowed::new_nfc();
+                ["username", "password"]
+                    .into_iter()
+                    .filter_map(|member| value.get(member)?.as_str())
+                    .fold(0usize, |n, text| {
+                        n.saturating_add(nfc.normalize(text).len())
+                    })
+            }
+            Self::Excluded => 0,
+            _ => value.as_str().map_or(0, str::len),
+        }
+    }
     /// The client credential for a supplied value in this family's form, released to
     /// `origins` alone, or `None` when it cannot be sent. HTTP Basic normalizes each of its
     /// strings to Unicode Normalization Form C before the client joins them, encodes them as
@@ -277,18 +295,25 @@ pub(crate) fn select<'p>(
         totals,
     } = selection;
     let entry = supplied.credentials_for(&destination.canonical);
+    let credential = |name: &str| entry.and_then(|e| e.get(name));
     let alternatives = alternatives(profile);
-    // The client counts each credential's scheme name, and the origin it is released to,
-    // with the call's other values against `document_bytes`. Both are known before any
-    // credential is asked for, so a challenge every answer to which the client would refuse
-    // is a refusal instead: what the one alternative asked for adds, or the least any of
-    // several offered adds. Only a credential's own value is unknown until the answer.
+    // The client counts each credential's scheme name, its value and the origin it is
+    // released to with the call's other values against `document_bytes`. The names and the
+    // origin are known before any credential is asked for, and so is each value context
+    // already holds for the destination, so a challenge every answer to which the client
+    // would refuse is a refusal instead: what the one alternative asked for adds, or the
+    // least any of several offered adds. Only a value the answer supplies is unknown until
+    // the answer.
     let adds = |index: Option<usize>| {
         index.map_or(0, |i| {
-            profile.security[i].schemes.keys().fold(0usize, |n, name| {
-                n.saturating_add(name.len())
-                    .saturating_add(destination.client.len())
-            })
+            profile.security[i]
+                .schemes
+                .iter()
+                .fold(0usize, |n, (name, family)| {
+                    n.saturating_add(name.len())
+                        .saturating_add(destination.client.len())
+                        .saturating_add(credential(name).map_or(0, |v| family.counted(v)))
+                })
         })
     };
     let fits = |added: usize| {
@@ -310,7 +335,6 @@ pub(crate) fn select<'p>(
             }
         }
     }
-    let credential = |name: &str| entry.and_then(|e| e.get(name));
     let offer = |message: &str| {
         let usable: Vec<_> = alternatives
             .iter()
@@ -392,6 +416,11 @@ pub(crate) fn select<'p>(
             options,
             work,
         )));
+    }
+    // Every value is in context, so the totals are known before the client is given them,
+    // and a preflight predicts the refusal every call meets.
+    if !fits(adds(Some(index))) {
+        return Err(refuse("input-limit"));
     }
     for (name, family) in alternative {
         let value = credential(name).ok_or_else(|| refuse("credential-absent"))?;

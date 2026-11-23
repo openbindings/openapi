@@ -782,9 +782,10 @@ fn prepare_request<T>(
     }
     let (base, destination, applied) = destination(&p, profile, &supplied, options)?;
     // The base URL counts too, and is known before any credential is asked for, as are the
-    // scheme names and origin each credential adds, which the security selection counts.
-    // Past that only a credential's own value, from context, adds to the totals, and a
-    // refusal for it comes after the answer that supplies it.
+    // scheme names and origin each credential adds and the values context already holds,
+    // which the security selection counts. Past that only a credential value context does
+    // not hold yet adds to the totals, and a refusal for it comes after the answer that
+    // supplies it.
     totals.text(base.len());
     if !totals.within(&options.limits) {
         return Err(refuse("input-limit"));

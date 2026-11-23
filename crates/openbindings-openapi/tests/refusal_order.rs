@@ -2608,6 +2608,160 @@ async fn credential_names_and_origins_count_before_the_challenge_and_in_prefligh
 }
 
 #[tokio::test]
+async fn credential_values_context_holds_count_before_the_challenge_and_in_preflight() {
+    // The client counts each credential's value with its scheme name and origin. A value
+    // context already holds for the destination is known before any challenge, as the
+    // names and origin are: a challenge for an alternative counts the values context holds
+    // for it, a challenge choosing among alternatives context satisfies counts the least
+    // any of them adds, and the elected alternative context satisfies is counted before its
+    // credentials are handed to the client. So a call is challenged only where some answer
+    // can be sent, here at one octet below the least limit at which the answer's one-octet
+    // `k` is sent, or at that limit when the answer adds no value; and a call needing no
+    // challenge is refused as `input-limit` below the least limit at which it is sent, where
+    // a preflight refuses too. HTTP Basic counts its user name and password as the client is
+    // given them, in Normalization Form C: `e` and a combining acute accent are one `é`.
+    let operation = json!({
+        "parameters": [{"name": "X-Note", "in": "header", "schema": {"type": "string"}}],
+        "requestBody": {"required": true, "content": {"application/json": {}}},
+        "responses": {"204": {"description": "empty"}}
+    });
+    let binding = json!({"path": "/upload", "method": "post", "input": {
+        "header": {"X-Note": {"const": "a".repeat(2000)}},
+        "body": {"const": "b".repeat(2000)}
+    }});
+    let token = "t".repeat(400);
+    let key = "k".repeat(600);
+    let basic = json!({"username": "u", "password": "e\u{301}".repeat(100)});
+    for (security, held, answer, unknown) in [
+        // One alternative of two schemes, context holding one: the challenge asks for both.
+        (
+            json!([{"Token": [], "Key": []}]),
+            json!({"credentials": {ORIGIN: {"Token": token}}}),
+            json!({"security": ["Key", "Token"], "credentials": {ORIGIN: {"Token": token, "Key": "k"}}}),
+            1,
+        ),
+        // The same alternative, chosen by context.
+        (
+            json!([{"Token": [], "Key": []}]),
+            json!({"security": ["Key", "Token"], "credentials": {ORIGIN: {"Token": token}}}),
+            json!({"security": ["Key", "Token"], "credentials": {ORIGIN: {"Token": token, "Key": "k"}}}),
+            1,
+        ),
+        (
+            json!([{"Basic": [], "Key": []}]),
+            json!({"credentials": {ORIGIN: {"Basic": basic}}}),
+            json!({"security": ["Basic", "Key"], "credentials": {ORIGIN: {"Basic": basic, "Key": "k"}}}),
+            1,
+        ),
+        // Two alternatives context satisfies: the least either adds, the token's.
+        (
+            json!([{"Token": []}, {"Key": []}]),
+            json!({"credentials": {ORIGIN: {"Token": token, "Key": key}}}),
+            json!({"security": ["Token"], "credentials": {ORIGIN: {"Token": token, "Key": key}}}),
+            0,
+        ),
+    ] {
+        let mut target = document(
+            Ask::Credential,
+            "/upload",
+            "post",
+            operation.clone(),
+            Some(security.clone()),
+        );
+        target["components"]["securitySchemes"]["Basic"] =
+            json!({"type": "http", "scheme": "basic"});
+        let data = sdk::source_data(&target, None);
+        let pre = |limit: usize, context: &Value| {
+            let request = sdk::request(KIND_31, &data, &binding, Some(context));
+            limited(|l| l.document_bytes = limit).pre_request(&request, None)
+        };
+        let challenged = least_at(3000, 8000, |limit| {
+            let decided = pre(limit, &held);
+            async move {
+                match decided {
+                    Ok(PreRequest::Challenge(_)) => true,
+                    Ok(PreRequest::Refused("input-limit")) => false,
+                    other => panic!("{limit}: {other:?}"),
+                }
+            }
+        })
+        .await;
+        let sent = least_at(3000, 8000, |limit| {
+            let decided = pre(limit, &answer);
+            async move { matches!(decided, Ok(PreRequest::Ready)) }
+        })
+        .await;
+        assert_eq!(sent, challenged + unknown, "{security} {held}");
+        let predicted = least_at(3000, 8000, |limit| {
+            let request = sdk::request(KIND_31, &data, &binding, Some(&held));
+            let calling =
+                limited(|l| l.document_bytes = limit).with_transport(host(Seen::default()));
+            async move {
+                match calling
+                    .preflight(request, CancellationToken::new())
+                    .unwrap()
+                    .await
+                {
+                    Ok(Some(_)) => true,
+                    Err(error) if error.code() == "ERR_REFUSED" => false,
+                    other => panic!("{limit}: {other:?}"),
+                }
+            }
+        })
+        .await;
+        assert_eq!(predicted, challenged, "{security} {held}");
+    }
+    // Context satisfying the one alternative: no challenge, and below the least limit at
+    // which the call is sent it is refused as `input-limit` before the client is given the
+    // credential, as a preflight predicts.
+    for (scheme, value) in [("Token", json!(token)), ("Basic", basic.clone())] {
+        let mut target = document(
+            Ask::Credential,
+            "/upload",
+            "post",
+            operation.clone(),
+            Some(json!([{scheme: []}])),
+        );
+        target["components"]["securitySchemes"]["Basic"] =
+            json!({"type": "http", "scheme": "basic"});
+        let data = sdk::source_data(&target, None);
+        let context = json!({"credentials": {ORIGIN: {scheme: value}}});
+        let pre = |limit: usize| {
+            let request = sdk::request(KIND_31, &data, &binding, Some(&context));
+            limited(|l| l.document_bytes = limit).pre_request(&request, None)
+        };
+        let sent = least_at(3000, 8000, |limit| {
+            let decided = pre(limit);
+            async move { matches!(decided, Ok(PreRequest::Ready)) }
+        })
+        .await;
+        assert!(
+            matches!(pre(sent - 1), Ok(PreRequest::Refused("input-limit"))),
+            "{scheme}: {:?}",
+            pre(sent - 1)
+        );
+        let predicted = least_at(3000, 8000, |limit| {
+            let request = sdk::request(KIND_31, &data, &binding, Some(&context));
+            let calling =
+                limited(|l| l.document_bytes = limit).with_transport(host(Seen::default()));
+            async move {
+                match calling
+                    .preflight(request, CancellationToken::new())
+                    .unwrap()
+                    .await
+                {
+                    Ok(None) => true,
+                    Err(error) if error.code() == "ERR_REFUSED" => false,
+                    other => panic!("{limit}: {other:?}"),
+                }
+            }
+        })
+        .await;
+        assert_eq!(predicted, sent, "{scheme}");
+    }
+}
+
+#[tokio::test]
 async fn a_style_branch_value_is_held_only_to_what_the_client_charges_it() {
     // The client holds a style-branch member's content to `body_bytes`, as the adapter
     // charges it while framing the parts, and the member's value, the JSON text it is given
