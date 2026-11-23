@@ -163,14 +163,16 @@ before the first request. Some rules need client changes to apply in full; see
 [what waits on the client](#what-waits-on-the-client).
 
 The candidate's conformance corpus runs as a test, `tests/conformance.rs`, through the
-SDK's binding invoker with a scripted transport. Of its 385 vectors, 311 pass and 74 are
+SDK's binding invoker with a scripted transport. Of its 385 vectors, 318 pass and 67 are
 refused before any request where the kinds send one or reach another outcome; none fails.
 The 3.0 kind's delta corpus runs beside it: of its 47 vectors, 27 pass and 20 are refused,
 and none fails. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` or `tests/fixtures/conformance-30/COVERAGE.txt`.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
 the challenge's schema requires, proceeds: it is not refused, and its request goes to the
-destination the answer names, carrying the credentials it supplies.
+destination the answer names, carrying the credentials it supplies. For every vector with
+at most one input value, `OpenApi::pre_request` must agree with the call: ready exactly
+when the call reached the transport, and otherwise the same refusal or challenge.
 
 ### Source data
 
