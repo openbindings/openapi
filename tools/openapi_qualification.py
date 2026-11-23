@@ -15,7 +15,7 @@ SDK_REV = "0ef997233defca4ad0bfceae0e8b9ed86aab5414"
 # The client revision is pinned from the local repository until its branch is pushed; then
 # CLIENT_URL returns to https://github.com/openbindings/openapi-client, same revision.
 CLIENT_URL = "file:///Users/matt/Code/ob-pj/openbindings/openapi-client"
-CLIENT_REV = "8946a98f7c8e6ba461d78ea6a1f6ad533b75b8c5"
+CLIENT_REV = "76e711b18b7e074f89a0a302d41e9d95fe9e3934"
 SDK_PATHS = [
     "crates/openbindings", "crates/openbindings-internal-json",
     "crates/openbindings-internal-cancellation", "crates/openbindings-internal-schema",
