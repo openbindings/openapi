@@ -228,7 +228,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 [[package]]
 name = "dynamic-openapi-client"
 version = "0.0.0"
-source = "git+file:///Users/matt/Code/ob-pj/openbindings/openapi-client?rev=e7830c18b5b7e85fa2d0d54934443f5c177c45ac#e7830c18b5b7e85fa2d0d54934443f5c177c45ac"
+source = "git+file:///Users/matt/Code/ob-pj/openbindings/openapi-client?rev=90b9724613b7413a4eaad28d29bfe79c65f9d635#90b9724613b7413a4eaad28d29bfe79c65f9d635"
 dependencies = [
  "base64",
  "fluent-uri",
@@ -240,7 +240,7 @@ dependencies = [
 [[package]]
 name = "dynamic-openapi-client-reqwest"
 version = "0.0.0"
-source = "git+file:///Users/matt/Code/ob-pj/openbindings/openapi-client?rev=e7830c18b5b7e85fa2d0d54934443f5c177c45ac#e7830c18b5b7e85fa2d0d54934443f5c177c45ac"
+source = "git+file:///Users/matt/Code/ob-pj/openbindings/openapi-client?rev=90b9724613b7413a4eaad28d29bfe79c65f9d635#90b9724613b7413a4eaad28d29bfe79c65f9d635"
 dependencies = [
  "bytes",
  "dynamic-openapi-client",
