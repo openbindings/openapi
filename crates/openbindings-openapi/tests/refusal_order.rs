@@ -1,0 +1,553 @@
+//! Refusals the kinds decide before any context is asked for (OA31-057): a defect of the
+//! binding, the target or the input ends a call `ERR_REFUSED` before a server or credential
+//! challenge, whatever the context lacks, and `pre_request` gives the same refusal. A defect
+//! that holds whatever the input also makes a preflight refuse, and a pull leave the target
+//! out. Each case runs twice: with two effective servers and no `server` in context, and
+//! with a credentialed security alternative and no credential.
+#[path = "support/sdk.rs"]
+mod sdk;
+#[path = "support/wire.rs"]
+mod wire;
+use openbindings::JsonValue;
+use openbindings_invocation::{BindingInvokerExt, CancellationToken};
+use openbindings_openapi::{KIND_31, OpenApi, PreRequest};
+use serde_json_compat::{Value, json};
+use wire::{Seen, host};
+
+const ORIGIN: &str = "https://order.example.test";
+
+/// What a call would ask for if nothing refused first.
+#[derive(Clone, Copy, Debug)]
+enum Ask {
+    /// Two effective servers and no `server` in context.
+    Server,
+    /// One server, a bearer alternative and no credential in context.
+    Credential,
+}
+const ASKS: [Ask; 2] = [Ask::Server, Ask::Credential];
+
+/// A document with one target, `method` at `path`, that asks for `ask` when nothing refuses
+/// first. `security`, when given, is the document's security in place of the bearer one.
+fn document(
+    ask: Ask,
+    path: &str,
+    method: &str,
+    operation: Value,
+    security: Option<Value>,
+) -> Value {
+    let mut document = json!({
+        "openapi": "3.1.2",
+        "info": {"title": "Order", "version": "1"},
+        "servers": [{"url": ORIGIN}],
+        "components": {"securitySchemes": {
+            "Token": {"type": "http", "scheme": "bearer"},
+            "Key": {"type": "apiKey", "in": "query", "name": "api_key"}
+        }},
+        "paths": {path: {method: operation}}
+    });
+    if let Some(security) = security {
+        document["security"] = security;
+    }
+    match ask {
+        Ask::Server => {
+            document["servers"] = json!([{"url": ORIGIN}, {"url": "https://other.example.test"}]);
+        }
+        Ask::Credential if document.get("security").is_none() => {
+            document["security"] = json!([{"Token": []}]);
+        }
+        Ask::Credential => {}
+    }
+    document
+}
+
+/// One case: a document, a binding, the context, an input the call refuses, and an input it
+/// would not, which meets the challenge instead.
+struct Case<'a> {
+    name: &'a str,
+    document: Value,
+    binding: Value,
+    context: Option<Value>,
+    refused: Option<&'a str>,
+    challenged: Option<&'a str>,
+    reason: &'a str,
+    /// Whether the defect holds whatever the input, so a preflight refuses too.
+    every_input: bool,
+}
+
+async fn check(case: Case<'_>) {
+    let Case {
+        name,
+        document,
+        binding,
+        context,
+        refused,
+        challenged,
+        reason,
+        every_input,
+    } = case;
+    let data = sdk::source_data(&document, None);
+    let request = || sdk::request(KIND_31, &data, &binding, context.as_ref());
+    let parse = |text: Option<&str>| text.map(|t| JsonValue::parse(t).unwrap());
+    let provider = OpenApi::default();
+    // The reason outside the portable record.
+    let value = parse(refused);
+    let decided = provider.pre_request(&request(), value.as_ref());
+    assert!(
+        matches!(decided, Ok(PreRequest::Refused(r)) if r == reason),
+        "{name}: {decided:?}"
+    );
+    // The call completes with the portable record alone and sends nothing.
+    let seen = Seen::default();
+    let calling = OpenApi::default().with_transport(host(seen.clone()));
+    let inputs: Vec<&str> = refused.into_iter().collect();
+    let (_, terminal) = sdk::drive(&calling, request(), &inputs).await;
+    let error = terminal.unwrap_err();
+    assert_eq!(error.code(), "ERR_REFUSED", "{name}");
+    assert!(error.data().is_none(), "{name}");
+    assert!(seen.borrow().is_empty(), "{name}");
+    // Without the defect, the same call meets the challenge, so the refusal came first.
+    if let Some(challenged) = challenged {
+        let value = parse(Some(challenged));
+        let decided = provider.pre_request(&request(), value.as_ref());
+        assert!(
+            matches!(decided, Ok(PreRequest::Challenge(_))),
+            "{name}: without the defect, {decided:?}"
+        );
+    }
+    // A preflight reads no input: it refuses when every call does, and otherwise predicts the
+    // challenge.
+    let predicted = calling
+        .preflight(request(), CancellationToken::new())
+        .unwrap()
+        .await;
+    if every_input {
+        assert_eq!(
+            predicted.map(|_| ()).unwrap_err().code(),
+            "ERR_REFUSED",
+            "{name}"
+        );
+    } else {
+        assert!(matches!(predicted, Ok(Some(_))), "{name}: {predicted:?}");
+    }
+}
+
+/// The pull's omissions for a document: each target pointer with its reason code.
+async fn omitted(document: &Value) -> Vec<(String, String)> {
+    let data = sdk::source_data(document, None);
+    let result = sdk::pulled(&OpenApi::default(), KIND_31, &data).await;
+    sdk::omissions(&result)
+        .into_iter()
+        .map(|(target, _, code)| (target, code))
+        .collect()
+}
+
+fn query(parameters: Value) -> Value {
+    json!({"parameters": parameters, "responses": {"204": {"description": "empty"}}})
+}
+
+#[tokio::test]
+async fn a_query_style_combination_oas_marks_not_applicable_is_refused_before_any_challenge() {
+    // OA31-059: `deepObject` without `explode`, and `spaceDelimited` or `pipeDelimited`
+    // exploded, have no serialization; neither does `deepObject` under a parameter name
+    // holding a bracket, its delimiter's written form (OA31-067). Known from the description,
+    // a required such parameter makes the target unusable, and a value for an optional one
+    // cannot be sent.
+    let styles = [
+        json!({"style": "deepObject"}),
+        json!({"style": "deepObject", "explode": false}),
+        json!({"style": "spaceDelimited", "explode": true}),
+        json!({"style": "pipeDelimited", "explode": true}),
+    ];
+    for ask in ASKS {
+        for style in &styles {
+            let parameter = |name: &str, required: bool| {
+                let mut p = json!({"name": name, "in": "query", "required": required, "schema": {"type": "object"}});
+                for (k, v) in style.as_object().unwrap() {
+                    p[k] = v.clone();
+                }
+                p
+            };
+            let required = document(
+                ask,
+                "/items",
+                "get",
+                query(json!([parameter("f", true)])),
+                None,
+            );
+            check(Case {
+                name: &format!("{ask:?} required {style}"),
+                document: required.clone(),
+                binding: json!({"path": "/items", "method": "get"}),
+                context: None,
+                refused: Some(r#"{"query":{"f":{"a":"1"}}}"#),
+                challenged: None,
+                reason: "parameter-style-unusable",
+                every_input: true,
+            })
+            .await;
+            assert_eq!(
+                omitted(&required).await,
+                [(
+                    "/paths/~1items/get".to_owned(),
+                    "openbindings.openapi.parameter-style-unusable".to_owned()
+                )],
+                "{ask:?} {style}"
+            );
+            let optional = document(
+                ask,
+                "/items",
+                "get",
+                query(
+                    json!([parameter("f", false), {"name": "g", "in": "query", "schema": {"type": "string"}}]),
+                ),
+                None,
+            );
+            check(Case {
+                name: &format!("{ask:?} optional {style}"),
+                document: optional,
+                binding: json!({"path": "/items", "method": "get"}),
+                context: None,
+                refused: Some(r#"{"query":{"f":{"a":"1"},"g":"x"}}"#),
+                challenged: Some(r#"{"query":{"g":"x"}}"#),
+                reason: "parameter-unsendable",
+                every_input: false,
+            })
+            .await;
+        }
+        // A bracket in a `deepObject` parameter's own name.
+        let bracketed = document(
+            ask,
+            "/items",
+            "get",
+            query(
+                json!([{"name": "f[x]", "in": "query", "required": true, "style": "deepObject", "explode": true, "schema": {"type": "object"}}]),
+            ),
+            None,
+        );
+        check(Case {
+            name: &format!("{ask:?} a bracketed deepObject name"),
+            document: bracketed,
+            binding: json!({"path": "/items", "method": "get"}),
+            context: None,
+            refused: Some(r#"{"query":{"f[x]":{"a":"1"}}}"#),
+            challenged: None,
+            reason: "parameter-style-unusable",
+            every_input: true,
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_value_its_query_style_cannot_serialize_is_refused_before_any_challenge() {
+    // OA31-059: a `deepObject` value that is not an object, and a `spaceDelimited` or
+    // `pipeDelimited` value that is a scalar, have no row in OAS's style table.
+    for ask in ASKS {
+        let target = document(
+            ask,
+            "/items",
+            "get",
+            query(json!([
+                {"name": "d", "in": "query", "style": "deepObject", "explode": true, "schema": {}},
+                {"name": "s", "in": "query", "style": "spaceDelimited", "schema": {}},
+                {"name": "p", "in": "query", "style": "pipeDelimited", "schema": {}}
+            ])),
+            None,
+        );
+        for refused in [
+            r#"{"query":{"d":"a"}}"#,
+            r#"{"query":{"d":["a","b"]}}"#,
+            r#"{"query":{"d":1}}"#,
+            r#"{"query":{"s":"a"}}"#,
+            r#"{"query":{"s":true}}"#,
+            r#"{"query":{"p":"a"}}"#,
+            r#"{"query":{"p":2}}"#,
+        ] {
+            check(Case {
+                name: &format!("{ask:?} {refused}"),
+                document: target.clone(),
+                binding: json!({"path": "/items", "method": "get"}),
+                context: None,
+                refused: Some(refused),
+                challenged: Some(r#"{"query":{"d":{"a":"1"},"s":["a","b"],"p":{"k":"v"}}}"#),
+                reason: "parameter-value-unsendable",
+                every_input: false,
+            })
+            .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_paths_key_the_url_parser_would_change_is_unusable() {
+    // OA31-091 and OA31-093: a Paths key holding a character the URL Standard's parser would
+    // percent-encode, or one an RFC 3986 path cannot hold, gives a target URL that cannot be
+    // sent, whatever the input. Literal non-ASCII is the one change OA31-091 allows.
+    let keys = [
+        "/report \"q\"",
+        "/my files",
+        "/a<b>",
+        "/a^b",
+        "/a`b",
+        "/a|b",
+        "/a[b]",
+        "/a{b",
+        "/a}b",
+        "/a#b",
+        "/a?b",
+        "/a%zz",
+        "/a%2",
+        "/a\u{7f}",
+    ];
+    for ask in ASKS {
+        for key in keys {
+            let target = document(
+                ask,
+                key,
+                "get",
+                json!({"responses": {"204": {"description": "empty"}}}),
+                None,
+            );
+            check(Case {
+                name: &format!("{ask:?} {key:?}"),
+                document: target.clone(),
+                binding: json!({"path": key, "method": "get"}),
+                context: None,
+                refused: Some("{}"),
+                challenged: None,
+                reason: "path-key-unusable",
+                every_input: true,
+            })
+            .await;
+            let pointer = format!("/paths/{}/get", key.replace('~', "~0").replace('/', "~1"));
+            assert_eq!(
+                omitted(&target).await,
+                [(pointer, "openbindings.openapi.path-key-unusable".to_owned())],
+                "{ask:?} {key:?}"
+            );
+        }
+    }
+    // Every character an RFC 3986 path segment holds is kept, and so is a template.
+    let target = document(
+        Ask::Credential,
+        "/a-z.A_Z~09!$&'()*+,;=:@%2F/{id}",
+        "get",
+        json!({
+            "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+            "responses": {"204": {"description": "empty"}}
+        }),
+        None,
+    );
+    assert_eq!(omitted(&target).await, []);
+}
+
+#[tokio::test]
+async fn a_multipart_member_whose_item_holds_its_delimiter_is_refused_before_any_challenge() {
+    // OA31-067 and OA31-077: nothing in a multipart part is percent-encoded, so a style-branch
+    // item or member name holding its delimiter as written cannot be told from it, with or
+    // without `allowReserved`, which does not apply to a part.
+    let encodings = [
+        (json!({"style": "form", "explode": false}), "a,b", ","),
+        (
+            json!({"style": "form", "explode": false, "allowReserved": true}),
+            "a,b",
+            ",",
+        ),
+        (json!({"style": "spaceDelimited"}), "a b", " "),
+        (json!({"style": "pipeDelimited"}), "a|b", "|"),
+    ];
+    for ask in ASKS {
+        for (encoding, item, delimiter) in &encodings {
+            let target = document(
+                ask,
+                "/upload",
+                "post",
+                json!({
+                    "requestBody": {"content": {"multipart/form-data": {
+                        "schema": {"type": "object"},
+                        "encoding": {"tags": encoding}
+                    }}},
+                    "responses": {"204": {"description": "empty"}}
+                }),
+                None,
+            );
+            for refused in [
+                json!({"body": {"tags": [item, "c"]}}),
+                json!({"body": {"tags": {*item: "c"}}}),
+                json!({"body": {"tags": {"c": item}}}),
+            ] {
+                check(Case {
+                    name: &format!("{ask:?} {encoding} {refused} ({delimiter:?})"),
+                    document: target.clone(),
+                    binding: json!({"path": "/upload", "method": "post"}),
+                    context: None,
+                    refused: Some(&refused.to_string()),
+                    challenged: Some(r#"{"body":{"tags":["a","c"]}}"#),
+                    reason: "body-unsendable",
+                    every_input: false,
+                })
+                .await;
+            }
+        }
+        // A percent-encoded triple is data in a part, where nothing is percent-encoded.
+        let target = document(
+            ask,
+            "/upload",
+            "post",
+            json!({
+                "requestBody": {"content": {"multipart/form-data": {
+                    "schema": {"type": "object"},
+                    "encoding": {"tags": {"style": "spaceDelimited", "allowReserved": true}}
+                }}},
+                "responses": {"204": {"description": "empty"}}
+            }),
+            None,
+        );
+        let data = sdk::source_data(&target, None);
+        let request = sdk::request(
+            KIND_31,
+            &data,
+            &json!({"path": "/upload", "method": "post"}),
+            None,
+        );
+        let value = JsonValue::parse(r#"{"body":{"tags":["a%20b","c"]}}"#).unwrap();
+        assert!(
+            matches!(
+                OpenApi::default().pre_request(&request, Some(&value)),
+                Ok(PreRequest::Challenge(_))
+            ),
+            "{ask:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_credential_sharing_a_name_only_the_input_emits_is_refused_before_any_challenge() {
+    // OA31-099: an exploded query object's member named like the elected alternative's query
+    // API key would make the request carry that name twice. Election never depends on the
+    // input, so a `security` choice elects the alternative and the collision refuses before
+    // its server or credential is asked for.
+    let operation = query(json!([
+        {"name": "filters", "in": "query", "schema": {"type": "object"}},
+        {"name": "q", "in": "query", "schema": {"type": "string"}}
+    ]));
+    for ask in ASKS {
+        let target = document(
+            ask,
+            "/items",
+            "get",
+            operation.clone(),
+            Some(json!([{"Key": []}, {"Token": []}])),
+        );
+        check(Case {
+            name: &format!("{ask:?} a chosen API key"),
+            document: target.clone(),
+            binding: json!({"path": "/items", "method": "get"}),
+            context: Some(json!({"security": ["Key"]})),
+            refused: Some(r#"{"query":{"filters":{"api_key":"evil"}}}"#),
+            challenged: Some(r#"{"query":{"filters":{"other":"x"}}}"#),
+            reason: "credential-collision",
+            every_input: false,
+        })
+        .await;
+    }
+    // With the credential supplied, the alternative it satisfies is elected, and the
+    // collision is named as such.
+    let target = document(
+        Ask::Credential,
+        "/items",
+        "get",
+        operation,
+        Some(json!([{"Key": []}])),
+    );
+    let data = sdk::source_data(&target, None);
+    let request = sdk::request(
+        KIND_31,
+        &data,
+        &json!({"path": "/items", "method": "get"}),
+        Some(&json!({"credentials": {ORIGIN: {"Key": "k"}}})),
+    );
+    let value = JsonValue::parse(r#"{"query":{"filters":{"api_key":"evil"}}}"#).unwrap();
+    assert!(matches!(
+        OpenApi::default().pre_request(&request, Some(&value)),
+        Ok(PreRequest::Refused("credential-collision"))
+    ));
+}
+
+#[tokio::test]
+async fn a_member_map_that_can_fill_no_required_value_makes_the_binding_unusable() {
+    // A member map with no slot for a required parameter, or no `body` slot for a required
+    // request body, can never fill it: every call of the binding is refused, so the binding
+    // is unusable, as a call, a preflight and a pull's repair judge it alike.
+    for ask in ASKS {
+        let target = document(
+            ask,
+            "/items/{id}",
+            "post",
+            json!({
+                "parameters": [
+                    {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}},
+                    {"name": "q", "in": "query", "required": true, "schema": {"type": "string"}},
+                    {"name": "X-Trace", "in": "header", "required": true, "schema": {"type": "string"}},
+                    {"name": "o", "in": "query", "schema": {"type": "string"}}
+                ],
+                "requestBody": {"required": true, "content": {"application/json": {}}},
+                "responses": {"204": {"description": "empty"}}
+            }),
+            None,
+        );
+        let full = json!({
+            "path": {"id": "id"},
+            "query": {"q": "q"},
+            "header": {"x-trace": "trace"},
+            "body": "body"
+        });
+        let without = |location: &str, slot: Option<&str>| {
+            let mut map = full.clone();
+            match slot {
+                Some(slot) => {
+                    map[location].as_object_mut().unwrap().remove(slot);
+                }
+                None => {
+                    map.as_object_mut().unwrap().remove(location);
+                }
+            }
+            map
+        };
+        for (missing, map) in [
+            ("path id", without("path", Some("id"))),
+            ("query q", without("query", Some("q"))),
+            ("header", without("header", None)),
+            ("body", without("body", None)),
+        ] {
+            check(Case {
+                name: &format!("{ask:?} no slot for {missing}"),
+                document: target.clone(),
+                binding: json!({"path": "/items/{id}", "method": "post", "input": map}),
+                context: None,
+                refused: Some(r#"{"id":"a","q":"b","trace":"c","body":{}}"#),
+                challenged: None,
+                reason: "member-map-unusable",
+                every_input: true,
+            })
+            .await;
+        }
+        // Every required slot present, an optional one left out: the call goes on to its
+        // challenge.
+        let data = sdk::source_data(&target, None);
+        let request = sdk::request(
+            KIND_31,
+            &data,
+            &json!({"path": "/items/{id}", "method": "post", "input": full}),
+            None,
+        );
+        let value = JsonValue::parse(r#"{"id":"a","q":"b","trace":"c","body":{}}"#).unwrap();
+        assert!(
+            matches!(
+                OpenApi::default().pre_request(&request, Some(&value)),
+                Ok(PreRequest::Challenge(_))
+            ),
+            "{ask:?}"
+        );
+    }
+}

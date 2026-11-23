@@ -122,12 +122,14 @@ pub(crate) struct Alternative {
 }
 
 /// What security is selected for: the target, the checked context, where the request goes,
-/// and the server fields this attempt applied, which a challenge asks for again.
+/// the server fields this attempt applied, which a challenge asks for again, and the query
+/// names only the input's values emit, empty when there is no input.
 pub(crate) struct Selection<'a> {
     pub profile: &'a Profile,
     pub supplied: &'a Supplied<'a>,
     pub destination: &'a Destination,
     pub server: Option<&'a str>,
+    pub emitted: &'a BTreeSet<&'a str>,
 }
 
 /// The target's alternatives, ordered by their scheme names: each distinct scheme set
@@ -163,6 +165,43 @@ pub(crate) fn distinct(security: &[Alternative]) -> Vec<usize> {
     }
     first.into_values().collect()
 }
+/// Whether an alternative's credentials would share a name only the input's values emit:
+/// a query API key named like an exploded object's member. Such a request cannot be sent
+/// (OA31-099); the name comes from the document and the members from the input, so no
+/// credential is needed to know it.
+fn collides(profile: &Profile, index: usize, emitted: &BTreeSet<&str>) -> bool {
+    !emitted.is_empty()
+        && profile.security[index]
+            .fields
+            .iter()
+            .any(|(location, name)| *location == "query" && emitted.contains(name.as_str()))
+}
+
+/// Whether the alternative a context's `security` names, by its exact scheme set, would
+/// share a name only the input's values emit. Election never depends on the input, so this
+/// is decided before the server is elected or any credential asked for: every destination
+/// at which that alternative is elected refuses the request (OA31-099), and a refusal may
+/// come at any point before sending (OA31-006). An alternative a kind rule disables is not
+/// elected, and the call goes on to ask for another.
+pub(crate) fn named_collides(
+    profile: &Profile,
+    supplied: &Supplied<'_>,
+    emitted: &BTreeSet<&str>,
+) -> bool {
+    let Some(set) = &supplied.security else {
+        return false;
+    };
+    !emitted.is_empty()
+        && alternatives(profile).iter().any(|(names, index)| {
+            index.is_some_and(|i| {
+                !profile.security[i].defective
+                    && names.len() == set.len()
+                    && names.iter().eq(set.iter())
+                    && collides(profile, i, emitted)
+            })
+        })
+}
+
 /// Whether an alternative can be used at the destination: one no kind rule disables, and
 /// one needing a bearer token only at an `https` or loopback origin.
 fn usable(profile: &Profile, index: Option<usize>, destination: &Destination) -> bool {
@@ -222,6 +261,7 @@ pub(crate) fn select<'p>(
         supplied,
         destination,
         server,
+        emitted,
     } = selection;
     let entry = supplied.credentials_for(&destination.canonical);
     let alternatives = alternatives(profile);
@@ -293,6 +333,11 @@ pub(crate) fn select<'p>(
         return Ok(selected);
     };
     let alternative = &profile.security[index].schemes;
+    // The elected alternative's credentials sharing a name only the input emits make the
+    // request one that cannot be sent, before any credential is asked for.
+    if collides(profile, index, emitted) {
+        return Err(refuse("credential-collision"));
+    }
     if !names.iter().all(|name| credential(name).is_some()) {
         let one = [chosen];
         return Err(offered(challenge(

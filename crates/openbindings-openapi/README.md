@@ -300,8 +300,10 @@ each value, the name of the top-level input member that supplies it:
 - An input that is not an object, or no input value, has no members: every member slot is
   omitted, and literals are still supplied.
 - A slot naming a parameter the target does not declare in that location, a `body` slot
-  for a target without a request body, or two `header` slots equal ignoring ASCII case make
-  the binding unusable, and every call of it is refused before any request.
+  for a target without a request body, two `header` slots equal ignoring ASCII case, a map
+  with no slot for a required parameter, or one with no `body` slot for a required request
+  body, make the binding unusable, and every call of it is refused before any request:
+  a preflight refuses it too, and a pull's repair proposal must leave none of these.
 - The map computes nothing: no defaults, nesting or computation. Anything more is the
   JSONata string form, refused for now.
 
@@ -332,11 +334,16 @@ What the request carries:
   `matrix`; query `form`, `spaceDelimited`, `pipeDelimited` and `deepObject`; header
   `simple`; cookie `form`. Object members go in ascending order of their names' UTF-16
   code units, and each number is its canonical numeral, before the client serializes the
-  value. An item or member value that is an array, an object or null, a combination OAS
-  marks `n/a`, and data holding its style's delimiter (a space under `spaceDelimited`, `|`
-  under `pipeDelimited`, `[` or `]` in a `deepObject` member name, `.` in an exploded
-  `label` item, `,` or `=` in a header's items or members) cannot be sent, and is refused
-  before any challenge.
+  value. An item or member value that is an array, an object or null, a value shape OAS's
+  style table has no row for (a `deepObject` value that is not an object, a
+  `spaceDelimited` or `pipeDelimited` scalar), and data holding its style's delimiter (a
+  space under `spaceDelimited`, `|` under `pipeDelimited`, `[` or `]` in a `deepObject`
+  member name, `.` in an exploded `label` item, `,` or `=` in a header's items or members)
+  cannot be sent, and is refused before any challenge. A combination OAS marks `n/a`
+  (`deepObject` without `explode: true`, `spaceDelimited` or `pipeDelimited` exploded), and
+  `deepObject` under a parameter name holding `[` or `]`, serializes no value at all: a
+  required such parameter makes the target unusable (`parameter-style-unusable`), and a
+  value for an optional one refuses.
 - `allowReserved` applies to query parameters only; elsewhere it changes nothing. Under
   it, a query value's reserved characters and valid percent-encoded triples pass
   unencoded, except `#`, `&`, `+`, `=`, `[`, `]` and `'`, which stay encoded, so
@@ -457,7 +464,12 @@ path the parser would change, such as one holding a space or a dot segment, cann
 sent, and neither can a target whose path or query the parser would still change. A Paths key
 holding a `.` or `..` segment, plain or percent-encoded, or a `\`, and two Paths keys with
 the same template hierarchy, such as `/pets/{petId}` and `/pets/{name}`, make their
-targets unusable (`path-dot-segment-unusable`, `path-template-ambiguous`). A Path Item
+targets unusable (`path-dot-segment-unusable`, `path-template-ambiguous`). So does a Paths
+key whose literal text, outside its templates, holds anything but `/`, RFC 3986's
+unreserved and sub-delimiter characters, `:`, `@` and valid percent-encoded triples, such
+as a space, `"`, `<`, `>`, `^`, a backtick, `|`, `[`, `]`, `?`, `#` or a stray `%`, since the
+parser would change it or no RFC 3986 URI holds it (`path-key-unusable`); literal
+non-ASCII, the one change the kinds allow, is not implemented. A Path Item
 whose `$ref` chain holds a field that changes a request (a method, `parameters` or
 `servers`) in two Path Items is unusable as a whole: every method it mounts, not only the
 one repeated (`ambiguous-path-item-merge`).
@@ -512,7 +524,11 @@ cannot be sent or that names a field the kinds own
 location, or a credential sharing a declared parameter's name in its location. When no
 alternative is usable at the destination, the
 call cannot be sent and refuses; a target whose every alternative has a defect is not
-offered by a pull (`security-header-unusable`).
+offered by a pull (`security-header-unusable`). A credential of the elected alternative
+sharing a name only the input emits, a query API key named like a member of an exploded
+`form` object, cannot be sent (`credential-collision`). Election never depends on the
+input, so when context `security` names that alternative, the call refuses before any
+server or credential is asked for.
 [Authenticated calls](#authenticated-calls) describes the credentials themselves.
 
 ### Request media
@@ -590,8 +606,13 @@ member is serialized as in a form-urlencoded body, and each pair is a part carry
 `Content-Disposition` with the pair's name (`tags`, a member name of an exploded object,
 or `filter[a]` under `deepObject`) and the value's octets, with no `Content-Type` and no
 percent-encoding: an exploded `["1","2"]` is two parts `1` and `2`, and a non-exploded
-one part `1,2`. The adapter checks and charges the pairs, and gives the client the
-member's value to serialize. A part name that is not ASCII or holds `"`, `\` or a control
+one part `1,2`. Since nothing in a part is percent-encoded, `allowReserved` changes
+nothing there, and an item or object member name holding the delimiter that joins it as
+written (`,`, a space under `spaceDelimited`, `|` under `pipeDelimited`), or a `deepObject`
+member or its member name holding `[` or `]`, cannot be sent, with or without
+`allowReserved`; a percent-encoded triple is data. The adapter checks and charges the
+pairs, and gives the client the member's value to serialize. A part name that is not
+ASCII or holds `"`, `\` or a control
 character, a `string` member with `contentEncoding`, text in a charset other than UTF-8 or
 US-ASCII, and non-ASCII text under `charset=us-ascii` cannot be sent; text with no
 `charset`, a style-branch part's included, is sent as its UTF-8 octets, which RFC 7578
@@ -1268,7 +1289,9 @@ form-urlencoded and multipart form media, finite responses in any media, and sup
 references. mutualTLS, security acquisition, streaming delivery, webhook services, ambiguous Path Item merges, and literal
 non-ASCII path templates are not implemented. An operation's callbacks do not affect its
 request. A Paths key with a `.` or `..` segment, plain or percent-encoded,
-such as `/a/../b`, or a `\`, makes its targets unusable (`path-dot-segment-unusable`).
+such as `/a/../b`, or a `\`, makes its targets unusable (`path-dot-segment-unusable`), and
+so does one whose literal text the URL Standard's parser would change or no RFC 3986 URI
+holds, such as `/my files` (`path-key-unusable`).
 TRACE operations remain outside this
 implementation's invocation profile. Percent-encoded Unicode paths preserve their
 spelling; the client gap for literal Unicode is tracked separately. Response

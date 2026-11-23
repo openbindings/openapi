@@ -343,7 +343,7 @@ fn styled_parts(
     budget: &mut Budget<'_>,
 ) -> Option<Option<String>> {
     let mut emitted = false;
-    styled_pairs(name, value, encoding, limits, |pair| {
+    styled_pairs(name, value, encoding, limits, true, |pair| {
         let key = pair.key.unwrap_or_default();
         if !part_name(pair.name) || !part_name(key) {
             return None;
@@ -825,20 +825,27 @@ impl Delimiter {
 /// be (OA31-076), an object's members in ascending order of their names' UTF-16 code units
 /// and each number its canonical numeral. Undefined values, `[]` and `{}`, emit none. `None`
 /// when the member cannot be sent: a nested or null item or member value, a combination OAS
-/// marks `n/a`, and data whose written form in a query holds its style's delimiter
-/// (OA31-067): a space under `spaceDelimited`, `|` under `pipeDelimited`, `[` or `]` in a
-/// `deepObject` member name, and under `allowReserved` a value holding the `%20` or `%7C`
-/// triple of the delimiter, or, in a `form` value that is not exploded, a `,`.
+/// marks `n/a` or a value shape it has no row for, and data whose written form holds its
+/// style's delimiter's written form (OA31-067): `[` or `]` in a `deepObject` member's name
+/// or in an object member's name under it, and, in a joined value, a piece holding its
+/// delimiter as written. In `application/x-www-form-urlencoded` a piece is percent-encoded
+/// as in a query, so a space under `spaceDelimited` and `|` under `pipeDelimited` are such
+/// data, and so, under `allowReserved`, are the delimiter's `%20` or `%7C` triple and, in a
+/// `form` value, a `,`. In `multipart/form-data` (`multipart`) nothing is percent-encoded and
+/// `allowReserved` does not apply, so any piece holding the delimiter itself, `,` included,
+/// is such data, and a triple is not.
 fn styled_pairs<'v>(
     name: &'v str,
     value: JsonRef<'v>,
     encoding: &Value,
     limits: &Limits,
+    multipart: bool,
     mut pair: impl FnMut(Pair<'v>) -> Option<()>,
 ) -> Option<()> {
     let chars = limits.number_conversion_chars;
+    // `allowReserved` changes only percent-encoding, which a multipart part never has.
     let reserved = match encoding.get("allowReserved") {
-        Some(reserved) => reserved.as_bool()?,
+        Some(reserved) => reserved.as_bool()? && !multipart,
         None => false,
     };
     let style = match encoding.get("style") {
@@ -908,8 +915,9 @@ fn styled_pairs<'v>(
                 return None;
             }
             // An array's items, or an object's names and values in turn, each a scalar's text.
-            // A name is always percent-encoded, so only a value's triple or comma can pass as
-            // the delimiter's written form.
+            // In a query's encoding a name is always percent-encoded, so only a value's triple
+            // or comma can pass as the delimiter's written form; in a part every piece is
+            // written as it is.
             let triple = match delimiter {
                 Delimiter::Space => Some(b"20".as_slice()),
                 Delimiter::Pipe => Some(b"7C".as_slice()),
@@ -925,7 +933,8 @@ fn styled_pairs<'v>(
                         None => text.contains(','),
                     }
             };
-            let raw = |text: &str| triple.is_some() && text.contains(delimiter.raw());
+            let raw =
+                |text: &str| (multipart || triple.is_some()) && text.contains(delimiter.raw());
             let mut pieces = Vec::new();
             match &members {
                 Some(members) => {
@@ -958,6 +967,9 @@ fn styled_pairs<'v>(
             })
         }
         ("deepObject", true) => {
+            if name.contains(['[', ']']) {
+                return None;
+            }
             for member in members? {
                 let key = member.name.as_str()?;
                 if key.contains(['[', ']']) {
@@ -983,7 +995,7 @@ fn styled_fields(
     limits: &Limits,
     out: &mut Urlencoded<'_>,
 ) -> Option<()> {
-    styled_pairs(name, value, encoding, limits, |pair| {
+    styled_pairs(name, value, encoding, limits, false, |pair| {
         out.field()?;
         out.encoded(pair.name.as_bytes())?;
         if let Some(key) = pair.key {

@@ -667,6 +667,12 @@ fn profile(
     {
         return Err("path-dot-segment-unusable".into());
     }
+    // A Paths key whose literal text the URL Standard's parser would change, or that an RFC
+    // 3986 path cannot hold, gives a target URL that cannot be sent (OA31-091, OA31-093),
+    // whatever the input, so its targets are unusable.
+    if !path_key_sendable(operation.path()) {
+        return Err("path-key-unusable".into());
+    }
     if !matches!(
         operation.method(),
         Method::Get
@@ -861,6 +867,22 @@ fn profile(
                 Some("deepObject") => QueryKind::DeepObject,
                 _ => QueryKind::Form,
             };
+            // A combination OAS marks `n/a`, `deepObject` without `explode` and a delimited
+            // style exploded, serializes no value (OA31-059), and neither does `deepObject`
+            // under a name holding a bracket, its delimiter's written form (OA31-067): a
+            // required such parameter makes the target unusable, and a value for an optional
+            // one cannot be sent.
+            let combination = match style {
+                QueryKind::DeepObject => !explode || name.contains(['[', ']']),
+                QueryKind::SpaceDelimited | QueryKind::PipeDelimited => explode,
+                QueryKind::Form => false,
+            };
+            if combination {
+                if param.required() {
+                    return Err("parameter-style-unusable".into());
+                }
+                unsendable.insert(("query", name.clone()));
+            }
             query_styles.insert(
                 name.clone(),
                 QueryStyle {
@@ -1062,6 +1084,37 @@ fn oauth2(
         annotation.insert("scopes".into(), described.into());
     }
     serde_json_compat::Value::Object(annotation).to_string()
+}
+/// Whether a Paths key's literal text, outside its template expressions, is what an RFC 3986
+/// path holds and the URL Standard's parser leaves unchanged: `/`, RFC 3986's unreserved and
+/// sub-delimiter characters, `:`, `@`, and valid percent-encoded triples. Any other ASCII
+/// character is one the parser percent-encodes, such as a space, `"`, `<`, `>`, `^` or a
+/// backtick, or one it would read as the start of a query or fragment, or one it leaves as
+/// written though no RFC 3986 URI holds it, such as `|`, `[` or `]`. A `{` with no `}` is
+/// literal text too. Literal non-ASCII, which the parser percent-encodes as the kinds allow,
+/// is decided before this.
+fn path_key_sendable(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => match key[i..].find('}') {
+                Some(close) => i += close + 1,
+                None => return false,
+            },
+            b'%' => {
+                if !(bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+                    && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit))
+                {
+                    return false;
+                }
+                i += 3;
+            }
+            b if b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/".contains(&b) => i += 1,
+            _ => return false,
+        }
+    }
+    true
 }
 /// Whether `value` is cookie-octets (RFC 6265 section 4.1.1): US-ASCII characters other
 /// than controls, whitespace, `"`, `,`, `;` and `\`, which a cookie pair carries unchanged.

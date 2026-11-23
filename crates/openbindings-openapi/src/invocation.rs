@@ -692,6 +692,7 @@ fn preflight<T>(
                 supplied: &supplied,
                 destination: &destination,
                 server: applied.as_deref(),
+                emitted: &BTreeSet::new(),
             },
             options,
             control,
@@ -770,6 +771,12 @@ fn prepare_request<T>(
         request.context.as_ref().map(|c| c.value().value()),
         options.context_bytes,
     )?;
+    // A chosen alternative whose credential would share a name only the input emits refuses
+    // before its server or credential is asked for: election never depends on the input.
+    let emitted = request::emitted(&native, profile);
+    if security::named_collides(profile, &supplied, &emitted) {
+        return Err(refuse("credential-collision"));
+    }
     let (base, destination, applied) = destination(&p, profile, &supplied, options)?;
     input = input.base_url(&base);
     match body {
@@ -835,6 +842,7 @@ fn prepare_request<T>(
             supplied: &supplied,
             destination: &destination,
             server: applied.as_deref(),
+            emitted: &emitted,
         },
         options,
         control,

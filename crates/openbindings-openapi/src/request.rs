@@ -161,22 +161,63 @@ pub(crate) fn mapped<'a>(
 }
 
 /// Whether a member map can be used with the target: each parameter slot names a
-/// parameter the target declares in that location, and a `body` slot needs a declared
-/// request body.
+/// parameter the target declares in that location, a `body` slot needs a declared request
+/// body, and the map can fill every value the target requires, with a slot for each
+/// required parameter and, for a required request body, a `body` slot. Without one, no
+/// input could make a call of the binding sendable.
 pub(crate) fn usable(map: JsonRef<'_>, profile: &Profile) -> bool {
-    map.members().is_some_and(|mut locations| {
-        locations.all(|location| match location.name.as_str() {
-            Some("body") => profile.body.is_some(),
-            Some(name) => location.value.members().is_some_and(|mut slots| {
-                slots.all(|slot| {
-                    slot.name
-                        .as_str()
-                        .is_some_and(|parameter| profile.declares(name, parameter))
-                })
-            }),
-            None => false,
-        })
-    })
+    let Some(locations) = map.members() else {
+        return false;
+    };
+    // Each slot by its location and the name it compares by, a header's in lowercase.
+    let mut slots = BTreeSet::new();
+    let mut body = false;
+    for location in locations {
+        match location.name.as_str() {
+            Some("body") if profile.body.is_some() => body = true,
+            Some(name @ ("path" | "query" | "header" | "cookie")) => {
+                let Some(members) = location.value.members() else {
+                    return false;
+                };
+                for slot in members {
+                    let Some(parameter) = slot.name.as_str() else {
+                        return false;
+                    };
+                    if !profile.declares(name, parameter) {
+                        return false;
+                    }
+                    slots.insert(if name == "header" {
+                        (name, Cow::Owned(parameter.to_ascii_lowercase()))
+                    } else {
+                        (name, Cow::Borrowed(parameter))
+                    });
+                }
+            }
+            _ => return false,
+        }
+    }
+    (body || !profile.body_required)
+        && profile
+            .required()
+            .all(|(location, name)| slots.contains(&(location, Cow::Borrowed(name))))
+}
+
+/// The query names only the input's values emit: the member names of an exploded `form`
+/// object, each of which is a pair's name. A credential of the elected alternative sharing
+/// one cannot be sent (OA31-099). Every other query name is a declared parameter's.
+pub(crate) fn emitted<'a>(native: &Native<'a>, profile: &Profile) -> BTreeSet<&'a str> {
+    let mut names = BTreeSet::new();
+    for (location, name, value) in &native.parameters {
+        let exploded = *location == "query"
+            && profile
+                .query_styles
+                .get(*name)
+                .is_some_and(|q| q.style == QueryKind::Form && q.explode);
+        if exploded && let Some(members) = value.members() {
+            names.extend(members.filter_map(|m| m.name.as_str()));
+        }
+    }
+    names
 }
 
 /// Give the native request's parameters to the builder, after the checks that need no
@@ -591,8 +632,10 @@ fn text(value: JsonRef<'_>, chars: usize) -> Option<Cow<'_, str>> {
     }
 }
 
-/// Whether a query value can be sent under its style before the client writes it: data
-/// whose written form holds the written form of its style's delimiter cannot be (OA31-067).
+/// Whether a query value can be sent under its style before the client writes it. A value
+/// shape OAS's style table has no row for cannot be (OA31-059): a `deepObject` value that is
+/// not an object, and a `spaceDelimited` or `pipeDelimited` value that is a scalar. Nor can
+/// data whose written form holds the written form of its style's delimiter (OA31-067).
 /// So under `spaceDelimited` and `pipeDelimited` a name or value holding a space or `|`,
 /// which encode to the delimiter's `%20` or `%7C`, cannot be sent, nor, under
 /// `allowReserved`, a value holding that triple, which passes unencoded; nor a `deepObject`
@@ -601,7 +644,16 @@ fn text(value: JsonRef<'_>, chars: usize) -> Option<Cow<'_, str>> {
 /// name is always percent-encoded, so its triples and commas are data. Numbers and booleans
 /// hold none of these.
 fn query_sendable(value: JsonRef<'_>, query: QueryStyle) -> bool {
-    let joined = !query.explode && matches!(value.kind(), JsonKind::Array | JsonKind::Object);
+    let collection = matches!(value.kind(), JsonKind::Array | JsonKind::Object);
+    let shaped = match query.style {
+        QueryKind::DeepObject => value.kind() == JsonKind::Object,
+        QueryKind::SpaceDelimited | QueryKind::PipeDelimited => collection,
+        QueryKind::Form => true,
+    };
+    if !shaped {
+        return false;
+    }
+    let joined = !query.explode && collection;
     let triple = |text: &str, hex: &[u8]| {
         text.as_bytes()
             .windows(3)
