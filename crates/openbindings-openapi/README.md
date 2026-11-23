@@ -48,14 +48,18 @@ included, reaches `Transport::execute`, where the host applies its destination p
 every network hop after DNS resolution and through any proxy. A transport refusing a
 request returns `Outcome::not_dispatched`: before the first request the call is refused
 (`ERR_REFUSED`), and after a redirect it fails (`ERR_EXECUTION_FAILED`). Server URLs come
-from the document and are untrusted, and `server.baseUrl` in a caller's context replaces
-the effective servers of any binding, so a host that passes a caller's context on lets the
-caller choose the destination and must check it, or set `Options.caller_base_url` to
-`false`: a context naming a base URL is then refused (`caller-base-url-refused`), no
-challenge offers one, and a server only one could stand for, such as a relative server URL
-with no `location`, refuses (`server-needs-base-url`). Credentials stay keyed by the
-destination's canonical origin, so none reaches such a destination unless the caller
-supplied it for that origin.
+from the document and are untrusted, and context chooses destinations too: `server.baseUrl`
+replaces the effective servers of any binding, and a server variable without `enum` takes
+any value context supplies, inserted as written (OA31-089), so in
+`https://{tenant}.api.example` the value `evil.test/x` names the host `evil.test`. A host
+that passes on context it does not trust restricts destinations in its transport, as the
+kinds' security considerations advise ("Context chooses destinations", section 13).
+`Options.caller_base_url = false` removes the caller's base URL and nothing else: a
+context naming one is refused (`caller-base-url-refused`), no challenge offers one, and a
+server only one could stand for, such as a relative server URL with no `location`, refuses
+(`server-needs-base-url`); a free server variable still names any host, so the transport
+check stays. Credentials stay keyed by the destination's canonical origin, so none reaches
+such a destination unless the caller supplied it for that origin.
 
 **Evidence.** The portable record carries no status: a final non-2xx that no `failure`
 maps ends as `openbindings.openapi.status` without data. A host that needs the status, the
@@ -438,11 +442,14 @@ The context's `server` is an object with optional members:
   origin is the destination. A base URL in any other form, or beside `url` or
   `variables`, refuses before any request.
 
-`url` and `variables` select a declared destination. `baseUrl` is the caller's own
-destination: it replaces the effective servers of any binding, so a host that passes a
+`url` names a declared server, but `variables` may still move its origin: a variable
+without `enum` takes any supplied value as written (OA31-089), even one that names another
+host, such as `evil.test/x` in `https://{tenant}.api.example`. `baseUrl` is the caller's
+own destination: it replaces the effective servers of any binding. So a host that passes a
 caller's context on lets the caller choose where the request goes, and restricts
-destinations in its transport or refuses base URLs with `Options.caller_base_url`
-([embedding](#embedding)). A malformed choice refuses before
+destinations in its transport ("Context chooses destinations", the kinds' section 13).
+`Options.caller_base_url = false` refuses base URLs only; it does not stop a variable from
+naming another host ([embedding](#embedding)). A malformed choice refuses before
 effects. Several declarations of one URL count once when their
 variables are the same JSON value, however their members are ordered, spaced or escaped.
 With different variables, the URL elects a server only when the supplied variables make

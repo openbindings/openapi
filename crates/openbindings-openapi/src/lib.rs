@@ -107,11 +107,17 @@ pub struct Options {
     /// context, secured or not. No retained-arena/RSS guarantee.
     pub context_bytes: usize,
     /// Whether a caller's context may name a base URL of its own (`server.baseUrl`), which
-    /// replaces the effective servers of any binding and so lets the caller choose where the
-    /// request goes. Allowed by default. A host that passes an untrusted caller's context
-    /// on without restricting destinations in its transport sets this to `false`: a context
-    /// naming one is then refused (`caller-base-url-refused`), no challenge offers one, and
-    /// a server that only one could stand for refuses (`server-needs-base-url`).
+    /// replaces the effective servers of any binding. Allowed by default. With `false`, a
+    /// context naming one is refused (`caller-base-url-refused`), no challenge offers one,
+    /// and a server that only one could stand for refuses (`server-needs-base-url`).
+    ///
+    /// This switch removes the caller's base URL and nothing else: it does not confine
+    /// requests to the origins the document declares. A server variable without `enum`
+    /// still takes any value context supplies, inserted as written (OA31-089), so in
+    /// `https://{tenant}.api.example` the value `evil.test/x` names the host `evil.test`.
+    /// A host that passes on context it does not trust restricts destinations in its
+    /// transport, as the kinds' security considerations advise ("Context chooses
+    /// destinations", section 13).
     pub caller_base_url: bool,
 }
 impl Default for Options {
