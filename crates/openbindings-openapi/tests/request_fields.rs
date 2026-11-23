@@ -633,3 +633,51 @@ async fn an_undefined_header_member_does_not_hide_an_equal_name() {
         assert_eq!(wire.header("x-tag"), Some("ok"));
     }
 }
+
+#[tokio::test]
+async fn a_path_item_conflict_makes_every_method_of_the_path_item_unusable() {
+    // OA31-028: a request-changing field (a method, `parameters` or `servers`) present in two
+    // Path Items of a `$ref` chain, or a chain returning to a Path Item already in it, makes
+    // the Path Item unusable, every method it mounts included. Fields that change no request
+    // are no conflict.
+    let ok = || json!({"responses": {"204": {"description": "empty"}}});
+    let document = json!({
+        "openapi": "3.1.2",
+        "info": {"title": "Merges", "version": "1"},
+        "servers": [{"url": ORIGIN}],
+        "paths": {
+            "/limited": {"$ref": "#/components/pathItems/Both", "get": ok()},
+            "/servers": {"$ref": "#/components/pathItems/Served", "servers": [{"url": ORIGIN}], "get": ok()},
+            "/loop": {"$ref": "#/components/pathItems/A"},
+            "/merged": {"$ref": "#/components/pathItems/Both", "summary": "s", "x-note": 1}
+        },
+        "components": {"pathItems": {
+            "Both": {"description": "e", "x-note": 2, "get": ok(), "post": ok()},
+            "Served": {"servers": [{"url": ORIGIN}], "put": ok()},
+            "A": {"$ref": "#/components/pathItems/B", "get": ok()},
+            "B": {"$ref": "#/components/pathItems/A", "post": ok()}
+        }}
+    });
+    let src = source(KIND_31, &document, None);
+    for (path, method) in [
+        ("/limited", "post"),
+        ("/limited", "get"),
+        ("/servers", "put"),
+        ("/servers", "get"),
+        ("/loop", "get"),
+        ("/loop", "post"),
+    ] {
+        assert_eq!(
+            send(&src, path, method, "{}").await.unwrap_err(),
+            "ERR_REFUSED",
+            "{path} {method}"
+        );
+    }
+    // A `summary`, a `description` and `x-` members beside the `$ref` are no conflict.
+    for method in ["get", "post"] {
+        assert!(
+            send(&src, "/merged", method, "{}").await.is_ok(),
+            "/merged {method}"
+        );
+    }
+}

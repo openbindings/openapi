@@ -395,8 +395,11 @@ pub(crate) fn prepare(
             exhaustive = false;
             continue;
         }
+        // A field that changes a request present in two Path Items of the chain makes the
+        // whole Path Item unusable (OA31-028), every method it mounts included, not only the
+        // method that repeats.
         let ambiguous = established.as_ref().is_ok_and(|item| {
-            [&*method, "parameters", "servers"]
+            REQUEST_FIELDS
                 .iter()
                 .any(|key| item.chain.iter().filter(|v| v.get(key).is_some()).count() > 1)
         });
@@ -513,6 +516,20 @@ pub(crate) fn prepare(
         targets_examined: Default::default(),
     })
 }
+/// The Path Item fields that change a request: its methods, `parameters` and `servers`.
+/// Present in two Path Items of one `$ref` chain, any of them makes the Path Item unusable.
+const REQUEST_FIELDS: [&str; 10] = [
+    "get",
+    "put",
+    "post",
+    "delete",
+    "options",
+    "head",
+    "patch",
+    "trace",
+    "parameters",
+    "servers",
+];
 /// A Paths key's template hierarchy: the key with each template expression's name left
 /// out, so `/pets/{petId}` and `/pets/{name}` have the same one.
 fn hierarchy(key: &str) -> String {
