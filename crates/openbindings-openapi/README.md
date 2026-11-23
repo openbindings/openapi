@@ -1072,7 +1072,10 @@ more.
 The report accounts for every existing binding naming the pulled source, matched to a
 target by its `path` and `method`, never by position, and judges it side by side. The input
 side is pull's when its member map is one pull writes: `body` named `body`, and each
-parameter slot a constant or its parameter's own name, qualified by location or not. The
+parameter slot its parameter's own name, qualified by location or not, or a constant where
+pull now writes a constant for that parameter, of any value, or where the target no longer
+declares it. Any other constant may be an author's restriction of the request, such as one
+fixing an optional `tenant`, so its member map is the author's and kept. The
 output side is pull's when the binding has no `output` or `failure`. A side an author
 shaped is kept as written, and pull proposes for it only what the wire now requires.
 
@@ -1094,7 +1097,8 @@ shaped is kept as written, and pull proposes for it only what the wire now requi
 A proposal's `change` is `non-breaking` when the new input only adds optional members, or
 an output appears where none was declared; `breaking` when it leaves out a member,
 requires a new one, removes the output, or changes an author's data; `dangerous`
-otherwise. A proposal never carries the operation's `description`, the binding's
+otherwise. A proposal that changes a constant every request carries, adding, removing or
+changing one, is `dangerous` at least, whatever the input's change. A proposal never carries the operation's `description`, the binding's
 `preference` or `idempotent`, or the author's `x-` members and response adaptation, which
 it keeps. Each `schemas` entry the document already holds under a key a report entry
 relies on is listed too: `current`, or `stale` with the schema pull would write

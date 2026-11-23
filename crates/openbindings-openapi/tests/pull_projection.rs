@@ -1045,6 +1045,73 @@ async fn a_generated_side_is_proposed_whole_and_an_authored_one_only_what_the_wi
 }
 
 #[tokio::test]
+async fn a_constant_pull_would_not_write_is_kept_as_the_authors() {
+    // The binding restricts every call to one tenant with a constant slot. The target's
+    // `tenant` parameter is optional, so pull would write a member for it, never this
+    // constant: the slot is an author's, which pull keeps.
+    let api = json!({
+        "openapi": "3.1.2",
+        "info": {"title": "Items", "version": "1"},
+        "servers": [{"url": "https://api.example.test"}],
+        "paths": {"/items": {"get": {
+            "parameters": [
+                {"name": "q", "in": "query", "schema": {"type": "string"}},
+                {"name": "tenant", "in": "query", "schema": {"type": "string"}}
+            ],
+            "responses": {"204": {"description": "empty"}}
+        }}}
+    });
+    let document = sdk::conformant(
+        &json!({
+            "openbindings": "0.2.0",
+            "operations": {"list": {"input": {
+                "type": "object",
+                "properties": {"q": {"type": "string"}},
+                "additionalProperties": false
+            }}},
+            "sources": {"api": {"kind": KIND_31, "data": {"document": api.to_string()}}},
+            "bindings": {"list.api": {"operation": "list", "source": "api", "data": {
+                "path": "/items", "method": "get",
+                "input": {"query": {"q": "q", "tenant": {"const": "staging"}}}
+            }}}
+        })
+        .to_string(),
+    );
+    let (result, _) = report(document).await;
+    let list = entry(&result, "list.api");
+    assert_eq!(list["status"], "unassessed", "{result}");
+    assert_eq!(
+        list["reasonCode"],
+        "openbindings.openapi.input-map-not-assessed"
+    );
+    assert!(list.get("proposal").is_none());
+}
+
+#[tokio::test]
+async fn a_changed_constant_is_classified_on_its_own() {
+    // The API moves to a new `api-version` and adds an optional parameter. The input only
+    // gains an optional member, but every request now carries another constant.
+    let document = adopted(KIND_31, STORAGE).await;
+    let mut api = parse(STORAGE);
+    api["components"]["parameters"]["ApiVersion"]["schema"]["enum"] = json!(["2025-01-01"]);
+    let path = "/subscriptions/{subscriptionId}/resourceGroups/{resourceGroupName}/providers/Example.Storage/accounts/{accountName}";
+    api["paths"][path]["delete"]["parameters"] =
+        json!([{"name": "force", "in": "query", "schema": {"type": "boolean"}}]);
+    let (result, _) = report(described(&document, &api)).await;
+    let delete = entry(&result, "StorageAccounts_Delete.api");
+    assert_eq!(delete["status"], "stale", "{result}");
+    assert_eq!(delete["change"], "dangerous");
+    assert_eq!(
+        delete["proposal"]["data"]["input"]["query"]["api-version"],
+        json!({"const": "2025-01-01"})
+    );
+    // Without the new parameter only the constant changes, which is as dangerous.
+    let get = entry(&result, "StorageAccounts_GetProperties.api");
+    assert_eq!(get["status"], "stale");
+    assert_eq!(get["change"], "dangerous");
+}
+
+#[tokio::test]
 async fn a_repair_of_an_authored_binding_leaves_it_usable() {
     // An authored member map with a body slot and `media`, for a target that has since
     // lost its request body.

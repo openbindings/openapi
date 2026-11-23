@@ -509,11 +509,17 @@ impl<'a> Pull<'a> {
         let operation = binding.operation();
         let mut proposal = Proposal::default();
         // The input side is pull's when its member map is one pull writes.
-        let generated = data.input.is_some_and(|map| generated_map(map, projection));
-        if generated {
+        let generated = data
+            .input
+            .filter(|map| generated_map(*map, projection, profile));
+        if let Some(map) = generated {
             let current = meaningful(raw.view())?.semantic_eq(&projection.data) == Some(true);
             if !current {
                 proposal.data = Some(with_authored(raw.view(), projection.data.view())?);
+                // A changed constant changes every request, whatever the input's change.
+                if constants_changed(map, projection.data.get("input")) {
+                    proposal.change(Change::Dangerous);
+                }
             }
             match self.judge_slot(&operation, index, false) {
                 Verdict::Same => {}
@@ -1026,12 +1032,16 @@ fn property<'v>(schema: JsonRef<'v>, member: &str) -> Option<JsonRef<'v>> {
 }
 
 /// Whether a member map is one pull writes for some state of the target: `body` names
-/// `body`, and each parameter slot is a constant or names the parameter's own name,
-/// qualified by its location (`query_id`, `query_id_2`) or not.
-fn generated_map(map: JsonRef<'_>, projection: &Projection) -> bool {
-    if projection
-        .data
-        .get("input")
+/// `body`, and each parameter slot names the parameter's own name, qualified by its
+/// location (`query_id`, `query_id_2`) or not, or is a constant pull could have written.
+/// Pull writes a constant only for a required parameter whose schema admits one value, so
+/// a constant slot is pull's only where pull writes a constant for that parameter now, of
+/// whatever value, or where the target no longer declares the parameter, so the slot goes
+/// whoever wrote it. Any other constant may be an author's restriction of the request,
+/// whose ownership pull cannot establish: the map is then the author's, and kept.
+fn generated_map(map: JsonRef<'_>, projection: &Projection, profile: &analysis::Profile) -> bool {
+    let projected = projection.data.get("input");
+    if projected
         .is_some_and(|projected| map.to_owned().semantic_eq(&projected.to_owned()) == Some(true))
     {
         return true;
@@ -1052,7 +1062,11 @@ fn generated_map(map: JsonRef<'_>, projection: &Projection) -> bool {
                     return false;
                 };
                 if slot.value.kind() == JsonKind::Object {
-                    return slot.value.get("const").is_some();
+                    return slot.value.get("const").is_some()
+                        && match projected_slot(projected, location, name) {
+                            Some(written) => written.kind() == JsonKind::Object,
+                            None => !profile.declares(location, name),
+                        };
                 }
                 let Some(member) = slot.value.as_str() else {
                     return false;
@@ -1067,6 +1081,52 @@ fn generated_map(map: JsonRef<'_>, projection: &Projection) -> bool {
             })
         })
     })
+}
+
+/// The slot a projected member map writes for the parameter `name` in `location`, a
+/// header's name compared ignoring ASCII case.
+fn projected_slot<'v>(
+    projected: Option<JsonRef<'v>>,
+    location: &str,
+    name: &str,
+) -> Option<JsonRef<'v>> {
+    let slots = projected?.get(location)?.members()?;
+    slots
+        .filter(|slot| {
+            slot.name.as_str().is_some_and(|written| {
+                written == name || (location == "header" && written.eq_ignore_ascii_case(name))
+            })
+        })
+        .map(|slot| slot.value)
+        .next()
+}
+
+/// Whether adopting the projected member map changes a constant every request carries: a
+/// constant slot added, removed, replaced by a member, or of another value.
+fn constants_changed(map: JsonRef<'_>, projected: Option<JsonRef<'_>>) -> bool {
+    let constants = |map: Option<JsonRef<'_>>| {
+        let mut constants = BTreeMap::new();
+        for location in LOCATIONS {
+            let slots = map.and_then(|m| m.get(location)).and_then(|l| l.members());
+            for slot in slots.into_iter().flatten() {
+                if let (Some(name), Some(value)) = (slot.name.as_str(), slot.value.get("const")) {
+                    let name = if location == "header" {
+                        name.to_ascii_lowercase()
+                    } else {
+                        name.to_owned()
+                    };
+                    constants.insert((location, name), value.to_owned());
+                }
+            }
+        }
+        constants
+    };
+    let (old, new) = (constants(Some(map)), constants(projected));
+    old.len() != new.len()
+        || old.iter().any(|(slot, value)| {
+            new.get(slot)
+                .is_none_or(|v| value.semantic_eq(v) != Some(true))
+        })
 }
 
 /// The binding data the kind reads, without `x-` members and without the response
