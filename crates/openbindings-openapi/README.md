@@ -632,9 +632,13 @@ explicit `charset` holds only what that charset can: US-ASCII text only ASCII, a
 charset other than UTF-8 or US-ASCII cannot be sent. The client's own form writer spells these the same way, but it refuses a
 `contentEncoding` member and a Base64 octet member, which the kinds send, and leaves a
 line break as written, so the adapter writes these octets itself, within the client's
-limits as it goes ([limits](#embedding)). Refused for now: a property or `items` schema
-reached through `$ref`, or in the 3.1 kind `$dynamicRef`, a schema of another dialect, and
-a `contentType` list or range, which the kinds exclude.
+limits as it goes ([limits](#embedding)). In the 3.1 kind a member's property schema is
+read under its own dialect (OA31-079): one, or its `items`, that is an embedded resource
+(`$id`) whose `$schema` names a dialect other than OAS's own or JSON Schema 2020-12 makes
+the request body unusable, in either form, so no body is sent and a pull offers none.
+Refused for now: a property or `items` schema reached through `$ref`, or in the 3.1 kind
+`$dynamicRef`, a Media Type schema of another dialect, and a `contentType` list or range,
+which the kinds exclude.
 
 A multipart body has the same members, each a part in the same order: a media-branch
 member's part carries `Content-Disposition: form-data; name="<name>"`, with

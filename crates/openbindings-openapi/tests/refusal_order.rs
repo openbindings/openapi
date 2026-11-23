@@ -1814,3 +1814,121 @@ async fn multipart_framing_and_form_work_past_the_clients_limits_are_refused_fir
         }
     }
 }
+
+#[tokio::test]
+async fn a_property_schema_of_another_dialect_makes_a_form_body_unusable() {
+    // OA31-079 reads a member's property schema under its effective dialect, and a dialect
+    // other than OAS's own or JSON Schema 2020-12 makes the request body unusable. A
+    // property schema, or its `items`, that is an embedded resource (`$id`) declaring
+    // another dialect's `$schema` is one, in either form media type: a body is refused
+    // before any challenge, a pull does not offer a required body and offers an optional
+    // one without it. One declaring JSON Schema 2020-12 is read as usual, and under the 3.0
+    // kind `$id` and `$schema` carry no meaning (OA30-017).
+    let draft07 = |schema: Value| {
+        let mut schema = schema;
+        schema["$id"] = json!("https://example.test/p");
+        schema["$schema"] = json!("http://json-schema.org/draft-07/schema#");
+        schema
+    };
+    let string = json!({"type": "string"});
+    let cases = [
+        (
+            "3.1.2",
+            "application/x-www-form-urlencoded",
+            draft07(string.clone()),
+            true,
+        ),
+        (
+            "3.1.2",
+            "multipart/form-data",
+            draft07(string.clone()),
+            true,
+        ),
+        (
+            "3.1.2",
+            "application/x-www-form-urlencoded",
+            json!({"type": "array", "items": draft07(string.clone())}),
+            true,
+        ),
+        (
+            "3.1.2",
+            "multipart/form-data",
+            json!({"type": "array", "items": draft07(string.clone())}),
+            true,
+        ),
+        (
+            "3.1.2",
+            "application/x-www-form-urlencoded",
+            json!({"$id": "https://example.test/p", "$schema": "https://json-schema.org/draft/2020-12/schema", "type": "string"}),
+            false,
+        ),
+        (
+            "3.0.4",
+            "application/x-www-form-urlencoded",
+            draft07(string.clone()),
+            false,
+        ),
+    ];
+    for (version, key, property, unusable) in cases {
+        let array = property["type"] == "array";
+        let value = if array {
+            r#"{"body":{"p":["a b"]}}"#
+        } else {
+            r#"{"body":{"p":"a b"}}"#
+        };
+        for ask in ASKS {
+            let mut target = document(
+                ask,
+                "/upload",
+                "post",
+                json!({
+                    "requestBody": {"content": {key: {
+                        "schema": {"type": "object", "properties": {"p": property, "w": string}}
+                    }}},
+                    "responses": {"204": {"description": "empty"}}
+                }),
+                None,
+            );
+            target["openapi"] = json!(version);
+            let name = format!("{ask:?} {version} {key} {property}");
+            if unusable {
+                check(Case {
+                    name: &name,
+                    document: target.clone(),
+                    binding: json!({"path": "/upload", "method": "post"}),
+                    context: None,
+                    refused: Some(r#"{"body":{"w":"x"}}"#),
+                    challenged: Some("{}"),
+                    reason: "body-unsendable",
+                    every_input: false,
+                })
+                .await;
+                assert!(offered_without_body(&target).await, "{name}");
+                target["paths"]["/upload"]["post"]["requestBody"]["required"] = json!(true);
+                assert_eq!(
+                    omitted(&target).await,
+                    [(
+                        "/paths/~1upload/post".to_owned(),
+                        "openbindings.openapi.form-body-unimplemented".to_owned()
+                    )],
+                    "{name}"
+                );
+            } else {
+                let data = sdk::source_data(&target, None);
+                let request = sdk::request(
+                    kind_of(&target),
+                    &data,
+                    &json!({"path": "/upload", "method": "post"}),
+                    None,
+                );
+                let decided = OpenApi::default()
+                    .pre_request(&request, Some(&JsonValue::parse(value).unwrap()));
+                assert!(
+                    matches!(decided, Ok(PreRequest::Challenge(_))),
+                    "{name}: {decided:?}"
+                );
+                assert!(offered_with_body(&target).await, "{name}");
+            }
+        }
+    }
+}

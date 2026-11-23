@@ -46,10 +46,12 @@
 //! unusable.
 //!
 //! A `contentType` that is not a media type, or holds CR or LF, makes the request body
-//! unusable. Not implemented here, and refused before sending: a property, `items` or Media
-//! Type schema reached through a reference ([`referenced`]), a schema of another dialect,
-//! and an Encoding header of `multipart/form-data` reached through `$ref`, which may be
-//! required.
+//! unusable, and so, under the 3.1 kind, does a property schema, or its `items`, that is an
+//! embedded resource of another dialect than OAS's own or JSON Schema 2020-12 (OA31-079),
+//! which the declared key's [`Form`] reports as unreadable. Not implemented here, and
+//! refused before sending: a property, `items` or Media Type schema reached through a
+//! reference ([`referenced`]), a Media Type schema of another dialect, and an Encoding
+//! header of `multipart/form-data` reached through `$ref`, which may be required.
 //!
 //! Under the 3.0 kind the same rules apply with OAS 3.0.4's differences (OA30-014 to
 //! OA30-020): in `multipart/form-data` an Encoding Object's `style`, `explode` and

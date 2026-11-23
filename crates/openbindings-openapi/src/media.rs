@@ -278,8 +278,46 @@ enum Schema {
     /// 3.1 kind, or an OAS 3.0 Schema Object under the 3.0 kind, which has no dialect.
     Readable(Value),
     /// A schema of another dialect, whose default media types for form members are not
-    /// OAS's, which this implementation does not read.
+    /// OAS's, which this implementation does not read; or, under the 3.1 kind, one whose
+    /// member has a property schema of another dialect, which makes a form body unusable
+    /// (OA31-079).
     Unreadable,
+}
+/// The dialects a form body's schemas are read under in the 3.1 kind: OAS's own and JSON
+/// Schema 2020-12 (OA31-079).
+const DIALECTS: [&str; 3] = [
+    "https://spec.openapis.org/oas/3.1/dialect/base",
+    "https://spec.openapis.org/oas/3.1/dialect/2024-11-10",
+    "https://json-schema.org/draft/2020-12/schema",
+];
+/// Whether a body under this declared key may be read as a form: a form media type, or a
+/// range a binding's form `media` can apply.
+fn form_read(media: &Media) -> bool {
+    media.row() == Row::Form
+        || media.is("multipart", "form-data")
+        || (!media.concrete() && matches!(media.kind(), "*" | "application" | "multipart"))
+}
+/// Whether a form schema's member has a property schema of another dialect than those a
+/// form reads ([`DIALECTS`]): one that is, or whose `items` is, an embedded resource (`$id`)
+/// whose `$schema` names another, which makes the request body unusable (OA31-079). `Err`
+/// when `control` cancels the work, which is checked once per property.
+fn embeds_dialect(schema: &Value, control: &dyn WorkControl) -> Result<bool, Error> {
+    let other = |schema: &Value| {
+        schema.get("$id").is_some()
+            && schema
+                .get("$schema")
+                .is_some_and(|dialect| !dialect.as_str().is_some_and(|d| DIALECTS.contains(&d)))
+    };
+    let Some(properties) = schema.get("properties") else {
+        return Ok(false);
+    };
+    for (_, property) in properties.members().into_iter().flatten() {
+        crate::check(control)?;
+        if other(&property) || property.get("items").is_some_and(|items| other(&items)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 /// A form body's Media Type Object, as the content writer reads it.
 #[derive(Clone, Copy, Default)]
@@ -307,7 +345,8 @@ pub(crate) struct RequestMedia {
 }
 impl RequestMedia {
     /// Admit a declared request body. Under the 3.1 kind a form body reads its Media Type
-    /// Object's schema only under OAS's own dialect or JSON Schema 2020-12; under the 3.0
+    /// Object's schema, and each member's property schema or its `items` that is an embedded
+    /// resource, only under OAS's own dialect or JSON Schema 2020-12; under the 3.0
     /// kind (`openapi30`) its schema is an OAS 3.0 Schema Object, which has no dialect to
     /// choose, so `jsonSchemaDialect` and `$schema` carry no meaning (OA30-017). `Err` when
     /// `control` cancels the work, which is checked once per key.
@@ -377,15 +416,15 @@ impl RequestMedia {
                 Some(schema) => match &schema.profile {
                     SchemaProfile::OpenApi30 if openapi30 => Schema::Readable(schema.value.clone()),
                     SchemaProfile::JsonSchema { dialect_uri }
-                        if !openapi30
-                            && matches!(
-                                dialect_uri.as_str(),
-                                "https://spec.openapis.org/oas/3.1/dialect/base"
-                                    | "https://spec.openapis.org/oas/3.1/dialect/2024-11-10"
-                                    | "https://json-schema.org/draft/2020-12/schema"
-                            ) =>
+                        if !openapi30 && DIALECTS.contains(&dialect_uri.as_str()) =>
                     {
-                        Schema::Readable(schema.value.clone())
+                        // A form reads its members' property schemas under their own
+                        // dialects too.
+                        if form_read(&key.media) && embeds_dialect(&schema.value, control)? {
+                            Schema::Unreadable
+                        } else {
+                            Schema::Readable(schema.value.clone())
+                        }
                     }
                     _ => Schema::Unreadable,
                 },
