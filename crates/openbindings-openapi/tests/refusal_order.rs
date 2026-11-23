@@ -1005,6 +1005,181 @@ async fn a_multipart_schema_the_client_cannot_read_is_refused_first() {
 }
 
 #[tokio::test]
+async fn a_multipart_part_the_client_reads_otherwise_is_refused_first() {
+    // Where the client reads a part's declarations otherwise than the adapter, and refuses:
+    // a 3.0 `format` that is not a string, which its coding fact reads for any part, and a
+    // part `contentType` its media parser rejects, which names a parameter twice or holds a
+    // `*` in its subtype. Such a part is refused before any challenge, a pull does not offer
+    // a required body holding one, and offers an optional one without its body.
+    let string = json!({"type": "string"});
+    let cases = [
+        (
+            "3.0.4",
+            json!({"type": "integer", "format": 32}),
+            None,
+            r#"{"body":{"v":5}}"#,
+        ),
+        (
+            "3.0.4",
+            json!({"type": "array", "items": {"type": "string", "format": 1}}),
+            None,
+            r#"{"body":{"v":["a"]}}"#,
+        ),
+        (
+            "3.0.4",
+            json!({"type": "string", "format": true}),
+            Some("text/plain"),
+            r#"{"body":{"v":"a"}}"#,
+        ),
+        (
+            "3.1.2",
+            string.clone(),
+            Some("text/plain; charset=utf-8; charset=utf-8"),
+            r#"{"body":{"v":"a"}}"#,
+        ),
+        (
+            "3.0.4",
+            string.clone(),
+            Some("text/plain; a=1; A=2"),
+            r#"{"body":{"v":"a"}}"#,
+        ),
+        (
+            "3.1.2",
+            string.clone(),
+            Some("text/pl*in"),
+            r#"{"body":{"v":"a"}}"#,
+        ),
+    ];
+    for (version, schema, content_type, refused) in cases {
+        let mut media =
+            json!({"schema": {"type": "object", "properties": {"v": schema, "w": string}}});
+        if let Some(content_type) = content_type {
+            media["encoding"] = json!({"v": {"contentType": content_type}});
+        }
+        for ask in ASKS {
+            let mut target = document(
+                ask,
+                "/upload",
+                "post",
+                json!({
+                    "requestBody": {"required": true, "content": {"multipart/form-data": media}},
+                    "responses": {"204": {"description": "empty"}}
+                }),
+                None,
+            );
+            target["openapi"] = json!(version);
+            check(Case {
+                name: &format!("{ask:?} {version} {media}"),
+                document: target.clone(),
+                binding: json!({"path": "/upload", "method": "post"}),
+                context: None,
+                refused: Some(refused),
+                challenged: Some(r#"{"body":{"w":"abc"}}"#),
+                reason: "body-unsendable",
+                every_input: false,
+            })
+            .await;
+            assert_eq!(
+                omitted(&target).await,
+                [(
+                    "/paths/~1upload/post".to_owned(),
+                    "openbindings.openapi.form-body-unimplemented".to_owned()
+                )],
+                "{version} {media}"
+            );
+            target["paths"]["/upload"]["post"]["requestBody"]["required"] = json!(false);
+            assert!(offered_without_body(&target).await, "{version} {media}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_media_type_with_a_control_character_in_a_parameter_value_is_none() {
+    // RFC 9110 section 5.6.4: a quoted string holds no control character but a tab, written
+    // or escaped. A part `contentType` holding one is not a media type, which makes the
+    // request body unusable (OA31-078), whatever members are sent.
+    for content_type in ["text/plain; a=\"x\u{1}y\"", "text/plain; a=\"x\\\u{7f}y\""] {
+        for ask in ASKS {
+            let target = document(
+                ask,
+                "/upload",
+                "post",
+                json!({
+                    "requestBody": {"required": true, "content": {"multipart/form-data": {
+                        "schema": {"type": "object", "properties": {"v": {"type": "string"}, "w": {"type": "string"}}},
+                        "encoding": {"v": {"contentType": content_type}}
+                    }}},
+                    "responses": {"204": {"description": "empty"}}
+                }),
+                None,
+            );
+            check(Case {
+                name: &format!("{ask:?} {content_type:?}"),
+                document: target.clone(),
+                binding: json!({"path": "/upload", "method": "post"}),
+                context: None,
+                refused: Some(r#"{"body":{"w":"abc"}}"#),
+                challenged: None,
+                reason: "body-unsendable",
+                every_input: false,
+            })
+            .await;
+            assert_eq!(
+                omitted(&target).await,
+                [(
+                    "/paths/~1upload/post".to_owned(),
+                    "openbindings.openapi.form-body-unimplemented".to_owned()
+                )],
+                "{content_type:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_form_body_schema_whose_properties_is_not_an_object_is_never_described() {
+    // The client refuses to describe an operation whose form body schema has a `properties`
+    // that is not an object, for every input and before any challenge, so a call never
+    // reaches its member and a pull omits the target.
+    for version in ["3.1.2", "3.0.4"] {
+        for ask in ASKS {
+            let mut target = document(
+                ask,
+                "/upload",
+                "post",
+                json!({
+                    "requestBody": {"required": true, "content": {"multipart/form-data": {
+                        "schema": {"type": "object", "properties": ["v"]}
+                    }}},
+                    "responses": {"204": {"description": "empty"}}
+                }),
+                None,
+            );
+            target["openapi"] = json!(version);
+            check(Case {
+                name: &format!("{ask:?} {version}"),
+                document: target.clone(),
+                binding: json!({"path": "/upload", "method": "post"}),
+                context: None,
+                refused: Some(r#"{"body":{"v":"a"}}"#),
+                challenged: None,
+                reason: "operation-description-unavailable",
+                every_input: true,
+            })
+            .await;
+            assert_eq!(
+                omitted(&target).await,
+                [(
+                    "/paths/~1upload/post".to_owned(),
+                    "openbindings.openapi.operation-description-unavailable".to_owned()
+                )],
+                "{version}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_multipart_body_whose_media_names_a_charset_the_client_refuses_is_refused_first() {
     // The client frames `multipart/form-data` content only in UTF-8, refusing a body media
     // type that names another charset, and `charset` there names no charset the kinds send

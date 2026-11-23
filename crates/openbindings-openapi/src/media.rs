@@ -80,14 +80,20 @@ impl Media {
                 let mut chars = quoted.char_indices();
                 let mut end = None;
                 while let Some((at, c)) = chars.next() {
-                    match c {
+                    let c = match c {
                         '"' => {
                             end = Some(at + 1);
                             break;
                         }
-                        '\\' => value.push(chars.next()?.1),
-                        c => value.push(c),
+                        '\\' => chars.next()?.1,
+                        c => c,
+                    };
+                    // A quoted string holds no control character but a tab, written or
+                    // escaped (RFC 9110 section 5.6.4).
+                    if c.is_ascii_control() && c != '\t' {
+                        return None;
                     }
+                    value.push(c);
                 }
                 (value, &quoted[end?..])
             } else {
@@ -128,6 +134,12 @@ impl Media {
     }
     pub fn concrete(&self) -> bool {
         self.kind != "*" && self.subtype != "*"
+    }
+    /// Whether the client's media parser reads this concrete media type too. RFC 9110 admits
+    /// a parameter named twice and a `*` inside a type or subtype token, which the client
+    /// refuses, so a part declaring one is refused before any challenge.
+    pub fn client_reads(&self) -> bool {
+        !self.repeated && !self.kind.contains('*') && !self.subtype.contains('*')
     }
     /// The lowercase top-level type.
     pub fn kind(&self) -> &str {
@@ -856,6 +868,9 @@ mod tests {
             &["application/json; q=0.5"][..],
             &["json"],
             &["a/b\r\nX: y"],
+            // A quoted string holds no control character but a tab (RFC 9110 section 5.6.4).
+            &["text/plain; a=\"x\u{1}y\""],
+            &["text/plain; a=\"x\\\u{7f}\""],
         ] {
             assert_eq!(accept(keys), Err(()), "{keys:?}");
         }
@@ -864,5 +879,6 @@ mod tests {
             Some("*/*")
         );
         assert!(Media::parse("*/json").is_none());
+        assert!(Media::parse("text/plain; a=\"x\ty\"").is_some());
     }
 }

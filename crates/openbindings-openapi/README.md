@@ -1137,7 +1137,14 @@ the adapter cannot refuse it without refusing a redirect the kinds follow.
   a part, and frames a body, only in UTF-8, so a part whose media type names
   `charset=us-ascii`, which the kinds send when its text is ASCII, and a body whose
   `multipart/form-data` media type names any charset but UTF-8, refuse here before any
-  challenge too, and a pull does not offer a multipart body declaring either.
+  challenge too, and a pull does not offer a multipart body declaring either. Its parser
+  refuses a part `contentType` that names a parameter twice or holds a `*` inside its
+  type or subtype, which RFC 9110 admits, and its coding fact reads a 3.0 `format` that
+  is not a string as an invalid declaration of any part; such parts refuse here before any
+  challenge as well. Two refusals here go beyond the client's, which the kinds allow: a
+  multipart member whose array-typed property schema itself declares `contentEncoding`,
+  where OA31-084 names only its `items`, and a 3.0 part schema with a `nullable` that is
+  not a boolean and no `type`.
 - **A redirect's next target.** The client resolves `Location` as RFC 3986 does and writes
   the result in the normal form of an http URI: scheme and host in lowercase, a default or
   empty port left out, an empty path as `/`, path and query as written. The kinds send its

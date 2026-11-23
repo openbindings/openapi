@@ -688,6 +688,11 @@ fn member(
             Some(declared) => {
                 let text = declared.as_str()?.trim_matches([' ', '\t']).to_owned();
                 let kind = content_type(&text)?;
+                // The client parses a part's declared media type more strictly than the
+                // kinds read it, and refuses the part after any challenge.
+                if multipart && !Media::parse(&text).is_some_and(|m| m.client_reads()) {
+                    return None;
+                }
                 Some((text, kind))
             }
             None => None,
@@ -728,8 +733,9 @@ fn member(
 /// each a part, its `items`, whatever its `type`. `Some(None)` when there is none, and the
 /// client goes by the value. `None` when the client refuses the parts: under the 3.1 kind
 /// an array member with `prefixItems`, whose items it does not type alike, an `items` that
-/// is not a schema or that it cannot read ([`composed`]), and a schema it reaches through a
-/// reference, which this implementation does not read.
+/// is not a schema or that it cannot read ([`composed`]), under the 3.0 kind a schema whose
+/// `format` is not a string, which its coding fact reads for every part, and a schema it
+/// reaches through a reference, which this implementation does not read.
 fn client_schema(selected: Option<&Value>, array: bool, openapi30: bool) -> Option<Option<Value>> {
     let Some(selected) = selected else {
         return Some(None);
@@ -747,7 +753,10 @@ fn client_schema(selected: Option<&Value>, array: bool, openapi30: bool) -> Opti
     } else {
         selected.clone()
     };
-    if referenced(&schema, openapi30) || composed(&schema) {
+    if referenced(&schema, openapi30)
+        || composed(&schema)
+        || (openapi30 && schema.get("format").is_some_and(|f| f.as_str().is_none()))
+    {
         return None;
     }
     Some(Some(schema))
