@@ -563,10 +563,115 @@ async fn a_content_parameter_is_its_representation_placed_by_location() {
 }
 
 #[tokio::test]
+async fn allow_reserved_passes_reserved_characters_in_query_values_with_the_kinds_exceptions() {
+    // OA31-065 to OA31-067: under `allowReserved` a query value's reserved characters and
+    // valid percent-encoded triples pass unencoded, except `#`, `&`, `+`, `=`, `[`, `]` and
+    // `'`; names are always encoded; a `,` that passes cannot be sent in a `form` value that
+    // is not exploded, nor the delimiter's triple under `spaceDelimited`. Elsewhere than a
+    // query, `allowReserved` changes nothing.
+    for (kind, version) in KINDS {
+        let mut document = document(version);
+        let reserved = |name: &str, extra: Value| {
+            let mut parameter =
+                json!({"name": name, "in": "query", "allowReserved": true, "schema": {}});
+            parameter
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            parameter
+        };
+        let paths = document["paths"].as_object_mut().unwrap();
+        paths.insert(
+            "/reserved".into(),
+            json!({"get": {
+                "parameters": [
+                    reserved("q", json!({})),
+                    reserved("j", json!({"explode": false})),
+                    reserved("s", json!({"style": "spaceDelimited", "explode": false})),
+                    reserved("o", json!({"schema": {"type": "object"}})),
+                    reserved("d", json!({"style": "deepObject", "explode": true}))
+                ],
+                "responses": {"204": {"description": "empty"}}
+            }}),
+        );
+        paths.insert(
+            "/ignored/{p}".into(),
+            json!({"get": {
+                "parameters": [
+                    {"name": "p", "in": "path", "required": true, "allowReserved": true, "schema": {}},
+                    {"name": "X-H", "in": "header", "allowReserved": true, "schema": {}},
+                    {"name": "c", "in": "cookie", "allowReserved": true, "schema": {}}
+                ],
+                "responses": {"204": {"description": "empty"}}
+            }}),
+        );
+        let src = source(kind, &document, None);
+        let target = |query: Value| {
+            let src = &src;
+            async move {
+                send(
+                    src,
+                    "/reserved",
+                    "get",
+                    &json!({"query": query}).to_string(),
+                )
+                .await
+                .map(|wire| wire.target)
+            }
+        };
+        for (query, expected) in [
+            (
+                json!({"q": "/:%2F#&+[]%z~',;!$()*@?="}),
+                "q=/:%2F%23%26%2B%5B%5D%25z~%27,;!$()*@?%3D",
+            ),
+            (json!({"q": ["a,b", "c'"]}), "q=a,b&q=c%27"),
+            (json!({"j": ["a/b", "c%2Cd"]}), "j=a/b,c%2Cd"),
+            (json!({"s": ["a/b", "c,d"]}), "s=a/b%20c,d"),
+            (json!({"o": {"%74oken'": "x'/"}}), "%2574oken%27=x%27/"),
+            (json!({"d": {"k'": "v'/"}}), "d%5Bk%27%5D=v%27/"),
+        ] {
+            assert_eq!(
+                target(query.clone()).await.unwrap(),
+                format!("{ORIGIN}/reserved?{expected}"),
+                "{version} {query}"
+            );
+        }
+        for query in [
+            json!({"j": ["a,b"]}),
+            json!({"j": {"k": "a,b"}}),
+            json!({"s": ["a%20b"]}),
+            json!({"s": ["a b"]}),
+        ] {
+            assert_eq!(
+                target(query.clone()).await.unwrap_err(),
+                "ERR_REFUSED",
+                "{version} {query}"
+            );
+        }
+        let wire = send(
+            &src,
+            "/ignored/{p}",
+            "get",
+            &json!({"path": {"p": "a'b/c"}, "header": {"X-H": "a'b/c"}, "cookie": {"c": "a'b/c"}})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            wire.target,
+            format!("{ORIGIN}/ignored/a%27b%2Fc"),
+            "{version}"
+        );
+        assert_eq!(wire.header("x-h"), Some("a'b/c"), "{version}");
+        assert_eq!(wire.header("cookie"), Some("c=a%27b%2Fc"), "{version}");
+    }
+}
+
+#[tokio::test]
 async fn closed_input_that_cannot_be_sent_is_refused_before_credentials_are_asked_for() {
     // A secured target asks for its credential only once every check that needs no context
-    // has passed: a header value that cannot be sent, and a label or matrix path expanding to
-    // a concrete Paths key, refuse first.
+    // has passed: a header value that cannot be sent, a label or matrix path expanding to a
+    // concrete Paths key, and query data holding its style's delimiter refuse first.
     for (kind, version) in KINDS {
         let path = |name: &str, style: &str| {
             json!({"get": {
@@ -589,6 +694,14 @@ async fn closed_input_that_cannot_be_sent_is_refused_before_credentials_are_aske
                 "/label/.mine": concrete,
                 "/matrix/{id}": path("id", "matrix"),
                 "/matrix/;id=mine": concrete,
+                "/query": {"get": {
+                    "parameters": [
+                        {"name": "s", "in": "query", "style": "spaceDelimited", "explode": false, "schema": {}},
+                        {"name": "p", "in": "query", "style": "pipeDelimited", "explode": false, "schema": {}},
+                        {"name": "d", "in": "query", "style": "deepObject", "explode": true, "schema": {}}
+                    ],
+                    "responses": {"204": {"description": "empty"}}
+                }},
             }
         });
         let src = source(kind, &document, None);
@@ -612,6 +725,23 @@ async fn closed_input_that_cannot_be_sent_is_refused_before_credentials_are_aske
                     .unwrap_err(),
                 expected,
                 "{version} {target} {input}"
+            );
+        }
+        for (query, expected) in [
+            (json!({"s": ["x y"]}), "ERR_REFUSED"),
+            (json!({"p": ["x|y"]}), "ERR_REFUSED"),
+            (json!({"d": {"a]": "x"}}), "ERR_REFUSED"),
+            (json!({"d": {"[a": "x"}}), "ERR_REFUSED"),
+            (
+                json!({"s": ["x", "y"], "p": ["x", "y"], "d": {"a": "x y|"}}),
+                "CONTEXT_REQUIRED",
+            ),
+        ] {
+            let input = json!({"query": query}).to_string();
+            assert_eq!(
+                send(&src, "/query", "get", &input).await.unwrap_err(),
+                expected,
+                "{version} {input}"
             );
         }
     }

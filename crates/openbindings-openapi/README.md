@@ -318,7 +318,16 @@ What the request carries:
   value. An item or member value that is an array, an object or null, a combination OAS
   marks `n/a`, and data holding its style's delimiter (a space under `spaceDelimited`, `|`
   under `pipeDelimited`, `[` or `]` in a `deepObject` member name, `.` in an exploded
-  `label` item, `,` or `=` in a header's items or members) cannot be sent.
+  `label` item, `,` or `=` in a header's items or members) cannot be sent, and is refused
+  before any challenge.
+- `allowReserved` applies to query parameters only; elsewhere it changes nothing. Under
+  it, a query value's reserved characters and valid percent-encoded triples pass
+  unencoded, except `#`, `&`, `+`, `=`, `[`, `]` and `'`, which stay encoded, so
+  `"/:%2F#&+[]%z~'"` is sent `/:%2F%23%26%2B%5B%5D%25z~%27`; names are always encoded.
+  A `,` that passes cannot be sent in a `form` value that is not exploded, nor the
+  delimiter's `%20` or `%7C` triple in a `spaceDelimited` or `pipeDelimited` value. The
+  adapter encodes the kept characters itself before the client, which passes a valid
+  triple, writes the value.
 - A header parameter is one field line, never percent-encoded, whose value is visible
   US-ASCII, space and tab, not beginning or ending with either. One named
   `Accept-Encoding`, `Content-Encoding` or `Content-Length` makes the target unusable
@@ -348,8 +357,8 @@ What the request carries:
   (`content-parameter-unusable`), and a value for an optional one refuses.
 - Refused for now, before any request: a `content` media type other than JSON and
   `text/plain`, or `text/plain` in US-ASCII, which the client does not represent
-  (`parameter-representation-unimplemented`); `allowReserved`, which the client applies to
-  `'` where the kinds keep it encoded; and a duplicate member name anywhere in the value.
+  (`parameter-representation-unimplemented`); and a duplicate member name anywhere in the
+  value.
   The kinds allow these refusals.
 - Any other member refuses, including the earlier `parameters` wrapper.
 - A required parameter that is absent or undefined, or a required request body that is
@@ -532,7 +541,8 @@ offered (`openbindings.openapi.request-media-unimplemented`).
 A form body is fields in ascending order of the member names' UTF-16 code units, a
 member's own fields in order. A member whose Encoding Object sets `style`, `explode` or
 `allowReserved` is serialized as a `query` parameter with those fields would be, its names
-and values percent-encoded as in a query (a space `%20`, `*` `%2A`, `~` as written). Any
+and values percent-encoded as in a query (a space `%20`, `*` `%2A`, `~` as written), and
+under `allowReserved` its values as a query parameter's are. Any
 other member is its value under its Encoding Object's `contentType`, or OAS's default for
 its property schema (`object` JSON, `string`, `number`, `integer` or `boolean` text, a
 `string` with `contentEncoding` its own text, a schema without `type` Base64 octets, none
@@ -547,8 +557,7 @@ US-ASCII cannot be sent. The client's own form writer spells these the same way,
 line break as written, so the adapter writes these octets itself, within the client's
 limits as it goes ([limits](#embedding)). Refused for now: a property or `items` schema
 reached through `$ref`, a schema of another dialect or OAS 3.0's, whose
-defaults differ, `allowReserved`, and a `contentType` list or range, which the kinds
-exclude.
+defaults differ, and a `contentType` list or range, which the kinds exclude.
 
 A multipart body has the same members, each a part in the same order: a media-branch
 member's part carries `Content-Disposition: form-data; name="<name>"`, with
@@ -1003,8 +1012,6 @@ allow; none of these leaves a request unrefused that the kinds would refuse. The
 item is the exception: a followed redirect's next request is the client's to derive, and
 the adapter cannot refuse it without refusing a redirect the kinds follow.
 
-- **`allowReserved`.** The client's reserved expansion passes `'`, where the kinds encode
-  it, so a parameter or form member with `allowReserved` refuses here.
 - **Multipart parts.** The client chooses a part's media type from the declarations alone,
   so for a member with no property schema, or a `type` of several names, it defaults to
   `application/octet-stream` or refuses, where the kinds decide by the value. A multipart
@@ -1234,7 +1241,7 @@ The supported profile uses GET, POST, PUT, PATCH, DELETE, HEAD and OPTIONS, decl
 HTTP(S) servers with variables and relative URLs or a caller's base URL, path, query,
 header and cookie parameters, finite request bodies in JSON, text, Base64,
 form-urlencoded and multipart form media, finite responses in any media, and supplied
-references. `allowReserved`, mutualTLS, security acquisition, streaming delivery, webhook services, ambiguous Path Item merges, and literal
+references. mutualTLS, security acquisition, streaming delivery, webhook services, ambiguous Path Item merges, and literal
 non-ASCII path templates are not implemented. An operation's callbacks do not affect its
 request. A Paths key with a `.` or `..` segment, plain or percent-encoded,
 such as `/a/../b`, or a `\`, makes its targets unusable (`path-dot-segment-unusable`).

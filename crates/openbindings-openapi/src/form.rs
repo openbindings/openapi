@@ -36,7 +36,7 @@
 //!
 //! A `contentType` that is not a media type, or holds CR or LF, makes the request body
 //! unusable. Not implemented here, and refused before sending: a property, `items` or Media
-//! Type schema reached through `$ref`, a schema of another dialect, `allowReserved`, a
+//! Type schema reached through `$ref`, a schema of another dialect, a
 //! `multipart/form-data` member whose media type OAS's defaults take from its value (no
 //! property schema, or a `type` of several names), since the client chooses a part's media
 //! type from the declarations alone, and an Encoding header of `multipart/form-data` reached
@@ -179,6 +179,35 @@ impl Urlencoded<'_> {
     fn serialized(&mut self, octets: &[u8]) -> Option<()> {
         let plain = |b: u8| b.is_ascii_alphanumeric() || b"*-._".contains(&b);
         self.escaped(octets, plain, true)
+    }
+    /// A value's octets under `allowReserved` (OA31-066): RFC 3986's unreserved and reserved
+    /// characters as themselves, except `#`, `&`, `+`, `=`, `[`, `]` and `'`, which stay
+    /// encoded, valid percent-encoded triples as they are, and every other octet in
+    /// uppercase hexadecimal.
+    fn reserved(&mut self, octets: &[u8]) -> Option<()> {
+        let plain = |b: u8| {
+            b.is_ascii_alphanumeric() || b"-._~".contains(&b) || (b":/?@!$()*,;".contains(&b))
+        };
+        let triple = |i: usize| {
+            octets[i] == b'%'
+                && octets.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+                && octets.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
+        };
+        let mut start = 0;
+        let mut i = 0;
+        while i < octets.len() {
+            if triple(i) {
+                self.escaped(&octets[start..i], plain, false)?;
+                self.budget.bytes(3)?;
+                self.text
+                    .push_str(std::str::from_utf8(&octets[i..i + 3]).ok()?);
+                i += 3;
+                start = i;
+            } else {
+                i += 1;
+            }
+        }
+        self.escaped(&octets[start..], plain, false)
     }
     fn escaped(&mut self, octets: &[u8], plain: impl Fn(u8) -> bool, plus: bool) -> Option<()> {
         const HEX: &[u8; 16] = b"0123456789ABCDEF";
@@ -331,7 +360,7 @@ fn styled_parts(
         }
         let delimiters = pair.pieces.len().saturating_sub(1);
         let mut octets = delimiters;
-        for piece in &pair.pieces {
+        for (piece, _) in &pair.pieces {
             if !piece.is_ascii() {
                 return None;
             }
@@ -770,12 +799,16 @@ impl Compact {
 
 /// One name/value pair a style-branch member's serialization emits (OA31-077): its name,
 /// with a `deepObject` member's name in brackets after it as `key`, and its value, one
-/// scalar's text or several joined by `delimiter`.
+/// scalar's text or several joined by `delimiter`, each piece marked whether it is a value
+/// rather than an object member's name, which is always percent-encoded.
 struct Pair<'v> {
     name: &'v str,
     key: Option<&'v str>,
-    pieces: Vec<Cow<'v, str>>,
+    pieces: Vec<(Cow<'v, str>, bool)>,
     delimiter: Delimiter,
+    /// Whether `allowReserved` lets reserved characters and valid triples in the value pass
+    /// unencoded in a query.
+    reserved: bool,
 }
 /// The delimiter a non-exploded `form`, `spaceDelimited` or `pipeDelimited` value joins its
 /// pieces with.
@@ -805,13 +838,14 @@ impl Delimiter {
 }
 
 /// The pairs a style-branch member emits, in order, each given to `pair`: serialized as a
-/// `query` parameter with its Encoding Object's `style` and `explode` would be (OA31-076),
-/// an object's members in ascending order of their names' UTF-16 code units and each number
-/// its canonical numeral. Undefined values, `[]` and `{}`, emit none. `None` when the member
-/// cannot be sent here: `allowReserved`, which is not implemented here, a nested or null
-/// item or member value, a combination OAS marks `n/a`, and data holding its style's
-/// delimiter (a space under `spaceDelimited`, `|` under `pipeDelimited`, `[` or `]` in a
-/// `deepObject` member name).
+/// `query` parameter with its Encoding Object's `style`, `explode` and `allowReserved` would
+/// be (OA31-076), an object's members in ascending order of their names' UTF-16 code units
+/// and each number its canonical numeral. Undefined values, `[]` and `{}`, emit none. `None`
+/// when the member cannot be sent: a nested or null item or member value, a combination OAS
+/// marks `n/a`, and data whose written form in a query holds its style's delimiter
+/// (OA31-067): a space under `spaceDelimited`, `|` under `pipeDelimited`, `[` or `]` in a
+/// `deepObject` member name, and under `allowReserved` a value holding the `%20` or `%7C`
+/// triple of the delimiter, or, in a `form` value that is not exploded, a `,`.
 fn styled_pairs<'v>(
     name: &'v str,
     value: JsonRef<'v>,
@@ -820,12 +854,10 @@ fn styled_pairs<'v>(
     mut pair: impl FnMut(Pair<'v>) -> Option<()>,
 ) -> Option<()> {
     let chars = limits.number_conversion_chars;
-    if encoding
-        .get("allowReserved")
-        .is_some_and(|v| v.as_bool() != Some(false))
-    {
-        return None;
-    }
+    let reserved = match encoding.get("allowReserved") {
+        Some(reserved) => reserved.as_bool()?,
+        None => false,
+    };
     let style = match encoding.get("style") {
         Some(style) => style.as_str()?.to_owned(),
         None => "form".to_owned(),
@@ -861,8 +893,9 @@ fn styled_pairs<'v>(
     let one = |name: &'v str, key: Option<&'v str>, piece: Cow<'v, str>| Pair {
         name,
         key,
-        pieces: vec![piece],
+        pieces: vec![(piece, true)],
         delimiter: Delimiter::Comma,
+        reserved,
     };
     match (style.as_str(), explode) {
         ("form", _) if !collection => pair(one(name, None, scalar(value, chars)?)),
@@ -892,30 +925,53 @@ fn styled_pairs<'v>(
                 return None;
             }
             // An array's items, or an object's names and values in turn, each a scalar's text.
+            // A name is always percent-encoded, so only a value's triple or comma can pass as
+            // the delimiter's written form.
+            let triple = match delimiter {
+                Delimiter::Space => Some(b"20".as_slice()),
+                Delimiter::Pipe => Some(b"7C".as_slice()),
+                Delimiter::Comma => None,
+            };
+            let passes = |text: &str| {
+                reserved
+                    && match triple {
+                        Some(hex) => text
+                            .as_bytes()
+                            .windows(3)
+                            .any(|w| w[0] == b'%' && w[1..].eq_ignore_ascii_case(hex)),
+                        None => text.contains(','),
+                    }
+            };
+            let raw = |text: &str| triple.is_some() && text.contains(delimiter.raw());
             let mut pieces = Vec::new();
             match &members {
                 Some(members) => {
                     for member in members {
-                        pieces.push(Cow::Borrowed(member.name.as_str()?));
-                        pieces.push(scalar(member.value, chars)?);
+                        let name = member.name.as_str()?;
+                        let value = scalar(member.value, chars)?;
+                        if raw(name) || raw(&value) || passes(&value) {
+                            return None;
+                        }
+                        pieces.push((Cow::Borrowed(name), false));
+                        pieces.push((value, true));
                     }
                 }
                 None => {
                     for item in value.elements()? {
-                        pieces.push(scalar(item, chars)?);
+                        let item = scalar(item, chars)?;
+                        if raw(&item) || passes(&item) {
+                            return None;
+                        }
+                        pieces.push((item, true));
                     }
                 }
-            }
-            if !matches!(delimiter, Delimiter::Comma)
-                && pieces.iter().any(|p| p.contains(delimiter.raw()))
-            {
-                return None;
             }
             pair(Pair {
                 name,
                 key: None,
                 pieces,
                 delimiter,
+                reserved,
             })
         }
         ("deepObject", true) => {
@@ -933,8 +989,10 @@ fn styled_pairs<'v>(
 }
 
 /// The fields a style-branch member contributes to `application/x-www-form-urlencoded`
-/// content: each pair it emits, its name and value encoded as in a query, a `deepObject`
-/// name's brackets and a joined value's space or `|` delimiter percent-encoded.
+/// content: each pair it emits, its name and value encoded as in a query (OA31-081), a
+/// `deepObject` name's brackets and a joined value's space or `|` delimiter
+/// percent-encoded, and under `allowReserved` a value's reserved characters and valid
+/// triples passed as OA31-066 says.
 fn styled_fields(
     name: &str,
     value: JsonRef<'_>,
@@ -951,11 +1009,15 @@ fn styled_fields(
             out.raw("%5D")?;
         }
         out.raw("=")?;
-        for (i, piece) in pair.pieces.iter().enumerate() {
+        for (i, (piece, value)) in pair.pieces.iter().enumerate() {
             if i > 0 {
                 out.raw(pair.delimiter.in_query())?;
             }
-            out.encoded(piece.as_bytes())?;
+            if pair.reserved && *value {
+                out.reserved(piece.as_bytes())?;
+            } else {
+                out.encoded(piece.as_bytes())?;
+            }
         }
         Some(())
     })

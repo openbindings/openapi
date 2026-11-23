@@ -408,7 +408,10 @@ async fn form_bodies_are_fields_in_name_order_and_media_values_form_serialized()
         );
         paths.insert(
             "/reserved".into(),
-            form(json!({}), json!({"v": {"allowReserved": true}})),
+            form(
+                json!({}),
+                json!({"v": {"allowReserved": true}, "w": {"explode": false, "allowReserved": true}}),
+            ),
         );
         paths.insert(
             "/range".into(),
@@ -455,9 +458,34 @@ async fn form_bodies_are_fields_in_name_order_and_media_values_form_serialized()
             Some("a%7E+b=x&v=a+b*%7E%2B%0D%0A&w=a%20b%2A~%2B"),
             "{version}"
         );
+        // Under `allowReserved` a style-branch value's reserved characters and valid triples
+        // pass, but for `#`, `&`, `+`, `=`, `[`, `]` and `'`; a `,` that passes cannot join a
+        // value that is not exploded (OA31-066, OA31-067).
+        let wire = send(
+            &src,
+            "/reserved",
+            "post",
+            None,
+            r#"{"body":{"v":"a/b'#c,d%2F%z","w":["a/b","c"]}}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            wire.body.as_deref(),
+            Some("v=a/b%27%23c,d%2F%25z&w=a/b,c"),
+            "{version}"
+        );
+        assert_eq!(
+            send(&src, "/reserved", "post", None, r#"{"body":{"w":["a,b"]}}"#)
+                .await
+                .unwrap_err()
+                .code(),
+            "ERR_REFUSED",
+            "{version}"
+        );
         // Not implemented here, and refused before sending: a property schema reached
-        // through `$ref`, `allowReserved`, and a `contentType` range, which the kinds exclude.
-        for path in ["/reference", "/reserved", "/range"] {
+        // through `$ref`, and a `contentType` range, which the kinds exclude.
+        for path in ["/reference", "/range"] {
             assert_eq!(
                 send(&src, path, "post", None, r#"{"body":{"r":"x","v":"x"}}"#)
                     .await
@@ -633,7 +661,8 @@ async fn a_style_branch_multipart_member_is_its_pairs_as_parts_without_content_t
                     "p": {"type": "array", "items": {"type": "string"}},
                     "d": {"type": "object"},
                     "o": {"type": "object"},
-                    "m": {"type": "object"}
+                    "m": {"type": "object"},
+                    "r": {"type": "string"}
                 }},
                 "encoding": {
                     "v": {"style": "form", "contentType": "application/json"},
@@ -643,14 +672,15 @@ async fn a_style_branch_multipart_member_is_its_pairs_as_parts_without_content_t
                     "p": {"style": "pipeDelimited", "explode": false},
                     "d": {"style": "deepObject", "explode": true},
                     "o": {"style": "form"},
-                    "m": {"contentType": "application/json"}
+                    "m": {"contentType": "application/json"},
+                    "r": {"allowReserved": true}
                 }
             }}},
             "responses": {"204": {"description": "empty"}}
         }}),
     );
     let src = source(KIND_31, &document, None);
-    let body = r#"{"body":{"v":"a b/c","e":["1","2"],"j":["a","b"],"s":["x","y"],"p":["x","y"],"d":{"b":1.50,"a":"x y"},"o":{"k":"v"},"m":{"n":1e2}}}"#;
+    let body = r#"{"body":{"v":"a b/c","e":["1","2"],"j":["a","b"],"s":["x","y"],"p":["x","y"],"d":{"b":1.50,"a":"x y"},"o":{"k":"v"},"m":{"n":1e2},"r":"a/b'#%2F"}}"#;
     let wire = send(&src, "/styled", "post", None, body).await.unwrap();
     let content_type = wire.header("content-type").unwrap();
     let boundary = content_type
@@ -672,6 +702,7 @@ async fn a_style_branch_multipart_member_is_its_pairs_as_parts_without_content_t
         ),
         part("k", "v"),
         part("p", "x|y"),
+        part("r", "a/b'#%2F"),
         part("s", "x y"),
         part("v", "a b/c"),
         format!("--{boundary}--\r\n"),

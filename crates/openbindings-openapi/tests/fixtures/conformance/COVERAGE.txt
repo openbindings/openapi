@@ -4,7 +4,6 @@
 # refusal at call time, which carries no code; its note says why. `needs client
 # change:` names the change to the HTTP client a vector waits on.
 # Written by tests/conformance.rs under CONFORMANCE_BLESS=1.
-Q019 profile parameter-representation-unimplemented
 Q042 profile adaptation-unimplemented
 Q043 profile adaptation-unimplemented
 Q044 profile adaptation-unimplemented
@@ -16,18 +15,14 @@ Q099 profile document-retrieval-unimplemented
 Q100 profile target-absent
 Q120 profile security-unimplemented
 Q127 profile document-retrieval-unimplemented
-Q165 profile parameter-representation-unimplemented
 Q166 profile operation-description-unavailable
 Q168 profile adaptation-unimplemented
 Q169 profile adaptation-unimplemented
 Q170 profile document-retrieval-unimplemented
-Q174 profile parameter-representation-unimplemented
 Q177 profile operation-description-unavailable
 Q181 profile call -- a form property schema reached through $ref is not read by this implementation
 Q186 profile adaptation-unimplemented
 Q189 profile document-retrieval-unimplemented
-Q190 profile parameter-representation-unimplemented
-Q216 profile parameter-representation-unimplemented
 Q221 profile target-absent
 Q248 profile literal-unicode-path-unimplemented
 Q254 profile document-retrieval-unimplemented

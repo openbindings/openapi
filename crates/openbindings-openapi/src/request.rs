@@ -8,7 +8,7 @@
 //! members the map does not name never reach the request. No schema of the description is
 //! evaluated either: the value's own JSON type selects how it is written.
 use crate::{
-    analysis::{PathStyle, Profile, Representation, Style},
+    analysis::{PathStyle, Profile, QueryKind, QueryStyle, Representation, Style},
     binding::{NATIVE, Slot},
 };
 use dynamic_openapi_client::{Limits, ParameterLocation, RequestBuilder, exact::Value};
@@ -268,7 +268,19 @@ pub(crate) fn parameters(
         {
             return Err(refused());
         }
-        let text = canonical(*value, *location == "header", limits, budget).ok_or_else(refused)?;
+        // A query value holding its style's delimiter cannot be sent, and under
+        // `allowReserved` its values keep the characters OA31-066 encodes encoded.
+        let query = if *location == "query" {
+            profile.query_styles.get(*name).copied()
+        } else {
+            None
+        };
+        if query.is_some_and(|query| !query_sendable(*value, query)) {
+            return Err(refused());
+        }
+        let reserved = query.is_some_and(|query| query.reserved);
+        let text = canonical(*value, *location == "header", reserved, limits, budget)
+            .ok_or_else(refused)?;
         let value = Value::parse(text.as_bytes(), limits.clone()).map_err(|_| refused())?;
         input = input.parameter_exact(parameter_location, name, &value);
     }
@@ -573,17 +585,86 @@ fn text(value: JsonRef<'_>, chars: usize) -> Option<Cow<'_, str>> {
     }
 }
 
+/// Whether a query value can be sent under its style before the client writes it: data
+/// whose written form holds the written form of its style's delimiter cannot be (OA31-067).
+/// So under `spaceDelimited` and `pipeDelimited` a name or value holding a space or `|`,
+/// which encode to the delimiter's `%20` or `%7C`, cannot be sent, nor, under
+/// `allowReserved`, a value holding that triple, which passes unencoded; nor a `deepObject`
+/// member name holding `[` or `]`; nor, under `allowReserved`, a value in a `form`
+/// collection that is not exploded holding a `,`, which passes as the delimiter does. A
+/// name is always percent-encoded, so its triples and commas are data. Numbers and booleans
+/// hold none of these.
+fn query_sendable(value: JsonRef<'_>, query: QueryStyle) -> bool {
+    let joined = !query.explode && matches!(value.kind(), JsonKind::Array | JsonKind::Object);
+    let triple = |text: &str, hex: &[u8]| {
+        text.as_bytes()
+            .windows(3)
+            .any(|w| w[0] == b'%' && w[1..].eq_ignore_ascii_case(hex))
+    };
+    let sendable = |text: &str, name: bool| match query.style {
+        QueryKind::SpaceDelimited => {
+            !text.contains(' ') && (name || !query.reserved || !triple(text, b"20"))
+        }
+        QueryKind::PipeDelimited => {
+            !text.contains('|') && (name || !query.reserved || !triple(text, b"7C"))
+        }
+        QueryKind::DeepObject => !name || !text.contains(['[', ']']),
+        QueryKind::Form => name || !(query.reserved && joined && text.contains(',')),
+    };
+    let value_sendable = |value: JsonRef<'_>| value.as_str().is_none_or(|v| sendable(v, false));
+    match value.kind() {
+        JsonKind::Array => value
+            .elements()
+            .is_some_and(|mut items| items.all(value_sendable)),
+        JsonKind::Object => value.members().is_some_and(|mut members| {
+            members.all(|m| {
+                m.name.as_str().is_some_and(|n| sendable(n, true)) && value_sendable(m.value)
+            })
+        }),
+        _ => value_sendable(value),
+    }
+}
+
+/// A string value under `allowReserved` with the reserved characters OA31-066 keeps encoded
+/// already percent-encoded: `#`, `&`, `+`, `=`, `[` and `]`, so a value never introduces a
+/// pair or a fragment, and `'`, which the URL Standard's parser would encode. The client
+/// then passes reserved characters and valid triples as they are, these among them. `None`
+/// when the value holds none of them.
+fn reserved_escaped(text: &str) -> Option<String> {
+    const KEPT: &[u8] = b"#&+=[]'";
+    if !text.bytes().any(|b| KEPT.contains(&b)) {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        match c {
+            '#' => out.push_str("%23"),
+            '&' => out.push_str("%26"),
+            '+' => out.push_str("%2B"),
+            '=' => out.push_str("%3D"),
+            '[' => out.push_str("%5B"),
+            ']' => out.push_str("%5D"),
+            '\'' => out.push_str("%27"),
+            c => out.push(c),
+        }
+    }
+    Some(out)
+}
+
 /// A parameter value as the client serializes it under a style: a scalar, an array of
 /// scalars, or an object of scalars with its members in ascending order of their names'
 /// UTF-16 code units. A number is the canonical decimal numeral of its exact value, within
-/// the client's numeral limit. `None` when the value cannot be sent: an item or member
-/// value that is an array, an object or null, which OAS leaves undefined; in a header, an
-/// item or member holding `,` or `=`, which the recipient could not tell from the
-/// delimiters, or a field value the header could not carry (OA31-071). Each scalar's
-/// characters are charged against `budget` before the text grows: `None` past it.
-fn canonical(
-    value: JsonRef<'_>,
+/// the client's numeral limit. With `reserved`, each string item, member value or scalar is
+/// first escaped as [`reserved_escaped`] says; member names never are. `None` when the value
+/// cannot be sent: an item or member value that is an array, an object or null, which OAS
+/// leaves undefined; in a header, an item or member holding `,` or `=`, which the recipient
+/// could not tell from the delimiters, or a field value the header could not carry
+/// (OA31-071). Each scalar's characters are charged against `budget` before the text grows:
+/// `None` past it.
+fn canonical<'v>(
+    value: JsonRef<'v>,
     header: bool,
+    reserved: bool,
     limits: &Limits,
     budget: &mut usize,
 ) -> Option<String> {
@@ -593,6 +674,26 @@ fn canonical(
         *budget = budget.checked_sub(text.len())?;
         Some(())
     };
+    // A scalar's text, escaped under `allowReserved` when it is a string that holds a kept
+    // character, and the JSON text the client reads for it: a string's own token unless
+    // escaping changed it, then the escaped string's.
+    let scalar_of = |value: JsonRef<'v>| -> Option<(Cow<'v, str>, Option<String>)> {
+        let scalar = self::text(value, chars)?;
+        if reserved
+            && value.kind() == JsonKind::String
+            && let Some(escaped) = reserved_escaped(&scalar)
+        {
+            let json = serde_json_compat::to_string(&escaped).ok()?;
+            return Some((Cow::Owned(escaped), Some(json)));
+        }
+        Some((scalar, None))
+    };
+    let push =
+        |text: &mut String, value: JsonRef<'_>, scalar: &str, json: Option<String>| match json {
+            Some(json) => text.push_str(&json),
+            None if value.kind() == JsonKind::String => text.push_str(value.text()),
+            None => text.push_str(scalar),
+        };
     // The pieces in the order the field value writes them, for the header check.
     let mut pieces: Vec<Cow<'_, str>> = Vec::new();
     let text = match value.kind() {
@@ -605,13 +706,9 @@ fn canonical(
                 if item.as_str().is_some_and(delimited) {
                     return None;
                 }
-                let scalar = self::text(item, chars)?;
+                let (scalar, json) = scalar_of(item)?;
                 charge(&scalar)?;
-                if item.kind() == JsonKind::String {
-                    text.push_str(item.text());
-                } else {
-                    text.push_str(&scalar);
-                }
+                push(&mut text, item, &scalar, json);
                 if header {
                     pieces.push(scalar);
                 }
@@ -640,14 +737,10 @@ fn canonical(
                 }
                 text.push_str(member.name.text());
                 text.push(':');
-                let scalar = self::text(member.value, chars)?;
+                let (scalar, json) = scalar_of(member.value)?;
                 charge(member.name.as_str()?)?;
                 charge(&scalar)?;
-                if member.value.kind() == JsonKind::String {
-                    text.push_str(member.value.text());
-                } else {
-                    text.push_str(&scalar);
-                }
+                push(&mut text, member.value, &scalar, json);
                 if header {
                     pieces.push(Cow::Borrowed(member.name.as_str()?));
                     pieces.push(scalar);
@@ -657,13 +750,10 @@ fn canonical(
             text
         }
         _ => {
-            let scalar = self::text(value, chars)?;
+            let (scalar, json) = scalar_of(value)?;
             charge(&scalar)?;
-            let text = if value.kind() == JsonKind::String {
-                value.text().to_owned()
-            } else {
-                scalar.clone().into_owned()
-            };
+            let mut text = String::new();
+            push(&mut text, value, &scalar, json);
             if header {
                 pieces.push(scalar);
             }
@@ -1026,10 +1116,10 @@ mod tests {
         let value = JsonValue::parse(format!("[{}]", vec!["1e200"; 100].join(","))).unwrap();
         let limits = Limits::default();
         let mut budget = 100 * 201;
-        assert!(canonical(value.view(), false, &limits, &mut budget).is_some());
+        assert!(canonical(value.view(), false, false, &limits, &mut budget).is_some());
         assert_eq!(budget, 0);
         let mut short = 100 * 201 - 1;
-        assert!(canonical(value.view(), false, &limits, &mut short).is_none());
+        assert!(canonical(value.view(), false, false, &limits, &mut short).is_none());
     }
 
     #[test]

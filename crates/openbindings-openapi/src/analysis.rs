@@ -135,6 +135,22 @@ pub(crate) enum Style {
     Label,
     Matrix,
 }
+/// A query parameter's style, its `explode`, and whether `allowReserved` lets reserved
+/// characters and valid percent-encoded triples in its values pass unencoded (OA31-066).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QueryStyle {
+    pub style: QueryKind,
+    pub explode: bool,
+    pub reserved: bool,
+}
+/// The styles a query parameter can have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QueryKind {
+    Form,
+    SpaceDelimited,
+    PipeDelimited,
+    DeepObject,
+}
 pub(crate) struct Profile {
     /// The effective servers, one per distinct URL, at least one of them usable, shared
     /// with every operation whose effective list they are and charged once with it.
@@ -151,6 +167,9 @@ pub(crate) struct Profile {
     /// Each path parameter with a style, by name: its style and whether it explodes. A
     /// `simple` expansion can be empty.
     pub path_styles: BTreeMap<String, PathStyle>,
+    /// Each query parameter with a style, by name: its style, whether it explodes, and
+    /// whether it allows reserved characters.
+    pub query_styles: BTreeMap<String, QueryStyle>,
     /// The declared request body's media, when the operation has a request body.
     pub body: Option<crate::media::RequestMedia>,
     /// Whether the declared request body is required.
@@ -750,6 +769,7 @@ fn profile(
     let mut unsendable = BTreeSet::new();
     let mut content = BTreeMap::new();
     let mut path_styles = BTreeMap::new();
+    let mut query_styles = BTreeMap::new();
     for param in d.parameters.iter() {
         let location = match param.location() {
             ParameterLocation::Path => "path",
@@ -823,12 +843,31 @@ fn profile(
                     unsendable.insert((location, name.clone()));
                 }
             }
-        } else if !styled
-            || raw
-                .get("allowReserved")
-                .is_some_and(|v| v.as_bool() == Some(true))
-        {
+        } else if !styled {
             return Err("parameter-representation-unimplemented".into());
+        }
+        let explode = raw.get("explode").and_then(|v| v.as_bool());
+        // `allowReserved` applies to query parameters only (OA31-065); elsewhere it changes
+        // nothing.
+        if location == "query" && raw.get("content").is_none() {
+            let reserved = raw
+                .get("allowReserved")
+                .is_some_and(|v| v.as_bool() == Some(true));
+            let explode = explode.unwrap_or(style.as_deref() == Some("form"));
+            let style = match style.as_deref() {
+                Some("spaceDelimited") => QueryKind::SpaceDelimited,
+                Some("pipeDelimited") => QueryKind::PipeDelimited,
+                Some("deepObject") => QueryKind::DeepObject,
+                _ => QueryKind::Form,
+            };
+            query_styles.insert(
+                name.clone(),
+                QueryStyle {
+                    style,
+                    explode,
+                    reserved,
+                },
+            );
         }
         if location == "path" && raw.get("content").is_none() {
             let style = match style.as_deref() {
@@ -836,10 +875,7 @@ fn profile(
                 Some("matrix") => Style::Matrix,
                 _ => Style::Simple,
             };
-            let explode = raw
-                .get("explode")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let explode = explode.unwrap_or(false);
             path_styles.insert(name.clone(), PathStyle { style, explode });
         }
         parameters
@@ -907,6 +943,7 @@ fn profile(
         unsendable,
         content,
         path_styles,
+        query_styles,
     })
 }
 /// How a `content` parameter's one media type represents its value, `Ok(None)` when the
