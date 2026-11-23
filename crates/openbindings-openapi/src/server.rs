@@ -61,6 +61,11 @@ struct Variable {
     used: bool,
 }
 impl Server {
+    /// Whether the URL as written names a scheme other than `http` or `https`, a server the
+    /// kinds exclude (OA31-093, OA31-132).
+    pub(crate) fn excluded(&self) -> bool {
+        self.excluded
+    }
     /// What the server retains, apart from the base its list shares.
     fn retained_bytes(&self) -> usize {
         let variables = |declared: &BTreeMap<String, Variable>, n: usize| {

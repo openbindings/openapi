@@ -1444,3 +1444,49 @@ async fn a_host_can_refuse_a_callers_base_url_and_never_offer_one() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_target_only_a_callers_base_url_reaches_says_so_in_the_pull_report() {
+    // A target whose every effective server names a scheme the kinds exclude is offered
+    // because a caller's base URL can reach it, and a call without one refuses rather than
+    // asks. A pull says so in the offered binding's lossy notes; a target with a usable
+    // server carries no such note.
+    let lossy = |result: &openbindings_source_pull::PullResult| -> Vec<(String, String)> {
+        sdk::added(result)[0]["lossy"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|l| {
+                (
+                    l["reasonCode"].as_str().unwrap().to_owned(),
+                    l["message"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    for (kind, version) in KINDS {
+        for (servers, noted) in [
+            (json!([{"url": "ftp://files.example.test"}]), true),
+            (
+                json!([{"url": "wss://a.example.test"}, {"url": "ftp://b.example.test"}]),
+                true,
+            ),
+            (
+                json!([{"url": "ftp://files.example.test"}, {"url": "https://plain.example.test"}]),
+                false,
+            ),
+        ] {
+            let src = source(kind, &ping(version, Some(servers.clone())), Some(LOCATION));
+            let result = sdk::pulled(&OpenApi::default(), &src.kind, &src.data).await;
+            let notes = lossy(&result);
+            let note = notes
+                .iter()
+                .find(|(code, _)| code == "openbindings.openapi.server-base-url-required");
+            assert_eq!(note.is_some(), noted, "{version} {servers}: {notes:?}");
+            if let Some((_, message)) = note {
+                assert!(message.contains("server.baseUrl"), "{message}");
+                assert!(message.contains("OA31-093"), "{message}");
+            }
+        }
+    }
+}

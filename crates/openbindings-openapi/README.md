@@ -1360,7 +1360,9 @@ or under a media range;
 `callbacks-not-represented` for an operation's callbacks; `parameter-not-sendable` for a
 parameter left out because its value could not be sent; `request-body-not-sendable` for an
 optional request body left out because no body could be sent under its form, or under any
-media it declares.
+media it declares; and `server-base-url-required` for a target whose every effective server
+names a scheme the kinds exclude (OA31-093), offered because a base URL of the caller's own
+(`server.baseUrl`) reaches it, which a call without one refuses rather than asks for.
 
 The client resolves protocol references for parameters, request bodies, responses and
 supplied Path Items using the source edition, and each schema's lexical context decides

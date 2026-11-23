@@ -174,6 +174,9 @@ pub(crate) const MEDIA_LOSS: &str = "response-schema-not-projected";
 pub(crate) const CALLBACKS_LOSS: &str = "callbacks-not-represented";
 pub(crate) const PARAMETER_LOSS: &str = "parameter-not-sendable";
 pub(crate) const BODY_LOSS: &str = "request-body-not-sendable";
+/// A target offered only because a caller's base URL can reach it: every effective server
+/// names a scheme the kinds exclude, and without a base URL a call refuses.
+pub(crate) const SERVER_LOSS: &str = "server-base-url-required";
 /// Why a target whose required form body nothing can be sent under is not offered.
 pub(crate) const FORM_UNIMPLEMENTED: &str = "form-body-unimplemented";
 /// The message of each disclosure.
@@ -192,7 +195,10 @@ pub(crate) fn loss_message(code: &str) -> &'static str {
             "The operation declares callbacks, requests the API makes, which no operation here represents."
         }
         BODY_LOSS => {
-            "The optional request body's form cannot be sent by this implementation, so the operation's input and binding leave it out."
+            "The optional request body cannot be sent by this implementation under its declared media, so the operation's input and binding leave it out."
+        }
+        SERVER_LOSS => {
+            "Every effective server's scheme is neither http nor https, which the kind excludes (OA31-093): only a base URL of the caller's own in context (server.baseUrl) reaches this target, and a call without one is refused."
         }
         _ => {
             "An optional parameter cannot be sent under the kind, so the operation's input leaves it out."
@@ -1095,6 +1101,10 @@ impl<'a> Projector<'a> {
             .is_some_and(|v| v.members().is_none_or(|mut m| m.next().is_some()))
         {
             losses.insert(CALLBACKS_LOSS);
+        }
+        // Offered only because a caller's base URL can stand for every effective server.
+        if !profile.servers.is_empty() && profile.servers.iter().all(|s| s.excluded()) {
+            losses.insert(SERVER_LOSS);
         }
         let (method, path) = (
             unit.binding
