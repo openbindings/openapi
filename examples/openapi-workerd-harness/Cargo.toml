@@ -14,6 +14,11 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
+# A short Worker host for the adapter's README, built from the same dependencies.
+[[example]]
+name = "worker_host"
+crate-type = ["cdylib"]
+
 [dependencies]
 openbindings = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "0ef997233defca4ad0bfceae0e8b9ed86aab5414" }
 openbindings-invocation = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "0ef997233defca4ad0bfceae0e8b9ed86aab5414" }
