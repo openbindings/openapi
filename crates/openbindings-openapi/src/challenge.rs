@@ -12,8 +12,19 @@
 //!
 //! Every challenge is written incrementally through a writer bounded by
 //! `Options.result_bytes`, and none is ever returned truncated.
+use crate::stop::{Stop, refused as refuse};
 use openbindings::JsonValue;
 use openbindings_invocation::{ContextChallenge, InvocationError};
+
+/// The challenge `built` holds, or the refusal of one that would not fit within its budget
+/// or could not be written, or the cancellation that stopped it.
+pub(crate) fn offered(built: Result<InvocationError, InvocationError>) -> Stop {
+    match built {
+        Ok(challenge) => Stop::Ended(challenge),
+        Err(error) if error.code() == "ERR_REFUSED" => refuse("challenge-limit"),
+        Err(error) => Stop::Ended(error),
+    }
+}
 
 /// The credentials one alternative needs: the destination's canonical origin, and each
 /// scheme name with what its credential is.
@@ -140,7 +151,7 @@ pub(crate) fn server(
     kept: &[(&str, &str)],
     named: &[&str],
     limit: usize,
-) -> InvocationError {
+) -> Stop {
     let built = (|| {
         let mut w = Bounded::new(limit);
         w.raw("{\"message\":")?;
@@ -199,14 +210,12 @@ pub(crate) fn server(
         w.raw("]}},\"required\":[\"server\"]}}")?;
         finish(w)
     })();
-    match built {
-        Ok(challenge) | Err(challenge) => challenge,
-    }
+    offered(built)
 }
 
 /// A challenge asking for a base URL of the caller's own, the only server that can stand
 /// for a relative server URL with no base an HTTP request can be sent from.
-pub(crate) fn base_url(message: &str, limit: usize) -> InvocationError {
+pub(crate) fn base_url(message: &str, limit: usize) -> Stop {
     let built = (|| {
         let mut w = Bounded::new(limit);
         w.raw("{\"message\":")?;
@@ -216,9 +225,7 @@ pub(crate) fn base_url(message: &str, limit: usize) -> InvocationError {
         w.raw("},\"required\":[\"server\"]}}")?;
         finish(w)
     })();
-    match built {
-        Ok(challenge) | Err(challenge) => challenge,
-    }
+    offered(built)
 }
 
 fn finish(writer: Bounded) -> Result<InvocationError, InvocationError> {
@@ -380,6 +387,10 @@ mod tests {
     }
     #[test]
     fn server_challenges_are_bounded_and_carry_supplied_variables() {
+        let server = |message, urls, kept, named, limit| {
+            InvocationError::from(server(message, urls, kept, named, limit))
+        };
+        let base_url = |message, limit| InvocationError::from(base_url(message, limit));
         let urls = ["https://one.test", "https://two.test"];
         assert_eq!(
             server("Choose.", &urls, &[], &[], 4096).code(),

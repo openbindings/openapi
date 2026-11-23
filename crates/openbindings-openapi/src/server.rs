@@ -13,10 +13,10 @@
 //! declarations of a URL that elect as the first does collapse into it, and a call builds
 //! the expansions of the rest within one `target_bytes` budget, so its work does not grow
 //! with how often the document repeats a URL.
+use crate::stop::{Stop, refused as refuse};
 use crate::{Error, ErrorKind, check, context::Destination};
 use dynamic_openapi_client::{Cancellation, Document, Operation, exact::Value, uri};
 use openbindings::{JsonRef, JsonValue, WorkControl};
-use openbindings_invocation::InvocationError;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
@@ -89,13 +89,13 @@ impl Server {
         &self,
         choice: &Choice<'_>,
         target_bytes: usize,
-    ) -> Result<(String, Destination), InvocationError> {
+    ) -> Result<(String, Destination), Stop> {
         if let Some(target) = &self.target {
             return Ok(target.clone());
         }
         self.url(choice, target_bytes)
             .and_then(|url| Destination::of(&url).map(|d| (url, d)))
-            .ok_or_else(InvocationError::refused)
+            .ok_or_else(|| refuse("server-url-unsendable"))
     }
     /// The server URL this choice elects, after substitution and resolution, as the URL
     /// Standard serializes it, or `None` when it cannot be sent.
@@ -121,15 +121,11 @@ impl Server {
     /// Every expansion this builds, the first declaration's and each later one's, is charged
     /// against one budget of `target_bytes` for the whole call: past it the call refuses,
     /// however many declarations the URL has.
-    pub fn undecided(
-        &self,
-        choice: &Choice<'_>,
-        target_bytes: usize,
-    ) -> Result<Vec<&str>, InvocationError> {
+    pub fn undecided(&self, choice: &Choice<'_>, target_bytes: usize) -> Result<Vec<&str>, Stop> {
         if self.duplicates.is_empty() {
             return Ok(Vec::new());
         }
-        let pieces = pieces(&self.url).ok_or_else(InvocationError::refused)?;
+        let pieces = pieces(&self.url).ok_or_else(|| refuse("server-url-unsendable"))?;
         let mut remaining = target_bytes;
         let mut expand = |declared: &BTreeMap<String, Variable>| {
             let value = |name: &str| {
@@ -143,7 +139,7 @@ impl Server {
                     Ok(Some(url))
                 }
                 Err(Unjoined::Unusable) => Ok(None),
-                Err(Unjoined::TooLong) => Err(InvocationError::refused()),
+                Err(Unjoined::TooLong) => Err(refuse("target-limit")),
             }
         };
         let first = expand(&self.variables)?;
@@ -874,8 +870,7 @@ pub(crate) enum Chosen<'s, 'c> {
 pub(crate) fn choose<'s, 'c>(
     servers: &'s [Server],
     point: Option<JsonRef<'c>>,
-) -> Result<Chosen<'s, 'c>, InvocationError> {
-    let refused = InvocationError::refused;
+) -> Result<Chosen<'s, 'c>, Stop> {
     let url = point.and_then(|p| p.get("url")).and_then(|u| u.as_str());
     let variables = point.and_then(|p| p.get("variables"));
     let named = url.map(|url| servers.iter().find(|s| s.url == url));
@@ -895,7 +890,7 @@ pub(crate) fn choose<'s, 'c>(
                 return if servers.iter().any(|s| s.needs_base && s.admits(variables)) {
                     Ok(Chosen::BaseUrl)
                 } else {
-                    Err(refused())
+                    Err(refuse("server-variables-unadmitted"))
                 };
             }
             let kept: Vec<_> = variables
@@ -923,13 +918,13 @@ pub(crate) fn choose<'s, 'c>(
         }
     };
     if !server.admits(variables) {
-        return Err(refused());
+        return Err(refuse("server-variables-unadmitted"));
     }
     if server.needs_base {
         return Ok(Chosen::BaseUrl);
     }
     if !server.usable {
-        return Err(refused());
+        return Err(refuse("server-unusable"));
     }
     Ok(Chosen::Server(server, Choice { url, variables }))
 }
@@ -1173,13 +1168,10 @@ mod tests {
             shared[0].undecided(&choice, 200 * 24).unwrap(),
             Vec::<&str>::new()
         );
-        assert_eq!(
-            shared[0]
-                .undecided(&choice, 200 * 24 - 1)
-                .unwrap_err()
-                .code(),
-            "ERR_REFUSED"
-        );
+        assert!(matches!(
+            shared[0].undecided(&choice, 200 * 24 - 1),
+            Err(Stop::Refused("target-limit"))
+        ));
         // Without it the first two differ, and only they are built.
         let none = Choice {
             url: None,

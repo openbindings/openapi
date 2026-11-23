@@ -12,8 +12,9 @@
 use crate::{
     Options,
     analysis::Profile,
-    challenge::{Challenge, Credentials, Secret},
+    challenge::{Challenge, Credentials, Secret, offered},
     context::{Destination, Supplied},
+    stop::{Stop, refused as refuse},
 };
 use dynamic_openapi_client::{Credential, RequestBuilder};
 use openbindings::{JsonRef, WorkControl};
@@ -190,8 +191,7 @@ pub(crate) fn apply(
     options: &Options,
     work: &dyn WorkControl,
     mut input: RequestBuilder,
-) -> Result<RequestBuilder, InvocationError> {
-    let refused = InvocationError::refused;
+) -> Result<RequestBuilder, Stop> {
     let Selection {
         profile,
         supplied,
@@ -206,10 +206,10 @@ pub(crate) fn apply(
         for alternative in &profile.security {
             for (name, family) in &alternative.schemes {
                 if work.is_cancelled() {
-                    return Err(InvocationError::cancelled());
+                    return Err(InvocationError::cancelled().into());
                 }
                 if entry.get(name).is_some_and(|v| !family.in_form(v)) {
-                    return Err(refused());
+                    return Err(refuse("credential-form-invalid"));
                 }
             }
         }
@@ -221,9 +221,9 @@ pub(crate) fn apply(
             .filter(|(_, index)| usable(profile, *index, destination))
             .collect();
         if usable.is_empty() {
-            return refused();
+            return refuse("security-unusable");
         }
-        challenge(
+        offered(challenge(
             message,
             &usable,
             profile,
@@ -231,8 +231,7 @@ pub(crate) fn apply(
             server,
             options,
             work,
-        )
-        .unwrap_or_else(|refusal| refusal)
+        ))
     };
     let chosen = match &supplied.security {
         // A supplied set wins when it names a usable alternative.
@@ -270,17 +269,24 @@ pub(crate) fn apply(
     let alternative = &profile.security[index].schemes;
     if !names.iter().all(|name| credential(name).is_some()) {
         let one = [chosen];
-        return Err(
-            challenge(CHOSEN, &one, profile, destination, server, options, work)
-                .unwrap_or_else(|refusal| refusal),
-        );
+        return Err(offered(challenge(
+            CHOSEN,
+            &one,
+            profile,
+            destination,
+            server,
+            options,
+            work,
+        )));
     }
     for (name, family) in alternative {
-        let value = credential(name).ok_or_else(refused)?;
+        let value = credential(name).ok_or_else(|| refuse("credential-absent"))?;
         // The client releases the credential to the destination origin alone, and checks
         // the actual request target against it.
         let origins = vec![destination.client.clone()];
-        let value = family.credential(value, origins).ok_or_else(refused)?;
+        let value = family
+            .credential(value, origins)
+            .ok_or_else(|| refuse("credential-unsendable"))?;
         input = input.credential(name, value);
     }
     Ok(input)

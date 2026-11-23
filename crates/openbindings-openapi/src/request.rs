@@ -10,6 +10,7 @@
 use crate::{
     analysis::{PathStyle, Profile, QueryKind, QueryStyle, Representation, Style},
     binding::{NATIVE, Slot},
+    stop::{Stop, refused as refuse},
 };
 use dynamic_openapi_client::{Limits, ParameterLocation, RequestBuilder, exact::Value};
 use openbindings::{JsonKind, JsonRef, JsonValue, WorkControl};
@@ -48,8 +49,8 @@ pub(crate) struct Native<'a> {
 /// The input value as the native request. No value is the native request with nothing in
 /// it. Any member outside the native request refuses, and so does a repeated member name
 /// anywhere in the value, which the kinds allow.
-pub(crate) fn identity(value: Option<&JsonValue>) -> Result<Native<'_>, InvocationError> {
-    let refused = InvocationError::refused;
+pub(crate) fn identity(value: Option<&JsonValue>) -> Result<Native<'_>, Stop> {
+    let refused = || refuse("input-not-native");
     let mut native = Native {
         parameters: Vec::new(),
         body: None,
@@ -58,7 +59,7 @@ pub(crate) fn identity(value: Option<&JsonValue>) -> Result<Native<'_>, Invocati
         return Ok(native);
     };
     if value.has_duplicate_names() {
-        return Err(refused());
+        return Err(refuse("input-duplicate-name"));
     }
     for member in value.view().members().ok_or_else(refused)? {
         let name = member.name.as_str().ok_or_else(refused)?;
@@ -87,10 +88,12 @@ pub(crate) fn identity(value: Option<&JsonValue>) -> Result<Native<'_>, Invocati
 pub(crate) fn mapped<'a>(
     map: JsonRef<'a>,
     value: Option<&'a JsonValue>,
-) -> Result<Native<'a>, InvocationError> {
-    let refused = InvocationError::refused;
+) -> Result<Native<'a>, Stop> {
+    // The map was read as binding data before the input; a shape it cannot have is data the
+    // kind does not admit.
+    let refused = || refuse("binding-data-invalid");
     if value.is_some_and(JsonValue::has_duplicate_names) {
-        return Err(refused());
+        return Err(refuse("input-duplicate-name"));
     }
     let input = value.and_then(|v| v.view().members().map(|_| v.view()));
     let member = |name: &str| input.and_then(|i| i.get(name));
@@ -135,9 +138,10 @@ pub(crate) fn mapped<'a>(
         }
     }
     if rest && let Some(input) = input {
+        let not_native = || refuse("input-not-native");
         let mut text = String::from("{");
-        for member in input.members().ok_or_else(refused)? {
-            let name = member.name.as_str().ok_or_else(refused)?;
+        for member in input.members().ok_or_else(not_native)? {
+            let name = member.name.as_str().ok_or_else(not_native)?;
             if named.contains(name) {
                 continue;
             }
@@ -149,7 +153,9 @@ pub(crate) fn mapped<'a>(
             text.push_str(member.value.text());
         }
         text.push('}');
-        native.body = Some(Body::Rest(JsonValue::parse(text).map_err(|_| refused())?));
+        native.body = Some(Body::Rest(
+            JsonValue::parse(text).map_err(|_| not_native())?,
+        ));
     }
     Ok(native)
 }
@@ -186,10 +192,10 @@ pub(crate) fn parameters(
     limits: &Limits,
     control: &dyn WorkControl,
     mut input: RequestBuilder,
-) -> Result<RequestBuilder, InvocationError> {
-    let refused = InvocationError::refused;
+) -> Result<RequestBuilder, Stop> {
+    let unsendable = || refuse("parameter-value-unsendable");
     if native.parameters.len() > limits.reference_steps {
-        return Err(refused());
+        return Err(refuse("parameter-limit"));
     }
     // The parameters that contribute something: a null value, an empty array and an empty
     // object are undefined (RFC 6570 section 2.3) and contribute nothing.
@@ -204,13 +210,13 @@ pub(crate) fn parameters(
     let (mut target, mut fields) = (limits.target_bytes, limits.document_bytes);
     for (location, name, value) in &native.parameters {
         if control.is_cancelled() {
-            return Err(InvocationError::cancelled());
+            return Err(InvocationError::cancelled().into());
         }
         if !profile.declares(location, name) {
-            return Err(refused());
+            return Err(refuse("parameter-undeclared"));
         }
         if *location == "header" && !headers.insert(name.to_ascii_lowercase()) {
-            return Err(refused());
+            return Err(refuse("header-parameter-repeated"));
         }
         if undefined(*value) {
             continue;
@@ -234,7 +240,7 @@ pub(crate) fn parameters(
                 && *location == "cookie"
                 && matches!(value.kind(), JsonKind::Array | JsonKind::Object))
         {
-            return Err(refused());
+            return Err(refuse("parameter-unsendable"));
         }
         defined.push((*location, compared));
         let parameter_location = match *location {
@@ -250,8 +256,8 @@ pub(crate) fn parameters(
         };
         if let Some(content) = content {
             let text =
-                represented(*value, content, location, limits, budget).ok_or_else(refused)?;
-            let value = Value::parse(text.as_bytes(), limits.clone()).map_err(|_| refused())?;
+                represented(*value, content, location, limits, budget).ok_or_else(unsendable)?;
+            let value = Value::parse(text.as_bytes(), limits.clone()).map_err(|_| unsendable())?;
             input = input.parameter_exact(parameter_location, name, &value);
             continue;
         }
@@ -266,7 +272,7 @@ pub(crate) fn parameters(
                     items.next().and_then(|i| i.as_str()) == Some("") && items.next().is_none()
                 }))
         {
-            return Err(refused());
+            return Err(refuse("path-segment-empty"));
         }
         // A query value holding its style's delimiter cannot be sent, and under
         // `allowReserved` its values keep the characters OA31-066 encodes encoded.
@@ -276,24 +282,24 @@ pub(crate) fn parameters(
             None
         };
         if query.is_some_and(|query| !query_sendable(*value, query)) {
-            return Err(refused());
+            return Err(unsendable());
         }
         let reserved = query.is_some_and(|query| query.reserved);
         let text = canonical(*value, *location == "header", reserved, limits, budget)
-            .ok_or_else(refused)?;
-        let value = Value::parse(text.as_bytes(), limits.clone()).map_err(|_| refused())?;
+            .ok_or_else(unsendable)?;
+        let value = Value::parse(text.as_bytes(), limits.clone()).map_err(|_| unsendable())?;
         input = input.parameter_exact(parameter_location, name, &value);
     }
     // An absent or undefined required parameter, every path parameter included, cannot be
     // sent.
     for (location, name) in profile.required() {
         if !defined.iter().any(|(l, n)| *l == location && n == name) {
-            return Err(refused());
+            return Err(refuse("parameter-required-absent"));
         }
     }
     match (&native.body, &profile.body) {
-        (Some(_), None) => Err(refused()),
-        (None, Some(_)) if profile.body_required => Err(refused()),
+        (Some(_), None) => Err(refuse("body-undeclared")),
+        (None, Some(_)) if profile.body_required => Err(refuse("body-required-absent")),
         _ => Ok(input),
     }
 }
@@ -315,7 +321,7 @@ pub(crate) fn expanded_path(
     native: &Native<'_>,
     profile: &Profile,
     limits: &Limits,
-) -> Result<Option<String>, InvocationError> {
+) -> Result<Option<String>, Stop> {
     let mut out = PathWriter {
         text: String::new(),
         limit: limits.target_bytes,
@@ -367,7 +373,7 @@ pub(crate) fn expanded_path(
         .split('/')
         .any(|segment| matches!(segment, "." | ".."))
     {
-        return Err(InvocationError::refused());
+        return Err(refuse("path-dot-segment"));
     }
     Ok(Some(out.text))
 }
@@ -378,25 +384,25 @@ struct PathWriter {
     limit: usize,
 }
 impl PathWriter {
-    fn reserve(&mut self, bytes: usize) -> Result<(), InvocationError> {
+    fn reserve(&mut self, bytes: usize) -> Result<(), Stop> {
         if self
             .text
             .len()
             .checked_add(bytes)
             .is_none_or(|n| n > self.limit)
         {
-            return Err(InvocationError::refused());
+            return Err(refuse("target-limit"));
         }
         Ok(())
     }
     /// A delimiter, written as it is.
-    fn delimiter(&mut self, text: &str) -> Result<(), InvocationError> {
+    fn delimiter(&mut self, text: &str) -> Result<(), Stop> {
         self.reserve(text.len())?;
         self.text.push_str(text);
         Ok(())
     }
     /// The key's own text, each percent-encoded triple's hexadecimal digits in uppercase.
-    fn literal(&mut self, text: &str) -> Result<(), InvocationError> {
+    fn literal(&mut self, text: &str) -> Result<(), Stop> {
         self.reserve(text.len())?;
         let bytes = text.as_bytes();
         let mut i = 0;
@@ -420,7 +426,7 @@ impl PathWriter {
         Ok(())
     }
     /// Data, with every octet outside RFC 3986's unreserved set percent-encoded in uppercase.
-    fn encoded(&mut self, text: &str) -> Result<(), InvocationError> {
+    fn encoded(&mut self, text: &str) -> Result<(), Stop> {
         let unreserved = |b: u8| b.is_ascii_alphanumeric() || b"-._~".contains(&b);
         let length = text.bytes().fold(0usize, |n, b| {
             n.saturating_add(if unreserved(b) { 1 } else { 3 })
@@ -446,7 +452,7 @@ impl PathWriter {
         value: JsonRef<'_>,
         path: PathStyle,
         chars: usize,
-    ) -> Result<bool, InvocationError> {
+    ) -> Result<bool, Stop> {
         let explode = path.explode;
         let dotted = |text: &str| path.style == Style::Label && explode && text.contains('.');
         match value.kind() {
@@ -462,7 +468,7 @@ impl PathWriter {
                     return Ok(false);
                 }
                 if items.iter().any(|item| dotted(item)) {
-                    return Err(InvocationError::refused());
+                    return Err(refuse("parameter-value-unsendable"));
                 }
                 match path.style {
                     Style::Matrix if explode => {
@@ -511,7 +517,7 @@ impl PathWriter {
                     return Ok(false);
                 }
                 if members.iter().any(|(k, v)| dotted(k) || dotted(v)) {
-                    return Err(InvocationError::refused());
+                    return Err(refuse("parameter-value-unsendable"));
                 }
                 members.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
                 match path.style {
@@ -979,12 +985,10 @@ mod tests {
         };
         // The expansion would be 133,120 bytes; it refuses at the budget instead of being
         // built, and one that fits is written in full.
-        assert_eq!(
-            expanded_path(&template, &native, profile, &limits)
-                .unwrap_err()
-                .code(),
-            "ERR_REFUSED"
-        );
+        assert!(matches!(
+            expanded_path(&template, &native, profile, &limits),
+            Err(Stop::Refused("target-limit"))
+        ));
         let fits = Limits {
             target_bytes: 2048 * 65,
             ..Limits::default()
@@ -1101,7 +1105,7 @@ mod tests {
                     (built, expanded) => panic!(
                         "{template} {value}: the client built {:?}, the adapter expanded {:?}",
                         built.map(|r| r.target().to_owned()),
-                        expanded.map_err(|e| e.code().to_owned())
+                        expanded.map_err(|e| format!("{e:?}"))
                     ),
                 }
             }

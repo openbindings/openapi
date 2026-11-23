@@ -25,6 +25,7 @@ mod request;
 mod response;
 mod security;
 mod server;
+mod stop;
 
 use dynamic_openapi_client::graph::DocumentBuilder;
 /// What a host names to implement [`Transport`] and to configure a provider, from the one
@@ -36,7 +37,7 @@ pub use dynamic_openapi_client::{
     graph::{GraphLimits, ResourceInput, ResourceLayout},
     transport,
 };
-pub use invocation::{InvocationFuture, Transport};
+pub use invocation::{InvocationFuture, PreRequest, Transport};
 use openbindings::{JsonValue, WorkControl};
 use openbindings_invocation::CancellationToken;
 use std::sync::{Arc, Mutex};

@@ -23,6 +23,15 @@ pub(crate) enum Unacted {
     /// The data is valid but carries an expression, which needs an evaluator.
     Expression,
 }
+impl Unacted {
+    /// The reason a call refuses such data, as a pull reports it.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Invalid => "binding-data-invalid",
+            Self::Expression => "adaptation-unimplemented",
+        }
+    }
+}
 
 /// Binding data this implementation can act on, borrowed from the binding.
 pub(crate) struct BindingData<'a> {

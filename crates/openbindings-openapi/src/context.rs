@@ -7,8 +7,8 @@
 //! of an origin as the URL Standard's parser and serializer give it: lowercase scheme and
 //! host, IDNA A-labels, a bracketed IPv6 address, and no port when it is the scheme's
 //! default. A key in any other form refuses, so a misspelled origin never counts as absent.
+use crate::stop::{Stop, refused as refuse};
 use openbindings::{JsonKind, JsonRef, JsonValue};
-use openbindings_invocation::InvocationError;
 use std::{collections::BTreeSet, net::Ipv6Addr};
 
 /// What a context supplies, checked.
@@ -29,11 +29,7 @@ impl<'c> Supplied<'c> {
     /// checked here: a `server` of `url` and string `variables`, or `baseUrl` alone, a
     /// `security` array of distinct names, and `credentials` objects under canonical
     /// origins, every string decoding.
-    pub fn read(
-        context: Option<&'c JsonValue>,
-        context_bytes: usize,
-    ) -> Result<Self, InvocationError> {
-        let refused = InvocationError::refused;
+    pub fn read(context: Option<&'c JsonValue>, context_bytes: usize) -> Result<Self, Stop> {
         let Some(context) = context else {
             return Ok(Self {
                 server: None,
@@ -43,7 +39,7 @@ impl<'c> Supplied<'c> {
             });
         };
         if context.bytes().len() > context_bytes {
-            return Err(refused());
+            return Err(refuse("context-limit"));
         }
         let root = context.view();
         let mut server = root.get("server");
@@ -54,6 +50,7 @@ impl<'c> Supplied<'c> {
         let security = root
             .get("security")
             .map(|names| {
+                let refused = || refuse("context-security-invalid");
                 let mut set = BTreeSet::new();
                 for name in names.elements().ok_or_else(refused)? {
                     if !set.insert(name.as_str().ok_or_else(refused)?) {
@@ -65,9 +62,13 @@ impl<'c> Supplied<'c> {
             .transpose()?;
         let credentials = root.get("credentials");
         if let Some(credentials) = credentials {
+            let refused = || refuse("context-credentials-invalid");
             for entry in credentials.members().ok_or_else(refused)? {
                 let origin = entry.name.as_str().ok_or_else(refused)?;
-                if !is_canonical_origin(origin) || entry.value.kind() != JsonKind::Object {
+                if !is_canonical_origin(origin) {
+                    return Err(refuse("credentials-origin-invalid"));
+                }
+                if entry.value.kind() != JsonKind::Object {
                     return Err(refused());
                 }
             }
@@ -90,8 +91,8 @@ impl<'c> Supplied<'c> {
 /// surrogate refuses, and is never read as absent. A `baseUrl` is an absolute `http` or `https`
 /// URL with no userinfo, query or fragment, whose path the URL Standard's parser reads
 /// unchanged; it is returned serialized, with its JSON text as supplied.
-fn check_server(server: JsonRef<'_>) -> Result<Option<(String, &str)>, InvocationError> {
-    let refused = InvocationError::refused;
+fn check_server(server: JsonRef<'_>) -> Result<Option<(String, &str)>, Stop> {
+    let refused = || refuse("context-server-invalid");
     let mut names = BTreeSet::new();
     let mut base_url = None;
     for member in server.members().ok_or_else(refused)? {
@@ -105,7 +106,8 @@ fn check_server(server: JsonRef<'_>) -> Result<Option<(String, &str)>, Invocatio
             "url" if member.value.as_str().is_some() => {}
             "baseUrl" => {
                 let written = member.value.as_str().ok_or_else(refused)?;
-                let serialized = crate::server::normalized(written).ok_or_else(refused)?;
+                let serialized =
+                    crate::server::normalized(written).ok_or_else(|| refuse("base-url-invalid"))?;
                 base_url = Some((serialized, member.value.text()));
             }
             "variables" => {

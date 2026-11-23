@@ -47,7 +47,7 @@ use openbindings::{JsonKind, JsonRef, JsonValue};
 use openbindings_invocation::{
     BindingInvokerExt, BindingRequest, CancellationToken, Context, InvocationError, OutputEvent,
 };
-use openbindings_openapi::{KIND_30, KIND_31, OpenApi, Options, ResourceInput};
+use openbindings_openapi::{KIND_30, KIND_31, OpenApi, Options, PreRequest, ResourceInput};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -157,6 +157,8 @@ struct Sent {
 struct Host {
     replies: RefCell<VecDeque<Reply>>,
     sent: RefCell<Vec<Sent>>,
+    /// Requests that reached the transport, whether or not the host sent them.
+    entered: Cell<usize>,
     closed: Cell<bool>,
     /// Targets the host's destination policy refuses before any I/O.
     denied: Vec<String>,
@@ -172,6 +174,7 @@ fn transport(
     move |request, cancellation| {
         let host = host.clone();
         Box::pin(async move {
+            host.entered.set(host.entered.get() + 1);
             if host.denied.iter().any(|url| url == request.target()) {
                 return Outcome::not_dispatched(
                     Diagnostic::new(Code::TransportFailure),
@@ -462,6 +465,8 @@ async fn invoke_with(vector: JsonRef<'_>, answer: Option<&JsonValue>) -> Result<
         .filter_map(|event| string(event, "valueJson"))
         .map(|text| JsonValue::parse(text).unwrap())
         .collect();
+    let first = inputs.first().cloned();
+    let predicted = (inputs.len() <= 1).then(|| provider.pre_request(&request, first.as_ref()));
     let call = provider
         .invoke(request, CancellationToken::new())
         .map_err(|_| "the request is not admitted".to_owned())?;
@@ -488,6 +493,30 @@ async fn invoke_with(vector: JsonRef<'_>, answer: Option<&JsonValue>) -> Result<
         (values, Err(InvocationError::transport_closed()))
     };
     let (values, terminal) = tokio::join!(sending, receiving).1;
+    // What the pre-request steps predicted, without sending, agrees with the call: it reached
+    // the transport exactly when they were ready, and otherwise ended as they said.
+    if let Some(predicted) = predicted {
+        let entered = host.entered.get() > 0;
+        let agrees = match (&predicted, &terminal) {
+            (Ok(PreRequest::Ready), _) => entered,
+            (Ok(PreRequest::Refused(_)), Err(error)) => !entered && error.code() == "ERR_REFUSED",
+            (Ok(PreRequest::Challenge(challenge)), Err(error)) => {
+                !entered
+                    && error.context_required().is_some_and(|c| {
+                        c.value().value().text() == challenge.value().value().text()
+                    })
+            }
+            (Err(predicted), Err(error)) => !entered && predicted.code() == error.code(),
+            _ => false,
+        };
+        if !agrees {
+            return Err(format!(
+                "pre_request predicted {predicted:?}, where the call {} the transport and ended {:?}",
+                if entered { "entered" } else { "did not enter" },
+                terminal.as_ref().map_err(|e| e.code().to_owned())
+            ));
+        }
+    }
     let sent = host.sent.borrow().clone();
     Ok(Run {
         sent,

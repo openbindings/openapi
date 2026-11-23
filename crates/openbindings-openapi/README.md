@@ -72,9 +72,16 @@ keeps nothing between attempts. Preflight makes no prediction (`Ok(None)`), so t
 call's challenge is the one to answer.
 
 **Refusals.** A call refused before any request ends with `ERR_REFUSED` and no data, the
-portable record (K5); this implementation does not yet give the host a reason for it. A
-source check (`SourceCheckerExt`) reports why a source is refused, and a pull why each
-target is not offered, with `openbindings.openapi.*` codes.
+portable record (K5). The reason stays outside that record: `OpenApi::pre_request(&request,
+input)` runs every step a call takes before its first request, in the call's order, sends
+nothing and enters no transport, and returns `PreRequest::Ready`, `PreRequest::Refused(code)`
+with a static reason such as `parameter-required-absent`, `body-unsendable`,
+`credentials-origin-invalid`, `credential-unsendable` or a source check code such as
+`source-limit`, or `PreRequest::Challenge` with the challenge the call would complete with.
+A host that gets `ERR_REFUSED` asks it with the same request and input value for a message
+to show. Only the call shows a second input value or a transport's own refusal. A source
+check (`SourceCheckerExt`) reports why a source is refused, and a pull why each target is
+not offered, with `openbindings.openapi.*` codes.
 
 **Limits.** The defaults a host should review, all set through `Options`:
 

@@ -8,6 +8,7 @@ use crate::{
     redirect, request, response,
     sealed::Slot,
     security, server,
+    stop::{Stop, refused as refuse},
 };
 use dynamic_openapi_client::{
     Cancellation, Header, Outcome,
@@ -314,7 +315,7 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                     &this.cancellation,
                 ) {
                     Ok(prepared) => prepared,
-                    Err(e) => break Poll::Ready(Err(e)),
+                    Err(stop) => break Poll::Ready(Err(stop.into())),
                 };
                 if this.work.is_cancelled() {
                     break Poll::Ready(Err(InvocationError::cancelled()));
@@ -400,7 +401,7 @@ impl<T: Transport> BindingInvoker for OpenApi<T> {
         let (input, output) = io.split();
         InvocationFuture {
             provider: self,
-            refusal: admit(&request).err(),
+            refusal: admit(&request).err().map(InvocationError::from),
             request,
             input: Some(input),
             value: None,
@@ -434,6 +435,55 @@ impl<T: Slot> InvocationSupport for OpenApi<T> {
         T::INVOKES && Kind::from_label(kind).is_some()
     }
 }
+/// What a call of a binding would do before its first request, decided by
+/// [`OpenApi::pre_request`] without sending anything.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum PreRequest {
+    /// Every step before the first request passes: a call would send its request to the
+    /// host's transport.
+    Ready,
+    /// A call would be refused before any request. Its portable record is `ERR_REFUSED`
+    /// with no data; this is this implementation's static reason, such as
+    /// `parameter-required-absent` or `credentials-origin-invalid`, which that record never
+    /// carries. A source the adapter cannot prepare gives its source check code, such as
+    /// `source-limit`.
+    Refused(&'static str),
+    /// A call would complete with this context challenge (`CONTEXT_REQUIRED`).
+    Challenge(ContextChallenge),
+}
+
+impl<T> OpenApi<T> {
+    /// What a call of `request`'s binding would do before its first request, with `input`
+    /// as the call's one input value (`None` for input that closes without one): every step
+    /// the call takes before entering the transport, in the call's order, sending nothing
+    /// and entering no transport. A host that receives `ERR_REFUSED` from a call can ask
+    /// this for the reason to show, outside the portable record.
+    ///
+    /// A call that would end otherwise before any request, such as one naming an absent
+    /// binding, gives that portable error. A call also ends before any request when its
+    /// input sends a second value or its transport refuses the request, as a host's
+    /// destination policy may; those only the call itself shows.
+    pub fn pre_request(
+        &self,
+        request: &BindingRequest,
+        input: Option<&JsonValue>,
+    ) -> Result<PreRequest, InvocationError> {
+        let control = CancellationToken::new();
+        let decided = admit(request).and_then(|()| {
+            prepare_request(self, request, input, &control, &Cancellation::default())
+        });
+        match decided {
+            Ok(_) => Ok(PreRequest::Ready),
+            Err(Stop::Refused(reason)) => Ok(PreRequest::Refused(reason)),
+            Err(Stop::Ended(error)) => match error.context_required() {
+                Some(challenge) => Ok(PreRequest::Challenge(challenge)),
+                None => Err(error),
+            },
+        }
+    }
+}
+
 const SERVER: &str = "Choose the operation server to send the request to.";
 const BASE: &str = "The operation's server URL is relative and has no base an HTTP request can be sent from; supply a base URL of your own.";
 const LIVE_BASE: &str = "The operation's server comes from a referenced resource on another origin, which also gives its origin; supply a base URL of your own to send the request there.";
@@ -442,18 +492,20 @@ const LIVE: &str = "The operation's server comes from a referenced resource on a
 /// What can be refused before any input is read or the source is prepared: an unknown
 /// kind, retired labels included, and binding data that is not valid under the kind or
 /// carries an expression, which needs an evaluator this implementation does not have.
-fn admit(request: &BindingRequest) -> Result<(), InvocationError> {
+fn admit(request: &BindingRequest) -> Result<(), Stop> {
     let binding = request
         .interface
         .binding(&request.binding)
         .ok_or_else(InvocationError::binding_not_found)?;
     if Kind::from_label(binding.source().kind()).is_none() {
-        return Err(InvocationError::refused());
+        return Err(refuse("unsupported-kind"));
     }
-    let data = binding.data().ok_or_else(InvocationError::refused)?;
+    let data = binding
+        .data()
+        .ok_or_else(|| refuse("binding-data-invalid"))?;
     BindingData::read(data.view())
         .map(|_| ())
-        .map_err(|_: Unacted| InvocationError::refused())
+        .map_err(|unacted: Unacted| refuse(unacted.reason()))
 }
 
 /// Elect an effective server from the caller's `server`, or the challenge or refusal the
@@ -464,7 +516,7 @@ fn elect(
     profile: &analysis::Profile,
     supplied: &Supplied<'_>,
     options: &crate::Options,
-) -> Result<(String, Destination, Option<String>), InvocationError> {
+) -> Result<(String, Destination, Option<String>), Stop> {
     let (server, choice) = match server::choose(&profile.servers, supplied.server)? {
         server::Chosen::Server(server, choice) => (server, choice),
         server::Chosen::Ask(urls, kept) => {
@@ -533,35 +585,42 @@ fn prepare_request<T>(
     value: Option<&JsonValue>,
     control: &CancellationToken,
     cancellation: &Cancellation,
-) -> Result<(PreparedRequest, Plan), InvocationError> {
-    let refused = InvocationError::refused;
+) -> Result<(PreparedRequest, Plan), Stop> {
     let options = &provider.options;
     let binding = request
         .interface
         .binding(&request.binding)
         .ok_or_else(InvocationError::binding_not_found)?;
-    let data = binding.data().ok_or_else(refused)?;
-    let data = BindingData::read(data.view()).map_err(|_| refused())?;
+    let data = binding
+        .data()
+        .ok_or_else(|| refuse("binding-data-invalid"))?;
+    let data = BindingData::read(data.view()).map_err(|unacted| refuse(unacted.reason()))?;
     let source = binding.source();
+    // A source that cannot be prepared refuses with the source's own code, as a check
+    // reports it.
     let p = provider
         .prepare(source.kind(), source.data().as_ref(), control)
-        .map_err(|_| {
+        .map_err(|error| {
             if control.is_cancelled() {
-                InvocationError::cancelled()
+                Stop::from(InvocationError::cancelled())
             } else {
-                refused()
+                refuse(error.code())
             }
         })?;
-    let (unit_index, unit) = p.unit(data.path, data.method).ok_or_else(refused)?;
-    let profile = unit.profile.as_ref().map_err(|_| refused())?;
+    let (unit_index, unit) = p
+        .unit(data.path, data.method)
+        .ok_or_else(|| refuse("target-absent"))?;
+    let profile = unit.profile.as_ref().map_err(|code| refuse(code))?;
     // A member map naming an undeclared parameter, or `media` matching no declared key,
     // makes the binding unusable.
-    if data.input.is_some_and(|map| !request::usable(map, profile))
-        || data
-            .media
-            .is_some_and(|media| !profile.body.as_ref().is_some_and(|b| b.matches(media)))
+    if data.input.is_some_and(|map| !request::usable(map, profile)) {
+        return Err(refuse("member-map-unusable"));
+    }
+    if data
+        .media
+        .is_some_and(|media| !profile.body.as_ref().is_some_and(|b| b.matches(media)))
     {
-        return Err(refused());
+        return Err(refuse("media-unmatched"));
     }
     // The native request, and every check that needs no context, come before any
     // challenge: a request that can be refused is refused, never challenged first.
@@ -580,7 +639,7 @@ fn prepare_request<T>(
         && request::expanded_path(data.path, &native, profile, &options.limits)?
             .is_some_and(|path| p.concrete.contains(&path))
     {
-        return Err(refused());
+        return Err(refuse("path-concrete-collision"));
     }
     // The body becomes content under the media type chosen, by the content table's first
     // row that matches.
@@ -588,18 +647,24 @@ fn prepare_request<T>(
         .body
         .as_ref()
         .map(|body| {
-            let media = profile.body.as_ref().ok_or_else(refused)?;
-            let (sent, form) = media.elect(data.media).ok_or_else(refused)?;
+            let media = profile
+                .body
+                .as_ref()
+                .ok_or_else(|| refuse("body-undeclared"))?;
+            let (sent, form) = media
+                .elect(data.media)
+                .ok_or_else(|| refuse("request-media-unchosen"))?;
+            let unsendable = || refuse("body-unsendable");
             let content = crate::content::content(sent, body.view(), form, &options.limits)
-                .ok_or_else(refused)?;
+                .ok_or_else(unsendable)?;
             let content = match content {
                 Content::Json => Sent::Json(
-                    Value::parse(body.text(), options.limits.clone()).map_err(|_| refused())?,
+                    Value::parse(body.text(), options.limits.clone()).map_err(|_| unsendable())?,
                 ),
                 Content::Octets(octets) => Sent::Octets(octets),
                 Content::Multipart(fields) => Sent::Multipart(fields),
             };
-            Ok::<_, InvocationError>((sent, content))
+            Ok::<_, Stop>((sent, content))
         })
         .transpose()?;
     // The context is admitted whole and checked before any member is used.
@@ -611,7 +676,7 @@ fn prepare_request<T>(
         // A base URL of the caller's own replaces the effective servers and names the
         // destination itself.
         Some((base, written)) => {
-            let destination = Destination::of(base).ok_or_else(refused)?;
+            let destination = Destination::of(base).ok_or_else(|| refuse("base-url-invalid"))?;
             let applied = format!("{{\"baseUrl\":{written}}}");
             (base.clone(), destination, Some(applied))
         }
@@ -651,7 +716,7 @@ fn prepare_request<T>(
                         parts.push(Vec::new());
                         styled.push(Some(
                             Value::parse(text.as_bytes(), options.limits.clone())
-                                .map_err(|_| refused())?,
+                                .map_err(|_| refuse("body-unsendable"))?,
                         ));
                     }
                 }
@@ -686,12 +751,14 @@ fn prepare_request<T>(
         control,
         input,
     )?;
+    // The client refuses a request it cannot build within its limits or from what it was
+    // given.
     let prepared = dynamic_openapi_client::advanced::prepare(input)
         .0
-        .map_err(|_| refused())?;
+        .map_err(|_| refuse("request-unbuildable"))?;
     // The checks made before context was read, on what the client built.
     if templated && concrete_target(prepared.target(), &base, &p.concrete) {
-        return Err(refused());
+        return Err(refuse("path-concrete-collision"));
     }
     // A header parameter is one field line whose value is visible US-ASCII, space and tab,
     // not beginning or ending with space or tab.
@@ -700,13 +767,13 @@ fn prepare_request<T>(
         .iter()
         .any(|h| profile.declares("header", h.name()) && !request::ascii_field_value(h.value()))
     {
-        return Err(refused());
+        return Err(refuse("parameter-value-unsendable"));
     }
     // The target URL is the URL Standard's serialization of the URL built, so every host
     // sends the same target. The server URL is already serialized, so a target the parser
     // would still change has a path or query it would change, which cannot be sent.
     if url::Url::parse(prepared.target()).map_or(true, |url| url.as_str() != prepared.target()) {
-        return Err(refused());
+        return Err(refuse("target-unserialized"));
     }
     let reauthentication =
         security::reauthenticates(profile, &destination).then(|| Reauthentication {
