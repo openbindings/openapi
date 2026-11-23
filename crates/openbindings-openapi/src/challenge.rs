@@ -128,14 +128,16 @@ impl<'u> Challenge<'u> {
 /// servers.
 const BASE_URL: &str = "{\"title\":\"A base URL of the caller's own\",\"type\":\"object\",\"properties\":{\"baseUrl\":{\"type\":\"string\",\"format\":\"uri\",\"description\":\"An absolute http or https URL with no userinfo, query or fragment; it replaces the operation's servers.\"}},\"required\":[\"baseUrl\"]}";
 
-/// A challenge asking for `server.url`, one of `urls`, with the `variables` already
-/// supplied, as JSON text, required again unchanged, or else the variables `named`, each a
-/// string, required; or for a base URL of the caller's own instead. The two are titled
-/// `oneOf` branches, and a `server` holding both satisfies neither alone.
+/// A challenge asking for `server.url`, one of `urls`, with the variables already chosen,
+/// `kept` (each name and value as JSON text), required again unchanged and the variables
+/// `named`, each a string, required beside them; or for a base URL of the caller's own
+/// instead. With nothing named, the kept variables are the whole `variables` value. The two
+/// are titled `oneOf` branches, and a `server` holding both satisfies neither alone, so an
+/// answer keeps every choice already made (OA31-131).
 pub(crate) fn server(
     message: &str,
     urls: &[&str],
-    variables: Option<&str>,
+    kept: &[(&str, &str)],
     named: &[&str],
     limit: usize,
 ) -> InvocationError {
@@ -146,22 +148,49 @@ pub(crate) fn server(
         w.raw(",\"schema\":{\"type\":\"object\",\"properties\":{\"server\":{\"oneOf\":[{\"title\":\"A declared server\",\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"enum\":")?;
         w.list(urls.iter().copied())?;
         w.raw("}")?;
-        if let Some(variables) = variables {
-            w.raw(",\"variables\":{\"const\":")?;
-            w.raw(variables)?;
-            w.raw("}},\"required\":[\"url\",\"variables\"]}")?;
+        if named.is_empty() && !kept.is_empty() {
+            w.raw(",\"variables\":{\"const\":{")?;
+            for (i, (name, value)) in kept.iter().enumerate() {
+                if i > 0 {
+                    w.raw(",")?;
+                }
+                w.raw(name)?;
+                w.raw(":")?;
+                w.raw(value)?;
+            }
+            w.raw("}}},\"required\":[\"url\",\"variables\"]}")?;
         } else if !named.is_empty() {
             w.raw(",\"variables\":{\"type\":\"object\",\"properties\":{")?;
-            for (i, name) in named.iter().enumerate() {
+            for (i, (name, value)) in kept.iter().enumerate() {
                 if i > 0 {
+                    w.raw(",")?;
+                }
+                w.raw(name)?;
+                w.raw(":{\"const\":")?;
+                w.raw(value)?;
+                w.raw("}")?;
+            }
+            for (i, name) in named.iter().enumerate() {
+                if i > 0 || !kept.is_empty() {
                     w.raw(",")?;
                 }
                 w.string(name)?;
                 w.raw(":{\"type\":\"string\"}")?;
             }
-            w.raw("},\"required\":")?;
-            w.list(named.iter().copied())?;
-            w.raw("}},\"required\":[\"url\",\"variables\"]}")?;
+            w.raw("},\"required\":[")?;
+            for (i, (name, _)) in kept.iter().enumerate() {
+                if i > 0 {
+                    w.raw(",")?;
+                }
+                w.raw(name)?;
+            }
+            for (i, name) in named.iter().enumerate() {
+                if i > 0 || !kept.is_empty() {
+                    w.raw(",")?;
+                }
+                w.string(name)?;
+            }
+            w.raw("]}},\"required\":[\"url\",\"variables\"]}")?;
         } else {
             w.raw("},\"required\":[\"url\"]}")?;
         }
@@ -353,17 +382,14 @@ mod tests {
     fn server_challenges_are_bounded_and_carry_supplied_variables() {
         let urls = ["https://one.test", "https://two.test"];
         assert_eq!(
-            server("Choose.", &urls, None, &[], 4096).code(),
+            server("Choose.", &urls, &[], &[], 4096).code(),
             "CONTEXT_REQUIRED"
         );
-        assert_eq!(
-            server("Choose.", &urls, None, &[], 64).code(),
-            "ERR_REFUSED"
-        );
+        assert_eq!(server("Choose.", &urls, &[], &[], 64).code(), "ERR_REFUSED");
         let with = schema(server(
             "Choose.",
             &urls,
-            Some(r#"{"region":"eu"}"#),
+            &[(r#""region""#, r#""eu""#)],
             &[],
             4096,
         ));

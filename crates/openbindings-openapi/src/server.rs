@@ -9,7 +9,10 @@
 //! the declarations: each distinct list is analyzed once per prepared source and shared by
 //! every operation whose effective list it is, charged to `result_bytes` as it is built,
 //! and cancellable between declarations. No expanded template is longer than the client's
-//! request-target budget (`Limits::target_bytes`), which the client also refuses.
+//! request-target budget (`Limits::target_bytes`), which the client also refuses. Later
+//! declarations of a URL that elect as the first does collapse into it, and a call builds
+//! the expansions of the rest within one `target_bytes` budget, so its work does not grow
+//! with how often the document repeats a URL.
 use crate::{Error, ErrorKind, check, context::Destination};
 use dynamic_openapi_client::{Cancellation, Document, Operation, exact::Value, uri};
 use openbindings::{JsonRef, JsonValue, WorkControl};
@@ -40,14 +43,17 @@ pub(crate) struct Server {
     /// Whether the declaration is in a resource obtained by reference, not the entry
     /// document. Such a server is live input: see [`Server::admits_live`].
     live: bool,
-    /// The variables of later declarations of the same URL that declare them differently.
-    /// The URL elects one server only when the supplied variables make every declaration
-    /// expand to the same URL: see [`Server::undecided`].
+    /// The variables of later declarations of the same URL that elect differently: they
+    /// declare other variables, allow other values, or give a variable the URL uses another
+    /// default. Declarations that elect alike were collapsed into the first when the list
+    /// was analyzed. The URL elects one server only when every declaration allows the
+    /// supplied values and they make every declaration expand to the same URL: see
+    /// [`Server::admits`] and [`Server::undecided`].
     duplicates: Vec<BTreeMap<String, Variable>>,
 }
 struct Variable {
     default: String,
-    allowed: Option<Vec<String>>,
+    allowed: Option<BTreeSet<String>>,
     /// Whether the URL template substitutes it; a declared but unused variable changes nothing.
     used: bool,
 }
@@ -111,33 +117,53 @@ impl Server {
     /// with different variables and the supplied values leave the declarations expanding to
     /// different URLs: then no server is elected, and these are asked for. Empty when the
     /// URL elects one server.
-    pub fn undecided(&self, choice: &Choice<'_>, target_bytes: usize) -> Vec<&str> {
+    ///
+    /// Every expansion this builds, the first declaration's and each later one's, is charged
+    /// against one budget of `target_bytes` for the whole call: past it the call refuses,
+    /// however many declarations the URL has.
+    pub fn undecided(
+        &self,
+        choice: &Choice<'_>,
+        target_bytes: usize,
+    ) -> Result<Vec<&str>, InvocationError> {
         if self.duplicates.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let supplied = |name: &str| {
-            choice
-                .variables
-                .and_then(|v| v.get(name))
-                .and_then(JsonRef::as_str)
+        let pieces = pieces(&self.url).ok_or_else(InvocationError::refused)?;
+        let mut remaining = target_bytes;
+        let mut expand = |declared: &BTreeMap<String, Variable>| {
+            let value = |name: &str| {
+                choice
+                    .supplied(name)
+                    .or_else(|| declared.get(name).map(|v| v.default.as_str()))
+            };
+            match join(&pieces, value, remaining) {
+                Ok(url) => {
+                    remaining -= url.len();
+                    Ok(Some(url))
+                }
+                Err(Unjoined::Unusable) => Ok(None),
+                Err(Unjoined::TooLong) => Err(InvocationError::refused()),
+            }
         };
-        let expand = |declared: &BTreeMap<String, Variable>| {
-            substitute(
-                &self.url,
-                |name| supplied(name).or_else(|| declared.get(name).map(|v| v.default.as_str())),
-                target_bytes,
-            )
-        };
-        let first = expand(&self.variables);
-        if first.is_some() && self.duplicates.iter().all(|d| expand(d) == first) {
-            return Vec::new();
+        let first = expand(&self.variables)?;
+        let mut alike = first.is_some();
+        for declared in &self.duplicates {
+            if !alike {
+                break;
+            }
+            alike = expand(declared)? == first;
+        }
+        if alike {
+            return Ok(Vec::new());
         }
         // The variables the URL uses that the choice does not supply.
-        self.variables
+        Ok(self
+            .variables
             .iter()
-            .filter(|(name, v)| v.used && supplied(name).is_none())
+            .filter(|(name, v)| v.used && choice.supplied(name).is_none())
             .map(|(name, _)| name.as_str())
-            .collect()
+            .collect())
     }
     /// Whether the live-input rule lets the first request go to `destination`. A server
     /// declared in a resource obtained by reference is live input, as a retrieved document
@@ -187,8 +213,9 @@ impl Server {
                 .collect(),
         )
     }
-    /// Whether a choice's `variables` could apply to this server: it declares each of them
-    /// with a value its `enum` allows.
+    /// Whether a choice's `variables` could apply to this server: every declaration of its
+    /// URL declares each of them with a value its `enum` allows (OA31-089), so a value one
+    /// declaration excludes is refused whichever declaration comes first.
     fn admits(&self, variables: Option<JsonRef<'_>>) -> bool {
         variables
             .into_iter()
@@ -198,12 +225,16 @@ impl Server {
                 else {
                     return false;
                 };
-                self.variable(name).is_some_and(|declared| {
-                    declared
-                        .allowed
-                        .as_ref()
-                        .is_none_or(|allowed| allowed.iter().any(|a| a == value))
-                })
+                std::iter::once(&self.variables)
+                    .chain(&self.duplicates)
+                    .all(|declared| {
+                        declared.get(name).is_some_and(|declared| {
+                            declared
+                                .allowed
+                                .as_ref()
+                                .is_none_or(|allowed| allowed.contains(value))
+                        })
+                    })
             })
     }
 }
@@ -417,13 +448,18 @@ impl Lists {
                 self.target_bytes,
                 control,
             )?;
-            // A later declaration whose variables cannot be read leaves the URL unusable.
+            // A later declaration whose variables cannot be read leaves the URL unusable; one
+            // that elects as the first does is the same server, so the common case compares
+            // nothing on a call.
             match duplicates
                 .remove(&index)
                 .map(|d| d.into_iter().collect::<Option<Vec<_>>>())
             {
                 None => {}
-                Some(Some(differing)) => server.duplicates = differing,
+                Some(Some(mut differing)) => {
+                    differing.retain(|later| !equivalent(&server.variables, later));
+                    server.duplicates = differing;
+                }
                 Some(None) => server.usable = false,
             }
             server.live = live;
@@ -439,6 +475,15 @@ impl Lists {
             Err("server-profile-unimplemented")
         })
     }
+}
+/// Whether a later declaration of a URL elects exactly as the first does: it declares the
+/// same variables, each allowing the same values, and gives each variable the URL uses the
+/// same default. `first` carries which variables the URL uses.
+fn equivalent(first: &BTreeMap<String, Variable>, later: &BTreeMap<String, Variable>) -> bool {
+    first.len() == later.len()
+        && first.iter().zip(later).all(|((name, a), (other, b))| {
+            name == other && a.allowed == b.allowed && (!a.used || a.default == b.default)
+        })
 }
 /// One Server Object of an effective list: its URL as written and its `variables`.
 struct Declaration {
@@ -619,7 +664,7 @@ fn variable(declaration: &Value) -> Option<Variable> {
             let values = list
                 .elements()?
                 .map(|v| v.as_str().map(str::to_owned))
-                .collect::<Option<Vec<_>>>()?;
+                .collect::<Option<BTreeSet<_>>>()?;
             if !values.contains(&default) {
                 return None;
             }
@@ -751,14 +796,18 @@ pub(crate) struct Choice<'a> {
     url: Option<&'a str>,
     variables: Option<JsonRef<'a>>,
 }
-impl Choice<'_> {
-    /// The fields of this choice that decided the destination, as JSON text: the `url`
-    /// that named the server, and the variables its URL substitutes. A supplied value for a
-    /// variable the URL does not use changes nothing and is left out, so a later challenge
-    /// never repeats it.
-    pub fn applied(&self, server: &Server) -> Option<String> {
-        let variables: Vec<_> = self
-            .variables
+impl<'a> Choice<'a> {
+    /// The value supplied for the variable `name`, if any.
+    pub fn supplied(&self, name: &str) -> Option<&'a str> {
+        self.variables
+            .and_then(|v| v.get(name))
+            .and_then(JsonRef::as_str)
+    }
+    /// The supplied variables the server's URL substitutes, each name and value as JSON text,
+    /// which a challenge requires again unchanged. A supplied value for a variable the URL
+    /// does not use changes nothing and is left out, so a challenge never repeats it.
+    pub fn kept(&self, server: &Server) -> Vec<(&'a str, &'a str)> {
+        self.variables
             .into_iter()
             .flat_map(|v| v.members().into_iter().flatten())
             .filter(|m| {
@@ -767,7 +816,13 @@ impl Choice<'_> {
                     .and_then(|name| server.variable(name))
                     .is_some_and(|v| v.used)
             })
-            .collect();
+            .map(|m| (m.name.text(), m.value.text()))
+            .collect()
+    }
+    /// The fields of this choice that decided the destination, as JSON text: the `url`
+    /// that named the server, and the variables its URL substitutes.
+    pub fn applied(&self, server: &Server) -> Option<String> {
+        let variables = self.kept(server);
         if self.url.is_none() && variables.is_empty() {
             return None;
         }
@@ -781,11 +836,7 @@ impl Choice<'_> {
                 text.push(',');
             }
             text.push_str("\"variables\":");
-            text.push_str(&object(
-                variables
-                    .into_iter()
-                    .map(|m| (m.name.text(), m.value.text())),
-            ));
+            text.push_str(&object(variables.into_iter()));
         }
         text.push('}');
         Some(text)
@@ -811,9 +862,9 @@ pub(crate) enum Chosen<'s, 'c> {
     Server(&'s Server, Choice<'c>),
     /// Several servers are effective and `server.url` names none, or it names no effective
     /// server: the caller chooses among these declared URLs, each of which admits the
-    /// variables already supplied, which are asked for again (as JSON text) when some
-    /// offered URL substitutes them, or supplies a base URL of its own.
-    Ask(Vec<&'s str>, Option<String>),
+    /// variables already supplied, which are asked for again (each name and value as JSON
+    /// text) when some offered URL substitutes them, or supplies a base URL of its own.
+    Ask(Vec<&'s str>, Vec<(&'c str, &'c str)>),
     /// The server elected, or the only kind offered, needs a base URL of the caller's own.
     BaseUrl,
 }
@@ -858,8 +909,10 @@ pub(crate) fn choose<'s, 'c>(
                     })
                 })
                 .collect();
-            let kept = (!kept.is_empty())
-                .then(|| object(kept.into_iter().map(|m| (m.name.text(), m.value.text()))));
+            let kept = kept
+                .into_iter()
+                .map(|m| (m.name.text(), m.value.text()))
+                .collect();
             let urls = offered
                 .iter()
                 .map(|s| s.url.as_str())
@@ -1077,6 +1130,62 @@ mod tests {
         let error = prepare(&document, &halfway).err().unwrap();
         assert_eq!(error.kind(), ErrorKind::Cancelled);
         assert_eq!(halfway.asked.load(Ordering::Relaxed), asked / 2);
+    }
+
+    #[test]
+    fn declarations_that_elect_alike_collapse_and_a_call_builds_within_its_budget() {
+        // 200 declarations of one URL, differing only in a description, are one server.
+        let declare = |default: &dyn Fn(usize) -> String| -> Vec<Json> {
+            (0..200)
+                .map(|i| {
+                    json!({"url": "https://h.example.test/{v}", "variables": {
+                        "v": {"default": default(i), "description": format!("{i}")},
+                        "unused": {"default": format!("{i}")}
+                    }})
+                })
+                .collect()
+        };
+        let document = |servers: Vec<Json>| {
+            json!({
+                "openapi": "3.1.2",
+                "info": {"title": "Duplicates", "version": "1"},
+                "servers": servers,
+                "paths": {"/x": get()}
+            })
+        };
+        let alike = prepare(&document(declare(&|_| "d".into())), &Asked::default()).unwrap();
+        let shared = servers(&alike, "/x", "get");
+        assert_eq!(shared.len(), 1);
+        assert!(shared[0].duplicates.is_empty());
+        // Different defaults for the variable the URL uses keep every declaration.
+        let differing =
+            prepare(&document(declare(&|i| format!("d{i}"))), &Asked::default()).unwrap();
+        let shared = servers(&differing, "/x", "get");
+        assert_eq!(shared[0].duplicates.len(), 199);
+        // A supplied value makes all 200 expansions `https://h.example.test/x`, 24 bytes
+        // each, all built within one budget for the call.
+        let point = JsonValue::parse(r#"{"variables":{"v":"x"}}"#).unwrap();
+        let choice = Choice {
+            url: None,
+            variables: point.view().get("variables"),
+        };
+        assert_eq!(
+            shared[0].undecided(&choice, 200 * 24).unwrap(),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            shared[0]
+                .undecided(&choice, 200 * 24 - 1)
+                .unwrap_err()
+                .code(),
+            "ERR_REFUSED"
+        );
+        // Without it the first two differ, and only they are built.
+        let none = Choice {
+            url: None,
+            variables: None,
+        };
+        assert_eq!(shared[0].undecided(&none, 2 * 25).unwrap(), ["v"]);
     }
 
     #[test]

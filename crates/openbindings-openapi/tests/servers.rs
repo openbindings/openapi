@@ -1025,3 +1025,160 @@ async fn a_server_from_a_referenced_resource_is_live_input() {
         );
     }
 }
+
+/// The `server` a caller answering a server challenge strictly supplies: the first URL it
+/// offers, and its variables exactly as the schema has them, each `const` kept and each
+/// other required variable given by `choose`.
+fn strict_answer(challenge: &Value, choose: impl Fn(&str) -> &'static str) -> Value {
+    let branch = &challenge["schema"]["properties"]["server"]["oneOf"][0];
+    let url = branch["properties"]["url"]["enum"][0].clone();
+    let declared = &branch["properties"]["variables"];
+    let variables = match declared.get("const") {
+        Some(kept) => kept.clone(),
+        None => {
+            let mut variables = serde_json_compat::Map::new();
+            for name in declared["required"].as_array().into_iter().flatten() {
+                let name = name.as_str().unwrap();
+                let value = declared["properties"][name]
+                    .get("const")
+                    .cloned()
+                    .unwrap_or_else(|| json!(choose(name)));
+                variables.insert(name.to_owned(), value);
+            }
+            Value::Object(variables)
+        }
+    };
+    let mut server = json!({"url": url});
+    if variables.as_object().is_some_and(|v| !v.is_empty()) {
+        server["variables"] = variables;
+    }
+    served(server)
+}
+
+#[tokio::test]
+async fn a_server_challenge_keeps_the_variables_already_chosen() {
+    // OA31-131: a context that proceeds keeps the choices already made. One URL declared
+    // twice with differing defaults asks for the variable still undecided and requires the
+    // supplied one again, so a strict answer goes where the caller chose.
+    for (kind, version) in KINDS {
+        let template = "https://{region}.example.test/{stage}";
+        let declaration = |stage: &str| json!({"url": template, "variables": {"region": {"default": "prod"}, "stage": {"default": stage}}});
+        let src = source(
+            kind,
+            &ping(version, Some(json!([declaration("v1"), declaration("v2")]))),
+            None,
+        );
+        let chosen = served(json!({"url": template, "variables": {"region": "staging"}}));
+        let error = targets(&src, "/ping", "get", Some(&chosen))
+            .await
+            .unwrap_err();
+        let challenge = challenge(&error);
+        let variables =
+            &challenge["schema"]["properties"]["server"]["oneOf"][0]["properties"]["variables"];
+        assert_eq!(
+            variables["properties"]["region"],
+            json!({"const": "staging"}),
+            "{version} {challenge}"
+        );
+        let mut required: Vec<_> = variables["required"].as_array().unwrap().clone();
+        required.sort_by_key(|n| n.as_str().unwrap().to_owned());
+        assert_eq!(required, [json!("region"), json!("stage")], "{version}");
+        let answer = strict_answer(&challenge, |_| "v1");
+        assert_eq!(
+            targets(&src, "/ping", "get", Some(&answer)).await.unwrap(),
+            "https://staging.example.test/v1/ping",
+            "{version}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_live_server_challenge_keeps_the_variables_already_chosen() {
+    use dynamic_openapi_client::{graph::ReferenceKind, inspect::Edition};
+    use openbindings_openapi::{Options, ResourceInput, ResourceLayout};
+    const PIECES: &str = "https://pieces.example.test/shared/routes.json";
+    for (kind, version) in KINDS {
+        let edition = if version.starts_with("3.0") {
+            Edition::OpenApi30
+        } else {
+            Edition::OpenApi31
+        };
+        let template = "https://{tenant}.example.test/{version}";
+        let pieces = json!({"Tenant": {
+            "servers": [{"url": template, "variables": {"tenant": {"default": "acme"}, "version": {"default": "v1"}}}],
+            "get": {"responses": empty()}
+        }});
+        let mut options = Options::default();
+        options.resources = vec![
+            ResourceInput::at(PIECES, pieces.to_string().into_bytes())
+                .unwrap()
+                .layout(ResourceLayout::new().protocol(
+                    "/Tenant",
+                    ReferenceKind::PathItem,
+                    edition,
+                )),
+        ];
+        let document = json!({
+            "openapi": version,
+            "info": {"title": "Live servers", "version": "1"},
+            "paths": {"/tenant": {"$ref": format!("{PIECES}#/Tenant")}}
+        });
+        let src = source(kind, &document, Some(LOCATION));
+        let attempt = |context: Value| {
+            let (options, src) = (options.clone(), &src);
+            async move {
+                let seen = Seen::default();
+                let provider = OpenApi::new(options)
+                    .unwrap()
+                    .with_transport(host(seen.clone()));
+                let result = call(&provider, src, "/tenant", "get", &["{}"], Some(&context)).await;
+                let seen = seen.borrow();
+                result.map(|()| seen[0].target.clone())
+            }
+        };
+        // The path variable is chosen; the origin's variable is asked for, and the path
+        // variable required again unchanged.
+        let error = attempt(served(
+            json!({"url": template, "variables": {"version": "v2"}}),
+        ))
+        .await
+        .unwrap_err();
+        let challenge = challenge(&error);
+        let variables =
+            &challenge["schema"]["properties"]["server"]["oneOf"][0]["properties"]["variables"];
+        assert_eq!(
+            variables["properties"]["version"],
+            json!({"const": "v2"}),
+            "{version} {challenge}"
+        );
+        let answer = strict_answer(&challenge, |_| "beta");
+        assert_eq!(
+            attempt(answer).await.unwrap(),
+            "https://beta.example.test/v2/tenant",
+            "{version}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_supplied_value_must_be_allowed_by_every_declaration_of_its_url() {
+    // OA31-089: a supplied value outside a declared `enum` cannot be sent. Each declaration of
+    // a duplicated URL checks it, whichever comes first.
+    for (kind, version) in KINDS {
+        let first = json!({"url": "https://{r}.example.test", "variables": {"r": {"default": "a", "enum": ["a", "stage"]}}});
+        let second = json!({"url": "https://{r}.example.test", "variables": {"r": {"default": "b", "enum": ["b"]}}});
+        for servers in [json!([first, second]), json!([second, first])] {
+            let src = source(kind, &ping(version, Some(servers.clone())), None);
+            let stage =
+                served(json!({"url": "https://{r}.example.test", "variables": {"r": "stage"}}));
+            assert_eq!(
+                targets(&src, "/ping", "get", Some(&stage))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED",
+                "{version} {servers}"
+            );
+        }
+    }
+}

@@ -466,11 +466,11 @@ fn elect(
 ) -> Result<(String, Destination, Option<String>), InvocationError> {
     let (server, choice) = match server::choose(&profile.servers, supplied.server)? {
         server::Chosen::Server(server, choice) => (server, choice),
-        server::Chosen::Ask(urls, variables) => {
+        server::Chosen::Ask(urls, kept) => {
             return Err(challenge::server(
                 SERVER,
                 &urls,
-                variables.as_deref(),
+                &kept,
                 &[],
                 options.result_bytes,
             ));
@@ -478,13 +478,14 @@ fn elect(
         server::Chosen::BaseUrl => return Err(challenge::base_url(BASE, options.result_bytes)),
     };
     // One URL declared with different variables elects a server only when the supplied
-    // variables make every declaration expand alike; otherwise they are asked for.
-    let undecided = server.undecided(&choice, options.limits.target_bytes);
+    // variables make every declaration expand alike; otherwise the missing ones are asked
+    // for, beside the ones already chosen.
+    let undecided = server.undecided(&choice, options.limits.target_bytes)?;
     if !undecided.is_empty() {
         return Err(challenge::server(
             SERVER,
             &[server.url.as_str()],
-            None,
+            &choice.kept(server),
             &undecided,
             options.result_bytes,
         ));
@@ -508,11 +509,17 @@ fn elect(
         let Some(names) = server.authority_variables() else {
             return Err(challenge::base_url(LIVE_BASE, options.result_bytes));
         };
+        // The origin's variables not yet supplied are asked for, and every variable already
+        // chosen is required again unchanged.
+        let missing: Vec<&str> = names
+            .into_iter()
+            .filter(|name| choice.supplied(name).is_none())
+            .collect();
         return Err(challenge::server(
             LIVE,
             &[server.url.as_str()],
-            None,
-            &names,
+            &choice.kept(server),
+            &missing,
             options.result_bytes,
         ));
     }
