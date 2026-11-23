@@ -7,7 +7,7 @@ mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
 use openbindings::JsonValue;
-use openbindings_invocation::BindingRequest;
+use openbindings_invocation::{BindingInvokerExt, BindingRequest, CancellationToken};
 use openbindings_openapi::{KIND_31, OpenApi, Options, PreRequest};
 use serde_json_compat::{Value, json};
 use wire::{Seen, host};
@@ -209,5 +209,99 @@ fn a_ready_call_a_challenge_and_other_endings_are_told_apart() {
     assert_eq!(
         provider.pre_request(&absent, None).unwrap_err().code(),
         "ERR_BINDING_NOT_FOUND"
+    );
+}
+
+#[tokio::test]
+async fn preflight_predicts_from_the_binding_and_context_alone() {
+    // A preflight reads no input and sends nothing: it returns the server or credential
+    // challenge a call would meet, nothing when the call needs neither, and `ERR_REFUSED`
+    // when every call of the binding with this context is refused.
+    let provider = OpenApi::default().with_transport(
+        |_: dynamic_openapi_client::transport::PreparedRequest, _| async {
+            unreachable!("a preflight sends nothing") as dynamic_openapi_client::Outcome
+        },
+    );
+    let preflight = |binding: Value, context: Option<Value>| {
+        let request = request(binding, context, KIND_31);
+        let provider = &provider;
+        async move {
+            provider
+                .preflight(request, CancellationToken::new())
+                .unwrap()
+                .await
+        }
+    };
+    let items = json!({"path": "/items/{id}", "method": "get"});
+    let secured = json!({"path": "/secured", "method": "get"});
+    assert!(preflight(items.clone(), None).await.unwrap().is_none());
+    // The credential a call would ask for, whatever its input.
+    let challenge = preflight(secured.clone(), None).await.unwrap().unwrap();
+    let schema: Value =
+        serde_json_compat::from_str(challenge.value().value().get("schema").unwrap().text())
+            .unwrap();
+    assert_eq!(sdk::credential_origin(&schema).as_deref(), Some(ORIGIN));
+    let token = json!({"credentials": {ORIGIN: {"Token": "abc"}}});
+    assert!(
+        preflight(secured.clone(), Some(token))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Refusals that hold whatever the input.
+    for (binding, context) in [
+        (
+            secured.clone(),
+            Some(json!({"credentials": {format!("{ORIGIN}/"): {"Token": "abc"}}})),
+        ),
+        (
+            secured,
+            Some(json!({"credentials": {ORIGIN: {"Token": "not a token"}}})),
+        ),
+        (json!({"path": "/missing", "method": "get"}), None),
+        (
+            json!({"path": "/items/{id}", "method": "get", "faliure": ["404"]}),
+            None,
+        ),
+    ] {
+        assert_eq!(
+            preflight(binding.clone(), context.clone())
+                .await
+                .unwrap_err()
+                .code(),
+            "ERR_REFUSED",
+            "{binding} {context:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn preflight_asks_for_a_server_among_several() {
+    let mut document = document();
+    document["servers"] = json!([{"url": ORIGIN}, {"url": "https://other.example.test"}]);
+    let data = sdk::source_data(&document, None);
+    let request = sdk::request(
+        KIND_31,
+        &data,
+        &json!({"path": "/items/{id}", "method": "get"}),
+        None,
+    );
+    let challenge = OpenApi::default()
+        .with_transport(
+            |_: dynamic_openapi_client::transport::PreparedRequest, _| async {
+                unreachable!("a preflight sends nothing") as dynamic_openapi_client::Outcome
+            },
+        )
+        .preflight(request, CancellationToken::new())
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    let challenge = json!({"schema": serde_json_compat::from_str::<Value>(
+        challenge.value().value().get("schema").unwrap().text()
+    ).unwrap()});
+    assert_eq!(
+        sdk::server_choices(&challenge),
+        ["https://other.example.test", ORIGIN]
     );
 }

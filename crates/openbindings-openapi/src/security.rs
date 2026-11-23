@@ -184,6 +184,14 @@ const SELECT: &str = "Credentials for this destination satisfy several of the op
 const CHOSEN: &str = "Supply the credentials of the chosen security alternative for ";
 const REJECTED: &str = "The request was not authorized; supply the credentials of one of the operation's security alternatives for ";
 
+/// The alternative a request is sent under: its index in the client, `None` when no
+/// alternative is elected there, and each credential it supplies, released to the
+/// destination origin alone.
+pub(crate) struct Selected<'p> {
+    index: Option<usize>,
+    credentials: Vec<(&'p str, Credential)>,
+}
+
 /// Elect an alternative and supply its credentials, or the challenge or refusal the kinds
 /// give instead.
 pub(crate) fn apply(
@@ -192,6 +200,23 @@ pub(crate) fn apply(
     work: &dyn WorkControl,
     mut input: RequestBuilder,
 ) -> Result<RequestBuilder, Stop> {
+    let selected = select(selection, options, work)?;
+    if let Some(index) = selected.index {
+        input = input.security(index);
+    }
+    for (name, credential) in selected.credentials {
+        input = input.credential(name, credential);
+    }
+    Ok(input)
+}
+
+/// Elect an alternative and read its credentials, or the challenge or refusal the kinds give
+/// instead, without a request: what a call applies, and what a preflight predicts.
+pub(crate) fn select<'p>(
+    selection: Selection<'p>,
+    options: &Options,
+    work: &dyn WorkControl,
+) -> Result<Selected<'p>, Stop> {
     let Selection {
         profile,
         supplied,
@@ -260,11 +285,12 @@ pub(crate) fn apply(
         }
     };
     let (names, index) = chosen;
-    if let Some(index) = index {
-        input = input.security(*index);
-    }
+    let mut selected = Selected {
+        index: *index,
+        credentials: Vec::new(),
+    };
     let Some(index) = index.filter(|_| !names.is_empty()) else {
-        return Ok(input);
+        return Ok(selected);
     };
     let alternative = &profile.security[index].schemes;
     if !names.iter().all(|name| credential(name).is_some()) {
@@ -287,9 +313,9 @@ pub(crate) fn apply(
         let value = family
             .credential(value, origins)
             .ok_or_else(|| refuse("credential-unsendable"))?;
-        input = input.credential(name, value);
+        selected.credentials.push((name.as_str(), value));
     }
-    Ok(input)
+    Ok(selected)
 }
 
 /// Whether a final 401 to the first request asks for credentials: the target has a usable

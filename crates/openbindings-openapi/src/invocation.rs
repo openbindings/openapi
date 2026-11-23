@@ -419,14 +419,16 @@ impl<T: Transport> BindingInvoker for OpenApi<T> {
             done: false,
         }
     }
-    /// This implementation makes no prediction; the live invocation's challenge is
-    /// authoritative.
+    /// Predict from the binding and the context alone, without input: the server or
+    /// credential challenge a call would complete with, `None` when it needs neither, or
+    /// `ERR_REFUSED` when every call of the binding with this context is refused, whatever
+    /// its input. A call may still refuse its input first.
     fn handle_preflight<'a>(
         &'a self,
-        _: BindingRequest,
-        _: CancellationToken,
+        request: BindingRequest,
+        control: CancellationToken,
     ) -> Self::Preflight<'a> {
-        ready(Ok(None))
+        ready(preflight(self, &request, &control))
     }
 }
 impl<T: Slot> InvocationSupport for OpenApi<T> {
@@ -592,21 +594,30 @@ fn elect(
     Ok((base, destination, choice.applied(server)))
 }
 
-fn prepare_request<T>(
+/// The data of the binding a request names; binding data must be present.
+fn binding_data(request: &BindingRequest) -> Result<JsonValue, Stop> {
+    request
+        .interface
+        .binding(&request.binding)
+        .ok_or_else(InvocationError::binding_not_found)?
+        .data()
+        .ok_or_else(|| refuse("binding-data-invalid"))
+}
+
+/// A binding's data and the prepared source and target it names, once what a call checks of
+/// them before reading its input has passed: binding data the kinds and this implementation
+/// act on, a source the adapter can prepare, a target the source enumerates whose profile
+/// this implementation supports, and a member map and `media` the target can use.
+fn bound<'d, T>(
     provider: &OpenApi<T>,
     request: &BindingRequest,
-    value: Option<&JsonValue>,
+    data: &'d JsonValue,
     control: &CancellationToken,
-    cancellation: &Cancellation,
-) -> Result<(PreparedRequest, Plan), Stop> {
-    let options = &provider.options;
+) -> Result<(BindingData<'d>, Arc<analysis::Prepared>, usize), Stop> {
     let binding = request
         .interface
         .binding(&request.binding)
         .ok_or_else(InvocationError::binding_not_found)?;
-    let data = binding
-        .data()
-        .ok_or_else(|| refuse("binding-data-invalid"))?;
     let data = BindingData::read(data.view()).map_err(|unacted| refuse(unacted.reason()))?;
     let source = binding.source();
     // A source that cannot be prepared refuses with the source's own code, as a check
@@ -635,6 +646,86 @@ fn prepare_request<T>(
     {
         return Err(refuse("media-unmatched"));
     }
+    Ok((data, p, unit_index))
+}
+
+/// The base URL a call builds its target from, its destination and the server fields the
+/// attempt applied, as JSON text, from the checked context: a base URL of the caller's own
+/// where the host accepts one, which names the destination itself, else the effective
+/// server [`elect`] chooses.
+fn destination(
+    p: &analysis::Prepared,
+    profile: &analysis::Profile,
+    supplied: &Supplied<'_>,
+    options: &crate::Options,
+) -> Result<(String, Destination, Option<String>), Stop> {
+    match &supplied.base_url {
+        Some(_) if !options.caller_base_url => Err(refuse("caller-base-url-refused")),
+        Some((base, written)) => {
+            let destination = Destination::of(base).ok_or_else(|| refuse("base-url-invalid"))?;
+            let applied = format!("{{\"baseUrl\":{written}}}");
+            Ok((base.clone(), destination, Some(applied)))
+        }
+        None => elect(p, profile, supplied, options),
+    }
+}
+
+/// What a preflight predicts from the binding and the context alone, without input: the
+/// server or credential challenge a call would complete with, `None` when it needs neither,
+/// or the refusal every call of the binding with this context meets, whatever its input.
+fn preflight<T>(
+    provider: &OpenApi<T>,
+    request: &BindingRequest,
+    control: &CancellationToken,
+) -> Result<Option<ContextChallenge>, InvocationError> {
+    let options = &provider.options;
+    let decided = (|| {
+        admit(request)?;
+        let data = binding_data(request)?;
+        let (_, p, unit_index) = bound(provider, request, &data, control)?;
+        let profile = p.units[unit_index]
+            .profile
+            .as_ref()
+            .map_err(|code| refuse(code))?;
+        let supplied = Supplied::read(
+            request.context.as_ref().map(|c| c.value().value()),
+            options.context_bytes,
+        )?;
+        let (_, destination, applied) = destination(&p, profile, &supplied, options)?;
+        security::select(
+            security::Selection {
+                profile,
+                supplied: &supplied,
+                destination: &destination,
+                server: applied.as_deref(),
+            },
+            options,
+            control,
+        )?;
+        Ok::<_, Stop>(())
+    })();
+    match decided {
+        Ok(()) => Ok(None),
+        Err(Stop::Refused(_)) => Err(InvocationError::refused()),
+        Err(Stop::Ended(error)) => match error.context_required() {
+            Some(challenge) => Ok(Some(challenge)),
+            None => Err(error),
+        },
+    }
+}
+
+fn prepare_request<T>(
+    provider: &OpenApi<T>,
+    request: &BindingRequest,
+    value: Option<&JsonValue>,
+    control: &CancellationToken,
+    cancellation: &Cancellation,
+) -> Result<(PreparedRequest, Plan), Stop> {
+    let options = &provider.options;
+    let data = binding_data(request)?;
+    let (data, p, unit_index) = bound(provider, request, &data, control)?;
+    let unit = &p.units[unit_index];
+    let profile = unit.profile.as_ref().map_err(|code| refuse(code))?;
     // The native request, and every check that needs no context, come before any
     // challenge: a request that can be refused is refused, never challenged first.
     let native = match data.input {
@@ -685,18 +776,7 @@ fn prepare_request<T>(
         request.context.as_ref().map(|c| c.value().value()),
         options.context_bytes,
     )?;
-    let (base, destination, applied) = match &supplied.base_url {
-        // A host may refuse a base URL of the caller's own.
-        Some(_) if !options.caller_base_url => return Err(refuse("caller-base-url-refused")),
-        // A base URL of the caller's own replaces the effective servers and names the
-        // destination itself.
-        Some((base, written)) => {
-            let destination = Destination::of(base).ok_or_else(|| refuse("base-url-invalid"))?;
-            let applied = format!("{{\"baseUrl\":{written}}}");
-            (base.clone(), destination, Some(applied))
-        }
-        None => elect(&p, profile, &supplied, options)?,
-    };
+    let (base, destination, applied) = destination(&p, profile, &supplied, options)?;
     input = input.base_url(&base);
     match body {
         Some((media, Sent::Json(body))) => input = input.media(media).json_exact(&body),

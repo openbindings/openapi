@@ -123,9 +123,9 @@ async fn invoke<P: BindingInvoker>(
     Ok(values.iter().map(|v| json(v)).collect())
 }
 #[tokio::test]
-async fn preflight_makes_no_prediction_without_dispatch() {
-    // The adapter's preflight hook makes no prediction: the checked call admits the
-    // request and returns no challenge, without dispatching.
+async fn preflight_predicts_nothing_needed_without_dispatch() {
+    // An unsecured target with one server needs no context: the checked preflight admits
+    // the request and returns no challenge, without dispatching.
     let count = Rc::new(Cell::new(0));
     let provider = OpenApi::default().with_transport(transport(
         count.clone(),

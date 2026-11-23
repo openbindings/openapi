@@ -71,8 +71,11 @@ alternatives.
 **Challenges.** A `CONTEXT_REQUIRED` error's data is the context interface's
 `{message, schema}`, the schema describing the whole context object for the next attempt
 ([context](#context)). Answer it with a new invocation carrying that context; the adapter
-keeps nothing between attempts. Preflight makes no prediction (`Ok(None)`), so the live
-call's challenge is the one to answer.
+keeps nothing between attempts. A preflight (`BindingInvokerExt::preflight`) reads no
+input and sends nothing: from the binding and the context alone it returns the server or
+credential challenge a call would meet, `None` when the call needs neither, or
+`ERR_REFUSED` when every call of the binding with that context is refused. A call may
+still refuse its input before any challenge, and only the call meets a 401.
 
 **Refusals.** A call refused before any request ends with `ERR_REFUSED` and no data, the
 portable record (K5). The reason stays outside that record: `OpenApi::pre_request(&request,
@@ -130,7 +133,9 @@ application-owned execution with `OpenApi::with_transport` to invoke, or bind an
 transport over the same analysis with `OpenApi::share`. Listing and
 description claim `openbindings.binding-invoker.invokeBinding` exactly when a transport is
 bound, and `InvocationSupport::can_invoke` agrees: true for the two kinds only then.
-Preflight makes no prediction (`Ok(None)`); the live call's challenge is authoritative.
+Preflight runs admission, source preparation, context reading, server election and
+security selection without input or a request, and predicts the challenge or refusal they
+give ([challenges](#embedding)).
 
 Call the roles through the SDK's checked extensions: `KindDescriptorExt`,
 `SourceCheckerExt`, `SourcePullerExt` and `BindingInvokerExt`. For operation-name
@@ -989,8 +994,8 @@ nor a pull needs or stores secrets.
   fallback to another choice after failure.
 
 A followed redirect keeps the credential only on the request's own origin; on another
-origin it is removed, as [redirects](#redirects) describe. Preflight makes no prediction
-and does not prove authentication readiness.
+origin it is removed, as [redirects](#redirects) describe. A preflight predicts the
+credentials a call would ask for, but does not prove the server will accept them.
 
 Whenever the adapter reads the context, it first admits the **whole encoded context**
 under `Options.context_bytes` (default 64 KiB), including unrelated fields. The SDK admits
