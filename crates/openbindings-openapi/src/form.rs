@@ -836,6 +836,21 @@ fn items(value: JsonRef<'_>, kind: Kind) -> impl Iterator<Item = (JsonRef<'_>, K
         .map(move |v| (v, kind))
 }
 
+/// Whether a member that is not null sends a field or part, or must be planned to be
+/// refused: in the style branch (`styled`) every value but `[]` and `{}`, which are undefined
+/// and emit no pair ([`styled_pairs`]); in the media branch every value but an array with no
+/// item that is not null, since a null item contributes nothing ([`items`]).
+fn sends(value: JsonRef<'_>, styled: bool) -> bool {
+    match value.kind() {
+        JsonKind::Array if styled => value.elements().is_none_or(|mut e| e.next().is_some()),
+        JsonKind::Object if styled => value.members().is_none_or(|mut m| m.next().is_some()),
+        JsonKind::Array => value
+            .elements()
+            .is_none_or(|mut e| e.any(|item| item.kind() != JsonKind::Null)),
+        _ => true,
+    }
+}
+
 /// Whether a media-branch field or part can be sent under its media type when that type
 /// falls in the content table's text row: a declared `charset` other than UTF-8 or US-ASCII
 /// cannot be, and US-ASCII text holds only ASCII (OA31-074). Without a `charset`, a form
@@ -860,11 +875,12 @@ fn text_sendable(piece: &Piece) -> bool {
     }
 }
 
-/// The members of a form body in ascending order of their names' UTF-16 code units, each
-/// with how it is written, or `None` when the body cannot be sent here: a Media Type schema
-/// this implementation does not read, or reaches through `$ref`, an Encoding Object that
-/// makes the body unusable, or a member [`member`] cannot plan. Null members contribute
-/// nothing; more contributing members than the client's `form_fields` cannot be sent.
+/// The members of a form body that send a field or part ([`sends`]), in ascending order of
+/// their names' UTF-16 code units, each with how it is written, or `None` when the body
+/// cannot be sent here: a Media Type schema this implementation does not read, or reaches
+/// through `$ref`, an Encoding Object that makes the body unusable, or a member [`member`]
+/// cannot plan. More such members than the client's `form_fields`, which counts each field
+/// it takes, cannot be sent; a member that sends nothing is no field and is not planned.
 fn plan<'a>(
     body: JsonRef<'a>,
     form: Form<'_>,
@@ -872,21 +888,26 @@ fn plan<'a>(
     multipart: bool,
 ) -> Option<Vec<(&'a str, JsonRef<'a>, Plan)>> {
     let (rules, schema, properties) = readable(form, multipart)?;
-    // Nothing past `form_fields` contributing members is listed.
+    // Nothing past `form_fields` members that send something is listed.
     let mut members = Vec::new();
     for member in body.members()? {
-        if member.value.kind() != JsonKind::Null {
-            if members.len() == limits.form_fields {
-                return None;
-            }
-            members.push((member.name.as_str()?, member.value));
+        if member.value.kind() == JsonKind::Null {
+            continue;
         }
+        let name = member.name.as_str()?;
+        let encoding = form.encoding.and_then(|e| e.get(name));
+        if !sends(member.value, rules.styled(encoding.as_ref())) {
+            continue;
+        }
+        if members.len() == limits.form_fields {
+            return None;
+        }
+        members.push((name, member.value, encoding));
     }
     members.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
     let mut out = Vec::with_capacity(members.len());
-    for (name, value) in members {
+    for (name, value, encoding) in members {
         let property = properties.as_ref().and_then(|p| p.get(name));
-        let encoding = form.encoding.and_then(|e| e.get(name));
         let plan = member(
             property.as_ref(),
             encoding,
@@ -2358,6 +2379,94 @@ mod tests {
             openapi30: false,
         };
         assert!(multipart(body.view(), form, &Limits::default()).is_none());
+    }
+
+    #[test]
+    fn form_fields_counts_only_members_that_send_a_field() {
+        // The client counts against `form_fields` each field it takes, and a member that sends
+        // nothing gives it none: a null member, a media-branch array with no item that is not
+        // null, and a style-branch `[]` or `{}`, which are undefined. So the least
+        // `form_fields` under which the adapter writes a multipart body is the least under
+        // which the client prepares it, the number of members that send a part; and in
+        // form-urlencoded content, members that send a pair.
+        let properties = serde_json_compat::json!({
+            "a": {"type": "string"},
+            "b": {"type": "array", "items": {"type": "string"}},
+            "e": {"type": "array", "items": {"type": "string"}},
+            "n": {"type": "array", "items": {"type": "string"}}
+        });
+        let style = serde_json_compat::json!({"style": "form", "explode": true});
+        let encoding = serde_json_compat::json!({"s": style, "se": style, "so": style});
+        let body = serde_json_compat::json!({
+            "a": "x", "b": ["y", null], "m": {}, "s": ["1"],
+            "e": [], "n": [null, null], "z": null, "se": [], "so": {}
+        });
+        let sending = 4;
+        let media = serde_json_compat::json!({
+            "schema": {"type": "object", "properties": properties},
+            "encoding": encoding
+        });
+        let document = serde_json_compat::json!({
+            "openapi": "3.1.2",
+            "info": {"title": "Upload", "version": "1"},
+            "servers": [{"url": "https://api.example"}],
+            "paths": {"/upload": {"post": {
+                "requestBody": {"content": {"multipart/form-data": media}},
+                "responses": {"204": {"description": "empty"}}
+            }}}
+        })
+        .to_string();
+        let schema = Value::parse(media["schema"].to_string(), Limits::default()).unwrap();
+        let encoding = Value::parse(media["encoding"].to_string(), Limits::default()).unwrap();
+        let form = Form {
+            schema: Some(&schema),
+            unreadable: false,
+            dialect: false,
+            encoding: Some(&encoding),
+            openapi30: false,
+        };
+        let body = JsonValue::parse(body.to_string()).unwrap();
+        let fields = |form_fields| Limits {
+            form_fields,
+            ..Limits::default()
+        };
+        let written = multipart(body.view(), form, &Limits::default()).unwrap();
+        assert_eq!(written.len(), sending);
+        let adapter = least(16, |n| multipart(body.view(), form, &fields(n)).is_some());
+        let client = least(16, |n| prepared(&document, &written, fields(n)));
+        assert_eq!(client, Some(sending));
+        assert_eq!(adapter, client);
+        assert_eq!(
+            least(16, |n| urlencoded(body.view(), form, &fields(n)).is_some()),
+            Some(sending)
+        );
+        // A member that sends nothing is not planned, so a part schema no part could be sent
+        // under (OA31-084) refuses only a member that sends a part under it, as the client
+        // reads it only for a field it takes.
+        let coded = Value::parse(
+            r#"{"type":"object","properties":{"c":{"type":"array","items":{"contentEncoding":"base64"}}}}"#,
+            Limits::default(),
+        )
+        .unwrap();
+        let coded = Form {
+            schema: Some(&coded),
+            unreadable: false,
+            dialect: false,
+            encoding: None,
+            openapi30: false,
+        };
+        for (text, sent) in [
+            (r#"{"a":"x","c":[]}"#, true),
+            (r#"{"a":"x","c":[null]}"#, true),
+            (r#"{"a":"x","c":["AA=="]}"#, false),
+        ] {
+            let body = JsonValue::parse(text).unwrap();
+            let written = multipart(body.view(), coded, &Limits::default());
+            assert_eq!(written.is_some(), sent, "{text}");
+            if let Some(written) = written {
+                assert_eq!(written.len(), 1);
+            }
+        }
     }
 
     #[test]

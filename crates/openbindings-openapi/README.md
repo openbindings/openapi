@@ -108,7 +108,7 @@ not offered, with `openbindings.openapi.*` codes.
 | `limits.target_bytes` | 64 KiB | One request target, each path or query parameter's text, and the expansions of one server URL declared several times | the call is refused |
 | `limits.headers` | 256 | Request and retained response header lines, and separately a multipart body's part header lines: two for each media-branch part, one for each style-branch part | the call is refused or fails |
 | `limits.body_bytes` | 4 MiB | A request body, form content as it is written included, with a multipart body's boundary lines and part headers, and a delivered response body | a request is refused before any challenge; a response fails as `ERR_EXECUTION_FAILED`, as a dropped connection does |
-| `limits.form_fields`, `limits.form_parts` | 128, 1,024 | Form members that contribute, and form fields or multipart parts; at the default `limits.headers` a multipart body holds at most 128 media-branch parts, or 256 style-branch parts | the call is refused |
+| `limits.form_fields`, `limits.form_parts` | 128, 1,024 | Form members that send a field or part, as the client counts multipart fields (not a null member, an empty array, an array of nulls outside the style branch, or `{}` in it), and form fields or multipart parts; at the default `limits.headers` a multipart body holds at most 128 media-branch parts, or 256 style-branch parts | the call is refused |
 | `limits.form_metadata_bytes` | 64 KiB | Each multipart part's name, media type and a binary part's `filename`, together, and separately the fields' names with them; and each part's declared `contentType` as written, before the spaces around it are trimmed | the call is refused |
 | `limits.form_work` | 500,000 | The client's work taking, planning, scanning and writing a multipart body: about one unit for each field, part, style piece and Encoding header read, and one for each 4,096 octets of each piece in each of at least three passes; the Encoding headers it resolves also count against `limits.descriptor_work` | the call is refused |
 | `limits.boundary_attempts` | 16 | The boundaries the client tries for a multipart body, each one its parts must not hold | the call is refused |
@@ -639,8 +639,11 @@ array value whose `items` declares `contentEncoding`, whatever the property's `t
 take the URL Standard's `application/x-www-form-urlencoded` serializer: a space `+`, ASCII
 alphanumerics and `*-._` as themselves, every other octet `%HH`, and a line break in text
 `%0D%0A` (ruling R3-5). An array member is one field per item under its media type,
-whatever that is, and null contributes nothing. A member's text with no `charset` is sent
-as UTF-8, in this form and in multipart, in either branch (ruling R3-7). Text under an
+whatever that is, and null contributes nothing. A member that sends nothing (null, `[]`,
+in the media branch an array of nulls, and in the style branch `{}`) is not planned, in
+either form, so nothing about its own schema or `contentType` refuses the body, which an
+Encoding Object or a Media Type schema that makes the body unusable still does. A member's
+text with no `charset` is sent as UTF-8, in this form and in multipart, in either branch (ruling R3-7). Text under an
 explicit `charset` holds only what that charset can: US-ASCII text only ASCII, and any
 charset other than UTF-8 or US-ASCII cannot be sent. The client's own form writer spells these the same way, but it refuses a
 `contentEncoding` member and a Base64 octet member, which the kinds send, and leaves a
