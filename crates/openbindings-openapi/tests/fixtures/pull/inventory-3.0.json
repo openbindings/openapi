@@ -1,0 +1,50 @@
+{
+  "openapi": "3.0.4",
+  "info": {"title": "Inventory", "version": "2"},
+  "servers": [{"url": "https://inventory.example.test/api"}],
+  "paths": {
+    "/items/{sku}": {
+      "parameters": [
+        {"name": "sku", "in": "path", "required": true, "schema": {"type": "string"}}
+      ],
+      "patch": {
+        "operationId": "updateItem",
+        "parameters": [
+          {"name": "Api-Version", "in": "header", "required": true, "schema": {"type": "string", "enum": ["2"]}},
+          {"name": "reason", "in": "query", "schema": {"type": "string", "nullable": true}}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {"application/merge-patch+json": {"schema": {"$ref": "#/components/schemas/Item"}}}
+        },
+        "responses": {
+          "200": {"description": "Updated.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Item"}}}}
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Item": {
+        "type": "object",
+        "properties": {
+          "sku": {"type": "string", "readOnly": true},
+          "quantity": {"type": "integer", "minimum": 0, "exclusiveMinimum": true},
+          "price": {"type": "number", "maximum": 1000, "exclusiveMaximum": false},
+          "note": {"type": "string", "nullable": true},
+          "secret": {"type": "string", "writeOnly": true},
+          "supplier": {"$ref": "#/components/schemas/Supplier", "description": "ignored beside a reference"},
+          "const": {"type": "string"}
+        },
+        "required": ["sku", "quantity"],
+        "x-internal": true
+      },
+      "Supplier": {
+        "type": "object",
+        "nullable": true,
+        "properties": {"name": {"type": "string"}},
+        "if": {"properties": {"name": {"const": "x"}}}
+      }
+    }
+  }
+}

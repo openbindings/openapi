@@ -1,0 +1,1026 @@
+//! The operations a pull offers are natural and run: a closed input of the parameters'
+//! own names and `body`, a member map that places them with no evaluator, an output from
+//! the success responses, and the schemas both refer to, relocated. Each pulled binding is
+//! invoked through the SDK with natural input and a scripted transport, and its request
+//! checked. Re-pulling judges each side of an existing binding.
+#[path = "support/sdk.rs"]
+mod sdk;
+use dynamic_openapi_client::{
+    Cancellation, Header, Outcome,
+    transport::{
+        BodyState, HeaderDelivery, HostCapabilities, PreparedRequest, Provenance, ResponseInput,
+        TransportResult, UploadState,
+    },
+};
+use openbindings::{ConformantDocument, Document, Edit, ExternalSchemas, JsonValue, ValueOutcome};
+use openbindings_invocation::BindingRequest;
+use openbindings_json_schema_evaluator::DefaultEvaluator;
+use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
+use serde_json_compat::{Value, json};
+use std::{cell::RefCell, pin::Pin, rc::Rc, sync::Arc};
+
+const STORAGE: &str = include_str!("fixtures/pull/storage-3.1.json");
+const ISSUES: &str = include_str!("fixtures/pull/issues-3.1.json");
+const REGIONAL: &str = include_str!("fixtures/pull/regional-3.1.json");
+const INVENTORY: &str = include_str!("fixtures/pull/inventory-3.0.json");
+const PARCELS: &str = include_str!("fixtures/parcels/parcels.json");
+
+fn data(text: &str) -> String {
+    json!({"document": text}).to_string()
+}
+async fn pulled(kind: &str, text: &str) -> sdk::Pulled {
+    sdk::pull_new(&OpenApi::default(), kind, &data(text))
+        .await
+        .ok()
+        .unwrap()
+}
+fn parse(text: &str) -> Value {
+    serde_json_compat::from_str(text).unwrap()
+}
+/// The added operation, binding data and added schemas of a pull's result.
+struct Offer {
+    result: Value,
+}
+impl Offer {
+    fn new(pulled: &sdk::Pulled) -> Self {
+        Self {
+            result: sdk::result_json(&pulled.result),
+        }
+    }
+    fn operation(&self, key: &str) -> &Value {
+        &self.result["additions"]["operations"][key]
+    }
+    fn data(&self, key: &str) -> &Value {
+        &self.result["additions"]["bindings"][format!("{key}.{}", sdk::SOURCE)]["data"]
+    }
+    fn schema(&self, key: &str) -> &Value {
+        &self.result["additions"]["schemas"][key]
+    }
+    fn schema_keys(&self) -> Vec<String> {
+        self.result["additions"]["schemas"]
+            .as_object()
+            .map(|s| s.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+    /// The loss codes the added binding of `key` discloses.
+    fn losses(&self, key: &str) -> Vec<String> {
+        let binding = format!("{key}.{}", sdk::SOURCE);
+        self.result["report"]["added"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["binding"] == binding)
+            .unwrap()
+            .get("lossy")
+            .and_then(Value::as_array)
+            .map(|l| {
+                l.iter()
+                    .map(|l| l["reasonCode"].as_str().unwrap().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// What reached the wire for one request.
+#[derive(Clone, Debug)]
+struct Wire {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+    body: Option<Vec<u8>>,
+}
+impl Wire {
+    fn header(&self, name: &str) -> Option<&str> {
+        let mut values = self.headers.iter().filter(|(n, _)| n == name);
+        let value = values.next().map(|(_, v)| v.as_str());
+        assert!(values.next().is_none(), "one {name} field at most");
+        value
+    }
+    fn text(&self) -> Option<&str> {
+        self.body
+            .as_deref()
+            .map(|b| std::str::from_utf8(b).unwrap())
+    }
+}
+/// The response a scripted transport answers with.
+#[derive(Clone)]
+struct Reply {
+    status: u16,
+    media: Option<&'static str>,
+    body: &'static [u8],
+}
+fn reply(status: u16, media: Option<&'static str>, body: &'static str) -> Reply {
+    Reply {
+        status,
+        media,
+        body: body.as_bytes(),
+    }
+}
+type Seen = Rc<RefCell<Vec<Wire>>>;
+fn host(
+    seen: Seen,
+    answer: Reply,
+) -> impl Fn(PreparedRequest, Cancellation) -> Pin<Box<dyn Future<Output = Outcome>>> {
+    move |request, cancellation| {
+        let (seen, answer) = (seen.clone(), answer.clone());
+        Box::pin(async move {
+            request
+                .invoke(
+                    cancellation,
+                    &HostCapabilities::programmable(),
+                    move |wire, _| async move {
+                        seen.borrow_mut().push(Wire {
+                            method: wire.method().as_str().to_owned(),
+                            target: wire.target().to_owned(),
+                            headers: wire
+                                .headers()
+                                .iter()
+                                .map(|h| {
+                                    (
+                                        h.name().to_ascii_lowercase(),
+                                        String::from_utf8(h.value().to_vec()).unwrap(),
+                                    )
+                                })
+                                .collect(),
+                            body: wire.body().map(|b| b.to_vec()),
+                        });
+                        let headers = answer
+                            .media
+                            .map(|m| vec![Header::new("content-type", m)])
+                            .unwrap_or_default();
+                        let mut response = ResponseInput::new(
+                            answer.status,
+                            headers,
+                            Arc::from(answer.body),
+                            BodyState::Complete,
+                            Provenance::Wire,
+                        );
+                        response.header_delivery = HeaderDelivery::Complete;
+                        TransportResult {
+                            upload: UploadState::Complete,
+                            response: Some(response),
+                            error_detail: None,
+                        }
+                    },
+                )
+                .await
+        })
+    }
+}
+/// Invoke the pulled binding of operation `key` with one natural input through the
+/// binding invoker, which evaluates no schema, and return the request sent and the values.
+async fn run(
+    document: &ConformantDocument,
+    key: &str,
+    input: &str,
+    context: Option<Value>,
+    answer: Reply,
+) -> (Wire, Vec<String>) {
+    let seen = Seen::default();
+    let provider = OpenApi::default().with_transport(host(seen.clone(), answer));
+    let mut request = BindingRequest::new(document.clone(), format!("{key}.{}", sdk::SOURCE));
+    if let Some(context) = context {
+        request = request.with_context(sdk::context(&context));
+    }
+    let values = sdk::values(&provider, request, &[input]).await;
+    let values = match values {
+        Ok(values) => values,
+        Err(error) => panic!("{key} ended with {}", error.code()),
+    };
+    let seen = seen.borrow();
+    assert_eq!(seen.len(), 1, "{key} sends one request");
+    (seen[0].clone(), values)
+}
+/// Whether a value satisfies the pulled operation's input or output schema. The check is
+/// the test's own; the calls above make none.
+fn satisfies(document: &ConformantDocument, key: &str, output: bool, value: &str) -> bool {
+    let operation = document.operation(key).unwrap();
+    let schema = if output {
+        operation.output()
+    } else {
+        operation.input()
+    };
+    let contract = schema
+        .unwrap()
+        .prepare(&DefaultEvaluator::new(), &ExternalSchemas::default())
+        .unwrap();
+    matches!(
+        contract.evaluate(&JsonValue::parse(value).unwrap()),
+        ValueOutcome::Satisfies
+    )
+}
+
+#[tokio::test]
+async fn an_azure_style_description_offers_natural_operations_with_constant_slots() {
+    let pulled = pulled(KIND_31, STORAGE).await;
+    assert!(pulled.complete());
+    let offer = Offer::new(&pulled);
+    let path = "/subscriptions/{subscriptionId}/resourceGroups/{resourceGroupName}/providers/Example.Storage/accounts/{accountName}";
+    // The required `api-version` admits one value: it is a constant slot, not a member.
+    let parameters = json!({
+        "path": {"subscriptionId": "subscriptionId", "resourceGroupName": "resourceGroupName", "accountName": "accountName"},
+        "query": {"api-version": {"const": "2024-05-01"}, "$expand": "$expand"}
+    });
+    let mut map = parameters.clone();
+    assert_eq!(
+        offer.data("StorageAccounts_GetProperties"),
+        &json!({"path": path, "method": "get", "input": map})
+    );
+    map["query"].as_object_mut().unwrap().remove("$expand");
+    map["body"] = json!("body");
+    assert_eq!(
+        offer.data("StorageAccounts_Create"),
+        &json!({"path": path, "method": "put", "input": map})
+    );
+    let get = offer.operation("StorageAccounts_GetProperties");
+    assert_eq!(
+        get["description"],
+        "Get a storage account\n\nReturns the account's properties."
+    );
+    assert_eq!(get["tags"], json!(["StorageAccounts"]));
+    // Members carry the parameters' own schemas, descriptions as annotations.
+    assert_eq!(
+        get["input"],
+        json!({
+            "type": "object",
+            "properties": {
+                "subscriptionId": {"type": "string", "format": "uuid", "description": "The subscription's identifier."},
+                "resourceGroupName": {"type": "string", "minLength": 1, "maxLength": 90},
+                "accountName": {"type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[a-z0-9]+$", "description": "The storage account's name."},
+                "$expand": {"type": "string", "enum": ["geoReplicationStats", "blobRestoreStatus"], "description": "Further properties to return."}
+            },
+            "required": ["subscriptionId", "resourceGroupName", "accountName"],
+            "additionalProperties": false
+        })
+    );
+    // The success output, not the `default` error; the response side leaves `writeOnly`
+    // properties out and the request side `readOnly` ones, each under its own key.
+    assert_eq!(
+        get["output"],
+        json!({"$ref": "#/schemas/StorageAccount-Output"})
+    );
+    let create = offer.operation("StorageAccounts_Create");
+    assert_eq!(
+        create["input"]["properties"]["body"],
+        json!({"$ref": "#/schemas/StorageAccount-Input"})
+    );
+    assert_eq!(
+        create["output"],
+        json!({"$ref": "#/schemas/StorageAccount-Output"})
+    );
+    assert_eq!(
+        offer.schema_keys(),
+        [
+            "Resource",
+            "Resource-Input",
+            "Sku",
+            "StorageAccount-Input",
+            "StorageAccount-Output",
+            "StorageAccountProperties-Input",
+            "StorageAccountProperties-Output",
+            "TrackedResource",
+            "TrackedResource-Input"
+        ]
+    );
+    assert_eq!(
+        offer.schema("Resource-Input"),
+        &json!({"type": "object", "properties": {}})
+    );
+    assert_eq!(
+        offer.schema("StorageAccountProperties-Input")["properties"],
+        json!({"accessTier": {"type": "string", "enum": ["Hot", "Cool"]}, "customerKey": {"type": "string", "writeOnly": true}})
+    );
+    assert_eq!(
+        offer.schema("StorageAccountProperties-Output"),
+        &json!({
+            "type": "object",
+            "properties": {"provisioningState": {"type": "string", "readOnly": true}, "accessTier": {"type": "string", "enum": ["Hot", "Cool"]}},
+            "required": ["provisioningState"]
+        })
+    );
+    // A schema neither side changes is relocated once.
+    assert_eq!(
+        offer.schema("TrackedResource")["allOf"],
+        json!([{"$ref": "#/schemas/Resource"}])
+    );
+    let delete = offer.operation("StorageAccounts_Delete");
+    assert_eq!(delete["deprecated"], true);
+    assert!(delete.get("output").is_none());
+    assert_eq!(
+        offer.losses("StorageAccounts_Create"),
+        ["openbindings.openapi.response-headers-not-projected"]
+    );
+    assert!(offer.losses("StorageAccounts_GetProperties").is_empty());
+
+    // Each binding runs with natural input and no evaluator.
+    let document = &pulled.document;
+    let context = json!({"credentials": {"https://management.storage.example.test": {"storage_auth": "fixture-token"}}});
+    let input = r#"{"subscriptionId":"0b1f6471-1bf0-4dda-aec3-111122223333","resourceGroupName":"rg-1","accountName":"store7","$expand":"blobRestoreStatus"}"#;
+    assert!(satisfies(
+        document,
+        "StorageAccounts_GetProperties",
+        false,
+        input
+    ));
+    let account = r#"{"id":"/subscriptions/0b1f6471/accounts/store7","name":"store7","type":"Example.Storage/accounts","location":"westus","sku":{"name":"Standard_LRS"},"properties":{"provisioningState":"Succeeded","accessTier":"Hot"}}"#;
+    assert!(satisfies(
+        document,
+        "StorageAccounts_GetProperties",
+        true,
+        account
+    ));
+    let (wire, values) = run(
+        document,
+        "StorageAccounts_GetProperties",
+        input,
+        Some(context.clone()),
+        reply(200, Some("application/json"), account),
+    )
+    .await;
+    assert_eq!(wire.method, "GET");
+    assert_eq!(
+        wire.target,
+        "https://management.storage.example.test/subscriptions/0b1f6471-1bf0-4dda-aec3-111122223333/resourceGroups/rg-1/providers/Example.Storage/accounts/store7?api-version=2024-05-01&%24expand=blobRestoreStatus"
+    );
+    assert_eq!(wire.header("authorization"), Some("Bearer fixture-token"));
+    assert_eq!(wire.header("accept"), Some("application/json"));
+    assert_eq!(values, [account]);
+    // A request body leaves out what the server sets; the input schema says so.
+    let create = r#"{"subscriptionId":"0b1f6471-1bf0-4dda-aec3-111122223333","resourceGroupName":"rg-1","accountName":"store7","body":{"location":"westus","sku":{"name":"Premium_LRS"},"properties":{"accessTier":"Cool","customerKey":"k-1"}}}"#;
+    assert!(satisfies(document, "StorageAccounts_Create", false, create));
+    let (wire, values) = run(
+        document,
+        "StorageAccounts_Create",
+        create,
+        Some(context.clone()),
+        reply(201, Some("application/json"), account),
+    )
+    .await;
+    assert_eq!(wire.method, "PUT");
+    assert!(
+        wire.target
+            .ends_with("/accounts/store7?api-version=2024-05-01")
+    );
+    assert_eq!(wire.header("content-type"), Some("application/json"));
+    assert_eq!(
+        wire.text(),
+        Some(
+            r#"{"location":"westus","sku":{"name":"Premium_LRS"},"properties":{"accessTier":"Cool","customerKey":"k-1"}}"#
+        )
+    );
+    assert_eq!(values, [account]);
+    let (wire, values) = run(
+        document,
+        "StorageAccounts_Delete",
+        r#"{"subscriptionId":"0b1f6471-1bf0-4dda-aec3-111122223333","resourceGroupName":"rg-1","accountName":"store7"}"#,
+        Some(context),
+        reply(204, None, ""),
+    )
+    .await;
+    assert_eq!(wire.method, "DELETE");
+    assert!(values.is_empty());
+}
+
+#[tokio::test]
+async fn a_github_style_description_names_members_by_parameter_and_qualifies_a_shared_name() {
+    let pulled = pulled(KIND_31, ISSUES).await;
+    assert!(pulled.complete());
+    let offer = Offer::new(&pulled);
+    // The query `owner` shares the path parameter's name: the later location's member is
+    // qualified. OpenAPI ignores an `Accept` header parameter.
+    assert_eq!(
+        offer.data("issues_list-for-repo")["input"],
+        json!({
+            "path": {"owner": "owner", "repo": "repo"},
+            "query": {"milestone": "milestone", "state": "state", "labels": "labels", "since": "since", "per_page": "per_page", "page": "page", "owner": "query_owner"},
+            "header": {"X-Request-Id": "X-Request-Id", "If-None-Match": "If-None-Match"}
+        })
+    );
+    let list = offer.operation("issues_list-for-repo");
+    assert_eq!(
+        list["input"]["properties"]["query_owner"],
+        json!({"type": "string", "description": "Issues opened by this user.", "deprecated": true})
+    );
+    assert_eq!(
+        list["input"]["properties"]["labels"],
+        json!({"type": "array", "items": {"type": "string"}})
+    );
+    assert_eq!(
+        list["output"],
+        json!({"type": "array", "items": {"$ref": "#/schemas/issue"}})
+    );
+    assert_eq!(
+        offer.schema("issue")["properties"]["user"],
+        json!({"anyOf": [{"type": "null"}, {"$ref": "#/schemas/simple-user"}]})
+    );
+    // A required header admitting one value is a constant slot.
+    assert_eq!(
+        offer.data("issues_create")["input"],
+        json!({"path": {"owner": "owner", "repo": "repo"}, "header": {"X-Api-Version": {"const": "2022-11-28"}}, "body": "body"})
+    );
+    let lock = offer.operation("issues_lock");
+    // An optional request body is an optional member.
+    assert_eq!(
+        lock["input"]["required"],
+        json!(["owner", "repo", "issue_number"])
+    );
+    assert!(lock.get("output").is_none());
+
+    let document = &pulled.document;
+    let input = r#"{"owner":"octo","repo":"hello","state":"open","labels":["bug","ui"],"per_page":50,"query_owner":"someone","X-Request-Id":"r-1"}"#;
+    assert!(satisfies(document, "issues_list-for-repo", false, input));
+    let issues =
+        r#"[{"id":1,"number":7,"title":"Crash","state":"open","user":null,"labels":["bug"]}]"#;
+    assert!(satisfies(document, "issues_list-for-repo", true, issues));
+    // Anonymous is declared first, so no credential is needed.
+    let (wire, values) = run(
+        document,
+        "issues_list-for-repo",
+        input,
+        None,
+        reply(200, Some("application/json"), issues),
+    )
+    .await;
+    assert_eq!(
+        wire.target,
+        "https://api.issues.example.test/repos/octo/hello/issues?state=open&labels=bug,ui&per_page=50&owner=someone"
+    );
+    assert_eq!(wire.header("x-request-id"), Some("r-1"));
+    assert_eq!(wire.header("authorization"), None);
+    assert_eq!(values, [issues]);
+    let created =
+        r#"{"id":2,"number":8,"title":"Bug","state":"open","user":{"login":"octo","id":1}}"#;
+    let (wire, values) = run(
+        document,
+        "issues_create",
+        r#"{"owner":"octo","repo":"hello","body":{"title":"Bug","labels":["bug"]}}"#,
+        Some(json!({"credentials": {"https://api.issues.example.test": {"bearer": "fixture-token"}}})),
+        reply(201, Some("application/json"), created),
+    )
+    .await;
+    assert_eq!(wire.method, "POST");
+    assert_eq!(
+        wire.target,
+        "https://api.issues.example.test/repos/octo/hello/issues"
+    );
+    assert_eq!(wire.header("x-api-version"), Some("2022-11-28"));
+    assert_eq!(wire.header("authorization"), Some("Bearer fixture-token"));
+    assert_eq!(wire.text(), Some(r#"{"title":"Bug","labels":["bug"]}"#));
+    assert_eq!(values, [created]);
+    let (wire, values) = run(
+        document,
+        "issues_lock",
+        r#"{"owner":"octo","repo":"hello","issue_number":7,"body":{"lock_reason":"resolved"}}"#,
+        None,
+        reply(204, None, ""),
+    )
+    .await;
+    assert_eq!(wire.method, "PUT");
+    assert_eq!(
+        wire.target,
+        "https://api.issues.example.test/repos/octo/hello/issues/7/lock"
+    );
+    assert!(values.is_empty());
+    // Without the optional body, nothing is sent.
+    let (wire, _) = run(
+        document,
+        "issues_lock",
+        r#"{"owner":"octo","repo":"hello","issue_number":7}"#,
+        None,
+        reply(204, None, ""),
+    )
+    .await;
+    assert_eq!(wire.body, None);
+}
+
+#[tokio::test]
+async fn servers_security_media_callbacks_and_webhooks_take_their_places() {
+    let pulled = pulled(KIND_31, REGIONAL).await;
+    // Webhooks are left out by the kinds' rule, so the pull is still exhaustive.
+    assert!(pulled.complete());
+    let offer = Offer::new(&pulled);
+    let webhook = &offer.result["report"]["omitted"][0];
+    assert_eq!(webhook["status"], "excluded");
+    assert_eq!(webhook["rule"], "OA31-025");
+    assert_eq!(webhook["details"]["target"], "/webhooks/exportFinished");
+    // Two JSON media types: the first declared is written as `media`.
+    assert_eq!(
+        offer.data("startExport"),
+        &json!({"path": "/exports", "method": "post", "media": "application/vnd.exports+json",
+                "input": {"query": {"version": {"const": 3}, "dryRun": "dryRun"}, "body": "body"}})
+    );
+    assert_eq!(
+        offer.losses("startExport"),
+        ["openbindings.openapi.callbacks-not-represented"]
+    );
+    // JSON content gives its schema, text a string, other media Base64; `2XX` counts too.
+    assert_eq!(
+        offer.operation("getExport")["output"],
+        json!({"anyOf": [{"$ref": "#/schemas/Export"}, {"type": "string"}, {"type": "string", "contentEncoding": "base64"}]})
+    );
+    assert_eq!(
+        offer.losses("getExport"),
+        ["openbindings.openapi.response-schema-not-projected"]
+    );
+    assert_eq!(
+        offer.operation("downloadExport")["output"],
+        json!({"type": "string", "contentEncoding": "base64"})
+    );
+    // A response to HEAD carries no content.
+    assert!(offer.operation("checkExport").get("output").is_none());
+    // `default` gives the output when no success response is declared.
+    assert_eq!(
+        offer.operation("putNote"),
+        &json!({"input": {"type": "object", "properties": {"body": {"type": "string"}}, "additionalProperties": false},
+                "output": {"type": "string"}})
+    );
+    // A recursive schema is relocated once and refers to itself.
+    assert_eq!(
+        offer.schema("Filter")["properties"]["and"],
+        json!({"type": "array", "items": {"$ref": "#/schemas/Filter"}})
+    );
+
+    let document = &pulled.document;
+    let regional = |region: &str, credentials: Value| {
+        json!({
+            "server": {"url": "https://{region}.exports.example.test/{basePath}", "variables": {"region": region}},
+            "credentials": {format!("https://{region}.exports.example.test"): credentials}
+        })
+    };
+    let export = r#"{"id":"e-1","status":"running"}"#;
+    let input = r#"{"dryRun":true,"body":{"format":"csv","filter":{"and":[{"since":"2026-01-01T00:00:00Z"}]}}}"#;
+    assert!(satisfies(document, "startExport", false, input));
+    let (wire, values) = run(
+        document,
+        "startExport",
+        input,
+        Some(regional("us", json!({"api_key": "fixture-key"}))),
+        reply(202, Some("application/json"), export),
+    )
+    .await;
+    assert_eq!(
+        wire.target,
+        "https://us.exports.example.test/v3/exports?version=3&dryRun=true"
+    );
+    assert_eq!(
+        wire.header("content-type"),
+        Some("application/vnd.exports+json")
+    );
+    assert_eq!(wire.header("x-api-key"), Some("fixture-key"));
+    assert_eq!(
+        wire.text(),
+        Some(r#"{"format":"csv","filter":{"and":[{"since":"2026-01-01T00:00:00Z"}]}}"#)
+    );
+    assert_eq!(values, [export]);
+    let global = json!({
+        "server": {"url": "https://exports.example.test/v3"},
+        "credentials": {"https://exports.example.test": {"bearer": "fixture-token"}}
+    });
+    let (wire, values) = run(
+        document,
+        "getExport",
+        r#"{"exportId":"e-1","session":"s-9"}"#,
+        Some(global.clone()),
+        reply(200, Some("text/csv"), "id,status\ne-1,done\n"),
+    )
+    .await;
+    assert_eq!(wire.target, "https://exports.example.test/v3/exports/e-1");
+    assert_eq!(wire.header("cookie"), Some("session=s-9"));
+    assert_eq!(wire.header("authorization"), Some("Bearer fixture-token"));
+    assert_eq!(values, [r#""id,status\ne-1,done\n""#]);
+    let (_, values) = run(
+        document,
+        "downloadExport",
+        r#"{"exportId":"e-1"}"#,
+        Some(global.clone()),
+        Reply {
+            status: 200,
+            media: Some("application/octet-stream"),
+            body: &[0, 1, 2],
+        },
+    )
+    .await;
+    assert_eq!(values, [r#""AAEC""#]);
+    let (wire, values) = run(
+        document,
+        "checkExport",
+        r#"{"exportId":"e-1"}"#,
+        Some(global.clone()),
+        reply(200, Some("application/octet-stream"), ""),
+    )
+    .await;
+    assert_eq!(wire.method, "HEAD");
+    assert!(values.is_empty());
+    let (wire, values) = run(
+        document,
+        "putNote",
+        r#"{"body":"Ship it"}"#,
+        Some(global),
+        reply(200, Some("text/plain"), "Ship it"),
+    )
+    .await;
+    assert_eq!(
+        wire.header("content-type"),
+        Some("text/plain; charset=utf-8")
+    );
+    assert_eq!(wire.text(), Some("Ship it"));
+    assert_eq!(values, [r#""Ship it""#]);
+}
+
+#[tokio::test]
+async fn an_openapi_30_description_is_written_as_json_schema_2020_12() {
+    let pulled = pulled(KIND_30, INVENTORY).await;
+    assert!(pulled.complete());
+    assert!(pulled.lossless());
+    let offer = Offer::new(&pulled);
+    let update = offer.operation("updateItem");
+    assert_eq!(
+        update["input"]["properties"],
+        json!({"sku": {"type": "string"}, "reason": {"type": ["string", "null"]}, "body": {"$ref": "#/schemas/Item-Input"}})
+    );
+    assert_eq!(
+        offer.data("updateItem")["input"],
+        json!({"path": {"sku": "sku"}, "header": {"Api-Version": {"const": "2"}}, "query": {"reason": "reason"}, "body": "body"})
+    );
+    // `nullable`, boolean exclusive bounds and Reference Object siblings take their 2020-12
+    // forms; keywords 3.0 does not define are not written.
+    let item = offer.schema("Item-Input");
+    assert_eq!(
+        item["properties"]["quantity"],
+        json!({"type": "integer", "exclusiveMinimum": 0})
+    );
+    assert_eq!(
+        item["properties"]["price"],
+        json!({"type": "number", "maximum": 1000})
+    );
+    assert_eq!(
+        item["properties"]["note"],
+        json!({"type": ["string", "null"]})
+    );
+    assert_eq!(
+        item["properties"]["supplier"],
+        json!({"$ref": "#/schemas/Supplier"})
+    );
+    assert!(item["properties"].get("sku").is_none());
+    assert_eq!(item["required"], json!(["quantity"]));
+    assert!(
+        offer.schema("Item-Output")["properties"]
+            .get("secret")
+            .is_none()
+    );
+    assert_eq!(
+        offer.schema("Supplier"),
+        &json!({"type": ["object", "null"], "properties": {"name": {"type": "string"}}})
+    );
+
+    let document = &pulled.document;
+    let input = r#"{"sku":"A-1","reason":null,"body":{"quantity":2,"note":null}}"#;
+    assert!(satisfies(document, "updateItem", false, input));
+    let item = r#"{"sku":"A-1","quantity":2,"note":null}"#;
+    let (wire, values) = run(
+        document,
+        "updateItem",
+        input,
+        None,
+        reply(200, Some("application/json"), item),
+    )
+    .await;
+    assert_eq!(wire.method, "PATCH");
+    assert_eq!(wire.target, "https://inventory.example.test/api/items/A-1");
+    assert_eq!(wire.header("api-version"), Some("2"));
+    assert_eq!(
+        wire.header("content-type"),
+        Some("application/merge-patch+json")
+    );
+    assert_eq!(wire.text(), Some(r#"{"quantity":2,"note":null}"#));
+    assert_eq!(values, [item]);
+}
+
+#[tokio::test]
+async fn every_pulled_parcels_binding_runs_with_natural_input() {
+    let pulled = pulled(KIND_31, PARCELS).await;
+    assert!(pulled.lossless());
+    let document = &pulled.document;
+    let (wire, values) = run(
+        document,
+        "get_parcels_parcelId",
+        r#"{"parcelId":"box 7","query_parcelId":"alias-9"}"#,
+        None,
+        reply(
+            200,
+            Some("application/json"),
+            r#"{"tracking":9007199254740993}"#,
+        ),
+    )
+    .await;
+    assert_eq!(
+        wire.target,
+        "https://parcel.example.invalid/api/parcels/box%207?parcelId=alias-9"
+    );
+    assert_eq!(values, [r#"{"tracking":9007199254740993}"#]);
+    let (wire, values) = run(
+        document,
+        "createParcel",
+        r#"{"body":{"tracking":9007199254740993}}"#,
+        None,
+        reply(201, Some("application/json"), "null"),
+    )
+    .await;
+    assert_eq!(wire.text(), Some(r#"{"tracking":9007199254740993}"#));
+    assert_eq!(values, ["null"]);
+    let (wire, values) = run(document, "health", "{}", None, reply(204, None, "")).await;
+    assert_eq!(wire.target, "https://parcel.example.invalid/api/health");
+    assert!(values.is_empty());
+}
+
+#[tokio::test]
+async fn every_description_fixture_pulls_into_a_conformant_document() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let mut pulled_any = 0;
+    let mut stack = vec![fixtures];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let Ok(value) = serde_json_compat::from_str::<Value>(&text) else {
+                continue;
+            };
+            let kind = match value.get("openapi").and_then(Value::as_str) {
+                Some(v) if v.starts_with("3.1.") => KIND_31,
+                Some(v) if v.starts_with("3.0.") => KIND_30,
+                _ => continue,
+            };
+            // The SDK's checked pull admits the result and validates the pulled document;
+            // a description outside this implementation's reach still pulls, with gaps.
+            let data = json!({"document": text, "location": "https://descriptions.example.invalid/root.json"}).to_string();
+            if sdk::pull_new(&OpenApi::default(), kind, &data)
+                .await
+                .is_ok()
+            {
+                pulled_any += 1;
+            } else {
+                // Only a document the kinds' load gates or this implementation refuse.
+                let document = sdk::empty(kind, &data);
+                let error = sdk::pull(&OpenApi::default(), document, sdk::SOURCE)
+                    .await
+                    .err()
+                    .map(sdk::operational);
+                assert!(error.is_some(), "{}", path.display());
+            }
+        }
+    }
+    assert!(pulled_any >= 20, "{pulled_any}");
+}
+
+/// Everything a first pull of `text` offers, adopted.
+async fn adopted(kind: &str, text: &str) -> ConformantDocument {
+    pulled(kind, text).await.document
+}
+fn edit(document: &ConformantDocument, edits: &[Edit]) -> ConformantDocument {
+    Document::parse(document.value().text())
+        .unwrap()
+        .edit(edits)
+        .unwrap()
+        .validate()
+        .unwrap()
+        .conformant()
+        .expect("conformant edited document")
+}
+fn value(v: &Value) -> JsonValue {
+    JsonValue::parse(v.to_string()).unwrap()
+}
+/// The document with the source's description replaced.
+fn described(document: &ConformantDocument, description: &Value) -> ConformantDocument {
+    edit(
+        document,
+        &[Edit::set(
+            &["sources", sdk::SOURCE, "data"],
+            value(&json!({"document": description.to_string()})),
+        )],
+    )
+}
+async fn report(document: ConformantDocument) -> (Value, sdk::Pulled) {
+    let pulled = sdk::pull_document(&OpenApi::default(), document, sdk::SOURCE)
+        .await
+        .ok()
+        .unwrap();
+    (sdk::result_json(&pulled.result), pulled)
+}
+/// The `existing` entry naming `name` as a binding or a schema.
+fn entry<'a>(result: &'a Value, name: &str) -> &'a Value {
+    result["report"]["existing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["binding"] == name || e["schema"] == name)
+        .unwrap_or_else(|| panic!("no entry for {name}"))
+}
+
+#[tokio::test]
+async fn a_repeated_pull_finds_its_bindings_and_schemas_current() {
+    for (kind, text) in [
+        (KIND_31, STORAGE),
+        (KIND_31, ISSUES),
+        (KIND_31, REGIONAL),
+        (KIND_30, INVENTORY),
+    ] {
+        let document = adopted(kind, text).await;
+        let (result, pulled) = report(document.clone()).await;
+        assert!(pulled.complete(), "{result}");
+        assert!(result["additions"].as_object().unwrap().is_empty());
+        let entries = result["report"]["existing"].as_array().unwrap();
+        assert!(entries.iter().all(|e| e["status"] == "current"), "{result}");
+        let schemas = entries.iter().filter(|e| e.get("schema").is_some()).count();
+        assert_eq!(schemas, document.schemas().map_or(0, |s| s.len()));
+    }
+}
+
+#[tokio::test]
+async fn a_changed_schema_is_reported_once_at_its_entry_and_a_new_operation_needing_it_conflicts() {
+    let document = adopted(KIND_31, STORAGE).await;
+    let mut api = parse(STORAGE);
+    api["components"]["schemas"]["Sku"]["properties"]["name"]["enum"] =
+        json!(["Standard_LRS", "Premium_LRS", "Standard_ZRS"]);
+    api["paths"]["/skus"] = json!({"get": {
+        "operationId": "Skus_List",
+        "responses": {"200": {"description": "SKUs", "content": {"application/json": {
+            "schema": {"type": "array", "items": {"$ref": "#/components/schemas/Sku"}}
+        }}}}
+    }});
+    let (result, pulled) = report(described(&document, &api)).await;
+    // The operations referring to `Sku` are current: the change is behind a reference
+    // whose target this report accounts for, and is reported there.
+    for binding in [
+        "StorageAccounts_GetProperties.api",
+        "StorageAccounts_Create.api",
+    ] {
+        assert_eq!(entry(&result, binding)["status"], "current", "{binding}");
+    }
+    let sku = entry(&result, "Sku");
+    assert_eq!(sku["status"], "stale");
+    assert_eq!(sku["change"], "dangerous");
+    assert_eq!(
+        sku["proposal"]["schema"]["properties"]["name"]["enum"],
+        json!(["Standard_LRS", "Premium_LRS", "Standard_ZRS"])
+    );
+    // A new operation never claims the document's own `Sku`, which has another shape.
+    let conflict = &result["report"]["omitted"][0];
+    assert_eq!(conflict["status"], "conflict");
+    assert_eq!(
+        conflict["reasonCode"],
+        "openbindings.openapi.schema-conflict"
+    );
+    assert_eq!(conflict["item"], "operations/Skus_List");
+    assert_eq!(conflict["existing"], "schemas/Sku");
+    assert_eq!(conflict["offered"], sku["proposal"]["schema"]);
+    assert!(sdk::added(&pulled.result).is_empty());
+    // Once the proposal is applied, the new operation is added and refers to it.
+    let applied = edit(
+        &document,
+        &[Edit::set(
+            &["schemas", "Sku"],
+            value(&sku["proposal"]["schema"]),
+        )],
+    );
+    let (result, pulled) = report(described(&applied, &api)).await;
+    assert_eq!(entry(&result, "Sku")["status"], "current");
+    assert_eq!(sdk::added(&pulled.result).len(), 1);
+    assert_eq!(
+        result["additions"]["operations"]["Skus_List"]["output"],
+        json!({"type": "array", "items": {"$ref": "#/schemas/Sku"}})
+    );
+    assert!(result["additions"].get("schemas").is_none());
+}
+
+#[tokio::test]
+async fn a_generated_side_is_proposed_whole_and_an_authored_one_only_what_the_wire_requires() {
+    let document = adopted(KIND_31, ISSUES).await;
+    let path = "/repos/{owner}/{repo}/issues";
+    // The API now requires `state`, drops `milestone` and returns another output.
+    let mut api = parse(ISSUES);
+    let parameters = api["paths"][path]["get"]["parameters"]
+        .as_array_mut()
+        .unwrap();
+    parameters.retain(|p| p["name"] != "milestone");
+    parameters[0]["required"] = json!(true);
+    api["paths"][path]["get"]["responses"]["200"]["content"]["application/json"]["schema"] =
+        json!({"type": "array", "items": {"type": "string"}});
+    let generated = described(&document, &api);
+    let (result, _) = report(generated.clone()).await;
+    let list = entry(&result, "issues_list-for-repo.api");
+    assert_eq!(list["status"], "stale");
+    assert_eq!(list["change"], "breaking");
+    let proposal = &list["proposal"];
+    assert!(
+        proposal["data"]["input"]["query"]
+            .get("milestone")
+            .is_none()
+    );
+    assert_eq!(
+        proposal["input"]["required"],
+        json!(["owner", "repo", "state"])
+    );
+    assert_eq!(
+        proposal["output"],
+        json!({"type": "array", "items": {"type": "string"}})
+    );
+
+    // An author renamed the members and shaped the operation; pull keeps that, and asks
+    // only for what a request now needs: no slot for `milestone`, a slot for `state`. The
+    // output side is still pull's.
+    let authored = edit(
+        &generated,
+        &[
+            Edit::set(
+                &["bindings", "issues_list-for-repo.api", "data", "input"],
+                value(
+                    &json!({"path": {"owner": "account", "repo": "repository"}, "query": {"milestone": "milestone", "labels": "tags"}}),
+                ),
+            ),
+            Edit::set(
+                &["bindings", "issues_list-for-repo.api", "data", "x-note"],
+                value(&json!("authored")),
+            ),
+        ],
+    );
+    let (result, _) = report(authored).await;
+    let list = entry(&result, "issues_list-for-repo.api");
+    assert_eq!(list["status"], "stale");
+    assert_eq!(list["change"], "breaking");
+    assert_eq!(
+        list["proposal"],
+        json!({"data": {
+            "path": path,
+            "method": "get",
+            "input": {"path": {"owner": "account", "repo": "repository"}, "query": {"labels": "tags", "state": "state"}},
+            "x-note": "authored"
+        }, "output": {"type": "array", "items": {"type": "string"}}})
+    );
+    // With nothing the wire requires, an authored side is left unjudged.
+    let settled = edit(
+        &document,
+        &[Edit::set(
+            &["bindings", "issues_list-for-repo.api", "data", "input"],
+            value(&json!({"path": {"owner": "account", "repo": "repository"}})),
+        )],
+    );
+    let (result, pulled) = report(settled).await;
+    assert_eq!(
+        entry(&result, "issues_list-for-repo.api")["reasonCode"],
+        "openbindings.openapi.input-map-not-assessed"
+    );
+    assert!(!pulled.complete());
+}
+
+#[tokio::test]
+async fn adapted_responses_and_native_inputs_are_the_authors() {
+    let document = adopted(KIND_31, ISSUES).await;
+    let changed = edit(
+        &document,
+        &[
+            // An output an author widened to the 404 its binding maps.
+            Edit::set(
+                &["operations", "issues_create", "output"],
+                value(
+                    &json!({"anyOf": [{"$ref": "#/schemas/issue"}, {"$ref": "#/schemas/basic-error-404"}]}),
+                ),
+            ),
+            Edit::set(
+                &["schemas", "basic-error-404"],
+                value(&json!({"type": "object"})),
+            ),
+            Edit::set(
+                &["bindings", "issues_create.api", "data", "failure"],
+                value(&json!(["404"])),
+            ),
+            // A binding passing its input as the native request, with a `media` the target
+            // no longer declares: the request body could not be sent.
+            Edit::set(
+                &["bindings", "native"],
+                value(&json!({"operation": "issues_lock", "source": sdk::SOURCE,
+                    "data": {"path": "/repos/{owner}/{repo}/issues/{issue_number}/lock", "method": "put", "media": "application/xml"}})),
+            ),
+        ],
+    );
+    let (result, _) = report(changed).await;
+    assert_eq!(
+        entry(&result, "issues_create.api")["reasonCode"],
+        "openbindings.openapi.output-adapted"
+    );
+    let native = entry(&result, "native");
+    assert_eq!(native["status"], "stale");
+    assert_eq!(native["change"], "breaking");
+    // The declarations choose the media themselves, so `media` goes.
+    assert_eq!(
+        native["proposal"]["data"],
+        json!({"path": "/repos/{owner}/{repo}/issues/{issue_number}/lock", "method": "put"})
+    );
+}

@@ -1,0 +1,138 @@
+{
+  "openapi": "3.1.2",
+  "info": {"title": "Regional exports", "version": "3"},
+  "servers": [
+    {
+      "url": "https://{region}.exports.example.test/{basePath}",
+      "description": "Regional endpoints.",
+      "variables": {
+        "region": {"default": "eu", "enum": ["eu", "us", "ap"]},
+        "basePath": {"default": "v3"}
+      }
+    },
+    {"url": "https://exports.example.test/v3", "description": "The global endpoint."}
+  ],
+  "security": [{"api_key": []}, {"bearer": []}],
+  "paths": {
+    "/exports": {
+      "post": {
+        "operationId": "startExport",
+        "summary": "Start an export",
+        "parameters": [
+          {"name": "version", "in": "query", "required": true, "schema": {"const": 3}},
+          {"name": "dryRun", "in": "query", "schema": {"type": "boolean"}}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/vnd.exports+json": {"schema": {"$ref": "#/components/schemas/ExportRequest"}},
+            "application/json": {"schema": {"$ref": "#/components/schemas/ExportRequest"}}
+          }
+        },
+        "callbacks": {
+          "finished": {
+            "{$request.body#/callbackUrl}": {
+              "post": {
+                "requestBody": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Export"}}}},
+                "responses": {"204": {"description": "Received."}}
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Export"}}}
+          }
+        }
+      }
+    },
+    "/exports/{exportId}": {
+      "get": {
+        "operationId": "getExport",
+        "parameters": [
+          {"name": "exportId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
+          {"name": "session", "in": "cookie", "schema": {"type": "string"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "The export.",
+            "content": {
+              "application/json": {"schema": {"$ref": "#/components/schemas/Export"}},
+              "text/csv": {"schema": {"type": "string"}}
+            }
+          },
+          "2XX": {"description": "Other success.", "content": {"application/xml": {"schema": {"type": "object"}}}}
+        }
+      }
+    },
+    "/exports/{exportId}/file": {
+      "get": {
+        "operationId": "downloadExport",
+        "parameters": [
+          {"name": "exportId", "in": "path", "required": true, "schema": {"type": "string"}}
+        ],
+        "responses": {
+          "200": {"description": "The file.", "content": {"application/octet-stream": {}}}
+        }
+      },
+      "head": {
+        "operationId": "checkExport",
+        "parameters": [
+          {"name": "exportId", "in": "path", "required": true, "schema": {"type": "string"}}
+        ],
+        "responses": {"200": {"description": "Present.", "content": {"application/octet-stream": {}}}}
+      }
+    },
+    "/notes": {
+      "put": {
+        "operationId": "putNote",
+        "requestBody": {"content": {"text/plain; charset=utf-8": {"schema": {"type": "string"}}}},
+        "responses": {
+          "default": {"description": "The stored note.", "content": {"text/plain": {}}}
+        }
+      }
+    }
+  },
+  "webhooks": {
+    "exportFinished": {
+      "post": {
+        "requestBody": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Export"}}}},
+        "responses": {"200": {"description": "Received."}}
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "ExportRequest": {
+        "type": "object",
+        "properties": {
+          "format": {"type": "string", "enum": ["csv", "json"]},
+          "callbackUrl": {"type": "string", "format": "uri"},
+          "filter": {"$ref": "#/components/schemas/Filter"}
+        },
+        "required": ["format"]
+      },
+      "Filter": {
+        "type": "object",
+        "properties": {
+          "since": {"type": "string", "format": "date-time"},
+          "and": {"type": "array", "items": {"$ref": "#/components/schemas/Filter"}}
+        }
+      },
+      "Export": {
+        "type": "object",
+        "properties": {
+          "id": {"type": "string", "readOnly": true},
+          "status": {"type": "string", "enum": ["running", "done"]},
+          "filter": {"$ref": "#/components/schemas/Filter"}
+        },
+        "required": ["id", "status"]
+      }
+    },
+    "securitySchemes": {
+      "api_key": {"type": "apiKey", "in": "header", "name": "X-Api-Key"},
+      "bearer": {"type": "http", "scheme": "bearer"}
+    }
+  }
+}

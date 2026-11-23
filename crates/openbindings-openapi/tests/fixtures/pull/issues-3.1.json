@@ -1,0 +1,122 @@
+{
+  "openapi": "3.1.0",
+  "info": {"title": "Issue tracker", "version": "1.1.4"},
+  "servers": [{"url": "https://api.issues.example.test"}],
+  "security": [{}, {"bearer": []}],
+  "paths": {
+    "/repos/{owner}/{repo}/issues": {
+      "parameters": [
+        {"$ref": "#/components/parameters/owner"},
+        {"$ref": "#/components/parameters/repo"}
+      ],
+      "get": {
+        "operationId": "issues/list-for-repo",
+        "summary": "List repository issues",
+        "tags": ["issues"],
+        "parameters": [
+          {"name": "milestone", "in": "query", "schema": {"type": "string"}},
+          {"name": "state", "in": "query", "schema": {"type": "string", "enum": ["open", "closed", "all"], "default": "open"}},
+          {"name": "labels", "in": "query", "explode": false, "schema": {"type": "array", "items": {"type": "string"}}},
+          {"name": "since", "in": "query", "schema": {"type": "string", "format": "date-time"}},
+          {"$ref": "#/components/parameters/per-page"},
+          {"$ref": "#/components/parameters/page"},
+          {"name": "owner", "in": "query", "description": "Issues opened by this user.", "deprecated": true, "schema": {"type": "string"}},
+          {"name": "X-Request-Id", "in": "header", "schema": {"type": "string"}},
+          {"name": "Accept", "in": "header", "schema": {"type": "string"}},
+          {"name": "If-None-Match", "in": "header", "schema": {"type": "string"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "The issues.",
+            "headers": {"Link": {"schema": {"type": "string"}}},
+            "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/issue"}}}}
+          },
+          "301": {"description": "Moved permanently."},
+          "404": {"description": "Not found.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/basic-error"}}}}
+        }
+      },
+      "post": {
+        "operationId": "issues/create",
+        "summary": "Create an issue",
+        "tags": ["issues"],
+        "parameters": [
+          {"name": "X-Api-Version", "in": "header", "required": true, "schema": {"const": "2022-11-28"}}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "title": {"oneOf": [{"type": "string"}, {"type": "integer"}]},
+                  "body": {"type": "string"},
+                  "labels": {"type": "array", "items": {"type": "string"}},
+                  "assignees": {"type": "array", "items": {"type": "string"}}
+                },
+                "required": ["title"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/issue"}}}
+          },
+          "422": {"description": "Validation failed.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/basic-error"}}}}
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/issues/{issue_number}/lock": {
+      "parameters": [
+        {"$ref": "#/components/parameters/owner"},
+        {"$ref": "#/components/parameters/repo"},
+        {"name": "issue_number", "in": "path", "required": true, "schema": {"type": "integer"}}
+      ],
+      "put": {
+        "operationId": "issues/lock",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": ["object", "null"],
+                "properties": {"lock_reason": {"type": "string", "enum": ["off-topic", "too heated", "resolved", "spam"]}}
+              }
+            }
+          }
+        },
+        "responses": {"204": {"description": "Locked."}}
+      }
+    }
+  },
+  "components": {
+    "parameters": {
+      "owner": {"name": "owner", "in": "path", "required": true, "description": "The account owner.", "schema": {"type": "string"}},
+      "repo": {"name": "repo", "in": "path", "required": true, "schema": {"type": "string"}},
+      "per-page": {"name": "per_page", "in": "query", "schema": {"type": "integer", "default": 30, "maximum": 100}},
+      "page": {"name": "page", "in": "query", "schema": {"type": "integer", "default": 1}}
+    },
+    "schemas": {
+      "simple-user": {
+        "type": "object",
+        "properties": {"login": {"type": "string"}, "id": {"type": "integer", "format": "int64"}},
+        "required": ["login", "id"]
+      },
+      "issue": {
+        "type": "object",
+        "properties": {
+          "id": {"type": "integer", "format": "int64"},
+          "number": {"type": "integer"},
+          "title": {"type": "string"},
+          "state": {"type": "string"},
+          "user": {"anyOf": [{"type": "null"}, {"$ref": "#/components/schemas/simple-user"}]},
+          "labels": {"type": "array", "items": {"oneOf": [{"type": "string"}, {"type": "object", "properties": {"name": {"type": "string"}}}]}}
+        },
+        "required": ["id", "number", "title", "state", "user"]
+      },
+      "basic-error": {"type": "object", "properties": {"message": {"type": "string"}, "documentation_url": {"type": "string"}}}
+    },
+    "securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}}
+  }
+}
