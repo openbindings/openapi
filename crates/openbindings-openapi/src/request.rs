@@ -197,6 +197,11 @@ pub(crate) fn parameters(
     // Every supplied header member by its name compared ignoring ASCII case, undefined ones
     // included: two equal names cannot be sent, whatever their values.
     let mut headers = BTreeSet::new();
+    // What the values may still contribute, charged as the client charges what it writes:
+    // path and query values against `target_bytes`, header and cookie values against
+    // `document_bytes`. A value is charged its characters, which its serialization never
+    // shortens, so nothing past the client's own limits is built.
+    let (mut target, mut fields) = (limits.target_bytes, limits.document_bytes);
     for (location, name, value) in &native.parameters {
         if control.is_cancelled() {
             return Err(InvocationError::cancelled());
@@ -238,8 +243,14 @@ pub(crate) fn parameters(
             "header" => ParameterLocation::Header,
             _ => ParameterLocation::Cookie,
         };
+        let budget = if matches!(*location, "path" | "query") {
+            &mut target
+        } else {
+            &mut fields
+        };
         if let Some(content) = content {
-            let text = represented(*value, content, location, limits).ok_or_else(refused)?;
+            let text =
+                represented(*value, content, location, limits, budget).ok_or_else(refused)?;
             let value = Value::parse(text.as_bytes(), limits.clone()).map_err(|_| refused())?;
             input = input.parameter_exact(parameter_location, name, &value);
             continue;
@@ -257,7 +268,7 @@ pub(crate) fn parameters(
         {
             return Err(refused());
         }
-        let text = canonical(*value, *location == "header", limits).ok_or_else(refused)?;
+        let text = canonical(*value, *location == "header", limits, budget).ok_or_else(refused)?;
         let value = Value::parse(text.as_bytes(), limits.clone()).map_err(|_| refused())?;
         input = input.parameter_exact(parameter_location, name, &value);
     }
@@ -313,7 +324,13 @@ pub(crate) fn expanded_path(
             return Ok(None);
         };
         let written = match profile.content.get(&("path", name.to_owned())) {
-            Some(content) => match representation(value, *content, "path", limits) {
+            Some(content) => match representation(
+                value,
+                *content,
+                "path",
+                limits,
+                &mut limits.target_bytes.clone(),
+            ) {
                 Some((text, _)) => {
                     out.encoded(&text)?;
                     true
@@ -562,10 +579,20 @@ fn text(value: JsonRef<'_>, chars: usize) -> Option<Cow<'_, str>> {
 /// the client's numeral limit. `None` when the value cannot be sent: an item or member
 /// value that is an array, an object or null, which OAS leaves undefined; in a header, an
 /// item or member holding `,` or `=`, which the recipient could not tell from the
-/// delimiters, or a field value the header could not carry (OA31-071).
-fn canonical(value: JsonRef<'_>, header: bool, limits: &Limits) -> Option<String> {
+/// delimiters, or a field value the header could not carry (OA31-071). Each scalar's
+/// characters are charged against `budget` before the text grows: `None` past it.
+fn canonical(
+    value: JsonRef<'_>,
+    header: bool,
+    limits: &Limits,
+    budget: &mut usize,
+) -> Option<String> {
     let chars = limits.number_conversion_chars;
     let delimited = |text: &str| header && text.contains([',', '=']);
+    let mut charge = |text: &str| -> Option<()> {
+        *budget = budget.checked_sub(text.len())?;
+        Some(())
+    };
     // The pieces in the order the field value writes them, for the header check.
     let mut pieces: Vec<Cow<'_, str>> = Vec::new();
     let text = match value.kind() {
@@ -579,6 +606,7 @@ fn canonical(value: JsonRef<'_>, header: bool, limits: &Limits) -> Option<String
                     return None;
                 }
                 let scalar = self::text(item, chars)?;
+                charge(&scalar)?;
                 if item.kind() == JsonKind::String {
                     text.push_str(item.text());
                 } else {
@@ -613,6 +641,8 @@ fn canonical(value: JsonRef<'_>, header: bool, limits: &Limits) -> Option<String
                 text.push_str(member.name.text());
                 text.push(':');
                 let scalar = self::text(member.value, chars)?;
+                charge(member.name.as_str()?)?;
+                charge(&scalar)?;
                 if member.value.kind() == JsonKind::String {
                     text.push_str(member.value.text());
                 } else {
@@ -628,6 +658,7 @@ fn canonical(value: JsonRef<'_>, header: bool, limits: &Limits) -> Option<String
         }
         _ => {
             let scalar = self::text(value, chars)?;
+            charge(&scalar)?;
             let text = if value.kind() == JsonKind::String {
                 value.text().to_owned()
             } else {
@@ -676,8 +707,9 @@ fn represented(
     content: Representation,
     location: &str,
     limits: &Limits,
+    budget: &mut usize,
 ) -> Option<String> {
-    let (representation, json) = representation(value, content, location, limits)?;
+    let (representation, json) = representation(value, content, location, limits, budget)?;
     Some(if json {
         representation.into_owned()
     } else {
@@ -690,17 +722,19 @@ fn represented(
 /// `charset=utf-8`, a path representation that is empty, `.` or `..`, a header
 /// representation that is not a field value a header parameter can carry, or a cookie
 /// representation that is not cookie-octets. In a query, a line break in text is first made
-/// CR LF, as a media-branch form value's is (OA31-081).
+/// CR LF, as a media-branch form value's is (OA31-081). The representation is charged
+/// against `budget`, and JSON text is never written past it nor past the client's depth.
 fn representation<'v>(
     value: JsonRef<'v>,
     content: Representation,
     location: &str,
     limits: &Limits,
+    budget: &mut usize,
 ) -> Option<(Cow<'v, str>, bool)> {
     let chars = limits.number_conversion_chars;
     let (representation, json) = match content {
         Representation::Json => {
-            let text = crate::form::compact(value, chars)?;
+            let text = crate::form::compact(value, chars, limits.depth, *budget)?;
             (Cow::Owned(text), true)
         }
         Representation::Text { utf8 } => {
@@ -720,6 +754,7 @@ fn representation<'v>(
             (text, false)
         }
     };
+    *budget = budget.checked_sub(representation.len())?;
     match location {
         "path" if matches!(representation.as_ref(), "" | "." | "..") => return None,
         "header" if !ascii_field_value(representation.as_bytes()) => return None,
@@ -982,6 +1017,19 @@ mod tests {
             }
         }
         assert!(compared >= 50, "{compared} expansions compared");
+    }
+
+    #[test]
+    fn parameter_text_is_charged_before_it_grows() {
+        // A number's numeral can be 40 times longer than its text: 100 of them are charged
+        // 201 characters each, and one character short of that refuses.
+        let value = JsonValue::parse(format!("[{}]", vec!["1e200"; 100].join(","))).unwrap();
+        let limits = Limits::default();
+        let mut budget = 100 * 201;
+        assert!(canonical(value.view(), false, &limits, &mut budget).is_some());
+        assert_eq!(budget, 0);
+        let mut short = 100 * 201 - 1;
+        assert!(canonical(value.view(), false, &limits, &mut short).is_none());
     }
 
     #[test]

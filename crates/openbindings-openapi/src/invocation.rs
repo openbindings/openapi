@@ -582,13 +582,8 @@ fn prepare_request<T>(
         .map(|body| {
             let media = profile.body.as_ref().ok_or_else(refused)?;
             let (sent, form) = media.elect(data.media).ok_or_else(refused)?;
-            let content = crate::content::content(
-                sent,
-                body.view(),
-                form,
-                options.limits.number_conversion_chars,
-            )
-            .ok_or_else(refused)?;
+            let content = crate::content::content(sent, body.view(), form, &options.limits)
+                .ok_or_else(refused)?;
             let content = match content {
                 Content::Json => Sent::Json(
                     Value::parse(body.text(), options.limits.clone()).map_err(|_| refused())?,

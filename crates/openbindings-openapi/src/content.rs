@@ -14,7 +14,7 @@
 //! carries `charset=utf-8`.
 use crate::media::Media;
 use base64::Engine as _;
-use dynamic_openapi_client::exact::Value;
+use dynamic_openapi_client::{Limits, exact::Value};
 use openbindings::{JsonKind, JsonRef};
 
 /// The content of a request.
@@ -56,23 +56,23 @@ fn row(media: &Media) -> Row {
 
 /// The content of `body` under the media type `sent`, the `Content-Type` chosen, or `None`
 /// when it cannot be sent here. `form` is the chosen Media Type Object's `schema` and
-/// `encoding`, which a form body reads. JSON content is the body's own text, which the
-/// caller sends with its numbers exact.
+/// `encoding`, which a form body reads within the client's request `limits`. JSON content is
+/// the body's own text, which the caller sends with its numbers exact.
 pub(crate) fn content(
     sent: &str,
     body: JsonRef<'_>,
     form: (Option<&Value>, Option<&Value>),
-    number_chars: usize,
+    limits: &Limits,
 ) -> Option<Content> {
     let media = Media::parse(sent)?;
     match row(&media) {
         Row::Json => Some(Content::Json),
         Row::Text => text(&media, body).map(Content::Octets),
         Row::Binary => binary(body).map(Content::Octets),
-        Row::Form => crate::form::urlencoded(body, form.0, form.1, number_chars)
+        Row::Form => crate::form::urlencoded(body, form.0, form.1, limits)
             .map(|text| Content::Octets(text.into_bytes())),
         Row::Multipart => {
-            crate::form::multipart(body, form.0, form.1, number_chars).map(Content::Multipart)
+            crate::form::multipart(body, form.0, form.1, limits).map(Content::Multipart)
         }
         Row::Excluded => None,
     }

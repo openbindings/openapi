@@ -7,13 +7,21 @@
 //! Each other member takes the media branch: its media type is its Encoding Object's
 //! `contentType`, else OAS's default for its property schema, and its content is its value
 //! under that media type by the content table. An array member is one field or part per
-//! item, and a null member or item contributes nothing.
+//! item, and a null member or item contributes nothing, whatever its media type.
+//!
+//! Content is written within the client's request limits as it is built: its octets within
+//! `body_bytes`, its fields or parts within `form_parts`, contributing members within
+//! `form_fields`, each part's copied name and media type within `form_metadata_bytes`, and
+//! JSON members within `depth` levels. Past any of them the body refuses, and nothing past
+//! the limit is built.
 //!
 //! In `application/x-www-form-urlencoded`, a style-branch member's names and values are
 //! percent-encoded as in a query. A media-branch member's name and value take the URL
 //! Standard's `application/x-www-form-urlencoded` serializer: a space as `+`, ASCII
 //! alphanumerics and `*-._` as themselves, every other octet `%HH`, and a line break in a
 //! text value sent as `%0D%0A`. A `string` member with `contentEncoding` is its own text.
+//! Text under a declared `charset` other than UTF-8 or US-ASCII cannot be sent, and
+//! US-ASCII text holds only ASCII; without a `charset`, text is sent as UTF-8.
 //!
 //! In `multipart/form-data`, each media-branch field is a part carrying its media type,
 //! with `filename="blob"` when that media type falls in the content table's last row; the
@@ -24,14 +32,18 @@
 //! other than `Content-Type` makes the request body unusable.
 //!
 //! A `contentType` that is not a media type, or holds CR or LF, makes the request body
-//! unusable. Not implemented here, and refused before sending: a property schema or Media
+//! unusable. Not implemented here, and refused before sending: a property, `items` or Media
 //! Type schema reached through `$ref`, a schema of another dialect, `allowReserved`, a
 //! style-branch member of `multipart/form-data`, whose part the client gives a
 //! `Content-Type` the kinds leave out, and an Encoding header of `multipart/form-data`
 //! reached through `$ref`, which may be required.
 use crate::media::Media;
-use dynamic_openapi_client::exact::{Value, ValueKind};
+use dynamic_openapi_client::{
+    Limits,
+    exact::{Value, ValueKind},
+};
 use openbindings::{JsonKind, JsonRef};
+use std::borrow::Cow;
 
 /// How a member's value becomes octets in the media branch.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,80 +76,247 @@ pub(crate) struct Field {
     pub array: bool,
 }
 
-/// What one member contributes.
-enum Contribution {
-    /// Media-branch fields or parts; `array` when they are an array's items.
-    Media { pieces: Vec<Piece>, array: bool },
-    /// Style-branch pairs, each name and value already encoded as in a query.
-    Styled(Vec<(String, String)>),
+/// How one member is written.
+enum Plan {
+    /// The style branch, under its Encoding Object.
+    Styled(Value),
+    /// The media branch: the declared `contentType` as written with its kind, or else OAS's
+    /// default kind; for an array value, each item's.
+    Media {
+        declared: Option<(String, Kind)>,
+        kind: Kind,
+    },
 }
 
-/// The `application/x-www-form-urlencoded` content of `body`, or `None` when it cannot be
-/// sent here.
+/// The client's request limits, charged as a form body is written: its content octets
+/// (`body_bytes`), its fields or parts (`form_parts`) and, in multipart, the names and media
+/// types copied for each part (`form_metadata_bytes`). Nothing is built past them.
+struct Budget<'l> {
+    limits: &'l Limits,
+    bytes: usize,
+    parts: usize,
+    metadata: usize,
+}
+impl<'l> Budget<'l> {
+    fn new(limits: &'l Limits) -> Self {
+        Self {
+            limits,
+            bytes: 0,
+            parts: 0,
+            metadata: 0,
+        }
+    }
+    /// The content octets still available.
+    fn remaining(&self) -> usize {
+        self.limits.body_bytes.saturating_sub(self.bytes)
+    }
+    fn bytes(&mut self, n: usize) -> Option<()> {
+        self.bytes = self
+            .bytes
+            .checked_add(n)
+            .filter(|b| *b <= self.limits.body_bytes)?;
+        Some(())
+    }
+    fn part(&mut self) -> Option<()> {
+        self.parts = self
+            .parts
+            .checked_add(1)
+            .filter(|p| *p <= self.limits.form_parts)?;
+        Some(())
+    }
+    fn metadata(&mut self, n: usize) -> Option<()> {
+        self.metadata = self
+            .metadata
+            .checked_add(n)
+            .filter(|m| *m <= self.limits.form_metadata_bytes)?;
+        Some(())
+    }
+}
+
+/// `application/x-www-form-urlencoded` content written as it is charged: each field counts
+/// against `form_parts`, and each byte against `body_bytes` before it is appended.
+struct Urlencoded<'l> {
+    text: String,
+    budget: Budget<'l>,
+}
+impl Urlencoded<'_> {
+    /// Begin a field: one more field, after a `&` when it is not the first.
+    fn field(&mut self) -> Option<()> {
+        self.budget.part()?;
+        if !self.text.is_empty() {
+            self.raw("&")?;
+        }
+        Some(())
+    }
+    /// A delimiter or separator, written as it is.
+    fn raw(&mut self, text: &str) -> Option<()> {
+        self.budget.bytes(text.len())?;
+        self.text.push_str(text);
+        Some(())
+    }
+    /// Octets percent-encoded as query names and values are (OA31-064): every octet outside
+    /// RFC 3986's unreserved set in uppercase hexadecimal, so `~` stays and a space is `%20`.
+    fn encoded(&mut self, octets: &[u8]) -> Option<()> {
+        let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._~".contains(&b);
+        self.escaped(octets, plain, false)
+    }
+    /// Octets as the URL Standard's `application/x-www-form-urlencoded` serializer writes a
+    /// name or value (section 5.2): a space as `+`, ASCII alphanumerics and `*-._` as
+    /// themselves, and every other octet in uppercase hexadecimal.
+    fn serialized(&mut self, octets: &[u8]) -> Option<()> {
+        let plain = |b: u8| b.is_ascii_alphanumeric() || b"*-._".contains(&b);
+        self.escaped(octets, plain, true)
+    }
+    fn escaped(&mut self, octets: &[u8], plain: impl Fn(u8) -> bool, plus: bool) -> Option<()> {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let length = octets.iter().fold(0usize, |n, &b| {
+            n.saturating_add(if plain(b) || (plus && b == b' ') {
+                1
+            } else {
+                3
+            })
+        });
+        self.budget.bytes(length)?;
+        for &b in octets {
+            if plain(b) {
+                self.text.push(char::from(b));
+            } else if plus && b == b' ' {
+                self.text.push('+');
+            } else {
+                self.text.push('%');
+                self.text.push(char::from(HEX[usize::from(b >> 4)]));
+                self.text.push(char::from(HEX[usize::from(b & 15)]));
+            }
+        }
+        Some(())
+    }
+}
+
+/// The `application/x-www-form-urlencoded` content of `body`, within the client's request
+/// limits, or `None` when it cannot be sent here.
 pub(crate) fn urlencoded(
     body: JsonRef<'_>,
     schema: Option<&Value>,
     encoding: Option<&Value>,
-    number_chars: usize,
+    limits: &Limits,
 ) -> Option<String> {
-    let mut pairs: Vec<(String, String)> = Vec::new();
-    for (name, contribution) in members(body, schema, encoding, number_chars, false)? {
-        match contribution {
-            Contribution::Styled(styled) => pairs.extend(styled),
-            Contribution::Media { pieces, .. } => {
-                let name = serialize(name.as_bytes());
-                for piece in pieces {
-                    pairs.push((name.clone(), serialize(&piece.octets)));
+    let mut out = Urlencoded {
+        text: String::new(),
+        budget: Budget::new(limits),
+    };
+    for (name, value, plan) in plan(body, schema, encoding, limits, false)? {
+        match plan {
+            Plan::Styled(encoding) => styled_fields(name, value, &encoding, limits, &mut out)?,
+            Plan::Media { declared, kind } => {
+                for (item, kind) in items(value, kind) {
+                    let piece = piece(
+                        item,
+                        kind,
+                        declared.as_ref(),
+                        limits,
+                        out.budget.remaining(),
+                        true,
+                    )?;
+                    if !urlencoded_text(&piece) {
+                        return None;
+                    }
+                    out.field()?;
+                    out.serialized(name.as_bytes())?;
+                    out.raw("=")?;
+                    out.serialized(&piece.octets)?;
                 }
             }
         }
     }
-    let mut text = String::new();
-    for (i, (name, value)) in pairs.iter().enumerate() {
-        if i > 0 {
-            text.push('&');
-        }
-        text.push_str(name);
-        text.push('=');
-        text.push_str(value);
-    }
-    Some(text)
+    Some(out.text)
 }
 
-/// The `multipart/form-data` fields of `body`, for the client to frame, or `None` when they
-/// cannot be sent here. A member that contributes no part is left out.
+/// The `multipart/form-data` fields of `body`, for the client to frame, within the client's
+/// request limits, or `None` when they cannot be sent here. A member that contributes no
+/// part is left out.
 pub(crate) fn multipart(
     body: JsonRef<'_>,
     schema: Option<&Value>,
     encoding: Option<&Value>,
-    number_chars: usize,
+    limits: &Limits,
 ) -> Option<Vec<Field>> {
+    let mut budget = Budget::new(limits);
     let mut fields = Vec::new();
-    for (name, contribution) in members(body, schema, encoding, number_chars, true)? {
-        let Contribution::Media { pieces, array } = contribution else {
+    for (name, value, plan) in plan(body, schema, encoding, limits, true)? {
+        let Plan::Media { declared, kind } = plan else {
             return None;
         };
-        if pieces.is_empty() {
-            continue;
-        }
         if !name
             .bytes()
             .all(|b| (0x20..0x7F).contains(&b) && !matches!(b, b'"' | b'\\'))
         {
             return None;
         }
-        for piece in &pieces {
+        let mut parts = Vec::new();
+        for (item, kind) in items(value, kind) {
+            let piece = piece(
+                item,
+                kind,
+                declared.as_ref(),
+                limits,
+                budget.remaining(),
+                false,
+            )?;
             if !piece.binary && !text_part(&piece.media, &piece.octets)? {
                 return None;
             }
+            budget.part()?;
+            budget.bytes(piece.octets.len())?;
+            budget.metadata(name.len().saturating_add(piece.media.len()))?;
+            parts.push(piece);
+        }
+        if parts.is_empty() {
+            continue;
         }
         fields.push(Field {
             name: name.to_owned(),
-            parts: pieces,
-            array,
+            parts,
+            array: value.kind() == JsonKind::Array,
         });
     }
     Some(fields)
+}
+
+/// What a media-branch member contributes in order: an array's items, each with the kind
+/// its member gives items, or the value itself. A null member or item contributes nothing.
+fn items(value: JsonRef<'_>, kind: Kind) -> impl Iterator<Item = (JsonRef<'_>, Kind)> {
+    let array = value.kind() == JsonKind::Array;
+    let elements = array
+        .then(|| value.elements())
+        .flatten()
+        .into_iter()
+        .flatten();
+    let single = (!array).then_some(value).into_iter();
+    elements
+        .chain(single)
+        .filter(|v| v.kind() != JsonKind::Null)
+        .map(move |v| (v, kind))
+}
+
+/// Whether text in `application/x-www-form-urlencoded` content can be sent under its media
+/// type: a declared `charset` other than UTF-8 or US-ASCII cannot be, and US-ASCII text
+/// holds only ASCII (OA31-074). Without a `charset`, text is sent as UTF-8, as the URL
+/// Standard's serializer encodes it.
+fn urlencoded_text(piece: &Piece) -> bool {
+    if piece.binary {
+        return true;
+    }
+    let Some(media) = Media::parse(&piece.media) else {
+        return false;
+    };
+    if media.row() != crate::media::Row::Text {
+        return true;
+    }
+    match media.parameter("charset") {
+        None | Some("utf-8") => true,
+        Some("us-ascii") => piece.octets.is_ascii(),
+        Some(_) => false,
+    }
 }
 
 /// Whether a part's octets can be sent under its media type when that type falls in the
@@ -156,37 +335,35 @@ fn text_part(media: &str, octets: &[u8]) -> Option<bool> {
 }
 
 /// The members of a form body in ascending order of their names' UTF-16 code units, each
-/// with what it contributes, or `None` when the body cannot be sent here.
-fn members<'a>(
+/// with how it is written, or `None` when the body cannot be sent here. Null members
+/// contribute nothing; more contributing members than the client's `form_fields` cannot be
+/// sent.
+fn plan<'a>(
     body: JsonRef<'a>,
     schema: Option<&Value>,
     encoding: Option<&Value>,
-    number_chars: usize,
+    limits: &Limits,
     multipart: bool,
-) -> Option<Vec<(&'a str, Contribution)>> {
+) -> Option<Vec<(&'a str, JsonRef<'a>, Plan)>> {
     if schema.is_some_and(|s| s.get("$ref").is_some()) || !encodings_usable(encoding, multipart)? {
         return None;
     }
     let properties = schema.and_then(|s| s.get("properties"));
-    let mut members: Vec<_> = body.members()?.collect();
-    members.sort_by(|a, b| {
-        let (a, b) = (a.name.as_str(), b.name.as_str());
-        a.unwrap_or_default()
-            .encode_utf16()
-            .cmp(b.unwrap_or_default().encode_utf16())
-    });
-    let mut out = Vec::with_capacity(members.len());
-    for member in members {
-        let name = member.name.as_str()?;
-        let value = member.value;
-        if value.kind() == JsonKind::Null {
-            continue;
+    let mut members = Vec::new();
+    for member in body.members()? {
+        if member.value.kind() != JsonKind::Null {
+            members.push((member.name.as_str()?, member.value));
         }
+    }
+    if members.len() > limits.form_fields {
+        return None;
+    }
+    members.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+    let mut out = Vec::with_capacity(members.len());
+    for (name, value) in members {
         let encoding = encoding.and_then(|e| e.get(name));
         if styled(encoding.as_ref()) {
-            let mut pairs = Vec::new();
-            styled_fields(name, value, encoding.as_ref()?, number_chars, &mut pairs)?;
-            out.push((name, Contribution::Styled(pairs)));
+            out.push((name, value, Plan::Styled(encoding?)));
             continue;
         }
         let property = properties.as_ref().and_then(|p| p.get(name));
@@ -211,55 +388,23 @@ fn members<'a>(
             }
             None => None,
         };
-        let breaks = !multipart;
-        if value.kind() == JsonKind::Array
-            && declared
-                .as_ref()
-                .is_none_or(|(_, kind)| *kind != Kind::Json)
-        {
-            // One field per item, each with the media type its items schema gives it.
-            let items = property.as_ref().and_then(|p| p.get("items"));
-            let item_kind = match &declared {
-                Some((_, kind)) => *kind,
-                None if property_type(property.as_ref()).as_deref() == Some("array") => {
-                    default_kind(items.as_ref())
-                }
-                None => Kind::ByValue,
-            };
-            let mut pieces = Vec::new();
-            for item in value.elements()? {
-                if item.kind() == JsonKind::Null {
-                    continue;
-                }
-                pieces.push(piece(
-                    item,
-                    item_kind,
-                    declared.as_ref(),
-                    number_chars,
-                    breaks,
-                )?);
-            }
-            out.push((
-                name,
-                Contribution::Media {
-                    pieces,
-                    array: true,
-                },
-            ));
-            continue;
-        }
+        // A declared `contentType` applies to the member, and to each item of an array.
+        // Otherwise an array's items take the media type its `items` schema gives them
+        // under an array property schema, and the property schema's own otherwise.
         let kind = match &declared {
             Some((_, kind)) => *kind,
+            None if value.kind() == JsonKind::Array
+                && property_type(property.as_ref()).as_deref() == Some("array") =>
+            {
+                let items = property.as_ref().and_then(|p| p.get("items"));
+                if items.as_ref().is_some_and(|i| i.get("$ref").is_some()) {
+                    return None;
+                }
+                default_kind(items.as_ref())
+            }
             None => default_kind(property.as_ref()),
         };
-        let one = piece(value, kind, declared.as_ref(), number_chars, breaks)?;
-        out.push((
-            name,
-            Contribution::Media {
-                pieces: vec![one],
-                array: false,
-            },
-        ));
+        out.push((name, value, Plan::Media { declared, kind }));
     }
     Some(out)
 }
@@ -308,13 +453,15 @@ fn encodings_usable(encoding: Option<&Value>, multipart: bool) -> Option<bool> {
 }
 
 /// A media-branch value's field or part: under `declared`, the member's `contentType` as
-/// written with its kind, or else OAS's default for `kind`. `breaks` makes a line break in
-/// text CR LF, as `application/x-www-form-urlencoded` sends it.
+/// written with its kind, or else OAS's default for `kind`. Its octets are at most
+/// `remaining`. `breaks` makes a line break in text CR LF, as
+/// `application/x-www-form-urlencoded` sends it.
 fn piece(
     value: JsonRef<'_>,
     kind: Kind,
     declared: Option<&(String, Kind)>,
-    number_chars: usize,
+    limits: &Limits,
+    remaining: usize,
     breaks: bool,
 ) -> Option<Piece> {
     let kind = match kind {
@@ -333,9 +480,10 @@ fn piece(
         }
         .to_owned(),
     };
-    Some(Piece {
+    let octets = member_octets(value, kind, limits, remaining, breaks)?;
+    (octets.len() <= remaining).then_some(Piece {
         media,
-        octets: member_octets(value, kind, number_chars, breaks)?,
+        octets,
         binary: kind == Kind::Octets,
     })
 }
@@ -405,26 +553,30 @@ fn content_type(declared: &str) -> Option<Kind> {
     })
 }
 
-/// A media-branch value's octets under a decided `kind`; with `breaks`, a line break in
-/// text, CR LF or a CR or LF alone, is made CR LF.
+/// A media-branch value's octets under a decided `kind`, at most `remaining` of them; with
+/// `breaks`, a line break in text, CR LF or a CR or LF alone, is made CR LF.
 fn member_octets(
     value: JsonRef<'_>,
     kind: Kind,
-    number_chars: usize,
+    limits: &Limits,
+    remaining: usize,
     breaks: bool,
 ) -> Option<Vec<u8>> {
+    let chars = limits.number_conversion_chars;
     match kind {
-        Kind::Json => Some(compact(value, number_chars)?.into_bytes()),
+        Kind::Json => Some(compact(value, chars, limits.depth, remaining)?.into_bytes()),
         Kind::Text => {
-            let text = scalar(value, number_chars)?;
-            Some(if breaks {
-                text.replace("\r\n", "\n")
-                    .replace('\r', "\n")
-                    .replace('\n', "\r\n")
-                    .into_bytes()
+            let text = scalar(value, chars)?;
+            let text = if breaks && text.contains(['\r', '\n']) {
+                Cow::Owned(
+                    text.replace("\r\n", "\n")
+                        .replace('\r', "\n")
+                        .replace('\n', "\r\n"),
+                )
             } else {
-                text.into_bytes()
-            })
+                text
+            };
+            (text.len() <= remaining).then(|| text.into_owned().into_bytes())
         }
         Kind::Octets => crate::content::binary(value),
         Kind::ByValue => None,
@@ -432,77 +584,107 @@ fn member_octets(
 }
 
 /// A scalar as text: a string's characters, a boolean, or a number's canonical numeral.
-fn scalar(value: JsonRef<'_>, number_chars: usize) -> Option<String> {
+fn scalar(value: JsonRef<'_>, number_chars: usize) -> Option<Cow<'_, str>> {
     match value.kind() {
-        JsonKind::String => value.as_str().map(str::to_owned),
-        JsonKind::Boolean => Some(value.text().to_owned()),
-        JsonKind::Number => {
-            crate::number::canonical(value.number_text()?, number_chars).map(|n| n.into_owned())
-        }
+        JsonKind::String => value.as_str().map(Cow::Borrowed),
+        JsonKind::Boolean => Some(Cow::Borrowed(value.text())),
+        JsonKind::Number => crate::number::canonical(value.number_text()?, number_chars),
         _ => None,
     }
 }
 
 /// Compact JSON text: no insignificant whitespace, object members in ascending order of
 /// their names' UTF-16 code units, strings escaped as RFC 8785 escapes them, and numbers as
-/// their canonical numerals.
-pub(crate) fn compact(value: JsonRef<'_>, number_chars: usize) -> Option<String> {
-    let mut out = String::new();
-    write(value, number_chars, &mut out)?;
-    Some(out)
+/// their canonical numerals. `None` past `depth` nested arrays and objects (the client's
+/// `Limits::depth`) or past `limit` bytes of text: nothing is built beyond either.
+pub(crate) fn compact(
+    value: JsonRef<'_>,
+    number_chars: usize,
+    depth: usize,
+    limit: usize,
+) -> Option<String> {
+    let mut out = Compact {
+        text: String::new(),
+        limit,
+        number_chars,
+    };
+    out.write(value, depth)?;
+    Some(out.text)
 }
-fn write(value: JsonRef<'_>, number_chars: usize, out: &mut String) -> Option<()> {
-    match value.kind() {
-        JsonKind::Null | JsonKind::Boolean => out.push_str(value.text()),
-        JsonKind::Number => out.push_str(&crate::number::canonical(
-            value.number_text()?,
-            number_chars,
-        )?),
-        JsonKind::String => out.push_str(&serde_json_compat::to_string(value.as_str()?).ok()?),
-        JsonKind::Array => {
-            out.push('[');
-            for (i, item) in value.elements()?.enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write(item, number_chars, out)?;
-            }
-            out.push(']');
+/// Compact JSON text written within a byte budget.
+struct Compact {
+    text: String,
+    limit: usize,
+    number_chars: usize,
+}
+impl Compact {
+    fn push(&mut self, text: &str) -> Option<()> {
+        if self.text.len().checked_add(text.len())? > self.limit {
+            return None;
         }
-        JsonKind::Object => {
-            let mut members: Vec<_> = value.members()?.collect();
-            members.sort_by(|a, b| {
-                let (a, b) = (a.name.as_str(), b.name.as_str());
-                a.unwrap_or_default()
-                    .encode_utf16()
-                    .cmp(b.unwrap_or_default().encode_utf16())
-            });
-            out.push('{');
-            for (i, member) in members.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&serde_json_compat::to_string(member.name.as_str()?).ok()?);
-                out.push(':');
-                write(member.value, number_chars, out)?;
+        self.text.push_str(text);
+        Some(())
+    }
+    /// One value, with `depth` more levels of arrays and objects allowed inside it.
+    fn write(&mut self, value: JsonRef<'_>, depth: usize) -> Option<()> {
+        match value.kind() {
+            JsonKind::Null | JsonKind::Boolean => self.push(value.text()),
+            JsonKind::Number => {
+                let numeral = crate::number::canonical(value.number_text()?, self.number_chars)?;
+                self.push(&numeral)
             }
-            out.push('}');
+            JsonKind::String => {
+                let escaped = serde_json_compat::to_string(value.as_str()?).ok()?;
+                self.push(&escaped)
+            }
+            JsonKind::Array => {
+                let depth = depth.checked_sub(1)?;
+                self.push("[")?;
+                for (i, item) in value.elements()?.enumerate() {
+                    if i > 0 {
+                        self.push(",")?;
+                    }
+                    self.write(item, depth)?;
+                }
+                self.push("]")
+            }
+            JsonKind::Object => {
+                let depth = depth.checked_sub(1)?;
+                let mut members: Vec<_> = value.members()?.collect();
+                members.sort_by(|a, b| {
+                    let (a, b) = (a.name.as_str(), b.name.as_str());
+                    a.unwrap_or_default()
+                        .encode_utf16()
+                        .cmp(b.unwrap_or_default().encode_utf16())
+                });
+                self.push("{")?;
+                for (i, member) in members.iter().enumerate() {
+                    if i > 0 {
+                        self.push(",")?;
+                    }
+                    let name = serde_json_compat::to_string(member.name.as_str()?).ok()?;
+                    self.push(&name)?;
+                    self.push(":")?;
+                    self.write(member.value, depth)?;
+                }
+                self.push("}")
+            }
         }
     }
-    Some(())
 }
 
-/// The fields a style-branch member contributes, serialized as a `query` parameter with
-/// its Encoding Object's `style` and `explode` would be. `allowReserved` is not
-/// implemented here. A nested value, a combination OAS marks `n/a`, and data holding its
-/// style's delimiter cannot be sent.
+/// The fields a style-branch member contributes, written as a `query` parameter with its
+/// Encoding Object's `style` and `explode` would be, each name and value encoded as in a
+/// query. `allowReserved` is not implemented here. A nested value, a combination OAS marks
+/// `n/a`, and data holding its style's delimiter cannot be sent.
 fn styled_fields(
     name: &str,
     value: JsonRef<'_>,
     encoding: &Value,
-    number_chars: usize,
-    fields: &mut Vec<(String, String)>,
+    limits: &Limits,
+    out: &mut Urlencoded<'_>,
 ) -> Option<()> {
+    let chars = limits.number_conversion_chars;
     if encoding
         .get("allowReserved")
         .is_some_and(|v| v.as_bool() != Some(false))
@@ -526,15 +708,8 @@ fn styled_fields(
     if empty {
         return Some(());
     }
-    let encoded = encode(name);
-    let items: Option<Vec<String>> = match value.kind() {
-        JsonKind::Array => value
-            .elements()?
-            .map(|item| scalar(item, number_chars))
-            .collect(),
-        _ => None,
-    };
-    let members: Option<Vec<(String, String)>> = match value.kind() {
+    // An object's members in ascending order of their names' UTF-16 code units.
+    let members = match value.kind() {
         JsonKind::Object => {
             let mut members: Vec<_> = value.members()?.collect();
             members.sort_by(|a, b| {
@@ -543,72 +718,90 @@ fn styled_fields(
                     .encode_utf16()
                     .cmp(b.unwrap_or_default().encode_utf16())
             });
-            members
-                .iter()
-                .map(|m| Some((m.name.as_str()?.to_owned(), scalar(m.value, number_chars)?)))
-                .collect()
+            Some(members)
         }
         _ => None,
     };
-    if matches!(value.kind(), JsonKind::Array) && items.is_none()
-        || matches!(value.kind(), JsonKind::Object) && members.is_none()
-    {
-        return None;
-    }
-    let join = |parts: &[String], delimiter: &str| {
-        parts
-            .iter()
-            .map(|p| encode(p))
-            .collect::<Vec<_>>()
-            .join(delimiter)
-    };
-    let flat = |members: &[(String, String)]| -> Vec<String> {
-        members
-            .iter()
-            .flat_map(|(k, v)| [k.clone(), v.clone()])
-            .collect()
-    };
+    // An array's items, or an object's names and values in turn, each a scalar's text.
+    let pieces =
+        || -> Box<dyn Iterator<Item = Option<Cow<'_, str>>> + '_> {
+            match (value.kind(), &members) {
+                (JsonKind::Array, _) => Box::new(
+                    value
+                        .elements()
+                        .into_iter()
+                        .flatten()
+                        .map(move |item| scalar(item, chars)),
+                ),
+                (_, Some(members)) => Box::new(members.iter().flat_map(move |m| {
+                    [m.name.as_str().map(Cow::Borrowed), scalar(m.value, chars)]
+                })),
+                _ => Box::new(std::iter::empty()),
+            }
+        };
+    let collection = matches!(value.kind(), JsonKind::Array | JsonKind::Object);
     match (style.as_str(), explode) {
-        ("form", _) if items.is_none() && members.is_none() => {
-            fields.push((encoded, encode(&scalar(value, number_chars)?)));
+        ("form", _) if !collection => {
+            let text = scalar(value, chars)?;
+            out.field()?;
+            out.encoded(name.as_bytes())?;
+            out.raw("=")?;
+            out.encoded(text.as_bytes())?;
+        }
+        ("form", true) if value.kind() == JsonKind::Array => {
+            for item in pieces() {
+                let item = item?;
+                out.field()?;
+                out.encoded(name.as_bytes())?;
+                out.raw("=")?;
+                out.encoded(item.as_bytes())?;
+            }
         }
         ("form", true) => {
-            if let Some(items) = items {
-                for item in items {
-                    fields.push((encoded.clone(), encode(&item)));
-                }
-            } else {
-                for (k, v) in members? {
-                    fields.push((encode(&k), encode(&v)));
-                }
+            for member in members.iter().flatten() {
+                let value = scalar(member.value, chars)?;
+                out.field()?;
+                out.encoded(member.name.as_str()?.as_bytes())?;
+                out.raw("=")?;
+                out.encoded(value.as_bytes())?;
             }
         }
-        ("form", false) => {
-            let parts = items.unwrap_or_else(|| flat(&members.unwrap_or_default()));
-            fields.push((encoded, join(&parts, ",")));
-        }
-        (delimited @ ("spaceDelimited" | "pipeDelimited"), false) => {
-            let (raw, spelled) = if delimited == "spaceDelimited" {
-                (' ', "%20")
-            } else {
-                ('|', "%7C")
+        (joined @ ("form" | "spaceDelimited" | "pipeDelimited"), false) => {
+            let (raw, spelled) = match joined {
+                "spaceDelimited" => (Some(' '), "%20"),
+                "pipeDelimited" => (Some('|'), "%7C"),
+                _ => (None, ","),
             };
-            let parts = match (items, members) {
-                (Some(items), _) => items,
-                (_, Some(members)) => flat(&members),
-                _ => return None,
-            };
-            if parts.iter().any(|p| p.contains(raw)) {
+            if !collection {
                 return None;
             }
-            fields.push((encoded, join(&parts, spelled)));
-        }
-        ("deepObject", true) => {
-            for (k, v) in members? {
-                if k.contains(['[', ']']) {
+            out.field()?;
+            out.encoded(name.as_bytes())?;
+            out.raw("=")?;
+            for (i, piece) in pieces().enumerate() {
+                let piece = piece?;
+                if raw.is_some_and(|raw| piece.contains(raw)) {
                     return None;
                 }
-                fields.push((format!("{encoded}%5B{}%5D", encode(&k)), encode(&v)));
+                if i > 0 {
+                    out.raw(spelled)?;
+                }
+                out.encoded(piece.as_bytes())?;
+            }
+        }
+        ("deepObject", true) => {
+            for member in members.as_ref()? {
+                let key = member.name.as_str()?;
+                if key.contains(['[', ']']) {
+                    return None;
+                }
+                let value = scalar(member.value, chars)?;
+                out.field()?;
+                out.encoded(name.as_bytes())?;
+                out.raw("%5B")?;
+                out.encoded(key.as_bytes())?;
+                out.raw("%5D=")?;
+                out.encoded(value.as_bytes())?;
             }
         }
         _ => return None,
@@ -616,33 +809,90 @@ fn styled_fields(
     Some(())
 }
 
-/// Text percent-encoded as query names and values are: every octet outside RFC 3986's
-/// unreserved set (section 2.3) in uppercase hexadecimal, so `~` stays and a space is
-/// `%20`.
-fn encode(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openbindings::JsonValue;
+
+    #[test]
+    fn form_content_is_bounded_before_it_is_built() {
+        // A 1 KiB name repeated by 64 items needs 64 KiB of fields; with a 4 KiB body budget
+        // the content refuses at the budget, and nothing past it is written.
+        let body = JsonValue::parse(format!(
+            r#"{{"{}":[{}]}}"#,
+            "n".repeat(1024),
+            vec!["0"; 64].join(",")
+        ))
+        .unwrap();
+        let limits = |body_bytes: usize, form_parts: usize| Limits {
+            body_bytes,
+            form_parts,
+            ..Limits::default()
+        };
+        assert!(urlencoded(body.view(), None, None, &limits(4096, 1024)).is_none());
+        // The same budget for each limit: 64 fields of 1,026 bytes, with the 63 `&`.
+        let fits = 64 * 1026 + 63;
+        let text = urlencoded(body.view(), None, None, &limits(fits, 64)).unwrap();
+        assert_eq!(text.len(), fits);
+        assert!(urlencoded(body.view(), None, None, &limits(fits - 1, 64)).is_none());
+        assert!(urlencoded(body.view(), None, None, &limits(fits, 63)).is_none());
+        // Each exploded style-branch pair counts too.
+        let encoding = Value::parse(
+            format!(r#"{{"{}":{{"style":"form"}}}}"#, "n".repeat(1024)),
+            Limits::default(),
+        )
+        .unwrap();
+        assert!(urlencoded(body.view(), None, Some(&encoding), &limits(4096, 1024)).is_none());
+        assert!(urlencoded(body.view(), None, Some(&encoding), &limits(fits, 64)).is_some());
+        // Multipart parts are charged alike, with the name and media type each copies: 64
+        // parts of 1,024 + 10 bytes of metadata.
+        let metadata = |form_parts, form_metadata_bytes| Limits {
+            form_parts,
+            form_metadata_bytes,
+            ..Limits::default()
+        };
+        let copied = 64 * (1024 + "text/plain".len());
+        assert_eq!(
+            multipart(body.view(), None, None, &metadata(64, copied)).unwrap()[0]
+                .parts
+                .len(),
+            64
+        );
+        assert!(multipart(body.view(), None, None, &metadata(63, copied)).is_none());
+        assert!(multipart(body.view(), None, None, &metadata(64, copied - 1)).is_none());
+        // More contributing members than `form_fields` cannot be sent.
+        let wide = JsonValue::parse(r#"{"a":1,"b":2,"c":null}"#).unwrap();
+        let fields = |form_fields| Limits {
+            form_fields,
+            ..Limits::default()
+        };
+        assert!(urlencoded(wide.view(), None, None, &fields(1)).is_none());
+        assert_eq!(
+            urlencoded(wide.view(), None, None, &fields(2)).as_deref(),
+            Some("a=1&b=2")
+        );
     }
-    out
-}
-/// Octets as the URL Standard's `application/x-www-form-urlencoded` serializer writes a
-/// name or value (section 5.2): a space as `+`, ASCII alphanumerics and `*-._` as
-/// themselves, and every other octet in uppercase hexadecimal.
-pub(crate) fn serialize(octets: &[u8]) -> String {
-    let mut out = String::with_capacity(octets.len());
-    for &b in octets {
-        if b.is_ascii_alphanumeric() || b"*-._".contains(&b) {
-            out.push(char::from(b));
-        } else if b == b' ' {
-            out.push('+');
-        } else {
-            out.push_str(&format!("%{b:02X}"));
+
+    #[test]
+    fn compact_json_is_bounded_in_depth_and_length() {
+        let nested = |levels: usize| format!("{}1{}", "[".repeat(levels), "]".repeat(levels));
+        for (levels, depth, written) in [(200, 128, false), (128, 128, true), (129, 128, false)] {
+            let value = JsonValue::parse(nested(levels)).unwrap();
+            assert_eq!(
+                compact(value.view(), 256, depth, usize::MAX).is_some(),
+                written,
+                "{levels} levels at depth {depth}"
+            );
         }
+        // A number's numeral can be far longer than its text; nothing past the limit is
+        // written.
+        let value = JsonValue::parse(format!("[{}]", vec!["1e200"; 100].join(","))).unwrap();
+        let full = compact(value.view(), 256, 128, usize::MAX).unwrap();
+        assert_eq!(full.len(), 2 + 100 * 201 + 99);
+        assert_eq!(
+            compact(value.view(), 256, 128, full.len()).as_deref(),
+            Some(full.as_str())
+        );
+        assert!(compact(value.view(), 256, 128, full.len() - 1).is_none());
     }
-    out
 }

@@ -613,3 +613,82 @@ async fn multipart_bodies_are_parts_in_name_order_framed_by_the_client() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_form_array_member_is_one_field_per_item_under_its_media_type() {
+    // OA31-080: an array member is one field per item, each with the media type OA31-078
+    // gives it, a declared `contentType` included; a null item contributes nothing. An item
+    // schema reached through `$ref` is not read here, and text in an explicit charset other
+    // than UTF-8 holds only what that charset can (OA31-074).
+    let form = |schema: Value, encoding: Value| {
+        json!({"post": {
+            "requestBody": {"content": {"application/x-www-form-urlencoded": {"schema": schema, "encoding": encoding}}},
+            "responses": {"204": {"description": "empty"}}
+        }})
+    };
+    let mut document = document("3.1.2");
+    document["components"] = json!({"schemas": {"S": {"type": "string"}}});
+    let paths = document["paths"].as_object_mut().unwrap();
+    paths.insert(
+        "/json-items".into(),
+        form(json!({}), json!({"x": {"contentType": "application/json"}})),
+    );
+    paths.insert(
+        "/object-items".into(),
+        form(
+            json!({"type": "object", "properties": {"x": {"type": "object"}}}),
+            json!({}),
+        ),
+    );
+    paths.insert(
+        "/referenced-items".into(),
+        form(
+            json!({"type": "object", "properties": {"x": {"type": "array", "items": {"$ref": "#/components/schemas/S"}}}}),
+            json!({}),
+        ),
+    );
+    paths.insert(
+        "/ascii".into(),
+        form(
+            json!({}),
+            json!({"x": {"contentType": "text/plain; charset=us-ascii"}, "y": {"contentType": "text/plain; charset=utf-8"}}),
+        ),
+    );
+    let src = source(KIND_31, &document, None);
+    let sent = |path: &'static str, input: &'static str| {
+        let src = &src;
+        async move { send(src, path, "post", None, input).await }
+    };
+    let wire = sent("/json-items", r#"{"body":{"x":[1,null,{"b":2,"a":"é"}]}}"#)
+        .await
+        .unwrap();
+    assert_eq!(
+        wire.body.as_deref(),
+        Some("x=1&x=%7B%22a%22%3A%22%C3%A9%22%2C%22b%22%3A2%7D")
+    );
+    // A property schema of type object makes each item JSON.
+    let wire = sent("/object-items", r#"{"body":{"x":["s",true]}}"#)
+        .await
+        .unwrap();
+    assert_eq!(wire.body.as_deref(), Some("x=%22s%22&x=true"));
+    // An item schema behind `$ref` is refused, not read as a schema without `type`.
+    assert_eq!(
+        sent("/referenced-items", r#"{"body":{"x":["QQ=="]}}"#)
+            .await
+            .unwrap_err()
+            .code(),
+        "ERR_REFUSED"
+    );
+    // US-ASCII text holds no "é"; UTF-8 text does.
+    assert_eq!(
+        sent("/ascii", r#"{"body":{"x":"é"}}"#)
+            .await
+            .unwrap_err()
+            .code(),
+        "ERR_REFUSED"
+    );
+    let wire = sent("/ascii", r#"{"body":{"x":"e","y":"é"}}"#)
+        .await
+        .unwrap();
+    assert_eq!(wire.body.as_deref(), Some("x=e&y=%C3%A9"));
+}
