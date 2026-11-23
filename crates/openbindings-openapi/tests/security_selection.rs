@@ -769,3 +769,73 @@ async fn a_challenge_carries_only_absolute_https_oauth_urls_from_the_entry_docum
         );
     }
 }
+
+#[tokio::test]
+async fn an_http_scheme_other_than_basic_or_bearer_disables_its_alternative() {
+    // OA31-098: an alternative naming an `http` scheme whose `scheme` is neither `basic` nor
+    // `bearer` is unusable, and OA31-132 excludes such schemes, applied by that rule. Beside
+    // a usable alternative the target is called under it; with none, a pull reports the
+    // target excluded under OA31-098, and a call refuses.
+    for (kind, version) in KINDS {
+        let mut document = document(version);
+        document["components"]["securitySchemes"]["Digest"] =
+            json!({"type": "http", "scheme": "Digest"});
+        let paths = document["paths"].as_object_mut().unwrap();
+        let get = |security: Value| json!({"get": {"security": security, "responses": {"204": {"description": "empty"}}}});
+        paths.insert("/digest".into(), get(json!([{"Digest": []}])));
+        paths.insert(
+            "/digest-or-token".into(),
+            get(json!([{"Digest": []}, {"Token": []}])),
+        );
+        paths.insert(
+            "/digest-and-token".into(),
+            get(json!([{"Digest": [], "Token": []}])),
+        );
+        let src = source(kind, &document, None);
+        let wire = send(&src, "/digest-or-token", Some(&context(&["Token"])))
+            .await
+            .unwrap();
+        assert_eq!(
+            credentials(&wire),
+            [("authorization", "Bearer fixture-Token")],
+            "{version}"
+        );
+        // The disabled alternative is never offered, and naming it asks for a usable one.
+        let error = send(&src, "/digest-or-token", None).await.unwrap_err();
+        assert_eq!(offered(&error), [vec!["Token".to_owned()]], "{version}");
+        let named = json!({"security": ["Digest"]});
+        let error = send(&src, "/digest-or-token", Some(&named))
+            .await
+            .unwrap_err();
+        assert_eq!(offered(&error), [vec!["Token".to_owned()]], "{version}");
+        let result = sdk::pulled(&OpenApi::default(), &src.kind, &src.data).await;
+        let report = sdk::result_json(&result)["report"].clone();
+        let omitted = report["omitted"].as_array().unwrap();
+        for path in ["digest", "digest-and-token"] {
+            let entry = omitted
+                .iter()
+                .find(|e| e["details"]["target"] == format!("/paths/~1{path}/get"))
+                .unwrap();
+            assert_eq!(entry["status"], "excluded", "{version} {path}");
+            assert_eq!(
+                entry["reasonCode"], "openbindings.openapi.security-scheme-excluded",
+                "{version} {path}"
+            );
+            assert_eq!(entry["rule"], "OA31-098", "{version} {path}");
+            assert_eq!(
+                send(&src, &format!("/{path}"), Some(&context(&["Token"])))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED",
+                "{version} {path}"
+            );
+        }
+        assert!(
+            !omitted
+                .iter()
+                .any(|e| e["details"]["target"] == "/paths/~1digest-or-token/get"),
+            "{version}"
+        );
+    }
+}

@@ -40,6 +40,9 @@ pub(crate) struct Server {
     /// Whether the URL is relative with no base, or resolves against its base to a URL
     /// that is not `http` or `https`: only a base URL of the caller's own can stand for it.
     needs_base: bool,
+    /// Whether the URL as written names a scheme other than `http` or `https`, a server the
+    /// kinds exclude (OA31-093, OA31-132).
+    excluded: bool,
     /// Whether the declaration is in a resource obtained by reference, not the entry
     /// document. Such a server is live input: see [`Server::admits_live`].
     live: bool,
@@ -472,8 +475,12 @@ impl Lists {
         if let Some(Some(base)) = &base {
             charge(budget, base.len())?;
         }
+        // With every effective server another protocol's, the target is excluded under
+        // OA31-093, which applies that exclusion.
         Ok(if servers.iter().any(|s| s.usable || s.needs_base) {
             Ok(Arc::from(servers))
+        } else if !servers.is_empty() && servers.iter().all(|s| s.excluded) {
+            Err("server-scheme-excluded")
         } else {
             Err("server-profile-unimplemented")
         })
@@ -563,9 +570,16 @@ fn declare(
         target: None,
         usable: false,
         needs_base: false,
+        excluded: false,
         live: false,
         duplicates: Vec::new(),
     };
+    server.excluded = absolute(&server.url)
+        && server.url.split_once(':').is_some_and(|(scheme, _)| {
+            !["http", "https"]
+                .iter()
+                .any(|s| scheme.eq_ignore_ascii_case(s))
+        });
     let Some(mut declared) = declared_variables(variables, openapi30, control)? else {
         return Ok(server);
     };

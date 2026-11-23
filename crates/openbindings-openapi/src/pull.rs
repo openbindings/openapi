@@ -35,9 +35,34 @@ pub(crate) const MEDIA_EXCLUDED: &str = "request-media-excluded";
 /// not a media type, carries `boundary`, holds CR or LF or repeats another, which makes the
 /// body unusable (OA31-035).
 pub(crate) const MEDIA_UNUSABLE: &str = "request-media-unusable";
-/// The rule that applies that exclusion; the 3.0 kind incorporates it.
-const MEDIA_EXCLUDED_RULE: &str = "OA31-073";
-const MEDIA_EXCLUDED_MESSAGE: &str = "The request body declares only multipart media other than multipart/form-data, which the kind excludes.";
+const MEDIA_EXCLUDED_MESSAGE: &str = "The request body is required and declares only multipart media other than multipart/form-data, which the kind excludes.";
+/// The exclusions of the kinds' table (OA31-132) a target can meet, by reason: the rule that
+/// applies each, which the 3.0 kind incorporates, and what the report says.
+const EXCLUSIONS: [(&str, &str, &str); 4] = [
+    (MEDIA_EXCLUDED, "OA31-073", MEDIA_EXCLUDED_MESSAGE),
+    (
+        "security-scheme-excluded",
+        "OA31-098",
+        "Every security alternative names an http scheme other than basic or bearer, which the kind excludes.",
+    ),
+    (
+        "server-scheme-excluded",
+        "OA31-093",
+        "Every effective server's scheme is neither http nor https, which the kind excludes.",
+    ),
+    (
+        "parameter-style-unusable",
+        "OA31-059",
+        "A required parameter's style and explode form a combination OAS marks n/a, which the kind excludes.",
+    ),
+];
+/// The rule and message of the kinds' exclusion `reason` names, if it names one.
+fn exclusion(reason: &str) -> Option<(&'static str, &'static str)> {
+    EXCLUSIONS
+        .iter()
+        .find(|(excluded, ..)| *excluded == reason)
+        .map(|(_, rule, message)| (*rule, *message))
+}
 const KEY_UNRESOLVED: &str = "No generated operation key is unique for this target; the target is not declared invalid or excluded by a kind rule";
 const KEY_OCCUPIED: &str = "The document already has a binding under this target's generated key.";
 const COMPARISON: &str =
@@ -888,11 +913,11 @@ impl<'a> Pull<'a> {
         message: &str,
         unit: &analysis::Unit,
     ) -> Result<(), Error> {
-        let excluded = reason == MEDIA_EXCLUDED;
+        let excluded = exclusion(reason);
         let mut entry = BTreeMap::from([
             (
                 "status",
-                text(if excluded {
+                text(if excluded.is_some() {
                     "excluded"
                 } else {
                     "implementation-unsupported"
@@ -901,19 +926,15 @@ impl<'a> Pull<'a> {
             ("reasonCode", text(&crate::qualified(reason))?),
             (
                 "message",
-                text(if excluded {
-                    MEDIA_EXCLUDED_MESSAGE
-                } else {
-                    message
-                })?,
+                text(excluded.map_or(message, |(_, message)| message))?,
             ),
             (
                 "details",
                 object(BTreeMap::from([("target", text(&unit.source_ref)?)]))?,
             ),
         ]);
-        if excluded {
-            entry.insert("rule", text(MEDIA_EXCLUDED_RULE)?);
+        if let Some((rule, _)) = excluded {
+            entry.insert("rule", text(rule)?);
         }
         if let Some(key) = key {
             entry.insert("item", text(&format!("operations/{key}"))?);
@@ -1078,11 +1099,7 @@ const WEBHOOK_RULE: &str = "OA31-025";
 /// What a report says of a target this implementation has no profile for: that a kind
 /// excludes it, or that this implementation cannot represent it.
 fn profile_message(reason: &str) -> &'static str {
-    if reason == MEDIA_EXCLUDED {
-        MEDIA_EXCLUDED_MESSAGE
-    } else {
-        PROFILE_UNSUPPORTED
-    }
+    exclusion(reason).map_or(PROFILE_UNSUPPORTED, |(_, message)| message)
 }
 
 /// A closed object schema's property schema.

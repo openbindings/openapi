@@ -144,6 +144,19 @@ fn kind_of(document: &Value) -> &'static str {
     }
 }
 
+/// The pull's report entry omitting the target at `pointer`.
+async fn omission(document: &Value, pointer: &str) -> Value {
+    let data = sdk::source_data(document, None);
+    let result = sdk::pulled(&OpenApi::default(), kind_of(document), &data).await;
+    sdk::result_json(&result)["report"]["omitted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["details"]["target"] == pointer)
+        .cloned()
+        .unwrap()
+}
+
 /// The pull's omissions for a document: each target pointer with its reason code.
 async fn omitted(document: &Value) -> Vec<(String, String)> {
     let data = sdk::source_data(document, None);
@@ -164,7 +177,9 @@ async fn a_query_style_combination_oas_marks_not_applicable_is_refused_before_an
     // exploded, have no serialization; neither does `deepObject` under a parameter name
     // holding a bracket, its delimiter's written form (OA31-067). Known from the description,
     // a required such parameter makes the target unusable, and a value for an optional one
-    // cannot be sent.
+    // cannot be sent. The `n/a` combinations are an exclusion of the kinds (OA31-132), so a
+    // pull reports such a target excluded under OA31-059; the bracket is a pin of what
+    // cannot be sent, no exclusion.
     let styles = [
         json!({"style": "deepObject"}),
         json!({"style": "deepObject", "explode": false}),
@@ -206,6 +221,9 @@ async fn a_query_style_combination_oas_marks_not_applicable_is_refused_before_an
                 )],
                 "{ask:?} {style}"
             );
+            let entry = omission(&required, "/paths/~1items/get").await;
+            assert_eq!(entry["status"], "excluded", "{ask:?} {style}");
+            assert_eq!(entry["rule"], "OA31-059", "{ask:?} {style}");
             let optional = document(
                 ask,
                 "/items",
@@ -254,15 +272,21 @@ async fn a_query_style_combination_oas_marks_not_applicable_is_refused_before_an
         );
         check(Case {
             name: &format!("{ask:?} a bracketed deepObject name"),
-            document: bracketed,
+            document: bracketed.clone(),
             binding: json!({"path": "/items", "method": "get"}),
             context: None,
             refused: Some(r#"{"query":{"f[x]":{"a":"1"}}}"#),
             challenged: None,
-            reason: "parameter-style-unusable",
+            reason: "parameter-name-unusable",
             every_input: true,
         })
         .await;
+        let entry = omission(&bracketed, "/paths/~1items/get").await;
+        assert_eq!(entry["status"], "implementation-unsupported", "{ask:?}");
+        assert_eq!(
+            entry["reasonCode"], "openbindings.openapi.parameter-name-unusable",
+            "{ask:?}"
+        );
     }
 }
 

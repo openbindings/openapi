@@ -346,8 +346,11 @@ What the request carries:
   cannot be sent, and is refused before any challenge. A combination OAS marks `n/a`
   (`deepObject` without `explode: true`, `spaceDelimited` or `pipeDelimited` exploded), and
   `deepObject` under a parameter name holding `[` or `]`, serializes no value at all: a
-  required such parameter makes the target unusable (`parameter-style-unusable`), and a
-  value for an optional one refuses.
+  required such parameter makes the target unusable, and a value for an optional one
+  refuses. The `n/a` combinations are an exclusion of the kinds (OA31-132), so a pull
+  reports such a target `excluded` under `OA31-059` (`parameter-style-unusable`); the
+  bracketed name, which OA31-067 says cannot be sent, is implementation-unsupported
+  (`parameter-name-unusable`).
 - `allowReserved` applies to query parameters only; elsewhere it changes nothing. Under
   it, a query value's reserved characters and valid percent-encoded triples pass
   unencoded, except `#`, `&`, `+`, `=`, `[`, `]` and `'`, which stay encoded, so
@@ -464,7 +467,10 @@ non-string, and in the 3.1 kind one that is empty or omits the default. In the 3
 defect, the default is inserted when nothing is supplied, and a supplied value is accepted
 when the `enum` lists it or it equals the default. An operation none of whose effective servers can be
 used, and none of which needs a base URL, is implementation-unsupported
-(`openbindings.openapi.server-profile-unimplemented`).
+(`openbindings.openapi.server-profile-unimplemented`), unless every one of them names a
+scheme other than `http` or `https` as written: the kinds exclude such servers (OA31-132),
+so a pull reports that operation `excluded` under `OA31-093`
+(`openbindings.openapi.server-scheme-excluded`).
 
 The target sent is the URL Standard's serialization of the URL built: lowercase scheme
 and host, the default port dropped, IDNA A-labels, IPv4 and IPv6 in their one spelling.
@@ -1077,8 +1083,11 @@ oversized portable error becomes `ERR_EXECUTION_FAILED`, with zero host entries 
 path, under its existing behavior. No truncated challenge is offered as a usable subset.
 These are implementation policies, not requirements imposed on generic interfaces.
 
-mutualTLS and http schemes other than basic and bearer remain unsupported, and an
-effective alternative using one excludes that operation as a whole in this profile. A
+mutualTLS remains unsupported, and an effective alternative using it excludes that
+operation as a whole in this profile. An http scheme other than basic and bearer, which
+the kinds exclude (OA31-132), makes its alternative unusable (OA31-098) and disables only
+that alternative; an operation whose every alternative names one is reported `excluded`
+under `OA31-098` (`openbindings.openapi.security-scheme-excluded`). A
 defect a kind rule names disables only its alternative: two credentials at one name of a
 location (header names compared ignoring case), an API key whose name is not a token, a
 header API key an API key cannot use ([fields the kinds set](#fields-the-kinds-set)), or
@@ -1310,10 +1319,15 @@ has a binding under the target's binding key, the target is omitted as
 implementation-unsupported with `openbindings.openapi.binding-key-occupied`; the key is
 never changed to avoid it. Implementation-unsupported omissions carry the target's
 operation pointer as `details.target` and, when it has one, its key as `item`. Each
-webhook is reported as `excluded` under rule `OA31-025`, and so is a target whose required
-request body declares only `multipart/*` types other than `multipart/form-data`, under rule
-`OA31-073` (`request-media-excluded`); a TRACE target stays implementation-unsupported
-(`unqualified-method`), whatever its body. A report is exhaustive when the
+webhook is reported as `excluded` under rule `OA31-025`. So is a target that needs
+something else the kinds' exclusions table lists (OA31-132), under the rule that applies
+it: a required request body declaring only `multipart/*` types other than
+`multipart/form-data` under `OA31-073` (`request-media-excluded`), every security
+alternative naming an http scheme other than basic or bearer under `OA31-098`
+(`security-scheme-excluded`), every effective server of another scheme than `http` or
+`https` under `OA31-093` (`server-scheme-excluded`), and a required parameter whose style
+combination OAS marks `n/a` under `OA31-059` (`parameter-style-unusable`). A TRACE target
+stays implementation-unsupported (`unqualified-method`), whatever its body. A report is exhaustive when the
 supplied resources establish every interaction; otherwise its limitation is
 `openbindings.openapi.inventory-incomplete`, with the resources that would establish
 more.

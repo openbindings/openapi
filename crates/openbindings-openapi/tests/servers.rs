@@ -660,7 +660,6 @@ async fn server_declarations_this_implementation_cannot_send_to_are_refused() {
         for servers in [
             json!([{"url": "https://query.example.test/?tenant=a"}]),
             json!([{"url": "https://fragment.example.test/#top"}]),
-            json!([{"url": "ftp://files.example.test"}]),
             json!([{"url": "https://{host}.example.test"}]),
             json!([{"url": "https://{host}.example.test", "variables": {"host": {}}}]),
             json!([{"url": "https://{host}.example.test", "variables": {"host": {"default": "a", "enum": [1]}}}]),
@@ -695,6 +694,58 @@ async fn server_declarations_this_implementation_cannot_send_to_are_refused() {
             .unwrap_err()
             .code(),
             "ERR_REFUSED"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_target_whose_every_server_is_another_protocols_is_excluded() {
+    // OA31-132 excludes servers whose scheme is not `http` or `https`, applied by OA31-093:
+    // a target with no other effective server is outside the kind, which a pull reports as
+    // an exclusion under that rule. Beside an `https` server, such a server is no choice.
+    for (kind, version) in KINDS {
+        for servers in [
+            json!([{"url": "ftp://files.example.test"}]),
+            json!([{"url": "wss://a.example.test"}, {"url": "ftp://b.example.test"}]),
+        ] {
+            let src = source(kind, &ping(version, Some(servers.clone())), Some(LOCATION));
+            let result = sdk::pulled(&OpenApi::default(), &src.kind, &src.data).await;
+            let entry = sdk::result_json(&result)["report"]["omitted"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["details"]["target"] == "/paths/~1ping/get")
+                .cloned()
+                .unwrap();
+            assert_eq!(entry["status"], "excluded", "{version} {servers}");
+            assert_eq!(
+                entry["reasonCode"], "openbindings.openapi.server-scheme-excluded",
+                "{version} {servers}"
+            );
+            assert_eq!(entry["rule"], "OA31-093", "{version} {servers}");
+            assert_eq!(
+                targets(&src, "/ping", "get", None)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED",
+                "{version} {servers}"
+            );
+        }
+        // Beside an unusable `https` server, the exclusion no longer accounts for the
+        // target alone.
+        let servers =
+            json!([{"url": "ftp://files.example.test"}, {"url": "https://q.example.test/?a=1"}]);
+        let src = source(kind, &ping(version, Some(servers)), Some(LOCATION));
+        unsupported(&src, "server-profile-unimplemented").await;
+        let servers =
+            json!([{"url": "ftp://files.example.test"}, {"url": "https://plain.example.test"}]);
+        let src = source(kind, &ping(version, Some(servers)), None);
+        let error = targets(&src, "/ping", "get", None).await.unwrap_err();
+        assert_eq!(
+            sdk::server_choices(&challenge(&error)),
+            ["https://plain.example.test"],
+            "{version}"
         );
     }
 }

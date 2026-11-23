@@ -28,6 +28,9 @@ pub(crate) enum Family {
     Basic,
     /// An API key, in the location the scheme declares: `header`, `query` or `cookie`.
     Key(&'static str),
+    /// An `http` scheme other than `basic` and `bearer`, which the kinds exclude
+    /// (OA31-098): its alternative is unusable, so no credential is read or sent for it.
+    Excluded,
 }
 impl Family {
     /// What a challenge says the credential is.
@@ -40,6 +43,7 @@ impl Family {
             Self::Key("query") => "An API key, sent in the query parameter the scheme declares.",
             Self::Key("cookie") => "An API key, sent in the cookie the scheme declares.",
             Self::Key(_) => "An API key, sent in the header the scheme declares.",
+            Self::Excluded => "A credential for an HTTP authentication scheme the kind excludes.",
         }
     }
     /// Whether a credential value can be sent in this family's place: a bearer token is a
@@ -48,7 +52,7 @@ impl Family {
     /// unchanged; one in the query is encoded as query values are.
     fn sendable(self, value: &str) -> bool {
         match self {
-            Self::Basic => false,
+            Self::Basic | Self::Excluded => false,
             Self::Bearer => {
                 let token = value.trim_end_matches('=');
                 !token.is_empty()
@@ -76,6 +80,8 @@ impl Family {
                         && names.insert(m.name.text())
                 }) && names.len() == 2
             }),
+            // Never read, so in no form it could fail.
+            Self::Excluded => true,
             _ => value.as_str().is_some(),
         }
     }
@@ -102,6 +108,7 @@ impl Family {
         let value = value.as_str().filter(|v| self.sendable(v))?;
         Some(match self {
             Self::Key(_) => Credential::api_key(value, origins),
+            Self::Excluded => return None,
             _ => Credential::bearer(value, origins),
         })
     }
@@ -119,6 +126,8 @@ pub(crate) struct Alternative {
     /// Each OAuth 2.0 or OpenID Connect scheme's `oauth2` annotation, as JSON text.
     pub oauth2: BTreeMap<String, String>,
     pub defective: bool,
+    /// Whether it names a scheme the kinds exclude, which makes it unusable (OA31-098).
+    pub excluded: bool,
 }
 
 /// What security is selected for: the target, the checked context, where the request goes,

@@ -364,15 +364,9 @@ pub async fn suite(v30: bool) {
         );
     }
     let roles_in_30 = v30.then_some("roles");
-    for n in [
-        "mixed-unsupported",
-        "unknown",
-        "mtls",
-        "collision",
-        "key-collision",
-    ]
-    .into_iter()
-    .chain(roles_in_30)
+    for n in ["unknown", "mtls", "collision", "key-collision"]
+        .into_iter()
+        .chain(roles_in_30)
     {
         let s = source(kind, &variants[n].to_string());
         let seen = Rc::new(Seen::default());
@@ -400,11 +394,14 @@ pub async fn suite(v30: bool) {
         )));
         assert!(!pulled.operations().is_empty());
     }
+    // An http scheme other than basic or bearer disables only its own alternative
+    // (OA31-098), so `mixed-unsupported` is called under its bearer one.
     for (n, names) in [
         ("two-keys", vec!["PartnerKey", "SecondKey"]),
         ("duplicate-alternatives", vec!["ServiceToken"]),
         ("anonymous", vec![]),
         ("reordered", vec!["PartnerKey"]),
+        ("mixed-unsupported", vec!["ServiceToken"]),
     ] {
         let s = source(kind, &variants[n].to_string());
         let mut c = context(&names);

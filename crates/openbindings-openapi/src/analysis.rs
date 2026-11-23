@@ -742,6 +742,15 @@ fn profile(
                         };
                         (Family::Key(location), location, name.as_str())
                     }
+                    // An `http` scheme other than `basic` and `bearer` makes its alternative
+                    // unusable (OA31-098), a scheme the kinds exclude (OA31-132); other
+                    // alternatives stay usable.
+                    SecurityScheme::Unsupported { type_name } if type_name.starts_with("http:") => {
+                        alternative.defective = true;
+                        alternative.excluded = true;
+                        alternative.schemes.insert(r.name.clone(), Family::Excluded);
+                        continue;
+                    }
                     _ => return Err("security-unimplemented"),
                 };
                 // An API key whose name is not a token, a header API key at a field that
@@ -869,18 +878,23 @@ fn profile(
                 _ => QueryKind::Form,
             };
             // A combination OAS marks `n/a`, `deepObject` without `explode` and a delimited
-            // style exploded, serializes no value (OA31-059), and neither does `deepObject`
-            // under a name holding a bracket, its delimiter's written form (OA31-067): a
-            // required such parameter makes the target unusable, and a value for an optional
-            // one cannot be sent.
+            // style exploded, serializes no value (OA31-059), an exclusion of the kinds
+            // (OA31-132); and `deepObject` under a name holding a bracket, its delimiter's
+            // written form, cannot be sent (OA31-067). A required such parameter makes the
+            // target unusable, and a value for an optional one cannot be sent.
             let combination = match style {
-                QueryKind::DeepObject => !explode || name.contains(['[', ']']),
+                QueryKind::DeepObject => !explode,
                 QueryKind::SpaceDelimited | QueryKind::PipeDelimited => explode,
                 QueryKind::Form => false,
             };
-            if combination {
+            let bracketed = style == QueryKind::DeepObject && name.contains(['[', ']']);
+            if combination || bracketed {
                 if param.required() {
-                    return Err("parameter-style-unusable".into());
+                    return Err(if combination {
+                        "parameter-style-unusable".into()
+                    } else {
+                        "parameter-name-unusable".into()
+                    });
                 }
                 unsendable.insert(("query", name.clone()));
             }
@@ -917,8 +931,14 @@ fn profile(
                 .is_some_and(|p| p.contains_key(name))
         });
     }
+    // With every alternative needing a scheme the kinds exclude, the target is excluded under
+    // OA31-098, which applies that exclusion.
     if !security.is_empty() && security.iter().all(|a| a.defective) {
-        return Err("security-header-unusable".into());
+        return Err(if security.iter().all(|a| a.excluded) {
+            "security-scheme-excluded".into()
+        } else {
+            "security-header-unusable".into()
+        });
     }
     // OAS 3.0.4 makes consumers ignore the request body where HTTP leaves request content
     // vague, and RFC 9110 gives OPTIONS and TRACE content no use (OA30-013): such a target
