@@ -8,6 +8,94 @@ and binding-invocation roles for two private kinds in one `OpenApi<T>` provider:
 | `local.openapi-3.1.r3` | `openapi` 3.1.x, read under OpenAPI 3.1.2 | `KIND_31` | 3.1.2 |
 | `local.openapi-3.0.r3` | `openapi` 3.0.x, read under OpenAPI 3.0.4 | `KIND_30` | 3.0.4 |
 
+## Embedding
+
+A host names this crate alone. It re-exports what a transport and the options need from
+the one client revision it is built with: `Cancellation`, `Diagnostic`, `Header`,
+`Outcome`, `Limits`, `GraphLimits`, `ResourceInput`, and the client's `transport` and
+`diagnostics` modules. A transport companion, the client's reqwest companion on a native
+host or its Fetch companion in a Worker, must come from that same revision (`76e711b`
+today), or its types are not these.
+
+**One source, one transport.** An `OpenApi` provider holds one source's analysis and, once
+bound, one transport. `OpenApi::default()` or `OpenApi::new(options)` describes, checks
+and pulls; `with_transport` binds a transport to invoke; `share(transport)` returns another
+provider bound to another transport over the same options and analysis, for the cost of
+two reference counts, so a transport can be bound per tenant, per deadline or per call.
+The cache holds one source: a call, check or pull of another source replaces it, so a host
+serving several sources keeps one provider for each and owns that map and its eviction.
+Analysis is synchronous: the first call, check or pull of a source analyzes every
+operation inside one `poll`, which on Workers is request CPU. `kind_for(text)` picks
+`KIND_31` or `KIND_30` from a JSON document's `openapi` version. YAML and a source with
+`location` alone are refused, so a host fetches the document, converts it to JSON and
+embeds it as `document`, with `location` set to where it was retrieved when its server
+URLs are relative.
+
+**Hosts.** [`examples/native_host.rs`](examples/native_host.rs) runs the reqwest companion
+behind a destination check, records each request's status, and answers the credential
+challenge its first call meets (`cargo run -p openbindings-openapi --example
+native_host`). [`worker_host.rs`](../../examples/openapi-workerd-harness/examples/worker_host.rs)
+runs the Fetch companion on the Worker profile. Workers Fetch may resend a request on its
+own, so strict replay admission refuses every request there; a Worker host uses
+`ReplayPolicy::AllowHostManaged`, and then a 401 to a method that is not safe completes
+with `openbindings.openapi.status`, while GET, HEAD and OPTIONS still ask for credentials.
+The [workerd harness](../../examples/openapi-workerd-harness/) ran its 148 checks on
+workerd at adapter revision `7db39aa` with the client at `76e711b`; it is qualification
+code CI does not run.
+
+**Destinations.** The adapter never fetches. Every request, each followed redirect
+included, reaches `Transport::execute`, where the host applies its destination policy, at
+every network hop after DNS resolution and through any proxy. A transport refusing a
+request returns `Outcome::not_dispatched`: before the first request the call is refused
+(`ERR_REFUSED`), and after a redirect it fails (`ERR_EXECUTION_FAILED`). Server URLs come
+from the document and are untrusted, and `server.baseUrl` in a caller's context replaces
+the effective servers of any binding, so a host that passes a caller's context on lets the
+caller choose the destination and must check it. Credentials stay keyed by the
+destination's canonical origin, so none reaches such a destination unless the caller
+supplied it for that origin.
+
+**Evidence.** The portable record carries no status: a final non-2xx that no `failure`
+maps ends as `openbindings.openapi.status` without data. A host that needs the status, the
+hops, or whether anything was sent records them in its transport: `execute` is called
+once for the first request and once for each redirect followed, and each `Outcome` carries
+`status()`, `dispatch()` and `replay_assurance()`; the last outcome recorded is the final
+response's. To tell concurrent calls apart, bind a recording transport to each with
+`share`. A `CONTEXT_REQUIRED` after credentials were supplied means the server rejected
+them only when the transport was entered and the first request met a 401; with no request
+recorded, nothing was sent and the challenge comes from selection, such as two satisfied
+alternatives.
+
+**Challenges.** A `CONTEXT_REQUIRED` error's data is the context interface's
+`{message, schema}`, the schema describing the whole context object for the next attempt
+([context](#context)). Answer it with a new invocation carrying that context; the adapter
+keeps nothing between attempts. Preflight makes no prediction (`Ok(None)`), so the live
+call's challenge is the one to answer.
+
+**Refusals.** A call refused before any request ends with `ERR_REFUSED` and no data, the
+portable record (K5); this implementation does not yet give the host a reason for it. A
+source check (`SourceCheckerExt`) reports why a source is refused, and a pull why each
+target is not offered, with `openbindings.openapi.*` codes.
+
+**Limits.** The defaults a host should review, all set through `Options`:
+
+| Setting | Default | Bounds | Past it |
+| --- | --- | --- | --- |
+| `source_bytes` | 16 MiB | Encoded source data, its document included | `source-limit`; a call is refused |
+| `limits.document_bytes` | 8 MiB | The entry document, below `source_bytes` | `document-limit`; a call is refused |
+| `limits.operations` | 20,000 | Operations in one document | the source is refused |
+| `limits.depth` | 128 | Nesting of a document and of JSON response content | the source is refused; a response fails as `ERR_EXECUTION_FAILED` |
+| `limits.nodes` | 500,000 | JSON values in a document, and in JSON response content | the source is refused; a response fails as `ERR_EXECUTION_FAILED` |
+| `result_bytes` | 8 MiB | Retained analysis, a pull's additions, separately its report, and each challenge | `result-limit`, `pull-result-limit`, `pull-report-limit`; a challenge that does not fit refuses the call, or fails it after a 401 |
+| `context_bytes` | 64 KiB | One attempt's encoded context | the call is refused |
+| `limits.target_bytes` | 64 KiB | One request target | the call is refused |
+| `limits.headers` | 256 | Request and retained response header lines | the call is refused or fails |
+| `limits.body_bytes` | 4 MiB | A request body, and a delivered response body | a request is refused; a response fails as `ERR_EXECUTION_FAILED`, as a dropped connection does |
+| `limits.form_fields`, `limits.form_parts` | 128, 1,024 | Form fields, and form values or multipart parts | the call is refused |
+| `limits.redirects` | 20 | Redirects followed in one call, never more than 20 | the call fails as `ERR_EXECUTION_FAILED` |
+| `graph_limits.resources` | 256 | Supplied resources | `resource-admission` |
+
+## Roles and kinds
+
 The kinds are defined by this project for its own use. They are not a published binding
 standard, and this package does not implement a published OpenAPI binding specification.
 Their meaning follows the project's candidate `openbindings.openapi-3.1@1` kind as
@@ -27,7 +115,8 @@ or a pull fails with the native code `unsupported-kind`.
 | Binding invocation | `BindingInvoker`, `InvocationSupport` | Sends one HTTP request for one binding, plus the redirects it follows, through the host's transport. |
 
 `OpenApi::default()` describes, checks and pulls, and needs no transport. Bind
-application-owned execution once with `OpenApi::with_transport` to invoke. Listing and
+application-owned execution with `OpenApi::with_transport` to invoke, or bind another
+transport over the same analysis with `OpenApi::share`. Listing and
 description claim `openbindings.binding-invoker.invokeBinding` exactly when a transport is
 bound, and `InvocationSupport::can_invoke` agrees: true for the two kinds only then.
 Preflight makes no prediction (`Ok(None)`); the live call's challenge is authoritative.
@@ -54,9 +143,8 @@ meaning is the third revision of the candidate `openbindings.openapi-3.1@1` text
 specification commit `67cc173`, which carries rulings R3-1, R3-2 and R3-4. Where the
 kinds allow something this implementation does not handle yet, it refuses before any
 request, and each part below says what it refuses for now; the kinds allow any refusal
-before the first request. One rule waits on a client change; see
-[content codings on the native host](#content-codings-on-the-native-host). Others need
-client changes to apply in full; see [what waits on the client](#what-waits-on-the-client).
+before the first request. Some rules need client changes to apply in full; see
+[what waits on the client](#what-waits-on-the-client).
 
 The candidate's conformance corpus runs as a test, `tests/conformance.rs`, through the
 SDK's binding invoker with a scripted transport. Of its 385 vectors, 311 pass and 74 are
@@ -310,8 +398,11 @@ The context's `server` is an object with optional members:
   origin is the destination. A base URL in any other form, or beside `url` or
   `variables`, refuses before any request.
 
-A choice selects a declared destination; it is not an arbitrary override. A malformed
-choice refuses before effects. Several declarations of one URL count once when their
+`url` and `variables` select a declared destination. `baseUrl` is the caller's own
+destination: it replaces the effective servers of any binding, so a host that passes a
+caller's context on lets the caller choose where the request goes, and restricts
+destinations in its transport ([embedding](#embedding)). A malformed choice refuses before
+effects. Several declarations of one URL count once when their
 variables are the same JSON value, however their members are ordered, spaced or escaped.
 With different variables, the URL elects a server only when the supplied variables make
 every declaration expand to the same URL; otherwise the challenge asks for that URL with
@@ -646,9 +737,9 @@ A redirect that is not followed:
   follow it nor read it as the final response. Letting the platform follow it instead
   would skip the credential and downgrade rules above, so a host that cannot observe a
   redirect makes the call unsuccessful: a limitation of browser hosts, not a setting.
-  Native and custom hosts deliver the real 3xx. The client documents, from its own
-  workerd probe, that its Worker Fetch profile does too; this adapter has not been run on
-  a Worker host.
+  Native and custom hosts deliver the real 3xx, and so does the client's Fetch companion
+  on the Worker profile: the [workerd harness](../../examples/openapi-workerd-harness/)
+  shows this adapter receiving a 307 there and sending the next hop itself.
 
 ### Context
 
@@ -702,11 +793,9 @@ incrementally within `Options.result_bytes`; one that would not fit refuses with
 
 The kinds require a request to name only the content codings that can be removed:
 `Accept-Encoding: identity` when none can. Fetch hosts' platforms own codings. The client's
-reqwest companion does not send `Accept-Encoding` yet and reports `Provenance::Wire`, so a
-server may answer in any coding, and a coded response completes unsuccessfully. The
-companion sending `Accept-Encoding: identity` when the caller set none is a separate client
-change; until this adapter pins it, a native host meets the rule by sending the header
-itself.
+reqwest companion at the pinned revision sends `Accept-Encoding: identity` when the
+request carries none, removes no coding and reports `Provenance::Wire`, so a native host
+using it needs to add nothing; a response that is coded anyway completes unsuccessfully.
 
 ## Invocation details
 
@@ -758,7 +847,7 @@ Content codings are a host duty too. The adapter removes no coding and adds no
 adapter cannot tell its host. A host sends an `Accept-Encoding` naming only the codings
 it removes (`identity` when it removes none), or lets its platform own codings, as Fetch
 does, and reports `Provenance::Decoded` or `Provenance::HostDelivered` for bytes whose
-codings it removed. The native companion's current behavior is described under
+codings it removed. The native companion sends `Accept-Encoding: identity` itself; see
 [content codings on the native host](#content-codings-on-the-native-host).
 
 Since the client's call-surface redesign, custom hosts use `transport::PreparedRequest` and its immutable
@@ -988,7 +1077,11 @@ first concrete declared key that can be sent, a JSON type before a form, text or
 other type, and then a range, `*/*` or `application/*` as `application/json` and `text/*`
 as `text/plain`. Multipart form media is not offered. A target whose request media
 nothing can choose is omitted as `request-media-unchosen`, though a binding naming a
-media type is still called. The body
+media type is still called. When the chosen media is a form this implementation sends no
+body under, whatever its members, such as one whose schema is reached through `$ref` or is
+an OpenAPI 3.0 Schema Object, a required body omits the target as
+`form-body-unimplemented`, and an optional one is left out of the input and the binding
+and disclosed as `request-body-not-sendable`. The body
 member's schema follows the chosen media type's row of the content table: a JSON type's
 schema, a form's object schema, a string for text, and a string with `contentEncoding:
 base64` for any other type.
@@ -997,10 +1090,13 @@ base64` for any other type.
 
 The output comes from the documented success responses: each exact 2xx code in
 ascending order, then `2XX`, and `default` only when no 2xx is declared. Each response's
-media keys give what the kinds' response reading yields for them: a JSON type its schema
-(any value without one), text `{"type": "string"}`, and any other type
-`{"type": "string", "contentEncoding": "base64"}`; a `*/*` or `application/*` range gives
-any value. A 204 or 205, and every response to HEAD, contributes nothing, so an operation
+media keys give what the kinds' response reading (OA31-121) yields for content of that
+type: a JSON type, `application/json` or any `+json` subtype, its schema (any value
+without one); `text/*`, or any other type with a `charset` parameter, a form or multipart
+type included, `{"type": "string"}`; and any other type
+`{"type": "string", "contentEncoding": "base64"}`. A media range gives any value, since
+the types it matches include a `+json` subtype and types with a `charset`, whose content
+is read differently. A 204 or 205, and every response to HEAD, contributes nothing, so an operation
 whose successes carry no content has no output. One schema is the output; several distinct
 ones are an `anyOf`. No `failure` mapping is written: a declared error response is an
 outcome a binding may later map, not part of the output, and is not reported as a loss.
@@ -1030,9 +1126,11 @@ than OAS 3.1's or JSON Schema 2020-12 (written as `{}`), or a keyword value JSON
 
 Other disclosures, each once per addition: `response-headers-not-projected` when the
 success responses declare headers, which no output carries; `response-schema-not-projected`
-when a success response declares a schema for content that reaches the caller as a string;
+when a success response declares a schema for content that reaches the caller as a string,
+or under a media range;
 `callbacks-not-represented` for an operation's callbacks; `parameter-not-sendable` for a
-parameter left out because its value could not be sent.
+parameter left out because its value could not be sent; `request-body-not-sendable` for an
+optional request body left out because no body could be sent under its form.
 
 The client resolves protocol references for parameters, request bodies, responses and
 supplied Path Items using the source edition, and each schema's lexical context decides
@@ -1063,7 +1161,10 @@ more.
 The report accounts for every existing binding naming the pulled source, matched to a
 target by its `path` and `method`, never by position, and judges it side by side. The input
 side is pull's when its member map is one pull writes: `body` named `body`, and each
-parameter slot a constant or its parameter's own name, qualified by location or not. The
+parameter slot its parameter's own name, qualified by location or not, or a constant where
+pull now writes a constant for that parameter, of any value, or where the target no longer
+declares it. Any other constant may be an author's restriction of the request, such as one
+fixing an optional `tenant`, so its member map is the author's and kept. The
 output side is pull's when the binding has no `output` or `failure`. A side an author
 shaped is kept as written, and pull proposes for it only what the wire now requires.
 
@@ -1071,7 +1172,8 @@ shaped is kept as written, and pull proposes for it only what the wire now requi
 | --- | --- |
 | Member map, data and schemas as pull would write them now, `x-` members and the author's response adaptation aside | `current` |
 | A side pull writes that differs | `stale`, proposing that side's binding data and schemas whole |
-| An author's member map whose slots name a parameter the target no longer declares, or lack a newly required parameter or body, or whose `media` the declarations now reject or need | `stale`, proposing only that change to the data, `change: breaking` |
+| An author's member map whose slots name a parameter the target no longer declares, or lack a newly required parameter or body, or whose `media` the declarations now reject or need | `stale`, proposing only that change to the data, `change: breaking`; a `media` goes with the request body |
+| An author's member map that such a change would still leave unusable, as a call admits a binding | `unassessed`, `binding-repair-unavailable` |
 | An author's member map, or input passed as the native request, needing nothing | `unassessed`, `input-map-not-assessed` or `input-not-mapped` |
 | Responses the binding adapts, with an operation output that differs from the projection | `unassessed`, `output-adapted` |
 | A pull-written side whose schema differs where the projection leaves part of a source schema out | `unassessed`, `schema-contract-not-projected` |
@@ -1084,7 +1186,8 @@ shaped is kept as written, and pull proposes for it only what the wire now requi
 A proposal's `change` is `non-breaking` when the new input only adds optional members, or
 an output appears where none was declared; `breaking` when it leaves out a member,
 requires a new one, removes the output, or changes an author's data; `dangerous`
-otherwise. A proposal never carries the operation's `description`, the binding's
+otherwise. A proposal that changes a constant every request carries, adding, removing or
+changing one, is `dangerous` at least, whatever the input's change. A proposal never carries the operation's `description`, the binding's
 `preference` or `idempotent`, or the author's `x-` members and response adaptation, which
 it keeps. Each `schemas` entry the document already holds under a key a report entry
 relies on is listed too: `current`, or `stale` with the schema pull would write
@@ -1119,15 +1222,15 @@ list shared by several operations once. The cache keeps its own copy of the sour
 data's exact text, never the document or request the data came in, so a check
 request's context or the rest of a pulled document is not kept alive with it.
 `result_bytes` also bounds a pull's encoded additions (`pull-result-limit`), separately
-its encoded report (`pull-report-limit`), whose entries are charged as they are written,
-and every challenge. Existing bindings that realize one operation at one target share
-one schema comparison. Alternating sources on one provider re-analyzes each source. A cache miss evicts the previous
+its whole encoded report (`pull-report-limit`), keys and separators included, whose
+entries are charged as they are written so building stops early, and every challenge. Existing bindings that realize one operation at one target share
+one schema comparison and one classification of the change a proposal makes. Alternating sources on one provider re-analyzes each source. A cache miss evicts the previous
 entry, then analysis runs outside the cache lock before inserting its bounded result.
 Concurrent misses may compute identical results more than once; the last completed
 analysis replaces the single entry. A failed analysis retains no new entry.
 Warm timings apply to repeated use of
-the same source. A provider per source avoids alternating-source cache misses when
-that matters to the application. No cache lock is held across host I/O.
+the same source. A provider per source avoids alternating-source cache misses, and
+providers made with `share` use one analysis whatever transport each is bound to. No cache lock is held across host I/O.
 Source, result, input and body limits are finite. Logical budgets are not RSS
 measurements. Host policy belongs to the application; the qualified reqwest companion
 follows no redirects itself (the adapter follows them through it, one call per hop) and
@@ -1151,5 +1254,7 @@ accept. Its thin TypeScript probe passes JSON as text through Wasm. It is
 qualification code, not a published first-class TypeScript adapter API.
 
 The Wasm probes run in Node, not in a browser or a Worker runtime. Native HTTP and the
-Node/Wasm seam qualification do not establish browser or Worker network support,
-package publication, or full OpenAPI coverage.
+Node/Wasm seam qualification do not establish browser network support, package
+publication, or full OpenAPI coverage. Worker evidence comes from the
+[workerd harness](../../examples/openapi-workerd-harness/), run by
+`python3 tools/verify-openapi-workerd.py`, which CI does not run.

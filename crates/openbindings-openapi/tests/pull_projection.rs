@@ -735,10 +735,111 @@ async fn every_pulled_parcels_binding_runs_with_natural_input() {
 }
 
 #[tokio::test]
+async fn a_form_body_nothing_can_be_sent_under_is_omitted_when_required_and_left_out_when_optional()
+{
+    // A 3.0 form schema, and a 3.1 form schema behind `$ref`, are form representations
+    // this implementation sends no body under, whatever the value.
+    let form = |schema: Value| json!({"application/x-www-form-urlencoded": {"schema": schema}});
+    let object = json!({"type": "object", "properties": {"name": {"type": "string"}}});
+    for (kind, version, schema) in [
+        (KIND_30, "3.0.4", object.clone()),
+        (
+            KIND_31,
+            "3.1.2",
+            json!({"$ref": "#/components/schemas/Form"}),
+        ),
+    ] {
+        let description = json!({
+            "openapi": version,
+            "info": {"title": "Forms", "version": "1"},
+            "servers": [{"url": "https://api.example.test"}],
+            "paths": {
+                "/required": {"post": {"operationId": "required",
+                    "requestBody": {"required": true, "content": form(schema.clone())},
+                    "responses": {"204": {"description": "empty"}}}},
+                "/optional": {"post": {"operationId": "optional",
+                    "parameters": [{"name": "q", "in": "query", "schema": {"type": "string"}}],
+                    "requestBody": {"content": form(schema.clone())},
+                    "responses": {"204": {"description": "empty"}}}}
+            },
+            "components": {"schemas": {"Form": object}}
+        })
+        .to_string();
+        let pulled = pulled(kind, &description).await;
+        let omitted = sdk::omissions(&pulled.result);
+        assert_eq!(
+            omitted,
+            [(
+                "/paths/~1required/post".to_owned(),
+                "implementation-unsupported".to_owned(),
+                "openbindings.openapi.form-body-unimplemented".to_owned()
+            )],
+            "{kind}"
+        );
+        // The optional body is left out of the input and the binding, and disclosed.
+        let operations = sdk::added_operations(&pulled.result);
+        let input = &operations["optional"]["input"];
+        assert_eq!(input["properties"].as_object().unwrap().len(), 1, "{kind}");
+        assert!(input["properties"].get("q").is_some(), "{kind}");
+        let result = sdk::result_json(&pulled.result);
+        let data = &result["additions"]["bindings"]["optional.api"]["data"];
+        assert_eq!(data["input"], json!({"query": {"q": "q"}}), "{kind}");
+        assert!(data.get("media").is_none(), "{kind}");
+        let lossy: Vec<_> = sdk::added(&pulled.result)[0]["lossy"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["reasonCode"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(
+            lossy.contains(&"openbindings.openapi.request-body-not-sendable".to_owned()),
+            "{kind}: {lossy:?}"
+        );
+    }
+}
+
+/// Each description fixture's pull: `pulled` when the SDK's checked pull admits the result
+/// and the pulled document validates, or the code of the refusal it is permitted.
+const FIXTURE_PULLS: &[(&str, &str)] = &[
+    ("auth/parts-3.0.4.json", "pulled"),
+    ("auth/parts-3.1.2.json", "pulled"),
+    ("auth/service-3.0.4.json", "pulled"),
+    ("auth/service-3.1.2.json", "pulled"),
+    ("contrast-30.json", "pulled"),
+    ("duplicate-ids.json", "pulled"),
+    ("empty.json", "pulled"),
+    ("future-patch.json", "pulled"),
+    ("identity-31.json", "pulled"),
+    ("invalid-paths.json", "pulled"),
+    ("malformed-neighbor-31.json", "pulled"),
+    ("malformed-only.json", "pulled"),
+    ("method-conflict.json", "pulled"),
+    ("minimal-31.json", "pulled"),
+    ("missing-resource-31.json", "pulled"),
+    ("mounted-31.json", "pulled"),
+    ("parcels/destinations.json", "pulled"),
+    ("parcels/mounted.json", "pulled"),
+    ("parcels/nested-entry.json", "pulled"),
+    ("parcels/nested-parameters.json", "pulled"),
+    ("parcels/nested-parts.json", "pulled"),
+    ("parcels/parcels.json", "pulled"),
+    ("parcels/parts.json", "pulled"),
+    ("pull/inventory-3.0.json", "pulled"),
+    ("pull/issues-3.1.json", "pulled"),
+    ("pull/regional-3.1.json", "pulled"),
+    ("pull/storage-3.1.json", "pulled"),
+    ("schema-boundary-31.json", "pulled"),
+    ("subordinate-defects.json", "pulled"),
+    ("supplied-paths-31.json", "pulled"),
+    ("unknown-path-field.json", "pulled"),
+    ("v30/entry.json", "pulled"),
+];
+
+#[tokio::test]
 async fn every_description_fixture_pulls_into_a_conformant_document() {
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let mut pulled_any = 0;
-    let mut stack = vec![fixtures];
+    let mut outcomes = std::collections::BTreeMap::new();
+    let mut stack = vec![fixtures.clone()];
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -761,23 +862,35 @@ async fn every_description_fixture_pulls_into_a_conformant_document() {
             // The SDK's checked pull admits the result and validates the pulled document;
             // a description outside this implementation's reach still pulls, with gaps.
             let data = json!({"document": text, "location": "https://descriptions.example.invalid/root.json"}).to_string();
-            if sdk::pull_new(&OpenApi::default(), kind, &data)
+            let outcome = if sdk::pull_new(&OpenApi::default(), kind, &data)
                 .await
                 .is_ok()
             {
-                pulled_any += 1;
+                "pulled".to_owned()
             } else {
                 // Only a document the kinds' load gates or this implementation refuse.
                 let document = sdk::empty(kind, &data);
-                let error = sdk::pull(&OpenApi::default(), document, sdk::SOURCE)
+                sdk::pull(&OpenApi::default(), document, sdk::SOURCE)
                     .await
                     .err()
-                    .map(sdk::operational);
-                assert!(error.is_some(), "{}", path.display());
-            }
+                    .map(sdk::operational)
+                    .map_or_else(|| "pulled unchecked".to_owned(), |e| e.code().to_owned())
+            };
+            let relative = path.strip_prefix(&fixtures).unwrap().to_string_lossy();
+            outcomes.insert(relative.replace('\\', "/"), outcome);
         }
     }
-    assert!(pulled_any >= 20, "{pulled_any}");
+    // Every fixture keeps its recorded outcome: one that pulled never starts to fail, and a
+    // refusal keeps its code. A new fixture is recorded here first.
+    let expected: std::collections::BTreeMap<String, String> = FIXTURE_PULLS
+        .iter()
+        .map(|(path, outcome)| ((*path).to_owned(), (*outcome).to_owned()))
+        .collect();
+    let table: String = outcomes
+        .iter()
+        .map(|(path, outcome)| format!("    (\"{path}\", \"{outcome}\"),\n"))
+        .collect();
+    assert_eq!(outcomes, expected, "actual outcomes:\n{table}");
 }
 
 /// Everything a first pull of `text` offers, adopted.
@@ -978,6 +1091,135 @@ async fn a_generated_side_is_proposed_whole_and_an_authored_one_only_what_the_wi
         "openbindings.openapi.input-map-not-assessed"
     );
     assert!(!pulled.complete());
+}
+
+#[tokio::test]
+async fn a_constant_pull_would_not_write_is_kept_as_the_authors() {
+    // The binding restricts every call to one tenant with a constant slot. The target's
+    // `tenant` parameter is optional, so pull would write a member for it, never this
+    // constant: the slot is an author's, which pull keeps.
+    let api = json!({
+        "openapi": "3.1.2",
+        "info": {"title": "Items", "version": "1"},
+        "servers": [{"url": "https://api.example.test"}],
+        "paths": {"/items": {"get": {
+            "parameters": [
+                {"name": "q", "in": "query", "schema": {"type": "string"}},
+                {"name": "tenant", "in": "query", "schema": {"type": "string"}}
+            ],
+            "responses": {"204": {"description": "empty"}}
+        }}}
+    });
+    let document = sdk::conformant(
+        &json!({
+            "openbindings": "0.2.0",
+            "operations": {"list": {"input": {
+                "type": "object",
+                "properties": {"q": {"type": "string"}},
+                "additionalProperties": false
+            }}},
+            "sources": {"api": {"kind": KIND_31, "data": {"document": api.to_string()}}},
+            "bindings": {"list.api": {"operation": "list", "source": "api", "data": {
+                "path": "/items", "method": "get",
+                "input": {"query": {"q": "q", "tenant": {"const": "staging"}}}
+            }}}
+        })
+        .to_string(),
+    );
+    let (result, _) = report(document).await;
+    let list = entry(&result, "list.api");
+    assert_eq!(list["status"], "unassessed", "{result}");
+    assert_eq!(
+        list["reasonCode"],
+        "openbindings.openapi.input-map-not-assessed"
+    );
+    assert!(list.get("proposal").is_none());
+}
+
+#[tokio::test]
+async fn a_changed_constant_is_classified_on_its_own() {
+    // The API moves to a new `api-version` and adds an optional parameter. The input only
+    // gains an optional member, but every request now carries another constant.
+    let document = adopted(KIND_31, STORAGE).await;
+    let mut api = parse(STORAGE);
+    api["components"]["parameters"]["ApiVersion"]["schema"]["enum"] = json!(["2025-01-01"]);
+    let path = "/subscriptions/{subscriptionId}/resourceGroups/{resourceGroupName}/providers/Example.Storage/accounts/{accountName}";
+    api["paths"][path]["delete"]["parameters"] =
+        json!([{"name": "force", "in": "query", "schema": {"type": "boolean"}}]);
+    let (result, _) = report(described(&document, &api)).await;
+    let delete = entry(&result, "StorageAccounts_Delete.api");
+    assert_eq!(delete["status"], "stale", "{result}");
+    assert_eq!(delete["change"], "dangerous");
+    assert_eq!(
+        delete["proposal"]["data"]["input"]["query"]["api-version"],
+        json!({"const": "2025-01-01"})
+    );
+    // Without the new parameter only the constant changes, which is as dangerous.
+    let get = entry(&result, "StorageAccounts_GetProperties.api");
+    assert_eq!(get["status"], "stale");
+    assert_eq!(get["change"], "dangerous");
+}
+
+#[tokio::test]
+async fn a_repair_of_an_authored_binding_leaves_it_usable() {
+    // An authored member map with a body slot and `media`, for a target that has since
+    // lost its request body.
+    let api = json!({
+        "openapi": "3.1.2",
+        "info": {"title": "Pets", "version": "1"},
+        "servers": [{"url": "https://api.example.test"}],
+        "paths": {"/pets/{petId}": {"post": {
+            "parameters": [{"name": "petId", "in": "path", "required": true, "schema": {"type": "string"}}],
+            "responses": {"204": {"description": "empty"}}
+        }}}
+    });
+    let document = sdk::conformant(
+        &json!({
+            "openbindings": "0.2.0",
+            "operations": {"update": {"input": {
+                "type": "object",
+                "properties": {"custom": {"type": "string"}, "body": {}},
+                "required": ["custom"]
+            }}},
+            "sources": {"api": {"kind": KIND_31, "data": {"document": api.to_string()}}},
+            "bindings": {"update.api": {"operation": "update", "source": "api", "data": {
+                "path": "/pets/{petId}", "method": "post", "media": "application/json",
+                "input": {"path": {"petId": "custom"}, "body": "body"}
+            }}}
+        })
+        .to_string(),
+    );
+    let (result, _) = report(document.clone()).await;
+    let update = entry(&result, "update.api");
+    assert_eq!(update["status"], "stale", "{result}");
+    assert_eq!(update["change"], "breaking");
+    // The body goes, and with it the media type no declared key now matches.
+    let proposed = &update["proposal"]["data"];
+    assert_eq!(
+        proposed,
+        &json!({"path": "/pets/{petId}", "method": "post", "input": {"path": {"petId": "custom"}}})
+    );
+    // Applied, the binding runs.
+    let applied = edit(
+        &document,
+        &[Edit::set(
+            &["bindings", "update.api", "data"],
+            value(proposed),
+        )],
+    );
+    let (wire, values) = run(
+        &applied,
+        "update",
+        r#"{"custom":"7"}"#,
+        None,
+        reply(204, None, ""),
+    )
+    .await;
+    assert_eq!(
+        (wire.method.as_str(), wire.target.as_str()),
+        ("POST", "https://api.example.test/pets/7")
+    );
+    assert!(wire.body.is_none() && values.is_empty());
 }
 
 #[tokio::test]

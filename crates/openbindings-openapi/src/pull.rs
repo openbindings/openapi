@@ -11,7 +11,7 @@ use crate::{
     Error, ErrorKind, OpenApi, analysis,
     binding::{BindingData, Unacted},
     check,
-    projection::{self, J, Projection, Projector, Relocated},
+    projection::{self, J, LOCATIONS, Projection, Projector, Relocated},
 };
 use openbindings::{ConformantDocument, JsonKind, JsonLimits, JsonRef, JsonValue, WorkControl};
 use openbindings_schema_comparison::{
@@ -80,13 +80,19 @@ impl<T> OpenApi<T> {
             control,
             &cancellation,
             self.options.result_bytes,
-            self.options.limits.depth,
+            &self.options.limits,
         );
         let mut projections = Vec::with_capacity(prepared.units.len());
         for unit in &prepared.units {
             check(control)?;
             projections.push(match &unit.profile {
-                Ok(profile) => Some(projector.project(unit, profile)?),
+                Ok(profile) => {
+                    let projection = projector.project(unit, profile)?;
+                    #[cfg(test)]
+                    self.projections
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Some(projection)
+                }
                 Err(_) => None,
             });
         }
@@ -168,7 +174,8 @@ impl Bound {
 /// What a pull proposes for one existing binding, side by side.
 #[derive(Default)]
 struct Proposal {
-    data: Option<J>,
+    /// The proposed binding data, as JSON text.
+    data: Option<String>,
     input: Option<String>,
     output: Option<String>,
     remove_output: bool,
@@ -207,11 +214,15 @@ struct Pull<'a> {
     /// What remains of the report's own budget, `Options.result_bytes`, beside the
     /// additions' bound. Every report entry is charged as it is written, and a schema an
     /// entry copies is checked against what remains before it is copied, so bindings that
-    /// each copy one proposal cannot build more than the budget.
+    /// each copy one proposal cannot build more than the budget; the whole encoded report
+    /// is held to the budget once it is built.
     report: usize,
     /// How an existing operation's slot compares with a target's offer, by the operation's
     /// key, the target and the slot, so bindings sharing all three are compared once.
     judged: RefCell<BTreeMap<(String, usize, bool), Verdict>>,
+    /// The change a target's offered input makes for an existing operation's callers, by
+    /// the operation's key and the target, so bindings sharing both classify it once.
+    classified: RefCell<BTreeMap<(String, usize), Change>>,
     /// How each existing `schemas` entry compares with the schema relocated under its key.
     schema_verdicts: RefCell<BTreeMap<String, Verdict>>,
     /// The relocated keys a report entry relies on: each is added, or listed in `existing`
@@ -283,6 +294,7 @@ impl<'a> Pull<'a> {
             omitted: Vec::new(),
             report,
             judged: RefCell::default(),
+            classified: RefCell::default(),
             schema_verdicts: RefCell::default(),
             reached: BTreeSet::new(),
             needed: BTreeSet::new(),
@@ -502,11 +514,17 @@ impl<'a> Pull<'a> {
         let operation = binding.operation();
         let mut proposal = Proposal::default();
         // The input side is pull's when its member map is one pull writes.
-        let generated = data.input.is_some_and(|map| generated_map(map, projection));
-        if generated {
-            let current = same(&meaningful(raw.view())?, &projection.data)?;
+        let generated = data
+            .input
+            .filter(|map| generated_map(*map, projection, profile));
+        if let Some(map) = generated {
+            let current = meaningful(raw.view())?.semantic_eq(&projection.data) == Some(true);
             if !current {
-                proposal.data = Some(with_authored(raw.view(), &projection.data));
+                proposal.data = Some(with_authored(raw.view(), projection.data.view())?);
+                // A changed constant changes every request, whatever the input's change.
+                if constants_changed(map, projection.data.get("input")) {
+                    proposal.change(Change::Dangerous);
+                }
             }
             match self.judge_slot(&operation, index, false) {
                 Verdict::Same => {}
@@ -530,7 +548,12 @@ impl<'a> Pull<'a> {
                 self.needed.extend(reached);
             }
         } else {
-            match wire(raw.view(), &data, profile, projection) {
+            match wire(raw.view(), &data, profile, projection).map(|fixed| fixed.text()) {
+                // A repair is proposed only when a call would admit the binding it leaves.
+                Some(fixed) if !usable(&fixed, profile) => proposal.unassessed(
+                    "binding-repair-unavailable",
+                    "The binding no longer fits the target, and this implementation has no repair of its authored member map that a call would admit.",
+                ),
                 Some(fixed) => {
                     proposal.data = Some(fixed);
                     proposal.change(Change::Breaking);
@@ -595,8 +618,7 @@ impl<'a> Pull<'a> {
             };
         };
         let mut fields = BTreeMap::new();
-        if let Some(data) = &proposal.data {
-            let data = data.text();
+        if let Some(data) = proposal.data {
             self.room(data.len())?;
             fields.insert("data", Json(data));
         }
@@ -619,8 +641,17 @@ impl<'a> Pull<'a> {
 
     /// The change a new input schema makes for callers of the old one: adding optional
     /// members only is non-breaking; leaving out a member, or requiring a new one, is
-    /// breaking; anything else is dangerous.
+    /// breaking; anything else is dangerous. Once per operation and target.
     fn classify(&self, operation: &openbindings::Operation, index: usize) -> Change {
+        let pair = (operation.key().to_owned(), index);
+        if let Some(change) = self.classified.borrow().get(&pair) {
+            return *change;
+        }
+        let change = self.classify_input(operation, index);
+        self.classified.borrow_mut().insert(pair, change);
+        change
+    }
+    fn classify_input(&self, operation: &openbindings::Operation, index: usize) -> Change {
         let Some(old) = operation.input().map(|s| s.json()) else {
             return Change::Dangerous;
         };
@@ -695,7 +726,7 @@ impl<'a> Pull<'a> {
         if self.interface.binding(&binding_key).is_some() {
             return self.omit(Some(key), "binding-key-occupied", KEY_OCCUPIED, unit);
         }
-        let data = projection.data.text();
+        let data = projection.data.text().to_owned();
         let losses = projection.losses.clone();
         let reached = self.reach(index, true, true);
         let (realized, reused) = match self.interface.resolve_operation(key) {
@@ -993,9 +1024,15 @@ impl<'a> Pull<'a> {
         if let Some(limitation) = limitation {
             report.insert("limitation", limitation);
         }
+        // Entries were charged as they were written, so building stops early; the whole
+        // encoded report, with its keys, arrays and separators, is held to the budget too.
+        let report = object(report)?;
+        if report.0.len() > limit {
+            return Err(Error::new(ErrorKind::Limit, "pull-report-limit"));
+        }
         let result = object(BTreeMap::from([
             ("additions", additions),
-            ("report", object(report)?),
+            ("report", report),
         ]))?;
         // The only parse of the result; every part above was encoded once.
         JsonValue::parse(result.0)
@@ -1015,10 +1052,18 @@ fn property<'v>(schema: JsonRef<'v>, member: &str) -> Option<JsonRef<'v>> {
 }
 
 /// Whether a member map is one pull writes for some state of the target: `body` names
-/// `body`, and each parameter slot is a constant or names the parameter's own name,
-/// qualified by its location (`query_id`, `query_id_2`) or not.
-fn generated_map(map: JsonRef<'_>, projection: &Projection) -> bool {
-    if same_ref(map, &projection.map) {
+/// `body`, and each parameter slot names the parameter's own name, qualified by its
+/// location (`query_id`, `query_id_2`) or not, or is a constant pull could have written.
+/// Pull writes a constant only for a required parameter whose schema admits one value, so
+/// a constant slot is pull's only where pull writes a constant for that parameter now, of
+/// whatever value, or where the target no longer declares the parameter, so the slot goes
+/// whoever wrote it. Any other constant may be an author's restriction of the request,
+/// whose ownership pull cannot establish: the map is then the author's, and kept.
+fn generated_map(map: JsonRef<'_>, projection: &Projection, profile: &analysis::Profile) -> bool {
+    let projected = projection.data.get("input");
+    if projected
+        .is_some_and(|projected| map.to_owned().semantic_eq(&projected.to_owned()) == Some(true))
+    {
         return true;
     }
     let Some(members) = map.members() else {
@@ -1037,7 +1082,11 @@ fn generated_map(map: JsonRef<'_>, projection: &Projection) -> bool {
                     return false;
                 };
                 if slot.value.kind() == JsonKind::Object {
-                    return slot.value.get("const").is_some();
+                    return slot.value.get("const").is_some()
+                        && match projected_slot(projected, location, name) {
+                            Some(written) => written.kind() == JsonKind::Object,
+                            None => !profile.declares(location, name),
+                        };
                 }
                 let Some(member) = slot.value.as_str() else {
                     return false;
@@ -1052,6 +1101,52 @@ fn generated_map(map: JsonRef<'_>, projection: &Projection) -> bool {
             })
         })
     })
+}
+
+/// The slot a projected member map writes for the parameter `name` in `location`, a
+/// header's name compared ignoring ASCII case.
+fn projected_slot<'v>(
+    projected: Option<JsonRef<'v>>,
+    location: &str,
+    name: &str,
+) -> Option<JsonRef<'v>> {
+    let slots = projected?.get(location)?.members()?;
+    slots
+        .filter(|slot| {
+            slot.name.as_str().is_some_and(|written| {
+                written == name || (location == "header" && written.eq_ignore_ascii_case(name))
+            })
+        })
+        .map(|slot| slot.value)
+        .next()
+}
+
+/// Whether adopting the projected member map changes a constant every request carries: a
+/// constant slot added, removed, replaced by a member, or of another value.
+fn constants_changed(map: JsonRef<'_>, projected: Option<JsonRef<'_>>) -> bool {
+    let constants = |map: Option<JsonRef<'_>>| {
+        let mut constants = BTreeMap::new();
+        for location in LOCATIONS {
+            let slots = map.and_then(|m| m.get(location)).and_then(|l| l.members());
+            for slot in slots.into_iter().flatten() {
+                if let (Some(name), Some(value)) = (slot.name.as_str(), slot.value.get("const")) {
+                    let name = if location == "header" {
+                        name.to_ascii_lowercase()
+                    } else {
+                        name.to_owned()
+                    };
+                    constants.insert((location, name), value.to_owned());
+                }
+            }
+        }
+        constants
+    };
+    let (old, new) = (constants(Some(map)), constants(projected));
+    old.len() != new.len()
+        || old.iter().any(|(slot, value)| {
+            new.get(slot)
+                .is_none_or(|v| value.semantic_eq(v) != Some(true))
+        })
 }
 
 /// The binding data the kind reads, without `x-` members and without the response
@@ -1077,38 +1172,39 @@ fn meaningful(data: JsonRef<'_>) -> Result<JsonValue, Error> {
     out.push('}');
     JsonValue::parse(out).map_err(|_| Error::new(ErrorKind::Limit, "result-limit"))
 }
-/// Whether a JSON value equals what pull would write, as JSON values.
-fn same(value: &JsonValue, written: &J) -> Result<bool, Error> {
-    let written = JsonValue::parse(written.text())
-        .map_err(|_| Error::new(ErrorKind::Limit, "result-limit"))?;
-    Ok(value.semantic_eq(&written) == Some(true))
-}
-fn same_ref(value: JsonRef<'_>, written: &J) -> bool {
-    JsonValue::parse(written.text())
-        .ok()
-        .and_then(|written| value.to_owned().semantic_eq(&written))
-        == Some(true)
-}
-/// What pull would write, keeping the binding's response adaptation and `x-` members.
-fn with_authored(data: JsonRef<'_>, written: &J) -> J {
-    let J::Obj(mut members) = written.clone() else {
-        return written.clone();
-    };
-    for member in data.members().into_iter().flatten() {
-        if let Some(name) = member.name.as_str()
-            && (name.starts_with("x-") || matches!(name, "output" | "failure"))
-        {
-            members.push((name.to_owned(), J::Raw(member.value.text().to_owned())));
+/// What pull would write, keeping the binding's response adaptation and `x-` members, as
+/// JSON text.
+fn with_authored(data: JsonRef<'_>, written: JsonRef<'_>) -> Result<String, Error> {
+    let authored = data.members().into_iter().flatten().filter(|member| {
+        member
+            .name
+            .as_str()
+            .is_some_and(|name| name.starts_with("x-") || matches!(name, "output" | "failure"))
+    });
+    let mut out = String::from("{");
+    for (index, member) in written
+        .members()
+        .into_iter()
+        .flatten()
+        .chain(authored)
+        .enumerate()
+    {
+        if index > 0 {
+            out.push(',');
         }
+        out.push_str(&text(member.name.as_str().unwrap_or_default())?.0);
+        out.push(':');
+        out.push_str(member.value.text());
     }
-    J::Obj(members)
+    out.push('}');
+    Ok(out)
 }
 
 /// The binding data an author's input side needs now that the wire requires it, or `None`
 /// when it needs nothing: slots naming parameters the target no longer declares, and a
 /// `body` slot without a request body, are removed; each required parameter without a slot,
 /// and a required body, gets the slot pull would write; `media` is set or removed where
-/// the declarations now need or reject it.
+/// the declarations now need or reject it, and removed with the request body.
 fn wire(
     raw: JsonRef<'_>,
     data: &BindingData<'_>,
@@ -1141,28 +1237,38 @@ fn wire(
             }
             locations.push((location, J::Obj(slots)));
         }
-        for slot in projection.slots.iter().filter(|s| s.required) {
-            let present = map.get(slot.location).is_some_and(|slots| {
-                slots.members().into_iter().flatten().any(|s| {
-                    s.name.as_str().is_some_and(|n| {
-                        if slot.location == "header" {
-                            n.eq_ignore_ascii_case(&slot.name)
-                        } else {
-                            n == slot.name
-                        }
+        // Each required parameter's slot as pull writes it, from the projected member map.
+        let projected = projection.data.get("input");
+        for location in LOCATIONS {
+            let written = projected.and_then(|m| m.get(location));
+            for slot in written.and_then(|w| w.members()).into_iter().flatten() {
+                let Some(name) = slot.name.as_str() else {
+                    continue;
+                };
+                if !requires(profile, location, name) {
+                    continue;
+                }
+                let present = map.get(location).is_some_and(|slots| {
+                    slots.members().into_iter().flatten().any(|s| {
+                        s.name.as_str().is_some_and(|n| {
+                            if location == "header" {
+                                n.eq_ignore_ascii_case(name)
+                            } else {
+                                n == name
+                            }
+                        })
                     })
-                })
-            });
-            if present {
-                continue;
-            }
-            changed = true;
-            match locations.iter_mut().find(|(l, _)| l == slot.location) {
-                Some((_, J::Obj(slots))) => slots.push((slot.name.clone(), slot.value.clone())),
-                _ => locations.push((
-                    slot.location.to_owned(),
-                    J::Obj(vec![(slot.name.clone(), slot.value.clone())]),
-                )),
+                });
+                if present {
+                    continue;
+                }
+                changed = true;
+                let value = J::Raw(slot.value.text().to_owned());
+                match locations.iter_mut().find(|(l, _)| l == location) {
+                    Some((_, J::Obj(slots))) => slots.push((name.to_owned(), value)),
+                    _ => locations
+                        .push((location.to_owned(), J::Obj(vec![(name.to_owned(), value)]))),
+                }
             }
         }
         if profile.body_required && map.get("body").is_none() {
@@ -1176,11 +1282,17 @@ fn wire(
         && data
             .input
             .is_none_or(|map| map.get("body").is_some() || profile.body_required);
-    let projected_media = projection.data.get("media").and_then(J::as_str);
+    let projected_media = projection.data.get("media").and_then(|m| m.as_str());
+    // A `media` no declared key matches makes the binding unusable, so it goes, with the
+    // request body or alone; where content can still be sent, pull's own choice replaces it.
     let media = match (data.media, &profile.body) {
-        (Some(media), Some(body)) if content && !body.matches(media) => {
+        (Some(_), None) => {
             changed = true;
-            projected_media
+            None
+        }
+        (Some(media), Some(body)) if !body.matches(media) => {
+            changed = true;
+            projected_media.filter(|_| content)
         }
         (None, Some(_)) if content && projected_media.is_some() => {
             changed = true;
@@ -1214,6 +1326,41 @@ fn wire(
         }
     }
     Some(J::Obj(members))
+}
+
+/// Whether a call would admit binding data, given as JSON text, for the target: data the
+/// kind and this implementation act on, a member map whose parameter slots name declared
+/// parameters and whose `body` slot needs a declared request body, and a `media` that a
+/// declared key matches. These are the checks a call makes of a binding before it reads
+/// its input.
+fn usable(data: &str, profile: &analysis::Profile) -> bool {
+    let Ok(value) = JsonValue::parse(data) else {
+        return false;
+    };
+    let Ok(data) = BindingData::read(value.view()) else {
+        return false;
+    };
+    data.input
+        .is_none_or(|map| crate::request::usable(map, profile))
+        && data
+            .media
+            .is_none_or(|media| profile.body.as_ref().is_some_and(|b| b.matches(media)))
+}
+
+/// Whether the target requires a parameter of this name in `location`, a header's name
+/// compared ignoring ASCII case.
+fn requires(profile: &analysis::Profile, location: &str, name: &str) -> bool {
+    let compared = if location == "header" {
+        name.to_ascii_lowercase()
+    } else {
+        name.to_owned()
+    };
+    profile
+        .parameters
+        .get(location)
+        .and_then(|declared| declared.get(&compared))
+        .copied()
+        == Some(true)
 }
 
 /// Why the report is not exhaustive, naming the resources that would establish more.
@@ -1306,6 +1453,292 @@ fn array(values: Vec<Json>) -> Result<Json, Error> {
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
+
+    /// A conformant document with one source embedding `description` and the given
+    /// operations and bindings.
+    fn document(
+        description: &serde_json_compat::Value,
+        operations: serde_json_compat::Value,
+        bindings: serde_json_compat::Value,
+    ) -> ConformantDocument {
+        let source = serde_json_compat::json!({"document": description.to_string()});
+        let document = serde_json_compat::json!({
+            "openbindings": "0.2.0",
+            "operations": operations,
+            "sources": {"api": {"kind": crate::KIND_31, "data": source}},
+            "bindings": bindings
+        });
+        openbindings::Document::parse(document.to_string())
+            .unwrap()
+            .validate()
+            .unwrap()
+            .conformant()
+            .unwrap()
+    }
+
+    #[test]
+    fn an_input_change_is_classified_once_for_bindings_of_one_operation_and_target() {
+        // The closed input has twenty properties equal to what pull writes; the source now
+        // adds a twenty-first, optional. Forty bindings realize the operation at the target.
+        const PROPERTIES: usize = 20;
+        const BINDINGS: usize = 40;
+        let parameters: Vec<_> = (0..=PROPERTIES)
+            .map(|n| serde_json_compat::json!({"name": format!("p{n}"), "in": "query", "schema": {"type": "string"}}))
+            .collect();
+        let description = serde_json_compat::json!({
+            "openapi": "3.1.2",
+            "info": {"title": "Repeated", "version": "1"},
+            "servers": [{"url": "https://api.example.test"}],
+            "paths": {"/items": {"get": {
+                "parameters": parameters,
+                "responses": {"204": {"description": "empty"}}
+            }}}
+        });
+        let properties: serde_json_compat::Map<_, _> = (0..PROPERTIES)
+            .map(|n| {
+                (
+                    format!("p{n}"),
+                    serde_json_compat::json!({"type": "string"}),
+                )
+            })
+            .collect();
+        let slots: serde_json_compat::Map<_, _> = (0..PROPERTIES)
+            .map(|n| (format!("p{n}"), serde_json_compat::json!(format!("p{n}"))))
+            .collect();
+        let bindings: serde_json_compat::Map<_, _> = (0..BINDINGS)
+            .map(|n| {
+                (
+                    format!("b{n}"),
+                    serde_json_compat::json!({"operation": "op", "source": "api",
+                        "data": {"path": "/items", "method": "get", "input": {"query": slots}}}),
+                )
+            })
+            .collect();
+        let operations = serde_json_compat::json!({"op": {"input": {
+            "type": "object", "properties": properties, "additionalProperties": false
+        }}});
+        let request = PullRequest::new(
+            document(
+                &description,
+                operations,
+                serde_json_compat::Value::Object(bindings),
+            ),
+            "api",
+        );
+        let provider = OpenApi::default();
+        let result = provider.pull(&request, &CancellationToken::new()).unwrap();
+        let report =
+            serde_json_compat::from_str::<serde_json_compat::Value>(result.value().value().text())
+                .unwrap();
+        let existing = report["report"]["existing"].as_array().unwrap();
+        assert_eq!(existing.len(), BINDINGS);
+        assert!(
+            existing
+                .iter()
+                .all(|e| e["status"] == "stale" && e["change"] == "non-breaking"),
+            "{report}"
+        );
+        // One comparison of the input slot, then one of each common property, once.
+        assert_eq!(provider.comparisons.load(Ordering::Relaxed), 1 + PROPERTIES);
+    }
+
+    #[test]
+    fn the_report_budget_counts_the_whole_encoded_report() {
+        let description = serde_json_compat::json!({
+            "openapi": "3.1.2",
+            "info": {"title": "Empty", "version": "1"},
+            "paths": {}
+        });
+        let request = || {
+            PullRequest::new(
+                document(
+                    &description,
+                    serde_json_compat::json!({}),
+                    serde_json_compat::json!({}),
+                ),
+                "api",
+            )
+        };
+        let pull = |result_bytes| {
+            let options = crate::Options {
+                result_bytes,
+                ..Default::default()
+            };
+            OpenApi::new(options)
+                .unwrap()
+                .pull(&request(), &CancellationToken::new())
+        };
+        let result = pull(1 << 20).unwrap();
+        let report = JsonValue::parse(result.value().value().text())
+            .unwrap()
+            .get("report")
+            .unwrap()
+            .text()
+            .len();
+        // The empty additions fit in two bytes; the empty report, with its keys, arrays and
+        // separators, does not.
+        let error = pull(2).err().unwrap();
+        assert_eq!(
+            (error.kind(), error.code()),
+            (ErrorKind::Limit, "pull-report-limit")
+        );
+        assert!(pull(report).is_ok());
+        let error = pull(report - 1).err().unwrap();
+        assert_eq!(error.code(), "pull-report-limit");
+    }
+
+    #[test]
+    fn a_repair_is_usable_only_as_a_call_would_admit_it() {
+        let description = serde_json_compat::json!({
+            "openapi": "3.1.2",
+            "info": {"title": "Pets", "version": "1"},
+            "servers": [{"url": "https://api.example.test"}],
+            "paths": {"/pets/{petId}": {
+                "post": {
+                    "parameters": [{"name": "petId", "in": "path", "required": true, "schema": {"type": "string"}}],
+                    "requestBody": {"content": {"application/json": {}}},
+                    "responses": {"204": {"description": "empty"}}
+                },
+                "delete": {"responses": {"204": {"description": "empty"}}}
+            }}
+        });
+        let data =
+            crate::json(&serde_json_compat::json!({"document": description.to_string()})).unwrap();
+        let prepared = analysis::prepare(
+            crate::Kind::OpenApi31,
+            &data,
+            &crate::Options::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+            &dynamic_openapi_client::Cancellation::default(),
+        )
+        .unwrap();
+        let profile = |method| {
+            prepared
+                .unit("/pets/{petId}", method)
+                .unwrap()
+                .1
+                .profile
+                .as_ref()
+                .unwrap()
+        };
+        for (method, data, admitted) in [
+            (
+                "post",
+                r#"{"path":"/pets/{petId}","method":"post","input":{"path":{"petId":"id"},"body":"body"}}"#,
+                true,
+            ),
+            (
+                "post",
+                r#"{"path":"/pets/{petId}","method":"post","media":"application/json"}"#,
+                true,
+            ),
+            (
+                "post",
+                r#"{"path":"/pets/{petId}","method":"post","input":{"query":{"petId":"id"}}}"#,
+                false,
+            ),
+            (
+                "post",
+                r#"{"path":"/pets/{petId}","method":"post","media":"text/plain"}"#,
+                false,
+            ),
+            (
+                "post",
+                r#"{"path":"/pets/{petId}","method":"post","input":"$"}"#,
+                false,
+            ),
+            (
+                "delete",
+                r#"{"path":"/pets/{petId}","method":"delete","input":{"body":"body"}}"#,
+                false,
+            ),
+            (
+                "delete",
+                r#"{"path":"/pets/{petId}","method":"delete","media":"application/json"}"#,
+                false,
+            ),
+            (
+                "delete",
+                r#"{"path":"/pets/{petId}","method":"delete","input":{}}"#,
+                true,
+            ),
+        ] {
+            assert_eq!(usable(data, profile(method)), admitted, "{data}");
+        }
+    }
+
+    #[test]
+    fn a_shared_constant_is_charged_for_every_binding_that_carries_it() {
+        // One required parameter whose schema admits a single 48 KiB string, referenced by
+        // two hundred operations: each pulled binding carries the constant, which the
+        // result's budget must count before the binding is kept.
+        const OPERATIONS: usize = 200;
+        let get = serde_json_compat::json!({"get": {
+            "parameters": [{"$ref": "#/components/parameters/Tenant"}],
+            "responses": {"204": {"description": "empty"}}
+        }});
+        let paths: serde_json_compat::Map<_, _> = (0..OPERATIONS)
+            .map(|n| (format!("/p{n}"), get.clone()))
+            .collect();
+        let description = serde_json_compat::json!({
+            "openapi": "3.1.2",
+            "info": {"title": "Shared constant", "version": "1"},
+            "servers": [{"url": "https://api.example.test"}],
+            "paths": paths,
+            "components": {"parameters": {"Tenant": {
+                "name": "tenant", "in": "query", "required": true,
+                "schema": {"type": "string", "const": "t".repeat(48 << 10)}
+            }}}
+        });
+        let request = PullRequest::new(
+            document(
+                &description,
+                serde_json_compat::json!({}),
+                serde_json_compat::json!({}),
+            ),
+            "api",
+        );
+        let provider = OpenApi::default();
+        let error = provider
+            .pull(&request, &CancellationToken::new())
+            .err()
+            .unwrap();
+        assert_eq!(
+            (error.kind(), error.code()),
+            (ErrorKind::Limit, "pull-result-limit")
+        );
+        // The budget ran out while projecting, not after every binding was built.
+        let projected = provider.projections.load(Ordering::Relaxed);
+        assert!(projected < OPERATIONS, "{projected} targets projected");
+        // Half as many fit, each carrying the one shared constant.
+        let half: serde_json_compat::Map<_, _> = (0..OPERATIONS / 2)
+            .map(|n| (format!("/p{n}"), get.clone()))
+            .collect();
+        let mut description = description;
+        description["paths"] = serde_json_compat::Value::Object(half);
+        let request = PullRequest::new(
+            document(
+                &description,
+                serde_json_compat::json!({}),
+                serde_json_compat::json!({}),
+            ),
+            "api",
+        );
+        let result = OpenApi::default()
+            .pull(&request, &CancellationToken::new())
+            .unwrap();
+        let result =
+            serde_json_compat::from_str::<serde_json_compat::Value>(result.value().value().text())
+                .unwrap();
+        let bindings = result["additions"]["bindings"].as_object().unwrap();
+        assert_eq!(bindings.len(), OPERATIONS / 2);
+        assert!(bindings.values().all(|b| {
+            b["data"]["input"]["query"]["tenant"]["const"]
+                .as_str()
+                .map(str::len)
+                == Some(48 << 10)
+        }));
+    }
 
     #[test]
     fn bindings_of_one_operation_and_target_are_compared_once() {
