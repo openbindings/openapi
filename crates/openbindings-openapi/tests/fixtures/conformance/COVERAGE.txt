@@ -36,6 +36,7 @@ Q254 profile document-retrieval-unimplemented
 Q263 profile call -- a form property schema reached through $ref is not read by this implementation
 Q270 profile security-unimplemented
 Q275 profile adaptation-unimplemented
+Q287 profile parameter-representation-unimplemented
 S027 profile adaptation-unimplemented
 S028 profile adaptation-unimplemented
 S029 profile adaptation-unimplemented
