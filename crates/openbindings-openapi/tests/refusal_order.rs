@@ -780,6 +780,74 @@ async fn a_multipart_part_whose_schema_declares_a_content_coding_is_refused_firs
 }
 
 #[tokio::test]
+async fn a_style_branch_multipart_part_whose_schema_declares_a_content_coding_is_refused_first() {
+    // OA31-084, as ruling R3-11 reads it: the exclusion holds in either branch, so a
+    // style-branch part (OA31-076, OA31-077) whose member schema, or an array member's
+    // `items`, declares `contentEncoding` cannot be sent either. A member schema reached
+    // through `$ref` is not read here, so it is refused too. Such a part is refused before
+    // any challenge, and a pull offers no body holding one.
+    for (coded, encoding, value) in [
+        (
+            json!({"type": "string", "contentEncoding": "base64"}),
+            json!({"style": "form"}),
+            r#"{"body":{"v":"AAE="}}"#,
+        ),
+        (
+            json!({"type": "array", "items": {"type": "string", "contentEncoding": "base64"}}),
+            json!({"style": "form", "explode": true}),
+            r#"{"body":{"v":["AAE="]}}"#,
+        ),
+        (
+            json!({"contentEncoding": "base64"}),
+            json!({"explode": false}),
+            r#"{"body":{"v":"AAE="}}"#,
+        ),
+        (
+            json!({"$ref": "#/components/schemas/Coded"}),
+            json!({"style": "form"}),
+            r#"{"body":{"v":"AAE="}}"#,
+        ),
+    ] {
+        for ask in ASKS {
+            let mut target = document(
+                ask,
+                "/upload",
+                "post",
+                json!({
+                    "requestBody": {"required": true, "content": {"multipart/form-data": {
+                        "schema": {"type": "object", "properties": {"v": coded, "w": {"type": "string"}}},
+                        "encoding": {"v": encoding}
+                    }}},
+                    "responses": {"204": {"description": "empty"}}
+                }),
+                None,
+            );
+            target["components"]["schemas"] =
+                json!({"Coded": {"type": "string", "contentEncoding": "base64"}});
+            check(Case {
+                name: &format!("{ask:?} {coded} {encoding}"),
+                document: target.clone(),
+                binding: json!({"path": "/upload", "method": "post"}),
+                context: None,
+                refused: Some(value),
+                challenged: Some(r#"{"body":{"w":"abc"}}"#),
+                reason: "body-unsendable",
+                every_input: false,
+            })
+            .await;
+            assert_eq!(
+                omitted(&target).await,
+                [(
+                    "/paths/~1upload/post".to_owned(),
+                    "openbindings.openapi.form-body-unimplemented".to_owned()
+                )],
+                "{coded} {encoding}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_multipart_body_whose_media_names_a_charset_the_client_refuses_is_refused_first() {
     // The client frames `multipart/form-data` content only in UTF-8, refusing a body media
     // type that names another charset, and `charset` there names no charset the kinds send

@@ -639,7 +639,8 @@ member or its member name holding `[` or `]`, cannot be sent, with or without
 pairs, and gives the client the member's value to serialize. A part name that is not
 ASCII or holds `"`, `\` or a control
 character, a part whose schema declares `contentEncoding`, the member's property schema or
-an array member's `items` whatever `type` it declares (OA31-084, ruling R3-10), text in a
+an array member's `items` whatever `type` it declares, in either branch (OA31-084, rulings
+R3-10 and R3-11), text in a
 charset other than UTF-8 or US-ASCII, and non-ASCII text under `charset=us-ascii` cannot be sent; text with no
 `charset`, a style-branch part's included, is sent as its UTF-8 octets, which RFC 7578
 reads in the form's charset. A property `type` that includes
@@ -653,8 +654,9 @@ default the client chooses each part's media type itself, and the adapter gives 
 part's value, its text as a JSON string or its compact JSON, so that it chooses the
 adapter's; where it would choose another, the part is refused before any challenge (see
 [what waits on the client](#what-waits-on-the-client)). Refused for now: an Encoding
-header reached through `$ref`, which may be required, and the same schema forms as
-form-urlencoded.
+header reached through `$ref`, which may be required, the same schema forms as
+form-urlencoded, and a style-branch member's property or `items` schema reached through
+`$ref`, whose `contentEncoding` is not read here.
 
 In the 3.0 kind a request body on GET, HEAD, DELETE, OPTIONS or TRACE has no meaning
 (OA30-013): it is never sent, a supplied `body` refuses, and the proposed input schema has
@@ -1234,8 +1236,8 @@ a range, `*/*` or `application/*` as `application/json` and `text/*` as `text/pl
 form-urlencoded body is offered unless this implementation sends nothing under it, whatever
 its members, such as one whose schema is reached through `$ref`. A `multipart/form-data`
 body is offered only when every member its schema declares can be sent as a part: one in
-a part it cannot carry (one whose schema or `items` declares `contentEncoding` in 3.1 or
-`format: byte` in 3.0, a name outside printable ASCII, a style combination OAS does not define) or one the client
+a part it cannot carry (one whose schema or `items` declares `contentEncoding` in 3.1,
+in either branch, or `format: byte` in 3.0, a name outside printable ASCII, a style combination OAS does not define) or one the client
 refuses whatever its value ([what waits on the client](#what-waits-on-the-client)) keeps
 it from being offered. A schema that declares no `properties` is offered when the client
 reads a schema for its members. Another `multipart` type, which the kinds exclude, is never written. A

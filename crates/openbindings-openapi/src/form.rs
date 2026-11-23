@@ -35,9 +35,9 @@
 //! `Content-Type` and no percent-encoding: the adapter checks and charges the pairs, and the
 //! client serializes the member's value into them. A part name that is not ASCII, or holds
 //! `"`, `\`, or a control character, and a part whose schema, the member's property schema
-//! or an array member's `items`, declares `contentEncoding` whatever its `type` (OA31-084,
-//! ruling R3-10), cannot be sent. A required Encoding header other than `Content-Type` makes the request body
-//! unusable.
+//! or an array member's `items`, declares `contentEncoding` whatever its `type`, in either
+//! branch (OA31-084, rulings R3-10 and R3-11), cannot be sent. A required Encoding header
+//! other than `Content-Type` makes the request body unusable.
 //!
 //! A `contentType` that is not a media type, or holds CR or LF, makes the request body
 //! unusable. Not implemented here, and refused before sending: a property, `items` or Media
@@ -593,8 +593,9 @@ fn selected(
 /// How one member is written, from its property schema and Encoding Object, `array` when
 /// its value is an array, or `None` when it cannot be sent here whatever its value: a
 /// property or `items` schema reached through `$ref`, which this implementation does not
-/// read; a `contentType` that is a list, a range or a form; in multipart a part whose
-/// schema declares a content coding ([`coded`]); and in multipart a media-branch member the
+/// read, in multipart in either branch; a `contentType` that is a list, a range or a form;
+/// in multipart a part whose schema declares a content coding ([`coded`]), in either branch
+/// (ruling R3-11); and in multipart a media-branch member the
 /// client refuses whatever its value: one for which `selected`, the schema the client
 /// selects ([`selected`]), is `None`, one whose schema for each part ([`client_schema`])
 /// declares a content coding, and one under OAS's default whose part schema it does not
@@ -610,7 +611,23 @@ fn member(
         multipart,
         openapi30,
     } = rules;
+    // The schema of each part an array member makes.
+    let array_items = property
+        .filter(|_| rules.property_type(property) == Some("array"))
+        .and_then(|p| p.get("items"));
+    // A multipart part whose schema declares a content coding, the member's property schema
+    // or an array member's `items` whatever `type` it declares, would need a
+    // `Content-Transfer-Encoding`, which RFC 7578 deprecates (OA31-084, OA30-019, ruling
+    // R3-10), in either branch (ruling R3-11).
+    let coded_part =
+        multipart && (coded(property, openapi30) || coded(array_items.as_ref(), openapi30));
     if rules.styled(encoding.as_ref()) {
+        // A style-branch part's schema is read for its coding alone, so one reached through
+        // `$ref`, which this implementation does not read, cannot be sent in multipart.
+        let referenced = |schema: Option<&Value>| schema.is_some_and(|s| s.get("$ref").is_some());
+        if coded_part || (multipart && (referenced(property) || referenced(array_items.as_ref()))) {
+            return None;
+        }
         return Some(Plan::Styled(encoding?));
     }
     if property.is_some_and(|p| p.get("$ref").is_some()) {
@@ -618,15 +635,7 @@ fn member(
     }
     // The client selects a schema for every media-branch part, whatever its media type.
     let selected = if multipart { selected()? } else { None };
-    // A multipart part whose schema declares a content coding, the member's property schema
-    // or an array member's `items` whatever `type` it declares, would need a
-    // `Content-Transfer-Encoding`, which RFC 7578 deprecates (OA31-084, OA30-019, ruling
-    // R3-10).
-    if multipart
-        && (coded(property, openapi30)
-            || (rules.property_type(property) == Some("array")
-                && coded(property.and_then(|p| p.get("items")).as_ref(), openapi30)))
-    {
+    if coded_part {
         return None;
     }
     // A declared `contentType` applies to the member, and to each item of an array.
