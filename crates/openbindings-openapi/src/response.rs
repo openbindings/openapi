@@ -99,6 +99,8 @@ pub(crate) fn content(
 pub(crate) struct Output {
     pub body: Option<Option<String>>,
     pub header: Vec<(String, String)>,
+    /// The members the header fields are held in, which a spread member may not share.
+    held: BTreeSet<String>,
 }
 impl Output {
     pub fn of(map: &crate::binding::OutputMap<'_>) -> Self {
@@ -112,6 +114,11 @@ impl Output {
                 .header
                 .iter()
                 .map(|(field, member)| (field.clone(), (*member).to_owned()))
+                .collect(),
+            held: map
+                .header
+                .iter()
+                .map(|(_, member)| (*member).to_owned())
                 .collect(),
         }
     }
@@ -136,7 +143,9 @@ impl Output {
                 let spread = value.view().members().ok_or_else(unreadable)?;
                 for member in spread {
                     let name = member.name.as_str().ok_or_else(unreadable)?;
-                    if self.header.iter().any(|(_, held)| held == name) {
+                    #[cfg(test)]
+                    COMPARED.with(|c| c.set(c.get() + 1));
+                    if self.held.contains(name) {
                         return Err(unreadable());
                     }
                     members.push((
@@ -580,8 +589,50 @@ fn quoted<'a>(value: &'a [u8], at: &mut usize) -> Option<Cow<'a, [u8]>> {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Lookups a spread makes among the header members' names.
+    static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spread_checks_each_member_against_the_header_members_once() {
+        const N: usize = 3000;
+        let map = format!(
+            r#"{{"body":"*","header":{{{}}}}}"#,
+            (0..N)
+                .map(|i| format!(r#""x-{i}":"h{i}""#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let map = JsonValue::parse(map).unwrap();
+        let data = JsonValue::parse(format!(
+            r#"{{"path":"/a","method":"get","output":{}}}"#,
+            map.text()
+        ))
+        .unwrap();
+        let binding = crate::binding::BindingData::read(data.view()).ok().unwrap();
+        let output = Output::of(binding.output.as_ref().unwrap());
+        let value = JsonValue::parse(format!(
+            "{{{}}}",
+            (0..N)
+                .map(|i| format!(r#""m{i}":{i}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        ))
+        .unwrap();
+        COMPARED.with(|c| c.set(0));
+        let shaped = output.shape(&[], Some(value)).unwrap();
+        assert_eq!(shaped.view().members().unwrap().count(), N);
+        let compared = COMPARED.with(std::cell::Cell::get);
+        assert!(compared <= N, "{compared} lookups for {N} members");
+        // A spread member sharing a header member's name still cannot become a value.
+        let clash = JsonValue::parse(r#"{"h7":1}"#).unwrap();
+        assert!(output.shape(&[], Some(clash)).is_err());
+    }
 
     #[test]
     fn base64_matches_the_rfc_4648_test_vectors() {
