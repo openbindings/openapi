@@ -1177,8 +1177,9 @@ never renamed because of another's qualified name. A declared request body is th
 `body`, required when the Request Body Object is, and a parameter named `body` is
 qualified beside it. A required parameter whose schema admits exactly one value, a
 `const` (3.1) or an `enum` of one item, is no member: its slot is that constant, as an
-`api-version` usually is. An optional header or cookie parameter whose value could not
-be sent under the kinds, such as one named `Host`, is left out and disclosed. OpenAPI's
+`api-version` usually is. An optional parameter whose value could not be sent under the
+kinds, such as a header named `Host` or a query parameter whose style combination OAS
+marks `n/a`, is left out and disclosed. OpenAPI's
 own `Accept`, `Content-Type` and `Authorization` header parameters are not effective and
 never appear.
 

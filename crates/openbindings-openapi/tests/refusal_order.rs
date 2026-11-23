@@ -204,7 +204,7 @@ async fn a_query_style_combination_oas_marks_not_applicable_is_refused_before_an
             );
             check(Case {
                 name: &format!("{ask:?} optional {style}"),
-                document: optional,
+                document: optional.clone(),
                 binding: json!({"path": "/items", "method": "get"}),
                 context: None,
                 refused: Some(r#"{"query":{"f":{"a":"1"},"g":"x"}}"#),
@@ -213,6 +213,21 @@ async fn a_query_style_combination_oas_marks_not_applicable_is_refused_before_an
                 every_input: false,
             })
             .await;
+            // A pull leaves the optional parameter out and discloses it.
+            let data = sdk::source_data(&optional, None);
+            let pulled = sdk::pulled(&OpenApi::default(), KIND_31, &data).await;
+            let result = sdk::result_json(&pulled);
+            let key = sdk::binding_for(&pulled, "/items", "get").unwrap();
+            assert_eq!(
+                result["additions"]["bindings"][&key]["data"]["input"],
+                json!({"query": {"g": "g"}}),
+                "{ask:?} {style}"
+            );
+            let lossy = sdk::added(&pulled)[0]["lossy"].to_string();
+            assert!(
+                lossy.contains("openbindings.openapi.parameter-not-sendable"),
+                "{ask:?} {style}: {lossy}"
+            );
         }
         // A bracket in a `deepObject` parameter's own name.
         let bracketed = document(
