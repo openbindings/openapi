@@ -58,8 +58,10 @@ use std::{
 /// [`PreparedRequest::invoke_with_replay`] and
 /// [`ReplayPolicy::AllowHostManaged`](dynamic_openapi_client::transport::ReplayPolicy::AllowHostManaged);
 /// any other host disables retries and declares `no_retries`. Since a host-managed resend
-/// may have sent the request twice, a 401 then never asks for credentials: the 401 rule
-/// needs the invocation's only transmission, which only a `no_retries` declaration shows.
+/// may have sent the request twice, a 401 to a request whose method is not safe then never
+/// asks for credentials: the 401 rule needs the invocation's only transmission, which for
+/// such a method only a `no_retries` declaration shows. A safe method requested no effect,
+/// so its first-request 401 asks for credentials whatever the host may have resent.
 ///
 /// A host that refuses a request before any I/O, by its destination policy for example,
 /// reports [`Outcome::not_dispatched`]: before the first request is sent the invocation is
@@ -175,6 +177,8 @@ pub struct InvocationFuture<'a, T: Transport> {
     work: CancellationToken,
     /// Whether the request sent is a HEAD request, whose response carries no content.
     head: bool,
+    /// Whether the request sent has a safe method (RFC 9110 section 9.2.1).
+    safe: bool,
     done: bool,
 }
 impl<T: Transport> InvocationFuture<'_, T> {
@@ -182,6 +186,10 @@ impl<T: Transport> InvocationFuture<'_, T> {
     /// for the redirect step, which needs the request that produced each outcome.
     fn send(&mut self, request: PreparedRequest) {
         self.head = matches!(request.method(), Method::Head);
+        self.safe = matches!(
+            request.method(),
+            Method::Get | Method::Head | Method::Options | Method::Trace
+        );
         self.sent = Some(request.clone());
         self.execution = Some(Box::pin(
             self.provider
@@ -212,11 +220,12 @@ impl<T: Transport> InvocationFuture<'_, T> {
         }
         // A 401 that answers the invocation's only transmission asks for credentials for the
         // destination when the target can use some there; it never reaches `failure`. Only
-        // transmission means no redirect followed and a host that declared it resends
-        // nothing: a host that manages its own resending may have sent the request twice.
+        // transmission means no redirect followed, and either a safe method, which requested
+        // no effect whatever a host resent, or a host that declared it resends nothing: a
+        // host that manages its own resending may have sent the request twice.
         if status == 401
             && self.hops == 0
-            && outcome.replay_assurance() == Some(ReplayAssurance::NoReplayDeclared)
+            && (self.safe || outcome.replay_assurance() == Some(ReplayAssurance::NoReplayDeclared))
             && let Some(again) = &plan.reauthentication
         {
             let unit = &again.prepared.units[again.unit];
@@ -391,6 +400,7 @@ impl<T: Transport> BindingInvoker for OpenApi<T> {
             cancellation: Cancellation::default(),
             work,
             head: false,
+            safe: false,
             done: false,
         }
     }

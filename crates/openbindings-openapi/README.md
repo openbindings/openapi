@@ -427,7 +427,7 @@ most one value.
 | Final response | Outcome |
 | --- | --- |
 | Any 2xx | Success with the value its content becomes, none without content, or the object an `output` member map makes of it |
-| A 401 answering the invocation's only transmission, with no redirect followed and a host that resends nothing, on a target with a usable alternative that needs credentials at the destination | `CONTEXT_REQUIRED`, asking for that origin's credentials |
+| A 401 answering the invocation's only transmission, with no redirect followed and either a safe method or a host that resends nothing, on a target with a usable alternative that needs credentials at the destination | `CONTEXT_REQUIRED`, asking for that origin's credentials |
 | A 407 | `openbindings.openapi.status` |
 | Any other non-2xx that a `failure` key matches | Success with the value its content becomes, none without content |
 | Any other non-2xx | `openbindings.openapi.status` |
@@ -457,9 +457,11 @@ most one value.
   carried. A challenge after credentials were supplied means they were rejected, so an
   application acquires new ones rather than sending the same again. With one
   transmission and no redirect, that request is the whole operation, which RFC 9110
-  section 15.5.2 says has not been applied. The rule needs the host's `no_retries`
-  declaration, which the outcome records: after a host that manages its own resending,
-  which may have sent the request twice, a 401 is an ordinary non-2xx.
+  section 15.5.2 says has not been applied. A safe method (GET, HEAD, OPTIONS, TRACE)
+  requested no effect, so whatever a host resent, its 401 asks for credentials. For any
+  other method the rule needs the host's `no_retries` declaration, which the outcome
+  records: after a host that manages its own resending, which may have sent the request
+  twice, a 401 to such a method is an ordinary non-2xx.
 - **The kind's codes.** `openbindings.openapi.status` is a final non-2xx that nothing
   maps, including a 3xx that is not followed, which [redirects](#redirects) describe.
   `openbindings.openapi.response` is a complete final response that cannot become a
@@ -667,8 +669,9 @@ the protocol shows was not processed (an HTTP/2 `REFUSED_STREAM`, or a stream ab
 resends only in those cases may admit it with
 `PreparedRequest::invoke_with_replay` and `ReplayPolicy::AllowHostManaged`; any other host
 disables retries and declares `no_retries`. The adapter itself never sends a request
-again. A host-managed resend may have sent the request twice, so after one a 401 asks for
-nothing: the 401 rule needs the `no_retries` declaration the outcome records.
+again. A host-managed resend may have sent the request twice, so after one a 401 to a
+method that is not safe asks for nothing: the 401 rule needs the `no_retries`
+declaration the outcome records, unless the method is safe.
 
 Content codings are a host duty too. The adapter removes no coding and adds no
 `Accept-Encoding` header, since browser and Worker Fetch hosts forbid setting it and the

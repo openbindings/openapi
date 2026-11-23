@@ -440,20 +440,36 @@ fn resending(
 }
 
 #[tokio::test]
-async fn a_401_after_a_host_that_may_resend_is_an_ordinary_non_2xx() {
+async fn a_401_from_a_host_that_may_resend_asks_for_credentials_only_for_a_safe_method() {
     // The 401 rule needs the invocation's only transmission. A host that manages its own
-    // resending may have sent the request twice, so its 401 asks for nothing and
-    // `failure` may map it.
+    // resending may have sent the request twice. A safe method requested no effect, so
+    // whatever was resent, its 401 still asks for credentials (R3-4); for any other method
+    // the 401 is an ordinary non-2xx that `failure` may map.
     for (kind, version) in KINDS {
-        let data = json!({"document": document(version).to_string()}).to_string();
+        let mut document = document(version);
+        document["paths"]["/either-or-anonymous"]["post"] = json!({
+            "security": [{"Token": []}, {"Key": []}, {}],
+            "responses": {"204": {"description": "empty"}}
+        });
+        let data = json!({"document": document.to_string()}).to_string();
         let provider = OpenApi::default().with_transport(resending(reply(401, "")));
-        let binding = json!({"path": "/either-or-anonymous", "method": "get"});
-        let error = sdk::values(&provider, sdk::request(kind, &data, &binding, None), &[])
+        let get = json!({"path": "/either-or-anonymous", "method": "get"});
+        let error = sdk::values(&provider, sdk::request(kind, &data, &get, None), &[])
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "CONTEXT_REQUIRED", "{version}");
+        assert_eq!(
+            sdk::alternatives(&sdk::challenge(&error)).len(),
+            2,
+            "{version}"
+        );
+        let post = json!({"path": "/either-or-anonymous", "method": "post"});
+        let error = sdk::values(&provider, sdk::request(kind, &data, &post, None), &[])
             .await
             .unwrap_err();
         assert_eq!(error.code(), CODE_STATUS, "{version}");
-        let binding = json!({"path": "/either-or-anonymous", "method": "get", "failure": ["401"]});
-        let values = sdk::values(&provider, sdk::request(kind, &data, &binding, None), &[])
+        let post = json!({"path": "/either-or-anonymous", "method": "post", "failure": ["401"]});
+        let values = sdk::values(&provider, sdk::request(kind, &data, &post, None), &[])
             .await
             .unwrap();
         assert!(values.is_empty(), "{version}");
