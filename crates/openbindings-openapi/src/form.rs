@@ -700,10 +700,11 @@ fn part_name(name: &str) -> bool {
 /// `deepObject` member, can be sent; each part counts against `form_parts`, its one header
 /// line against `headers`, its framing and content against `body_bytes` and its name
 /// against `form_metadata_bytes`; and the client's work walking the value and writing each
-/// part, and the boundaries the part holds, are charged ([`Charges`]). Its content is the
-/// value's UTF-8 octets, which a part without `Content-Type` carries in the form's charset
-/// (OA31-077, RFC 7578 sections 4.4 and 5.1.2). `Some(None)` when the member emits no pair;
-/// `None` when it cannot be sent here.
+/// part, and the boundaries the part holds, are charged ([`Charges`]). Each piece of a
+/// pair's value is charged as it is produced, so nothing past a limit is built. Its content
+/// is the value's UTF-8 octets, which a part without `Content-Type` carries in the form's
+/// charset (OA31-077, RFC 7578 sections 4.4 and 5.1.2). `Some(None)` when the member emits
+/// no pair; `None` when it cannot be sent here.
 fn styled_parts(
     name: &str,
     value: JsonRef<'_>,
@@ -716,68 +717,77 @@ fn styled_parts(
     let deep = encoding
         .get("style")
         .is_some_and(|style| style.as_str() == Some("deepObject"));
-    // The walk's first event, and under `deepObject` one for each 4,096 octets of the name
-    // it checks for brackets.
+    // The walk's events not yet charged: its first, and under `deepObject` one for each
+    // 4,096 octets of the name it checks for brackets, charged with the first pair.
     let mut walk = 1usize.saturating_add(if deep { units(name.len()) } else { 0 });
     let mut emitted = false;
-    styled_pairs(name, value, encoding, limits, true, |pair| {
-        let key = pair.key.unwrap_or_default();
-        if !part_name(pair.name) || !part_name(key) {
-            return None;
+    // The part being charged: its emitted name's octets, its pieces so far, the units of its
+    // content's writes, and whether a space or pipe delimiter is looked for in each piece.
+    let (mut emitted_name, mut pieces, mut written, mut spaced) = (0usize, 0usize, 0usize, false);
+    styled_pairs(name, value, encoding, limits, true, |event| {
+        match event {
+            Emitted::Pair {
+                name,
+                key,
+                delimiter,
+                ..
+            } => {
+                let key_text = key.unwrap_or_default();
+                if !part_name(name) || !part_name(key_text) {
+                    return None;
+                }
+                let brackets = if key.is_some() { 2 } else { 0 };
+                emitted_name = name
+                    .len()
+                    .saturating_add(key_text.len())
+                    .saturating_add(brackets);
+                (pieces, written) = (0, 0);
+                spaced = matches!(delimiter, Delimiter::Space | Delimiter::Pipe);
+                budget.part()?;
+                // `Content-Disposition` alone.
+                budget.headers(1)?;
+                budget.bytes(PART_FRAMING.saturating_add(emitted_name))?;
+                budget.metadata(emitted_name)?;
+                // Under `deepObject` the walk checks the key for brackets, one event for
+                // each 4,096 octets.
+                if key.is_some() {
+                    walk = walk.saturating_add(units(key_text.len()));
+                }
+                charges.collide(name.as_bytes(), attempts);
+                charges.collide(key_text.as_bytes(), attempts);
+            }
+            Emitted::Piece(piece, _) => {
+                // Each piece after the first follows a delimiter, one octet written alone.
+                let delimiter = usize::from(pieces > 0);
+                budget.bytes(delimiter.saturating_add(piece.len()))?;
+                written = written
+                    .saturating_add(delimiter)
+                    .saturating_add(units(piece.len()));
+                // The walk's events for the piece, which is stored too, and for a space or
+                // pipe delimiter one for each 4,096 octets of it looked through.
+                let looked = if spaced { units(piece.len()) } else { 0 };
+                walk = walk.saturating_add(4).saturating_add(looked);
+                pieces += 1;
+                charges.collide(piece.as_bytes(), attempts);
+                charges.plan = charges.plan.saturating_add(walk);
+                walk = 0;
+                charges.within(limits)?;
+            }
+            Emitted::End => {
+                // Its writes: the disposition and its closing quote, the name, the blank
+                // line and the content.
+                charges.written(
+                    3usize
+                        .saturating_add(units(emitted_name))
+                        .saturating_add(written),
+                );
+                charges.plan = charges.plan.saturating_add(walk);
+                walk = 0;
+                emitted = true;
+                charges.within(limits)?;
+            }
         }
-        let delimiters = pair.pieces.len().saturating_sub(1);
-        // The content's octets, and its writes: each piece, and each delimiter alone.
-        let (mut octets, mut written) = (delimiters, delimiters);
-        // The pieces a space or pipe delimiter is looked for in, each 4,096 octets an event.
-        let mut checked = 0usize;
-        for (piece, _) in &pair.pieces {
-            octets = octets.saturating_add(piece.len());
-            written = written.saturating_add(units(piece.len()));
-            checked = checked.saturating_add(units(piece.len()));
-            charges.collide(piece.as_bytes(), attempts);
-        }
-        if !matches!(pair.delimiter, Delimiter::Space | Delimiter::Pipe) {
-            checked = 0;
-        }
-        let brackets = if pair.key.is_some() { 2 } else { 0 };
-        let emitted_name = pair
-            .name
-            .len()
-            .saturating_add(key.len())
-            .saturating_add(brackets);
-        budget.part()?;
-        // `Content-Disposition` alone.
-        budget.headers(1)?;
-        budget.bytes(
-            PART_FRAMING
-                .saturating_add(emitted_name)
-                .saturating_add(octets),
-        )?;
-        budget.metadata(emitted_name)?;
-        // The walk's events for the pair: its beginning and end, and each piece and
-        // delimiter, which is stored too; and under `deepObject` one for each 4,096 octets
-        // of the key it checks for brackets.
-        walk = walk
-            .saturating_add(pair.pieces.len().saturating_mul(4))
-            .saturating_add(checked)
-            .saturating_add(if pair.key.is_some() {
-                units(key.len())
-            } else {
-                0
-            });
-        // Its writes: the disposition and its closing quote, the name, the blank line and
-        // the content.
-        charges.written(
-            3usize
-                .saturating_add(units(emitted_name))
-                .saturating_add(written),
-        );
-        charges.collide(pair.name.as_bytes(), attempts);
-        charges.collide(key.as_bytes(), attempts);
-        charges.plan = charges.plan.saturating_add(walk);
-        walk = 0;
-        emitted = true;
-        charges.within(limits)
+        Some(())
     })?;
     if !emitted {
         return Some(None);
@@ -845,14 +855,15 @@ fn plan<'a>(
     multipart: bool,
 ) -> Option<Vec<(&'a str, JsonRef<'a>, Plan)>> {
     let (rules, schema, properties) = readable(form, multipart)?;
+    // Nothing past `form_fields` contributing members is listed.
     let mut members = Vec::new();
     for member in body.members()? {
         if member.value.kind() != JsonKind::Null {
+            if members.len() == limits.form_fields {
+                return None;
+            }
             members.push((member.name.as_str()?, member.value));
         }
-    }
-    if members.len() > limits.form_fields {
-        return None;
     }
     members.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
     let mut out = Vec::with_capacity(members.len());
@@ -1680,18 +1691,25 @@ impl Compact {
     }
 }
 
-/// One name/value pair a style-branch member's serialization emits (OA31-077): its name,
-/// with a `deepObject` member's name in brackets after it as `key`, and its value, one
-/// scalar's text or several joined by `delimiter`, each piece marked whether it is a value
-/// rather than an object member's name, which is always percent-encoded.
-struct Pair<'v> {
-    name: &'v str,
-    key: Option<&'v str>,
-    pieces: Vec<(Cow<'v, str>, bool)>,
-    delimiter: Delimiter,
-    /// Whether `allowReserved` lets reserved characters and valid triples in the value pass
-    /// unencoded in a query.
-    reserved: bool,
+/// What a style-branch member's serialization emits (OA31-077), in order: each name/value
+/// pair begins, gives its value's pieces one at a time, and ends. A pair's value is one
+/// scalar's text, or several joined by its delimiter; each piece is given as soon as it is
+/// produced, so a writer charges it before the next is built.
+enum Emitted<'e> {
+    /// A pair begins: its name, with a `deepObject` member's name in brackets after it as
+    /// `key`, the delimiter joining its pieces, and whether `allowReserved` lets reserved
+    /// characters and valid triples in its value pass unencoded in a query.
+    Pair {
+        name: &'e str,
+        key: Option<&'e str>,
+        delimiter: Delimiter,
+        reserved: bool,
+    },
+    /// One piece of the pair's value, `true` when it is a value rather than an object
+    /// member's name, which is always percent-encoded.
+    Piece(&'e str, bool),
+    /// The pair ends.
+    End,
 }
 /// The delimiter a non-exploded `form`, `spaceDelimited` or `pipeDelimited` value joins its
 /// pieces with.
@@ -1720,27 +1738,29 @@ impl Delimiter {
     }
 }
 
-/// The pairs a style-branch member emits, in order, each given to `pair`: serialized as a
-/// `query` parameter with its Encoding Object's `style`, `explode` and `allowReserved` would
-/// be (OA31-076), an object's members in ascending order of their names' UTF-16 code units
-/// and each number its canonical numeral. Undefined values, `[]` and `{}`, emit none. `None`
-/// when the member cannot be sent: a nested or null item or member value, a combination OAS
-/// marks `n/a` or a value shape it has no row for, and data whose written form holds its
-/// style's delimiter's written form (OA31-067): `[` or `]` in a `deepObject` member's name
-/// or in an object member's name under it, and, in a joined value, a piece holding its
-/// delimiter as written. In `application/x-www-form-urlencoded` a piece is percent-encoded
-/// as in a query, so a space under `spaceDelimited` and `|` under `pipeDelimited` are such
-/// data, and so, under `allowReserved`, are the delimiter's `%20` or `%7C` triple and, in a
-/// `form` value, a `,`. In `multipart/form-data` (`multipart`) nothing is percent-encoded and
-/// `allowReserved` does not apply, so any piece holding the delimiter itself, `,` included,
-/// is such data, and a triple is not.
+/// The pairs a style-branch member emits, in order, each given to `emit` as it begins, then
+/// each piece of its value as soon as that piece is produced, then its end ([`Emitted`]):
+/// serialized as a `query` parameter with its Encoding Object's `style`, `explode` and
+/// `allowReserved` would be (OA31-076), an object's members in ascending order of their
+/// names' UTF-16 code units and each number its canonical numeral. Undefined values, `[]`
+/// and `{}`, emit none. `None` when `emit` refuses, which it does past a limit so that no
+/// piece past it is built, or when the member cannot be sent: a nested or null item or
+/// member value, a combination OAS marks `n/a` or a value shape it has no row for, and data
+/// whose written form holds its style's delimiter's written form (OA31-067): `[` or `]` in a
+/// `deepObject` member's name or in an object member's name under it, and, in a joined
+/// value, a piece holding its delimiter as written. In `application/x-www-form-urlencoded` a
+/// piece is percent-encoded as in a query, so a space under `spaceDelimited` and `|` under
+/// `pipeDelimited` are such data, and so, under `allowReserved`, are the delimiter's `%20` or
+/// `%7C` triple and, in a `form` value, a `,`. In `multipart/form-data` (`multipart`) nothing
+/// is percent-encoded and `allowReserved` does not apply, so any piece holding the delimiter
+/// itself, `,` included, is such data, and a triple is not.
 fn styled_pairs<'v>(
     name: &'v str,
     value: JsonRef<'v>,
     encoding: &Value,
     limits: &Limits,
     multipart: bool,
-    mut pair: impl FnMut(Pair<'v>) -> Option<()>,
+    mut emit: impl FnMut(Emitted<'_>) -> Option<()>,
 ) -> Option<()> {
     let chars = limits.number_conversion_chars;
     // `allowReserved` changes only percent-encoding, which a multipart part never has.
@@ -1780,28 +1800,31 @@ fn styled_pairs<'v>(
         _ => None,
     };
     let collection = matches!(value.kind(), JsonKind::Array | JsonKind::Object);
-    let one = |name: &'v str, key: Option<&'v str>, piece: Cow<'v, str>| Pair {
-        name,
-        key,
-        pieces: vec![(piece, true)],
-        delimiter: Delimiter::Comma,
-        reserved,
+    // A pair of one scalar's text.
+    let mut one = |name: &str, key: Option<&str>, value: JsonRef<'_>| -> Option<()> {
+        let piece = scalar(value, chars)?;
+        #[cfg(test)]
+        BUILT.with(|b| b.set(b.get() + piece.len()));
+        emit(Emitted::Pair {
+            name,
+            key,
+            delimiter: Delimiter::Comma,
+            reserved,
+        })?;
+        emit(Emitted::Piece(&piece, true))?;
+        emit(Emitted::End)
     };
     match (style.as_str(), explode) {
-        ("form", _) if !collection => pair(one(name, None, scalar(value, chars)?)),
+        ("form", _) if !collection => one(name, None, value),
         ("form", true) if value.kind() == JsonKind::Array => {
             for item in value.elements()? {
-                pair(one(name, None, scalar(item, chars)?))?;
+                one(name, None, item)?;
             }
             Some(())
         }
         ("form", true) => {
             for member in members? {
-                pair(one(
-                    member.name.as_str()?,
-                    None,
-                    scalar(member.value, chars)?,
-                ))?;
+                one(member.name.as_str()?, None, member.value)?;
             }
             Some(())
         }
@@ -1835,36 +1858,39 @@ fn styled_pairs<'v>(
             };
             let raw =
                 |text: &str| (multipart || triple.is_some()) && text.contains(delimiter.raw());
-            let mut pieces = Vec::new();
+            emit(Emitted::Pair {
+                name,
+                key: None,
+                delimiter,
+                reserved,
+            })?;
             match &members {
                 Some(members) => {
                     for member in members {
                         let name = member.name.as_str()?;
                         let value = scalar(member.value, chars)?;
+                        #[cfg(test)]
+                        BUILT.with(|b| b.set(b.get() + name.len() + value.len()));
                         if raw(name) || raw(&value) || passes(&value) {
                             return None;
                         }
-                        pieces.push((Cow::Borrowed(name), false));
-                        pieces.push((value, true));
+                        emit(Emitted::Piece(name, false))?;
+                        emit(Emitted::Piece(&value, true))?;
                     }
                 }
                 None => {
                     for item in value.elements()? {
                         let item = scalar(item, chars)?;
+                        #[cfg(test)]
+                        BUILT.with(|b| b.set(b.get() + item.len()));
                         if raw(&item) || passes(&item) {
                             return None;
                         }
-                        pieces.push((item, true));
+                        emit(Emitted::Piece(&item, true))?;
                     }
                 }
             }
-            pair(Pair {
-                name,
-                key: None,
-                pieces,
-                delimiter,
-                reserved,
-            })
+            emit(Emitted::End)
         }
         ("deepObject", true) => {
             if name.contains(['[', ']']) {
@@ -1875,7 +1901,7 @@ fn styled_pairs<'v>(
                 if key.contains(['[', ']']) {
                     return None;
                 }
-                pair(one(name, Some(key), scalar(member.value, chars)?))?;
+                one(name, Some(key), member.value)?;
             }
             Some(())
         }
@@ -1887,7 +1913,7 @@ fn styled_pairs<'v>(
 /// content: each pair it emits, its name and value encoded as in a query (OA31-081), a
 /// `deepObject` name's brackets and a joined value's space or `|` delimiter
 /// percent-encoded, and under `allowReserved` a value's reserved characters and valid
-/// triples passed as OA31-066 says.
+/// triples passed as OA31-066 says. Each piece is written, and charged, as it is produced.
 fn styled_fields(
     name: &str,
     value: JsonRef<'_>,
@@ -1895,33 +1921,102 @@ fn styled_fields(
     limits: &Limits,
     out: &mut Urlencoded<'_>,
 ) -> Option<()> {
-    styled_pairs(name, value, encoding, limits, false, |pair| {
-        out.field()?;
-        out.encoded(pair.name.as_bytes())?;
-        if let Some(key) = pair.key {
-            out.raw("%5B")?;
-            out.encoded(key.as_bytes())?;
-            out.raw("%5D")?;
-        }
-        out.raw("=")?;
-        for (i, (piece, value)) in pair.pieces.iter().enumerate() {
-            if i > 0 {
-                out.raw(pair.delimiter.in_query())?;
+    // The pair being written: its delimiter, whether `allowReserved` applies, and whether a
+    // piece of it has been written.
+    let mut pair = (Delimiter::Comma, false, false);
+    styled_pairs(name, value, encoding, limits, false, |emitted| {
+        match emitted {
+            Emitted::Pair {
+                name,
+                key,
+                delimiter,
+                reserved,
+            } => {
+                pair = (delimiter, reserved, false);
+                out.field()?;
+                out.encoded(name.as_bytes())?;
+                if let Some(key) = key {
+                    out.raw("%5B")?;
+                    out.encoded(key.as_bytes())?;
+                    out.raw("%5D")?;
+                }
+                out.raw("=")?;
             }
-            if pair.reserved && *value {
-                out.reserved(piece.as_bytes())?;
-            } else {
-                out.encoded(piece.as_bytes())?;
+            Emitted::Piece(piece, value) => {
+                let (delimiter, reserved, written) = &mut pair;
+                if *written {
+                    out.raw(delimiter.in_query())?;
+                }
+                *written = true;
+                if *reserved && value {
+                    out.reserved(piece.as_bytes())?;
+                } else {
+                    out.encoded(piece.as_bytes())?;
+                }
             }
+            Emitted::End => {}
         }
         Some(())
     })
 }
 
 #[cfg(test)]
+thread_local! {
+    /// The octets of the pieces a style-branch member's serialization has produced.
+    static BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use openbindings::JsonValue;
+
+    #[test]
+    fn a_joined_style_value_is_charged_as_each_piece_is_built() {
+        // `1e255` is five octets of input and a 256-character numeral. A joined value of
+        // 2,000 of them would build 512,000 octets of pieces; within a 4 KiB body budget,
+        // each piece is charged as it is produced, so at most one piece past the budget is
+        // ever built, in either form media type and for an array or an object.
+        const LIMIT: usize = 4096;
+        let numeral = 256;
+        let array = format!("[{}]", vec!["1e255"; 2000].join(","));
+        let object = format!(
+            "{{{}}}",
+            (0..2000)
+                .map(|i| format!(r#""k{i:04}":1e255"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let limits = Limits {
+            body_bytes: LIMIT,
+            ..Limits::default()
+        };
+        for value in [array, object] {
+            let body = JsonValue::parse(format!(r#"{{"v":{value}}}"#)).unwrap();
+            for style in ["form", "spaceDelimited", "pipeDelimited"] {
+                let encoding = Value::parse(
+                    format!(r#"{{"v":{{"style":"{style}","explode":false}}}}"#),
+                    Limits::default(),
+                )
+                .unwrap();
+                for multipart in [false, true] {
+                    BUILT.with(|b| b.set(0));
+                    let written = if multipart {
+                        super::multipart(body.view(), form(None, Some(&encoding)), &limits)
+                            .is_some()
+                    } else {
+                        urlencoded(body.view(), form(None, Some(&encoding)), &limits).is_some()
+                    };
+                    assert!(!written, "{style} {multipart}");
+                    let built = BUILT.with(std::cell::Cell::get);
+                    assert!(
+                        built <= LIMIT + 2 * numeral,
+                        "{style} {multipart}: {built} octets built"
+                    );
+                }
+            }
+        }
+    }
 
     fn form<'a>(schema: Option<&'a Value>, encoding: Option<&'a Value>) -> Form<'a> {
         Form {
