@@ -36,7 +36,6 @@ Q073 profile request-media-unimplemented
 Q074 profile request-media-unimplemented
 Q076 profile request-media-unimplemented
 Q079 profile parameter-representation-unimplemented
-Q083 profile needs client change: explicit base URL -- an empty Operation servers list defers to the document's list; the client elects the first list present
 Q088 profile needs client change: explicit base URL -- only a caller's base URL can satisfy a relative server with no base
 Q089 profile needs client change: explicit base URL -- the caller's base URL replaces the effective servers
 Q097 profile document-retrieval-unimplemented

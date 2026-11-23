@@ -11,7 +11,7 @@
 //! and cancellable between declarations. No expanded template is longer than the client's
 //! request-target budget (`Limits::target_bytes`), which the client also refuses.
 use crate::{Error, ErrorKind, check, context::Destination};
-use dynamic_openapi_client::{Document, Operation, exact::Value, inspect::ServerDescription, uri};
+use dynamic_openapi_client::{Cancellation, Document, Operation, exact::Value, uri};
 use openbindings::{JsonRef, JsonValue, WorkControl};
 use openbindings_invocation::InvocationError;
 use std::{
@@ -223,6 +223,9 @@ pub(crate) struct Lists {
     /// Server declarations examined, the unit server analysis is linear in.
     #[cfg(test)]
     pub examined: usize,
+    /// Server descriptions the client built.
+    #[cfg(test)]
+    pub described: usize,
 }
 impl Lists {
     /// No list analyzed yet, under the client's request-target budget.
@@ -233,6 +236,8 @@ impl Lists {
             document_servers: None,
             #[cfg(test)]
             examined: 0,
+            #[cfg(test)]
+            described: 0,
         }
     }
     /// The effective servers in election order, one entry per distinct URL. Two
@@ -240,62 +245,106 @@ impl Lists {
     /// so that URL is unusable. `Ok(Err(_))` means none of them can be used; `Err` stops
     /// the whole source's analysis, for its budget or for cancellation. `path_item` is
     /// the operation's resolved Path Item chain, when the analysis established it.
+    ///
+    /// The effective list is found first, and the client describes its servers only when
+    /// that list has not been analyzed yet, so each distinct list is described once however
+    /// many operations inherit it.
     pub fn effective(
         &mut self,
         document: &Document,
         operation: &Operation,
         path_item: Option<&[Value]>,
-        described: Vec<ServerDescription>,
         budget: &mut usize,
         control: &dyn WorkControl,
+        cancellation: &Cancellation,
     ) -> Result<Analyzed, Error> {
-        // A declared list is identified by its first declaration; the implied `/` by the
-        // empty list declaring it, or else by the entry document. That value's document is
-        // also the one a relative URL resolves against.
-        let declaring = match described.first().and_then(|s| s.authored.first()) {
-            Some(first) => first.clone(),
-            None => self.implied(document, operation, path_item),
+        // A declared list is identified by its value; the implied `/` by the entry
+        // document. That value's document is also the one a relative URL resolves against.
+        let (declaring, list) = match self.declaring(document, operation, path_item) {
+            Some(list) => (list.clone(), Some(list)),
+            None => (document.root(), None),
         };
         let key = identity(&declaring);
         if let Some(analyzed) = self.analyzed.get(&key) {
             return Ok(analyzed.clone());
         }
-        let analyzed = self.analyze(document, &declaring, described, budget, control)?;
+        let declarations = match list {
+            None => Ok(vec![Declaration {
+                url: "/".to_owned(),
+                variables: None,
+            }]),
+            // The list the client elects for this operation, which it describes.
+            Some(_)
+                if operation
+                    .inspect()
+                    .servers
+                    .is_some_and(|elected| identity(&elected) == key) =>
+            {
+                match operation.servers_with_cancellation(cancellation) {
+                    Ok(described) => {
+                        #[cfg(test)]
+                        {
+                            self.described += described.len();
+                        }
+                        Ok(described
+                            .into_iter()
+                            .map(|d| Declaration {
+                                url: d.url,
+                                variables: d.variables,
+                            })
+                            .collect())
+                    }
+                    Err(diagnostic) => {
+                        match crate::analysis::stopped(&diagnostic, "description-limit") {
+                            Some(error) => return Err(error),
+                            None => Err("operation-description-unavailable"),
+                        }
+                    }
+                }
+            }
+            // A list a later level supplies because an earlier one is empty. The client
+            // elects the first list present, so its Server Objects are read here.
+            Some(list) => declared(&list),
+        };
+        let analyzed = match declarations {
+            Ok(declarations) => {
+                self.analyze(document, &declaring, declarations, budget, control)?
+            }
+            Err(reason) => Err(reason),
+        };
         self.analyzed.insert(key, analyzed.clone());
         Ok(analyzed)
     }
-    /// The value declaring an implied `/`: the effective list, which is then empty, or the
-    /// entry document when none is declared. As the client elects it, the effective list is
-    /// the operation's own `servers`, else the first in its Path Item chain, else the
-    /// document's. Without a resolved chain, the client's inspection of the operation says.
-    fn implied(
+    /// The effective list: the operation's own `servers`, else the first in its Path Item
+    /// chain, else the entry document's, each level that is absent or empty deferring to the
+    /// next. `None` when no level declares a server, which implies one at `/`. Without a
+    /// resolved chain, the list the client's inspection of the operation elects stands for
+    /// the Path Item's level.
+    fn declaring(
         &mut self,
         document: &Document,
         operation: &Operation,
         path_item: Option<&[Value]>,
-    ) -> Value {
-        let Some(chain) = path_item else {
-            return operation
-                .inspect()
-                .servers
-                .unwrap_or_else(|| document.root());
+    ) -> Option<Value> {
+        let own = operation.value().get("servers");
+        let item = match path_item {
+            Some(chain) => chain.iter().find_map(|item| item.get("servers")),
+            None => operation.inspect().servers,
         };
-        operation
-            .value()
-            .get("servers")
-            .or_else(|| chain.iter().find_map(|item| item.get("servers")))
-            .or_else(|| {
-                self.document_servers
-                    .get_or_insert_with(|| document.root().get("servers"))
-                    .clone()
-            })
-            .unwrap_or_else(|| document.root())
+        let root = self
+            .document_servers
+            .get_or_insert_with(|| document.root().get("servers"))
+            .clone();
+        [own, item, root]
+            .into_iter()
+            .flatten()
+            .find(|list| list.elements().is_none_or(|mut e| e.next().is_some()))
     }
     fn analyze(
         &mut self,
         document: &Document,
         declaring: &Value,
-        described: Vec<ServerDescription>,
+        described: Vec<Declaration>,
         budget: &mut usize,
         control: &dyn WorkControl,
     ) -> Result<Analyzed, Error> {
@@ -390,6 +439,27 @@ impl Lists {
             Err("server-profile-unimplemented")
         })
     }
+}
+/// One Server Object of an effective list: its URL as written and its `variables`.
+struct Declaration {
+    url: String,
+    variables: Option<Value>,
+}
+/// The Server Objects of a list, as the client describes them: each needs a string `url`.
+fn declared(list: &Value) -> Result<Vec<Declaration>, &'static str> {
+    let unavailable = "operation-description-unavailable";
+    list.elements()
+        .ok_or(unavailable)?
+        .map(|server| {
+            Ok(Declaration {
+                url: server
+                    .get("url")
+                    .and_then(|url| url.as_str().map(str::to_owned))
+                    .ok_or(unavailable)?,
+                variables: server.get("variables"),
+            })
+        })
+        .collect()
 }
 /// Whether two declarations of one URL declare the same `variables`: the same JSON value,
 /// whatever its member order, spacing or escapes. Equal text needs no parse; otherwise
@@ -944,8 +1014,10 @@ mod tests {
             "paths": paths
         });
         let prepared = prepare(&document, &Asked::default()).unwrap();
-        // Every declaration is examined once, however many operations inherit its list.
+        // Every declaration is examined once, however many operations inherit its list, and
+        // the client describes each list once too.
         assert_eq!(prepared.servers_examined, 40 + 5 + 5 + 3);
+        assert_eq!(prepared.servers_described, 40 + 5 + 5 + 3);
         let shared = servers(&prepared, "/r0", "get");
         assert_eq!(shared.len(), 30);
         for n in 0..300 {

@@ -33,6 +33,9 @@ pub(crate) struct Prepared {
     /// Server declarations examined while preparing.
     #[cfg(test)]
     pub servers_examined: usize,
+    /// Server descriptions the client built while preparing.
+    #[cfg(test)]
+    pub servers_described: usize,
     /// Targets examined by lookups.
     #[cfg(test)]
     pub targets_examined: std::sync::atomic::AtomicUsize,
@@ -484,6 +487,8 @@ pub(crate) fn prepare(
         #[cfg(test)]
         servers_examined: servers.examined,
         #[cfg(test)]
+        servers_described: servers.described,
+        #[cfg(test)]
         targets_examined: Default::default(),
     })
 }
@@ -606,7 +611,7 @@ fn restricts_nothing(kind: Kind, keyword: &str, value: &Value) -> bool {
 /// A client diagnostic that stops the analysis rather than judging the source: an
 /// exhausted budget, as this adapter's operational failure with the fixed `code`, or the
 /// caller's cancellation. `None` for any other.
-fn stopped(diagnostic: &Diagnostic, code: &'static str) -> Option<Error> {
+pub(crate) fn stopped(diagnostic: &Diagnostic, code: &'static str) -> Option<Error> {
     match diagnostic.code() {
         Code::Limit => Some(Error::new(ErrorKind::Limit, code)),
         _ => cancelled(diagnostic),
@@ -739,44 +744,14 @@ fn profile(
     if !security.is_empty() && security.iter().all(|a| a.defective) {
         return Err("security-header-unusable".into());
     }
-    // An Operation or Path Item `servers` that is empty defers to the next level, and only
-    // the entry document's gives the default `/`, against that document's base. The client
-    // elects the first list present and resolves an implied `/` against the document that
-    // declares the empty list, so a target whose empty list hides a later one, or is
-    // declared in another document, waits on the client's explicit base URL.
-    let empty = |list: &Value| list.elements().map(|mut e| e.next().is_none());
-    let root = document.root();
-    let levels = [
-        operation.value().get("servers"),
-        path_item.and_then(|chain| chain.iter().find_map(|item| item.get("servers"))),
-    ];
-    if let Some(first) = levels.iter().flatten().next()
-        && empty(first) == Some(true)
-        && (first.source_context().id != root.source_context().id
-            || levels
-                .iter()
-                .flatten()
-                .chain(root.get("servers").as_ref())
-                .any(|later| empty(later) == Some(false)))
-    {
-        return Err("server-deferral-unimplemented".into());
-    }
-    let described = operation
-        .servers_with_cancellation(stop.cancellation)
-        .map_err(|diagnostic| {
-            stopped(&diagnostic, "description-limit").map_or(
-                NoProfile::Unsupported("operation-description-unavailable"),
-                NoProfile::Stopped,
-            )
-        })?;
     let servers = servers
         .effective(
             document,
             operation,
             path_item,
-            described,
             budget,
             stop.control,
+            stop.cancellation,
         )
         .map_err(NoProfile::Stopped)??;
     let mut locations =

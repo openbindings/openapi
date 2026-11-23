@@ -155,7 +155,11 @@ async fn an_empty_list_defers_and_the_implied_root_is_the_entry_documents() {
                 .unwrap()
                 .layout(layout),
         ];
-        for document_servers in [None, Some(json!([]))] {
+        for document_servers in [
+            None,
+            Some(json!([])),
+            Some(json!([{"url": "https://document.example.test"}])),
+        ] {
             let mut document = json!({
                 "openapi": version,
                 "info": {"title": "Implied servers", "version": "1"},
@@ -175,23 +179,22 @@ async fn an_empty_list_defers_and_the_implied_root_is_the_entry_documents() {
                 let src = source(kind, &document, location);
                 let pulled =
                     sdk::pulled(&OpenApi::new(options.clone()).unwrap(), kind, &src.data).await;
-                for (path, declared_elsewhere) in [
-                    ("/document", false),
-                    ("/operation", false),
-                    ("/path-item", false),
-                    ("/declared", true),
-                    ("/own", true),
-                    ("/inherits", false),
+                for path in [
+                    "/document",
+                    "/operation",
+                    "/path-item",
+                    "/declared",
+                    "/own",
+                    "/inherits",
                 ] {
                     // An empty list defers to the next level, and only the entry document
-                    // gives the default `/`, against its own location. The client resolves
-                    // an implied `/` against the document declaring the empty list, so an
-                    // empty list declared in another document waits on the client's
-                    // explicit base URL and is refused before any request.
-                    let origin = if declared_elsewhere {
-                        None
-                    } else {
-                        location.map(|_| "https://descriptions.example.test")
+                    // gives the default `/`, against its own location, even when the empty
+                    // list is declared in another document.
+                    let origin = match &document_servers {
+                        Some(servers) if servers[0].is_object() => {
+                            Some("https://document.example.test")
+                        }
+                        _ => location.map(|_| "https://descriptions.example.test"),
                     };
                     let case = format!("{version} {path} {location:?} {document_servers:?}");
                     assert_eq!(
