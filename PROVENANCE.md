@@ -14,7 +14,7 @@ serializes its own tests with a local lock because they count process-global own
 `NOTICE` describes this resolved graph. No SDK implementation is copied into this
 product repository. The current immutable Git pins are SDK
 `0ef997233defca4ad0bfceae0e8b9ed86aab5414` and client
-`76e711b18b7e074f89a0a302d41e9d95fe9e3934`. The client revision is read from the local
+`e7830c18b5b7e85fa2d0d54934443f5c177c45ac`. The client revision is read from the local
 repository (`file:///Users/matt/Code/ob-pj/openbindings/openapi-client`) until its branch
 is pushed; its source then becomes `https://github.com/openbindings/openapi-client` at the
 same revision.
