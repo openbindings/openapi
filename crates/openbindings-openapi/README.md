@@ -632,7 +632,9 @@ other member is its value under its Encoding Object's `contentType`, or OAS's de
 its property schema (`object` JSON, `string`, `number`, `integer` or `boolean` text, a
 `string` or a schema without `type` declaring `contentEncoding` its own text (OA31-085,
 ruling R3-10), any other schema without `type` Base64 octets, none by the value's JSON
-type), with JSON compact and its members sorted; its name and value
+type), with JSON compact and its members sorted; an array value's items whose `items`
+declares `contentEncoding` are each their own text too, whatever the property's `type`
+(ruling R3-12); its name and value
 take the URL Standard's `application/x-www-form-urlencoded` serializer: a space `+`, ASCII
 alphanumerics and `*-._` as themselves, every other octet `%HH`, and a line break in text
 `%0D%0A` (ruling R3-5). An array member is one field per item under its media type,
@@ -710,7 +712,8 @@ is keyed on its Schema Object's `type`, a string naming one of OAS 3.0's six typ
 Base64 octets, `string`, `number`, `integer` or `boolean` text, an array's items by
 `items`, and no schema, no `type` or another `type` following the value, where 3.1 sends a
 schema without `type` as octets. A `string` with `format: byte` is sent as its own text in
-form-urlencoded content, whatever its `contentType`, and a multipart part whose schema,
+form-urlencoded content, whatever its `contentType`, and so is each item of an array value
+whose `items` is one, whatever the property's `type`; a multipart part whose schema,
 the member's property schema or, for a member whose value is an array, its `items`,
 declares `format: byte` cannot be sent (OA30-019, rulings R3-10 and R3-12), where `contentEncoding` carries no meaning. `jsonSchemaDialect` and `$schema` carry no
 meaning either. The same refusal for now applies to a property or `items` schema behind a

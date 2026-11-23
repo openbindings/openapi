@@ -24,7 +24,8 @@
 //! Standard's `application/x-www-form-urlencoded` serializer: a space as `+`, ASCII
 //! alphanumerics and `*-._` as themselves, every other octet `%HH`, and a line break in a
 //! text value sent as `%0D%0A`. A `string` member or item with `contentEncoding`, or one
-//! without `type`, is its own text (OA31-085).
+//! without `type`, is its own text (OA31-085), and so is each item of an array value whose
+//! `items` declares `contentEncoding`, whatever the property's `type` (ruling R3-12).
 //! Text under a declared `charset` other than UTF-8 or US-ASCII cannot be sent, and
 //! US-ASCII text holds only ASCII; without a `charset`, text is sent as UTF-8, in either form
 //! media type and either branch (OA31-074, ruling R3-7).
@@ -58,7 +59,8 @@
 //! `allowReserved` are ignored, so every member takes the media branch; a member's default
 //! media type is keyed on its Schema Object's one `type` name and `format` (`binary` is
 //! octets), a schema without `type` following the value; a `string` with `format: byte` is
-//! sent as its own text in form-urlencoded content, whatever its `contentType`, and a
+//! sent as its own text in form-urlencoded content, whatever its `contentType`, as is each
+//! item of an array value whose `items` is one, whatever the property's `type`, and a
 //! multipart part whose schema declares `format: byte` cannot be sent (OA30-019, ruling
 //! R3-12); and `contentEncoding`, `jsonSchemaDialect` and `$schema` carry no meaning.
 use crate::media::{Form, Media};
@@ -1055,9 +1057,15 @@ fn member(
     }
     // A declared `contentType` applies to the member, and to each item of an array.
     // Otherwise an array's items take the media type its `items` schema gives them under an
-    // array property schema, and the property schema's own otherwise.
+    // array property schema, and the property schema's own otherwise. Items whose schema
+    // declares a coding are their own text in form-urlencoded content whatever the
+    // property's `type` (OA31-085, OA30-020, ruling R3-12), so their `items` govern them
+    // too; in multipart such a part is never written ([`coded`]).
     let items;
-    let governing = if array && rules.property_type(property) == Some("array") {
+    let governing = if array
+        && (rules.property_type(property) == Some("array")
+            || coded(array_items.as_ref(), openapi30))
+    {
         items = property.and_then(|p| p.get("items"));
         if unread(items.as_ref()) {
             return None;

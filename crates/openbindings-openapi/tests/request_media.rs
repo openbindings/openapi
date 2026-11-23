@@ -1175,6 +1175,67 @@ async fn an_openapi_30_byte_member_is_its_own_text_whatever_its_content_type() {
 }
 
 #[tokio::test]
+async fn coded_items_of_an_array_value_are_their_own_text_whatever_the_property_type() {
+    // OA31-085 and OA30-020 send such a member or item as its own text, and the item of a
+    // member whose value is an array is its `items` (ruling R3-12), whatever the property's
+    // `type`: so items declaring `contentEncoding` (3.1) or `format: byte` (3.0) under a
+    // property with no `type` are their own text, never decoded, and in 3.0 even beside a
+    // `contentType`, as for an `array`-typed property.
+    for (version, kind, items, encoding) in [
+        (
+            "3.1.2",
+            KIND_31,
+            json!({"type": "string", "contentEncoding": "base64"}),
+            json!({}),
+        ),
+        (
+            "3.1.2",
+            KIND_31,
+            json!({"contentEncoding": "base64"}),
+            json!({}),
+        ),
+        (
+            "3.0.4",
+            KIND_30,
+            json!({"type": "string", "format": "byte"}),
+            json!({"p": {"contentType": "application/octet-stream"}}),
+        ),
+    ] {
+        for property in [
+            json!({"items": items}),
+            json!({"type": "array", "items": items}),
+        ] {
+            let mut document = document(version);
+            document["paths"].as_object_mut().unwrap().insert(
+                "/items".into(),
+                json!({"post": {
+                    "requestBody": {"content": {"application/x-www-form-urlencoded": {
+                        "schema": {"type": "object", "properties": {"p": property}},
+                        "encoding": encoding
+                    }}},
+                    "responses": {"204": {"description": "empty"}}
+                }}),
+            );
+            let src = source(kind, &document, None);
+            let wire = send(
+                &src,
+                "/items",
+                "post",
+                None,
+                r#"{"body":{"p":["AA==","AAE="]}}"#,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                wire.body.as_deref(),
+                Some("p=AA%3D%3D&p=AAE%3D"),
+                "{version} {property}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_form_array_member_is_one_field_per_item_under_its_media_type() {
     // OA31-080: an array member is one field per item, each with the media type OA31-078
     // gives it, a declared `contentType` included; a null item contributes nothing. An item
