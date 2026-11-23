@@ -39,8 +39,8 @@ schemas they refer to, relocated; it judges the source's existing bindings side 
 Reloaded documents must pass SDK validation before invocation. It
 implements no published OpenAPI binding standard. The kinds follow the third revision of
 the project's candidate `openbindings.openapi-3.1@1` text, and its conformance corpus runs
-as a test: of 393 vectors, 326 pass and 67 are refused before any request, which the
-candidate allows; none fails. Of the 3.0 kind's 48 delta vectors, 41 pass, 7 are refused
+as a test: of 394 vectors, 327 pass and 67 are refused before any request, which the
+candidate allows; none fails. Of the 3.0 kind's 49 delta vectors, 42 pass, 7 are refused
 and none fails.
 
 The finite profile admits GET, POST, PUT, PATCH, DELETE, HEAD and OPTIONS for OpenAPI 3.0
