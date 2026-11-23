@@ -444,6 +444,16 @@ pub(crate) fn multipart(body: JsonRef<'_>, form: Form<'_>, limits: &Limits) -> O
         if parts.is_empty() {
             continue;
         }
+        // The client reads a declared `contentType` as written, its spaces and tabs around it
+        // included, within `form_metadata_bytes` before it trims it.
+        let written = form
+            .encoding
+            .and_then(|e| e.get(name))
+            .and_then(|e| e.get("contentType"))
+            .and_then(|t| t.as_str().map(str::len));
+        if declared.is_some() && written.is_some_and(|n| n > limits.form_metadata_bytes) {
+            return None;
+        }
         // Every part's header holds the name.
         charges.collide(name.as_bytes(), limits.boundary_attempts);
         let array = value.kind() == JsonKind::Array;

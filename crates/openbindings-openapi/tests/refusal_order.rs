@@ -2512,3 +2512,61 @@ async fn a_body_or_additional_schema_the_client_cannot_index_is_refused_first() 
         );
     }
 }
+
+#[tokio::test]
+async fn a_part_content_type_past_the_clients_metadata_limit_untrimmed_is_refused_first() {
+    // The client refuses a part's declared `contentType` longer than
+    // `limits.form_metadata_bytes` as written, before it trims the spaces around it. A
+    // padded one past it is refused before any challenge, and one within it is sent.
+    let padded = |spaces: usize| format!("text/plain{}", " ".repeat(spaces));
+    let operation = |content_type: &str| {
+        json!({
+            "requestBody": {"required": true, "content": {"multipart/form-data": {
+                "schema": {"type": "object", "properties": {"p": {"type": "string"}}},
+                "encoding": {"p": {"contentType": content_type}}
+            }}},
+            "responses": {"204": {"description": "empty"}}
+        })
+    };
+    let limit = openbindings_openapi::Limits::default().form_metadata_bytes;
+    for ask in ASKS {
+        let target = document(
+            ask,
+            "/upload",
+            "post",
+            operation(&padded(limit + 1 - "text/plain".len())),
+            None,
+        );
+        check(Case {
+            name: &format!("{ask:?}"),
+            document: target,
+            binding: json!({"path": "/upload", "method": "post"}),
+            context: None,
+            refused: Some(r#"{"body":{"p":"x"}}"#),
+            challenged: Some(r#"{"body":{}}"#),
+            reason: "body-unsendable",
+            every_input: false,
+        })
+        .await;
+    }
+    let mut open = document(
+        Ask::Credential,
+        "/upload",
+        "post",
+        operation(&padded(limit - "text/plain".len())),
+        None,
+    );
+    open.as_object_mut().unwrap().remove("security");
+    let data = sdk::source_data(&open, None);
+    let request = sdk::request(
+        KIND_31,
+        &data,
+        &json!({"path": "/upload", "method": "post"}),
+        None,
+    );
+    let decided = OpenApi::default().pre_request(
+        &request,
+        Some(&JsonValue::parse(r#"{"body":{"p":"x"}}"#).unwrap()),
+    );
+    assert!(matches!(decided, Ok(PreRequest::Ready)), "{decided:?}");
+}

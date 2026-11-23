@@ -109,7 +109,7 @@ not offered, with `openbindings.openapi.*` codes.
 | `limits.headers` | 256 | Request and retained response header lines, and separately a multipart body's part header lines: two for each media-branch part, one for each style-branch part | the call is refused or fails |
 | `limits.body_bytes` | 4 MiB | A request body, form content as it is written included, with a multipart body's boundary lines and part headers, and a delivered response body | a request is refused before any challenge; a response fails as `ERR_EXECUTION_FAILED`, as a dropped connection does |
 | `limits.form_fields`, `limits.form_parts` | 128, 1,024 | Form members that contribute, and form fields or multipart parts; at the default `limits.headers` a multipart body holds at most 128 media-branch parts, or 256 style-branch parts | the call is refused |
-| `limits.form_metadata_bytes` | 64 KiB | Each multipart part's name, media type and a binary part's `filename`, together, and separately the fields' names with them | the call is refused |
+| `limits.form_metadata_bytes` | 64 KiB | Each multipart part's name, media type and a binary part's `filename`, together, and separately the fields' names with them; and each part's declared `contentType` as written, before the spaces around it are trimmed | the call is refused |
 | `limits.form_work` | 500,000 | The client's work taking, planning, scanning and writing a multipart body: about one unit for each field, part, style piece and Encoding header read, and one for each 4,096 octets of each piece in each of at least three passes; the Encoding headers it resolves also count against `limits.descriptor_work` | the call is refused |
 | `limits.boundary_attempts` | 16 | The boundaries the client tries for a multipart body, each one its parts must not hold | the call is refused |
 | `limits.redirects` | 20 | Redirects followed in one call, never more than 20 | the call fails as `ERR_EXECUTION_FAILED` |
@@ -1202,6 +1202,13 @@ the adapter cannot refuse it without refusing a redirect the kinds follow.
   holding `*` other than a range's own, which RFC 9110 admits. A binding `media`, a
   declared request key or a part `contentType` such as `application/x*y` is refused here
   before any challenge, and a pull does not write one.
+- **Schema fact work in a 3.0 multipart body.** The client plans a multipart body's parts
+  within one `limits.schema_fact_work` budget, and under the 3.0 kind each fact it reads of
+  a part's schema charges the length of that schema's `format`. The adapter does not model
+  the client's fact engine, so a contrived document whose part schemas carry `format`
+  values thousands of characters long, over many parts, can meet a challenge and then be
+  refused (`request-unbuildable`). Only that document's callers meet it, and nothing is
+  sent.
 - **A redirect's next target.** The client resolves `Location` as RFC 3986 does and writes
   the result in the normal form of an http URI: scheme and host in lowercase, a default or
   empty port left out, an empty path as `/`, path and query as written. The kinds send its
