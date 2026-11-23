@@ -1089,7 +1089,9 @@ the adapter cannot refuse it without refusing a redirect the kinds follow.
   to `application/octet-stream` or refuses, where the kinds decide by the value (OA31-078,
   OA30-016). A multipart body with such a member refuses here, before any challenge. The
   client would need to take the part media type the adapter elects whenever the
-  declarations decide none.
+  declarations decide none. The client also takes a part only in UTF-8, so a part whose
+  media type names `charset=us-ascii`, which the kinds send when its text is ASCII, refuses
+  here before any challenge too, and a pull does not offer a multipart body declaring one.
 - **A redirect's next target.** The client resolves `Location` as RFC 3986 does and writes
   the result in the normal form of an http URI: scheme and host in lowercase, a default or
   empty port left out, an empty path as `/`, path and query as written. The kinds send its

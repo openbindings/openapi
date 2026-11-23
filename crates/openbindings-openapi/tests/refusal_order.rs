@@ -604,3 +604,36 @@ async fn an_openapi_30_multipart_member_takes_the_media_branch_whatever_its_enco
         assert!(seen.borrow().is_empty(), "{ask:?}");
     }
 }
+
+#[tokio::test]
+async fn a_multipart_part_whose_media_names_a_charset_the_client_refuses_is_refused_first() {
+    // The kinds send ASCII text under `charset=us-ascii` (OA31-074), but the client takes a
+    // part only in UTF-8, so such a part waits on the client: it is refused before any
+    // challenge, never after one.
+    for ask in ASKS {
+        let target = document(
+            ask,
+            "/upload",
+            "post",
+            json!({
+                "requestBody": {"content": {"multipart/form-data": {
+                    "schema": {"type": "object", "properties": {"v": {"type": "string"}, "w": {"type": "string"}}},
+                    "encoding": {"v": {"contentType": "text/plain; charset=us-ascii"}}
+                }}},
+                "responses": {"204": {"description": "empty"}}
+            }),
+            None,
+        );
+        check(Case {
+            name: &format!("{ask:?} a us-ascii part"),
+            document: target,
+            binding: json!({"path": "/upload", "method": "post"}),
+            context: None,
+            refused: Some(r#"{"body":{"v":"abc"}}"#),
+            challenged: Some(r#"{"body":{"w":"abc"}}"#),
+            reason: "body-unsendable",
+            every_input: false,
+        })
+        .await;
+    }
+}

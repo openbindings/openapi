@@ -309,7 +309,7 @@ pub(crate) fn multipart(body: JsonRef<'_>, form: Form<'_>, limits: &Limits) -> O
                 budget.remaining(),
                 false,
             )?;
-            if !text_sendable(&piece) {
+            if !text_sendable(&piece) || !client_charset(&piece.media) {
                 return None;
             }
             budget.part()?;
@@ -329,6 +329,14 @@ pub(crate) fn multipart(body: JsonRef<'_>, form: Form<'_>, limits: &Limits) -> O
         });
     }
     Some(fields)
+}
+
+/// Whether the client takes a part under this media type: one that names no `charset`, or
+/// `charset=utf-8`. The kinds send ASCII text under `charset=us-ascii` (OA31-074), which the
+/// client refuses in a part, so such a part waits on the client and is refused here, before
+/// any challenge.
+fn client_charset(media: &str) -> bool {
+    Media::parse(media).is_some_and(|m| m.parameter("charset").is_none_or(|c| c == "utf-8"))
 }
 
 /// Whether a part name can be sent: ASCII, with no `"`, `\` or control character (OA31-082).
@@ -595,8 +603,13 @@ pub(crate) fn projected<'f>(form: Form<'f>, multipart: bool) -> Option<Vec<(Stri
                 }
                 Projected::AsDeclared
             }
-            Some(Plan::Media { kind, .. }) => {
-                if multipart && !part_name(name) {
+            Some(Plan::Media { kind, declared }) => {
+                if multipart
+                    && (!part_name(name)
+                        || declared
+                            .as_ref()
+                            .is_some_and(|(media, _)| !client_charset(media)))
+                {
                     return None;
                 }
                 match kind {
