@@ -150,6 +150,8 @@ async fn media_applies_the_most_specific_declared_key() {
             ("/two-json", "application/merge-patch+json"),
             ("/two-json", "application/json"),
             ("/json-and-gltf", "application/json"),
+            // A `+json` subtype is JSON under any top-level type.
+            ("/json-and-gltf", "model/gltf+json"),
             // A range applies to a concrete JSON type it matches, sent as written.
             ("/text-and-range", "application/json"),
             ("/xml-and-range", "application/vnd.acme+json"),
