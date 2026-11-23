@@ -286,12 +286,12 @@ impl RequestMedia {
             n.saturating_add(2 * key.written.len() + 64)
         })
     }
-    /// The most specific declared key matching a concrete media type. `Err` for a tie
-    /// between equally specific keys, `Ok(None)` when none matches.
-    fn applicable(&self, media: &Media) -> Result<Option<&Key>, ()> {
-        let mut best: Option<((u8, usize), &Key)> = None;
+    /// The position of the most specific declared key matching a concrete media type.
+    /// `Err` for a tie between equally specific keys, `Ok(None)` when none matches.
+    fn applicable(&self, media: &Media) -> Result<Option<usize>, ()> {
+        let mut best: Option<((u8, usize), usize)> = None;
         let mut tied = false;
-        for key in &self.keys {
+        for (index, key) in self.keys.iter().enumerate() {
             let Some(rank) = key.media.rank(media) else {
                 continue;
             };
@@ -299,7 +299,7 @@ impl RequestMedia {
                 Some((top, _)) if rank < *top => {}
                 Some((top, _)) if rank == *top => tied = true,
                 _ => {
-                    best = Some((rank, key));
+                    best = Some((rank, index));
                     tied = false;
                 }
             }
@@ -307,7 +307,7 @@ impl RequestMedia {
         if tied {
             Err(())
         } else {
-            Ok(best.map(|(_, k)| k))
+            Ok(best.map(|(_, index)| index))
         }
     }
     /// Whether a binding's `media` matches a declared key. A binding whose `media`
@@ -317,42 +317,117 @@ impl RequestMedia {
             .is_some_and(|m| m.concrete() && !matches!(self.applicable(&m), Ok(None)))
     }
     /// The `Content-Type` a body is sent with, from the binding's `media` when it names
-    /// one, with the applicable key's `schema` and `encoding`; or `None` when no body can be
-    /// sent: the declarations decide nothing, the request body is unusable, or two keys tie.
+    /// one, with the applicable key's position; or `None` when no body can be sent: the
+    /// declarations decide nothing, the request body is unusable, or two keys tie.
+    fn elect_key<'a>(&'a self, media: Option<&'a str>) -> Option<(&'a str, usize)> {
+        if self.unusable {
+            return None;
+        }
+        match media {
+            Some(media) => {
+                let parsed = Media::parse(media)?;
+                let key = self.applicable(&parsed).ok()??;
+                Some((media.trim_matches([' ', '\t']), key))
+            }
+            None => match self.keys.as_slice() {
+                [only] if only.media.concrete() => {
+                    Some((only.written.trim_matches([' ', '\t']), 0))
+                }
+                [only]
+                    if only.media.subtype == "*"
+                        && matches!(only.media.kind.as_str(), "*" | "application") =>
+                {
+                    Some(("application/json", 0))
+                }
+                [_] => None,
+                keys => {
+                    let mut concrete = keys.iter().enumerate().filter(|(_, k)| k.media.json());
+                    let (index, one) = concrete.next()?;
+                    if concrete.next().is_some() {
+                        return None;
+                    }
+                    Some((one.written.trim_matches([' ', '\t']), index))
+                }
+            },
+        }
+    }
+    /// The `Content-Type` a body is sent with, as [`Self::elect_key`] chooses it, with the
+    /// applicable key's `schema` and `encoding`.
     #[allow(clippy::type_complexity)]
     pub fn elect<'a>(
         &'a self,
         media: Option<&'a str>,
     ) -> Option<(&'a str, (Option<&'a Value>, Option<&'a Value>))> {
-        if self.unusable {
-            return None;
-        }
-        let (sent, key) = match media {
-            Some(media) => {
-                let parsed = Media::parse(media)?;
-                let key = self.applicable(&parsed).ok()??;
-                (media.trim_matches([' ', '\t']), key)
-            }
-            None => match self.keys.as_slice() {
-                [only] if only.media.concrete() => (only.written.trim_matches([' ', '\t']), only),
-                [only]
-                    if only.media.subtype == "*"
-                        && matches!(only.media.kind.as_str(), "*" | "application") =>
-                {
-                    ("application/json", only)
-                }
-                [_] => return None,
-                keys => {
-                    let mut concrete = keys.iter().filter(|k| k.media.json());
-                    let one = concrete.next()?;
-                    if concrete.next().is_some() {
-                        return None;
-                    }
-                    (one.written.trim_matches([' ', '\t']), one)
-                }
-            },
-        };
+        let (sent, index) = self.elect_key(media)?;
+        let key = &self.keys[index];
         Some((sent, (key.schema.as_ref(), key.encoding.as_ref())))
+    }
+    /// The request media a pull writes for a body: `None` in the first member when the
+    /// declarations choose without `media`, else the `media` it writes; then the applicable
+    /// key's position and the content table row of what is sent. Without `media`, the
+    /// kinds' own choice stands. Otherwise the first concrete declared key that can be sent
+    /// is written, a JSON type before a form, text or any other type; then a range: a `*/*`
+    /// or `application/*` as `application/json`, a `text/*` as `text/plain`. Multipart is
+    /// not offered. `None` when nothing can be chosen.
+    pub fn choose(&self) -> Option<(Option<String>, usize, Row)> {
+        if let Some((sent, index)) = self.elect_key(None) {
+            let row = Media::parse(sent)?.row();
+            return (row != Row::Multipart).then_some((None, index, row));
+        }
+        let concrete = [Row::Json, Row::Form, Row::Text, Row::Other]
+            .into_iter()
+            .flat_map(|row| {
+                self.keys
+                    .iter()
+                    .filter(move |k| k.media.concrete() && k.media.row() == row)
+                    .map(|k| k.written.trim_matches([' ', '\t']).to_owned())
+            });
+        let ranges = self
+            .keys
+            .iter()
+            .filter_map(|k| match k.media.kind.as_str() {
+                _ if k.media.concrete() => None,
+                "*" | "application" => Some("application/json".to_owned()),
+                "text" => Some("text/plain".to_owned()),
+                _ => None,
+            });
+        concrete.chain(ranges).find_map(|candidate| {
+            let (sent, index) = self.elect_key(Some(&candidate))?;
+            let row = Media::parse(sent)?.row();
+            (row != Row::Multipart).then(|| (Some(sent.to_owned()), index, row))
+        })
+    }
+}
+
+/// The content table's rows (OA31-073, OA31-121): how a body value becomes content and how
+/// content becomes a value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Row {
+    /// `application/json` or a `+json` subtype.
+    Json,
+    /// `application/x-www-form-urlencoded`.
+    Form,
+    /// Any `multipart` type.
+    Multipart,
+    /// `text/*`, or any type with a `charset` parameter.
+    Text,
+    /// Any other type, whose content is Base64.
+    Other,
+}
+impl Media {
+    /// The content table row of a concrete media type, in the table's order.
+    pub fn row(&self) -> Row {
+        if self.json() {
+            Row::Json
+        } else if self.is("application", "x-www-form-urlencoded") {
+            Row::Form
+        } else if self.kind == "multipart" {
+            Row::Multipart
+        } else if self.kind == "text" || self.parameter("charset").is_some() {
+            Row::Text
+        } else {
+            Row::Other
+        }
     }
 }
 

@@ -37,8 +37,9 @@ async fn a_pull_adds_to_the_document_and_leaves_its_source_unchanged() {
         .await
         .ok()
         .unwrap();
+    // Every schema the parcels description declares is carried, so nothing is lossy.
     assert!(result.complete());
-    assert!(!result.lossless());
+    assert!(result.lossless());
     let source = result.document.source("user_source").unwrap();
     assert_eq!(source.data().unwrap().text(), input);
     assert_eq!(
@@ -257,10 +258,12 @@ async fn response_profiles_and_ambiguous_mounts_have_truthful_reports() {
     let mut empty = base.clone();
     empty["paths"]["/x"]["get"]["responses"] = json!({"201":{"description":"created"}});
     assert_eq!(statuses(empty).await, ["represented"]);
+    // A declared error response is an outcome, not part of the operation's output, which
+    // no `failure` maps: nothing is lost.
     let mut errors = base.clone();
     errors["paths"]["/x"]["get"]["responses"]["404"] =
         json!({"description":"problem","content":{"application/problem+json":{}}});
-    assert_eq!(statuses(errors).await, ["represented", "lossy"]);
+    assert_eq!(statuses(errors).await, ["represented"]);
     // Success declarations never exclude an operation. Headers never become values, so
     // declared success headers are disclosed as projection loss; a success media type
     // without a schema loses nothing.
@@ -381,30 +384,36 @@ async fn proposed_contracts_keep_verdicts_with_explicit_diagnostics() {
     }
 }
 
-// The encoded additions are bounded by `Options.result_bytes`, as analysis is. A long
-// source key repeats in every added binding, so it can exceed the bound alone.
+// The encoded additions are bounded by `Options.result_bytes`, as analysis is. Schemas a
+// pull relocates count, so a large shared schema can exceed the bound alone.
 #[tokio::test]
 async fn additions_beyond_the_result_budget_fail() {
-    let text = json!({"openapi":"3.1.2","info":{"title":"Keys","version":"1"},
-        "servers":[{"url":"https://keys.example.invalid"}],
-        "paths":(0..8).map(|n| (format!("/k{n}"), json!({"get":{"responses":{"204":{"description":"empty"}}}}))).collect::<serde_json_compat::Map<_, _>>()})
+    let properties: serde_json_compat::Map<_, _> = (0..2000)
+        .map(|n| {
+            (
+                format!("field{n:04}"),
+                json!({"type": "string", "description": "x".repeat(32)}),
+            )
+        })
+        .collect();
+    let text = json!({"openapi":"3.1.2","info":{"title":"Wide","version":"1"},
+        "servers":[{"url":"https://wide.example.invalid"}],
+        "paths":{"/wide":{"get":{"responses":{"200":{"description":"wide",
+            "content":{"application/json":{"schema":{"$ref":"#/components/schemas/Wide"}}}}}}}},
+        "components":{"schemas":{"Wide":{"type":"object","properties":properties}}}})
     .to_string();
-    let key = "k".repeat(16 << 10);
-    let document = sdk::conformant(&format!(
-        r#"{{"openbindings":"0.2.0","operations":{{}},"sources":{{"{key}":{{"kind":"{KIND_31}","data":{}}}}}}}"#,
-        data(&text)
-    ));
     let mut options = Options::default();
-    options.result_bytes = 128 << 10;
+    options.result_bytes = 64 << 10;
     let provider = OpenApi::new(options).unwrap();
-    let error = sdk::pull(&provider, document.clone(), &key)
+    let error = sdk::pull(&provider, sdk::empty(KIND_31, &data(&text)), sdk::SOURCE)
         .await
         .err()
         .map(sdk::operational)
         .unwrap();
     assert_eq!(error.code(), "pull-result-limit");
     assert_eq!(error.kind(), ErrorKind::Limit);
-    assert!(sdk::pull(&OpenApi::default(), document, &key).await.is_ok());
+    let pulled = pulled(&OpenApi::default(), &text).await;
+    assert!(pulled.document.schema("Wide").is_some());
 }
 
 #[tokio::test]

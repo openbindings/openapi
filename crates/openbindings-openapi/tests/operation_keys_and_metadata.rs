@@ -1,8 +1,8 @@
 //! Generated operation keys and carried Operation Object metadata.
 //!
-//! Every case runs on both editions. A pull names every target alike: each added
-//! operation's key is its binding's key, and an omitted target carries the key it would
-//! have as its `item`.
+//! Every case runs on both editions. A pull names every target alike: each added binding's
+//! key is its operation's key and the source's, `<operationKey>.<sourceKey>`, and an
+//! omitted target carries the key it would have as its `item`.
 #[path = "support/sdk.rs"]
 mod sdk;
 use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
@@ -89,12 +89,15 @@ async fn generate(kind: &str, text: &str) -> Generated {
     assert_eq!(added.len(), bindings.len());
     let mut operations = BTreeMap::new();
     let mut suggestions = BTreeMap::new();
-    for (key, binding) in &bindings {
-        // The binding key equals the operation key, and binding data is the target alone.
-        assert_eq!(binding["operation"], json!(key));
+    for (binding_key, binding) in &bindings {
+        // The binding key is the operation key and the source key, and binding data is
+        // the target and its member map.
+        let key = binding["operation"].as_str().unwrap().to_owned();
+        assert_eq!(binding_key, &format!("{key}.{}", sdk::SOURCE));
         assert_eq!(binding["source"], sdk::SOURCE);
         let data = &binding["data"];
-        assert_eq!(data.as_object().unwrap().len(), 2);
+        assert_eq!(data.as_object().unwrap().len(), 3);
+        assert!(data["input"].is_object());
         let name = format!(
             "{} {}",
             data["method"].as_str().unwrap(),
@@ -103,11 +106,11 @@ async fn generate(kind: &str, text: &str) -> Generated {
         assert!(
             added
                 .iter()
-                .any(|a| a["binding"] == json!(key) && a["operation"] == json!(key)),
+                .any(|a| a["binding"] == json!(binding_key) && a["operation"] == json!(key)),
             "{name}"
         );
         suggestions.insert(name.clone(), Some(key.clone()));
-        operations.insert(name, (key.clone(), declared[key].clone()));
+        operations.insert(name, (key.clone(), declared[&key].clone()));
     }
     let mut unsupported = BTreeMap::new();
     for entry in wire["report"]["omitted"].as_array().into_iter().flatten() {

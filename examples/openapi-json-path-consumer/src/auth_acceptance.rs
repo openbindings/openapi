@@ -413,7 +413,7 @@ pub async fn suite(v30: bool) {
     }
 
     // A pull adds to the document and keeps the source entry, opaque members included;
-    // schema loss is disclosed on each addition, and no credential appears anywhere.
+    // the description's schemas are carried whole, and no credential appears anywhere.
     let mut preserved = src.clone();
     preserved.extensions.insert(
         "x-authoring-style".into(),
@@ -432,7 +432,7 @@ pub async fn suite(v30: bool) {
         preserved.extensions["x-authoring-style"].text()
     );
     for (path, method) in [("/combined", "post"), ("/choice", "get")] {
-        assert!(lossy(&saved, &report, path, method), "{path}");
+        assert!(!lossy(&saved, &report, path, method), "{path}");
     }
     let report_text = report.value().value().text().to_owned();
     for output in [saved.as_str(), report_text.as_str()] {
@@ -446,6 +446,18 @@ pub async fn suite(v30: bool) {
         .remove("schema");
     let (no_schema_saved, no_schema_report) = authored(&source(kind, &no_schema.to_string())).await;
     assert!(!lossy(&no_schema_saved, &no_schema_report, "/items", "get"));
+    // A schema behind a reference no supplied resource resolves is disclosed as lost.
+    let mut unresolved = no_schema;
+    unresolved["paths"]["/items"]["get"]["responses"]["200"]["content"]["application/json"]["schema"] =
+        json!({"$ref": "https://schemas.example.invalid/item.json"});
+    let (unresolved_saved, unresolved_report) =
+        authored(&source(kind, &unresolved.to_string())).await;
+    assert!(lossy(
+        &unresolved_saved,
+        &unresolved_report,
+        "/items",
+        "get"
+    ));
 
     // Valid JSON in a truncated body still completes unsuccessfully.
     let count = seen.clone();

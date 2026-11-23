@@ -1018,19 +1018,13 @@ async fn reason(vector: JsonRef<'_>) -> String {
         .into_iter()
         .find(|(at, ..)| *at == pointer)
         .map(|(_, _, code)| short(&code))
-        // A parameter schema a pull cannot describe never stops a call, so those codes say
-        // why the target is not offered, not why the call was refused.
+        // A request media type a pull cannot choose never stops a call whose binding names
+        // one, so that code says why the target is not offered, not why the call was refused.
         .filter(|code| !PROJECTION_ONLY.contains(&code.as_str()))
         .unwrap_or_else(|| "call".into())
 }
-/// The pull codes that concern only how a target's input is described.
-const PROJECTION_ONLY: [&str; 5] = [
-    "parameter-shape-unestablished",
-    "parameter-shape-unimplemented",
-    "parameter-schema-dialect-unimplemented",
-    "parameter-schema-reference-unimplemented",
-    "nullable-parameter-unimplemented",
-];
+/// The pull codes that concern only how a target is offered.
+const PROJECTION_ONLY: [&str; 1] = ["request-media-unchosen"];
 fn short(code: &str) -> String {
     code.strip_prefix("openbindings.openapi.")
         .unwrap_or(code)

@@ -161,8 +161,7 @@ async fn an_embedded_document_reaches_the_client_as_its_exact_json_text() {
             .with_transport(host(seen.clone()));
         let invoker = sdk::operations(&provider);
         let request = OperationRequest::operation(reloaded, &key);
-        let (values, outcome) =
-            sdk::operate(&invoker, request, &[r#"{"path":{"id":"box-7"}}"#]).await;
+        let (values, outcome) = sdk::operate(&invoker, request, &[r#"{"id":"box-7"}"#]).await;
         assert_eq!(values, ["null"]);
         outcome.unwrap();
         let seen = seen.borrow();

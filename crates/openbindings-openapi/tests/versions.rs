@@ -211,22 +211,24 @@ async fn kinds_are_advertised_and_crossed_editions_never_dispatch() {
     }
 }
 #[tokio::test]
-async fn parameter_types_require_a_supported_lexical_schema_dialect() {
+async fn a_schema_is_carried_only_under_a_supported_lexical_schema_dialect() {
     const OLD: &str = "http://json-schema.org/draft-07/schema#";
     const OPAQUE: &str = "https://schemas.example.invalid/custom";
     const OAS: &str = "https://spec.openapis.org/oas/3.1/dialect/base";
     const DATED_OAS: &str = "https://spec.openapis.org/oas/3.1/dialect/2024-11-10";
     const MODERN: &str = "https://json-schema.org/draft/2020-12/schema";
-    for (default, local, reference, represented) in [
-        (Some(OLD), None, true, false),
-        (None, Some(OLD), true, false),
-        (Some(OPAQUE), None, false, false),
-        (None, Some(OPAQUE), false, false),
-        (Some(OAS), None, true, true),
-        (None, Some(DATED_OAS), true, true),
-        (Some(MODERN), None, true, true),
-        (Some(OLD), Some(MODERN), true, true),
-        (Some(MODERN), Some(OLD), true, false),
+    // Whether the parameter's own schema is carried, and whether every schema it reaches
+    // is: the component it refers to is read under the document's default dialect.
+    for (default, local, reference, carried, lossless) in [
+        (Some(OLD), None, true, false, false),
+        (None, Some(OLD), true, false, false),
+        (Some(OPAQUE), None, false, false, false),
+        (None, Some(OPAQUE), false, false, false),
+        (Some(OAS), None, true, true, true),
+        (None, Some(DATED_OAS), true, true, true),
+        (Some(MODERN), None, true, true, true),
+        (Some(OLD), Some(MODERN), true, true, false),
+        (Some(MODERN), Some(OLD), true, false, false),
     ] {
         let mut api: serde_json_compat::Value = serde_json_compat::from_str(SIMPLE).unwrap();
         api["openapi"] = "3.1.2".into();
@@ -254,113 +256,100 @@ async fn parameter_types_require_a_supported_lexical_schema_dialect() {
             "",
             BodyState::Complete,
         ));
+        let case = format!("default={default:?}, local={local:?}");
         let report = synth(&provider, &src).await.ok().unwrap();
         assert_eq!(report.targets(), 1);
-        assert_eq!(
-            sdk::added(&report.result).len(),
-            usize::from(represented),
-            "default={default:?}, local={local:?}"
-        );
-        assert_eq!(report.complete(), represented);
-        let draft = &report.document;
-        assert_eq!(draft.operations().len(), usize::from(represented));
+        // The target is offered either way; what cannot be carried is disclosed.
+        assert!(report.complete(), "{case}");
+        assert_eq!(report.lossless(), lossless, "{case}");
         assert_eq!(calls.get(), 0, "authoring must not dispatch");
-        if represented {
-            // Only the explicit modern type is projected; the unresolved reference
-            // remains disclosed loss, not an effective schema-validation claim.
-            assert!(!report.lossless());
-            let input = draft.operations().remove(0).input().unwrap().json();
+        let draft = &report.document;
+        let input = draft.operations().remove(0).input().unwrap().json();
+        let member: serde_json_compat::Value =
+            serde_json_compat::from_str(input.at("/properties/limit").unwrap().text()).unwrap();
+        if carried {
+            // A `$schema` is never written: the document's schemas are 2020-12 already.
             assert_eq!(
-                input
-                    .get("properties")
-                    .unwrap()
-                    .get("query")
-                    .unwrap()
-                    .get("properties")
-                    .unwrap()
-                    .get("limit")
-                    .unwrap()
-                    .get("type")
-                    .unwrap()
-                    .as_str(),
-                Some("string")
+                member,
+                serde_json_compat::json!({"type": "string", "$ref": "#/schemas/Count"}),
+                "{case}"
             );
-            invoke(
-                &provider,
-                &src,
-                "/ping",
-                "get",
-                &[r#"{"query":{"limit":"abc"}}"#],
-                None,
-            )
-            .await
-            .unwrap();
-            assert_eq!(calls.get(), 1);
-            assert_eq!(
-                targets.borrow()[0],
-                "https://version.example.invalid/ping?limit=abc"
-            );
+            let count: serde_json_compat::Value =
+                serde_json_compat::from_str(draft.schema("Count").unwrap().json().text()).unwrap();
+            let expected = if lossless {
+                serde_json_compat::json!({"type": "integer"})
+            } else {
+                serde_json_compat::json!({})
+            };
+            assert_eq!(count, expected, "{case}");
         } else {
-            assert!(
-                sdk::omissions(&report.result)
-                    .iter()
-                    .any(|(_, status, reason)| status == "implementation-unsupported"
-                        && reason == "openbindings.openapi.parameter-schema-dialect-unimplemented")
-            );
-            // The dialect only stops a pull from describing the input. No schema of the
-            // description is evaluated on the request side, so a call is made, each value
-            // written by its own JSON type.
-            for (input, target) in [
-                (
-                    r#"{"query":{"limit":5}}"#,
-                    "https://version.example.invalid/ping?limit=5",
-                ),
-                (
-                    r#"{"query":{"limit":"abc"}}"#,
-                    "https://version.example.invalid/ping?limit=abc",
-                ),
-            ] {
-                invoke(&provider, &src, "/ping", "get", &[input], None)
-                    .await
-                    .unwrap();
-                assert_eq!(targets.borrow().last().unwrap(), target);
-            }
-            assert_eq!(calls.get(), 2);
+            // A schema of another dialect is never read as 2020-12.
+            assert_eq!(member, serde_json_compat::json!({}), "{case}");
         }
+        // No schema of the description is evaluated on the request side, so the pulled
+        // binding sends each value as its own JSON type writes it.
+        let binding = draft.bindings().unwrap().remove(0).key().to_owned();
+        for (input, target) in [
+            (
+                r#"{"limit":5}"#,
+                "https://version.example.invalid/ping?limit=5",
+            ),
+            (
+                r#"{"limit":"abc"}"#,
+                "https://version.example.invalid/ping?limit=abc",
+            ),
+        ] {
+            let request = openbindings_invocation::BindingRequest::new(draft.clone(), &binding);
+            sdk::values(&provider, request, &[input]).await.unwrap();
+            assert_eq!(targets.borrow().last().unwrap(), target);
+        }
+        assert_eq!(calls.get(), 2);
     }
 }
 
 #[tokio::test]
-async fn schema_dialect_boundaries_do_not_invent_a_caller_contract() {
-    for (kind, version, schema, represented) in [
-        (KIND_30, "3.0.4", r#"{"type":"string"}"#, true),
+async fn each_editions_schema_is_written_with_its_own_meaning() {
+    for (kind, version, schema, written) in [
+        (
+            KIND_30,
+            "3.0.4",
+            r#"{"type":"string"}"#,
+            r#"{"type":"string"}"#,
+        ),
+        // `nullable: false` is the default; `true` admits null, and only beside `type`.
         (
             KIND_30,
             "3.0.4",
             r#"{"type":"string","nullable":false}"#,
-            true,
+            r#"{"type":"string"}"#,
         ),
         (
             KIND_30,
             "3.0.4",
             r#"{"type":"string","nullable":true}"#,
-            false,
+            r#"{"type":["string","null"]}"#,
         ),
-        (KIND_30, "3.0.4", r#"{"nullable":true}"#, false),
+        (KIND_30, "3.0.4", r#"{"nullable":true}"#, "{}"),
+        // A 3.0 Reference Object's siblings are ignored; a 3.1 reference's apply.
         (
             KIND_30,
             "3.0.4",
             r##"{"$ref":"#/components/schemas/Text","type":"integer"}"##,
-            false,
+            r##"{"$ref":"#/schemas/Text"}"##,
         ),
         (
             KIND_31,
             "3.1.2",
             r##"{"$ref":"#/components/schemas/Text","type":"string"}"##,
-            true,
+            r##"{"$ref":"#/schemas/Text","type":"string"}"##,
         ),
-        (KIND_31, "3.1.2", r#"{"type":["string","null"]}"#, false),
-        (KIND_31, "3.1.2", "true", false),
+        (
+            KIND_31,
+            "3.1.2",
+            r#"{"type":["string","null"]}"#,
+            r#"{"type":["string","null"]}"#,
+        ),
+        (KIND_31, "3.1.2", "true", "true"),
     ] {
         let mut api: serde_json_compat::Value = serde_json_compat::from_str(SIMPLE).unwrap();
         api["openapi"] = version.into();
@@ -377,21 +366,22 @@ async fn schema_dialect_boundaries_do_not_invent_a_caller_contract() {
         ));
         let generated = synth(&provider, &src).await.ok().unwrap();
         assert_eq!(generated.targets(), 1);
-        assert_eq!(generated.complete(), represented, "{kind} {schema}");
+        assert!(generated.lossless(), "{kind} {schema}");
         assert_eq!(count.get(), 0);
-        if !represented {
-            assert!(
-                sdk::omissions(&generated.result)
-                    .iter()
-                    .any(|(_, status, _)| status == "implementation-unsupported")
-            );
-            assert!(generated.document.operations().is_empty());
-            // A call does not depend on what a pull can describe.
-            invoke(&provider, &src, "/ping", "get", &["{}"], None)
-                .await
-                .unwrap();
-            assert_eq!(count.get(), 1);
-        }
+        let input = generated
+            .document
+            .operations()
+            .remove(0)
+            .input()
+            .unwrap()
+            .json();
+        let member: serde_json_compat::Value =
+            serde_json_compat::from_str(input.at("/properties/q").unwrap().text()).unwrap();
+        assert_eq!(
+            member,
+            serde_json_compat::from_str::<serde_json_compat::Value>(written).unwrap(),
+            "{kind} {schema}"
+        );
     }
     // Protocol Reference Objects are resolved by the client. Conflicting siblings
     // on 3.0 parameter/requestBody/response references are ignored upstream.
@@ -407,19 +397,20 @@ async fn schema_dialect_boundaries_do_not_invent_a_caller_contract() {
     ));
     let report = synth(&provider, &src).await.ok().unwrap();
     assert!(report.complete());
-    assert!(!report.lossless());
+    assert!(report.lossless());
     let op = report.document.operations().remove(0);
-    assert!(op.output().is_none());
+    // The referenced Response Object's JSON schema is the output, written as 2020-12; its
+    // sibling `content` is ignored, and so is the Request Body Object's.
+    let schema = |slot: Option<openbindings::Schema>, pointer: &str| -> serde_json_compat::Value {
+        let slot = slot.unwrap().json();
+        serde_json_compat::from_str(slot.at(pointer).unwrap().text()).unwrap()
+    };
+    let nullable = serde_json_compat::json!({"type": ["object", "null"]});
+    assert_eq!(schema(op.output(), ""), nullable);
+    assert_eq!(schema(op.input(), "/properties/body"), nullable);
     assert_eq!(
-        op.input()
-            .unwrap()
-            .json()
-            .get("properties")
-            .unwrap()
-            .get("body")
-            .unwrap()
-            .text(),
-        "true"
+        schema(op.input(), "/properties/q"),
+        serde_json_compat::json!({"type": "string"})
     );
     assert_eq!(
         invoke(
@@ -436,6 +427,40 @@ async fn schema_dialect_boundaries_do_not_invent_a_caller_contract() {
         "null"
     );
     assert_eq!(count.get(), 1);
+}
+/// A native request as the natural input a binding's member map places there: each slot's
+/// member holds the native value at that slot, exactly as written. Without a member map it
+/// is unchanged.
+fn natural(native: &str, binding: &openbindings::Binding) -> String {
+    let data = binding.data().unwrap();
+    let Some(map) = data.get("input") else {
+        return native.to_owned();
+    };
+    let native = JsonValue::parse(native).unwrap();
+    let mut members = Vec::new();
+    for slot in map.members().unwrap() {
+        let location = slot.name.as_str().unwrap();
+        let Some(value) = native.get(location) else {
+            continue;
+        };
+        match slot.value.as_str() {
+            Some(member) => members.push((member.to_owned(), value.text().to_owned())),
+            None => {
+                for parameter in slot.value.members().unwrap() {
+                    let name = parameter.name.as_str().unwrap();
+                    if let (Some(member), Some(value)) = (parameter.value.as_str(), value.get(name))
+                    {
+                        members.push((member.to_owned(), value.text().to_owned()));
+                    }
+                }
+            }
+        }
+    }
+    let members: Vec<_> = members
+        .iter()
+        .map(|(name, value)| format!("{}:{value}", serde_json_compat::json!(name)))
+        .collect();
+    format!("{{{}}}", members.join(","))
 }
 fn resources() -> Options {
     use dynamic_openapi_client::{graph::ReferenceKind, inspect::Edition};
@@ -557,7 +582,8 @@ async fn independent_manual_and_synthesized_reloaded_consumers_use_real_http() {
                 .unwrap();
         assert_eq!(generated.targets(), 2);
         assert!(generated.complete());
-        assert!(!generated.lossless());
+        // Every schema the description declares is carried, 3.0's `nullable` included.
+        assert!(generated.lossless());
         assert_eq!(count.get(), 0);
         // The pull adds to the document and leaves its source entry exactly as it was.
         let new = generated.document.source("archive").unwrap();
@@ -591,17 +617,18 @@ async fn independent_manual_and_synthesized_reloaded_consumers_use_real_http() {
         let invoker = sdk::operations(provider);
         for row in &exchanges {
             let method = row["method"].as_str().unwrap().to_ascii_lowercase();
-            let name = interface
+            let binding = interface
                 .bindings()
                 .unwrap()
                 .into_iter()
                 .find(|b| b.data().unwrap().get("method").unwrap().as_str() == Some(&method))
-                .unwrap()
-                .operation_key()
-                .to_owned();
+                .unwrap();
+            let name = binding.operation_key().to_owned();
+            // The manual bindings take the native request; the pulled ones take natural
+            // input, which their member maps place.
+            let input = natural(row["input"].as_str().unwrap(), &binding);
             let request = OperationRequest::operation(interface.clone(), name);
-            let (values, outcome) =
-                sdk::operate(&invoker, request, &[row["input"].as_str().unwrap()]).await;
+            let (values, outcome) = sdk::operate(&invoker, request, &[&input]).await;
             if let Some(error) = row.get("error") {
                 let error_actual = outcome.unwrap_err();
                 assert_eq!(error_actual.code(), error.as_str().unwrap());

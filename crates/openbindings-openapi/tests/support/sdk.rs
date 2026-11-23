@@ -318,11 +318,10 @@ pub fn operational<E>(error: PullError<E>) -> E {
 
 /// The key of the binding a pull adds for the target at `path` and `method`.
 pub fn binding_for(result: &PullResult, path: &str, method: &str) -> Option<String> {
-    let target = json!({"path": path, "method": method});
     result_json(result)["additions"]["bindings"]
         .as_object()?
         .iter()
-        .find(|(_, binding)| binding["data"] == target)
+        .find(|(_, binding)| binding["data"]["path"] == path && binding["data"]["method"] == method)
         .map(|(key, _)| key.clone())
 }
 

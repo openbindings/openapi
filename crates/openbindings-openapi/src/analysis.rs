@@ -5,7 +5,6 @@ use dynamic_openapi_client::{
     exact::{Value, ValueKind},
     graph::{DocumentBuilder, ResourceInput},
     inspect::Method,
-    schema::SchemaProfile,
     source::SourceFormat,
 };
 use openbindings::{JsonKind, JsonLimits, JsonRef, JsonValue, WorkControl};
@@ -24,7 +23,8 @@ pub(crate) struct Prepared {
     /// is found by binary search however many operations the source has.
     index: Vec<usize>,
     pub exhaustive: bool,
-    pub extra_interactions: bool,
+    /// The names of the entry document's webhooks, which are never targets.
+    pub webhooks: Vec<String>,
     /// The entry document's Paths keys that hold no template, which a request matches
     /// before any templated key: a templated target whose path expands to one of them
     /// cannot be sent. Kept as the URL Standard serializes a path, with each
@@ -54,15 +54,6 @@ pub(crate) struct Unit {
     pub metadata: Metadata,
 }
 impl Unit {
-    /// The profile a pull describes the target with, or why it cannot: the target is
-    /// unsupported, or its native request cannot be projected.
-    pub fn projected(&self) -> Result<&Profile, &'static str> {
-        let profile = self.profile.as_ref().map_err(|reason| *reason)?;
-        match profile.unprojected {
-            Some(reason) => Err(reason),
-            None => Ok(profile),
-        }
-    }
     /// The path and lowercase method its binding data names.
     fn target(&self) -> (&str, &str) {
         let member = |name| self.binding.get(name).and_then(|v| v.as_str());
@@ -139,21 +130,9 @@ pub(crate) struct Profile {
     /// The `Accept` field: the distinct media ranges of the Response Objects in their one
     /// canonical spelling, in ascending order, joined by `, `; `None` when none are declared.
     pub accept: Option<String>,
-    pub input_schema: JsonValue,
-    /// Why a pull cannot describe the native request, when it cannot: a parameter whose
-    /// schema the projection cannot read. A call does not depend on it.
-    pub unprojected: Option<&'static str>,
-    /// Whether the input schema leaves out source value constraints.
-    pub input_loss: bool,
-    /// Whether the responses declare schemas or headers that no output carries.
-    pub output_loss: bool,
     pub security: Vec<crate::security::Alternative>,
 }
 impl Profile {
-    /// Whether any source schema contract is left out of the projection.
-    pub fn schema_loss(&self) -> bool {
-        self.input_loss || self.output_loss
-    }
     /// Whether the target declares a parameter of this name in `location`.
     pub fn declares(&self, location: &str, name: &str) -> bool {
         self.parameters.get(location).is_some_and(|declared| {
@@ -188,10 +167,12 @@ impl Profile {
                     n.saturating_add(k.len()).saturating_add(64)
                 })
         });
-        self.parameters.values().flat_map(|p| p.keys()).fold(
-            security.saturating_add(self.input_schema.bytes().len()),
-            |n, name| n.saturating_add(name.len()).saturating_add(128),
-        )
+        self.parameters
+            .values()
+            .flat_map(|p| p.keys())
+            .fold(security, |n, name| {
+                n.saturating_add(name.len()).saturating_add(128)
+            })
     }
 }
 impl Prepared {
@@ -210,17 +191,13 @@ impl Prepared {
         let i = self.index[at];
         Some((i, &self.units[i]))
     }
-    /// Whether the source's whole inventory was read and represented as targets.
-    pub fn complete(&self) -> bool {
-        self.exhaustive && !self.extra_interactions
-    }
-    /// Each target's pointer, key and input schema, for comparing two analyses.
+    /// Each target's pointer, key and declared parameters, for comparing two analyses.
     #[cfg(test)]
     pub fn summary(&self) -> Vec<(String, Option<String>, Result<String, &'static str>)> {
         self.units
             .iter()
             .map(|u| {
-                let profile = u.profile.as_ref().map(|p| p.input_schema.text().to_owned());
+                let profile = u.profile.as_ref().map(|p| format!("{:?}", p.parameters));
                 (u.source_ref.clone(), u.key.clone(), profile.map_err(|e| *e))
             })
             .collect()
@@ -344,9 +321,13 @@ pub(crate) fn prepare(
         && root
             .get("paths")
             .is_none_or(|p| p.kind() == ValueKind::Object);
-    let mut extra_interactions = root
+    let webhooks = root
         .get("webhooks")
-        .is_some_and(|v| v.members().is_none_or(|mut m| m.next().is_some()));
+        .and_then(|v| {
+            v.members()
+                .map(|m| m.map(|(name, _)| name.to_owned()).collect())
+        })
+        .unwrap_or_default();
     let mut remaining = options.result_bytes;
     let mut servers = crate::server::Lists::new(options.limits.target_bytes);
     let mut seen = BTreeSet::new();
@@ -398,10 +379,6 @@ pub(crate) fn prepare(
             method
         );
         let binding = json(&serde_json_compat::json!({"path":operation.path(),"method":method}))?;
-        extra_interactions |= operation
-            .value()
-            .get("callbacks")
-            .is_some_and(|v| v.members().is_none_or(|mut m| m.next().is_some()));
         let profile = if ambiguous {
             Err("ambiguous-path-item-merge")
         } else {
@@ -409,7 +386,6 @@ pub(crate) fn prepare(
                 &document,
                 &operation,
                 established.as_ref().ok().map(|item| item.chain.as_slice()),
-                kind,
                 &mut servers,
                 &mut remaining,
                 Stop {
@@ -495,7 +471,7 @@ pub(crate) fn prepare(
         units,
         index,
         exhaustive,
-        extra_interactions,
+        webhooks,
         concrete,
         #[cfg(test)]
         servers_examined: servers.examined,
@@ -504,56 +480,6 @@ pub(crate) fn prepare(
         #[cfg(test)]
         targets_examined: Default::default(),
     })
-}
-/// The scalar type a pull projects for a parameter, and whether its schema restricts values
-/// the projection leaves out; or why the parameter cannot be projected.
-fn projected_type(
-    kind: Kind,
-    param: &dynamic_openapi_client::inspect::Parameter,
-) -> Result<(String, bool), &'static str> {
-    let description = param
-        .schema_description()
-        .ok_or("parameter-shape-unestablished")?;
-    if kind == Kind::OpenApi31
-        && !matches!(&description.profile, SchemaProfile::JsonSchema { dialect_uri }
-            if matches!(dialect_uri.as_str(),
-                "https://spec.openapis.org/oas/3.1/dialect/base"
-                | "https://spec.openapis.org/oas/3.1/dialect/2024-11-10"
-                | "https://json-schema.org/draft/2020-12/schema"))
-    {
-        // Use the client's lexical context, including schema-level overrides.
-        // Other dialects may ignore or reinterpret the apparent type keyword.
-        return Err("parameter-schema-dialect-unimplemented");
-    }
-    let schema = description.value;
-    // The projection carries the type alone; any member that restricts a value is a
-    // source constraint it leaves out.
-    let constrained = schema
-        .members()
-        .is_none_or(|mut m| m.any(|(k, v)| !restricts_nothing(kind, k, &v)));
-    if kind == Kind::OpenApi30 {
-        // A 3.0 Schema Reference Object's siblings do not establish a type.
-        // Resolving/translating schema contracts remains outside this profile.
-        if schema.get("$ref").is_some() {
-            return Err("parameter-schema-reference-unimplemented");
-        }
-        // This implementation has no caller-to-wire mapping for null parameters, so it
-        // projects no narrower contract than the source declares.
-        if schema
-            .get("nullable")
-            .is_some_and(|v| v.as_bool() != Some(false))
-        {
-            return Err("nullable-parameter-unimplemented");
-        }
-    }
-    let scalar = schema
-        .get("type")
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .ok_or("parameter-shape-unestablished")?;
-    if !matches!(scalar.as_str(), "string" | "integer" | "number" | "boolean") {
-        return Err("parameter-shape-unimplemented");
-    }
-    Ok((scalar, constrained))
 }
 /// A Paths key's template hierarchy: the key with each template expression's name left
 /// out, so `/pets/{petId}` and `/pets/{name}` have the same one.
@@ -598,28 +524,6 @@ pub(crate) fn uppercase_escapes(path: &str) -> String {
         }
     }
     out
-}
-/// Whether a parameter schema member restricts no value, so leaving it out of the native
-/// request projection loses no constraint: `type`, which is projected; the JSON Schema
-/// annotations and OpenAPI's own annotation keywords; specification extensions; and 3.0's
-/// `nullable: false`, its default. Any other member counts as a constraint left out.
-fn restricts_nothing(kind: Kind, keyword: &str, value: &Value) -> bool {
-    matches!(
-        keyword,
-        "type"
-            | "title"
-            | "description"
-            | "$comment"
-            | "default"
-            | "examples"
-            | "deprecated"
-            | "readOnly"
-            | "writeOnly"
-            | "example"
-            | "externalDocs"
-            | "xml"
-    ) || keyword.starts_with("x-")
-        || (kind == Kind::OpenApi30 && keyword == "nullable" && value.as_bool() == Some(false))
 }
 /// A client diagnostic that stops the analysis rather than judging the source: an
 /// exhausted budget, as this adapter's operational failure with the fixed `code`, or the
@@ -674,7 +578,6 @@ fn profile(
     document: &Document,
     operation: &Operation,
     path_item: Option<&[Value]>,
-    kind: Kind,
     servers: &mut crate::server::Lists,
     budget: &mut usize,
     stop: Stop<'_>,
@@ -785,21 +688,9 @@ fn profile(
             stop.cancellation,
         )
         .map_err(NoProfile::Stopped)??;
-    let mut locations =
-        BTreeMap::<&str, serde_json_compat::Map<String, serde_json_compat::Value>>::from([
-            ("path", Default::default()),
-            ("query", Default::default()),
-        ]);
-    let mut required = BTreeMap::<&str, Vec<String>>::new();
-    let mut input_loss = false;
-    let mut output_loss = false;
     let mut parameters: BTreeMap<&'static str, BTreeMap<String, bool>> = BTreeMap::new();
     let mut unsendable = BTreeSet::new();
     let mut simple_paths = BTreeSet::new();
-    // The reason a pull cannot project the native request's schema, when it cannot. No
-    // schema of the description is evaluated on the request side, so a parameter's schema
-    // only decides what a pull can describe, never whether a call can be made.
-    let mut unprojected = None;
     for param in d.parameters.iter() {
         let location = match param.location() {
             ParameterLocation::Path => "path",
@@ -877,25 +768,6 @@ fn profile(
             .entry(location)
             .or_default()
             .insert(name, param.required());
-        if unprojected.is_some() {
-            continue;
-        }
-        match projected_type(kind, param) {
-            Ok((scalar, constrained)) => {
-                locations.entry(location).or_default().insert(
-                    param.name().into(),
-                    serde_json_compat::json!({"type":scalar}),
-                );
-                if param.required() {
-                    required
-                        .entry(location)
-                        .or_default()
-                        .push(param.name().into());
-                }
-                input_loss |= constrained;
-            }
-            Err(reason) => unprojected = Some(reason),
-        }
     }
     // A credential sharing a name with a declared parameter of its location makes its
     // alternative unusable; with every alternative unusable, no call can be made.
@@ -913,10 +785,7 @@ fn profile(
     let body = d
         .request_body
         .as_ref()
-        .map(|body| {
-            input_loss |= body.media.iter().any(|m| m.schema.is_some());
-            crate::media::RequestMedia::declared(body)
-        })
+        .map(crate::media::RequestMedia::declared)
         .transpose()?;
     // The received response alone decides how it is read, so response declarations only
     // inform coverage and `Accept`. A media key that is not a media range, or that carries
@@ -941,38 +810,6 @@ fn profile(
     if accept.as_deref().is_some_and(|a| !field_value(a)) {
         return Err("response-media-key-unusable".into());
     }
-    for response in &d.responses {
-        let declared = &response.declaration.target;
-        output_loss |= if response.status.starts_with('2') || response.status == "default" {
-            // Headers never become values, and no output schema is projected.
-            declared
-                .get("headers")
-                .is_some_and(|v| v.members().is_none_or(|mut m| m.next().is_some()))
-                || response.media.iter().any(|m| m.schema.is_some())
-        } else {
-            // A non-2xx completes unsuccessfully with no data, so nothing it declares
-            // reaches the caller.
-            !response.media.is_empty() || declared.get("headers").is_some()
-        };
-    }
-    // The native request: one member per supported parameter location, then `body`. It
-    // carries no `$ref`; a pull's schema comparisons rely on that (see `pull.rs`).
-    let mut properties = serde_json_compat::Map::new();
-    let mut required_fields = Vec::new();
-    for (location, props) in locations {
-        let needed = required.remove(location).unwrap_or_default();
-        if !needed.is_empty() {
-            required_fields.push(location);
-        }
-        properties.insert(location.into(), serde_json_compat::json!({"type":"object","properties":props,"required":needed,"additionalProperties":false}));
-    }
-    if let Some(body) = &d.request_body {
-        properties.insert("body".into(), serde_json_compat::Value::Bool(true));
-        if body.required {
-            required_fields.push("body");
-        }
-    }
-    let input_schema = json(&serde_json_compat::json!({"type":"object","properties":properties,"required":required_fields,"additionalProperties":false})).map_err(|_| "schema-budget")?;
     Ok(Profile {
         security,
         body_required: d.request_body.as_ref().is_some_and(|b| b.required),
@@ -982,10 +819,6 @@ fn profile(
         parameters,
         unsendable,
         simple_paths,
-        input_schema,
-        unprojected,
-        input_loss,
-        output_loss,
     })
 }
 /// Header names an API key cannot be sent at: connection-specific fields, framing and

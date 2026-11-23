@@ -70,7 +70,7 @@ fn key_character(c: char) -> bool {
 /// Replace characters outside the key grammar with `_`, and prefix `_` when the
 /// result starts with `.` or `-`. A key already matching the grammar is unchanged.
 /// Case is never converted.
-fn sanitized(id: &str) -> String {
+pub(crate) fn sanitized(id: &str) -> String {
     if id.chars().all(key_character) && !id.starts_with(['.', '-']) {
         return id.to_owned();
     }

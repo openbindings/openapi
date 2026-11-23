@@ -461,7 +461,7 @@ async fn integer_contracts_are_the_operation_layers_and_the_binding_sends_the_va
         ("100.1e-2", false),
         ("10.1e-1", false),
     ] {
-        let input = format!(r#"{{"query":{{"n":{token}}}}}"#);
+        let input = format!(r#"{{"n":{token}}}"#);
         let before = calls.get();
         let direct = BindingRequest::new(document.clone(), &key);
         let (_, outcome) = sdk::drive(&provider, direct, &[&input]).await;

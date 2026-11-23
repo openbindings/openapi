@@ -356,8 +356,9 @@ async fn pulled_reloaded_document_repeats_the_independent_wire_call() {
             .await
             .ok()
             .unwrap();
+        // Every schema the description declares is carried, so nothing is lossy.
         assert!(pulled.complete());
-        assert!(!pulled.lossless());
+        assert!(pulled.lossless());
         pulled.text()
     };
     // All authoring owners are gone; a new provider loads a persisted document.
@@ -395,7 +396,8 @@ async fn pulled_reloaded_document_repeats_the_independent_wire_call() {
         &invoker,
         &document,
         &operation,
-        r#"{"path":{"parcelId":"box-7"},"query":{"parcelId":"alias-9"}}"#,
+        // The path and query parameters share a name; the later location's is qualified.
+        r#"{"parcelId":"box-7","query_parcelId":"alias-9"}"#,
     )
     .await
     .unwrap()
@@ -491,7 +493,7 @@ async fn cold_reloaded_mounts_use_supplied_reference_bases_on_real_http() {
     let invoker = sdk::operations(provider);
     for key in &keys {
         assert_eq!(
-            call(&invoker, &doc, key, r#"{"path":{"parcelId":"box-7"}}"#)
+            call(&invoker, &doc, key, r#"{"parcelId":"box-7"}"#)
                 .await
                 .unwrap()
                 .unwrap()
@@ -515,7 +517,7 @@ async fn cold_reloaded_mounts_use_supplied_reference_bases_on_real_http() {
     });
     let invoker = sdk::operations(no_resources);
     assert_eq!(
-        call(&invoker, &doc, &keys[0], r#"{"path":{"parcelId":"box-7"}}"#)
+        call(&invoker, &doc, &keys[0], r#"{"parcelId":"box-7"}"#)
             .await
             .unwrap_err()
             .code(),

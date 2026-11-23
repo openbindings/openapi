@@ -145,7 +145,7 @@ pub fn invoker<P: BindingInvoker>(saved: &str, provider: P) -> Invoker<P> {
         ),
     }
 }
-/// Caller policy for one call: send one native request, close input, and drain. A
+/// Caller policy for one call: send one input value, close input, and drain. A
 /// successful call emits at most one value. Preserve the authoritative terminal after a
 /// refused send; retain output until success.
 pub async fn call<P: BindingInvoker + InvocationSupport>(

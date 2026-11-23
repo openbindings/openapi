@@ -1,8 +1,8 @@
 //! The native request: without `input` in the binding, the operation's input value is an
-//! object with optional `path`, `query`, `header`, `cookie` and `body` members, and the
-//! input contract a pull proposes describes exactly that shape. A member map in `input`
-//! names the top-level input member that supplies each slot instead. No schema of the
-//! description is evaluated: a value's own JSON type selects how it is written.
+//! object with optional `path`, `query`, `header`, `cookie` and `body` members. A member
+//! map in `input` names the top-level input member that supplies each slot instead, as the
+//! bindings a pull proposes do for their natural inputs. No schema of the description is
+//! evaluated: a value's own JSON type selects how it is written.
 #[path = "support/sdk.rs"]
 mod sdk;
 use dynamic_openapi_client::{
@@ -588,9 +588,7 @@ async fn an_absent_body_sends_no_content_and_a_null_body_sends_json_null() {
 }
 
 #[tokio::test]
-async fn the_proposed_input_contract_describes_the_native_request() {
-    let location = |properties: Value, required: Value| json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false});
-    let none = || location(json!({}), json!([]));
+async fn a_pulled_operation_takes_natural_input_that_its_member_map_sends() {
     let expected = [
         (
             "/items/{id}",
@@ -598,36 +596,28 @@ async fn the_proposed_input_contract_describes_the_native_request() {
             json!({
                 "type": "object",
                 "properties": {
-                    "path": location(json!({"id": {"type": "string"}}), json!(["id"])),
-                    "query": location(
-                        json!({"limit": {"type": "integer"}, "q": {"type": "string"}, "id": {"type": "boolean"}}),
-                        json!(["q"]),
-                    ),
-                    "body": true
+                    "id": {"type": "string"},
+                    "limit": {"type": "integer"},
+                    "q": {"type": "string"},
+                    "query_id": {"type": "boolean"},
+                    "body": {}
                 },
-                "required": ["path", "query", "body"],
+                "required": ["id", "q", "body"],
                 "additionalProperties": false
             }),
+            json!({"path": {"id": "id"}, "query": {"limit": "limit", "q": "q", "id": "query_id"}, "body": "body"}),
         ),
         (
             "/notes",
             "post",
-            json!({
-                "type": "object",
-                "properties": {"path": none(), "query": none(), "body": true},
-                "required": [],
-                "additionalProperties": false
-            }),
+            json!({"type": "object", "properties": {"body": {}}, "additionalProperties": false}),
+            json!({"body": "body"}),
         ),
         (
             "/notes",
             "get",
-            json!({
-                "type": "object",
-                "properties": {"path": none(), "query": none()},
-                "required": [],
-                "additionalProperties": false
-            }),
+            json!({"type": "object", "properties": {}, "additionalProperties": false}),
+            json!({}),
         ),
     ];
     for (kind, version) in EDITIONS {
@@ -640,7 +630,7 @@ async fn the_proposed_input_contract_describes_the_native_request() {
         .await
         .ok()
         .unwrap();
-        let key = |path: &str, method: &str| {
+        let binding = |path: &str, method: &str| {
             document
                 .bindings()
                 .unwrap()
@@ -651,52 +641,63 @@ async fn the_proposed_input_contract_describes_the_native_request() {
                         && data.get("method").unwrap().as_str() == Some(method)
                 })
                 .unwrap()
-                .operation_key()
-                .to_owned()
         };
-        for (path, method, schema) in &expected {
-            let operation = document.operation(&key(path, method)).unwrap();
+        for (path, method, schema, map) in &expected {
+            let binding = binding(path, method);
+            let operation = document.operation(binding.operation_key()).unwrap();
             let actual: Value =
                 serde_json_compat::from_str(operation.input().unwrap().json().text()).unwrap();
             assert_eq!(&actual, schema, "{version} {method} {path}");
+            let data: Value = serde_json_compat::from_str(binding.data().unwrap().text()).unwrap();
+            assert_eq!(&data["input"], map, "{version} {method} {path}");
         }
-        // The contract's verdicts agree with what the request accepts.
-        let put = document
-            .operation(&key("/items/{id}", "put"))
+        // The contract's verdicts agree with what the member map sends.
+        let put = binding("/items/{id}", "put");
+        let contract = document
+            .operation(put.operation_key())
             .unwrap()
             .input()
             .unwrap()
             .prepare(&DefaultEvaluator::new(), &ExternalSchemas::default())
             .unwrap();
         for (input, satisfies) in [
-            (r#"{"path":{"id":"a"},"query":{"q":"x"},"body":{}}"#, true),
+            (r#"{"id":"a","q":"x","body":{}}"#, true),
             (
-                r#"{"path":{"id":"a"},"query":{"q":"x","limit":2,"id":false},"body":null}"#,
+                r#"{"id":"a","q":"x","limit":2,"query_id":false,"body":null}"#,
                 true,
             ),
-            (r#"{"path":{"id":"a"},"body":{}}"#, false),
-            (r#"{"path":{},"query":{"q":"x"},"body":{}}"#, false),
-            (r#"{"path":{"id":"a"},"query":{"q":"x"}}"#, false),
-            (
-                r#"{"parameters":{"path":{"id":"a"},"query":{"q":"x"}},"body":{}}"#,
-                false,
-            ),
-            (
-                r#"{"path":{"id":"a"},"query":{"q":"x","other":"y"},"body":{}}"#,
-                false,
-            ),
-            // The contract describes only the locations this operation declares.
-            (
-                r#"{"path":{"id":"a"},"query":{"q":"x"},"header":{},"body":{}}"#,
-                false,
-            ),
+            (r#"{"id":"a","body":{}}"#, false),
+            (r#"{"q":"x","body":{}}"#, false),
+            (r#"{"id":"a","q":"x"}"#, false),
+            (r#"{"id":"a","q":"x","body":{},"other":"y"}"#, false),
+            // The native request is not the operation's input.
+            (r#"{"path":{"id":"a"},"query":{"q":"x"},"body":{}}"#, false),
         ] {
-            let outcome = put.evaluate(&JsonValue::parse(input).unwrap());
+            let outcome = contract.evaluate(&JsonValue::parse(input).unwrap());
             assert_eq!(
                 matches!(outcome, ValueOutcome::Satisfies),
                 satisfies,
                 "{version} {input}"
             );
         }
+        // The pulled binding sends natural input with no evaluator.
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        let request = openbindings_invocation::BindingRequest::new(document.clone(), put.key());
+        let values = sdk::values(
+            &provider,
+            request,
+            &[r#"{"id":"a b","q":"x","limit":2,"query_id":true,"body":{"n":1}}"#],
+        )
+        .await
+        .unwrap();
+        assert!(values.is_empty());
+        let seen = seen.borrow();
+        assert_eq!(seen[0].method, "PUT");
+        assert_eq!(
+            seen[0].target,
+            "https://requests.example.test/items/a%20b?limit=2&q=x&id=true"
+        );
+        assert_eq!(seen[0].body.as_deref(), Some(br#"{"n":1}"#.as_slice()));
     }
 }

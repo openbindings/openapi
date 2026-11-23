@@ -1,0 +1,1474 @@
+//! Pull projection: how one target is offered as a natural operation, the binding data that
+//! runs it with no evaluator, and the schemas both refer to.
+//!
+//! The projection is this implementation's, not the kinds': the kinds leave everything about
+//! pull but the target inventory to the implementation. Its rules are in the package README.
+//!
+//! - **Input.** A closed object: one member per effective parameter under its declared
+//!   name, then `body` for a declared request body. A required parameter whose schema admits
+//!   one value is no member; its slot is a constant. A name two locations share is qualified
+//!   by location (`query_id`) for the later location only, in the order path, query, header,
+//!   cookie, and the body keeps `body`.
+//! - **Binding data.** `{path, method}`, `media` only when the kinds' media rules would not
+//!   choose, and a member map naming each slot's member.
+//! - **Output.** What the kinds' response reading yields for the documented 2xx responses,
+//!   by exact code, then `2XX`, then `default` when no 2xx is declared: one schema, or an
+//!   `anyOf` of the distinct ones.
+//! - **Schemas.** Every schema a reference reaches is relocated under the OBI's `schemas`,
+//!   each reference rewritten to `#/schemas/<key>`. `readOnly` properties are left out of
+//!   request-side schemas and `writeOnly` properties out of response-side ones; a schema
+//!   whose request or response side differs from it is relocated a second time under
+//!   `<key>-Input` or `<key>-Output`. OpenAPI 3.0 schemas are written as JSON Schema
+//!   2020-12. No `$id`, anchor or network reference is ever written: what cannot be carried
+//!   is left out and disclosed.
+use crate::{
+    Error, ErrorKind, Kind,
+    analysis::{self, Profile, Unit},
+    check,
+    media::{Media, Row},
+};
+use dynamic_openapi_client::{
+    Cancellation, Document, ParameterLocation,
+    exact::{Value, ValueKind},
+    graph::ResourceHandle,
+    inspect::{EffectiveOperationDescription, MediaDescription},
+    schema::{SchemaDescription, SchemaHandle, SchemaReferenceKind},
+};
+use openbindings::WorkControl;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A JSON value being written. Copied numbers keep their exact tokens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum J {
+    /// A number or `null`, as its exact token.
+    Raw(String),
+    Str(String),
+    Bool(bool),
+    Arr(Vec<J>),
+    Obj(Vec<(String, J)>),
+}
+impl J {
+    fn obj(members: Vec<(&str, J)>) -> Self {
+        Self::Obj(
+            members
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v))
+                .collect(),
+        )
+    }
+    fn str(text: &str) -> Self {
+        Self::Str(text.to_owned())
+    }
+    /// The empty schema, which every value satisfies.
+    fn any() -> Self {
+        Self::Obj(Vec::new())
+    }
+    /// The schema of a string, or one in Base64.
+    fn string(base64: bool) -> Self {
+        let mut members = vec![("type", Self::str("string"))];
+        if base64 {
+            members.push(("contentEncoding", Self::str("base64")));
+        }
+        Self::obj(members)
+    }
+    pub fn get(&self, name: &str) -> Option<&J> {
+        match self {
+            Self::Obj(members) => members.iter().find(|(k, _)| k == name).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(text) => Some(text),
+            _ => None,
+        }
+    }
+    pub fn write(&self, out: &mut String) {
+        match self {
+            Self::Raw(token) => out.push_str(token),
+            Self::Str(text) => string(text, out),
+            Self::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
+            Self::Arr(items) => {
+                out.push('[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    item.write(out);
+                }
+                out.push(']');
+            }
+            Self::Obj(members) => {
+                out.push('{');
+                for (index, (name, value)) in members.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    string(name, out);
+                    out.push(':');
+                    value.write(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        self.write(&mut out);
+        out
+    }
+    /// An exact copy of a description's value.
+    fn copy(value: &Value) -> Self {
+        match value.kind() {
+            ValueKind::Null | ValueKind::Number => Self::Raw(value.raw().to_owned()),
+            ValueKind::Boolean => Self::Bool(value.as_bool() == Some(true)),
+            ValueKind::String => Self::str(value.as_str().unwrap_or_default()),
+            ValueKind::Array => Self::Arr(
+                value
+                    .elements()
+                    .into_iter()
+                    .flatten()
+                    .map(|v| Self::copy(&v))
+                    .collect(),
+            ),
+            ValueKind::Object => Self::Obj(
+                value
+                    .members()
+                    .into_iter()
+                    .flatten()
+                    .map(|(k, v)| (k.to_owned(), Self::copy(&v)))
+                    .collect(),
+            ),
+        }
+    }
+}
+fn string(text: &str, out: &mut String) {
+    out.push_str(&serde_json_compat::to_string(text).unwrap_or_else(|_| "\"\"".into()));
+}
+
+/// Which side of an exchange a schema describes: what is sent, or what is received.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Side {
+    Request,
+    Response,
+}
+impl Side {
+    /// The property flag this side leaves out.
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Request => "readOnly",
+            Self::Response => "writeOnly",
+        }
+    }
+    fn index(self) -> usize {
+        self as usize
+    }
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Request => "-Input",
+            Self::Response => "-Output",
+        }
+    }
+}
+
+/// A loss of fidelity a pull discloses, by reason code.
+pub(crate) const SCHEMA_LOSS: &str = "schema-not-projected";
+pub(crate) const HEADERS_LOSS: &str = "response-headers-not-projected";
+pub(crate) const MEDIA_LOSS: &str = "response-schema-not-projected";
+pub(crate) const CALLBACKS_LOSS: &str = "callbacks-not-represented";
+pub(crate) const PARAMETER_LOSS: &str = "parameter-not-sendable";
+/// The message of each disclosure.
+pub(crate) fn loss_message(code: &str) -> &'static str {
+    match code {
+        SCHEMA_LOSS => {
+            "Part of a source schema could not be carried into the operation's schemas and is left out: a reference that does not resolve here, a dynamic reference, another schema dialect, or a keyword JSON Schema 2020-12 does not admit."
+        }
+        HEADERS_LOSS => {
+            "The success responses declare headers, which the operation's output does not carry."
+        }
+        MEDIA_LOSS => {
+            "A success response declares a schema for content that reaches the caller as a string."
+        }
+        CALLBACKS_LOSS => {
+            "The operation declares callbacks, requests the API makes, which no operation here represents."
+        }
+        _ => {
+            "An optional header or cookie parameter cannot be sent under the kind, so the operation's input leaves it out."
+        }
+    }
+}
+
+/// A schema relocated under the OBI's `schemas`.
+pub(crate) struct Relocated {
+    /// Its JSON text; empty while it is being written.
+    pub schema: String,
+    /// The keys its references name.
+    pub refs: BTreeSet<String>,
+    /// Whether part of the source schema is left out of it.
+    pub lossy: bool,
+}
+
+/// One slot of the member map a pull writes, by parameter.
+pub(crate) struct Slot {
+    pub location: &'static str,
+    /// The parameter's declared name.
+    pub name: String,
+    pub required: bool,
+    /// The input member that supplies it, or its constant.
+    pub value: J,
+}
+
+/// What a pull offers for one target.
+pub(crate) struct Projection {
+    pub input: String,
+    pub output: Option<String>,
+    /// The binding data, without `x-` members.
+    pub data: J,
+    /// The member map within it.
+    pub map: J,
+    /// The parameter slots of the member map, in effective order.
+    pub slots: Vec<Slot>,
+    /// The keys the input and the output refer to directly.
+    pub input_refs: BTreeSet<String>,
+    pub output_refs: BTreeSet<String>,
+    /// Whether the input or output schema, or a schema either reaches, leaves part of a
+    /// source schema out.
+    pub input_lossy: bool,
+    pub output_lossy: bool,
+    /// Each loss disclosed, once, by reason code.
+    pub losses: Vec<&'static str>,
+}
+
+/// A schema's identity in the resource graph: its resource's position and its pointer.
+type Identity = (usize, String);
+
+/// What a pull needs to know about one relocated schema before writing it.
+struct Facts {
+    /// Whether it leaves out a property on each side, itself rather than through a reference.
+    removes: [bool; 2],
+    /// The schemas its references reach.
+    edges: Vec<Identity>,
+}
+
+/// What one schema being written collects.
+#[derive(Default)]
+struct Emit {
+    refs: BTreeSet<String>,
+    lossy: bool,
+}
+
+const SCHEMA_KEYWORDS: [&str; 11] = [
+    "additionalProperties",
+    "items",
+    "contains",
+    "not",
+    "if",
+    "then",
+    "else",
+    "propertyNames",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+    "contentSchema",
+];
+const SCHEMA_MAPS: [&str; 3] = ["properties", "patternProperties", "dependentSchemas"];
+const SCHEMA_ARRAYS: [&str; 4] = ["allOf", "anyOf", "oneOf", "prefixItems"];
+/// Keywords never written: identifiers, anchors and dialects the relocation replaces, the
+/// definitions every reference into which is relocated, and OpenAPI's `discriminator`,
+/// whose mapping holds OpenAPI references.
+const DROPPED: [&str; 8] = [
+    "$schema",
+    "$id",
+    "$anchor",
+    "$dynamicAnchor",
+    "$vocabulary",
+    "$defs",
+    "definitions",
+    "discriminator",
+];
+/// The Schema Object fields of OpenAPI 3.0 (OAS 3.0.4 section 4.8.24); others carry no
+/// meaning there and are not written, so none gains one under JSON Schema 2020-12.
+const OAS30: [&str; 36] = [
+    "title",
+    "multipleOf",
+    "maximum",
+    "exclusiveMaximum",
+    "minimum",
+    "exclusiveMinimum",
+    "maxLength",
+    "minLength",
+    "pattern",
+    "maxItems",
+    "minItems",
+    "uniqueItems",
+    "maxProperties",
+    "minProperties",
+    "required",
+    "enum",
+    "type",
+    "allOf",
+    "oneOf",
+    "anyOf",
+    "not",
+    "items",
+    "properties",
+    "additionalProperties",
+    "description",
+    "format",
+    "default",
+    "nullable",
+    "discriminator",
+    "readOnly",
+    "writeOnly",
+    "xml",
+    "externalDocs",
+    "example",
+    "deprecated",
+    "$ref",
+];
+const SIMPLE_TYPES: [&str; 7] = [
+    "array", "boolean", "integer", "null", "number", "object", "string",
+];
+
+/// Projects the targets of one prepared source. Relocated schemas are shared by every
+/// target it projects.
+pub(crate) struct Projector<'a> {
+    kind: Kind,
+    resources: Vec<ResourceHandle>,
+    control: &'a dyn WorkControl,
+    cancellation: &'a Cancellation,
+    /// What remains of the bytes the projection may write.
+    budget: usize,
+    depth: usize,
+    /// Each claimed key, with the schema and side it was claimed for.
+    names: BTreeMap<String, (Identity, Option<Side>)>,
+    bases: BTreeMap<Identity, String>,
+    variants: BTreeMap<(Identity, Side), String>,
+    facts: BTreeMap<Identity, Facts>,
+    differs: BTreeMap<(Identity, Side), bool>,
+    /// Keys claimed and not yet written, with what they relocate.
+    pending: Vec<(String, Identity, Side)>,
+    pub relocated: BTreeMap<String, Relocated>,
+}
+impl<'a> Projector<'a> {
+    pub fn new(
+        prepared: &analysis::Prepared,
+        control: &'a dyn WorkControl,
+        cancellation: &'a Cancellation,
+        budget: usize,
+        depth: usize,
+    ) -> Self {
+        let document: &Document = &prepared.document;
+        let resources: Vec<_> = document.resources().collect();
+        let entry_id = document.entry_resource().id();
+        let entry = resources
+            .iter()
+            .position(|r| r.id() == entry_id)
+            .unwrap_or_default();
+        let mut projector = Self {
+            kind: prepared.kind,
+            resources,
+            control,
+            cancellation,
+            budget,
+            depth,
+            names: BTreeMap::new(),
+            bases: BTreeMap::new(),
+            variants: BTreeMap::new(),
+            facts: BTreeMap::new(),
+            differs: BTreeMap::new(),
+            pending: Vec::new(),
+            relocated: BTreeMap::new(),
+        };
+        // The entry document's components claim their own names first, in document order,
+        // so a key never depends on which operations reach which schema first.
+        let root = document.entry_resource().root();
+        let components = root.get("components").and_then(|c| c.get("schemas"));
+        for (name, _) in components
+            .iter()
+            .flat_map(|c| c.members().into_iter().flatten())
+        {
+            let identity = (entry, format!("/components/schemas/{}", escape(name)));
+            let key = projector.claim(&base_name(name), (identity.clone(), None));
+            projector.bases.insert(identity, key);
+        }
+        projector
+    }
+
+    /// Charge `bytes` written to the projection's budget.
+    fn charge(&mut self, bytes: usize) -> Result<(), Error> {
+        self.budget = self
+            .budget
+            .checked_sub(bytes)
+            .ok_or_else(|| Error::new(ErrorKind::Limit, "pull-result-limit"))?;
+        Ok(())
+    }
+
+    /// Claim `name`, or the first of `name_2`, `name_3`, ... that is free, for `claim`.
+    fn claim(&mut self, name: &str, claim: (Identity, Option<Side>)) -> String {
+        let mut candidate = name.to_owned();
+        let mut n = 2usize;
+        loop {
+            match self.names.get(&candidate) {
+                None => {
+                    self.names.insert(candidate.clone(), claim);
+                    return candidate;
+                }
+                Some(owner) if *owner == claim => return candidate,
+                Some(_) => {
+                    candidate = format!("{name}_{n}");
+                    n += 1;
+                }
+            }
+        }
+    }
+
+    fn resource(&self, handle: &SchemaHandle) -> usize {
+        let id = handle.resource().id();
+        self.resources
+            .iter()
+            .position(|r| r.id() == id)
+            .unwrap_or_default()
+    }
+    /// The handle of a schema the description holds, if the client indexes it as one.
+    fn handle(&self, value: &Value) -> Option<SchemaHandle> {
+        let id = value.source_context().id;
+        let resource = self
+            .resources
+            .iter()
+            .find(|r| r.root().source_context().id == id)?;
+        resource.schema_at(&value.location().pointer).ok()
+    }
+    fn handle_at(&self, resource: usize, value: &Value) -> Option<SchemaHandle> {
+        self.resources
+            .get(resource)?
+            .schema_at(&value.location().pointer)
+            .ok()
+    }
+    /// The schema a `$ref` (or a static `$dynamicRef`) of the schema at `handle` reaches.
+    /// `Ok(None)` when it cannot be resolved here, which the caller discloses.
+    fn target(&self, handle: &SchemaHandle) -> Result<Option<SchemaHandle>, Error> {
+        check(self.control)?;
+        let Ok(edges) = handle.references() else {
+            return Ok(None);
+        };
+        // At most one of each keyword; a `$ref` is preferred, as it is static.
+        let mut found = None;
+        for edge in edges {
+            let preferred = edge.kind() == SchemaReferenceKind::Ref;
+            if found.is_some() && !preferred {
+                continue;
+            }
+            found = match edge.resolve_static_with_cancellation(self.cancellation) {
+                Ok(resolved) if !resolved.requires_dynamic_scope() => {
+                    Some(resolved.target().clone())
+                }
+                Ok(_) => None,
+                Err(diagnostic) => {
+                    if let Some(error) = analysis::stopped(&diagnostic, "description-limit") {
+                        return Err(error);
+                    }
+                    None
+                }
+            };
+            if preferred {
+                break;
+            }
+        }
+        Ok(found)
+    }
+    fn identity(&self, handle: &SchemaHandle) -> Identity {
+        (self.resource(handle), handle.authored().location().pointer)
+    }
+
+    /// Whether a property's schema carries this side's flag, itself or through the
+    /// references it starts with.
+    fn flagged(&self, value: &Value, resource: usize, side: Side) -> Result<bool, Error> {
+        let (mut value, mut resource) = (value.clone(), resource);
+        for _ in 0..32 {
+            let reference = value.get("$ref").is_some();
+            let siblings_count = !(self.kind == Kind::OpenApi30 && reference);
+            if siblings_count && value.get(side.flag()).and_then(|v| v.as_bool()) == Some(true) {
+                return Ok(true);
+            }
+            if !reference {
+                return Ok(false);
+            }
+            let Some(handle) = self.handle_at(resource, &value) else {
+                return Ok(false);
+            };
+            let Some(target) = self.target(&handle)? else {
+                return Ok(false);
+            };
+            resource = self.resource(&target);
+            value = target.authored();
+        }
+        Ok(false)
+    }
+    /// The names of the properties a schema object leaves out on `side`.
+    fn removed(&self, value: &Value, resource: usize, side: Side) -> Result<Vec<String>, Error> {
+        let mut removed = Vec::new();
+        if self.kind == Kind::OpenApi30 && value.get("$ref").is_some() {
+            return Ok(removed);
+        }
+        if let Some(properties) = value.get("properties")
+            && let Some(members) = properties.members()
+        {
+            for (name, property) in members {
+                if property.kind() == ValueKind::Object
+                    && self.flagged(&property, resource, side)?
+                {
+                    removed.push(name.to_owned());
+                }
+            }
+        }
+        Ok(removed)
+    }
+
+    /// The facts of a relocated schema, and of every schema it reaches.
+    fn learn(&mut self, identity: &Identity, handle: &SchemaHandle) -> Result<(), Error> {
+        let mut work = vec![(identity.clone(), handle.clone())];
+        while let Some((identity, handle)) = work.pop() {
+            if self.facts.contains_key(&identity) {
+                continue;
+            }
+            let mut facts = Facts {
+                removes: [false; 2],
+                edges: Vec::new(),
+            };
+            let mut found = Vec::new();
+            if handle.keywords_supported() {
+                self.walk(&handle.authored(), identity.0, &mut facts, &mut found, 0)?;
+            }
+            for (target_identity, target) in found {
+                facts.edges.push(target_identity.clone());
+                work.push((target_identity, target));
+            }
+            self.facts.insert(identity, facts);
+        }
+        Ok(())
+    }
+    /// Collect one schema's own facts, not crossing references.
+    fn walk(
+        &self,
+        value: &Value,
+        resource: usize,
+        facts: &mut Facts,
+        found: &mut Vec<(Identity, SchemaHandle)>,
+        depth: usize,
+    ) -> Result<(), Error> {
+        if value.kind() != ValueKind::Object || depth > self.depth {
+            return Ok(());
+        }
+        check(self.control)?;
+        let reference = value.get("$ref").is_some() || value.get("$dynamicRef").is_some();
+        if reference
+            && let Some(handle) = self.handle_at(resource, value)
+            && let Some(target) = self.target(&handle)?
+        {
+            found.push((self.identity(&target), target));
+        }
+        if self.kind == Kind::OpenApi30 && value.get("$ref").is_some() {
+            return Ok(());
+        }
+        for side in [Side::Request, Side::Response] {
+            facts.removes[side.index()] |= !self.removed(value, resource, side)?.is_empty();
+        }
+        for (_, sub) in self.subschemas(value) {
+            self.walk(&sub, resource, facts, found, depth + 1)?;
+        }
+        Ok(())
+    }
+    /// Each subschema of a schema object, under the keyword that holds it.
+    fn subschemas(&self, value: &Value) -> Vec<(String, Value)> {
+        let mut out = Vec::new();
+        for (name, member) in value.members().into_iter().flatten() {
+            if self.kind == Kind::OpenApi30 && !OAS30.contains(&name) {
+                continue;
+            }
+            if SCHEMA_KEYWORDS.contains(&name) {
+                out.push((name.to_owned(), member));
+            } else if SCHEMA_MAPS.contains(&name) {
+                out.extend(
+                    member
+                        .members()
+                        .into_iter()
+                        .flatten()
+                        .map(|(_, v)| (name.to_owned(), v)),
+                );
+            } else if SCHEMA_ARRAYS.contains(&name) {
+                out.extend(
+                    member
+                        .elements()
+                        .into_iter()
+                        .flatten()
+                        .map(|v| (name.to_owned(), v)),
+                );
+            }
+        }
+        out
+    }
+
+    /// Whether a relocated schema's `side` differs from it: it, or a schema it reaches,
+    /// leaves a property out on that side.
+    fn differs(&mut self, identity: &Identity, side: Side) -> bool {
+        if let Some(differs) = self.differs.get(&(identity.clone(), side)) {
+            return *differs;
+        }
+        // Every schema the identity reaches; their facts are known.
+        let mut reach = BTreeSet::new();
+        let mut work = vec![identity.clone()];
+        while let Some(at) = work.pop() {
+            if reach.insert(at.clone())
+                && let Some(facts) = self.facts.get(&at)
+            {
+                work.extend(facts.edges.iter().cloned());
+            }
+        }
+        let mut differs: BTreeMap<&Identity, bool> = reach
+            .iter()
+            .map(|at| {
+                let own = self.facts.get(at).is_some_and(|f| f.removes[side.index()]);
+                (at, own)
+            })
+            .collect();
+        loop {
+            let mut changed = false;
+            for at in &reach {
+                if differs[at] {
+                    continue;
+                }
+                let reaches = self
+                    .facts
+                    .get(at)
+                    .is_some_and(|f| f.edges.iter().any(|e| differs.get(e) == Some(&true)));
+                if reaches {
+                    differs.insert(at, true);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let result = differs.get(identity) == Some(&true);
+        let settled: Vec<_> = differs
+            .into_iter()
+            .map(|(at, d)| ((at.clone(), side), d))
+            .collect();
+        self.differs.extend(settled);
+        result
+    }
+
+    /// The key the schema `target` is relocated under for `side`, claimed and queued for
+    /// writing the first time.
+    fn key(&mut self, target: &SchemaHandle, side: Side) -> Result<String, Error> {
+        let identity = self.identity(target);
+        self.learn(&identity, target)?;
+        let base = match self.bases.get(&identity) {
+            Some(base) => base.clone(),
+            None => {
+                let name = self.name_of(target);
+                let key = self.claim(&name, (identity.clone(), None));
+                self.bases.insert(identity.clone(), key.clone());
+                key
+            }
+        };
+        let key = if self.differs(&identity, side) {
+            match self.variants.get(&(identity.clone(), side)) {
+                Some(key) => key.clone(),
+                None => {
+                    let key = self.claim(
+                        &format!("{base}{}", side.suffix()),
+                        (identity.clone(), Some(side)),
+                    );
+                    self.variants.insert((identity.clone(), side), key.clone());
+                    key
+                }
+            }
+        } else {
+            base
+        };
+        if !self.relocated.contains_key(&key) {
+            self.relocated.insert(
+                key.clone(),
+                Relocated {
+                    schema: String::new(),
+                    refs: BTreeSet::new(),
+                    lossy: false,
+                },
+            );
+            self.pending.push((key.clone(), identity, side));
+        }
+        Ok(key)
+    }
+    /// The name a schema is relocated under before any suffix: a component's own name, a
+    /// whole resource's file name, or the last name in its pointer.
+    fn name_of(&self, target: &SchemaHandle) -> String {
+        let pointer = target.authored().location().pointer;
+        let resource = target.resource();
+        let segments: Vec<_> = pointer.split('/').skip(1).map(unescape).collect();
+        let name = match segments.as_slice() {
+            [components, schemas, name]
+                if components == "components"
+                    && schemas == "schemas"
+                    && resource.root().get("openapi").is_some() =>
+            {
+                Some(name.clone())
+            }
+            [] => resource
+                .retrieval_uri()
+                .and_then(|uri| uri.rsplit('/').next())
+                .map(|file| file.split('.').next().unwrap_or(file).to_owned()),
+            segments => segments
+                .iter()
+                .rev()
+                .find(|s| !s.is_empty() && !s.bytes().all(|b| b.is_ascii_digit()))
+                .cloned(),
+        };
+        base_name(name.as_deref().unwrap_or("Schema"))
+    }
+
+    /// Write every queued relocated schema.
+    fn drain(&mut self) -> Result<(), Error> {
+        while let Some((key, identity, side)) = self.pending.pop() {
+            let mut emit = Emit::default();
+            let schema = match self
+                .resources
+                .get(identity.0)
+                .and_then(|r| r.schema_at(&identity.1).ok())
+            {
+                Some(handle) if handle.keywords_supported() => {
+                    self.emit(&handle.authored(), identity.0, side, &mut emit, 0)?
+                }
+                _ => {
+                    emit.lossy = true;
+                    J::any()
+                }
+            };
+            let text = schema.text();
+            self.charge(text.len().saturating_add(key.len()))?;
+            self.relocated.insert(
+                key,
+                Relocated {
+                    schema: text,
+                    refs: emit.refs,
+                    lossy: emit.lossy,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// A schema the description holds at an operation's own position, written for `side`.
+    fn root(&mut self, value: &Value, side: Side, emit: &mut Emit) -> Result<J, Error> {
+        let Some(handle) = self.handle(value).filter(SchemaHandle::keywords_supported) else {
+            emit.lossy = true;
+            return Ok(J::any());
+        };
+        let schema = self.emit(&handle.authored(), self.resource(&handle), side, emit, 0)?;
+        self.drain()?;
+        Ok(schema)
+    }
+
+    /// Write one schema for `side`, relocating what its references reach.
+    fn emit(
+        &mut self,
+        value: &Value,
+        resource: usize,
+        side: Side,
+        emit: &mut Emit,
+        depth: usize,
+    ) -> Result<J, Error> {
+        check(self.control)?;
+        if depth > self.depth {
+            emit.lossy = true;
+            return Ok(J::any());
+        }
+        match value.kind() {
+            ValueKind::Boolean => return Ok(J::Bool(value.as_bool() == Some(true))),
+            ValueKind::Object => {}
+            _ => {
+                emit.lossy = true;
+                return Ok(J::any());
+            }
+        }
+        let reference = value.get("$ref").is_some() || value.get("$dynamicRef").is_some();
+        // One reference is written; a schema with both keywords loses the dynamic one.
+        emit.lossy |= value.get("$ref").is_some() && value.get("$dynamicRef").is_some();
+        let written = if reference {
+            let target = match self.handle_at(resource, value) {
+                Some(handle) => self.target(&handle)?,
+                None => None,
+            };
+            match target {
+                Some(target) => {
+                    let key = self.key(&target, side)?;
+                    emit.refs.insert(key.clone());
+                    Some(format!("#/schemas/{key}"))
+                }
+                None => {
+                    emit.lossy = true;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        // An OpenAPI 3.0 Reference Object's siblings are ignored.
+        if self.kind == Kind::OpenApi30 && value.get("$ref").is_some() {
+            return Ok(match written {
+                Some(reference) => J::obj(vec![("$ref", J::Str(reference))]),
+                None => J::any(),
+            });
+        }
+        let removed = self.removed(value, resource, side)?;
+        let thirty = self.kind == Kind::OpenApi30;
+        let nullable = thirty && value.get("nullable").and_then(|v| v.as_bool()) == Some(true);
+        let mut members: Vec<(String, J)> = Vec::new();
+        for (name, member) in value.members().into_iter().flatten() {
+            self.charge(name.len())?;
+            if thirty && !OAS30.contains(&name) && !name.starts_with("x-") {
+                continue;
+            }
+            match name {
+                "$ref" | "$dynamicRef" => {
+                    if let Some(reference) = &written
+                        && !members.iter().any(|(k, _)| k == "$ref")
+                    {
+                        members.push(("$ref".into(), J::Str(reference.clone())));
+                    }
+                }
+                _ if DROPPED.contains(&name) => {}
+                "dependencies" => emit.lossy = true,
+                "nullable" if thirty => {}
+                "type" => match type_value(&member, nullable) {
+                    Some(written) => members.push((name.into(), written)),
+                    None => emit.lossy = true,
+                },
+                "exclusiveMinimum" | "exclusiveMaximum" if thirty => {
+                    let bound = if name == "exclusiveMinimum" {
+                        "minimum"
+                    } else {
+                        "maximum"
+                    };
+                    match (member.as_bool(), value.get(bound)) {
+                        (Some(true), Some(limit)) if limit.kind() == ValueKind::Number => {
+                            members.push((name.into(), J::copy(&limit)));
+                        }
+                        (Some(_), _) => {}
+                        (None, _) => emit.lossy = true,
+                    }
+                }
+                "minimum" | "maximum"
+                    if thirty
+                        && value
+                            .get(if name == "minimum" {
+                                "exclusiveMinimum"
+                            } else {
+                                "exclusiveMaximum"
+                            })
+                            .and_then(|v| v.as_bool())
+                            == Some(true) => {}
+                "required" => match required(&member, &removed) {
+                    // A list the side's removals empty is left out.
+                    Some(J::Arr(names)) if names.is_empty() && !removed.is_empty() => {}
+                    Some(written) => members.push((name.into(), written)),
+                    None => emit.lossy = true,
+                },
+                _ if SCHEMA_KEYWORDS.contains(&name) => {
+                    if matches!(member.kind(), ValueKind::Object | ValueKind::Boolean) {
+                        let written = self.emit(&member, resource, side, emit, depth + 1)?;
+                        members.push((name.into(), written));
+                    } else {
+                        emit.lossy = true;
+                    }
+                }
+                _ if SCHEMA_MAPS.contains(&name) => {
+                    let Some(entries) = member.members() else {
+                        emit.lossy = true;
+                        continue;
+                    };
+                    let mut written = Vec::new();
+                    for (property, sub) in entries {
+                        if name == "properties" && removed.iter().any(|r| r == property) {
+                            continue;
+                        }
+                        self.charge(property.len())?;
+                        if matches!(sub.kind(), ValueKind::Object | ValueKind::Boolean) {
+                            let sub = self.emit(&sub, resource, side, emit, depth + 1)?;
+                            written.push((property.to_owned(), sub));
+                        } else {
+                            emit.lossy = true;
+                        }
+                    }
+                    members.push((name.into(), J::Obj(written)));
+                }
+                _ if SCHEMA_ARRAYS.contains(&name) => {
+                    let items: Vec<_> = member.elements().into_iter().flatten().collect();
+                    if items.is_empty()
+                        || items
+                            .iter()
+                            .any(|i| !matches!(i.kind(), ValueKind::Object | ValueKind::Boolean))
+                    {
+                        emit.lossy = true;
+                        continue;
+                    }
+                    let mut written = Vec::with_capacity(items.len());
+                    for item in items {
+                        written.push(self.emit(&item, resource, side, emit, depth + 1)?);
+                    }
+                    members.push((name.into(), J::Arr(written)));
+                }
+                _ => {
+                    if admitted(name, &member) {
+                        self.charge(member.raw().len())?;
+                        members.push((name.into(), J::copy(&member)));
+                    } else {
+                        emit.lossy = true;
+                    }
+                }
+            }
+        }
+        Ok(J::Obj(members))
+    }
+
+    /// The single value a parameter's schema admits, through the references it starts with:
+    /// its `const` (3.1), or the one item of its `enum`.
+    fn single_value(&self, description: &SchemaDescription) -> Result<Option<J>, Error> {
+        let Some(mut handle) = self.handle(&description.value) else {
+            return Ok(None);
+        };
+        for _ in 0..32 {
+            let value = handle.authored();
+            if value.kind() != ValueKind::Object {
+                return Ok(None);
+            }
+            let reference = value.get("$ref").is_some();
+            if !(self.kind == Kind::OpenApi30 && reference) {
+                if self.kind == Kind::OpenApi31
+                    && let Some(constant) = value.get("const")
+                {
+                    return Ok(Some(J::copy(&constant)));
+                }
+                if let Some(items) = value
+                    .get("enum")
+                    .and_then(|e| e.elements().map(|i| i.collect::<Vec<_>>()))
+                    && let [only] = items.as_slice()
+                {
+                    return Ok(Some(J::copy(only)));
+                }
+            }
+            if !reference {
+                return Ok(None);
+            }
+            match self.target(&handle)? {
+                Some(target) => handle = target,
+                None => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    /// What a pull offers for `unit`, or why this implementation cannot offer it.
+    pub fn project(
+        &mut self,
+        unit: &Unit,
+        profile: &Profile,
+    ) -> Result<Result<Projection, &'static str>, Error> {
+        let d = match unit.operation.describe_with_cancellation(self.cancellation) {
+            Ok(d) => d,
+            Err(diagnostic) => {
+                return match analysis::stopped(&diagnostic, "description-limit") {
+                    Some(error) => Err(error),
+                    None => Ok(Err("operation-description-unavailable")),
+                };
+            }
+        };
+        let mut losses = BTreeSet::new();
+        if unit
+            .operation
+            .value()
+            .get("callbacks")
+            .is_some_and(|v| v.members().is_none_or(|mut m| m.next().is_some()))
+        {
+            losses.insert(CALLBACKS_LOSS);
+        }
+        let (method, path) = (
+            unit.binding
+                .get("method")
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+            unit.binding
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+        );
+        // The request body's media, and the schema of the body member.
+        let mut input_emit = Emit::default();
+        let mut body = None;
+        let mut media = None;
+        if let (Some(declared), Some(requested)) = (&d.request_body, &profile.body) {
+            let Some((written, index, row)) = requested.choose() else {
+                return Ok(Err("request-media-unchosen"));
+            };
+            media = written;
+            let schema = declared.media.get(index).and_then(|m| m.schema.as_ref());
+            let member = match (row, schema) {
+                (Row::Json, Some(schema)) => {
+                    self.root(&schema.value, Side::Request, &mut input_emit)?
+                }
+                (Row::Json, None) => J::any(),
+                (Row::Form, Some(schema)) => {
+                    self.root(&schema.value, Side::Request, &mut input_emit)?
+                }
+                (Row::Form, None) => J::obj(vec![("type", J::str("object"))]),
+                (Row::Text, _) => J::string(false),
+                _ => J::string(true),
+            };
+            body = Some((member, declared.required));
+        }
+        let (members, slots) =
+            self.parameters(&d, profile, body.is_some(), &mut input_emit, &mut losses)?;
+        // The input schema: the members, then `body`.
+        let mut properties = Vec::new();
+        let mut required = Vec::new();
+        for (name, schema, needed) in members {
+            if needed {
+                required.push(J::Str(name.clone()));
+            }
+            properties.push((name, schema));
+        }
+        if let Some((schema, needed)) = &body {
+            if *needed {
+                required.push(J::str("body"));
+            }
+            properties.push(("body".into(), schema.clone()));
+        }
+        let mut input = vec![
+            ("type", J::str("object")),
+            ("properties", J::Obj(properties)),
+        ];
+        if !required.is_empty() {
+            input.push(("required", J::Arr(required)));
+        }
+        input.push(("additionalProperties", J::Bool(false)));
+        let input = J::obj(input);
+        // The member map, location by location in the native request's order.
+        let mut map = Vec::new();
+        for location in ["path", "query", "header", "cookie"] {
+            let entries: Vec<_> = slots
+                .iter()
+                .filter(|s| s.location == location)
+                .map(|s| (s.name.clone(), s.value.clone()))
+                .collect();
+            if !entries.is_empty() {
+                map.push((location, J::Obj(entries)));
+            }
+        }
+        if body.is_some() {
+            map.push(("body", J::str("body")));
+        }
+        let map = J::obj(map);
+        let mut data = vec![("path", J::str(path)), ("method", J::str(method))];
+        if let Some(media) = &media {
+            data.push(("media", J::str(media)));
+        }
+        data.push(("input", map.clone()));
+        let data = J::obj(data);
+        let mut output_emit = Emit::default();
+        let output = if method == "head" {
+            None
+        } else {
+            self.output(&d, &mut output_emit, &mut losses)?
+        };
+        // Losses of the relocated schemas each side reaches count for that side.
+        let reach_lossy = |refs: &BTreeSet<String>, relocated: &BTreeMap<String, Relocated>| {
+            closure(refs.iter().cloned(), relocated)
+                .iter()
+                .any(|k| relocated.get(k).is_some_and(|r| r.lossy))
+        };
+        let input_lossy = input_emit.lossy || reach_lossy(&input_emit.refs, &self.relocated);
+        let output_lossy = output_emit.lossy || reach_lossy(&output_emit.refs, &self.relocated);
+        if input_lossy || output_lossy {
+            losses.insert(SCHEMA_LOSS);
+        }
+        let input = input.text();
+        let output = output.map(|o| o.text());
+        self.charge(
+            input
+                .len()
+                .saturating_add(output.as_ref().map_or(0, String::len)),
+        )?;
+        Ok(Ok(Projection {
+            input,
+            output,
+            data,
+            map,
+            slots,
+            input_refs: input_emit.refs,
+            output_refs: output_emit.refs,
+            input_lossy,
+            output_lossy,
+            losses: losses.into_iter().collect(),
+        }))
+    }
+
+    /// The input members and member map slots of a target's effective parameters.
+    #[allow(clippy::type_complexity)]
+    fn parameters(
+        &mut self,
+        d: &EffectiveOperationDescription,
+        profile: &Profile,
+        body: bool,
+        emit: &mut Emit,
+        losses: &mut BTreeSet<&'static str>,
+    ) -> Result<(Vec<(String, J, bool)>, Vec<Slot>), Error> {
+        struct Parameter {
+            location: &'static str,
+            name: String,
+            required: bool,
+            /// The member schema, or the constant that fills the slot.
+            schema: Result<J, J>,
+        }
+        let mut parameters = Vec::new();
+        for param in &d.parameters {
+            let location = match param.location() {
+                ParameterLocation::Path => "path",
+                ParameterLocation::Query => "query",
+                ParameterLocation::Header => "header",
+                ParameterLocation::Cookie => "cookie",
+            };
+            let compared = if location == "header" {
+                param.name().to_ascii_lowercase()
+            } else {
+                param.name().to_owned()
+            };
+            if profile.unsendable.contains(&(location, compared)) {
+                losses.insert(PARAMETER_LOSS);
+                continue;
+            }
+            let description = param.schema_description();
+            let constant = match (&description, param.required()) {
+                (Some(description), true) => self.single_value(description)?,
+                _ => None,
+            };
+            let schema = match constant {
+                Some(constant) => Err(constant),
+                None => {
+                    let mut schema = match &description {
+                        Some(description) => self.root(&description.value, Side::Request, emit)?,
+                        None => {
+                            emit.lossy = true;
+                            J::any()
+                        }
+                    };
+                    annotate(&mut schema, &param.resolved().target);
+                    Ok(schema)
+                }
+            };
+            parameters.push(Parameter {
+                location,
+                name: param.name().to_owned(),
+                required: param.required(),
+                schema,
+            });
+        }
+        // Member names: every plain name first, in the native request's location order,
+        // the body keeping `body`; a name already taken is qualified by location.
+        let order = |location: &str| {
+            ["path", "query", "header", "cookie"]
+                .iter()
+                .position(|l| *l == location)
+                .unwrap_or(4)
+        };
+        let mut sorted: Vec<usize> = (0..parameters.len()).collect();
+        sorted.sort_by_key(|&i| order(parameters[i].location));
+        let mut taken = BTreeSet::new();
+        if body {
+            taken.insert("body".to_owned());
+        }
+        let mut names: BTreeMap<usize, String> = BTreeMap::new();
+        let mut qualify = Vec::new();
+        for &i in &sorted {
+            let p = &parameters[i];
+            if p.schema.is_err() {
+                continue;
+            }
+            if taken.insert(p.name.clone()) {
+                names.insert(i, p.name.clone());
+            } else {
+                qualify.push(i);
+            }
+        }
+        for i in qualify {
+            let p = &parameters[i];
+            let base = format!("{}_{}", p.location, p.name);
+            let mut candidate = base.clone();
+            let mut n = 2usize;
+            while !taken.insert(candidate.clone()) {
+                candidate = format!("{base}_{n}");
+                n += 1;
+            }
+            names.insert(i, candidate);
+        }
+        let mut members = Vec::new();
+        let mut slots = Vec::new();
+        for (i, p) in parameters.into_iter().enumerate() {
+            let value = match p.schema {
+                Ok(schema) => {
+                    let member = names.remove(&i).unwrap_or_default();
+                    members.push((member.clone(), schema, p.required));
+                    J::Str(member)
+                }
+                Err(constant) => J::obj(vec![("const", constant)]),
+            };
+            slots.push(Slot {
+                location: p.location,
+                name: p.name,
+                required: p.required,
+                value,
+            });
+        }
+        Ok((members, slots))
+    }
+
+    /// The output schema from the documented success responses.
+    fn output(
+        &mut self,
+        d: &EffectiveOperationDescription,
+        emit: &mut Emit,
+        losses: &mut BTreeSet<&'static str>,
+    ) -> Result<Option<J>, Error> {
+        let mut exact: Vec<_> = d
+            .responses
+            .iter()
+            .filter(|r| {
+                r.status.len() == 3
+                    && r.status.starts_with('2')
+                    && r.status.bytes().all(|b| b.is_ascii_digit())
+            })
+            .collect();
+        exact.sort_by(|a, b| a.status.cmp(&b.status));
+        let range: Vec<_> = d.responses.iter().filter(|r| r.status == "2XX").collect();
+        let chosen: Vec<_> = if exact.is_empty() && range.is_empty() {
+            d.responses
+                .iter()
+                .filter(|r| r.status == "default")
+                .collect()
+        } else {
+            exact.into_iter().chain(range).collect()
+        };
+        let mut schemas: Vec<J> = Vec::new();
+        for response in chosen {
+            if response
+                .declaration
+                .target
+                .get("headers")
+                .is_some_and(|h| h.members().is_none_or(|mut m| m.next().is_some()))
+            {
+                losses.insert(HEADERS_LOSS);
+            }
+            // A 204 or 205 carries no content that is read.
+            if matches!(response.status.as_str(), "204" | "205") {
+                continue;
+            }
+            for media in &response.media {
+                let schema = self.response_media(media, emit, losses)?;
+                if !schemas.contains(&schema) {
+                    schemas.push(schema);
+                }
+            }
+        }
+        Ok(match schemas.len() {
+            0 => None,
+            1 => schemas.pop(),
+            _ if schemas.contains(&J::any()) => Some(J::any()),
+            _ => Some(J::obj(vec![("anyOf", J::Arr(schemas))])),
+        })
+    }
+    /// What content under one declared response media key becomes, by the content table.
+    fn response_media(
+        &mut self,
+        media: &MediaDescription,
+        emit: &mut Emit,
+        losses: &mut BTreeSet<&'static str>,
+    ) -> Result<J, Error> {
+        let Some(parsed) = Media::parse(&media.media_type) else {
+            return Ok(J::any());
+        };
+        let row = if parsed.concrete() {
+            Some(parsed.row())
+        } else if parsed.kind() == "text" || parsed.parameter("charset").is_some() {
+            Some(Row::Text)
+        } else if matches!(parsed.kind(), "*" | "application") {
+            None
+        } else {
+            Some(Row::Other)
+        };
+        Ok(match row {
+            Some(Row::Json) => match &media.schema {
+                Some(schema) => self.root(&schema.value, Side::Response, emit)?,
+                None => J::any(),
+            },
+            None => {
+                if media.schema.is_some() {
+                    losses.insert(MEDIA_LOSS);
+                }
+                J::any()
+            }
+            Some(row) => {
+                if let Some(schema) = &media.schema
+                    && schema
+                        .value
+                        .get("type")
+                        .and_then(|t| t.as_str().map(str::to_owned))
+                        .as_deref()
+                        != Some("string")
+                {
+                    losses.insert(MEDIA_LOSS);
+                }
+                J::string(row != Row::Text)
+            }
+        })
+    }
+}
+
+/// Every key a set of keys reaches through the relocated schemas, the keys included.
+pub(crate) fn closure(
+    keys: impl IntoIterator<Item = String>,
+    relocated: &BTreeMap<String, Relocated>,
+) -> BTreeSet<String> {
+    let mut reached = BTreeSet::new();
+    let mut work: Vec<String> = keys.into_iter().collect();
+    while let Some(key) = work.pop() {
+        if reached.insert(key.clone())
+            && let Some(schema) = relocated.get(&key)
+        {
+            work.extend(schema.refs.iter().cloned());
+        }
+    }
+    reached
+}
+
+/// A parameter's description and deprecation, as annotations on its member's schema.
+fn annotate(schema: &mut J, parameter: &Value) {
+    let description = parameter
+        .get("description")
+        .and_then(|d| d.as_str().filter(|d| !d.is_empty()).map(str::to_owned));
+    let deprecated = parameter.get("deprecated").and_then(|d| d.as_bool()) == Some(true);
+    if description.is_none() && !deprecated {
+        return;
+    }
+    if let J::Bool(value) = schema {
+        *schema = if *value {
+            J::any()
+        } else {
+            J::obj(vec![("not", J::any())])
+        };
+    }
+    if let J::Obj(members) = schema {
+        if let Some(description) = description {
+            members.retain(|(k, _)| k != "description");
+            members.push(("description".into(), J::Str(description)));
+        }
+        if deprecated {
+            members.retain(|(k, _)| k != "deprecated");
+            members.push(("deprecated".into(), J::Bool(true)));
+        }
+    }
+}
+
+/// A `type` keyword as JSON Schema 2020-12 admits it, `"null"` added for OpenAPI 3.0's
+/// `nullable`. `None` when its value is not one.
+fn type_value(member: &Value, nullable: bool) -> Option<J> {
+    let mut types: Vec<String> = match member.kind() {
+        ValueKind::String => vec![member.as_str()?.to_owned()],
+        ValueKind::Array => {
+            let mut types = Vec::new();
+            for item in member.elements()? {
+                let item = item.as_str()?.to_owned();
+                if !types.contains(&item) {
+                    types.push(item);
+                }
+            }
+            types
+        }
+        _ => return None,
+    };
+    if types.is_empty() || types.iter().any(|t| !SIMPLE_TYPES.contains(&t.as_str())) {
+        return None;
+    }
+    if nullable && !types.iter().any(|t| t == "null") {
+        types.push("null".into());
+    }
+    Some(match types.as_slice() {
+        [only] => J::Str(only.clone()),
+        _ => J::Arr(types.into_iter().map(J::Str).collect()),
+    })
+}
+/// A `required` list without the removed properties and repeats. `None` when it is not a
+/// list of strings.
+fn required(member: &Value, removed: &[String]) -> Option<J> {
+    let mut names = Vec::new();
+    for item in member.elements()? {
+        let name = item.as_str()?.to_owned();
+        if !removed.contains(&name) && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    Some(J::Arr(names.into_iter().map(J::Str).collect()))
+}
+/// Whether a keyword copied as written has a value JSON Schema 2020-12's meta-schemas
+/// admit. Keywords they do not define admit any value.
+fn admitted(name: &str, value: &Value) -> bool {
+    let number = || value.kind() == ValueKind::Number;
+    let non_negative_integer = || {
+        value
+            .number()
+            .and_then(|n| n.token().parse::<f64>().ok())
+            .is_some_and(|n| n >= 0.0 && n.fract() == 0.0 && n.is_finite())
+    };
+    let string = || value.kind() == ValueKind::String;
+    let boolean = || value.kind() == ValueKind::Boolean;
+    match name {
+        "enum" | "examples" => value.kind() == ValueKind::Array,
+        "multipleOf" => value
+            .number()
+            .and_then(|n| n.token().parse::<f64>().ok())
+            .is_some_and(|n| n > 0.0 && n.is_finite()),
+        "maximum" | "exclusiveMaximum" | "minimum" | "exclusiveMinimum" => number(),
+        "maxLength" | "minLength" | "maxItems" | "minItems" | "maxContains" | "minContains"
+        | "maxProperties" | "minProperties" => non_negative_integer(),
+        "pattern" | "format" | "contentEncoding" | "contentMediaType" | "title" | "description"
+        | "$comment" => string(),
+        "uniqueItems" | "deprecated" | "readOnly" | "writeOnly" => boolean(),
+        "dependentRequired" => value.members().is_some_and(|mut m| {
+            m.all(|(_, list)| {
+                list.elements().is_some_and(|items| {
+                    let mut seen = BTreeSet::new();
+                    let mut ok = true;
+                    for item in items {
+                        ok &= item.as_str().is_some_and(|s| seen.insert(s.to_owned()));
+                    }
+                    ok
+                })
+            })
+        }),
+        _ => true,
+    }
+}
+/// A relocated name made to fit the core key grammar.
+fn base_name(name: &str) -> String {
+    if name.is_empty() {
+        "Schema".into()
+    } else {
+        crate::naming::sanitized(name)
+    }
+}
+/// A JSON Pointer reference token for `name`.
+fn escape(name: &str) -> String {
+    name.replace('~', "~0").replace('/', "~1")
+}
+fn unescape(token: &str) -> String {
+    token.replace("~1", "/").replace("~0", "~")
+}

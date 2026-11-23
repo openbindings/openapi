@@ -1,24 +1,28 @@
 //! Source pull: what one source of either kind offers, as additions and a report against
 //! the original document.
 //!
-//! Each operation this implementation can represent is offered as an operation and a
-//! binding whose key is the operation's generated key (see [`crate::naming`]). The
-//! offered operation carries the Operation Object's documentation and the native request
-//! as its input schema; no output schema is projected. Existing bindings of the source
-//! are matched to targets by their `{path, method}` data, never by position.
+//! Each target this implementation can represent is offered as a natural operation (see
+//! [`crate::projection`]), a binding under `<operationKey>.<sourceKey>` whose member map
+//! runs it with no evaluator, and the schemas they refer to. Existing bindings of the source
+//! are matched to targets by their `{path, method}` data, never by position, and judged side
+//! by side: a side pull would write is current or stale; a side an author shaped is left as
+//! written, and pull proposes for it only what the wire now requires.
 use crate::{
     Error, ErrorKind, OpenApi, analysis,
     binding::{BindingData, Unacted},
     check,
+    projection::{self, J, Projection, Projector, Relocated},
 };
-use openbindings::{ConformantDocument, JsonValue, WorkControl};
+use openbindings::{ConformantDocument, JsonKind, JsonLimits, JsonRef, JsonValue, WorkControl};
 use openbindings_schema_comparison::{
-    ComparisonContext, ComparisonLimits, SchemaInput, identical_with_control,
+    ComparisonContext, ComparisonLimits, ReferenceContext, SchemaInput,
+    identical_with_references_and_control,
 };
 use openbindings_source_pull::{
     CancellationToken, PullFailure, PullRequest, PullResult, SourcePuller,
 };
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     future::{Ready, ready},
 };
@@ -30,8 +34,13 @@ const COMPARISON: &str =
     "The operation's schemas could not be compared with what the source offers.";
 const CONFLICT: &str =
     "The document already identifies an operation by this key, with other schemas.";
-const LOSSY: &str = "The input schema describes the native request; source value constraints and response schemas are not fully projected";
+const SCHEMA_CONFLICT: &str =
+    "The operation needs a schema the document already holds under this key with another shape.";
+const SCHEMA_STALE: &str = "The source now describes this schema differently.";
+const STALE: &str = "The binding or its operation differs from what the source now describes.";
 const INVENTORY: &str = "The supplied resources and implemented interaction profile do not establish every source unit; no empty/full inventory claim is made";
+const WEBHOOK: &str =
+    "A webhook describes requests the API makes, which are not targets of the kind.";
 
 impl<T> SourcePuller for OpenApi<T> {
     type Error = Error;
@@ -65,18 +74,39 @@ impl<T> OpenApi<T> {
             .source(request.source())
             .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "missing-source"))?;
         let prepared = self.prepare(source.kind(), source.data().as_ref(), control)?;
+        let (cancellation, relay) = crate::relay(control);
+        let mut projector = Projector::new(
+            &prepared,
+            control,
+            &cancellation,
+            self.options.result_bytes,
+            self.options.limits.depth,
+        );
+        let mut projections = Vec::with_capacity(prepared.units.len());
+        for unit in &prepared.units {
+            check(control)?;
+            projections.push(match &unit.profile {
+                Ok(profile) => Some(projector.project(unit, profile)?),
+                Err(_) => None,
+            });
+        }
+        let relocated = std::mem::take(&mut projector.relocated);
+        drop(projector);
+        drop(relay);
         let mut pull = Pull::new(
             interface,
             request.source(),
             &prepared,
             control,
             self.options.result_bytes,
-        );
+            projections,
+            relocated,
+        )?;
         let bound = pull.account_existing()?;
-        for (index, unit) in prepared.units.iter().enumerate() {
+        for index in 0..prepared.units.len() {
             check(control)?;
             if !bound.contains(&index) {
-                pull.offer(unit)?;
+                pull.offer(index)?;
             }
         }
         #[cfg(test)]
@@ -86,17 +116,34 @@ impl<T> OpenApi<T> {
     }
 }
 
-/// How an offered schema slot compares with an existing one.
+/// How an offered schema compares with an existing one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Slot {
+enum Verdict {
     Same,
     Different,
     /// The comparison could not finish, as on a reference cycle or an unresolved reference.
     Unassessed,
 }
 
+/// A proposal's effect on a caller of the operation, least severe first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Change {
+    NonBreaking,
+    Dangerous,
+    Breaking,
+}
+impl Change {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NonBreaking => "non-breaking",
+            Self::Dangerous => "dangerous",
+            Self::Breaking => "breaking",
+        }
+    }
+}
+
 /// What one existing binding of the pulled source binds.
-enum Bound<'p> {
+enum Bound {
     /// Its data is not this kind's target form.
     Unrecognized,
     /// A target form naming no operation the source enumerates.
@@ -105,21 +152,36 @@ enum Bound<'p> {
     Invalid(usize),
     /// A target with a JSONata expression, which this implementation does not evaluate.
     Adapted(usize),
-    /// A target whose input passes through a member map, which a pull does not compare.
-    Mapped(usize),
-    /// The target form for this operation, with the native request as its input.
-    Target(usize, &'p analysis::Unit),
+    /// Data this implementation can act on, for this target.
+    Target(usize),
 }
-impl Bound<'_> {
+impl Bound {
     /// The enumerated target the binding binds, if any.
     fn target(&self) -> Option<usize> {
         match self {
             Self::Unrecognized | Self::Absent => None,
-            Self::Invalid(index)
-            | Self::Adapted(index)
-            | Self::Mapped(index)
-            | Self::Target(index, _) => Some(*index),
+            Self::Invalid(index) | Self::Adapted(index) | Self::Target(index) => Some(*index),
         }
+    }
+}
+
+/// What a pull proposes for one existing binding, side by side.
+#[derive(Default)]
+struct Proposal {
+    data: Option<J>,
+    input: Option<String>,
+    output: Option<String>,
+    remove_output: bool,
+    change: Option<Change>,
+    /// Why a side could not be judged, when one could not.
+    unassessed: Option<(&'static str, &'static str)>,
+}
+impl Proposal {
+    fn change(&mut self, change: Change) {
+        self.change = Some(self.change.map_or(change, |c| c.max(change)));
+    }
+    fn unassessed(&mut self, reason: &'static str, message: &'static str) {
+        self.unassessed.get_or_insert((reason, message));
     }
 }
 
@@ -128,8 +190,15 @@ struct Pull<'a> {
     source: &'a str,
     prepared: &'a analysis::Prepared,
     control: &'a dyn WorkControl,
+    /// Each target's projection, by its position; `None` for an unsupported target.
+    projections: Vec<Option<Result<Projection, &'static str>>>,
+    relocated: BTreeMap<String, Relocated>,
     /// The original document, against which its schemas' references resolve.
     original: ComparisonContext,
+    /// Every offered input, output and relocated schema, in one document their references
+    /// resolve in.
+    offered: JsonValue,
+    offered_context: ComparisonContext,
     operations: BTreeMap<String, Json>,
     bindings: BTreeMap<String, Json>,
     added: Vec<Json>,
@@ -140,9 +209,16 @@ struct Pull<'a> {
     /// entry copies is checked against what remains before it is copied, so bindings that
     /// each copy one proposal cannot build more than the budget.
     report: usize,
-    /// How an existing operation's input compares with a target's native request, by the
-    /// operation's key and the target, so bindings sharing both are compared once.
-    judged: BTreeMap<(String, usize), Slot>,
+    /// How an existing operation's slot compares with a target's offer, by the operation's
+    /// key, the target and the slot, so bindings sharing all three are compared once.
+    judged: RefCell<BTreeMap<(String, usize, bool), Verdict>>,
+    /// How each existing `schemas` entry compares with the schema relocated under its key.
+    schema_verdicts: RefCell<BTreeMap<String, Verdict>>,
+    /// The relocated keys a report entry relies on: each is added, or listed in `existing`
+    /// when the document already has an entry under it.
+    reached: BTreeSet<String>,
+    /// The relocated keys an addition or a proposal needs in the pulled document.
+    needed: BTreeSet<String>,
     /// Schema comparisons made.
     #[cfg(test)]
     compared: std::cell::Cell<usize>,
@@ -154,23 +230,65 @@ impl<'a> Pull<'a> {
         prepared: &'a analysis::Prepared,
         control: &'a dyn WorkControl,
         report: usize,
-    ) -> Self {
-        Self {
+        projections: Vec<Option<Result<Projection, &'static str>>>,
+        relocated: BTreeMap<String, Relocated>,
+    ) -> Result<Self, Error> {
+        // One document holding every offer, so the comparisons select its nodes and their
+        // references to `#/schemas/<key>` resolve to the relocated schemas.
+        let mut text = String::from(r#"{"openbindings":"0.2.0","operations":{"#);
+        let mut first = true;
+        for (index, projection) in projections.iter().enumerate() {
+            let Some(Ok(projection)) = projection else {
+                continue;
+            };
+            if !first {
+                text.push(',');
+            }
+            first = false;
+            text.push_str(&format!(r#""u{index}":{{"input":{}"#, projection.input));
+            if let Some(output) = &projection.output {
+                text.push_str(&format!(r#","output":{output}"#));
+            }
+            text.push('}');
+        }
+        text.push_str(r#"},"schemas":{"#);
+        for (index, (key, schema)) in relocated.iter().enumerate() {
+            if index > 0 {
+                text.push(',');
+            }
+            text.push_str(&format!("{}:{}", self::text(key)?.0, schema.schema));
+        }
+        text.push_str("}}");
+        let unbounded = JsonLimits {
+            max_bytes: usize::MAX,
+            max_depth: usize::MAX,
+            max_nodes: u32::MAX as usize,
+        };
+        let offered = JsonValue::parse_with_limits(text.as_bytes(), unbounded)
+            .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))?;
+        Ok(Self {
             interface,
             source,
             prepared,
             control,
+            projections,
+            relocated,
             original: ComparisonContext::new(interface.document().value().clone()),
+            offered_context: ComparisonContext::new(offered.clone()),
+            offered,
             operations: BTreeMap::new(),
             bindings: BTreeMap::new(),
             added: Vec::new(),
             existing: Vec::new(),
             omitted: Vec::new(),
             report,
-            judged: BTreeMap::new(),
+            judged: RefCell::default(),
+            schema_verdicts: RefCell::default(),
+            reached: BTreeSet::new(),
+            needed: BTreeSet::new(),
             #[cfg(test)]
             compared: Default::default(),
-        }
+        })
     }
 
     /// Whether `bytes` more fit the report's budget, checked before they are copied.
@@ -185,6 +303,111 @@ impl<'a> Pull<'a> {
         self.room(entry.0.len())?;
         self.report -= entry.0.len();
         Ok(())
+    }
+
+    /// The offered schema at a pointer of the offered document.
+    fn offer_at(&self, pointer: &str) -> Option<SchemaInput> {
+        self.offered
+            .at(pointer)
+            .map(|node| self.offered_context.schema(node.to_owned()))
+    }
+    fn offered_slot(&self, index: usize, output: bool) -> Option<SchemaInput> {
+        let slot = if output { "output" } else { "input" };
+        self.offer_at(&format!("/operations/u{index}/{slot}"))
+    }
+    fn existing_slot(
+        &self,
+        operation: &openbindings::Operation,
+        output: bool,
+    ) -> Option<SchemaInput> {
+        let schema = if output {
+            operation.output()
+        } else {
+            operation.input()
+        };
+        schema.map(|s| self.original.schema(s.json()))
+    }
+
+    /// How an offered slot compares with an existing one under the comparison profile and
+    /// the source puller's reference rule: a reference to a relocated key spelled the same
+    /// at the same place on both sides is a leaf, since every such key is added or listed
+    /// in `existing`; every other reference is followed.
+    fn compare(&self, offered: Option<&SchemaInput>, existing: Option<&SchemaInput>) -> Verdict {
+        #[cfg(test)]
+        self.compared.set(self.compared.get() + 1);
+        let relocated = &self.relocated;
+        let accounted = |reference: ReferenceContext<'_>| {
+            reference.base().is_none()
+                && reference
+                    .spelling()
+                    .strip_prefix("#/schemas/")
+                    .is_some_and(|key| relocated.contains_key(key))
+        };
+        let limits = ComparisonLimits::default();
+        match identical_with_references_and_control(
+            offered,
+            existing,
+            &accounted,
+            &limits,
+            self.control,
+        ) {
+            Ok(true) => Verdict::Same,
+            Ok(false) => Verdict::Different,
+            Err(_) => Verdict::Unassessed,
+        }
+    }
+    /// How an existing operation's slot compares with target `index`'s offer, once per
+    /// operation, target and slot.
+    fn judge_slot(
+        &self,
+        operation: &openbindings::Operation,
+        index: usize,
+        output: bool,
+    ) -> Verdict {
+        let pair = (operation.key().to_owned(), index, output);
+        if let Some(verdict) = self.judged.borrow().get(&pair) {
+            return *verdict;
+        }
+        let verdict = self.compare(
+            self.offered_slot(index, output).as_ref(),
+            self.existing_slot(operation, output).as_ref(),
+        );
+        self.judged.borrow_mut().insert(pair, verdict);
+        verdict
+    }
+    /// How the document's own `schemas` entry under `key` compares with the schema
+    /// relocated under it.
+    fn schema_verdict(&self, key: &str) -> Verdict {
+        if let Some(verdict) = self.schema_verdicts.borrow().get(key) {
+            return *verdict;
+        }
+        let existing = self
+            .interface
+            .schema(key)
+            .map(|s| self.original.schema(s.json()));
+        let offered = self.offer_at(&format!("/schemas/{key}"));
+        let verdict = self.compare(offered.as_ref(), existing.as_ref());
+        self.schema_verdicts
+            .borrow_mut()
+            .insert(key.to_owned(), verdict);
+        verdict
+    }
+    fn has_schema(&self, key: &str) -> bool {
+        self.interface.schema(key).is_some()
+    }
+    /// Every relocated key a projection's slots reach.
+    fn reach(&self, index: usize, input: bool, output: bool) -> BTreeSet<String> {
+        let Some(Ok(projection)) = &self.projections[index] else {
+            return BTreeSet::new();
+        };
+        let mut keys = Vec::new();
+        if input {
+            keys.extend(projection.input_refs.iter().cloned());
+        }
+        if output {
+            keys.extend(projection.output_refs.iter().cloned());
+        }
+        projection::closure(keys, &self.relocated)
     }
 
     /// Report every binding of the pulled source, and return the targets they bind.
@@ -217,11 +440,7 @@ impl<'a> Pull<'a> {
                     "adaptation-unimplemented",
                     "The binding carries a JSONata expression, which this implementation does not evaluate.",
                 )?,
-                Bound::Mapped(_) => unassessed(
-                    "input-map-not-assessed",
-                    "The binding maps input members into the request; a pull compares only operations whose input is the native request.",
-                )?,
-                Bound::Target(index, unit) => self.judge(&binding.operation(), index, unit)?,
+                Bound::Target(index) => self.judge(&binding, index)?,
             };
             entry.insert("binding", text(binding.key())?);
             let entry = object(entry)?;
@@ -231,7 +450,7 @@ impl<'a> Pull<'a> {
         Ok(bound)
     }
 
-    fn bound(&self, binding: &openbindings::Binding) -> Bound<'a> {
+    fn bound(&self, binding: &openbindings::Binding) -> Bound {
         let Some(data) = binding.data() else {
             return Bound::Unrecognized;
         };
@@ -244,182 +463,375 @@ impl<'a> Pull<'a> {
         let Some((index, _)) = self.prepared.unit(path, method) else {
             return Bound::Absent;
         };
-        // `media`, `failure` keys and `x-` members leave the input as the native request.
         match BindingData::read(data.view()) {
             Err(Unacted::Invalid) => Bound::Invalid(index),
             Err(Unacted::Expression) => Bound::Adapted(index),
-            Ok(data) if data.input.is_some() => Bound::Mapped(index),
-            Ok(_) => Bound::Target(index, &self.prepared.units[index]),
+            Ok(_) => Bound::Target(index),
         }
     }
 
-    /// Compare an existing operation a target's binding realizes with what the source
-    /// offers for that target, `index`.
+    /// Judge one existing binding of target `index`, side by side.
     fn judge(
         &mut self,
-        operation: &openbindings::Operation,
+        binding: &openbindings::Binding,
         index: usize,
-        unit: &analysis::Unit,
     ) -> Result<BTreeMap<&'static str, Json>, Error> {
-        let profile = match unit.projected() {
+        let unit = &self.prepared.units[index];
+        let profile = match &unit.profile {
             Ok(profile) => profile,
             Err(reason) => return unassessed(reason, PROFILE_UNSUPPORTED),
         };
-        // No output schema is projected, so an author's output cannot be judged.
-        if operation.output().is_some() {
-            return unassessed(
-                "output-not-projected",
-                "The operation declares an output schema; this implementation projects none, so it cannot judge it.",
-            );
-        }
-        let pair = (operation.key().to_owned(), index);
-        let slot = match self.judged.get(&pair) {
-            Some(slot) => *slot,
-            None => {
-                let slot = self.input(operation, &profile.input_schema);
-                self.judged.insert(pair, slot);
-                slot
-            }
+        let projection = match &self.projections[index] {
+            Some(Ok(projection)) => projection,
+            Some(Err(reason)) => return unassessed(reason, PROFILE_UNSUPPORTED),
+            None => return unassessed("profile-unsupported", PROFILE_UNSUPPORTED),
         };
-        match slot {
-            Slot::Same => Ok(BTreeMap::from([("status", text("current")?)])),
-            Slot::Unassessed => unassessed("comparison-unavailable", COMPARISON),
-            // A projection that leaves out source constraints cannot judge an author's
-            // input that differs from it.
-            Slot::Different if profile.input_loss => unassessed(
-                "schema-contract-not-projected",
-                "The operation's input differs from the native request this implementation projects, which does not carry every source constraint.",
-            ),
-            Slot::Different => {
-                self.room(profile.input_schema.text().len())?;
-                let proposal = object(BTreeMap::from([(
-                    "input",
-                    Json::exact(&profile.input_schema),
-                )]))?;
-                Ok(BTreeMap::from([
-                    ("status", text("stale")?),
-                    ("change", text("dangerous")?),
-                    ("proposal", proposal),
-                    (
-                        "message",
-                        text(
-                            "The operation's input differs from the native request the source now describes.",
-                        )?,
-                    ),
-                ]))
+        // `bound` read this data as a target form this implementation acts on.
+        let invalid = || {
+            unassessed(
+                "binding-data-invalid",
+                "The binding's data is not valid under the kind.",
+            )
+        };
+        let Some(raw) = binding.data() else {
+            return invalid();
+        };
+        let Ok(data) = BindingData::read(raw.view()) else {
+            return invalid();
+        };
+        let operation = binding.operation();
+        let mut proposal = Proposal::default();
+        // The input side is pull's when its member map is one pull writes.
+        let generated = data.input.is_some_and(|map| generated_map(map, projection));
+        if generated {
+            let current = same(&meaningful(raw.view())?, &projection.data)?;
+            if !current {
+                proposal.data = Some(with_authored(raw.view(), &projection.data));
+            }
+            match self.judge_slot(&operation, index, false) {
+                Verdict::Same => {}
+                Verdict::Unassessed => proposal.unassessed("comparison-unavailable", COMPARISON),
+                Verdict::Different if current && projection.input_lossy => proposal.unassessed(
+                    "schema-contract-not-projected",
+                    "The operation's input differs from what this implementation projects, which does not carry every source constraint.",
+                ),
+                Verdict::Different => {
+                    let change = self.classify(&operation, index);
+                    proposal.input = Some(projection.input.clone());
+                    proposal.change(change);
+                }
+            }
+            if proposal.data.is_some() && proposal.input.is_none() {
+                proposal.change(Change::Dangerous);
+            }
+            let reached = self.reach(index, true, false);
+            self.reached.extend(reached.iter().cloned());
+            if proposal.input.is_some() {
+                self.needed.extend(reached);
+            }
+        } else {
+            match wire(raw.view(), &data, profile, projection) {
+                Some(fixed) => {
+                    proposal.data = Some(fixed);
+                    proposal.change(Change::Breaking);
+                }
+                None if data.input.is_none() => proposal.unassessed(
+                    "input-not-mapped",
+                    "The binding passes its input value as the native request; this implementation writes a member map, so it does not judge the operation's input.",
+                ),
+                None => proposal.unassessed(
+                    "input-map-not-assessed",
+                    "The binding's member map is not one this implementation writes, so it does not judge the operation's input.",
+                ),
             }
         }
+        // The output side is pull's when the binding adapts no response.
+        let adapted = raw.get("output").is_some() || raw.get("failure").is_some();
+        let offered = projection.output.is_some();
+        let existing = operation.output().is_some();
+        if adapted {
+            if self.judge_slot(&operation, index, true) != Verdict::Same {
+                proposal.unassessed(
+                    "output-adapted",
+                    "The binding adapts responses, so this implementation does not judge the operation's output.",
+                );
+            }
+        } else {
+            match (existing, offered) {
+                (false, false) => {}
+                (false, true) => {
+                    proposal.output = projection.output.clone();
+                    proposal.change(Change::NonBreaking);
+                }
+                (true, false) => {
+                    proposal.remove_output = true;
+                    proposal.change(Change::Breaking);
+                }
+                (true, true) => match self.judge_slot(&operation, index, true) {
+                    Verdict::Same => {}
+                    Verdict::Unassessed => {
+                        proposal.unassessed("comparison-unavailable", COMPARISON);
+                    }
+                    Verdict::Different if projection.output_lossy => proposal.unassessed(
+                        "schema-contract-not-projected",
+                        "The operation's output differs from what this implementation projects, which does not carry every source constraint.",
+                    ),
+                    Verdict::Different => {
+                        proposal.output = projection.output.clone();
+                        proposal.change(Change::Dangerous);
+                    }
+                },
+            }
+            let reached = self.reach(index, false, true);
+            self.reached.extend(reached.iter().cloned());
+            if proposal.output.is_some() {
+                self.needed.extend(reached);
+            }
+        }
+        let Some(change) = proposal.change else {
+            return match proposal.unassessed {
+                Some((reason, message)) => unassessed(reason, message),
+                None => Ok(BTreeMap::from([("status", text("current")?)])),
+            };
+        };
+        let mut fields = BTreeMap::new();
+        if let Some(data) = &proposal.data {
+            let data = data.text();
+            self.room(data.len())?;
+            fields.insert("data", Json(data));
+        }
+        for (name, schema) in [("input", &proposal.input), ("output", &proposal.output)] {
+            if let Some(schema) = schema {
+                self.room(schema.len())?;
+                fields.insert(name, Json(schema.clone()));
+            }
+        }
+        if proposal.remove_output {
+            fields.insert("remove", array(vec![text("output")?])?);
+        }
+        Ok(BTreeMap::from([
+            ("status", text("stale")?),
+            ("change", text(change.label())?),
+            ("proposal", object(fields)?),
+            ("message", text(STALE)?),
+        ]))
     }
 
-    /// How the existing operation's input compares with the offered native request.
-    fn input(&self, operation: &openbindings::Operation, offered: &JsonValue) -> Slot {
-        let offered = SchemaInput::new(offered.clone(), offered.clone());
-        let existing = operation
-            .input()
-            .map(|schema| self.original.schema(schema.json()));
-        self.slot(Some(&offered), existing.as_ref())
-    }
-    /// How an offered slot compares with an existing one under the comparison profile.
-    ///
-    /// The source puller's reference rule keeps a reference unexpanded only when both sides
-    /// spell it at the same place and the report accounts for its target. The offered
-    /// schemas carry no references (the native request projection writes none) and a pull
-    /// offers no `schemas` entries, so no reference is ever kept, every one is followed, and
-    /// the rule is the profile's identical mode. Which targets the report accounts for
-    /// cannot change any result, so none are tracked.
-    fn slot(&self, offered: Option<&SchemaInput>, existing: Option<&SchemaInput>) -> Slot {
-        #[cfg(test)]
-        self.compared.set(self.compared.get() + 1);
-        let limits = ComparisonLimits::default();
-        match identical_with_control(offered, existing, &limits, self.control) {
-            Ok(true) => Slot::Same,
-            Ok(false) => Slot::Different,
-            Err(_) => Slot::Unassessed,
+    /// The change a new input schema makes for callers of the old one: adding optional
+    /// members only is non-breaking; leaving out a member, or requiring a new one, is
+    /// breaking; anything else is dangerous.
+    fn classify(&self, operation: &openbindings::Operation, index: usize) -> Change {
+        let Some(old) = operation.input().map(|s| s.json()) else {
+            return Change::Dangerous;
+        };
+        let Some(new) = self.offered.at(&format!("/operations/u{index}/input")) else {
+            return Change::Dangerous;
+        };
+        let closed = |schema: JsonRef<'_>| {
+            schema.get("type").and_then(|t| t.as_str()) == Some("object")
+                && schema.get("additionalProperties").and_then(|a| a.as_bool()) == Some(false)
+        };
+        if !closed(old.view()) || !closed(new) {
+            return Change::Dangerous;
+        }
+        let names = |schema: JsonRef<'_>, member: &str| -> BTreeSet<String> {
+            match schema.get(member) {
+                Some(value) if value.kind() == JsonKind::Object => value
+                    .members()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|m| m.name.as_str().map(str::to_owned))
+                    .collect(),
+                Some(value) => value
+                    .elements()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| e.as_str().map(str::to_owned))
+                    .collect(),
+                None => BTreeSet::new(),
+            }
+        };
+        let (old_members, new_members) =
+            (names(old.view(), "properties"), names(new, "properties"));
+        let (old_required, new_required) = (names(old.view(), "required"), names(new, "required"));
+        if !old_members.is_subset(&new_members) || !new_required.is_subset(&old_required) {
+            return Change::Breaking;
+        }
+        let same = old_members.iter().all(|member| {
+            let offered =
+                property(new, member).map(|node| self.offered_context.schema(node.to_owned()));
+            let existing =
+                property(old.view(), member).map(|node| self.original.schema(node.to_owned()));
+            self.compare(offered.as_ref(), existing.as_ref()) == Verdict::Same
+        });
+        if same {
+            Change::NonBreaking
+        } else {
+            Change::Dangerous
         }
     }
 
     /// Offer one target no existing binding of the source binds.
-    fn offer(&mut self, unit: &analysis::Unit) -> Result<(), Error> {
-        let (profile, key) = match (unit.projected(), &unit.key) {
-            (Err(reason), key) => {
-                return self.omit(key.as_deref(), reason, PROFILE_UNSUPPORTED, unit);
+    fn offer(&mut self, index: usize) -> Result<(), Error> {
+        let unit = &self.prepared.units[index];
+        let projection = match (&unit.profile, &self.projections[index]) {
+            (Err(reason), _) | (Ok(_), Some(Err(reason))) => {
+                return self.omit(unit.key.as_deref(), reason, PROFILE_UNSUPPORTED, unit);
             }
+            (Ok(_), Some(Ok(projection))) => projection,
             (Ok(_), None) => {
-                return self.omit(None, "operation-key-unresolved", KEY_UNRESOLVED, unit);
+                return self.omit(
+                    unit.key.as_deref(),
+                    "profile-unsupported",
+                    PROFILE_UNSUPPORTED,
+                    unit,
+                );
             }
-            (Ok(profile), Some(key)) => (profile, key.as_str()),
         };
-        if self.interface.binding(key).is_some() {
+        let Some(key) = unit.key.as_deref() else {
+            return self.omit(None, "operation-key-unresolved", KEY_UNRESOLVED, unit);
+        };
+        let binding_key = format!("{key}.{}", self.source);
+        if self.interface.binding(&binding_key).is_some() {
             return self.omit(Some(key), "binding-key-occupied", KEY_OCCUPIED, unit);
         }
+        let data = projection.data.text();
+        let losses = projection.losses.clone();
+        let reached = self.reach(index, true, true);
         let (realized, reused) = match self.interface.resolve_operation(key) {
             None => {
-                let operation = operation(&unit.metadata, profile)?;
+                // An addition never claims the author's shape: every schema it needs that
+                // the document holds must be the one relocated under that key.
+                for schema in reached
+                    .iter()
+                    .filter(|k| self.has_schema(k))
+                    .cloned()
+                    .collect::<Vec<_>>()
+                {
+                    match self.schema_verdict(&schema) {
+                        Verdict::Same => {}
+                        Verdict::Different => {
+                            self.reached.extend(reached.iter().cloned());
+                            return self.schema_conflict(key, &schema);
+                        }
+                        Verdict::Unassessed => {
+                            return self.omit(
+                                Some(key),
+                                "comparison-unavailable",
+                                COMPARISON,
+                                unit,
+                            );
+                        }
+                    }
+                }
+                let operation = self.operation(index)?;
                 self.operations.insert(key.to_owned(), operation);
+                self.needed.extend(reached.iter().cloned());
                 (key.to_owned(), false)
             }
-            Some(existing) => match self.reuse(&existing, &profile.input_schema) {
-                Slot::Same => (existing.key().to_owned(), true),
-                Slot::Different => return self.conflict(key, &existing, &profile.input_schema),
-                Slot::Unassessed => {
+            Some(existing) => match self.reuse(&existing, index) {
+                Verdict::Same => (existing.key().to_owned(), true),
+                Verdict::Different => {
+                    self.reached.extend(reached.iter().cloned());
+                    return self.conflict(key, &existing, index);
+                }
+                Verdict::Unassessed => {
                     return self.omit(Some(key), "comparison-unavailable", COMPARISON, unit);
                 }
             },
         };
+        self.reached.extend(reached);
         let binding = object(BTreeMap::from([
             ("operation", text(&realized)?),
             ("source", text(self.source)?),
-            ("data", Json::exact(&unit.binding)),
+            ("data", Json(data)),
         ]))?;
-        self.bindings.insert(key.to_owned(), binding);
-        let mut entry = BTreeMap::from([("binding", text(key)?), ("operation", text(&realized)?)]);
+        self.bindings.insert(binding_key.clone(), binding);
+        let mut entry = BTreeMap::from([
+            ("binding", text(&binding_key)?),
+            ("operation", text(&realized)?),
+        ]);
         if reused {
             entry.insert("reused", Json::boolean(true));
         }
-        if profile.schema_loss() {
-            let loss = Json::serde(&serde_json_compat::json!({
-                "reasonCode": crate::qualified("schema-contract-not-projected"),
-                "message": LOSSY
-            }));
-            entry.insert("lossy", array(vec![loss])?);
+        if !losses.is_empty() {
+            let losses = losses
+                .iter()
+                .map(|code| {
+                    object(BTreeMap::from([
+                        ("reasonCode", text(&crate::qualified(code))?),
+                        ("message", text(projection::loss_message(code))?),
+                    ]))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            entry.insert("lossy", array(losses)?);
         }
         let entry = object(entry)?;
         self.charge(&entry)?;
         self.added.push(entry);
         Ok(())
     }
-    /// Whether the offered operation, with the native request as input and no output,
-    /// equals the existing one it would realize.
-    fn reuse(&self, existing: &openbindings::Operation, input: &JsonValue) -> Slot {
-        let offered = SchemaInput::new(input.clone(), input.clone());
-        let existing_input = existing.input().map(|s| self.original.schema(s.json()));
-        let existing_output = existing.output().map(|s| self.original.schema(s.json()));
-        match (
-            self.slot(Some(&offered), existing_input.as_ref()),
-            self.slot(None, existing_output.as_ref()),
-        ) {
-            (Slot::Same, Slot::Same) => Slot::Same,
-            (Slot::Unassessed, _) | (_, Slot::Unassessed) => Slot::Unassessed,
-            _ => Slot::Different,
+    /// Whether the offered operation's input and output equal those of the existing one it
+    /// would realize.
+    fn reuse(&self, existing: &openbindings::Operation, index: usize) -> Verdict {
+        let verdicts = [false, true].map(|output| {
+            self.compare(
+                self.offered_slot(index, output).as_ref(),
+                self.existing_slot(existing, output).as_ref(),
+            )
+        });
+        if verdicts.contains(&Verdict::Unassessed) {
+            Verdict::Unassessed
+        } else if verdicts.iter().all(|v| *v == Verdict::Same) {
+            Verdict::Same
+        } else {
+            Verdict::Different
         }
     }
     fn conflict(
         &mut self,
         key: &str,
         existing: &openbindings::Operation,
-        input: &JsonValue,
+        index: usize,
     ) -> Result<(), Error> {
-        self.room(input.text().len())?;
+        let Some(Ok(projection)) = &self.projections[index] else {
+            return Ok(());
+        };
+        let bytes = projection.input.len() + projection.output.as_ref().map_or(0, String::len);
+        self.room(bytes)?;
+        let mut offered = BTreeMap::from([("input", Json(projection.input.clone()))]);
+        if let Some(output) = &projection.output {
+            offered.insert("output", Json(output.clone()));
+        }
         let entry = BTreeMap::from([
             ("status", text("conflict")?),
             ("reasonCode", text(&crate::qualified("operation-conflict"))?),
             ("message", text(CONFLICT)?),
             ("item", text(&format!("operations/{key}"))?),
             ("existing", text(&format!("operations/{}", existing.key()))?),
-            (
-                "offered",
-                object(BTreeMap::from([("input", Json::exact(input))]))?,
-            ),
+            ("offered", object(offered)?),
+        ]);
+        let entry = object(entry)?;
+        self.charge(&entry)?;
+        self.omitted.push(entry);
+        Ok(())
+    }
+    /// A target omitted because a schema it needs is held under the same key with another
+    /// shape.
+    fn schema_conflict(&mut self, key: &str, schema: &str) -> Result<(), Error> {
+        let offered = self
+            .relocated
+            .get(schema)
+            .map(|r| r.schema.clone())
+            .unwrap_or_else(|| "{}".into());
+        self.room(offered.len())?;
+        let entry = BTreeMap::from([
+            ("status", text("conflict")?),
+            ("reasonCode", text(&crate::qualified("schema-conflict"))?),
+            ("message", text(SCHEMA_CONFLICT)?),
+            ("item", text(&format!("operations/{key}"))?),
+            ("existing", text(&format!("schemas/{schema}"))?),
+            ("offered", Json(offered)),
         ]);
         let entry = object(entry)?;
         self.charge(&entry)?;
@@ -454,11 +866,108 @@ impl<'a> Pull<'a> {
         self.omitted.push(entry);
         Ok(())
     }
+    /// The operation a pull adds for target `index`: the Operation Object's documentation,
+    /// the natural input and the output the success responses yield.
+    fn operation(&self, index: usize) -> Result<Json, Error> {
+        let unit = &self.prepared.units[index];
+        let Some(Ok(projection)) = &self.projections[index] else {
+            return Err(Error::new(ErrorKind::Limit, "result-limit"));
+        };
+        let metadata = &unit.metadata;
+        let mut fields = BTreeMap::new();
+        if let Some(description) = &metadata.description {
+            fields.insert("description", text(description)?);
+        }
+        if metadata.deprecated == Some(true) {
+            fields.insert("deprecated", Json::boolean(true));
+        }
+        if let Some(tags) = &metadata.tags {
+            fields.insert(
+                "tags",
+                array(tags.iter().map(|t| text(t)).collect::<Result<_, _>>()?)?,
+            );
+        }
+        fields.insert("input", Json(projection.input.clone()));
+        if let Some(output) = &projection.output {
+            fields.insert("output", Json(output.clone()));
+        }
+        object(fields)
+    }
 
     fn finish(mut self, limit: usize) -> Result<PullResult, Error> {
+        // Each schema the document already holds under a relocated key a report entry
+        // relies on is listed; a stale one proposes what pull would write, which may need
+        // further keys in turn.
+        let mut work: Vec<String> = self.reached.iter().cloned().collect();
+        let mut listed = BTreeSet::new();
+        let mut schemas = Vec::new();
+        while let Some(key) = work.pop() {
+            check(self.control)?;
+            if !self.has_schema(&key) || !listed.insert(key.clone()) {
+                continue;
+            }
+            let entry = match self.schema_verdict(&key) {
+                Verdict::Same => BTreeMap::from([("status", text("current")?)]),
+                Verdict::Unassessed => unassessed("comparison-unavailable", COMPARISON)?,
+                Verdict::Different => {
+                    let relocated = &self.relocated[&key];
+                    let refs = projection::closure(relocated.refs.iter().cloned(), &self.relocated);
+                    self.room(relocated.schema.len())?;
+                    let proposal =
+                        object(BTreeMap::from([("schema", Json(relocated.schema.clone()))]))?;
+                    work.extend(refs.iter().cloned());
+                    self.needed.extend(refs);
+                    BTreeMap::from([
+                        ("status", text("stale")?),
+                        ("change", text(Change::Dangerous.label())?),
+                        ("proposal", proposal),
+                        ("message", text(SCHEMA_STALE)?),
+                    ])
+                }
+            };
+            schemas.push((key, entry));
+        }
+        schemas.sort_by(|a, b| a.0.cmp(&b.0));
+        for (key, mut entry) in schemas {
+            entry.insert("schema", text(&key)?);
+            let entry = object(entry)?;
+            self.charge(&entry)?;
+            self.existing.push(entry);
+        }
+        let mut added_schemas = BTreeMap::new();
+        for key in &self.needed {
+            if !self.has_schema(key)
+                && let Some(relocated) = self.relocated.get(key)
+            {
+                added_schemas.insert(key.clone(), Json(relocated.schema.clone()));
+            }
+        }
+        for name in &self.prepared.webhooks {
+            let entry = object(BTreeMap::from([
+                ("status", text("excluded")?),
+                ("reasonCode", text(&crate::qualified("webhook-excluded"))?),
+                ("message", text(WEBHOOK)?),
+                ("rule", text(WEBHOOK_RULE)?),
+                (
+                    "details",
+                    object(BTreeMap::from([(
+                        "target",
+                        text(&format!(
+                            "/webhooks/{}",
+                            name.replace('~', "~0").replace('/', "~1")
+                        ))?,
+                    )]))?,
+                ),
+            ]))?;
+            self.charge(&entry)?;
+            self.omitted.push(entry);
+        }
         let mut additions = BTreeMap::new();
         if !self.operations.is_empty() {
             additions.insert("operations", map(&self.operations)?);
+        }
+        if !added_schemas.is_empty() {
+            additions.insert("schemas", map(&added_schemas)?);
         }
         if !self.bindings.is_empty() {
             additions.insert("bindings", map(&self.bindings)?);
@@ -467,7 +976,7 @@ impl<'a> Pull<'a> {
         if additions.0.len() > limit {
             return Err(Error::new(ErrorKind::Limit, "pull-result-limit"));
         }
-        let exhaustive = self.prepared.complete();
+        let exhaustive = self.prepared.exhaustive;
         let limitation = if exhaustive {
             None
         } else {
@@ -494,6 +1003,217 @@ impl<'a> Pull<'a> {
             .and_then(|result| PullResult::from_json(result).ok())
             .ok_or_else(|| Error::new(ErrorKind::Limit, "result-limit"))
     }
+}
+
+/// The rule of the kinds that leaves webhooks out of the targets; the 3.0 kind
+/// incorporates it.
+const WEBHOOK_RULE: &str = "OA31-025";
+
+/// A closed object schema's property schema.
+fn property<'v>(schema: JsonRef<'v>, member: &str) -> Option<JsonRef<'v>> {
+    schema.get("properties").and_then(|p| p.get(member))
+}
+
+/// Whether a member map is one pull writes for some state of the target: `body` names
+/// `body`, and each parameter slot is a constant or names the parameter's own name,
+/// qualified by its location (`query_id`, `query_id_2`) or not.
+fn generated_map(map: JsonRef<'_>, projection: &Projection) -> bool {
+    if same_ref(map, &projection.map) {
+        return true;
+    }
+    let Some(members) = map.members() else {
+        return false;
+    };
+    members.into_iter().all(|member| {
+        let Some(location) = member.name.as_str() else {
+            return false;
+        };
+        if location == "body" {
+            return member.value.as_str() == Some("body");
+        }
+        member.value.members().is_some_and(|mut slots| {
+            slots.all(|slot| {
+                let Some(name) = slot.name.as_str() else {
+                    return false;
+                };
+                if slot.value.kind() == JsonKind::Object {
+                    return slot.value.get("const").is_some();
+                }
+                let Some(member) = slot.value.as_str() else {
+                    return false;
+                };
+                let qualified = format!("{location}_{name}");
+                member == name
+                    || member == qualified
+                    || member.strip_prefix(&qualified).is_some_and(|rest| {
+                        rest.strip_prefix('_')
+                            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                    })
+            })
+        })
+    })
+}
+
+/// The binding data the kind reads, without `x-` members and without the response
+/// adaptation an author writes.
+fn meaningful(data: JsonRef<'_>) -> Result<JsonValue, Error> {
+    let mut out = String::from("{");
+    let mut first = true;
+    for member in data.members().into_iter().flatten() {
+        let Some(name) = member.name.as_str() else {
+            continue;
+        };
+        if name.starts_with("x-") || matches!(name, "output" | "failure") {
+            continue;
+        }
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str(&text(name)?.0);
+        out.push(':');
+        out.push_str(member.value.text());
+    }
+    out.push('}');
+    JsonValue::parse(out).map_err(|_| Error::new(ErrorKind::Limit, "result-limit"))
+}
+/// Whether a JSON value equals what pull would write, as JSON values.
+fn same(value: &JsonValue, written: &J) -> Result<bool, Error> {
+    let written = JsonValue::parse(written.text())
+        .map_err(|_| Error::new(ErrorKind::Limit, "result-limit"))?;
+    Ok(value.semantic_eq(&written) == Some(true))
+}
+fn same_ref(value: JsonRef<'_>, written: &J) -> bool {
+    JsonValue::parse(written.text())
+        .ok()
+        .and_then(|written| value.to_owned().semantic_eq(&written))
+        == Some(true)
+}
+/// What pull would write, keeping the binding's response adaptation and `x-` members.
+fn with_authored(data: JsonRef<'_>, written: &J) -> J {
+    let J::Obj(mut members) = written.clone() else {
+        return written.clone();
+    };
+    for member in data.members().into_iter().flatten() {
+        if let Some(name) = member.name.as_str()
+            && (name.starts_with("x-") || matches!(name, "output" | "failure"))
+        {
+            members.push((name.to_owned(), J::Raw(member.value.text().to_owned())));
+        }
+    }
+    J::Obj(members)
+}
+
+/// The binding data an author's input side needs now that the wire requires it, or `None`
+/// when it needs nothing: slots naming parameters the target no longer declares, and a
+/// `body` slot without a request body, are removed; each required parameter without a slot,
+/// and a required body, gets the slot pull would write; `media` is set or removed where
+/// the declarations now need or reject it.
+fn wire(
+    raw: JsonRef<'_>,
+    data: &BindingData<'_>,
+    profile: &analysis::Profile,
+    projection: &Projection,
+) -> Option<J> {
+    let mut changed = false;
+    let mut members: Vec<(String, J)> = Vec::new();
+    let mut map_written = None;
+    if let Some(map) = data.input {
+        let mut locations: Vec<(String, J)> = Vec::new();
+        for member in map.members().into_iter().flatten() {
+            let location = member.name.as_str().unwrap_or_default().to_owned();
+            if location == "body" {
+                if profile.body.is_none() {
+                    changed = true;
+                } else {
+                    locations.push((location, J::Raw(member.value.text().to_owned())));
+                }
+                continue;
+            }
+            let mut slots = Vec::new();
+            for slot in member.value.members().into_iter().flatten() {
+                let name = slot.name.as_str().unwrap_or_default();
+                if profile.declares(&location, name) {
+                    slots.push((name.to_owned(), J::Raw(slot.value.text().to_owned())));
+                } else {
+                    changed = true;
+                }
+            }
+            locations.push((location, J::Obj(slots)));
+        }
+        for slot in projection.slots.iter().filter(|s| s.required) {
+            let present = map.get(slot.location).is_some_and(|slots| {
+                slots.members().into_iter().flatten().any(|s| {
+                    s.name.as_str().is_some_and(|n| {
+                        if slot.location == "header" {
+                            n.eq_ignore_ascii_case(&slot.name)
+                        } else {
+                            n == slot.name
+                        }
+                    })
+                })
+            });
+            if present {
+                continue;
+            }
+            changed = true;
+            match locations.iter_mut().find(|(l, _)| l == slot.location) {
+                Some((_, J::Obj(slots))) => slots.push((slot.name.clone(), slot.value.clone())),
+                _ => locations.push((
+                    slot.location.to_owned(),
+                    J::Obj(vec![(slot.name.clone(), slot.value.clone())]),
+                )),
+            }
+        }
+        if profile.body_required && map.get("body").is_none() {
+            changed = true;
+            locations.push(("body".into(), J::Str("body".into())));
+        }
+        map_written = Some(J::Obj(locations));
+    }
+    // Content may be sent when the target declares a body and the binding can supply one.
+    let content = profile.body.is_some()
+        && data
+            .input
+            .is_none_or(|map| map.get("body").is_some() || profile.body_required);
+    let projected_media = projection.data.get("media").and_then(J::as_str);
+    let media = match (data.media, &profile.body) {
+        (Some(media), Some(body)) if content && !body.matches(media) => {
+            changed = true;
+            projected_media
+        }
+        (None, Some(_)) if content && projected_media.is_some() => {
+            changed = true;
+            projected_media
+        }
+        (media, _) => media,
+    };
+    if !changed {
+        return None;
+    }
+    for member in raw.members().into_iter().flatten() {
+        let Some(name) = member.name.as_str() else {
+            continue;
+        };
+        match name {
+            "media" => {}
+            "input" => {
+                if let Some(map) = &map_written {
+                    members.push(("input".into(), map.clone()));
+                }
+            }
+            "path" | "method" => {
+                members.push((name.to_owned(), J::Raw(member.value.text().to_owned())));
+                if name == "method"
+                    && let Some(media) = media
+                {
+                    members.push(("media".into(), J::Str(media.to_owned())));
+                }
+            }
+            _ => members.push((name.to_owned(), J::Raw(member.value.text().to_owned()))),
+        }
+    }
+    Some(J::Obj(members))
 }
 
 /// Why the report is not exhaustive, naming the resources that would establish more.
@@ -533,35 +1253,12 @@ fn labelled(
 fn limit<E>(_: E) -> Error {
     Error::new(ErrorKind::Limit, "result-limit")
 }
-/// The operation a pull offers for a target: the Operation Object's documentation and
-/// the native request as its input schema. No output schema is projected.
-fn operation(metadata: &analysis::Metadata, profile: &analysis::Profile) -> Result<Json, Error> {
-    let mut fields = BTreeMap::new();
-    if let Some(description) = &metadata.description {
-        fields.insert("description", text(description)?);
-    }
-    if metadata.deprecated == Some(true) {
-        fields.insert("deprecated", Json::boolean(true));
-    }
-    if let Some(tags) = &metadata.tags {
-        fields.insert(
-            "tags",
-            array(tags.iter().map(|t| text(t)).collect::<Result<_, _>>()?)?,
-        );
-    }
-    fields.insert("input", Json::exact(&profile.input_schema));
-    object(fields)
-}
 
 /// The exact JSON text of one part of a pull result. Parts are encoded once and composed
 /// by copying text, so the result is parsed once, when the pull finishes; composing
 /// [`JsonValue`]s would re-parse every nested part at each level.
 struct Json(String);
 impl Json {
-    /// A value's own exact text.
-    fn exact(value: &JsonValue) -> Self {
-        Self(value.text().to_owned())
-    }
     fn boolean(value: bool) -> Self {
         Self(if value { "true" } else { "false" }.to_owned())
     }
@@ -627,7 +1324,7 @@ mod tests {
                 (
                     format!("b{n}"),
                     serde_json_compat::json!({"operation": "op", "source": "api",
-                        "data": {"path": "/items", "method": "get"}}),
+                        "data": {"path": "/items", "method": "get", "input": {"query": {"q": "q"}}}}),
                 )
             })
             .collect();
@@ -656,7 +1353,8 @@ mod tests {
         let existing = report["report"]["existing"].as_array().unwrap();
         assert_eq!(existing.len(), BINDINGS);
         assert!(existing.iter().all(|entry| entry["status"] == "stale"));
-        // Every binding realizes the same operation at the same target: one comparison.
+        // Every binding realizes the same operation at the same target: one comparison of
+        // its input; its output is declared on neither side.
         assert_eq!(provider.comparisons.load(Ordering::Relaxed), 1);
     }
 }

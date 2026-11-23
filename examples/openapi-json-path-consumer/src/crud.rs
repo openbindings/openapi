@@ -38,13 +38,16 @@ pub async fn suite(v30: bool) {
             .is_none_or(|mut o| o.next().is_none())
     );
     assert!(result.report().is_complete());
-    assert!(result.report().added().any(|a| a.lossy().is_some()));
+    // The description's schemas are carried whole, so no addition discloses a loss.
+    assert!(result.report().added().all(|a| a.lossy().is_none()));
     let saved = pulled.value().text().to_owned();
     drop((result, pulled));
     drop(provider);
     let exchanges: serde_json::Value =
         serde_json::from_str(include_str!("crud-fixtures/exchanges.json")).unwrap();
-    for saved in [manual, &saved] {
+    // The manual bindings take the native request; the pulled ones take the natural input
+    // their member maps place.
+    for (saved, input) in [(manual, "input"), (&saved, "natural")] {
         let draft = conformant(saved);
         assert_eq!(
             draft
@@ -159,7 +162,7 @@ pub async fn suite(v30: bool) {
                         invoker
                             .operation(binding.operation_key())
                             .with_context(context.clone()),
-                        text("input"),
+                        text(input),
                     )
                     .await
                     .unwrap()
@@ -167,7 +170,7 @@ pub async fn suite(v30: bool) {
                     let request = BindingRequest::new(draft.clone(), binding.key())
                         .with_context(context.clone());
                     let job = provider.invoke(request, CancellationToken::new()).unwrap();
-                    finite(job, JsonValue::parse(text("input")).unwrap())
+                    finite(job, JsonValue::parse(text(input)).unwrap())
                         .await
                         .unwrap()
                         .map(|value| value.text().to_owned())
