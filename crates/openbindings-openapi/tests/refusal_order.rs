@@ -1749,3 +1749,68 @@ async fn a_body_past_the_clients_body_limit_is_refused_first() {
         assert_eq!(seen.borrow().len(), 1, "{key}");
     }
 }
+
+#[tokio::test]
+async fn multipart_framing_and_form_work_past_the_clients_limits_are_refused_first() {
+    // The client charges a multipart body's boundary lines and part headers to
+    // `body_bytes`, the work of planning, scanning and writing it to `form_work`, and
+    // chooses a boundary the parts do not hold within `boundary_attempts`. A body past any
+    // of them is refused before any challenge, and one within them meets the challenge.
+    let operation = json!({
+        "requestBody": {"required": true, "content": {"multipart/form-data": {
+            "schema": {"type": "object", "properties": {
+                "note": {"type": "string"},
+                "tags": {"type": "array", "items": {"type": "string"}}
+            }},
+            "encoding": {"tags": {"style": "form", "explode": false}}
+        }}},
+        "responses": {"204": {"description": "empty"}}
+    });
+    let tags = |n: usize| json!({"body": {"tags": vec!["a"; n]}}).to_string();
+    let boundaries: Vec<String> = (0..16)
+        .map(|k| format!("openapi-boundary-{k:016x}"))
+        .collect();
+    // A note whose content fits 256 octets but whose framing does not; 51,000 one-octet
+    // items in one part, about 100 KB, cost the client over 500,000 units of work where
+    // 10,000 cost about 100,000; and a note holding every boundary leaves none to choose.
+    let small = limited(|l| l.body_bytes = 256);
+    let cases = [
+        (
+            &small,
+            json!({"body": {"note": "a".repeat(200)}}).to_string(),
+            json!({"body": {"note": "a".repeat(100)}}).to_string(),
+        ),
+        (&limited(|_| {}), tags(51_000), tags(10_000)),
+        (
+            &limited(|_| {}),
+            json!({"body": {"note": boundaries.join(" ")}}).to_string(),
+            json!({"body": {"note": boundaries[1..].join(" ")}}).to_string(),
+        ),
+    ];
+    for (provider, refused, challenged) in cases {
+        for ask in ASKS {
+            let target = document(ask, "/upload", "post", operation.clone(), None);
+            let data = sdk::source_data(&target, None);
+            let request = sdk::request(
+                KIND_31,
+                &data,
+                &json!({"path": "/upload", "method": "post"}),
+                None,
+            );
+            let decided =
+                provider.pre_request(&request, Some(&JsonValue::parse(&refused).unwrap()));
+            assert!(
+                matches!(decided, Ok(PreRequest::Refused("body-unsendable"))),
+                "{ask:?} {}: {decided:?}",
+                &refused[..60.min(refused.len())]
+            );
+            let decided =
+                provider.pre_request(&request, Some(&JsonValue::parse(&challenged).unwrap()));
+            assert!(
+                matches!(decided, Ok(PreRequest::Challenge(_))),
+                "{ask:?} {}: {decided:?}",
+                &challenged[..60.min(challenged.len())]
+            );
+        }
+    }
+}

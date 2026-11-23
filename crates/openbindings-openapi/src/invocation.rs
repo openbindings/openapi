@@ -4,7 +4,6 @@ use crate::{
     challenge,
     content::Content,
     context::{Destination, Supplied},
-    form::{FieldContent, Payload},
     redirect, request, response,
     sealed::Slot,
     security, server,
@@ -13,7 +12,6 @@ use crate::{
 use dynamic_openapi_client::{
     Cancellation, Header, Outcome,
     exact::Value,
-    form::{FormField, Part},
     inspect::Method,
     transport::{DispatchEvidence, PreparedRequest, ReplayAssurance},
 };
@@ -771,56 +769,12 @@ fn prepare_request<T>(
         Some((media, Sent::Octets(octets))) => input = input.media(media).raw_body(octets),
         Some((media, Sent::Multipart(fields))) => {
             // Each media-branch field's parts, which the builder copies as it admits the
-            // fields: a part carries its media type, and a binary one `filename="blob"`; its
-            // content is octets, or under OAS's default a value whose media type the client
-            // chooses as the adapter did. A style-branch field is its exact value, which the
-            // client serializes into parts without `Content-Type`.
-            let mut parts: Vec<Vec<Part<'_>>> = Vec::with_capacity(fields.len());
-            let mut styled: Vec<Option<Value>> = Vec::with_capacity(fields.len());
-            for field in &fields {
-                match &field.content {
-                    FieldContent::Parts { parts: pieces, .. } => {
-                        parts.push(
-                            pieces
-                                .iter()
-                                .map(|piece| {
-                                    let part = match &piece.payload {
-                                        Payload::Octets(octets) => Part::bytes(octets.as_slice()),
-                                        Payload::Value(value) => Part::value(value.clone()),
-                                    }
-                                    .media_type(piece.media.as_str());
-                                    if piece.binary {
-                                        part.filename("blob")
-                                    } else {
-                                        part
-                                    }
-                                })
-                                .collect(),
-                        );
-                        styled.push(None);
-                    }
-                    FieldContent::Styled(text) => {
-                        parts.push(Vec::new());
-                        styled.push(Some(
-                            Value::parse(text.as_bytes(), options.limits.clone())
-                                .map_err(|_| refuse("body-unsendable"))?,
-                        ));
-                    }
-                }
-            }
-            let form =
-                fields
-                    .iter()
-                    .zip(&parts)
-                    .zip(styled)
-                    .map(|((field, parts), styled)| match (&field.content, styled) {
-                        (_, Some(value)) => FormField::exact(field.name.as_str(), value),
-                        (FieldContent::Parts { array: false, .. }, None) if parts.len() == 1 => {
-                            FormField::part(field.name.as_str(), parts[0].clone())
-                        }
-                        _ => FormField::parts(field.name.as_str(), parts.as_slice()),
-                    });
-            input = input.media(media).form_fields(form);
+            // fields, and each style-branch field's exact value, which the client serializes
+            // into parts without `Content-Type`.
+            let parts = crate::form::client_parts(&fields);
+            input = input
+                .media(media)
+                .form_fields(crate::form::client_fields(&fields, &parts));
         }
         None => {}
     }

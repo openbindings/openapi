@@ -13,7 +13,11 @@
 //! `body_bytes`, its fields or parts within `form_parts`, contributing members within
 //! `form_fields`, each part's copied name and media type within `form_metadata_bytes`, each
 //! multipart part's header lines within `headers`, and JSON members within `depth` levels.
-//! Past any of them the body refuses, and nothing past the limit is built.
+//! A multipart body is also charged as the client charges what it frames ([`Charges`]):
+//! the boundary lines and part headers within `body_bytes`, a binary part's `filename`
+//! within `form_metadata_bytes`, the work of planning, scanning and writing it within
+//! `form_work`, and the boundary it chooses within `boundary_attempts`. Past any of them
+//! the body refuses, and nothing past the limit is built.
 //!
 //! In `application/x-www-form-urlencoded`, a style-branch member's names and values are
 //! percent-encoded as in a query. A media-branch member's name and value take the URL
@@ -59,6 +63,7 @@ use crate::media::{Form, Media};
 use dynamic_openapi_client::{
     Limits,
     exact::{Value, ValueKind},
+    form::{FormField, Part},
 };
 use openbindings::{JsonKind, JsonRef};
 use std::{borrow::Cow, collections::BTreeSet};
@@ -102,11 +107,11 @@ pub(crate) enum FieldContent {
     /// A media-branch member's parts in order, each with its media type. `array` when the
     /// member's value is an array whose items are each a part.
     Parts { parts: Vec<MediaPart>, array: bool },
-    /// A style-branch member's value as compact JSON text, its object members in order and
-    /// its numbers canonical. The client serializes it by the member's Encoding Object, as
-    /// a query would, into parts that carry no `Content-Type` and no percent-encoding
-    /// (OA31-077, OA31-082); the adapter has checked the pairs it emits.
-    Styled(String),
+    /// A style-branch member's exact value, read from compact JSON text, its object members
+    /// in order and its numbers canonical. The client serializes it by the member's Encoding
+    /// Object, as a query would, into parts that carry no `Content-Type` and no
+    /// percent-encoding (OA31-077, OA31-082); the adapter has checked the pairs it emits.
+    Styled(Value),
 }
 /// One media-branch part of a `multipart/form-data` member: its media type, what the client
 /// writes as its content, and whether it carries `filename="blob"`.
@@ -322,12 +327,15 @@ pub(crate) fn urlencoded(body: JsonRef<'_>, form: Form<'_>, limits: &Limits) -> 
 }
 
 /// The `multipart/form-data` fields of `body`, for the client to frame, within the client's
-/// request limits, or `None` when they cannot be sent here. A member that contributes no
-/// part is left out.
+/// request limits as it charges them ([`Charges`]), or `None` when they cannot be sent here.
+/// A member that contributes no part is left out.
 pub(crate) fn multipart(body: JsonRef<'_>, form: Form<'_>, limits: &Limits) -> Option<Vec<Field>> {
     let mut budget = Budget::new(limits);
+    let mut charges = Charges::default();
     let mut fields = Vec::new();
     for (name, value, plan) in plan(body, form, limits, true)? {
+        // Each plan of one of the member's parts reads its Encoding `headers`.
+        let (headers, resolved) = encoding_headers(form.encoding, name)?;
         let (declared, kind, client) = match plan {
             Plan::Media {
                 declared,
@@ -335,7 +343,13 @@ pub(crate) fn multipart(body: JsonRef<'_>, form: Form<'_>, limits: &Limits) -> O
                 client,
             } => (declared, kind, client),
             Plan::Styled(encoding) => {
-                if let Some(value) = styled_parts(name, value, &encoding, limits, &mut budget)? {
+                let styled =
+                    styled_parts(name, value, &encoding, limits, &mut budget, &mut charges)?;
+                if let Some(value) = styled {
+                    // The field and its one plan, which reads the headers once.
+                    charges.plan = charges.plan.saturating_add(2).saturating_add(headers);
+                    charges.resolutions = charges.resolutions.saturating_add(resolved);
+                    charges.field(name, limits)?;
                     fields.push(Field {
                         name: name.to_owned(),
                         content: FieldContent::Styled(value),
@@ -347,6 +361,7 @@ pub(crate) fn multipart(body: JsonRef<'_>, form: Form<'_>, limits: &Limits) -> O
         if !part_name(name) {
             return None;
         }
+        charges.collide(name.as_bytes(), limits.boundary_attempts);
         let mut parts = Vec::new();
         for (item, kind) in items(value, kind) {
             let piece = piece(
@@ -360,12 +375,37 @@ pub(crate) fn multipart(body: JsonRef<'_>, form: Form<'_>, limits: &Limits) -> O
             if !text_sendable(&piece) || !client_charset(&piece.media) {
                 return None;
             }
+            let binary = piece.binary();
+            let filename = if binary { BLOB.len() } else { 0 };
             budget.part()?;
             // `Content-Disposition` and `Content-Type`.
             budget.headers(2)?;
-            budget.bytes(piece.octets.len())?;
-            budget.metadata(name.len().saturating_add(piece.media.len()))?;
-            let binary = piece.binary();
+            budget.bytes(
+                PART_FRAMING
+                    .saturating_add(name.len())
+                    .saturating_add(if binary { FILENAME_FRAMING } else { 0 })
+                    .saturating_add(CONTENT_TYPE_FRAMING)
+                    .saturating_add(piece.media.len())
+                    .saturating_add(piece.octets.len()),
+            )?;
+            budget.metadata(
+                name.len()
+                    .saturating_add(filename)
+                    .saturating_add(piece.media.len()),
+            )?;
+            charges.part(filename.saturating_add(piece.media.len()), limits)?;
+            // Its headers' and content's writes: the disposition and its closing quote,
+            // the name, `filename="blob"` in three, the `Content-Type` line in two, the blank
+            // line, and the content.
+            charges.written(
+                4usize
+                    .saturating_add(units(name.len()))
+                    .saturating_add(if binary { 3 } else { 0 })
+                    .saturating_add(units(piece.media.len()))
+                    .saturating_add(units(piece.octets.len())),
+            );
+            charges.collide(piece.media.as_bytes(), limits.boundary_attempts);
+            charges.collide(&piece.octets, limits.boundary_attempts);
             let payload = match (&declared, piece.kind) {
                 (Some(_), _) | (None, Kind::Octets) => Payload::Octets(piece.octets),
                 (None, Kind::Json) => {
@@ -399,15 +439,242 @@ pub(crate) fn multipart(body: JsonRef<'_>, form: Form<'_>, limits: &Limits) -> O
         if parts.is_empty() {
             continue;
         }
+        let array = value.kind() == JsonKind::Array;
+        // The field, then [`client_fields`]' choice: a member that is not an array and makes
+        // one part is planned twice, the part as the field's value and again as itself;
+        // otherwise each part once. Each plan reads the headers and chooses the part's media
+        // type in two units.
+        let (plans, units) = if !array && parts.len() == 1 {
+            (2, 4)
+        } else {
+            (parts.len(), parts.len().saturating_mul(3))
+        };
+        charges.plan = charges
+            .plan
+            .saturating_add(1)
+            .saturating_add(units)
+            .saturating_add(plans.saturating_mul(headers));
+        charges.resolutions = charges
+            .resolutions
+            .saturating_add(plans.saturating_mul(resolved));
+        charges.field(name, limits)?;
         fields.push(Field {
             name: name.to_owned(),
-            content: FieldContent::Parts {
-                parts,
-                array: value.kind() == JsonKind::Array,
-            },
+            content: FieldContent::Parts { parts, array },
         });
     }
+    budget.bytes(CLOSE_FRAMING)?;
+    charges.finish(limits)?;
     Some(fields)
+}
+
+/// The octets the client frames a multipart part with beside its name, media type,
+/// filename and content: the delimiter line, `--`, the boundary and CR LF;
+/// `Content-Disposition: form-data; name="` and the closing `"`; the blank line's CR LF CR
+/// LF; and the CR LF ending the part.
+const PART_FRAMING: usize = 2 + BOUNDARY + 2 + 38 + 1 + 4 + 2;
+/// The boundary's octets, whichever attempt the client chooses: `openapi-boundary-` and the
+/// attempt's 16 lowercase hexadecimal digits.
+const BOUNDARY: usize = 33;
+/// The filename a binary part carries, and `; filename="` with its closing `"` around it.
+const BLOB: &str = "blob";
+const FILENAME_FRAMING: usize = 12 + BLOB.len() + 1;
+/// CR LF and `Content-Type: ` before a media-branch part's media type.
+const CONTENT_TYPE_FRAMING: usize = 16;
+/// The close delimiter: `--`, the boundary, `--` and CR LF.
+const CLOSE_FRAMING: usize = 2 + BOUNDARY + 4;
+
+/// The units of form work one `put` of `octets` octets costs the client: one for each 4,096
+/// octets, none for none.
+fn units(octets: usize) -> usize {
+    octets.div_ceil(4096)
+}
+
+/// The member's Encoding `headers`, which the client reads for each plan of one of its
+/// parts: how many there are, and how many name a field other than `Content-Type`, which it
+/// resolves. `None` when `headers` is not an object.
+fn encoding_headers(encoding: Option<&Value>, name: &str) -> Option<(usize, usize)> {
+    let Some(headers) = encoding
+        .and_then(|e| e.get(name))
+        .and_then(|e| e.get("headers"))
+    else {
+        return Some((0, 0));
+    };
+    let (mut all, mut resolved) = (0usize, 0usize);
+    for (header, _) in headers.members()? {
+        all += 1;
+        if !header.eq_ignore_ascii_case("content-type") {
+            resolved += 1;
+        }
+    }
+    Some((all, resolved))
+}
+
+/// What the client charges as it takes, plans and writes a multipart body, beside the
+/// content octets, parts, header lines and copied names [`Budget`] holds.
+///
+/// Its form writer counts units of `form_work`: one for each field; for each plan of a part,
+/// one and one for each Encoding header it reads, and for a media-branch part one more and
+/// two choosing its media type; for a style-branch member one for each event of its walk and
+/// one for each piece it stores. Then for each boundary it tries, one and a scan of every
+/// part, and a count and an output pass of the whole body, each `put` of each piece costing
+/// one unit for each 4,096 octets ([`units`]). It resolves each Encoding header but
+/// `Content-Type` for each plan within `descriptor_work` and `nodes`, and tries the boundaries
+/// `openapi-boundary-` and 16 hexadecimal digits in turn, within `boundary_attempts`, taking
+/// the first the parts do not hold. On taking the fields it charges, in a budget of its own,
+/// one unit for each field, each explicit part and each earlier field it compares a name
+/// with, and the field names, filenames and media types within `form_metadata_bytes`.
+#[derive(Default)]
+struct Charges {
+    /// Units planning the fields.
+    plan: usize,
+    /// Units of one scan of every part for a boundary, beside its own unit.
+    scan: usize,
+    /// Units of one count or output pass of every part, beside the close delimiter's.
+    pass: usize,
+    /// Encoding headers resolved.
+    resolutions: usize,
+    /// Fields and explicit parts taken, and the names, filenames and media types taken.
+    fields: usize,
+    parts: usize,
+    taken: usize,
+    /// The boundary attempts whose boundary the parts hold.
+    collisions: BTreeSet<u64>,
+}
+impl Charges {
+    /// The units of form work in all, with `failed` boundaries tried before the one chosen.
+    fn total(&self, failed: usize) -> Option<usize> {
+        let scans = failed
+            .checked_add(1)?
+            .checked_mul(self.scan.checked_add(1)?)?;
+        let passes = self.pass.checked_add(3)?.checked_mul(2)?;
+        self.plan.checked_add(scans)?.checked_add(passes)
+    }
+    /// Whether the work so far, with the first boundary chosen, which no later one makes
+    /// cheaper, is within `form_work`, so that nothing is built past it.
+    fn within(&self, limits: &Limits) -> Option<()> {
+        (self.total(0)? <= limits.form_work && self.taken <= limits.form_metadata_bytes)
+            .then_some(())
+    }
+    /// One field taken, under `name`.
+    fn field(&mut self, name: &str, limits: &Limits) -> Option<()> {
+        self.fields += 1;
+        self.taken = self.taken.saturating_add(name.len());
+        self.within(limits)
+    }
+    /// One explicit part taken, with its filename and media type.
+    fn part(&mut self, metadata: usize, limits: &Limits) -> Option<()> {
+        self.parts += 1;
+        self.taken = self.taken.saturating_add(metadata);
+        self.within(limits)
+    }
+    /// One part written in `units` units: once in each scan, with the CR LF after it, and
+    /// once in each pass, with its delimiter line and the CR LF ending it.
+    fn written(&mut self, units: usize) {
+        self.scan = self.scan.saturating_add(units).saturating_add(1);
+        self.pass = self.pass.saturating_add(units).saturating_add(4);
+    }
+    /// Note each boundary of an attempt below `attempts` that `octets` hold. Two never
+    /// overlap, since a boundary's only `o` are its 1st and 10th characters and its digits
+    /// hold none, so each found is passed over whole, and the work is linear.
+    fn collide(&mut self, octets: &[u8], attempts: usize) {
+        const PREFIX: &[u8] = b"openapi-boundary-";
+        let mut at = 0;
+        while let Some(found) = octets[at..].iter().position(|&b| b == b'o') {
+            let start = at + found;
+            let candidate = &octets[start..];
+            if candidate.len() >= BOUNDARY && candidate.starts_with(PREFIX) {
+                let digits = &candidate[PREFIX.len()..BOUNDARY];
+                if digits
+                    .iter()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                {
+                    let attempt = digits.iter().fold(0u64, |n, &d| {
+                        let digit = if d.is_ascii_digit() {
+                            d - b'0'
+                        } else {
+                            d - b'a' + 10
+                        };
+                        (n << 4) | u64::from(digit)
+                    });
+                    if usize::try_from(attempt).is_ok_and(|a| a < attempts) {
+                        self.collisions.insert(attempt);
+                    }
+                    at = start + BOUNDARY;
+                    continue;
+                }
+            }
+            at = start + 1;
+        }
+    }
+    /// Whether the client takes and writes the body within its limits: taking the fields,
+    /// resolving the headers, choosing a boundary and the form work in all.
+    fn finish(&self, limits: &Limits) -> Option<()> {
+        let compared = self.fields.checked_mul(self.fields.saturating_sub(1))? / 2;
+        let taken = self.fields.checked_add(compared)?.checked_add(self.parts)?;
+        if taken > limits.form_work
+            || self.taken > limits.form_metadata_bytes
+            || self.resolutions > limits.descriptor_work.min(limits.nodes)
+        {
+            return None;
+        }
+        let mut failed = 0u64;
+        while self.collisions.contains(&failed) {
+            failed += 1;
+        }
+        let failed = usize::try_from(failed)
+            .ok()
+            .filter(|failed| *failed < limits.boundary_attempts)?;
+        (self.total(failed)? <= limits.form_work).then_some(())
+    }
+}
+
+/// Each media-branch field's parts as the client takes them, none for a style-branch field:
+/// a part carries its media type, and a binary one `filename="blob"`; its content is
+/// octets, or under OAS's default a value whose media type the client chooses as the
+/// adapter did.
+pub(crate) fn client_parts(fields: &[Field]) -> Vec<Vec<Part<'_>>> {
+    fields
+        .iter()
+        .map(|field| match &field.content {
+            FieldContent::Parts { parts, .. } => parts
+                .iter()
+                .map(|piece| {
+                    let part = match &piece.payload {
+                        Payload::Octets(octets) => Part::bytes(octets.as_slice()),
+                        Payload::Value(value) => Part::value(value.clone()),
+                    }
+                    .media_type(piece.media.as_str());
+                    if piece.binary {
+                        part.filename(BLOB)
+                    } else {
+                        part
+                    }
+                })
+                .collect(),
+            FieldContent::Styled(_) => Vec::new(),
+        })
+        .collect()
+}
+
+/// The fields the client takes, with each media-branch field's parts ([`client_parts`]): a
+/// style-branch field is its exact value, which the client serializes into parts without
+/// `Content-Type`; a member that is not an array and makes one part is that part; and any
+/// other is its parts.
+pub(crate) fn client_fields<'a>(
+    fields: &'a [Field],
+    parts: &'a [Vec<Part<'a>>],
+) -> impl Iterator<Item = FormField<'a>> + 'a {
+    fields
+        .iter()
+        .zip(parts)
+        .map(|(field, parts)| match &field.content {
+            FieldContent::Styled(value) => FormField::exact(field.name.as_str(), value.clone()),
+            FieldContent::Parts { array: false, .. } if parts.len() == 1 => {
+                FormField::part(field.name.as_str(), parts[0].clone())
+            }
+            FieldContent::Parts { .. } => FormField::parts(field.name.as_str(), parts.as_slice()),
+        })
 }
 
 /// Whether the client takes a part, or a `multipart/form-data` body, under this media type:
@@ -425,21 +692,30 @@ fn part_name(name: &str) -> bool {
         .all(|b| (0x20..0x7F).contains(&b) && !matches!(b, b'"' | b'\\'))
 }
 
-/// A style-branch `multipart/form-data` member's value as compact JSON text for the client
-/// to serialize, after checking and charging each part its pairs make: its name, `name[key]`
-/// for a `deepObject` member, can be sent; and each part counts against `form_parts`, its
-/// one header line against `headers`, its content against `body_bytes` and its name against
-/// `form_metadata_bytes`. Its content is
-/// the value's UTF-8 octets, which a part without `Content-Type` carries in the form's
-/// charset (OA31-077, RFC 7578 sections 4.4 and 5.1.2). `Some(None)` when the member emits
-/// no pair; `None` when it cannot be sent here.
+/// A style-branch `multipart/form-data` member's exact value for the client to serialize,
+/// after checking and charging each part its pairs make: its name, `name[key]` for a
+/// `deepObject` member, can be sent; each part counts against `form_parts`, its one header
+/// line against `headers`, its framing and content against `body_bytes` and its name
+/// against `form_metadata_bytes`; and the client's work walking the value and writing each
+/// part, and the boundaries the part holds, are charged ([`Charges`]). Its content is the
+/// value's UTF-8 octets, which a part without `Content-Type` carries in the form's charset
+/// (OA31-077, RFC 7578 sections 4.4 and 5.1.2). `Some(None)` when the member emits no pair;
+/// `None` when it cannot be sent here.
 fn styled_parts(
     name: &str,
     value: JsonRef<'_>,
     encoding: &Value,
     limits: &Limits,
     budget: &mut Budget<'_>,
-) -> Option<Option<String>> {
+    charges: &mut Charges,
+) -> Option<Option<Value>> {
+    let attempts = limits.boundary_attempts;
+    let deep = encoding
+        .get("style")
+        .is_some_and(|style| style.as_str() == Some("deepObject"));
+    // The walk's first event, and under `deepObject` one for each 4,096 octets of the name
+    // it checks for brackets.
+    let mut walk = 1usize.saturating_add(if deep { units(name.len()) } else { 0 });
     let mut emitted = false;
     styled_pairs(name, value, encoding, limits, true, |pair| {
         let key = pair.key.unwrap_or_default();
@@ -447,23 +723,58 @@ fn styled_parts(
             return None;
         }
         let delimiters = pair.pieces.len().saturating_sub(1);
-        let mut octets = delimiters;
+        // The content's octets, and its writes: each piece, and each delimiter alone.
+        let (mut octets, mut written) = (delimiters, delimiters);
+        // The pieces a space or pipe delimiter is looked for in, each 4,096 octets an event.
+        let mut checked = 0usize;
         for (piece, _) in &pair.pieces {
             octets = octets.saturating_add(piece.len());
+            written = written.saturating_add(units(piece.len()));
+            checked = checked.saturating_add(units(piece.len()));
+            charges.collide(piece.as_bytes(), attempts);
+        }
+        if !matches!(pair.delimiter, Delimiter::Space | Delimiter::Pipe) {
+            checked = 0;
         }
         let brackets = if pair.key.is_some() { 2 } else { 0 };
+        let emitted_name = pair
+            .name
+            .len()
+            .saturating_add(key.len())
+            .saturating_add(brackets);
         budget.part()?;
         // `Content-Disposition` alone.
         budget.headers(1)?;
-        budget.bytes(octets)?;
-        budget.metadata(
-            pair.name
-                .len()
-                .saturating_add(key.len())
-                .saturating_add(brackets),
+        budget.bytes(
+            PART_FRAMING
+                .saturating_add(emitted_name)
+                .saturating_add(octets),
         )?;
+        budget.metadata(emitted_name)?;
+        // The walk's events for the pair: its beginning and end, and each piece and
+        // delimiter, which is stored too; and under `deepObject` one for each 4,096 octets
+        // of the key it checks for brackets.
+        walk = walk
+            .saturating_add(pair.pieces.len().saturating_mul(4))
+            .saturating_add(checked)
+            .saturating_add(if pair.key.is_some() {
+                units(key.len())
+            } else {
+                0
+            });
+        // Its writes: the disposition and its closing quote, the name, the blank line and
+        // the content.
+        charges.written(
+            3usize
+                .saturating_add(units(emitted_name))
+                .saturating_add(written),
+        );
+        charges.collide(pair.name.as_bytes(), attempts);
+        charges.collide(key.as_bytes(), attempts);
+        charges.plan = charges.plan.saturating_add(walk);
+        walk = 0;
         emitted = true;
-        Some(())
+        charges.within(limits)
     })?;
     if !emitted {
         return Some(None);
@@ -476,7 +787,7 @@ fn styled_parts(
         limits.depth,
         limits.body_bytes,
     )?;
-    Some(Some(text))
+    Some(Some(Value::parse(text.as_bytes(), limits.clone()).ok()?))
 }
 
 /// What a media-branch member contributes in order: an array's items, each with the kind
@@ -1661,6 +1972,193 @@ mod tests {
             urlencoded(wide.view(), form(None, None), &fields(2)).as_deref(),
             Some("a=1&b=2")
         );
+    }
+
+    /// Whether the client prepares `fields` for the `multipart/form-data` body of
+    /// `document`'s one target under `limits`.
+    fn prepared(document: &str, fields: &[Field], limits: Limits) -> bool {
+        let document = dynamic_openapi_client::Document::parse(document, None, limits).unwrap();
+        let operation = document
+            .operation("/upload", dynamic_openapi_client::inspect::Method::Post)
+            .unwrap();
+        let parts = client_parts(fields);
+        operation
+            .request()
+            .media("multipart/form-data")
+            .form_fields(client_fields(fields, &parts))
+            .prepare()
+            .is_ok()
+    }
+    /// The least value of a limit at most `upper` under which `holds`, which holds for every
+    /// greater value, or `None` when it does not hold at `upper`.
+    fn least(upper: usize, holds: impl Fn(usize) -> bool) -> Option<usize> {
+        if !holds(upper) {
+            return None;
+        }
+        let (mut low, mut high) = (0, upper);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if holds(middle) {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        Some(low)
+    }
+
+    #[test]
+    fn multipart_content_is_charged_as_the_client_charges_it() {
+        // For each body, the least `body_bytes`, `form_work`, `form_metadata_bytes` and
+        // `boundary_attempts` under which the adapter writes it are the least under which
+        // the client frames it: the boundary lines and part headers, a binary part's
+        // filename, the work of planning, scanning and writing every part, reading each
+        // member's Encoding headers, and each boundary the parts hold.
+        let long = "x".repeat(10_000);
+        let boundary = |k: usize| format!("openapi-boundary-{k:016x}");
+        let all: String = (0..16).map(boundary).collect::<Vec<_>>().join(" ");
+        let string = serde_json_compat::json!({"type": "string"});
+        let strings = serde_json_compat::json!({"type": "array", "items": {"type": "string"}});
+        let style = |style: &str, explode: bool| serde_json_compat::json!({"style": style, "explode": explode});
+        let cases = [
+            (
+                "3.1.2",
+                serde_json_compat::json!({"a": string, "": string}),
+                serde_json_compat::json!({}),
+                serde_json_compat::json!({"a": "hello", "": "x"}),
+            ),
+            (
+                "3.1.2",
+                serde_json_compat::json!({"f": {}, "o": {"type": "object"}}),
+                serde_json_compat::json!({}),
+                serde_json_compat::json!({"f": "AAEC", "o": {"k": 1, "j": [true]}}),
+            ),
+            (
+                "3.1.2",
+                serde_json_compat::json!({"tags": strings, "t": string}),
+                serde_json_compat::json!({
+                    "tags": {"headers": {"X-A": {}, "Content-Type": {}, "X-B": {"required": false}}},
+                    "t": {"headers": {"content-type": {}}}
+                }),
+                serde_json_compat::json!({"tags": ["x", "", long], "t": long}),
+            ),
+            (
+                "3.1.2",
+                serde_json_compat::json!({"s": strings, "j": strings, "n": {"type": "array"}}),
+                serde_json_compat::json!({
+                    "s": style("form", true),
+                    "j": style("form", false),
+                    "n": {"style": "form", "headers": {"X-A": {}}}
+                }),
+                serde_json_compat::json!({"s": ["a", "", long], "j": ["a", long], "n": [1, 2.50, true]}),
+            ),
+            (
+                "3.1.2",
+                serde_json_compat::json!({}),
+                serde_json_compat::json!({
+                    "sp": style("spaceDelimited", false),
+                    "pi": style("pipeDelimited", false),
+                    "d": style("deepObject", true),
+                    "o": style("form", true),
+                    "c": style("form", false)
+                }),
+                serde_json_compat::json!({
+                    "sp": {"k": "v", "x": long},
+                    "pi": ["a", long, "b"],
+                    "d": {"a": "1", "b": long},
+                    "o": {"m": "1", "n": "2"},
+                    "c": {"m": "1", "n": "2"}
+                }),
+            ),
+            (
+                "3.0.4",
+                serde_json_compat::json!({"a": string, "f": {"type": "string", "format": "binary"}}),
+                serde_json_compat::json!({"a": {"headers": {"X-A": {}, "X-B": {}}}}),
+                serde_json_compat::json!({"a": long, "f": "AAEC"}),
+            ),
+            // Parts that hold the first boundaries, so the client tries the next.
+            (
+                "3.1.2",
+                serde_json_compat::json!({"a": string, "f": {}}),
+                serde_json_compat::json!({}),
+                serde_json_compat::json!({
+                    "a": format!("{} and {}", boundary(0), boundary(2)),
+                    "f": "b3BlbmFwaS1ib3VuZGFyeS0wMDAwMDAwMDAwMDAwMDAx"
+                }),
+            ),
+            (
+                "3.1.2",
+                serde_json_compat::json!({}),
+                serde_json_compat::json!({"s": style("form", true)}),
+                serde_json_compat::json!({"s": [boundary(0), boundary(1)], "t": "x"}),
+            ),
+        ];
+        for (version, properties, encoding, body) in cases {
+            let media = serde_json_compat::json!({
+                "schema": {"type": "object", "properties": properties},
+                "encoding": encoding
+            });
+            let document = serde_json_compat::json!({
+                "openapi": version,
+                "info": {"title": "Upload", "version": "1"},
+                "servers": [{"url": "https://api.example"}],
+                "paths": {"/upload": {"post": {
+                    "requestBody": {"content": {"multipart/form-data": media}},
+                    "responses": {"204": {"description": "empty"}}
+                }}}
+            })
+            .to_string();
+            let schema = Value::parse(media["schema"].to_string(), Limits::default()).unwrap();
+            let encoding = Value::parse(media["encoding"].to_string(), Limits::default()).unwrap();
+            let form = Form {
+                schema: Some(&schema),
+                unreadable: false,
+                encoding: Some(&encoding),
+                openapi30: version.starts_with("3.0"),
+            };
+            let body = JsonValue::parse(body.to_string()).unwrap();
+            let fields = multipart(body.view(), form, &Limits::default()).unwrap();
+            let defaults = Limits::default();
+            let limits = |set: &dyn Fn(&mut Limits)| {
+                let mut limits = Limits::default();
+                set(&mut limits);
+                limits
+            };
+            type Set = fn(&mut Limits, usize);
+            let settings: [(&str, usize, Set); 4] = [
+                ("body_bytes", defaults.body_bytes, |l, v| l.body_bytes = v),
+                ("form_work", defaults.form_work, |l, v| l.form_work = v),
+                (
+                    "form_metadata_bytes",
+                    defaults.form_metadata_bytes,
+                    |l, v| l.form_metadata_bytes = v,
+                ),
+                ("boundary_attempts", defaults.boundary_attempts, |l, v| {
+                    l.boundary_attempts = v
+                }),
+            ];
+            for (name, upper, set) in settings {
+                let adapter = least(upper, |value| {
+                    multipart(body.view(), form, &limits(&|l| set(l, value))).is_some()
+                });
+                let client = least(upper, |value| {
+                    prepared(&document, &fields, limits(&|l| set(l, value)))
+                });
+                assert!(client.is_some(), "{version} {media} {name}");
+                assert_eq!(adapter, client, "{version} {media} {name}");
+            }
+        }
+        // Parts holding every boundary the client tries leave it none: both refuse.
+        let schema = Value::parse(r#"{"type":"object"}"#, Limits::default()).unwrap();
+        let body = JsonValue::parse(serde_json_compat::json!({"a": all}).to_string()).unwrap();
+        let empty = Value::parse("{}", Limits::default()).unwrap();
+        let form = Form {
+            schema: Some(&schema),
+            unreadable: false,
+            encoding: Some(&empty),
+            openapi30: false,
+        };
+        assert!(multipart(body.view(), form, &Limits::default()).is_none());
     }
 
     #[test]
