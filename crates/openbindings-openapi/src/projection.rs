@@ -1124,8 +1124,8 @@ impl<'a> Projector<'a> {
             // No media can be chosen for a body: a required one leaves the target nothing
             // this implementation can call, and an optional one is left out of the input and
             // the binding, as an optional form no body is offered under is.
-            // When every form key is one OA31-079 makes unusable, that rule names the reason, as
-            // it does for a form chosen alone.
+            // When every key that could carry the body is one OA31-079 makes unusable, that
+            // rule names the reason, as it does for a form chosen alone.
             let chosen = requested.choose(self.control)?;
             if chosen.is_none() && declared.required {
                 return Ok(Err(if requested.unusable() {

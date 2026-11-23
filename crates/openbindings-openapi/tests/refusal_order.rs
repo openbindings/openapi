@@ -2150,6 +2150,105 @@ async fn a_body_whose_every_form_key_oa31_079_makes_unusable_names_the_rule_in_p
 }
 
 #[tokio::test]
+async fn the_oa31_079_pull_reason_counts_every_key_that_could_carry_the_body() {
+    // A required body no media can be chosen for is omitted naming OA31-079 only when every
+    // declared key that could carry it, a range a binding's `media` may apply included, is
+    // one OA31-079 makes unusable. A `multipart/*` range over a schema of the form dialects
+    // carries a `multipart/form-data` body, and `image/*` an `image/png` one, so beside them
+    // no one rule is why nothing could be chosen (`request-media-unchosen`), and a binding
+    // naming such a media type meets the challenge. A range OA31-079 makes unusable too
+    // leaves the rule as the reason, and so does a `multipart` type the kinds exclude, which
+    // carries no body. An `application/*` range is chosen as `application/json`, so a pull
+    // offers the target and no reason arises.
+    const DRAFT07: &str = "http://json-schema.org/draft-07/schema#";
+    let string = json!({"type": "string"});
+    let embedded = |id: &str| {
+        json!({"type": "object", "properties": {
+            "p": {"$id": format!("https://example.test/{id}"), "$schema": DRAFT07, "type": "string"},
+            "w": string
+        }})
+    };
+    let urlencoded = "application/x-www-form-urlencoded";
+    let plain = json!({"type": "object", "properties": {"w": string}});
+    for (other, schema, reason, carried) in [
+        (
+            "multipart/*",
+            Some(plain.clone()),
+            Some("request-media-unchosen"),
+            Some(("multipart/form-data", r#"{"body":{"w":"x"}}"#)),
+        ),
+        (
+            "image/*",
+            None,
+            Some("request-media-unchosen"),
+            Some(("image/png", r#"{"body":"AAE="}"#)),
+        ),
+        (
+            "multipart/*",
+            Some(embedded("b")),
+            Some("request-body-dialect-unusable"),
+            None,
+        ),
+        (
+            "multipart/mixed",
+            Some(plain.clone()),
+            Some("request-body-dialect-unusable"),
+            None,
+        ),
+        ("application/*", None, None, None),
+    ] {
+        let mut media = json!({});
+        if let Some(schema) = schema {
+            media["schema"] = schema;
+        }
+        let target = document(
+            Ask::Server,
+            "/upload",
+            "post",
+            json!({
+                "requestBody": {"required": true, "content": {
+                    urlencoded: {"schema": embedded("a")},
+                    other: media
+                }},
+                "responses": {"204": {"description": "empty"}}
+            }),
+            None,
+        );
+        let name = format!("{other} {reason:?}");
+        let Some(reason) = reason else {
+            assert!(omitted(&target).await.is_empty(), "{name}");
+            continue;
+        };
+        let entry = omission(&target, "/paths/~1upload/post").await;
+        assert_eq!(
+            entry["reasonCode"],
+            format!("openbindings.openapi.{reason}"),
+            "{name}: {entry}"
+        );
+        assert_eq!(
+            entry["message"].as_str().unwrap().contains("(OA31-079)"),
+            reason == "request-body-dialect-unusable",
+            "{name}: {entry}"
+        );
+        if let Some((media, input)) = carried {
+            let data = sdk::source_data(&target, None);
+            let request = sdk::request(
+                KIND_31,
+                &data,
+                &json!({"path": "/upload", "method": "post", "media": media}),
+                None,
+            );
+            let decided =
+                OpenApi::default().pre_request(&request, Some(&JsonValue::parse(input).unwrap()));
+            assert!(
+                matches!(decided, Ok(PreRequest::Challenge(_))),
+                "{name}: {decided:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_multipart_schema_or_encoding_the_client_refuses_is_refused_first() {
     // The client reads each schema it selects for a media-branch part through its schema
     // index, which refuses a node that is not a schema (an object, or in 3.1 a boolean), and

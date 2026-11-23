@@ -572,21 +572,24 @@ impl RequestMedia {
             .get(index)
             .is_some_and(|key| matches!(key.schema, Schema::Dialect))
     }
-    /// Whether there is a concrete form key the client reads, `application/x-www-form-urlencoded`
-    /// or `multipart/form-data`, and a property schema of another dialect makes the body
-    /// unusable under each of them (OA31-079): when no media can be chosen for the body, that
-    /// rule alone is why no form could be.
+    /// Whether every declared key that could carry the body is one a property schema of
+    /// another dialect makes unusable (OA31-079), and there is one: every key the client
+    /// reads, a range a binding's `media` may apply included, but a `multipart` type other
+    /// than `multipart/form-data`, which the kinds exclude. When no media can be chosen for
+    /// the body, that rule alone is then why none could be; any other key, such as a
+    /// `multipart/*` or `image/*` range over a schema read here, could carry it.
     pub fn forms_dialect(&self) -> bool {
-        let mut forms = self
+        let mut carriers = self
             .keys
             .iter()
             .filter(|key| {
-                key.media.concrete()
-                    && key.media.client_reads()
-                    && (key.media.row() == Row::Form || key.media.is("multipart", "form-data"))
+                key.media.client_reads()
+                    && !(key.media.concrete()
+                        && key.media.kind == "multipart"
+                        && key.media.subtype != "form-data")
             })
             .peekable();
-        forms.peek().is_some() && forms.all(|key| matches!(key.schema, Schema::Dialect))
+        carriers.peek().is_some() && carriers.all(|key| matches!(key.schema, Schema::Dialect))
     }
     /// The position of the key at `index` among the keys the client describes, whose
     /// description holds its schema; `None` for a key the client cannot read.
