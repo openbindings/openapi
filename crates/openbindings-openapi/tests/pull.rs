@@ -544,3 +544,104 @@ async fn a_body_only_multipart_types_the_kinds_exclude_can_carry_is_an_exclusion
         ));
     }
 }
+
+#[tokio::test]
+async fn only_a_required_body_of_excluded_multipart_types_excludes_its_target() {
+    // OA31-055: an absent `body` contributes nothing, so a target whose optional request body
+    // declares only `multipart/*` types other than `multipart/form-data` is a request the
+    // kinds send without content: it is offered without its body, as an optional form
+    // nothing can be sent under is. A key that is not a media type makes the body unusable
+    // (OA31-035), which is no exclusion.
+    for version in ["3.1.2", "3.0.4"] {
+        let kind = if version.starts_with("3.0") {
+            openbindings_openapi::KIND_30
+        } else {
+            KIND_31
+        };
+        let document = json!({
+            "openapi": version,
+            "info": {"title": "Mixed", "version": "1"},
+            "servers": [{"url": "https://api.example.test"}],
+            "paths": {
+                "/optional": {"post": {
+                    "operationId": "optional",
+                    "requestBody": {"content": {"multipart/mixed": {}}},
+                    "responses": {"204": {"description": "empty"}}
+                }},
+                "/unparsed": {"post": {
+                    "operationId": "unparsed",
+                    "requestBody": {"required": true, "content": {"multipart/mixed": {}, "not a media type": {}}},
+                    "responses": {"204": {"description": "empty"}}
+                }}
+            }
+        })
+        .to_string();
+        let result = sdk::pulled(&OpenApi::default(), kind, &data(&document)).await;
+        let json = sdk::result_json(&result);
+        let omitted = json["report"]["omitted"].as_array().unwrap();
+        assert!(
+            !omitted
+                .iter()
+                .any(|e| e["details"]["target"] == "/paths/~1optional/post"),
+            "{version}: {omitted:?}"
+        );
+        let binding = &json["additions"]["bindings"]["optional.api"]["data"];
+        assert_eq!(binding["input"], json!({}), "{version}");
+        let unparsed = omitted
+            .iter()
+            .find(|e| e["details"]["target"] == "/paths/~1unparsed/post")
+            .unwrap();
+        assert_eq!(
+            unparsed["status"], "implementation-unsupported",
+            "{version}"
+        );
+        assert_eq!(
+            unparsed["reasonCode"], "openbindings.openapi.request-media-unusable",
+            "{version}"
+        );
+        assert!(unparsed.get("rule").is_none(), "{version}");
+        // The optional target is called without content, and refuses a body.
+        let request = || {
+            sdk::request(
+                kind,
+                &data(&document),
+                &json!({"path": "/optional", "method": "post"}),
+                None,
+            )
+        };
+        assert!(matches!(
+            OpenApi::default().pre_request(&request(), None),
+            Ok(openbindings_openapi::PreRequest::Ready)
+        ));
+        let value = openbindings::JsonValue::parse(r#"{"body":"AAE="}"#).unwrap();
+        assert!(matches!(
+            OpenApi::default().pre_request(&request(), Some(&value)),
+            Ok(openbindings_openapi::PreRequest::Refused(_))
+        ));
+    }
+    // A key that is not a media type makes the body unusable beside a JSON key too, so no
+    // body is sent.
+    let document = json!({
+        "openapi": "3.1.2",
+        "info": {"title": "Unusable", "version": "1"},
+        "servers": [{"url": "https://api.example.test"}],
+        "paths": {"/items": {"post": {
+            "requestBody": {"content": {"application/json": {}, "not a media type": {}}},
+            "responses": {"204": {"description": "empty"}}
+        }}}
+    })
+    .to_string();
+    let request = sdk::request(
+        KIND_31,
+        &data(&document),
+        &json!({"path": "/items", "method": "post"}),
+        None,
+    );
+    let value = openbindings::JsonValue::parse(r#"{"body":{"a":1}}"#).unwrap();
+    assert!(matches!(
+        OpenApi::default().pre_request(&request, Some(&value)),
+        Ok(openbindings_openapi::PreRequest::Refused(
+            "request-media-unchosen"
+        ))
+    ));
+}

@@ -285,17 +285,29 @@ impl RequestMedia {
         }
         let mut media = Self::from_keys(body.media.iter().map(|media| media.media_type.as_str()));
         media.openapi30 = openapi30;
+        // The client describes only the keys that are media types; a declared key it left
+        // out is not one, and makes the request body unusable (OA31-035).
+        let declared = body
+            .declaration
+            .target
+            .get("content")
+            .and_then(|content| content.members().map(Iterator::count));
+        media.unusable |= declared.is_some_and(|keys| keys != body.media.len());
         // A body declaring no media key this implementation reads cannot be sent.
         if media.keys.is_empty() {
             return Err("request-media-unimplemented");
         }
         // `multipart/*` types other than `multipart/form-data` are outside the kinds
-        // (OA31-132, applied by OA31-073); a body that can take no other media cannot be
-        // sent, and its target is excluded under that rule.
-        if media
-            .keys
-            .iter()
-            .all(|key| key.media.kind == "multipart" && key.media.subtype != "form-data")
+        // (OA31-132, applied by OA31-073). A required body whose every key is such a type
+        // cannot be sent, and its target is excluded under that rule. An optional one leaves
+        // the target a request without content (OA31-055), and a body with a key that is not
+        // a media type is unusable (OA31-035), which is no exclusion.
+        if body.required
+            && !media.unusable
+            && media
+                .keys
+                .iter()
+                .all(|key| key.media.kind == "multipart" && key.media.subtype != "form-data")
         {
             return Err(crate::pull::MEDIA_EXCLUDED);
         }
@@ -343,6 +355,11 @@ impl RequestMedia {
             unusable,
             openapi30: false,
         }
+    }
+    /// Whether a declared key makes the request body unusable (OA31-035): one that is not a
+    /// media type or range, carries `boundary` or holds CR or LF, or one equal to another.
+    pub fn unusable(&self) -> bool {
+        self.unusable
     }
     pub fn retained_bytes(&self) -> usize {
         self.keys.iter().fold(0usize, |n, key| {

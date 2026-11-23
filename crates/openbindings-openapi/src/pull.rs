@@ -31,6 +31,10 @@ const PROFILE_UNSUPPORTED: &str = "This implementation cannot faithfully represe
 /// The reason a target is excluded when its request body declares only `multipart/*` types
 /// other than `multipart/form-data`, which the kinds exclude (OA31-132).
 pub(crate) const MEDIA_EXCLUDED: &str = "request-media-excluded";
+/// The reason a target is not offered when its required request body declares a key that is
+/// not a media type, carries `boundary`, holds CR or LF or repeats another, which makes the
+/// body unusable (OA31-035).
+pub(crate) const MEDIA_UNUSABLE: &str = "request-media-unusable";
 /// The rule that applies that exclusion; the 3.0 kind incorporates it.
 const MEDIA_EXCLUDED_RULE: &str = "OA31-073";
 const MEDIA_EXCLUDED_MESSAGE: &str = "The request body declares only multipart media other than multipart/form-data, which the kind excludes.";

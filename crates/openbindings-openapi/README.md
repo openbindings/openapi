@@ -565,7 +565,8 @@ that each carry one. A `media` that no declared key matches makes the binding un
 with or without a body. Two declared keys equal under these comparisons, such as
 `application/json` and `Application/JSON`, and a key that does not parse, carries
 `boundary` or holds CR or LF, make the request body unusable: no body is sent, with or
-without `media`.
+without `media`. The client describes only the keys that parse, so the adapter counts the
+declared keys against the ones described.
 
 The body becomes content by the first row of the kinds' content table that matches the
 media type chosen:
@@ -581,9 +582,11 @@ media type chosen:
 A body of another JSON type refuses before any request. JSON Patch and Merge Patch are
 `+json` media types, so a PATCH body in either is sent as its JSON text. Without a body
 no media is chosen. A request body whose only keys are `multipart/*` types other than
-`multipart/form-data`, which the kinds exclude, cannot be sent, and its target is not
-offered: a pull reports it `excluded` under rule `OA31-073`, which applies that exclusion of
-OA31-132 (`openbindings.openapi.request-media-excluded`).
+`multipart/form-data`, which the kinds exclude, cannot be sent. When it is required, its
+target is not offered: a pull reports it `excluded` under rule `OA31-073`, which applies
+that exclusion of OA31-132 (`openbindings.openapi.request-media-excluded`). When it is
+optional, a call without a body is sent (OA31-055) and a pull offers the target without
+its body; a body with a key that does not parse is unusable, which is no exclusion.
 
 A form body is fields in ascending order of the member names' UTF-16 code units, a
 member's own fields in order. A member whose Encoding Object sets `style`, `explode` or
@@ -1222,8 +1225,11 @@ a part it cannot carry (one whose schema or `items` declares `contentEncoding` i
 refuses whatever its value ([what waits on the client](#what-waits-on-the-client)) keeps
 it from being offered. A schema that declares no `properties` is offered when the client
 reads a schema for its members. Another `multipart` type, which the kinds exclude, is never written. A
-target whose request media nothing can choose is omitted as `request-media-unchosen`,
-though a binding naming a media type is still called. When the kinds' own choice is a form
+target whose required request body nothing can choose media for is omitted as
+`request-media-unchosen`, or `request-media-unusable` when a declared key makes the body
+unusable, though a binding naming a media type is still called; an optional one is left
+out of the input and the binding and disclosed as `request-body-not-sendable`. When the
+kinds' own choice is a form
 no body is offered under, the only key declared, a required body omits the target as
 `form-body-unimplemented`, and an optional one is left out of the input and the binding
 and disclosed as `request-body-not-sendable`. The pull's choice and its projection ask the
@@ -1280,7 +1286,8 @@ when a success response declares a schema for content that reaches the caller as
 or under a media range;
 `callbacks-not-represented` for an operation's callbacks; `parameter-not-sendable` for a
 parameter left out because its value could not be sent; `request-body-not-sendable` for an
-optional request body left out because no body could be sent under its form.
+optional request body left out because no body could be sent under its form, or under any
+media it declares.
 
 The client resolves protocol references for parameters, request bodies, responses and
 supplied Path Items using the source edition, and each schema's lexical context decides
@@ -1303,8 +1310,8 @@ has a binding under the target's binding key, the target is omitted as
 implementation-unsupported with `openbindings.openapi.binding-key-occupied`; the key is
 never changed to avoid it. Implementation-unsupported omissions carry the target's
 operation pointer as `details.target` and, when it has one, its key as `item`. Each
-webhook is reported as `excluded` under rule `OA31-025`, and so is a target whose request
-body declares only `multipart/*` types other than `multipart/form-data`, under rule
+webhook is reported as `excluded` under rule `OA31-025`, and so is a target whose required
+request body declares only `multipart/*` types other than `multipart/form-data`, under rule
 `OA31-073` (`request-media-excluded`); a TRACE target stays implementation-unsupported
 (`unqualified-method`), whatever its body. A report is exhaustive when the
 supplied resources establish every interaction; otherwise its limitation is

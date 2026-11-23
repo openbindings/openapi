@@ -1111,17 +1111,28 @@ impl<'a> Projector<'a> {
         let mut body = None;
         let mut media = None;
         if let (Some(declared), Some(requested)) = (&d.request_body, &profile.body) {
-            let Some((written, index, row)) = requested.choose() else {
-                return Ok(Err("request-media-unchosen"));
-            };
+            // No media can be chosen for a body: a required one leaves the target nothing
+            // this implementation can call, and an optional one is left out of the input and
+            // the binding, as an optional form no body is offered under is.
+            let chosen = requested.choose();
+            if chosen.is_none() && declared.required {
+                return Ok(Err(if requested.unusable() {
+                    crate::pull::MEDIA_UNUSABLE
+                } else {
+                    "request-media-unchosen"
+                }));
+            }
             // No form body is offered under the chosen media: a required body leaves the
             // target nothing this implementation can call, and an optional one is left out
             // of the input and the binding. A form's members sent as octets are projected
             // as the Base64 strings their values are.
-            let projected = requested.projected(written.as_deref());
+            let projected = chosen
+                .as_ref()
+                .and_then(|(written, ..)| requested.projected(written.as_deref()));
             if projected.is_none() && declared.required {
                 return Ok(Err(FORM_UNIMPLEMENTED));
             }
+            let (written, index, row) = chosen.unwrap_or((None, usize::MAX, Row::Other));
             let schema = declared.media.get(index).and_then(|m| m.schema.as_ref());
             let member = match (row, schema, projected) {
                 (_, _, None) => {
