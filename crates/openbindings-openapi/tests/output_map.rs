@@ -170,11 +170,19 @@ async fn a_2xx_becomes_an_object_of_its_content_and_header_fields() {
                 "[1,2]",
                 Err(CODE_RESPONSE.to_owned()),
             ),
-            // A spread member sharing a header member's name cannot become a value.
+            // A spread member sharing a header member's name cannot become a value, whether
+            // or not that field is present in the response (R3-2).
             (
                 json!({"body": "*", "header": {"etag": "etag"}}),
                 200,
                 vec![json, ("ETag", "\"v3\"")],
+                r#"{"etag":"body"}"#,
+                Err(CODE_RESPONSE.to_owned()),
+            ),
+            (
+                json!({"body": "*", "header": {"etag": "etag"}}),
+                200,
+                vec![json],
                 r#"{"etag":"body"}"#,
                 Err(CODE_RESPONSE.to_owned()),
             ),
