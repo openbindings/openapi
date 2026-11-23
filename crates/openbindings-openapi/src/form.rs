@@ -628,14 +628,6 @@ fn member(
     {
         return None;
     }
-    let declared = match encoding.as_ref().and_then(|e| e.get("contentType")) {
-        Some(declared) => {
-            let text = declared.as_str()?.trim_matches([' ', '\t']).to_owned();
-            let kind = content_type(&text)?;
-            Some((text, kind))
-        }
-        None => None,
-    };
     // A declared `contentType` applies to the member, and to each item of an array.
     // Otherwise an array's items take the media type its `items` schema gives them under an
     // array property schema, and the property schema's own otherwise.
@@ -650,10 +642,19 @@ fn member(
         property
     };
     // A 3.0 string declaring `format: byte` is Base64 text, which form-urlencoded content
-    // sends as its own text, even beside a `contentType` (OA30-020).
+    // sends as its own text, whatever its `contentType` (OA30-020): that row is decided
+    // before the `contentType` is read, so a list or range there changes nothing.
     let (declared, kind) = if openapi30 && byte_string(governing) {
         (None, Kind::Text)
     } else {
+        let declared = match encoding.as_ref().and_then(|e| e.get("contentType")) {
+            Some(declared) => {
+                let text = declared.as_str()?.trim_matches([' ', '\t']).to_owned();
+                let kind = content_type(&text)?;
+                Some((text, kind))
+            }
+            None => None,
+        };
         let kind = match &declared {
             Some((_, kind)) => *kind,
             None => rules.default_kind(governing),

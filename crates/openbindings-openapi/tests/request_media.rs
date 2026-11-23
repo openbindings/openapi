@@ -1125,6 +1125,56 @@ async fn a_form_urlencoded_member_declaring_content_encoding_is_its_own_text() {
 }
 
 #[tokio::test]
+async fn an_openapi_30_byte_member_is_its_own_text_whatever_its_content_type() {
+    // OA30-020: in form-urlencoded content a 3.0 `string` with `format: byte` is sent as its
+    // own text, even beside a `contentType`, so a list or range there, which a member without
+    // `format: byte` cannot take (OA31-078), changes nothing.
+    let mut document = document("3.0.4");
+    let paths = document["paths"].as_object_mut().unwrap();
+    for (path, content_type) in [
+        ("/one", "image/png"),
+        ("/list", "image/png, image/jpeg"),
+        ("/range", "image/*"),
+    ] {
+        paths.insert(
+            path.into(),
+            json!({"post": {
+                "requestBody": {"content": {"application/x-www-form-urlencoded": {
+                    "schema": {"type": "object", "properties": {
+                        "icon": {"type": "string", "format": "byte"},
+                        "logo": {"type": "string"}
+                    }},
+                    "encoding": {"icon": {"contentType": content_type}, "logo": {"contentType": content_type}}
+                }}},
+                "responses": {"204": {"description": "empty"}}
+            }}),
+        );
+    }
+    let src = source(KIND_30, &document, None);
+    for path in ["/one", "/list", "/range"] {
+        let wire = send(&src, path, "post", None, r#"{"body":{"icon":"AAE+/w=="}}"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            wire.body.as_deref(),
+            Some("icon=AAE%2B%2Fw%3D%3D"),
+            "{path}"
+        );
+    }
+    // A member without `format: byte` still cannot take a list or range.
+    for path in ["/list", "/range"] {
+        assert_eq!(
+            send(&src, path, "post", None, r#"{"body":{"logo":"AAE="}}"#)
+                .await
+                .unwrap_err()
+                .code(),
+            "ERR_REFUSED",
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_form_array_member_is_one_field_per_item_under_its_media_type() {
     // OA31-080: an array member is one field per item, each with the media type OA31-078
     // gives it, a declared `contentType` included; a null item contributes nothing. An item
