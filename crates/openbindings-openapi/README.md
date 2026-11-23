@@ -173,16 +173,16 @@ native hosts retain `Send` when their futures and captured state are `Send`.
 
 This section states what the two kinds mean as this implementation applies them. Their
 meaning is the third revision of the candidate `openbindings.openapi-3.1@1` text, at
-specification commit `34ce347`, which carries rulings R3-1, R3-2 and R3-4 to R3-12. Where the
+specification commit `3cb2f43`, which carries rulings R3-1, R3-2 and R3-4 to R3-13. Where the
 kinds allow something this implementation does not handle yet, it refuses before any
 request, and each part below says what it refuses for now; the kinds allow any refusal
 before the first request. Some rules need client changes to apply in full; see
 [what waits on the client](#what-waits-on-the-client).
 
 The candidate's conformance corpus runs as a test, `tests/conformance.rs`, through the
-SDK's binding invoker with a scripted transport. Of its 395 vectors, 328 pass and 67 are
+SDK's binding invoker with a scripted transport. Of its 396 vectors, 329 pass and 67 are
 refused before any request where the kinds send one or reach another outcome; none fails.
-The 3.0 kind's delta corpus runs beside it: of its 49 vectors, 42 pass and 7 are refused,
+The 3.0 kind's delta corpus runs beside it: of its 50 vectors, 43 pass and 7 are refused,
 and none fails. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` or `tests/fixtures/conformance-30/COVERAGE.txt`.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
