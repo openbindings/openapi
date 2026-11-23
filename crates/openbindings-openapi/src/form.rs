@@ -6,9 +6,11 @@
 //! serialized as a `query` parameter with those fields would be. Each other member takes
 //! the media branch: its media type is its Encoding Object's `contentType`, else OAS's
 //! default for its property schema, and its content is its value under that media type by
-//! the content table. Names and values are percent-encoded as in a query, `~` as `%7E`
-//! too, and a line break in a media-branch text value is sent as `%0D%0A`. A null member
-//! or item contributes nothing.
+//! the content table. A style-branch member's names and values are percent-encoded as in a
+//! query. A media-branch member's name and value take the URL Standard's
+//! `application/x-www-form-urlencoded` serializer: a space as `+`, ASCII alphanumerics and
+//! `*-._` as themselves, every other octet `%HH`, and a line break in a text value sent as
+//! `%0D%0A`. A null member or item contributes nothing.
 //!
 //! Not implemented here, and refused before sending: a property schema or Media Type
 //! schema reached through `$ref`, a schema of another dialect, and `allowReserved`.
@@ -76,7 +78,7 @@ pub(crate) fn urlencoded(
             Some(kind) => kind,
             None => default_kind(property.as_ref()),
         };
-        let encoded_name = encode(name);
+        let encoded_name = serialize(name.as_bytes());
         if value.kind() == JsonKind::Array && kind != Kind::Json {
             // One field per item, each with the media type its items schema gives it.
             let items = property.as_ref().and_then(|p| p.get("items"));
@@ -92,12 +94,12 @@ pub(crate) fn urlencoded(
                     continue;
                 }
                 let octets = member_octets(item, item_kind, number_chars)?;
-                fields.push((encoded_name.clone(), encode_octets(&octets)));
+                fields.push((encoded_name.clone(), serialize(&octets)));
             }
             continue;
         }
         let octets = member_octets(value, kind, number_chars)?;
-        fields.push((encoded_name, encode_octets(&octets)));
+        fields.push((encoded_name, serialize(&octets)));
     }
     let mut text = String::new();
     for (i, (name, value)) in fields.iter().enumerate() {
@@ -387,16 +389,30 @@ fn styled_fields(
     Some(())
 }
 
-/// Text percent-encoded as a form names and values are: every octet outside RFC 3986's
-/// unreserved set, and `~` too, in uppercase hexadecimal.
+/// Text percent-encoded as query names and values are: every octet outside RFC 3986's
+/// unreserved set (section 2.3) in uppercase hexadecimal, so `~` stays and a space is
+/// `%20`.
 fn encode(text: &str) -> String {
-    encode_octets(text.as_bytes())
+    let mut out = String::with_capacity(text.len());
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
-fn encode_octets(octets: &[u8]) -> String {
+/// Octets as the URL Standard's `application/x-www-form-urlencoded` serializer writes a
+/// name or value (section 5.2): a space as `+`, ASCII alphanumerics and `*-._` as
+/// themselves, and every other octet in uppercase hexadecimal.
+pub(crate) fn serialize(octets: &[u8]) -> String {
     let mut out = String::with_capacity(octets.len());
     for &b in octets {
-        if b.is_ascii_alphanumeric() || b"-._".contains(&b) {
+        if b.is_ascii_alphanumeric() || b"*-._".contains(&b) {
             out.push(char::from(b));
+        } else if b == b' ' {
+            out.push('+');
         } else {
             out.push_str(&format!("%{b:02X}"));
         }

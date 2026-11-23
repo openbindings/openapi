@@ -417,18 +417,22 @@ no media is chosen. A request body whose only keys are `multipart/*` is
 implementation-unsupported (`openbindings.openapi.request-media-unimplemented`).
 
 A form body is fields in ascending order of the member names' UTF-16 code units, a
-member's own fields in order, each name and value percent-encoded as in a query and `~`
-as `%7E` too. A member whose Encoding Object sets `style`, `explode` or `allowReserved`
-is serialized as a `query` parameter with those fields would be; any other member is its
-value under its Encoding Object's `contentType`, or OAS's default for its property schema
-(`object` JSON, `string`, `number`, `integer` or `boolean` text, a `string` with
-`contentEncoding` its own text, a schema without `type` Base64 octets, none by the
-value's JSON type), with JSON compact and its members sorted, and a line break in text
-sent as `%0D%0A`. An array member is one field per item, and null contributes nothing.
-The client's own form encoder spells a space `+` and leaves `*` and `~` as written, so
-the adapter writes these octets itself. Refused for now: a property schema reached
-through `$ref`, a schema of another dialect or OAS 3.0's, whose defaults differ,
-`allowReserved`, and a `contentType` list or range, which the kinds exclude.
+member's own fields in order. A member whose Encoding Object sets `style`, `explode` or
+`allowReserved` is serialized as a `query` parameter with those fields would be, its names
+and values percent-encoded as in a query (a space `%20`, `*` `%2A`, `~` as written). Any
+other member is its value under its Encoding Object's `contentType`, or OAS's default for
+its property schema (`object` JSON, `string`, `number`, `integer` or `boolean` text, a
+`string` with `contentEncoding` its own text, a schema without `type` Base64 octets, none
+by the value's JSON type), with JSON compact and its members sorted; its name and value
+take the URL Standard's `application/x-www-form-urlencoded` serializer: a space `+`, ASCII
+alphanumerics and `*-._` as themselves, every other octet `%HH`, and a line break in text
+`%0D%0A` (ruling R3-5). An array member is one field per item, and null contributes
+nothing. The client's own form writer spells these the same way, but it refuses a
+`contentEncoding` member and a Base64 octet member, which the kinds send, and leaves a
+line break as written, so the adapter writes these octets itself. Refused for now: a
+property schema reached through `$ref`, a schema of another dialect or OAS 3.0's, whose
+defaults differ, `allowReserved`, and a `contentType` list or range, which the kinds
+exclude.
 
 In the 3.0 kind a request body on GET, HEAD or DELETE has no meaning: it is never sent, a
 supplied `body` refuses, and the proposed input schema has no `body`. In the 3.1 kind

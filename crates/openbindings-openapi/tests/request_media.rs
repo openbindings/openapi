@@ -376,7 +376,7 @@ async fn a_get_or_delete_request_body_has_meaning_only_in_the_31_kind() {
 }
 
 #[tokio::test]
-async fn form_bodies_are_fields_in_name_order_encoded_as_a_query() {
+async fn form_bodies_are_fields_in_name_order_and_media_values_form_serialized() {
     for (kind, version) in KINDS {
         let form = |schema: Value, encoding: Value| {
             json!({"post": {
@@ -392,6 +392,13 @@ async fn form_bodies_are_fields_in_name_order_encoded_as_a_query() {
             }}),
             json!({"d": {"style": "deepObject", "explode": true}}),
         ));
+        paths.insert(
+            "/contrast".into(),
+            form(
+                json!({"type": "object", "properties": {"v": {"type": "string"}, "w": {"type": "string"}, "a~ b": {"type": "string"}}}),
+                json!({"w": {"style": "form"}}),
+            ),
+        );
         paths.insert(
             "/reference".into(),
             form(
@@ -422,12 +429,30 @@ async fn form_bodies_are_fields_in_name_order_encoded_as_a_query() {
             continue;
         }
         // Names in UTF-16 order; a number as its numeral, an object as compact JSON with
-        // sorted members, a schema without `type` as Base64 octets, deepObject brackets
-        // encoded, and `~` and `*` encoded too.
+        // sorted members, a schema without `type` as Base64 octets, and deepObject brackets
+        // encoded. A media-branch value takes the URL Standard's form serializer, so `*`
+        // stays and `~` is `%7E`.
         let wire = send(&src, "/form", "post", None, body).await.unwrap();
         assert_eq!(
             wire.body.as_deref(),
-            Some("b=%00%01&d%5Bk%5D=v&n=100&o=%7B%22a%22%3A%22%7E%2A%22%2C%22z%22%3A1%7D"),
+            Some("b=%00%01&d%5Bk%5D=v&n=100&o=%7B%22a%22%3A%22%7E*%22%2C%22z%22%3A1%7D"),
+            "{version}"
+        );
+        // A media-branch name and value spell a space `+`, keep `*` and encode `~`, and a
+        // line break is `%0D%0A`; a style-branch value is encoded as in a query, a space
+        // `%20`, `*` `%2A` and `~` kept.
+        let wire = send(
+            &src,
+            "/contrast",
+            "post",
+            None,
+            r#"{"body":{"v":"a b*~+\n","w":"a b*~+","a~ b":"x"}}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            wire.body.as_deref(),
+            Some("a%7E+b=x&v=a+b*%7E%2B%0D%0A&w=a%20b%2A~%2B"),
             "{version}"
         );
         // Not implemented here, and refused before sending: a property schema reached
