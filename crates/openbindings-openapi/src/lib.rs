@@ -27,9 +27,14 @@ mod security;
 mod server;
 
 use dynamic_openapi_client::graph::DocumentBuilder;
+/// What a host names to implement [`Transport`] and to configure a provider, from the one
+/// client revision this adapter is built with, so a host depends on this crate alone. A
+/// transport companion, such as the client's native or Fetch transport, must come from the
+/// same client revision, or its types are not these.
 pub use dynamic_openapi_client::{
-    Limits,
+    Cancellation, Diagnostic, Header, Limits, Outcome, diagnostics,
     graph::{GraphLimits, ResourceInput, ResourceLayout},
+    transport,
 };
 pub use invocation::{InvocationFuture, Transport};
 use openbindings::{JsonValue, WorkControl};
@@ -114,8 +119,34 @@ impl Default for Options {
     }
 }
 
+/// The kind of a description, picked from its JSON text's `openapi` field: [`KIND_31`] for
+/// `3.1.x`, [`KIND_30`] for `3.0.x`. `None` for any other version, a Swagger 2.0 document,
+/// a missing or malformed `openapi` field, and text that is not one JSON object, YAML
+/// included, which this implementation does not read. A version is three dot-separated
+/// decimal numbers without leading zeros, as the client reads it.
+pub fn kind_for(document: &str) -> Option<&'static str> {
+    let document = JsonValue::parse(document).ok()?;
+    let document = document.view();
+    if document.get("swagger").is_some() {
+        return None;
+    }
+    let version = document.get("openapi")?.as_str()?;
+    let parts: Vec<&str> = version.split('.').collect();
+    let numeric = |part: &&str| {
+        !part.is_empty()
+            && part.bytes().all(|b| b.is_ascii_digit())
+            && !(part.len() > 1 && part.starts_with('0'))
+    };
+    match parts.as_slice() {
+        ["3", "1", patch] if numeric(patch) => Some(KIND_31),
+        ["3", "0", patch] if numeric(patch) => Some(KIND_30),
+        _ => None,
+    }
+}
+
 /// Configuration/source admission category. Messages never include source values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ErrorKind {
     /// Invalid carrier or malformed supplied data.
     InvalidInput,
@@ -178,33 +209,42 @@ impl<T: Transport> sealed::Slot for T {
     const INVOKES: bool = true;
 }
 
-/// Reusable adapter. Description, source checking and pull need no transport; bind
-/// one once with [`Self::with_transport`] to invoke bindings.
+/// Reusable adapter: one source's analysis and, once bound, one transport. Description,
+/// source checking and pull need no transport; bind one with [`Self::with_transport`] to
+/// invoke bindings, or take another provider bound to another transport with
+/// [`Self::share`], which shares this one's options and analysis.
 ///
-/// One immutable prepared source is cached. No mutex is held during source
-/// analysis or host I/O. Concurrent misses may compute duplicate results;
-/// the last completed analysis replaces the single cache entry.
-/// Supplied resources must be reconstructed for an independent cold reload.
+/// One immutable prepared source is cached, shared by every provider [`Self::share`]
+/// makes. A call, check or pull of another source replaces it, so a host serving several
+/// sources keeps one provider for each and owns that map and its eviction. No mutex is
+/// held during source analysis or host I/O. Concurrent misses may compute duplicate
+/// results; the last completed analysis replaces the single cache entry. Supplied
+/// resources must be reconstructed for an independent cold reload.
 pub struct OpenApi<T = ()> {
-    options: Options,
+    options: Arc<Options>,
     transport: T,
-    cached: Mutex<Option<Arc<analysis::Prepared>>>,
+    cached: Arc<Mutex<Option<Arc<analysis::Prepared>>>>,
     #[cfg(test)]
-    preparations: std::sync::atomic::AtomicUsize,
+    preparations: Arc<std::sync::atomic::AtomicUsize>,
     /// Schema comparisons pulls have made.
     #[cfg(test)]
-    comparisons: std::sync::atomic::AtomicUsize,
+    comparisons: Arc<std::sync::atomic::AtomicUsize>,
+    /// Targets pulls have projected.
+    #[cfg(test)]
+    projections: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl Default for OpenApi<()> {
     fn default() -> Self {
         Self {
-            options: Options::default(),
+            options: Arc::new(Options::default()),
             transport: (),
-            cached: Mutex::new(None),
+            cached: Arc::default(),
             #[cfg(test)]
-            preparations: std::sync::atomic::AtomicUsize::new(0),
+            preparations: Arc::default(),
             #[cfg(test)]
-            comparisons: std::sync::atomic::AtomicUsize::new(0),
+            comparisons: Arc::default(),
+            #[cfg(test)]
+            projections: Arc::default(),
         }
     }
 }
@@ -219,7 +259,7 @@ impl OpenApi<()> {
                 .map_err(|_| Error::new(ErrorKind::InvalidInput, "resource-admission"))?;
         }
         Ok(Self {
-            options,
+            options: Arc::new(options),
             ..Self::default()
         })
     }
@@ -235,6 +275,26 @@ impl<T> OpenApi<T> {
             preparations: self.preparations,
             #[cfg(test)]
             comparisons: self.comparisons,
+            #[cfg(test)]
+            projections: self.projections,
+        }
+    }
+    /// Another provider bound to `transport`, sharing this one's options and its cached
+    /// analysis: a source analyzed through either is not analyzed again through the other.
+    /// Making one costs two reference counts, so a host can bind a transport per tenant,
+    /// per deadline or per call, such as one that records what each request of one call
+    /// showed. Either provider may be dropped first.
+    pub fn share<H: Transport>(&self, transport: H) -> OpenApi<H> {
+        OpenApi {
+            options: self.options.clone(),
+            transport,
+            cached: self.cached.clone(),
+            #[cfg(test)]
+            preparations: self.preparations.clone(),
+            #[cfg(test)]
+            comparisons: self.comparisons.clone(),
+            #[cfg(test)]
+            projections: self.projections.clone(),
         }
     }
     /// The analysis of one source, given its kind label and optional data.
@@ -388,6 +448,59 @@ mod cache_tests {
             ..Default::default()
         };
         assert!(prepare(&OpenApi::new(options).unwrap(), &a, &control).is_err());
+    }
+
+    #[test]
+    fn a_shared_provider_uses_the_analysis_of_the_one_it_shares() {
+        use dynamic_openapi_client::transport::PreparedRequest;
+        let unbound = OpenApi::default();
+        let control = CancellationToken::new();
+        let a = data("https://a.invalid/doc.json");
+        let first = prepare(&unbound, &a, &control).unwrap();
+        // Two transports over the one analysis, either way round, and neither analyzes.
+        let transport = |_: PreparedRequest, _: dynamic_openapi_client::Cancellation| async {
+            Outcome::not_dispatched(diagnostics::HostRefusal::Unavailable.into(), false, None)
+        };
+        let one = unbound.share(transport);
+        let two = one.share(transport);
+        for provider in [&one, &two] {
+            let same = provider.prepare(KIND_31, Some(&a), &control).unwrap();
+            assert!(Arc::ptr_eq(&first, &same));
+        }
+        assert_eq!(unbound.preparations.load(Ordering::Relaxed), 1);
+        // Another source through one of them replaces the entry they all share.
+        let b = data("https://b.invalid/doc.json");
+        let other = two.prepare(KIND_31, Some(&b), &control).unwrap();
+        drop(two);
+        assert!(Arc::ptr_eq(
+            &other,
+            unbound.cached.lock().unwrap().as_ref().unwrap()
+        ));
+        assert_eq!(one.preparations.load(Ordering::Relaxed), 2);
+        assert!(Arc::ptr_eq(&one.options, &unbound.options));
+    }
+
+    #[test]
+    fn a_document_names_its_kind_by_its_openapi_version() {
+        for (document, kind) in [
+            (r#"{"openapi":"3.1.2"}"#, Some(KIND_31)),
+            (r#"{"openapi":"3.1.0","info":{}}"#, Some(KIND_31)),
+            (r#"{"openapi":"3.0.4"}"#, Some(KIND_30)),
+            (r#"{"openapi":"3.0.10"}"#, Some(KIND_30)),
+            (r#"{"openapi":"3.2.0"}"#, None),
+            (r#"{"openapi":"3.1"}"#, None),
+            (r#"{"openapi":"3.01.0"}"#, None),
+            (r#"{"openapi":"3.1.02"}"#, None),
+            (r#"{"openapi":"3.1.x"}"#, None),
+            (r#"{"openapi":3.1}"#, None),
+            (r#"{"swagger":"2.0"}"#, None),
+            (r#"{"swagger":"2.0","openapi":"3.1.0"}"#, None),
+            (r#"{"info":{}}"#, None),
+            ("openapi: 3.1.0\n", None),
+            ("[]", None),
+        ] {
+            assert_eq!(kind_for(document), kind, "{document}");
+        }
     }
 
     #[test]
