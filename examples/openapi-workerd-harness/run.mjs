@@ -6,13 +6,16 @@
 //
 // Every credential here is an obviously fake test value.
 import http from 'node:http';
-import net from 'node:net';
 import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { spawn, execFileSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
+import {
+  KIND_31, COMPATIBILITY_DATE, COMPATIBILITY_FLAGS, sleep, writeConfig, startWorkerd as start, stopWorkerd,
+  job, cpuSeconds, largeDescription, stats, withoutNames,
+} from './workerd.mjs';
 
 const { values: options } = parseArgs({
   options: {
@@ -32,18 +35,10 @@ const CALLS = Number(options.calls);
 const BATCHES = Number(options.batches);
 const OUT = path.resolve(options.out);
 const GENERATED = path.resolve(options.generated);
-const WORKER = path.join(import.meta.dirname, 'worker.mjs');
-const KIND_31 = 'local.openapi-3.1.r3';
-// Flags the client's Worker profile names that this workerd's date does not already
-// imply; url_standard, fetch_standard_url, brotli_content_encoding and
-// http_headers_getsetcookie are defaults by this date.
-const COMPATIBILITY_DATE = '2026-04-10';
-const COMPATIBILITY_FLAGS = ['enable_request_signal', 'no_nodejs_compat'];
 const KEY = 'fake-key-0000';
 const BEARER = 'fake-bearer-0000';
 const STRICT = { fetch: 'strict' };
 const HOST_MANAGED = { fetch: 'host-managed' };
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Origins. Every request each receives is appended to one shared log, in arrival order.
 const received = [];
@@ -123,102 +118,7 @@ function routeD(entry, req, res) {
   reply(res, 500, '{"unscripted":true}');
 }
 
-// workerd.
-function* walk(directory) {
-  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-    const file = path.join(directory, entry.name);
-    if (entry.isDirectory()) yield* walk(file);
-    else yield file;
-  }
-}
-function writeConfig(directory, harness) {
-  fs.rmSync(directory, { recursive: true, force: true });
-  fs.mkdirSync(directory, { recursive: true });
-  const modules = ['(name = "worker.mjs", esModule = embed "worker.mjs")'];
-  if (harness) {
-    fs.copyFileSync(WORKER, path.join(directory, 'worker.mjs'));
-    fs.cpSync(GENERATED, path.join(directory, 'generated'), { recursive: true });
-    for (const file of walk(path.join(directory, 'generated'))) {
-      const name = path.relative(path.join(directory, 'generated'), file).split(path.sep).join('/');
-      const embedded = JSON.stringify(`generated/${name}`);
-      if (name.endsWith('.js')) modules.push(`(name = ${JSON.stringify(name)}, esModule = embed ${embedded})`);
-      else if (name.endsWith('_bg.wasm')) modules.push(`(name = ${JSON.stringify(name)}, wasm = embed ${embedded})`);
-    }
-  } else {
-    // The startup baseline: the same profile and network with no Wasm module.
-    fs.writeFileSync(path.join(directory, 'worker.mjs'), "export default { fetch() { return new Response('ready'); } };\n");
-  }
-  fs.writeFileSync(
-    path.join(directory, 'config.capnp'),
-    `using Workerd = import "/workerd/workerd.capnp";
-const config :Workerd.Config = (
-  services = [
-    (name = "main", worker = (
-      modules = [${modules.join(', ')}],
-      compatibilityDate = ${JSON.stringify(COMPATIBILITY_DATE)},
-      compatibilityFlags = [${COMPATIBILITY_FLAGS.map((f) => JSON.stringify(f)).join(', ')}]
-    )),
-    # The Worker's global fetch: loopback addresses only, so every run stays offline.
-    (name = "internet", network = (allow = ["local"]))
-  ],
-  sockets = [(name = "http", address = "127.0.0.1:0", http = (), service = "main")]
-);
-`,
-  );
-}
-async function freePort() {
-  const probe = net.createServer();
-  await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
-  const { port } = probe.address();
-  await new Promise((resolve) => probe.close(resolve));
-  return port;
-}
-async function startWorkerd(directory) {
-  const port = await freePort();
-  const started = performance.now();
-  const child = spawn(options.workerd, ['serve', 'config.capnp', '--socket-addr', `http=127.0.0.1:${port}`], {
-    cwd: directory,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  let log = '';
-  child.stdout.on('data', (bytes) => (log += bytes));
-  child.stderr.on('data', (bytes) => (log += bytes));
-  const base = `http://127.0.0.1:${port}`;
-  for (let n = 0; n < 1000; n++) {
-    if (child.exitCode !== null) throw new Error(`workerd exited: ${log}`);
-    try {
-      const response = await fetch(`${base}/ready`, { signal: AbortSignal.timeout(1000) });
-      if (response.ok) {
-        await response.text();
-        return { child, base, readyMs: performance.now() - started, log: () => log };
-      }
-    } catch {}
-    await sleep(5);
-  }
-  child.kill('SIGKILL');
-  throw new Error(`workerd did not become ready: ${log}`);
-}
-async function stopWorkerd(worker) {
-  if (worker.child.exitCode !== null) return;
-  const exited = new Promise((resolve) => worker.child.once('exit', resolve));
-  worker.child.kill('SIGTERM');
-  await Promise.race([exited, sleep(5000).then(() => worker.child.kill('SIGKILL'))]);
-}
-async function job(worker, pathname, body) {
-  const response = await fetch(worker.base + pathname, {
-    method: 'POST',
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(300_000),
-  });
-  const text = await response.text();
-  if (!response.ok) throw new Error(`${pathname} ${response.status}: ${text}\n${worker.log()}`);
-  return JSON.parse(text);
-}
-// The workerd process's CPU seconds so far, as ps reports them (10 ms resolution).
-function cpuSeconds(pid) {
-  const text = execFileSync('ps', ['-o', 'time=', '-p', String(pid)], { encoding: 'utf8' }).trim();
-  return text.split(':').reduce((total, part) => total * 60 + Number(part), 0);
-}
+const startWorkerd = (directory) => start(options.workerd, directory);
 
 // Checks.
 const checks = [];
@@ -282,52 +182,6 @@ function probeDescription(origin) {
     },
   });
 }
-// 150 collections, each with a GET by id and a POST: 300 operations.
-function largeDescription(origin) {
-  const paths = {};
-  const item = { $ref: '#/components/schemas/Item' };
-  for (let n = 0; n < 150; n++) {
-    paths[`/r${n}/items/{id}`] = {
-      get: {
-        operationId: `getItem${n}`,
-        summary: `Read one item of collection ${n}`,
-        parameters: [
-          { name: 'id', in: 'path', required: true, schema: { type: 'string', minLength: 1 } },
-          { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 100 } },
-          { name: 'cursor', in: 'query', schema: { type: 'string' } },
-        ],
-        responses: { 200: { description: 'The item', content: { 'application/json': { schema: item } } }, 404: { description: 'Missing' } },
-      },
-    };
-    paths[`/r${n}/items`] = {
-      post: {
-        operationId: `createItem${n}`,
-        summary: `Create an item in collection ${n}`,
-        requestBody: { required: true, content: { 'application/json': { schema: { $ref: '#/components/schemas/NewItem' } } } },
-        responses: { 201: { description: 'Created', content: { 'application/json': { schema: item } } } },
-      },
-    };
-  }
-  return JSON.stringify({
-    openapi: '3.1.2',
-    info: { title: 'Three hundred operations', version: '1' },
-    servers: [{ url: origin }],
-    security: [{ ApiKey: [] }],
-    components: {
-      securitySchemes: { ApiKey: { type: 'apiKey', in: 'header', name: 'X-Api-Key' } },
-      schemas: {
-        Item: {
-          type: 'object',
-          required: ['id', 'n'],
-          properties: { id: { type: 'string' }, n: { type: 'integer' }, tags: { type: 'array', items: { type: 'string' } } },
-        },
-        NewItem: { type: 'object', required: ['n'], properties: { n: { type: 'integer' }, tags: { type: 'array', items: { type: 'string' } } } },
-      },
-    },
-    paths,
-  });
-}
-
 async function proofs(worker) {
   const A = origins.A.url;
   const B = origins.B.url;
@@ -570,43 +424,6 @@ async function baselineStartup(directory) {
   return ready;
 }
 
-function stats(samples) {
-  const sorted = [...samples].sort((a, b) => a - b);
-  const middle = sorted.length >> 1;
-  const median = sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
-  const round = (x) => Math.round(x * 1000) / 1000;
-  return { median: round(median), min: round(sorted[0]), max: round(sorted.at(-1)), n: sorted.length };
-}
-// The module without its name section, which carries function names only.
-function withoutNames(bytes) {
-  const kept = [bytes.subarray(0, 8)];
-  let at = 8;
-  const leb = () => {
-    let value = 0;
-    let shift = 0;
-    for (;;) {
-      const byte = bytes[at++];
-      value += (byte & 0x7f) * 2 ** shift;
-      shift += 7;
-      if (byte < 0x80) return value;
-    }
-  };
-  while (at < bytes.length) {
-    const start = at;
-    const id = bytes[at++];
-    const size = leb();
-    const end = at + size;
-    let name = null;
-    if (id === 0) {
-      const length = leb();
-      name = bytes.subarray(at, at + length).toString('utf8');
-    }
-    if (name !== 'name') kept.push(bytes.subarray(start, end));
-    at = end;
-  }
-  return Buffer.concat(kept);
-}
-
 async function main() {
   fs.mkdirSync(OUT, { recursive: true });
   await startOrigin('A', routeA);
@@ -614,8 +431,8 @@ async function main() {
   await startOrigin('D', routeD);
   const harnessDir = path.join(OUT, 'worker');
   const baselineDir = path.join(OUT, 'baseline');
-  writeConfig(harnessDir, true);
-  writeConfig(baselineDir, false);
+  writeConfig(harnessDir, { generated: GENERATED });
+  writeConfig(baselineDir);
   const wasm = fs.readFileSync(path.join(GENERATED, 'openapi_workerd_harness_bg.wasm'));
   const stripped = withoutNames(wasm);
   const results = {
