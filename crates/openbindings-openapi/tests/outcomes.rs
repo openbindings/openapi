@@ -521,3 +521,44 @@ async fn a_request_the_host_never_dispatched_was_not_sent() {
         assert_eq!(seen.borrow().len(), 1);
     }
 }
+
+#[tokio::test]
+async fn a_304_has_no_content_whatever_its_coding() {
+    // OA31-119: a 304 yields no value, like a 204, whatever its `Content-Type` or
+    // `Content-Encoding`, so a binding mapping it succeeds without a value even when the
+    // host leaves the coding named on the wire.
+    for (kind, version) in KINDS {
+        for headers in [
+            vec![],
+            vec![("content-encoding", "gzip".to_owned())],
+            vec![
+                ("content-type", "application/json".to_owned()),
+                ("content-encoding", "br".to_owned()),
+            ],
+        ] {
+            let not_modified = Reply {
+                status: 304,
+                headers: headers.clone(),
+                body: "",
+            };
+            let (result, seen) = run(
+                kind,
+                version,
+                "/open",
+                Some(json!(["304"])),
+                None,
+                vec![not_modified.clone()],
+            )
+            .await;
+            assert_eq!(
+                result.unwrap(),
+                Vec::<String>::new(),
+                "{version} {headers:?}"
+            );
+            assert_eq!(seen.len(), 1);
+            // Unmapped, it is an ordinary non-2xx.
+            let (result, _) = run(kind, version, "/open", None, None, vec![not_modified]).await;
+            assert_eq!(code(&result), CODE_STATUS, "{version} {headers:?}");
+        }
+    }
+}

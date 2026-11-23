@@ -4,8 +4,8 @@
 //! A final response counts only with complete evidence: dispatched with no execution error
 //! and no cancellation, a complete body, and header delivery `Complete` with nothing
 //! omitted; anything less is an exchange failure. Its content then becomes at most one
-//! value: a 204, a response to HEAD and any other response whose content is zero octets
-//! emit none; content on a 205 cannot become a value. Otherwise the `Content-Type` decides:
+//! value: a 204, a 304, a response to HEAD and any other response whose content is zero
+//! octets emit none; content on a 205 cannot become a value. Otherwise the `Content-Type` decides:
 //! JSON media become the JSON value, text a string, and anything else, including no
 //! `Content-Type`, a Base64 string of the octets. Nothing from a header reaches the value.
 use dynamic_openapi_client::{
@@ -65,9 +65,10 @@ pub(crate) fn content(
     let failed = InvocationError::execution_failed;
     let headers = outcome.headers().ok_or_else(failed)?;
     let content = outcome.raw().ok_or_else(failed)?;
-    // HTTP framing ends a 204 and a response to HEAD at the header section, so they carry
-    // no content; delivered bytes there are evidence HTTP cannot produce.
-    if status == 204 || head {
+    // HTTP framing ends a 204, a 304 and a response to HEAD at the header section, so they
+    // carry no content whatever their `Content-Type` or `Content-Encoding` (OA31-119);
+    // delivered bytes there are evidence HTTP cannot produce.
+    if status == 204 || status == 304 || head {
         return if content.is_empty() {
             Ok(None)
         } else {
