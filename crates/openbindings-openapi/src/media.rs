@@ -236,6 +236,32 @@ impl Media {
     }
 }
 
+/// The members of a comma-separated list of media types, as an Encoding Object's
+/// `contentType` may write one: split only at a comma outside a quoted parameter value,
+/// inside which a comma, like a `\`-escaped character, is data (RFC 9110 sections 5.6.1 and
+/// 5.6.4). One media type is a list of one.
+pub(crate) fn list(text: &str) -> Vec<&str> {
+    let mut members = Vec::new();
+    let (mut start, mut quoted, mut escaped) = (0, false, false);
+    for (at, b) in text.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match b {
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            b',' if !quoted => {
+                members.push(&text[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    members.push(&text[start..]);
+    members
+}
+
 /// Whether binding data's `media` is a media type the kinds can read: one concrete media
 /// type, no range, with no `boundary` parameter and no CR or LF. Whether it matches a
 /// declared key is the target's to say, and whether the client reads it ([`Media::client_reads`])

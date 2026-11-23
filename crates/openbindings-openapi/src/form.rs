@@ -1470,7 +1470,8 @@ fn byte_string(property: Option<&Value>) -> bool {
 
 /// Whether every Encoding Object leaves the request body usable, `None` when the encoding
 /// map cannot be read. A media-branch `contentType` that is not one or more media types,
-/// or holds CR or LF, makes it unusable; in `multipart/form-data` so does a required
+/// split only at commas outside quoted parameter values, or holds CR or LF, makes it
+/// unusable; in `multipart/form-data` so does a required
 /// Encoding header other than `Content-Type`, and this implementation counts one reached
 /// through `$ref` among them, since it may be required. An entry that is not an object,
 /// and in multipart a header other than `Content-Type` that is not a Header Object (an
@@ -1489,7 +1490,10 @@ fn encodings_usable(encoding: Option<&Value>, rules: Rules) -> Option<bool> {
             && let Some(declared) = entry.get("contentType")
         {
             let text = declared.as_str()?;
-            if !text.split(',').all(|media| Media::parse(media).is_some()) {
+            if !crate::media::list(text)
+                .into_iter()
+                .all(|media| Media::parse(media).is_some())
+            {
                 return Some(false);
             }
         }
@@ -1579,9 +1583,10 @@ fn property_type(property: Option<&Value>) -> Option<String> {
 }
 
 /// The kind an Encoding Object's `contentType` gives: one concrete media type, by the
-/// content table's rows. A list, a range, or text that is not a media type cannot be sent.
+/// content table's rows. A list, a range, or text that is not a media type cannot be sent; a
+/// comma inside a quoted parameter value makes no list ([`crate::media::list`]).
 fn content_type(declared: &str) -> Option<Kind> {
-    if declared.contains(',') {
+    if crate::media::list(declared).len() > 1 {
         return None;
     }
     let media = Media::parse(declared)?;

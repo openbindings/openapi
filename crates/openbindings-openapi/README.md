@@ -651,7 +651,9 @@ every property schema of a Media Type schema of such a dialect, makes the reques
 unusable, in either form, so no body is sent (`request-body-dialect-unusable`) and a pull
 offers none. Refused for now: a property or `items` schema reached through `$ref`, or in
 the 3.1 kind `$dynamicRef`, a Media Type schema of another dialect that declares no
-property, and a `contentType` list or range, which the kinds exclude.
+property, and a `contentType` list or range, which the kinds exclude. A comma inside a
+quoted parameter value is data, not a list's separator, so `text/plain; note="a,b"` is one
+media type, sent in either form.
 
 A multipart body has the same members, each a part in the same order: a media-branch
 member's part carries `Content-Disposition: form-data; name="<name>"`, with

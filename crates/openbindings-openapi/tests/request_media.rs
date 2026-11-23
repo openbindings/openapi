@@ -1313,3 +1313,65 @@ async fn a_form_array_member_is_one_field_per_item_under_its_media_type() {
         .unwrap();
     assert_eq!(wire.body.as_deref(), Some("x=e&y=%C3%A9"));
 }
+
+#[tokio::test]
+async fn a_comma_inside_a_quoted_content_type_parameter_does_not_make_a_list() {
+    // An Encoding `contentType` is a list only where a comma stands outside a quoted
+    // parameter value: `text/plain; note="a,b"` is one media type, which a form member is
+    // sent under in either form media type, the client reading it in a part as well. A list
+    // whose members hold such commas is still a list, which the kinds exclude for that
+    // member alone; the body stays usable.
+    let one = r#"text/plain; note="a,b""#;
+    let list = r#"text/plain; note="a,b", text/html"#;
+    let mut document = document("3.1.2");
+    let paths = document["paths"].as_object_mut().unwrap();
+    for media in ["application/x-www-form-urlencoded", "multipart/form-data"] {
+        for (name, content_type) in [("one", one), ("list", list)] {
+            paths.insert(
+                format!("/{name}/{}", media.split('/').next().unwrap()),
+                json!({"post": {
+                    "requestBody": {"content": {media: {
+                        "schema": {"type": "object", "properties": {"p": {"type": "string"}, "w": {"type": "string"}}},
+                        "encoding": {"p": {"contentType": content_type}}
+                    }}},
+                    "responses": {"204": {"description": "empty"}}
+                }}),
+            );
+        }
+    }
+    let src = source(KIND_31, &document, None);
+    let wire = send(
+        &src,
+        "/one/application",
+        "post",
+        None,
+        r#"{"body":{"p":"x y"}}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(wire.body.as_deref(), Some("p=x+y"));
+    let wire = send(
+        &src,
+        "/one/multipart",
+        "post",
+        None,
+        r#"{"body":{"p":"x y"}}"#,
+    )
+    .await
+    .unwrap();
+    let body = wire.body.unwrap();
+    assert!(
+        body.contains(&format!("Content-Type: {one}\r\n\r\nx y\r\n")),
+        "{body}"
+    );
+    for path in ["/list/application", "/list/multipart"] {
+        let refused = send(&src, path, "post", None, r#"{"body":{"p":"x y"}}"#).await;
+        assert_eq!(refused.unwrap_err().code(), "ERR_REFUSED", "{path}");
+        assert!(
+            send(&src, path, "post", None, r#"{"body":{"w":"z"}}"#)
+                .await
+                .is_ok(),
+            "{path}"
+        );
+    }
+}
