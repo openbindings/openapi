@@ -59,7 +59,7 @@ before the first request. One rule waits on a client change; see
 client changes to apply in full; see [what waits on the client](#what-waits-on-the-client).
 
 The candidate's conformance corpus runs as a test, `tests/conformance.rs`, through the
-SDK's binding invoker with a scripted transport. Of its 383 vectors, 294 pass and 89 are
+SDK's binding invoker with a scripted transport. Of its 385 vectors, 311 pass and 74 are
 refused before any request where the kinds send one or reach another outcome; none fails.
 Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt`.

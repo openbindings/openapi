@@ -39,7 +39,7 @@ schemas they refer to, relocated; it judges the source's existing bindings side 
 Reloaded documents must pass SDK validation before invocation. It
 implements no published OpenAPI binding standard. The kinds follow the third revision of
 the project's candidate `openbindings.openapi-3.1@1` text, and its conformance corpus runs
-as a test: of 383 vectors, 294 pass and 89 are refused before any request, which the
+as a test: of 385 vectors, 311 pass and 74 are refused before any request, which the
 candidate allows; none fails.
 
 The finite profile admits GET, POST, PUT, PATCH, DELETE, HEAD and OPTIONS for OpenAPI 3.0
@@ -60,7 +60,10 @@ its original budgets unchanged. The stopped measurement examples are compiled an
 linted but never run by CI. This repository carries no historical loop evidence.
 The Wasm probes run in Node, not in a browser or a Worker runtime: native HTTP and
 local Node/Wasm probes do not establish browser/Worker network support or a released
-TypeScript interface API.
+TypeScript interface API. The [workerd harness](examples/openapi-workerd-harness/) runs
+the adapter in a local, offline workerd through the client's Fetch companion, with
+`python3 tools/verify-openapi-workerd.py`; it is qualification code that CI does not run,
+and its README records what it observed and the recommended deployable Wasm build.
 
 Use Rust 1.99.0 with the wasm32-unknown-unknown target, wasm-bindgen-cli 0.2.129,
 Node 22.19.0, npm and Python 3.13+. With dependency caches populated:
