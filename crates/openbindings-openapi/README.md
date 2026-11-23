@@ -629,12 +629,13 @@ member's own fields in order. A member whose Encoding Object sets `style`, `expl
 and values percent-encoded as in a query (a space `%20`, `*` `%2A`, `~` as written), and
 under `allowReserved` its values as a query parameter's are. Any
 other member is its value under its Encoding Object's `contentType`, or OAS's default for
-its property schema (`object` JSON, `string`, `number`, `integer` or `boolean` text, a
-`string` or a schema without `type` declaring `contentEncoding` its own text (OA31-085,
-ruling R3-10), any other schema without `type` Base64 octets, none by the value's JSON
-type), with JSON compact and its members sorted; an array value's items whose `items`
-declares `contentEncoding` are each their own text too, whatever the property's `type`
-(ruling R3-12); its name and value
+its property schema (`object` JSON, `string`, `number`, `integer` or `boolean` text, any
+other schema without `type` Base64 octets, none by the value's JSON type), with JSON
+compact and its members sorted. A member whose schema declares `contentEncoding`, whatever
+its `type`, is its own text and is never decoded, even beside a `contentType`, so a list or
+range there changes nothing (OA31-085, rulings R3-10 and R3-13), and so is each item of an
+array value whose `items` declares `contentEncoding`, whatever the property's `type`
+(ruling R3-12). A member's name and value
 take the URL Standard's `application/x-www-form-urlencoded` serializer: a space `+`, ASCII
 alphanumerics and `*-._` as themselves, every other octet `%HH`, and a line break in text
 `%0D%0A` (ruling R3-5). An array member is one field per item under its media type,
@@ -651,7 +652,8 @@ every property schema of a Media Type schema of such a dialect, makes the reques
 unusable, in either form, so no body is sent (`request-body-dialect-unusable`) and a pull
 offers none. Refused for now: a property or `items` schema reached through `$ref`, or in
 the 3.1 kind `$dynamicRef`, a Media Type schema of another dialect that declares no
-property, and a `contentType` list or range, which the kinds exclude. A comma inside a
+property, and a `contentType` list or range beside a member that declares no
+`contentEncoding`, which the kinds exclude. A comma inside a
 quoted parameter value is data, not a list's separator, so `text/plain; note="a,b"` is one
 media type, sent in either form.
 
@@ -714,9 +716,10 @@ is keyed on its Schema Object's `type`, a string naming one of OAS 3.0's six typ
 `nullable` changing nothing, and on `format`: `object` JSON, `string` with `format: binary`
 Base64 octets, `string`, `number`, `integer` or `boolean` text, an array's items by
 `items`, and no schema, no `type` or another `type` following the value, where 3.1 sends a
-schema without `type` as octets. A `string` with `format: byte` is sent as its own text in
-form-urlencoded content, whatever its `contentType`, and so is each item of an array value
-whose `items` is one, whatever the property's `type`; a multipart part whose schema,
+schema without `type` as octets. A member whose schema declares `format: byte`, whatever
+its `type`, is sent as its own text in form-urlencoded content, whatever its `contentType`
+(OA30-020, ruling R3-13), and so is each item of an array value whose `items` declares it,
+whatever the property's `type`; a multipart part whose schema,
 the member's property schema or, for a member whose value is an array, its `items`,
 declares `format: byte` cannot be sent (OA30-019, rulings R3-10 and R3-12), where `contentEncoding` carries no meaning. `jsonSchemaDialect` and `$schema` carry no
 meaning either. The same refusal for now applies to a property or `items` schema behind a

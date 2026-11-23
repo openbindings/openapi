@@ -1175,6 +1175,85 @@ async fn an_openapi_30_byte_member_is_its_own_text_whatever_its_content_type() {
 }
 
 #[tokio::test]
+async fn a_coded_form_urlencoded_member_is_its_own_text_whatever_its_content_type() {
+    // Ruling R3-13: OA31-085 holds even beside a `contentType`, as OAS 3.1.2 section
+    // 4.8.15.2.2's own example sends `icon` (`contentEncoding: base64url` beside
+    // `image/png, image/jpeg`) as its Base64 text; and OA30-019 counts `format: byte`
+    // whatever `type` the schema declares, so OA30-020 sends an untyped one as its own text
+    // too. Such a member or item is never decoded, and a list or range beside it changes
+    // nothing.
+    for (version, kind, member) in [
+        (
+            "3.1.2",
+            KIND_31,
+            json!({"type": "string", "contentEncoding": "base64url"}),
+        ),
+        ("3.1.2", KIND_31, json!({"contentEncoding": "base64"})),
+        (
+            "3.1.2",
+            KIND_31,
+            json!({"type": "integer", "contentEncoding": "base64"}),
+        ),
+        ("3.0.4", KIND_30, json!({"format": "byte"})),
+        (
+            "3.0.4",
+            KIND_30,
+            json!({"type": "integer", "format": "byte"}),
+        ),
+    ] {
+        for content_type in [
+            "image/png",
+            "application/octet-stream",
+            "image/png, image/jpeg",
+            "image/*",
+        ] {
+            for (property, input, expected) in [
+                (
+                    member.clone(),
+                    r#"{"body":{"icon":"AAE+/w=="}}"#,
+                    "icon=AAE%2B%2Fw%3D%3D",
+                ),
+                // Q298's value, which is no canonical Base64 and so could not be decoded.
+                (
+                    member.clone(),
+                    r#"{"body":{"icon":"AAE-_w=="}}"#,
+                    "icon=AAE-_w%3D%3D",
+                ),
+                (
+                    json!({"type": "array", "items": member.clone()}),
+                    r#"{"body":{"icon":["AA==","AAE="]}}"#,
+                    "icon=AA%3D%3D&icon=AAE%3D",
+                ),
+                (
+                    json!({"items": member.clone()}),
+                    r#"{"body":{"icon":["AA==","AAE="]}}"#,
+                    "icon=AA%3D%3D&icon=AAE%3D",
+                ),
+            ] {
+                let mut document = document(version);
+                document["paths"].as_object_mut().unwrap().insert(
+                    "/coded".into(),
+                    json!({"post": {
+                        "requestBody": {"content": {"application/x-www-form-urlencoded": {
+                            "schema": {"type": "object", "properties": {"icon": property}},
+                            "encoding": {"icon": {"contentType": content_type}}
+                        }}},
+                        "responses": {"204": {"description": "empty"}}
+                    }}),
+                );
+                let src = source(kind, &document, None);
+                let wire = send(&src, "/coded", "post", None, input).await.unwrap();
+                assert_eq!(
+                    wire.body.as_deref(),
+                    Some(expected),
+                    "{version} {property} {content_type} {input}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn coded_items_of_an_array_value_are_their_own_text_whatever_the_property_type() {
     // OA31-085 and OA30-020 send such a member or item as its own text, and the item of a
     // member whose value is an array is its `items` (ruling R3-12), whatever the property's

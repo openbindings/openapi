@@ -23,9 +23,10 @@
 //! percent-encoded as in a query. A media-branch member's name and value take the URL
 //! Standard's `application/x-www-form-urlencoded` serializer: a space as `+`, ASCII
 //! alphanumerics and `*-._` as themselves, every other octet `%HH`, and a line break in a
-//! text value sent as `%0D%0A`. A `string` member or item with `contentEncoding`, or one
-//! without `type`, is its own text (OA31-085), and so is each item of an array value whose
-//! `items` declares `contentEncoding`, whatever the property's `type` (ruling R3-12).
+//! text value sent as `%0D%0A`. A member or item whose schema declares `contentEncoding`,
+//! whatever its `type`, is its own text even beside a `contentType`, never decoded
+//! (OA31-085, ruling R3-13), and so is each item of an array value whose `items` declares
+//! `contentEncoding`, whatever the property's `type` (ruling R3-12).
 //! Text under a declared `charset` other than UTF-8 or US-ASCII cannot be sent, and
 //! US-ASCII text holds only ASCII; without a `charset`, text is sent as UTF-8, in either form
 //! media type and either branch (OA31-074, ruling R3-7).
@@ -60,11 +61,12 @@
 //! OA30-020): in `multipart/form-data` an Encoding Object's `style`, `explode` and
 //! `allowReserved` are ignored, so every member takes the media branch; a member's default
 //! media type is keyed on its Schema Object's one `type` name and `format` (`binary` is
-//! octets), a schema without `type` following the value; a `string` with `format: byte` is
-//! sent as its own text in form-urlencoded content, whatever its `contentType`, as is each
-//! item of an array value whose `items` is one, whatever the property's `type`, and a
-//! multipart part whose schema declares `format: byte` cannot be sent (OA30-019, ruling
-//! R3-12); and `contentEncoding`, `jsonSchemaDialect` and `$schema` carry no meaning.
+//! octets), a schema without `type` following the value; a member whose schema declares
+//! `format: byte`, whatever its `type`, is sent as its own text in form-urlencoded content,
+//! whatever its `contentType`, as is each item of an array value whose `items` declares it,
+//! whatever the property's `type`, and a multipart part whose schema declares `format: byte`
+//! cannot be sent (OA30-019, OA30-020, rulings R3-12 and R3-13); and `contentEncoding`,
+//! `jsonSchemaDialect` and `$schema` carry no meaning.
 use crate::media::{Form, Media};
 use dynamic_openapi_client::{
     Limits,
@@ -1039,7 +1041,9 @@ fn referenced(schema: &Value, openapi30: bool) -> bool {
 /// How one member is written, from its property schema and Encoding Object, `array` when
 /// its value is an array, or `None` when it cannot be sent here with such a value: a
 /// property or `items` schema reached through a reference ([`referenced`]), which this
-/// implementation does not read, in multipart in either branch; a `contentType` that is a list, a range or a form;
+/// implementation does not read, in multipart in either branch; a `contentType` that is a
+/// list, a range or a form, except beside a content coding in form-urlencoded content, which
+/// sends the member's own text whatever its `contentType` (ruling R3-13);
 /// in multipart a part whose schema declares a content coding ([`coded`]), the property
 /// schema's or, for an array value, its `items`, in either branch (rulings R3-11 and
 /// R3-12); and in multipart a media-branch member the
@@ -1103,10 +1107,12 @@ fn member(
     } else {
         property
     };
-    // A 3.0 string declaring `format: byte` is Base64 text, which form-urlencoded content
-    // sends as its own text, whatever its `contentType` (OA30-020): that row is decided
-    // before the `contentType` is read, so a list or range there changes nothing.
-    let (declared, kind) = if openapi30 && byte_string(governing) {
+    // A member or item whose schema declares a content coding, whatever `type` it declares,
+    // is encoded text, which form-urlencoded content sends as its own text, even beside a
+    // `contentType`, and never decodes (OA31-085, OA30-019, OA30-020, ruling R3-13): that row
+    // is decided before the `contentType` is read, so a list or range there changes nothing.
+    // In multipart such a part was refused above.
+    let (declared, kind) = if coded(governing, openapi30) {
         (None, Kind::Text)
     } else {
         let declared = match encoding.as_ref().and_then(|e| e.get("contentType")) {
@@ -1415,13 +1421,12 @@ impl Rules {
         .find(|known| *known == name && !(self.openapi30 && *known == "null"))
     }
     /// OAS's default media type for a member's property schema, by the first row that
-    /// matches, as its kind. Under the 3.1 kind (OA31-078): `object` is JSON; `string` with
-    /// `contentEncoding` is its own text in form-urlencoded content, and so is a schema
-    /// without `type` declaring `contentEncoding` (OA31-085, ruling R3-10); `string`,
-    /// `number`, `integer` or `boolean` is text; any other schema present without `type` is
-    /// octets; none, or another type form, follows the value. A multipart part whose schema
-    /// declares `contentEncoding` is never written ([`coded`]). Under the 3.0 kind (OA30-016): `object` is
-    /// JSON; `string` with `format` `binary` is octets; `string`, `number`, `integer` or
+    /// matches, as its kind, for a schema that declares no content coding: one that does is
+    /// its own text in form-urlencoded content and never a multipart part ([`member`],
+    /// [`coded`]). Under the 3.1 kind (OA31-078): `object` is JSON; `string`, `number`,
+    /// `integer` or `boolean` is text; any other schema present without `type` is octets;
+    /// none, or another type form, follows the value. Under the 3.0 kind (OA30-016): `object`
+    /// is JSON; `string` with `format` `binary` is octets; `string`, `number`, `integer` or
     /// `boolean` is text; none, no `type`, or one naming no other row follows the value.
     /// `array` is decided per item by the caller.
     fn default_kind(self, property: Option<&Value>) -> Kind {
@@ -1435,13 +1440,7 @@ impl Rules {
             }
             Some("string" | "number" | "integer" | "boolean") => Kind::Text,
             Some(_) => Kind::ByValue,
-            None if !self.openapi30 && property.get("type").is_none() => {
-                if coded(Some(property), false) {
-                    Kind::Text
-                } else {
-                    Kind::Octets
-                }
-            }
+            None if !self.openapi30 && property.get("type").is_none() => Kind::Octets,
             None => Kind::ByValue,
         }
     }
@@ -1456,7 +1455,9 @@ fn format(property: &Value) -> Option<String> {
 
 /// Whether a part's schema declares a content coding, whatever its `type`: `contentEncoding`
 /// under the 3.1 kind (OA31-084), `format: byte` under the 3.0 kind (OA30-019). Such a part
-/// cannot be sent in `multipart/form-data`.
+/// cannot be sent in `multipart/form-data`, and such a field is its own text in
+/// `application/x-www-form-urlencoded`, whatever its `contentType` (OA31-085, OA30-020,
+/// ruling R3-13).
 fn coded(schema: Option<&Value>, openapi30: bool) -> bool {
     schema.is_some_and(|s| {
         if openapi30 {
@@ -1464,17 +1465,6 @@ fn coded(schema: Option<&Value>, openapi30: bool) -> bool {
         } else {
             s.get("contentEncoding").is_some()
         }
-    })
-}
-
-/// Whether a 3.0 property schema is a string declaring `format: byte` (OA30-019, OA30-020).
-fn byte_string(property: Option<&Value>) -> bool {
-    property.is_some_and(|p| {
-        p.get("type")
-            .and_then(|t| t.as_str().map(str::to_owned))
-            .as_deref()
-            == Some("string")
-            && format(p).as_deref() == Some("byte")
     })
 }
 
