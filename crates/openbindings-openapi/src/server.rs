@@ -243,6 +243,9 @@ pub(crate) type Analyzed = Result<Arc<[Server]>, &'static str>;
 pub(crate) struct Lists {
     /// The client's request-target budget, which no template expansion exceeds.
     target_bytes: usize,
+    /// Whether the source is read under the 3.0 kind, whose `enum` limits only supplied
+    /// values (OA30-021).
+    openapi30: bool,
     /// Each analyzed list by the [`identity`] of the value that identifies it.
     analyzed: BTreeMap<(usize, usize), Analyzed>,
     /// The entry document's own `servers` member, looked up once.
@@ -255,10 +258,12 @@ pub(crate) struct Lists {
     pub described: usize,
 }
 impl Lists {
-    /// No list analyzed yet, under the client's request-target budget.
-    pub fn new(target_bytes: usize) -> Self {
+    /// No list analyzed yet, under the client's request-target budget, for a source read
+    /// under the 3.0 kind when `openapi30`.
+    pub fn new(target_bytes: usize, openapi30: bool) -> Self {
         Self {
             target_bytes,
+            openapi30,
             analyzed: BTreeMap::new(),
             document_servers: None,
             #[cfg(test)]
@@ -427,6 +432,7 @@ impl Lists {
                     .or_insert_with(Vec::new)
                     .push(declared_variables(
                         described[*later].variables.as_ref(),
+                        self.openapi30,
                         control,
                     )?);
             }
@@ -442,6 +448,7 @@ impl Lists {
                 description.variables.as_ref(),
                 &mut lookup,
                 self.target_bytes,
+                self.openapi30,
                 control,
             )?;
             // A later declaration whose variables cannot be read leaves the URL unusable; one
@@ -546,6 +553,7 @@ fn declare(
     variables: Option<&Value>,
     base: &mut impl FnMut() -> Option<Arc<str>>,
     target_bytes: usize,
+    openapi30: bool,
     control: &dyn WorkControl,
 ) -> Result<Server, Error> {
     let mut server = Server {
@@ -558,7 +566,7 @@ fn declare(
         live: false,
         duplicates: Vec::new(),
     };
-    let Some(mut declared) = declared_variables(variables, control)? else {
+    let Some(mut declared) = declared_variables(variables, openapi30, control)? else {
         return Ok(server);
     };
     let resolved = with_defaults(&server.url, &mut declared, target_bytes);
@@ -628,11 +636,14 @@ fn with_defaults<'u>(
         Err(Unjoined::TooLong) => Err(Error::new(ErrorKind::Limit, "target-limit")),
     }
 }
-/// Each declared variable needs a string `default`; a declared `enum` must be a nonempty
-/// list of strings that contains it. The client refuses anything else. `Ok(None)` means
-/// the declarations are unusable.
+/// Each declared variable needs a string `default`; a declared `enum` must be a list of
+/// strings. Under the 3.1 kind it must also be nonempty and contain the default (OA31-089).
+/// Under the 3.0 kind (`openapi30`) it limits only supplied values, so an empty `enum`, or
+/// a default outside it, is no defect, and a supplied value equal to the default is allowed
+/// beside the listed ones (OA30-021). `Ok(None)` means the declarations are unusable.
 fn declared_variables(
     variables: Option<&Value>,
+    openapi30: bool,
     control: &dyn WorkControl,
 ) -> Result<Option<BTreeMap<String, Variable>>, Error> {
     let Some(variables) = variables else {
@@ -644,7 +655,7 @@ fn declared_variables(
     let mut declared = BTreeMap::new();
     for (name, declaration) in members {
         check(control)?;
-        let Some(variable) = variable(&declaration) else {
+        let Some(variable) = variable(&declaration, openapi30) else {
             return Ok(None);
         };
         // The document repeats no member name, so each variable is declared once.
@@ -652,16 +663,18 @@ fn declared_variables(
     }
     Ok(Some(declared))
 }
-fn variable(declaration: &Value) -> Option<Variable> {
+fn variable(declaration: &Value, openapi30: bool) -> Option<Variable> {
     let default = declaration.get("default")?.as_str()?.to_owned();
     let allowed = match declaration.get("enum") {
         None => None,
         Some(list) => {
-            let values = list
+            let mut values = list
                 .elements()?
                 .map(|v| v.as_str().map(str::to_owned))
                 .collect::<Option<BTreeSet<_>>>()?;
-            if !values.contains(&default) {
+            if openapi30 {
+                values.insert(default.clone());
+            } else if !values.contains(&default) {
                 return None;
             }
             Some(values)
@@ -1206,6 +1219,7 @@ mod tests {
             Some(&variables),
             &mut || None,
             unbounded,
+            false,
             &control,
         )
         .unwrap();

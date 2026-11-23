@@ -551,3 +551,41 @@ async fn a_member_map_that_can_fill_no_required_value_makes_the_binding_unusable
         );
     }
 }
+
+#[tokio::test]
+async fn an_openapi_30_multipart_member_takes_the_media_branch_whatever_its_encoding() {
+    // OA30-015: in OpenAPI 3.0 an Encoding Object's `style`, `explode` and `allowReserved`
+    // are ignored in `multipart/form-data`, so every member takes the media branch. A member
+    // whose media type its value would decide, here with no schema at all, waits on the
+    // client, which chooses a part's media type from the declarations alone: it is refused
+    // before any challenge, as the 3.1 kind refuses such a member.
+    for ask in ASKS {
+        let mut target = document(
+            ask,
+            "/upload",
+            "post",
+            json!({
+                "requestBody": {"content": {"multipart/form-data": {
+                    "encoding": {"tags": {"style": "form", "explode": false}}
+                }}},
+                "responses": {"204": {"description": "empty"}}
+            }),
+            None,
+        );
+        target["openapi"] = json!("3.0.4");
+        let data = sdk::source_data(&target, None);
+        let binding = json!({"path": "/upload", "method": "post"});
+        let request = sdk::request(openbindings_openapi::KIND_30, &data, &binding, None);
+        let value = JsonValue::parse(r#"{"body":{"tags":["a","b"]}}"#).unwrap();
+        let decided = OpenApi::default().pre_request(&request, Some(&value));
+        assert!(
+            matches!(decided, Ok(PreRequest::Refused("body-unsendable"))),
+            "{ask:?}: {decided:?}"
+        );
+        let seen = Seen::default();
+        let calling = OpenApi::default().with_transport(host(seen.clone()));
+        let (_, terminal) = sdk::drive(&calling, request, &[value.text()]).await;
+        assert_eq!(terminal.unwrap_err().code(), "ERR_REFUSED", "{ask:?}");
+        assert!(seen.borrow().is_empty(), "{ask:?}");
+    }
+}

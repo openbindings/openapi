@@ -380,7 +380,8 @@ pub(crate) fn prepare(
         })
         .unwrap_or_default();
     let mut remaining = options.result_bytes;
-    let mut servers = crate::server::Lists::new(options.limits.target_bytes);
+    let mut servers =
+        crate::server::Lists::new(options.limits.target_bytes, kind == Kind::OpenApi30);
     let mut seen = BTreeSet::new();
     let mut units = Vec::new();
     // Naming inputs per unit: lowercase method and the raw `operationId` value.
@@ -930,7 +931,7 @@ fn profile(
             )
     });
     let body = request_body
-        .map(crate::media::RequestMedia::declared)
+        .map(|body| crate::media::RequestMedia::declared(body, kind == Kind::OpenApi30))
         .transpose()?;
     // The received response alone decides how it is read, so response declarations only
     // inform coverage and `Accept`. A media key that is not a media range, or that carries

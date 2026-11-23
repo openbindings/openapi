@@ -243,10 +243,11 @@ struct Key {
 enum Schema {
     /// No `schema` is declared.
     Absent,
-    /// A schema in OAS 3.1's own dialect or JSON Schema 2020-12.
+    /// A schema a form body reads: in OAS 3.1's own dialect or JSON Schema 2020-12 under the
+    /// 3.1 kind, or an OAS 3.0 Schema Object under the 3.0 kind, which has no dialect.
     Readable(Value),
-    /// A schema of another dialect, or OAS 3.0's Schema Object, whose default media types
-    /// for form members differ from 3.1's, which this implementation does not read.
+    /// A schema of another dialect, whose default media types for form members are not
+    /// OAS's, which this implementation does not read.
     Unreadable,
 }
 /// A form body's Media Type Object, as the content writer reads it.
@@ -258,6 +259,10 @@ pub(crate) struct Form<'a> {
     /// no form body is sent.
     pub unreadable: bool,
     pub encoding: Option<&'a Value>,
+    /// Whether the body is read under the 3.0 kind, whose form rules differ (OA30-014 to
+    /// OA30-020): multipart has no style branch, and a member's default media type is keyed
+    /// on `format` and its Schema Object's one `type` name.
+    pub openapi30: bool,
 }
 
 /// A declared request body's media keys.
@@ -266,15 +271,20 @@ pub(crate) struct RequestMedia {
     /// A key is not a media type or range, carries `boundary` or repeats another, so no
     /// body can be sent.
     unusable: bool,
+    /// Whether the body is read under the 3.0 kind.
+    openapi30: bool,
 }
 impl RequestMedia {
-    /// Admit a declared request body. A form body reads its Media Type Object's schema
-    /// only under OAS's own dialect or JSON Schema 2020-12.
-    pub fn declared(body: &RequestBodyDescription) -> Result<Self, &'static str> {
+    /// Admit a declared request body. Under the 3.1 kind a form body reads its Media Type
+    /// Object's schema only under OAS's own dialect or JSON Schema 2020-12; under the 3.0
+    /// kind (`openapi30`) its schema is an OAS 3.0 Schema Object, which has no dialect to
+    /// choose, so `jsonSchemaDialect` and `$schema` carry no meaning (OA30-017).
+    pub fn declared(body: &RequestBodyDescription, openapi30: bool) -> Result<Self, &'static str> {
         if body.media_unrestricted {
             return Err("request-media-unimplemented");
         }
         let mut media = Self::from_keys(body.media.iter().map(|media| media.media_type.as_str()));
+        media.openapi30 = openapi30;
         // `multipart/*` types other than `multipart/form-data` are outside the kinds; a body
         // that can take no other media cannot be sent.
         if media
@@ -289,13 +299,15 @@ impl RequestMedia {
             key.schema = match &declared.schema {
                 None => Schema::Absent,
                 Some(schema) => match &schema.profile {
+                    SchemaProfile::OpenApi30 if openapi30 => Schema::Readable(schema.value.clone()),
                     SchemaProfile::JsonSchema { dialect_uri }
-                        if matches!(
-                            dialect_uri.as_str(),
-                            "https://spec.openapis.org/oas/3.1/dialect/base"
-                                | "https://spec.openapis.org/oas/3.1/dialect/2024-11-10"
-                                | "https://json-schema.org/draft/2020-12/schema"
-                        ) =>
+                        if !openapi30
+                            && matches!(
+                                dialect_uri.as_str(),
+                                "https://spec.openapis.org/oas/3.1/dialect/base"
+                                    | "https://spec.openapis.org/oas/3.1/dialect/2024-11-10"
+                                    | "https://json-schema.org/draft/2020-12/schema"
+                            ) =>
                     {
                         Schema::Readable(schema.value.clone())
                     }
@@ -321,7 +333,11 @@ impl RequestMedia {
                 encoding: None,
             });
         }
-        Self { keys, unusable }
+        Self {
+            keys,
+            unusable,
+            openapi30: false,
+        }
     }
     pub fn retained_bytes(&self) -> usize {
         self.keys.iter().fold(0usize, |n, key| {
@@ -409,6 +425,7 @@ impl RequestMedia {
                 schema,
                 unreadable,
                 encoding: key.encoding.as_ref(),
+                openapi30: self.openapi30,
             },
         ))
     }

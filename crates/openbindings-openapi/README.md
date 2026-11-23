@@ -169,7 +169,7 @@ before the first request. Some rules need client changes to apply in full; see
 The candidate's conformance corpus runs as a test, `tests/conformance.rs`, through the
 SDK's binding invoker with a scripted transport. Of its 390 vectors, 323 pass and 67 are
 refused before any request where the kinds send one or reach another outcome; none fails.
-The 3.0 kind's delta corpus runs beside it: of its 47 vectors, 27 pass and 20 are refused,
+The 3.0 kind's delta corpus runs beside it: of its 47 vectors, 38 pass and 9 are refused,
 and none fails. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` or `tests/fixtures/conformance-30/COVERAGE.txt`.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
@@ -458,8 +458,11 @@ supplied value; otherwise the challenge asks for that URL with the variables it 
 context has not supplied, beside each variable already supplied as a `const`. Refused or unusable here, before any
 request: a server URL with a query or fragment, one that does not reach an `http` or
 `https` origin, one the URL Standard's parser rejects, a template variable without a
-declaration, a declaration without a string `default`, or an `enum` that is empty, holds
-a non-string or omits the default. An operation none of whose effective servers can be
+declaration, a declaration without a string `default`, an `enum` that holds a
+non-string, and in the 3.1 kind one that is empty or omits the default. In the 3.0 kind an
+`enum` limits only supplied values (OA30-021): empty, or without the default, it is no
+defect, the default is inserted when nothing is supplied, and a supplied value is accepted
+when the `enum` lists it or it equals the default. An operation none of whose effective servers can be
 used, and none of which needs a base URL, is implementation-unsupported
 (`openbindings.openapi.server-profile-unimplemented`).
 
@@ -600,8 +603,8 @@ charset other than UTF-8 or US-ASCII cannot be sent. The client's own form write
 `contentEncoding` member and a Base64 octet member, which the kinds send, and leaves a
 line break as written, so the adapter writes these octets itself, within the client's
 limits as it goes ([limits](#embedding)). Refused for now: a property or `items` schema
-reached through `$ref`, a schema of another dialect or OAS 3.0's, whose
-defaults differ, and a `contentType` list or range, which the kinds exclude.
+reached through `$ref`, a schema of another dialect, and a `contentType` list or range,
+which the kinds exclude.
 
 A multipart body has the same members, each a part in the same order: a media-branch
 member's part carries `Content-Disposition: form-data; name="<name>"`, with
@@ -628,14 +631,29 @@ reads in the form's charset. A property `type` that includes
 makes the request body unusable, and so, in either form, does a `contentType` that is not
 a media type, even for a member not sent. Refused for now: an Encoding header reached
 through `$ref`, which may be required; a member whose media type OAS's defaults take from
-its value, with no property schema or a `type` of several names, which the client does not
-choose a part media type for; and the same schema forms as form-urlencoded.
+its value, with no property schema or a `type` naming no row of the default table, which
+the client does not choose a part media type for; and the same schema forms as
+form-urlencoded.
 
 In the 3.0 kind a request body on GET, HEAD, DELETE, OPTIONS or TRACE has no meaning
 (OA30-013): it is never sent, a supplied `body` refuses, and the proposed input schema has
 no `body`. In the 3.1 kind such a body is sent when declared. A 3.0 operation without
 `responses` lacks a required field (OA30-009), so its target is unusable
 (`operation-responses-absent`).
+
+A 3.0 form body follows OAS 3.0.4's form rules (OA30-014 to OA30-020), which differ from
+the above in four places. In `multipart/form-data` an Encoding Object's `style`, `explode`
+and `allowReserved` are ignored, so every member takes the media branch and no part is a
+style-branch part; form-urlencoded keeps the style branch. A member's default media type
+is keyed on its Schema Object's `type`, a string naming one of OAS 3.0's six types with
+`nullable` changing nothing, and on `format`: `object` JSON, `string` with `format: binary`
+Base64 octets, `string`, `number`, `integer` or `boolean` text, an array's items by
+`items`, and no schema, no `type` or another `type` following the value, where 3.1 sends a
+schema without `type` as octets. A `string` with `format: byte` is sent as its own text in
+form-urlencoded content, whatever its `contentType`, and cannot be sent in multipart,
+where `contentEncoding` carries no meaning. `jsonSchemaDialect` and `$schema` carry no
+meaning either. The same refusals for now apply: a property or `items` schema behind a
+Reference Object, and a multipart member whose media type its value decides.
 
 ### Fields the kinds set
 
@@ -1065,9 +1083,12 @@ item is the exception: a followed redirect's next request is the client's to der
 the adapter cannot refuse it without refusing a redirect the kinds follow.
 
 - **Multipart parts.** The client chooses a part's media type from the declarations alone,
-  so for a member with no property schema, or a `type` of several names, it defaults to
-  `application/octet-stream` or refuses, where the kinds decide by the value. A multipart
-  body with such a member refuses here, before any challenge.
+  so for a member with no property schema, a `type` of several names, or in the 3.0 kind a
+  schema without `type` or with a `type` naming none of OAS 3.0's six types, it defaults
+  to `application/octet-stream` or refuses, where the kinds decide by the value (OA31-078,
+  OA30-016). A multipart body with such a member refuses here, before any challenge. The
+  client would need to take the part media type the adapter elects whenever the
+  declarations decide none.
 - **A redirect's next target.** The client resolves `Location` as RFC 3986 does and writes
   the result in the normal form of an http URI: scheme and host in lowercase, a default or
   empty port left out, an empty path as `/`, path and query as written. The kinds send its
@@ -1166,8 +1187,7 @@ each member: `{"path": {"id": "id"}, "query": {"id": "query_id"}, "body": "body"
 written only when the kinds' media rules would not choose a request media type: then the
 first concrete declared key that can be sent, a JSON type before a form, text or any
 other type, passing over a form this implementation sends no body under, whatever its
-members, such as one whose schema is reached through `$ref` or is an OpenAPI 3.0 Schema
-Object; and then a range, `*/*` or `application/*` as `application/json` and `text/*` as
+members, such as one whose schema is reached through `$ref`; and then a range, `*/*` or `application/*` as `application/json` and `text/*` as
 `text/plain`. Multipart form media is not offered. A target whose request media nothing
 can choose is omitted as `request-media-unchosen`, though a binding naming a media type is
 still called. When the kinds' own choice is such a form, the only key declared, a required

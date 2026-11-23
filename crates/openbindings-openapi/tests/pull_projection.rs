@@ -737,18 +737,12 @@ async fn every_pulled_parcels_binding_runs_with_natural_input() {
 #[tokio::test]
 async fn a_form_body_nothing_can_be_sent_under_is_omitted_when_required_and_left_out_when_optional()
 {
-    // A 3.0 form schema, and a 3.1 form schema behind `$ref`, are form representations
-    // this implementation sends no body under, whatever the value.
+    // A form schema behind `$ref` is a form representation this implementation sends no
+    // body under, whatever the value, in either kind.
     let form = |schema: Value| json!({"application/x-www-form-urlencoded": {"schema": schema}});
     let object = json!({"type": "object", "properties": {"name": {"type": "string"}}});
-    for (kind, version, schema) in [
-        (KIND_30, "3.0.4", object.clone()),
-        (
-            KIND_31,
-            "3.1.2",
-            json!({"$ref": "#/components/schemas/Form"}),
-        ),
-    ] {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let schema = json!({"$ref": "#/components/schemas/Form"});
         let description = json!({
             "openapi": version,
             "info": {"title": "Forms", "version": "1"},
@@ -803,14 +797,8 @@ async fn a_pull_passes_over_a_form_nothing_can_be_sent_under_for_another_key() {
     // Neither declared key is chosen without `media`, so a pull writes the first concrete
     // key a body can be sent under: the form, whose schema is behind `$ref`, carries no
     // body here, so the text key is written, and the binding it proposes is called.
-    for (kind, version, schema) in [
-        (KIND_30, "3.0.4", json!({"type": "object"})),
-        (
-            KIND_31,
-            "3.1.2",
-            json!({"$ref": "#/components/schemas/Form"}),
-        ),
-    ] {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let schema = json!({"$ref": "#/components/schemas/Form"});
         let description = json!({
             "openapi": version,
             "info": {"title": "Forms", "version": "1"},
@@ -837,6 +825,44 @@ async fn a_pull_passes_over_a_form_nothing_can_be_sent_under_for_another_key() {
             "{kind}"
         );
     }
+}
+
+#[tokio::test]
+async fn an_openapi_30_form_body_is_offered_and_sent_under_the_30_form_rules() {
+    // OA30-014 to OA30-020: a 3.0 form schema is read under OAS 3.0.4's form rules, so a
+    // pull offers its target with the form's object schema as the body, and the binding it
+    // proposes sends the form.
+    let description = json!({
+        "openapi": "3.0.4",
+        "info": {"title": "Forms", "version": "1"},
+        "servers": [{"url": "https://api.example.test"}],
+        "paths": {"/notes": {"post": {"operationId": "note",
+            "requestBody": {"required": true, "content": {"application/x-www-form-urlencoded": {
+                "schema": {"type": "object", "properties": {
+                    "title": {"type": "string"},
+                    "count": {"type": "integer", "nullable": true},
+                    "icon": {"type": "string", "format": "byte"}
+                }},
+                "encoding": {"icon": {"contentType": "image/png"}}
+            }}},
+            "responses": {"204": {"description": "empty"}}}}}
+    })
+    .to_string();
+    let pulled = pulled(KIND_30, &description).await;
+    assert!(sdk::omissions(&pulled.result).is_empty());
+    let result = sdk::result_json(&pulled.result);
+    let data = &result["additions"]["bindings"]["note.api"]["data"];
+    assert_eq!(data["input"], json!({"body": "body"}));
+    assert!(data.get("media").is_none());
+    let (wire, _) = run(
+        &pulled.document,
+        "note",
+        r#"{"body":{"title":"a b","count":2,"icon":"AAE+/w=="}}"#,
+        None,
+        reply(204, None, ""),
+    )
+    .await;
+    assert_eq!(wire.text(), Some("count=2&icon=AAE%2B%2Fw%3D%3D&title=a+b"));
 }
 
 /// Each description fixture's pull: `pulled` when the SDK's checked pull admits the result

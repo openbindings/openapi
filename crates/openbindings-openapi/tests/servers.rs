@@ -663,7 +663,7 @@ async fn server_declarations_this_implementation_cannot_send_to_are_refused() {
             json!([{"url": "ftp://files.example.test"}]),
             json!([{"url": "https://{host}.example.test"}]),
             json!([{"url": "https://{host}.example.test", "variables": {"host": {}}}]),
-            json!([{"url": "https://{host}.example.test", "variables": {"host": {"default": "a", "enum": ["b"]}}}]),
+            json!([{"url": "https://{host}.example.test", "variables": {"host": {"default": "a", "enum": [1]}}}]),
             json!([{"url": "https://{host.example.test", "variables": {"host": {"default": "a"}}}]),
         ] {
             let src = source(kind, &ping(version, Some(servers.clone())), Some(LOCATION));
@@ -695,6 +695,56 @@ async fn server_declarations_this_implementation_cannot_send_to_are_refused() {
             .unwrap_err()
             .code(),
             "ERR_REFUSED"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_enum_limits_supplied_values_in_30_and_holds_the_default_in_31() {
+    // OA31-089: in 3.1 an `enum` is nonempty and holds the default, or its server is
+    // unusable. OA30-021: in 3.0 it limits only supplied values, so an empty `enum`, or a
+    // default outside it, is no defect, the default is inserted when nothing is supplied,
+    // and a supplied value is accepted when the `enum` lists it or it equals the default.
+    for variable in [
+        json!({"default": "beta", "enum": ["v1", "v2"]}),
+        json!({"default": "beta", "enum": []}),
+    ] {
+        let servers =
+            json!([{"url": "https://api.example.test/{v}", "variables": {"v": variable}}]);
+        let src = source(KIND_31, &ping("3.1.2", Some(servers.clone())), None);
+        unsupported(&src, "server-profile-unimplemented").await;
+        let src = source(KIND_30, &ping("3.0.4", Some(servers)), None);
+        let supplied = |value: &str| served(json!({"variables": {"v": value}}));
+        assert_eq!(
+            targets(&src, "/ping", "get", None).await.unwrap(),
+            "https://api.example.test/beta/ping",
+            "{variable}"
+        );
+        assert_eq!(
+            targets(&src, "/ping", "get", Some(&supplied("beta")))
+                .await
+                .unwrap(),
+            "https://api.example.test/beta/ping",
+            "{variable}"
+        );
+        let listed = variable["enum"].as_array().unwrap().first().cloned();
+        if let Some(listed) = listed {
+            let listed = listed.as_str().unwrap();
+            assert_eq!(
+                targets(&src, "/ping", "get", Some(&supplied(listed)))
+                    .await
+                    .unwrap(),
+                format!("https://api.example.test/{listed}/ping"),
+                "{variable}"
+            );
+        }
+        assert_eq!(
+            targets(&src, "/ping", "get", Some(&supplied("v3")))
+                .await
+                .unwrap_err()
+                .code(),
+            "ERR_REFUSED",
+            "{variable}"
         );
     }
 }

@@ -38,9 +38,18 @@
 //! unusable. Not implemented here, and refused before sending: a property, `items` or Media
 //! Type schema reached through `$ref`, a schema of another dialect, a
 //! `multipart/form-data` member whose media type OAS's defaults take from its value (no
-//! property schema, or a `type` of several names), since the client chooses a part's media
-//! type from the declarations alone, and an Encoding header of `multipart/form-data` reached
-//! through `$ref`, which may be required.
+//! property schema, or a `type` naming no row of the default table), since the client
+//! chooses a part's media type from the declarations alone, and an Encoding header of
+//! `multipart/form-data` reached through `$ref`, which may be required.
+//!
+//! Under the 3.0 kind the same rules apply with OAS 3.0.4's differences (OA30-014 to
+//! OA30-020): in `multipart/form-data` an Encoding Object's `style`, `explode` and
+//! `allowReserved` are ignored, so every member takes the media branch; a member's default
+//! media type is keyed on its Schema Object's one `type` name and `format` (`binary` is
+//! octets), a schema without `type` following the value; a `string` with `format: byte` is
+//! sent as its own text in form-urlencoded content, whatever its `contentType`, and cannot
+//! be sent in multipart; and `contentEncoding`, `jsonSchemaDialect` and `$schema` carry no
+//! meaning.
 use crate::media::{Form, Media};
 use dynamic_openapi_client::{
     Limits,
@@ -434,10 +443,15 @@ fn plan<'a>(
         schema,
         unreadable,
         encoding,
+        openapi30,
     } = form;
+    let rules = Rules {
+        multipart,
+        openapi30,
+    };
     if unreadable
         || schema.is_some_and(|s| s.get("$ref").is_some())
-        || !encodings_usable(encoding, multipart)?
+        || !encodings_usable(encoding, rules)?
     {
         return None;
     }
@@ -455,7 +469,7 @@ fn plan<'a>(
     let mut out = Vec::with_capacity(members.len());
     for (name, value) in members {
         let encoding = encoding.and_then(|e| e.get(name));
-        if styled(encoding.as_ref()) {
+        if rules.styled(encoding.as_ref()) {
             out.push((name, value, Plan::Styled(encoding?)));
             continue;
         }
@@ -463,10 +477,11 @@ fn plan<'a>(
         if property.as_ref().is_some_and(|p| p.get("$ref").is_some()) {
             return None;
         }
-        // A multipart string member with `contentEncoding` would need a
-        // `Content-Transfer-Encoding`, which RFC 7578 deprecates.
+        // A multipart string member with `contentEncoding` (3.1) would need a
+        // `Content-Transfer-Encoding`, which RFC 7578 deprecates (OA31-084).
         if multipart
-            && property_type(property.as_ref()).as_deref() == Some("string")
+            && !openapi30
+            && rules.property_type(property.as_ref()) == Some("string")
             && property
                 .as_ref()
                 .is_some_and(|p| p.get("contentEncoding").is_some())
@@ -485,7 +500,7 @@ fn plan<'a>(
         // Otherwise an array's items take the media type its `items` schema gives them
         // under an array property schema, and the property schema's own otherwise.
         let governing = if value.kind() == JsonKind::Array
-            && property_type(property.as_ref()).as_deref() == Some("array")
+            && rules.property_type(property.as_ref()) == Some("array")
         {
             let items = property.as_ref().and_then(|p| p.get("items"));
             if items.as_ref().is_some_and(|i| i.get("$ref").is_some()) {
@@ -495,25 +510,107 @@ fn plan<'a>(
         } else {
             property
         };
+        // A 3.0 string declaring `format: byte` is Base64 text: in multipart it would need a
+        // `Content-Transfer-Encoding`, which RFC 7578 deprecates (OA30-019); in
+        // form-urlencoded it is sent as its own text, even beside a `contentType` (OA30-020).
+        let (declared, kind) = if openapi30 && byte_string(governing.as_ref()) {
+            if multipart {
+                return None;
+            }
+            (None, Kind::Text)
+        } else {
+            let kind = match &declared {
+                Some((_, kind)) => *kind,
+                None => rules.default_kind(governing.as_ref()),
+            };
+            (declared, kind)
+        };
         // The client chooses a multipart part's media type only from the declarations, never
-        // from the value, so a part the kinds type by its value, with no property schema or
-        // with a `type` of several names, is not sent here.
-        if multipart && declared.is_none() && by_value(governing.as_ref()) {
+        // from the value, so a part the kinds type by its value, with no property schema or a
+        // `type` that names no row of the default table, is not sent here.
+        if multipart && declared.is_none() && kind == Kind::ByValue {
             return None;
         }
-        let kind = match &declared {
-            Some((_, kind)) => *kind,
-            None => default_kind(governing.as_ref()),
-        };
         out.push((name, value, Plan::Media { declared, kind }));
     }
     Some(out)
 }
 
-/// Whether an Encoding Object puts its member in the style branch.
-fn styled(encoding: Option<&Value>) -> bool {
-    encoding.is_some_and(|e| {
-        e.get("style").is_some() || e.get("explode").is_some() || e.get("allowReserved").is_some()
+/// Which form rules a body is written under: its media type, and whether it is read under
+/// the 3.0 kind.
+#[derive(Clone, Copy)]
+struct Rules {
+    multipart: bool,
+    openapi30: bool,
+}
+impl Rules {
+    /// Whether an Encoding Object puts its member in the style branch: it sets `style`,
+    /// `explode` or `allowReserved` (OA31-076, OA30-014), except in a 3.0 multipart body,
+    /// where all three are ignored and every member takes the media branch (OA30-015).
+    fn styled(self, encoding: Option<&Value>) -> bool {
+        !(self.openapi30 && self.multipart)
+            && encoding.is_some_and(|e| {
+                e.get("style").is_some()
+                    || e.get("explode").is_some()
+                    || e.get("allowReserved").is_some()
+            })
+    }
+    /// A property schema's one type name: under the 3.1 kind one name or one beside
+    /// `"null"` (OA31-079); under the 3.0 kind its `type` string when it names one of OAS
+    /// 3.0's six types, `nullable` changing nothing (OA30-017). `None` for any other type
+    /// form or none.
+    fn property_type(self, property: Option<&Value>) -> Option<&'static str> {
+        let name = if self.openapi30 {
+            property?.get("type")?.as_str().map(str::to_owned)
+        } else {
+            property_type(property)
+        }?;
+        [
+            "object", "array", "string", "number", "integer", "boolean", "null",
+        ]
+        .into_iter()
+        .find(|known| *known == name && !(self.openapi30 && *known == "null"))
+    }
+    /// OAS's default media type for a member's property schema, by the first row that
+    /// matches, as its kind. Under the 3.1 kind (OA31-078): `object` is JSON; `string` with
+    /// `contentEncoding` is its own text in form-urlencoded content; `string`, `number`,
+    /// `integer` or `boolean` is text; a schema present without `type` is octets; none, or
+    /// another type form, follows the value. Under the 3.0 kind (OA30-016): `object` is
+    /// JSON; `string` with `format` `binary` is octets; `string`, `number`, `integer` or
+    /// `boolean` is text; none, no `type`, or one naming no other row follows the value.
+    /// `array` is decided per item by the caller.
+    fn default_kind(self, property: Option<&Value>) -> Kind {
+        let Some(property) = property else {
+            return Kind::ByValue;
+        };
+        match self.property_type(Some(property)) {
+            Some("object") => Kind::Json,
+            Some("string") if self.openapi30 && format(property).as_deref() == Some("binary") => {
+                Kind::Octets
+            }
+            Some("string" | "number" | "integer" | "boolean") => Kind::Text,
+            Some(_) => Kind::ByValue,
+            None if !self.openapi30 && property.get("type").is_none() => Kind::Octets,
+            None => Kind::ByValue,
+        }
+    }
+}
+
+/// A 3.0 Schema Object's `format`, when it is a string.
+fn format(property: &Value) -> Option<String> {
+    property
+        .get("format")
+        .and_then(|f| f.as_str().map(str::to_owned))
+}
+
+/// Whether a 3.0 property schema is a string declaring `format: byte` (OA30-019, OA30-020).
+fn byte_string(property: Option<&Value>) -> bool {
+    property.is_some_and(|p| {
+        p.get("type")
+            .and_then(|t| t.as_str().map(str::to_owned))
+            .as_deref()
+            == Some("string")
+            && format(p).as_deref() == Some("byte")
     })
 }
 
@@ -522,12 +619,13 @@ fn styled(encoding: Option<&Value>) -> bool {
 /// or holds CR or LF, makes it unusable; in `multipart/form-data` so does a required
 /// Encoding header other than `Content-Type`, and this implementation counts one reached
 /// through `$ref` among them, since it may be required.
-fn encodings_usable(encoding: Option<&Value>, multipart: bool) -> Option<bool> {
+fn encodings_usable(encoding: Option<&Value>, rules: Rules) -> Option<bool> {
+    let multipart = rules.multipart;
     let Some(encoding) = encoding else {
         return Some(true);
     };
     for (_, entry) in encoding.members()? {
-        if !styled(Some(&entry))
+        if !rules.styled(Some(&entry))
             && let Some(declared) = entry.get("contentType")
         {
             let text = declared.as_str()?;
@@ -612,30 +710,6 @@ fn property_type(property: Option<&Value>) -> Option<String> {
             }
         }
         _ => None,
-    }
-}
-
-/// Whether OAS's default media type for a member follows its value's JSON type: no
-/// property schema, or a `type` that is neither one type name nor one with `"null"`.
-fn by_value(property: Option<&Value>) -> bool {
-    property.is_none_or(|p| p.get("type").is_some() && property_type(Some(p)).is_none())
-}
-
-/// OAS's default media type for a member's property schema, by the first row that
-/// matches: `object` is JSON; `string` with `contentEncoding` is its own text in this
-/// media type; `string`, `number`, `integer` or `boolean` is text; a schema present
-/// without `type` is octets; none, or another type form, follows the value. `array` is
-/// decided per item by the caller.
-fn default_kind(property: Option<&Value>) -> Kind {
-    let Some(property) = property else {
-        return Kind::ByValue;
-    };
-    match property_type(Some(property)).as_deref() {
-        Some("object") => Kind::Json,
-        Some("string" | "number" | "integer" | "boolean") => Kind::Text,
-        Some(_) => Kind::ByValue,
-        None if property.get("type").is_none() => Kind::Octets,
-        None => Kind::ByValue,
     }
 }
 
@@ -1028,6 +1102,7 @@ mod tests {
             schema,
             unreadable: false,
             encoding,
+            openapi30: false,
         }
     }
 

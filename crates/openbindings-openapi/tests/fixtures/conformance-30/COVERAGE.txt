@@ -5,22 +5,11 @@
 # change:` names the change to the HTTP client a vector waits on.
 # Written by tests/conformance.rs under CONFORMANCE_BLESS=1.
 Q30-003 profile document-admission
-Q30-009 profile call -- an OpenAPI 3.0 form body, whose Schema Objects this implementation does not read (OA30-014 to OA30-020)
-Q30-011 profile call -- an OpenAPI 3.0 form body, whose Schema Objects this implementation does not read (OA30-014 to OA30-020)
-Q30-023 profile call -- an OpenAPI 3.0 form body, whose Schema Objects this implementation does not read (OA30-014 to OA30-020)
-Q30-024 profile call -- an OpenAPI 3.0 form body, whose Schema Objects this implementation does not read (OA30-014 to OA30-020)
-Q30-025 profile call -- an OpenAPI 3.0 form body, whose Schema Objects this implementation does not read (OA30-014 to OA30-020)
-Q30-026 profile call -- an OpenAPI 3.0 form body, whose Schema Objects this implementation does not read (OA30-014 to OA30-020)
-Q30-027 profile call -- an OpenAPI 3.0 form body, whose Schema Objects this implementation does not read (OA30-014 to OA30-020)
-Q30-028 profile call -- an OpenAPI 3.0 form body, whose Schema Objects this implementation does not read (OA30-014 to OA30-020)
-Q30-029 profile call -- an OpenAPI 3.0 form body, whose Schema Objects this implementation does not read (OA30-014 to OA30-020)
-Q30-030 profile call -- an OpenAPI 3.0 form body, whose Schema Objects this implementation does not read (OA30-014 to OA30-020)
-Q30-032 profile call -- an OpenAPI 3.0 form body, whose Schema Objects this implementation does not read (OA30-014 to OA30-020)
-Q30-033 profile call -- an OpenAPI 3.0 form body, whose Schema Objects this implementation does not read (OA30-014 to OA30-020)
-Q30-034 profile call -- an OpenAPI 3.0 form body, whose Schema Objects this implementation does not read (OA30-014 to OA30-020)
-Q30-035 profile server-profile-unimplemented
-Q30-036 profile server-profile-unimplemented
-Q30-037 profile server-profile-unimplemented
+Q30-009 profile call -- a form property schema reached through a Reference Object is not read by this implementation
+Q30-011 profile call -- a form property schema reached through a Reference Object is not read by this implementation
+Q30-024 profile call -- needs client change: the client chooses a multipart part's media type from the declarations alone, where OA30-016 lets the value decide for a property schema with no type or a type naming no row
+Q30-027 profile call -- needs client change: the client chooses a multipart part's media type from the declarations alone, where OA30-016 lets the value decide for a property schema with no type or a type naming no row
+Q30-034 profile call -- needs client change: the client chooses a multipart part's media type from the declarations alone, where OA30-016 lets the value decide for a property schema with no type or a type naming no row
 Q30-040 profile operation-description-unavailable
 Q30-042 profile security-unimplemented
 S30-004 profile adaptation-unimplemented

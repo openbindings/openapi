@@ -419,26 +419,23 @@ async fn form_bodies_are_fields_in_name_order_and_media_values_form_serialized()
         );
         let src = source(kind, &document, None);
         let body = r#"{"body":{"o":{"z":1,"a":"~*"},"n":1e2,"b":"AAE=","d":{"k":"v"}}}"#;
-        if version.starts_with("3.0") {
-            // OAS 3.0's defaults for a member's media type differ from 3.1's, so a form body
-            // whose schema decides them is refused under the 3.0 kind for now.
-            assert_eq!(
-                send(&src, "/form", "post", None, body)
-                    .await
-                    .unwrap_err()
-                    .code(),
-                "ERR_REFUSED"
-            );
-            continue;
-        }
         // Names in UTF-16 order; a number as its numeral, an object as compact JSON with
-        // sorted members, a schema without `type` as Base64 octets, and deepObject brackets
-        // encoded. A media-branch value takes the URL Standard's form serializer, so `*`
-        // stays and `~` is `%7E`.
+        // sorted members, and deepObject brackets encoded. A schema without `type` is Base64
+        // octets in 3.1 (OA31-078) and follows the value in 3.0, here text (OA30-016). A
+        // media-branch value takes the URL Standard's form serializer, so `*` stays and `~`
+        // is `%7E`.
         let wire = send(&src, "/form", "post", None, body).await.unwrap();
+        let untyped = if version.starts_with("3.0") {
+            "b=AAE%3D"
+        } else {
+            "b=%00%01"
+        };
         assert_eq!(
             wire.body.as_deref(),
-            Some("b=%00%01&d%5Bk%5D=v&n=100&o=%7B%22a%22%3A%22%7E*%22%2C%22z%22%3A1%7D"),
+            Some(
+                format!("{untyped}&d%5Bk%5D=v&n=100&o=%7B%22a%22%3A%22%7E*%22%2C%22z%22%3A1%7D")
+                    .as_str()
+            ),
             "{version}"
         );
         // A media-branch name and value spell a space `+`, keep `*` and encode `~`, and a
@@ -563,8 +560,9 @@ async fn multipart_bodies_are_parts_in_name_order_framed_by_the_client() {
         let src = source(kind, &document, None);
         let body = r#"{"body":{"tag":["red",null,"blue"],"file":"AAE=","meta":{"z":1.50,"a":"x"},"n":1e2,"png":"AAE=","csv":"a,é","skip":null,"files":[]}}"#;
         if version.starts_with("3.0") {
-            // As for form-urlencoded, a multipart body whose schema decides its parts' media
-            // types is refused under the 3.0 kind for now.
+            // In 3.0 a property schema without `type` follows the value (OA30-016), and the
+            // client chooses a part's media type from the declarations alone, so a body
+            // carrying `file` is refused here. Without it, the parts are 3.1's.
             assert_eq!(
                 send(&src, "/upload", "post", None, body)
                     .await
@@ -572,6 +570,30 @@ async fn multipart_bodies_are_parts_in_name_order_framed_by_the_client() {
                     .code(),
                 "ERR_REFUSED"
             );
+            let body = r#"{"body":{"tag":["red",null,"blue"],"meta":{"z":1.50,"a":"x"},"n":1e2,"png":"AAE=","csv":"a,é","skip":null}}"#;
+            let wire = send(&src, "/upload", "post", None, body).await.unwrap();
+            let boundary = wire
+                .header("content-type")
+                .unwrap()
+                .strip_prefix("multipart/form-data; boundary=")
+                .unwrap()
+                .to_owned();
+            let part = |disposition: &str, media: &str, content: &str| {
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; {disposition}\r\nContent-Type: {media}\r\n\r\n{content}\r\n"
+                )
+            };
+            let expected = [
+                part(r#"name="csv""#, "text/csv; charset=utf-8", "a,é"),
+                part(r#"name="meta""#, "application/json", r#"{"a":"x","z":1.5}"#),
+                part(r#"name="n""#, "text/plain", "100"),
+                part(r#"name="png"; filename="blob""#, "image/png", "\u{0}\u{1}"),
+                part(r#"name="tag""#, "text/plain", "red"),
+                part(r#"name="tag""#, "text/plain", "blue"),
+                format!("--{boundary}--\r\n"),
+            ]
+            .concat();
+            assert_eq!(wire.body.as_deref(), Some(expected.as_str()), "{version}");
             continue;
         }
         // Parts in UTF-16 order of their names, an array's items each a part, null and an
