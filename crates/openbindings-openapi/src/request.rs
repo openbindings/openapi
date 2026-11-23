@@ -202,9 +202,12 @@ pub(crate) fn usable(map: JsonRef<'_>, profile: &Profile) -> bool {
             .all(|(location, name)| slots.contains(&(location, Cow::Borrowed(name))))
 }
 
-/// The query names only the input's values emit: the member names of an exploded `form`
-/// object, each of which is a pair's name. A credential of the elected alternative sharing
-/// one cannot be sent (OA31-099). Every other query name is a declared parameter's.
+/// The query names only the input's values emit that a credential could share: the member
+/// names of an exploded `form` object, each of which is a pair's name. A credential of the
+/// elected alternative sharing one cannot be sent (OA31-099). A `deepObject` parameter's
+/// pairs, `name[member]`, come from the value too, but hold `[` and `]`, which no usable API
+/// key's name holds: one whose name is not a token makes its alternative unusable
+/// (OA31-098). Every other query name is a declared parameter's.
 pub(crate) fn emitted<'a>(native: &Native<'a>, profile: &Profile) -> BTreeSet<&'a str> {
     let mut names = BTreeSet::new();
     for (location, name, value) in &native.parameters {

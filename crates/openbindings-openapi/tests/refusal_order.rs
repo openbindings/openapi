@@ -896,3 +896,47 @@ async fn a_constant_slot_that_can_never_be_sent_makes_a_preflight_refuse() {
         .await;
     }
 }
+
+#[tokio::test]
+async fn a_deep_object_pair_name_never_shares_a_usable_api_keys_name() {
+    // OA31-099 refuses a credential sharing a name only the input emits. A `deepObject`
+    // parameter emits `name[member]`, which holds `[` and `]`; an API key whose name is not
+    // a token makes its alternative unusable (OA31-098), so no usable query API key can share
+    // such a name: an alternative naming one is never elected, and the call asks for a usable
+    // one instead, its input notwithstanding.
+    let operation = query(json!([
+        {"name": "filter", "in": "query", "style": "deepObject", "explode": true, "schema": {"type": "object"}}
+    ]));
+    let mut target = document(
+        Ask::Credential,
+        "/items",
+        "get",
+        operation,
+        Some(json!([{"Key": []}, {"Token": []}])),
+    );
+    target["components"]["securitySchemes"]["Key"]["name"] = json!("filter[a]");
+    let data = sdk::source_data(&target, None);
+    let value = JsonValue::parse(r#"{"query":{"filter":{"a":"1"}}}"#).unwrap();
+    for context in [
+        json!({"security": ["Key"]}),
+        json!({"security": ["Key"], "credentials": {ORIGIN: {"Key": "k"}}}),
+    ] {
+        let request = sdk::request(
+            KIND_31,
+            &data,
+            &json!({"path": "/items", "method": "get"}),
+            Some(&context),
+        );
+        let decided = OpenApi::default().pre_request(&request, Some(&value));
+        let Ok(PreRequest::Challenge(challenge)) = decided else {
+            panic!("{context}: {decided:?}");
+        };
+        let challenge: Value =
+            serde_json_compat::from_str(challenge.value().value().text()).unwrap();
+        let offered: Vec<Vec<String>> = sdk::alternatives(&challenge)
+            .iter()
+            .map(sdk::selected)
+            .collect();
+        assert_eq!(offered, [vec!["Token".to_owned()]], "{context}");
+    }
+}
