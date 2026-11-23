@@ -138,6 +138,32 @@ impl J {
         }
     }
 }
+/// A form body's projected object schema with each member sent as octets made the Base64
+/// string its value is (or an array of them), as other octet content is projected: the
+/// member's value is a canonical Base64 string, whatever its source schema says. Only the
+/// members the projected `properties` list are rewritten, so one the request side leaves
+/// out, such as a `readOnly` one, stays out.
+fn as_base64(root: &mut J, members: &[(String, crate::form::Projected)]) {
+    use crate::form::Projected;
+    let J::Obj(object) = root else {
+        return;
+    };
+    let Some((_, J::Obj(properties))) = object.iter_mut().find(|(k, _)| k == "properties") else {
+        return;
+    };
+    for (name, projected) in members {
+        let schema = match projected {
+            Projected::AsDeclared => continue,
+            Projected::Base64 => J::string(true),
+            Projected::Base64Items => {
+                J::obj(vec![("type", J::str("array")), ("items", J::string(true))])
+            }
+        };
+        if let Some((_, slot)) = properties.iter_mut().find(|(k, _)| k == name) {
+            *slot = schema;
+        }
+    }
+}
 fn string(text: &str, out: &mut String) {
     out.push_str(&serde_json_compat::to_string(text).unwrap_or_else(|_| "\"\"".into()));
 }
@@ -339,7 +365,7 @@ pub(crate) struct Projector<'a> {
     cancellation: &'a Cancellation,
     /// What remains of the bytes the projection may write.
     budget: usize,
-    /// The client's limits: the deepest schema projected, and what a form body may hold.
+    /// The client's limits, which bound the deepest schema projected.
     limits: dynamic_openapi_client::Limits,
     /// Each claimed key, with the schema and side it was claimed for.
     names: BTreeMap<String, (Identity, Option<Side>)>,
@@ -1066,28 +1092,36 @@ impl<'a> Projector<'a> {
         let mut body = None;
         let mut media = None;
         if let (Some(declared), Some(requested)) = (&d.request_body, &profile.body) {
-            let Some((written, index, row)) = requested.choose(&self.limits) else {
+            let Some((written, index, row)) = requested.choose() else {
                 return Ok(Err("request-media-unchosen"));
             };
-            // No form body can be sent under the chosen media: a required body leaves the
+            // No form body is offered under the chosen media: a required body leaves the
             // target nothing this implementation can call, and an optional one is left out
-            // of the input and the binding.
-            let sendable = requested.sendable(written.as_deref(), &self.limits);
-            if !sendable && declared.required {
+            // of the input and the binding. A form's members sent as octets are projected
+            // as the Base64 strings their values are.
+            let projected = requested.projected(written.as_deref());
+            if projected.is_none() && declared.required {
                 return Ok(Err(FORM_UNIMPLEMENTED));
             }
             let schema = declared.media.get(index).and_then(|m| m.schema.as_ref());
-            let member = match (row, schema) {
-                _ if !sendable => {
+            let member = match (row, schema, projected) {
+                (_, _, None) => {
                     losses.insert(BODY_LOSS);
                     None
                 }
-                (Row::Json | Row::Form, Some(schema)) => {
+                (Row::Json, Some(schema), _) => {
                     Some(self.root(&schema.value, Side::Request, &mut input_emit)?)
                 }
-                (Row::Json, None) => Some(J::any()),
-                (Row::Form, None) => Some(J::obj(vec![("type", J::str("object"))])),
-                (Row::Text, _) => Some(J::string(false)),
+                (Row::Form | Row::Multipart, Some(schema), Some(members)) => {
+                    let mut root = self.root(&schema.value, Side::Request, &mut input_emit)?;
+                    as_base64(&mut root, &members);
+                    Some(root)
+                }
+                (Row::Json, None, _) => Some(J::any()),
+                (Row::Form | Row::Multipart, None, _) => {
+                    Some(J::obj(vec![("type", J::str("object"))]))
+                }
+                (Row::Text, _, _) => Some(J::string(false)),
                 _ => Some(J::string(true)),
             };
             if let Some(member) = member {

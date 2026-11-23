@@ -1185,19 +1185,29 @@ The binding data is `{path, method, input}`, `input` being the member map that p
 each member: `{"path": {"id": "id"}, "query": {"id": "query_id"}, "body": "body"}`, with
 `{"const": ...}` for a constant slot and `{}` when the target takes nothing. `media` is
 written only when the kinds' media rules would not choose a request media type: then the
-first concrete declared key that can be sent, a JSON type before a form, text or any
-other type, passing over a form this implementation sends no body under, whatever its
-members, such as one whose schema is reached through `$ref`; and then a range, `*/*` or `application/*` as `application/json` and `text/*` as
-`text/plain`. Multipart form media is not offered. A target whose request media nothing
-can choose is omitted as `request-media-unchosen`, though a binding naming a media type is
-still called. When the kinds' own choice is such a form, the only key declared, a required
-body omits the target as `form-body-unimplemented`, and an optional one is left out of the
-input and the binding and disclosed as `request-body-not-sendable`. The pull's choice and
-its projection ask the one test the content writer answers, and a call and a pull's
-repair proposals check a binding's member map and `media` through one test too. The body
-member's schema follows the chosen media type's row of the content table: a JSON type's
-schema, a form's object schema, a string for text, and a string with `contentEncoding:
-base64` for any other type.
+first concrete declared key that can be sent, a JSON type before a form-urlencoded,
+multipart, text or any other type, passing over a form no body is offered under; and then
+a range, `*/*` or `application/*` as `application/json` and `text/*` as `text/plain`. A
+form-urlencoded body is offered unless this implementation sends nothing under it, whatever
+its members, such as one whose schema is reached through `$ref`. A `multipart/form-data`
+body is offered only when its schema declares its members and every one can be sent as a
+part: a member whose media type its value would decide, which the client does not choose,
+or one in a part it cannot carry (a 3.1 `contentEncoding` string, a 3.0 `format: byte`
+string, a name outside printable ASCII, a style combination OAS does not define) keeps it
+from being offered. Another `multipart` type, which the kinds exclude, is never written. A
+target whose request media nothing can choose is omitted as `request-media-unchosen`,
+though a binding naming a media type is still called. When the kinds' own choice is a form
+no body is offered under, the only key declared, a required body omits the target as
+`form-body-unimplemented`, and an optional one is left out of the input and the binding
+and disclosed as `request-body-not-sendable`. The pull's choice and its projection ask the
+one test the content writer answers, and a call and a pull's repair proposals check a
+binding's member map and `media` through one test too. The body member's schema follows
+the chosen media type's row of the content table: a JSON type's schema, a form's object
+schema, a string for text, and a string with `contentEncoding: base64` for any other type.
+In a form's object schema, a member sent as octets, such as a 3.1 property schema without
+`type`, a 3.0 `string` with `format: binary`, or a member whose `contentType` is in the
+content table's last row, is projected as that Base64 string, and an array of them as an
+array of such strings, since its value is the canonical Base64 of the octets sent.
 
 ### Output
 

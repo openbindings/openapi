@@ -430,32 +430,16 @@ fn text_sendable(piece: &Piece) -> bool {
 
 /// The members of a form body in ascending order of their names' UTF-16 code units, each
 /// with how it is written, or `None` when the body cannot be sent here: a Media Type schema
-/// this implementation does not read, or reaches through `$ref`, or an Encoding Object that
-/// makes the body unusable. Null members contribute nothing; more contributing members than
-/// the client's `form_fields` cannot be sent.
+/// this implementation does not read, or reaches through `$ref`, an Encoding Object that
+/// makes the body unusable, or a member [`member`] cannot plan. Null members contribute
+/// nothing; more contributing members than the client's `form_fields` cannot be sent.
 fn plan<'a>(
     body: JsonRef<'a>,
     form: Form<'_>,
     limits: &Limits,
     multipart: bool,
 ) -> Option<Vec<(&'a str, JsonRef<'a>, Plan)>> {
-    let Form {
-        schema,
-        unreadable,
-        encoding,
-        openapi30,
-    } = form;
-    let rules = Rules {
-        multipart,
-        openapi30,
-    };
-    if unreadable
-        || schema.is_some_and(|s| s.get("$ref").is_some())
-        || !encodings_usable(encoding, rules)?
-    {
-        return None;
-    }
-    let properties = schema.and_then(|s| s.get("properties"));
+    let (rules, properties) = readable(form, multipart)?;
     let mut members = Vec::new();
     for member in body.members()? {
         if member.value.kind() != JsonKind::Null {
@@ -468,72 +452,189 @@ fn plan<'a>(
     members.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
     let mut out = Vec::with_capacity(members.len());
     for (name, value) in members {
-        let encoding = encoding.and_then(|e| e.get(name));
-        if rules.styled(encoding.as_ref()) {
-            out.push((name, value, Plan::Styled(encoding?)));
-            continue;
-        }
         let property = properties.as_ref().and_then(|p| p.get(name));
-        if property.as_ref().is_some_and(|p| p.get("$ref").is_some()) {
-            return None;
-        }
-        // A multipart string member with `contentEncoding` (3.1) would need a
-        // `Content-Transfer-Encoding`, which RFC 7578 deprecates (OA31-084).
-        if multipart
-            && !openapi30
-            && rules.property_type(property.as_ref()) == Some("string")
-            && property
-                .as_ref()
-                .is_some_and(|p| p.get("contentEncoding").is_some())
-        {
-            return None;
-        }
-        let declared = match encoding.as_ref().and_then(|e| e.get("contentType")) {
-            Some(declared) => {
-                let text = declared.as_str()?.trim_matches([' ', '\t']).to_owned();
-                let kind = content_type(&text)?;
-                Some((text, kind))
-            }
-            None => None,
-        };
-        // A declared `contentType` applies to the member, and to each item of an array.
-        // Otherwise an array's items take the media type its `items` schema gives them
-        // under an array property schema, and the property schema's own otherwise.
-        let governing = if value.kind() == JsonKind::Array
-            && rules.property_type(property.as_ref()) == Some("array")
-        {
-            let items = property.as_ref().and_then(|p| p.get("items"));
-            if items.as_ref().is_some_and(|i| i.get("$ref").is_some()) {
-                return None;
-            }
-            items
-        } else {
-            property
-        };
-        // A 3.0 string declaring `format: byte` is Base64 text: in multipart it would need a
-        // `Content-Transfer-Encoding`, which RFC 7578 deprecates (OA30-019); in
-        // form-urlencoded it is sent as its own text, even beside a `contentType` (OA30-020).
-        let (declared, kind) = if openapi30 && byte_string(governing.as_ref()) {
-            if multipart {
-                return None;
-            }
-            (None, Kind::Text)
-        } else {
-            let kind = match &declared {
-                Some((_, kind)) => *kind,
-                None => rules.default_kind(governing.as_ref()),
-            };
-            (declared, kind)
-        };
-        // The client chooses a multipart part's media type only from the declarations, never
-        // from the value, so a part the kinds type by its value, with no property schema or a
-        // `type` that names no row of the default table, is not sent here.
-        if multipart && declared.is_none() && kind == Kind::ByValue {
-            return None;
-        }
-        out.push((name, value, Plan::Media { declared, kind }));
+        let encoding = form.encoding.and_then(|e| e.get(name));
+        let plan = member(
+            property.as_ref(),
+            encoding,
+            value.kind() == JsonKind::Array,
+            rules,
+        )?;
+        out.push((name, value, plan));
     }
     Some(out)
+}
+
+/// The rules a form body is written under and its schema's `properties`, or `None` when no
+/// body can be sent under it: a Media Type schema this implementation does not read, or
+/// reaches through `$ref`, or an Encoding Object that makes the body unusable.
+fn readable(form: Form<'_>, multipart: bool) -> Option<(Rules, Option<Value>)> {
+    let rules = Rules {
+        multipart,
+        openapi30: form.openapi30,
+    };
+    if form.unreadable
+        || form.schema.is_some_and(|s| s.get("$ref").is_some())
+        || !encodings_usable(form.encoding, rules)?
+    {
+        return None;
+    }
+    Some((rules, form.schema.and_then(|s| s.get("properties"))))
+}
+
+/// How one member is written, from its property schema and Encoding Object, `array` when
+/// its value is an array, or `None` when it cannot be sent here whatever its value: a
+/// property or `items` schema reached through `$ref`, which this implementation does not
+/// read; a `contentType` that is a list, a range or a form; in multipart a `string` with
+/// `contentEncoding` (3.1, OA31-084) or `format: byte` (3.0, OA30-019); and in multipart a
+/// member whose media type its value would decide, which the client does not choose.
+fn member(
+    property: Option<&Value>,
+    encoding: Option<Value>,
+    array: bool,
+    rules: Rules,
+) -> Option<Plan> {
+    let Rules {
+        multipart,
+        openapi30,
+    } = rules;
+    if rules.styled(encoding.as_ref()) {
+        return Some(Plan::Styled(encoding?));
+    }
+    if property.is_some_and(|p| p.get("$ref").is_some()) {
+        return None;
+    }
+    // A multipart string member with `contentEncoding` (3.1) would need a
+    // `Content-Transfer-Encoding`, which RFC 7578 deprecates (OA31-084).
+    if multipart
+        && !openapi30
+        && rules.property_type(property) == Some("string")
+        && property.is_some_and(|p| p.get("contentEncoding").is_some())
+    {
+        return None;
+    }
+    let declared = match encoding.as_ref().and_then(|e| e.get("contentType")) {
+        Some(declared) => {
+            let text = declared.as_str()?.trim_matches([' ', '\t']).to_owned();
+            let kind = content_type(&text)?;
+            Some((text, kind))
+        }
+        None => None,
+    };
+    // A declared `contentType` applies to the member, and to each item of an array.
+    // Otherwise an array's items take the media type its `items` schema gives them under an
+    // array property schema, and the property schema's own otherwise.
+    let items;
+    let governing = if array && rules.property_type(property) == Some("array") {
+        items = property.and_then(|p| p.get("items"));
+        if items.as_ref().is_some_and(|i| i.get("$ref").is_some()) {
+            return None;
+        }
+        items.as_ref()
+    } else {
+        property
+    };
+    // A 3.0 string declaring `format: byte` is Base64 text: in multipart it would need a
+    // `Content-Transfer-Encoding`, which RFC 7578 deprecates (OA30-019); in form-urlencoded
+    // it is sent as its own text, even beside a `contentType` (OA30-020).
+    let (declared, kind) = if openapi30 && byte_string(governing) {
+        if multipart {
+            return None;
+        }
+        (None, Kind::Text)
+    } else {
+        let kind = match &declared {
+            Some((_, kind)) => *kind,
+            None => rules.default_kind(governing),
+        };
+        (declared, kind)
+    };
+    // The client chooses a multipart part's media type only from the declarations, never
+    // from the value, so a part the kinds type by its value, with no property schema or a
+    // `type` that names no row of the default table, is not sent here.
+    if multipart && declared.is_none() && kind == Kind::ByValue {
+        return None;
+    }
+    Some(Plan::Media { declared, kind })
+}
+
+/// How a pull projects one declared member of a form body: as its schema says, or as a
+/// Base64 string, or an array of them, because it is sent as the octets that string
+/// encodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Projected {
+    AsDeclared,
+    Base64,
+    Base64Items,
+}
+
+/// How a pull projects each member a form body's schema declares, by name, or `None` when
+/// the body is not one a pull offers. In form-urlencoded content that is a body no value can
+/// be sent under ([`plan`] refuses every one), and each declared member is projected by how
+/// [`member`] writes it, an array-typed one taking an array. In `multipart/form-data` every
+/// declared member must also be one a part can carry, its media type one the client
+/// chooses: so the schema must declare its `properties`, every member must plan, a
+/// style-branch member must name a combination OAS defines under a part name that can be
+/// sent, and a media-branch member's name must be one a part can carry.
+pub(crate) fn projected<'f>(form: Form<'f>, multipart: bool) -> Option<Vec<(String, Projected)>> {
+    let (rules, properties) = readable(form, multipart)?;
+    let declared = match properties.as_ref().and_then(Value::members) {
+        Some(declared) => declared,
+        None if multipart => return None,
+        None => return Some(Vec::new()),
+    };
+    let mut out = Vec::new();
+    for (name, property) in declared {
+        let encoding = form.encoding.and_then(|e| e.get(name));
+        let array = rules.property_type(Some(&property)) == Some("array");
+        let plan = member(Some(&property), encoding, array, rules);
+        let projected = match plan {
+            Some(Plan::Styled(encoding)) => {
+                if multipart && !(part_name(name) && style_defined(name, &encoding)) {
+                    return None;
+                }
+                Projected::AsDeclared
+            }
+            Some(Plan::Media { kind, .. }) => {
+                if multipart && !part_name(name) {
+                    return None;
+                }
+                match kind {
+                    Kind::Octets if array => Projected::Base64Items,
+                    Kind::Octets => Projected::Base64,
+                    _ => Projected::AsDeclared,
+                }
+            }
+            None if multipart => return None,
+            None => Projected::AsDeclared,
+        };
+        out.push((name.to_owned(), projected));
+    }
+    Some(out)
+}
+
+/// Whether a style-branch member's Encoding Object names a combination OAS defines for it
+/// (OA31-059): `form` either way, `spaceDelimited` and `pipeDelimited` not exploded, and
+/// `deepObject` exploded under a name holding no bracket, its delimiter (OA31-067).
+fn style_defined(name: &str, encoding: &Value) -> bool {
+    let style = match encoding.get("style") {
+        Some(style) => style.as_str().map(str::to_owned),
+        None => Some("form".to_owned()),
+    };
+    let explode = match encoding.get("explode") {
+        Some(explode) => explode.as_bool(),
+        None => Some(style.as_deref() == Some("form")),
+    };
+    let reserved = encoding
+        .get("allowReserved")
+        .is_none_or(|r| r.as_bool().is_some());
+    reserved
+        && match (style.as_deref(), explode) {
+            (Some("form"), Some(_)) => true,
+            (Some("spaceDelimited" | "pipeDelimited"), Some(false)) => true,
+            (Some("deepObject"), Some(true)) => !name.contains(['[', ']']),
+            _ => false,
+        }
 }
 
 /// Which form rules a body is written under: its media type, and whether it is read under

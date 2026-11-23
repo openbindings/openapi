@@ -16,7 +16,7 @@
 //! key that is not a media type or range, carries `boundary` or holds CR or LF, make the
 //! request body unusable.
 use dynamic_openapi_client::{
-    Limits, exact::Value, inspect::RequestBodyDescription, schema::SchemaProfile,
+    exact::Value, inspect::RequestBodyDescription, schema::SchemaProfile,
 };
 
 /// Whether `b` is a token character (RFC 9110 section 5.6.2).
@@ -429,35 +429,48 @@ impl RequestMedia {
             },
         ))
     }
-    /// Whether some body can be sent under the media `media` elects: always, but for a form
-    /// that this implementation sends nothing under, whatever its members, as the content
-    /// writer decides for the form with no members (its schema reached through `$ref` or
-    /// unreadable here, or an Encoding Object it cannot use). The one test a pull's choice
-    /// and its projection make.
-    pub fn sendable(&self, media: Option<&str>, limits: &Limits) -> bool {
-        let Some((sent, form)) = self.elect(media) else {
-            return false;
-        };
-        if Media::parse(sent).is_none_or(|m| m.row() != Row::Form) {
-            return true;
+    /// Whether a pull offers a body under the media `media` elects: always, but for a form
+    /// body. A form-urlencoded body is offered unless this implementation sends nothing
+    /// under it, whatever its members (its schema reached through `$ref` or unreadable here,
+    /// or an Encoding Object it cannot use); a `multipart/form-data` body only when every
+    /// member its schema declares can be sent as a part ([`crate::form::projected`]); and
+    /// another `multipart` type, which the kinds exclude, never. The one test a pull's
+    /// choice and its projection make.
+    pub fn sendable(&self, media: Option<&str>) -> bool {
+        self.projected(media).is_some()
+    }
+    /// How a pull projects each member a form body's schema declares, under the media
+    /// `media` elects: `Some` of none for a body that is not a form, and `None` when the
+    /// body is not offered ([`Self::sendable`]).
+    pub fn projected(&self, media: Option<&str>) -> Option<Vec<(String, crate::form::Projected)>> {
+        let (sent, form) = self.elect(media)?;
+        let parsed = Media::parse(sent)?;
+        match parsed.row() {
+            Row::Form => crate::form::projected(form, false),
+            Row::Multipart if parsed.is("multipart", "form-data") => {
+                crate::form::projected(form, true)
+            }
+            Row::Multipart => None,
+            _ => Some(Vec::new()),
         }
-        let empty = openbindings::JsonValue::parse("{}").expect("an empty object");
-        crate::content::content(sent, empty.view(), form, limits).is_some()
     }
     /// The request media a pull writes for a body: `None` in the first member when the
     /// declarations choose without `media`, else the `media` it writes; then the applicable
     /// key's position and the content table row of what is sent. Without `media`, the
     /// kinds' own choice stands. Otherwise the first concrete declared key that can be sent
-    /// is written, a JSON type before a form, text or any other type, a form no body can be
-    /// sent under ([`Self::sendable`]) passed over; then a range: a `*/*` or
-    /// `application/*` as `application/json`, a `text/*` as `text/plain`. Multipart is not
-    /// offered. `None` when nothing can be chosen.
-    pub fn choose(&self, limits: &Limits) -> Option<(Option<String>, usize, Row)> {
+    /// is written, a JSON type before a form-urlencoded, multipart, text or any other type,
+    /// a form no body is offered under ([`Self::sendable`]) passed over; then a range: a
+    /// `*/*` or `application/*` as `application/json`, a `text/*` as `text/plain`. A
+    /// `multipart` type other than `multipart/form-data`, which the kinds exclude, is never
+    /// written. `None` when nothing can be chosen.
+    pub fn choose(&self) -> Option<(Option<String>, usize, Row)> {
         if let Some((sent, index)) = self.elect_key(None) {
-            let row = Media::parse(sent)?.row();
-            return (row != Row::Multipart).then_some((None, index, row));
+            let parsed = Media::parse(sent)?;
+            let row = parsed.row();
+            let excluded = row == Row::Multipart && !parsed.is("multipart", "form-data");
+            return (!excluded).then_some((None, index, row));
         }
-        let concrete = [Row::Json, Row::Form, Row::Text, Row::Other]
+        let concrete = [Row::Json, Row::Form, Row::Multipart, Row::Text, Row::Other]
             .into_iter()
             .flat_map(|row| {
                 self.keys
@@ -477,8 +490,8 @@ impl RequestMedia {
         concrete.chain(ranges).find_map(|candidate| {
             let (sent, index) = self.elect_key(Some(&candidate))?;
             let row = Media::parse(sent)?.row();
-            (row != Row::Multipart && (row != Row::Form || self.sendable(Some(sent), limits)))
-                .then(|| (Some(sent.to_owned()), index, row))
+            let form = matches!(row, Row::Form | Row::Multipart);
+            (!form || self.sendable(Some(sent))).then(|| (Some(sent.to_owned()), index, row))
         })
     }
 }

@@ -86,8 +86,9 @@ async fn missing_resource_remains_unknown_and_known_gaps_are_not_exclusions() {
     assert!(!result.complete());
     let mut api: Value =
         serde_json_compat::from_str(include_str!("fixtures/parcels/parcels.json")).unwrap();
-    api["paths"]["/parcels"]["post"]["requestBody"]["content"] =
-        json!({"multipart/form-data":{"schema":{"type":"object"}}});
+    // A mutualTLS alternative is a known gap of this implementation, not a kind exclusion.
+    api["paths"]["/parcels"]["post"]["security"] = json!([{"Mtls": []}]);
+    api["components"] = json!({"securitySchemes": {"Mtls": {"type": "mutualTLS"}}});
     let result = pulled(&provider, &api.to_string()).await;
     assert!(result.exhaustive());
     assert!(!result.complete());

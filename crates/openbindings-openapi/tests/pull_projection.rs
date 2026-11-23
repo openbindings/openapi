@@ -865,6 +865,194 @@ async fn an_openapi_30_form_body_is_offered_and_sent_under_the_30_form_rules() {
     assert_eq!(wire.text(), Some("count=2&icon=AAE%2B%2Fw%3D%3D&title=a+b"));
 }
 
+#[tokio::test]
+async fn a_pull_offers_a_multipart_target_whose_every_member_can_be_sent() {
+    // A multipart body is offered when every member its schema declares can be sent as a
+    // part. A member sent as octets is projected as the Base64 string its value is, as other
+    // octet content is, and so is each item of an array of them. The binding proposed sends
+    // the parts.
+    for (kind, version, file, files) in [
+        (
+            KIND_31,
+            "3.1.2",
+            json!({}),
+            json!({"type": "array", "items": {"description": "Any bytes"}}),
+        ),
+        (
+            KIND_30,
+            "3.0.4",
+            json!({"type": "string", "format": "binary"}),
+            json!({"type": "array", "items": {"type": "string", "format": "binary"}}),
+        ),
+    ] {
+        let description = json!({
+            "openapi": version,
+            "info": {"title": "Uploads", "version": "1"},
+            "servers": [{"url": "https://api.example.test"}],
+            "paths": {"/uploads": {"post": {"operationId": "upload",
+                "requestBody": {"required": true, "content": {"multipart/form-data": {
+                    "schema": {"type": "object", "properties": {
+                        "title": {"type": "string", "description": "A caption"},
+                        "meta": {"type": "object"},
+                        "file": file,
+                        "files": files,
+                        "png": {"type": "string"}
+                    }},
+                    "encoding": {"png": {"contentType": "image/png"}}
+                }}},
+                "responses": {"204": {"description": "empty"}}}}}
+        })
+        .to_string();
+        let pulled = pulled(kind, &description).await;
+        assert!(sdk::omissions(&pulled.result).is_empty(), "{kind}");
+        let result = sdk::result_json(&pulled.result);
+        let data = &result["additions"]["bindings"]["upload.api"]["data"];
+        assert_eq!(data["input"], json!({"body": "body"}), "{kind}");
+        assert!(data.get("media").is_none(), "{kind}");
+        let operations = sdk::added_operations(&pulled.result);
+        let body = &operations["upload"]["input"]["properties"]["body"]["properties"];
+        let base64 = json!({"type": "string", "contentEncoding": "base64"});
+        assert_eq!(body["file"], base64, "{kind}");
+        assert_eq!(body["png"], base64, "{kind}");
+        assert_eq!(
+            body["files"],
+            json!({"type": "array", "items": base64}),
+            "{kind}"
+        );
+        assert_eq!(body["title"]["type"], "string", "{kind}");
+        let (wire, _) = run(
+            &pulled.document,
+            "upload",
+            r#"{"body":{"title":"a","file":"AAE=","files":["/w=="],"png":"AQ=="}}"#,
+            None,
+            reply(204, None, ""),
+        )
+        .await;
+        let boundary = wire
+            .header("content-type")
+            .unwrap()
+            .strip_prefix("multipart/form-data; boundary=")
+            .unwrap()
+            .to_owned();
+        let part = |name: &str, media: &str, content: &[u8]| {
+            let blob = if media == "text/plain" {
+                ""
+            } else {
+                "; filename=\"blob\""
+            };
+            let mut out = format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"{blob}\r\nContent-Type: {media}\r\n\r\n"
+            )
+            .into_bytes();
+            out.extend_from_slice(content);
+            out.extend_from_slice(b"\r\n");
+            out
+        };
+        let expected = [
+            part("file", "application/octet-stream", &[0, 1]),
+            part("files", "application/octet-stream", &[0xff]),
+            part("png", "image/png", &[1]),
+            part("title", "text/plain", b"a"),
+            format!("--{boundary}--\r\n").into_bytes(),
+        ]
+        .concat();
+        assert_eq!(wire.body.as_deref(), Some(expected.as_slice()), "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn a_multipart_member_a_part_cannot_carry_keeps_its_target_from_being_offered() {
+    // A member whose media type its value would decide, which the client does not choose
+    // from the declarations, or a multipart schema declaring no members, is no body a pull
+    // offers: a required one omits the target, and an optional one is left out.
+    for (kind, version, member) in [
+        (KIND_31, "3.1.2", json!({"type": ["string", "integer"]})),
+        (KIND_30, "3.0.4", json!({"description": "no type"})),
+        (
+            KIND_30,
+            "3.0.4",
+            json!({"type": "string", "format": "byte"}),
+        ),
+    ] {
+        for required in [true, false] {
+            let description = json!({
+                "openapi": version,
+                "info": {"title": "Uploads", "version": "1"},
+                "servers": [{"url": "https://api.example.test"}],
+                "paths": {"/uploads": {"post": {"operationId": "upload",
+                    "requestBody": {"required": required, "content": {"multipart/form-data": {
+                        "schema": {"type": "object", "properties": {"title": {"type": "string"}, "m": member}}
+                    }}},
+                    "responses": {"204": {"description": "empty"}}}}}
+            })
+            .to_string();
+            let pulled = pulled(kind, &description).await;
+            let omitted = sdk::omissions(&pulled.result);
+            if required {
+                assert_eq!(
+                    omitted,
+                    [(
+                        "/paths/~1uploads/post".to_owned(),
+                        "implementation-unsupported".to_owned(),
+                        "openbindings.openapi.form-body-unimplemented".to_owned()
+                    )],
+                    "{kind} {member}"
+                );
+            } else {
+                assert!(omitted.is_empty(), "{kind} {member}");
+                let result = sdk::result_json(&pulled.result);
+                let data = &result["additions"]["bindings"]["upload.api"]["data"];
+                assert_eq!(data["input"], json!({}), "{kind} {member}");
+            }
+        }
+    }
+    // With another key beside it, the multipart key that cannot carry its members is
+    // passed over for the next one.
+    let description = json!({
+        "openapi": "3.1.2",
+        "info": {"title": "Uploads", "version": "1"},
+        "servers": [{"url": "https://api.example.test"}],
+        "paths": {"/uploads": {"post": {"operationId": "upload",
+            "requestBody": {"required": true, "content": {
+                "multipart/form-data": {"schema": {"type": "object"}},
+                "text/plain": {}
+            }},
+            "responses": {"204": {"description": "empty"}}}}}
+    })
+    .to_string();
+    let pulled = pulled(KIND_31, &description).await;
+    let result = sdk::result_json(&pulled.result);
+    assert_eq!(
+        result["additions"]["bindings"]["upload.api"]["data"]["media"],
+        "text/plain"
+    );
+}
+
+#[tokio::test]
+async fn a_form_urlencoded_member_sent_as_octets_is_projected_as_base64() {
+    // As in multipart, a form-urlencoded member sent as the octets its Base64 value encodes
+    // is projected as that Base64 string.
+    let description = json!({
+        "openapi": "3.1.2",
+        "info": {"title": "Forms", "version": "1"},
+        "servers": [{"url": "https://api.example.test"}],
+        "paths": {"/forms": {"post": {"operationId": "send",
+            "requestBody": {"required": true, "content": {"application/x-www-form-urlencoded": {
+                "schema": {"type": "object", "properties": {"blob": {}, "name": {"type": "string"}}}
+            }}},
+            "responses": {"204": {"description": "empty"}}}}}
+    })
+    .to_string();
+    let pulled = pulled(KIND_31, &description).await;
+    let operations = sdk::added_operations(&pulled.result);
+    let body = &operations["send"]["input"]["properties"]["body"]["properties"];
+    assert_eq!(
+        body["blob"],
+        json!({"type": "string", "contentEncoding": "base64"})
+    );
+    assert_eq!(body["name"], json!({"type": "string"}));
+}
+
 /// Each description fixture's pull: `pulled` when the SDK's checked pull admits the result
 /// and the pulled document validates, or the code of the refusal it is permitted.
 const FIXTURE_PULLS: &[(&str, &str)] = &[
