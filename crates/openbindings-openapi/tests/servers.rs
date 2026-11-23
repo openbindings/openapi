@@ -810,31 +810,44 @@ async fn credentials_are_keyed_by_the_destinations_canonical_origin() {
 }
 
 #[tokio::test]
-async fn a_server_url_the_url_standard_would_rewrite_waits_on_the_client() {
-    // The kinds send the URL Standard's serialization of the server URL: lowercase scheme
-    // and host, the default port dropped, IPv4 and IPv6 in their one spelling. The client
-    // sends the URL as written, so until it takes an explicit base URL such a server is
-    // not used, and no request is sent to a target the kinds would not send.
+async fn a_server_url_is_sent_as_the_url_standard_serializes_it() {
+    // The target starts with the URL Standard's serialization of the server URL: lowercase
+    // scheme and host, IDNA A-labels, the default port dropped, IPv4 and IPv6 in their one
+    // spelling. Only those change; a server URL whose path the parser would change cannot
+    // be sent.
     for (kind, version) in KINDS {
-        for url in [
-            "HTTPS://API.Example.TEST/v1",
-            "https://api.example.test:443/v1",
-            "http://127.0.0.1:80/v1",
-            "http://127.1/v1",
-            "http://[0:0:0:0:0:0:0:1]:8080",
+        for (url, target) in [
+            (
+                "HTTPS://API.Example.TEST/v1",
+                "https://api.example.test/v1/ping",
+            ),
+            (
+                "https://api.example.test:443/v1",
+                "https://api.example.test/v1/ping",
+            ),
+            ("http://127.0.0.1:80/v1", "http://127.0.0.1/v1/ping"),
+            ("http://127.1/v1", "http://127.0.0.1/v1/ping"),
+            ("http://[0:0:0:0:0:0:0:1]:8080", "http://[::1]:8080/ping"),
+            (
+                "https://b\u{fc}cher.example.test",
+                "https://xn--bcher-kva.example.test/ping",
+            ),
         ] {
             let src = source(kind, &ping(version, Some(json!([{"url": url}]))), None);
             assert_eq!(
-                targets(&src, "/ping", "get", None)
-                    .await
-                    .unwrap_err()
-                    .code(),
-                "ERR_REFUSED",
+                targets(&src, "/ping", "get", None).await.unwrap(),
+                target,
                 "{version} {url}"
             );
+        }
+        for url in [
+            "https://api.example.test/v 1",
+            "https://api.example.test/v1/../v2",
+        ] {
+            let src = source(kind, &ping(version, Some(json!([{"url": url}]))), None);
             unsupported(&src, "server-profile-unimplemented").await;
         }
-        // A template whose chosen value the parser would rewrite is refused at call time.
+        // A template's chosen value is substituted before the URL is read.
         let document = ping(
             version,
             Some(
@@ -842,8 +855,21 @@ async fn a_server_url_the_url_standard_would_rewrite_waits_on_the_client() {
             ),
         );
         let src = source(kind, &document, None);
-        assert!(targets(&src, "/ping", "get", None).await.is_ok());
         let context = served(json!({"variables": {"host": "API"}}));
+        assert_eq!(
+            targets(&src, "/ping", "get", Some(&context)).await.unwrap(),
+            "https://api.example.test/ping",
+            "{version}"
+        );
+        // A value that makes a dot segment changes the path, which cannot be sent.
+        let document = ping(
+            version,
+            Some(
+                json!([{"url": "https://api.example.test/{v}", "variables": {"v": {"default": "v1"}}}]),
+            ),
+        );
+        let src = source(kind, &document, None);
+        let context = served(json!({"variables": {"v": ".."}}));
         assert_eq!(
             targets(&src, "/ping", "get", Some(&context))
                 .await

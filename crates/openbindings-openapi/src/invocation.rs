@@ -524,8 +524,9 @@ fn prepare_request<T>(
         ));
     }
     // The destination keys the credentials: the origin of the server URL after election,
-    // variable substitution and relative resolution.
-    let destination = server.destination(&choice, options.limits.target_bytes)?;
+    // variable substitution and relative resolution. The client builds the target from the
+    // URL Standard's serialization of that server URL.
+    let (base, destination) = server.target(&choice, options.limits.target_bytes)?;
     // A server from a referenced resource goes only to the origin of `location` as written
     // unless context names it; otherwise context must, and an origin that comes from a
     // base rather than the caller needs a base URL, which this implementation refuses.
@@ -546,7 +547,7 @@ fn prepare_request<T>(
         ));
     }
     let applied = choice.applied(server);
-    input = server::apply(server, &choice, input);
+    input = input.base_url(&base);
     if let Some((media, body)) = body {
         input = input.media(media).json_exact(&body);
     }
@@ -568,9 +569,8 @@ fn prepare_request<T>(
         .0
         .map_err(|_| refused())?;
     // The target URL is the URL Standard's serialization of the URL built, so every host
-    // sends the same target. The client sends the server URL as written, so a target the
-    // parser would change cannot be sent here: it waits on the client's explicit base URL,
-    // which would carry the serialized server URL.
+    // sends the same target. The server URL is already serialized, so a target the parser
+    // would still change has a path or query it would change, which cannot be sent.
     if url::Url::parse(prepared.target()).map_or(true, |url| url.as_str() != prepared.target()) {
         return Err(refused());
     }

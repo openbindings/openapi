@@ -1,8 +1,9 @@
 //! Server choice: an operation's effective servers, their variables and relative URLs.
 //!
-//! The client elects the server and substitutes its variables. This module decides which
-//! declaration is used and checks the caller's values before anything is prepared, and
-//! derives the destination whose canonical origin keys the request's credentials.
+//! This module decides which declaration is used, checks the caller's values before
+//! anything is prepared, substitutes the variables and resolves a relative URL, and gives
+//! the client the URL Standard's serialization of the result as the request's base URL.
+//! Its origin is the destination whose canonical origin keys the request's credentials.
 //!
 //! Server URLs come from the document and are untrusted, so their analysis is linear in
 //! the declarations: each distinct list is analyzed once per prepared source and shared by
@@ -10,9 +11,7 @@
 //! and cancellable between declarations. No expanded template is longer than the client's
 //! request-target budget (`Limits::target_bytes`), which the client also refuses.
 use crate::{Error, ErrorKind, check, context::Destination};
-use dynamic_openapi_client::{
-    Document, Operation, RequestBuilder, exact::Value, inspect::ServerDescription, uri,
-};
+use dynamic_openapi_client::{Document, Operation, exact::Value, inspect::ServerDescription, uri};
 use openbindings::{JsonRef, JsonValue, WorkControl};
 use openbindings_invocation::InvocationError;
 use std::{
@@ -25,16 +24,14 @@ use std::{
 pub(crate) struct Server {
     /// The URL exactly as written, which a caller names to choose it.
     pub url: String,
-    /// The declaration's position in the effective list, as the client elects it.
-    index: usize,
     /// The declared variables by name.
     variables: BTreeMap<String, Variable>,
     /// The base a relative URL resolves against: the location of the document declaring
     /// it, shared by every server of its list. Kept for every template, whose chosen
     /// expansion may be relative.
     base: Option<Arc<str>>,
-    /// The resolved destination, computed once when the URL has no variables.
-    destination: Option<Destination>,
+    /// The base URL sent and its destination, computed once when the URL has no variables.
+    target: Option<(String, Destination)>,
     /// Whether this implementation can send to this declaration at all.
     usable: bool,
     /// Whether the declaration is in a resource obtained by reference, not the entry
@@ -70,33 +67,32 @@ impl Server {
         });
         let own = self.url.len()
             + self
-                .destination
+                .target
                 .as_ref()
-                .map_or(0, |d| d.canonical.len() + d.client.len())
+                .map_or(0, |(url, d)| url.len() + d.canonical.len() + d.client.len())
             + 64;
         variables(&self.variables, duplicates.saturating_add(own))
     }
     fn variable(&self, name: &str) -> Option<&Variable> {
         self.variables.get(name)
     }
-    /// The destination this choice resolves to, in one pass over the URL. A choice whose
-    /// expansion would be longer than `target_bytes`, or that resolves to a URL that cannot
-    /// be sent, names no destination.
-    pub fn destination(
+    /// The base URL this choice sends to, as the URL Standard serializes it, and its
+    /// destination, in one pass over the URL. A choice whose expansion would be longer than
+    /// `target_bytes`, or that resolves to a URL that cannot be sent, names neither.
+    pub fn target(
         &self,
         choice: &Choice<'_>,
         target_bytes: usize,
-    ) -> Result<Destination, InvocationError> {
-        if let Some(destination) = &self.destination {
-            return Ok(destination.clone());
+    ) -> Result<(String, Destination), InvocationError> {
+        if let Some(target) = &self.target {
+            return Ok(target.clone());
         }
         self.url(choice, target_bytes)
-            .as_deref()
-            .and_then(Destination::of)
+            .and_then(|url| Destination::of(&url).map(|d| (url, d)))
             .ok_or_else(InvocationError::refused)
     }
-    /// The absolute server URL this choice elects, after substitution and resolution, or
-    /// `None` when it cannot be sent here.
+    /// The server URL this choice elects, after substitution and resolution, as the URL
+    /// Standard serializes it, or `None` when it cannot be sent.
     fn url(&self, choice: &Choice<'_>, target_bytes: usize) -> Option<String> {
         let supplied = |name: &str| {
             choice
@@ -109,7 +105,7 @@ impl Server {
             |name| supplied(name).or_else(|| self.variable(name).map(|v| v.default.as_str())),
             target_bytes,
         )?;
-        resolved(&url, self.base.as_deref()).filter(|url| serialized(url))
+        resolved(&url, self.base.as_deref()).and_then(|url| normalized(&url))
     }
     /// The variables a choice must still supply, when this URL is declared more than once
     /// with different variables and the supplied values leave the declarations expanding to
@@ -366,7 +362,6 @@ impl Lists {
             }
             check(control)?;
             let mut server = declare(
-                index,
                 description.url,
                 description.variables.as_ref(),
                 &mut lookup,
@@ -436,7 +431,6 @@ fn retrieval(document: &Document, value: &Value) -> Option<String> {
         .and_then(|resource| resource.retrieval_uri().map(str::to_owned))
 }
 fn declare(
-    index: usize,
     url: String,
     variables: Option<&Value>,
     base: &mut impl FnMut() -> Option<Arc<str>>,
@@ -445,10 +439,9 @@ fn declare(
 ) -> Result<Server, Error> {
     let mut server = Server {
         url,
-        index,
         variables: BTreeMap::new(),
         base: None,
-        destination: None,
+        target: None,
         usable: false,
         live: false,
         duplicates: Vec::new(),
@@ -464,21 +457,19 @@ fn declare(
     // A relative URL needs its base, and so does a template: a supplied value can make the
     // chosen URL relative even when the default is absolute, and the client resolves it
     // against the declaring document's location.
-    let relative = fluent_uri::UriRef::parse(resolved.as_ref()).is_ok_and(|u| u.scheme().is_none());
+    let relative = !absolute(&resolved);
     let base = if relative || templated { base() } else { None };
-    let Some((url, destination)) = self::resolved(&resolved, base.as_deref())
+    // A URL without variables is checked once here; a template, once its values are known.
+    let Some(target) = self::resolved(&resolved, base.as_deref())
+        .and_then(|url| normalized(&url))
         .and_then(|url| Destination::of(&url).map(|d| (url, d)))
     else {
         return Ok(server);
     };
-    // A URL without variables is checked once here; a template, once its values are known.
-    if !templated && !serialized(&url) {
-        return Ok(server);
-    }
     server.base = base;
     server.usable = true;
     if !templated {
-        server.destination = Some(destination);
+        server.target = Some(target);
     }
     Ok(server)
 }
@@ -627,25 +618,52 @@ fn substitute<'a>(
 ) -> Option<String> {
     join(&pieces(template)?, value, target_bytes).ok()
 }
-/// Whether a resolved server URL is already the URL Standard's serialization of itself,
-/// less one trailing `/`. The kinds send the serialization, lowercase host, default port
-/// dropped and IDNA A-labels; the client sends the URL as written, so a URL the parser would
-/// change cannot be sent here until the client takes an explicit base URL.
-fn serialized(url: &str) -> bool {
-    let with_slash = format!("{}/", url.strip_suffix('/').unwrap_or(url));
-    url::Url::parse(&with_slash).is_ok_and(|parsed| parsed.as_str() == with_slash)
+/// A resolved server URL as the URL Standard's parser reads it and its serializer writes it,
+/// which is what the target URL starts with: lowercase scheme and host, IDNA A-labels, IPv4
+/// and IPv6 addresses in their one spelling, and no port when it is the scheme's default.
+/// Only those may change. `None` when the parser rejects the URL, when it is not `http` or
+/// `https`, holds userinfo, a query, a fragment or a backslash, or when the parser would
+/// change its path: a change to the target's path cannot be sent.
+pub(crate) fn normalized(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || url.contains('\\')
+    {
+        return None;
+    }
+    // The path as written: what follows the authority, `/` when that is empty.
+    let (_, rest) = url.split_once("://")?;
+    let path = rest.find('/').map_or("/", |at| &rest[at..]);
+    (parsed.path() == path).then(|| parsed.into())
 }
-/// A server URL as an absolute URL, resolving a relative URL against its base. A URL with
-/// a query or fragment has none.
+/// A server URL as an absolute URL, resolving a relative URL against its base. A relative
+/// URL with a query or fragment has none; an absolute URL is left to [`normalized`], whose
+/// parser also reads a host written as a U-label.
 fn resolved(url: &str, base: Option<&str>) -> Option<String> {
+    if absolute(url) {
+        return Some(url.to_owned());
+    }
     let parsed = fluent_uri::UriRef::parse(url).ok()?;
     if parsed.query().is_some() || parsed.fragment().is_some() {
         return None;
     }
-    if parsed.scheme().is_some() {
-        return Some(url.to_owned());
-    }
     uri::resolve(url, base?).ok()
+}
+/// Whether a URL begins with a scheme (RFC 3986 section 3.1).
+fn absolute(url: &str) -> bool {
+    url.split_once(':').is_some_and(|(scheme, _)| {
+        scheme
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic())
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+    })
 }
 
 /// The caller's `server`, checked against the chosen declaration.
@@ -770,26 +788,6 @@ pub(crate) fn choose<'s, 'c>(
     }
     Ok(Chosen::Server(server, Choice { url, variables }))
 }
-/// Elect the chosen declaration and pass the supplied variables its URL substitutes.
-pub(crate) fn apply(
-    server: &Server,
-    choice: &Choice<'_>,
-    mut input: RequestBuilder,
-) -> RequestBuilder {
-    input = input.server(server.index);
-    for member in choice
-        .variables
-        .into_iter()
-        .flat_map(|v| v.members().into_iter().flatten())
-    {
-        if let (Some(name), Some(value)) = (member.name.as_str(), member.value.as_str())
-            && server.variable(name).is_some_and(|v| v.used)
-        {
-            input = input.server_variable(name, value);
-        }
-    }
-    input
-}
 
 #[cfg(test)]
 mod tests {
@@ -835,6 +833,7 @@ mod tests {
         let base = Some("https://docs.test/api/openapi.json");
         let origin = |url: &str, base: Option<&str>| {
             resolved(url, base)
+                .and_then(|url| normalized(&url))
                 .as_deref()
                 .and_then(Destination::of)
                 .map(|d| d.canonical)
@@ -854,6 +853,23 @@ mod tests {
         assert!(origin("https://f.test/#x", None).is_none());
         assert!(origin("ftp://f.test/", None).is_none());
         assert!(origin("/v1", Some("urn:example:doc")).is_none());
+        // Only the scheme, host and port may change; the path is read as written.
+        assert_eq!(
+            normalized("HTTPS://B\u{fc}cher.Example:443").as_deref(),
+            Some("https://xn--bcher-kva.example/")
+        );
+        assert_eq!(
+            normalized("http://127.1:80/v1/").as_deref(),
+            Some("http://127.0.0.1/v1/")
+        );
+        for unsendable in [
+            "https://a.test/v 1",
+            "https://a.test/v1/../v2",
+            "https://a.test/a\\b",
+            "https://user@a.test",
+        ] {
+            assert!(normalized(unsendable).is_none(), "{unsendable}");
+        }
     }
 
     use crate::{ErrorKind, Kind, Options, analysis};
@@ -991,7 +1007,6 @@ mod tests {
         // Lookups by name are under test here; the target budget is tested on its own.
         let unbounded = usize::MAX;
         let server = declare(
-            0,
             template,
             Some(&variables),
             &mut || None,
@@ -1008,7 +1023,7 @@ mod tests {
             variables: None,
         };
         assert_eq!(
-            server.destination(&none, unbounded).unwrap().canonical,
+            server.target(&none, unbounded).unwrap().1.canonical,
             "https://d.example.test"
         );
         let point = JsonValue::parse(json!({"variables": supplied}).to_string()).unwrap();
@@ -1017,7 +1032,7 @@ mod tests {
             panic!("the one server is chosen");
         };
         assert_eq!(
-            chosen.destination(&choice, unbounded).unwrap().canonical,
+            chosen.target(&choice, unbounded).unwrap().1.canonical,
             "https://s0.example.test"
         );
     }

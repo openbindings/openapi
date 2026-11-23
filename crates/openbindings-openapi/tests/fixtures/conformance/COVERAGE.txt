@@ -39,8 +39,6 @@ Q079 profile parameter-representation-unimplemented
 Q083 profile needs client change: explicit base URL -- an empty Operation servers list defers to the document's list; the client elects the first list present
 Q088 profile needs client change: explicit base URL -- only a caller's base URL can satisfy a relative server with no base
 Q089 profile needs client change: explicit base URL -- the caller's base URL replaces the effective servers
-Q091 profile needs client change: explicit base URL -- the target is the URL Standard serialization of the server URL; the client sends it as written
-Q092 profile needs client change: explicit base URL -- the target is the URL Standard serialization of the server URL; the client sends it as written
 Q097 profile document-retrieval-unimplemented
 Q098 profile document-retrieval-unimplemented
 Q099 profile document-retrieval-unimplemented
@@ -88,8 +86,6 @@ Q189 profile document-retrieval-unimplemented
 Q190 profile parameter-representation-unimplemented
 Q191 profile request-media-unimplemented
 Q194 profile request-media-unimplemented
-Q203 profile needs client change: explicit base URL -- the target carries the A-label host; the client refuses a server URL with a U-label host
-Q204 profile needs client change: explicit base URL -- the target is the URL Standard serialization of the server URL; the client sends it as written
 Q209 profile security-unimplemented
 Q215 profile security-unimplemented
 Q216 profile parameter-representation-unimplemented
