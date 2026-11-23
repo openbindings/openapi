@@ -397,6 +397,7 @@ pub(crate) fn prepare(
             Err("ambiguous-path-item-merge")
         } else {
             match profile(
+                kind,
                 &document,
                 &operation,
                 established.as_ref().ok().map(|item| item.chain.as_slice()),
@@ -589,6 +590,7 @@ impl From<&'static str> for NoProfile {
     }
 }
 fn profile(
+    kind: Kind,
     document: &Document,
     operation: &Operation,
     path_item: Option<&[Value]>,
@@ -622,6 +624,11 @@ fn profile(
             | Method::Options
     ) {
         return Err("unqualified-method".into());
+    }
+    // OAS 3.0.4 requires an Operation Object's `responses` (OA30-009): without it the
+    // operation lacks a required field, so its target is unusable.
+    if kind == Kind::OpenApi30 && operation.value().get("responses").is_none() {
+        return Err("operation-responses-absent".into());
     }
     let d = operation
         .describe_with_cancellation(stop.cancellation)
@@ -801,9 +808,17 @@ fn profile(
     if !security.is_empty() && security.iter().all(|a| a.defective) {
         return Err("security-header-unusable".into());
     }
-    let body = d
-        .request_body
-        .as_ref()
+    // OAS 3.0.4 makes consumers ignore the request body where HTTP leaves request content
+    // vague, and RFC 9110 gives OPTIONS and TRACE content no use (OA30-013): such a target
+    // has no Request Body Object, whatever its Operation Object declares.
+    let request_body = d.request_body.as_ref().filter(|_| {
+        kind != Kind::OpenApi30
+            || !matches!(
+                operation.method(),
+                Method::Get | Method::Head | Method::Delete | Method::Options | Method::Trace
+            )
+    });
+    let body = request_body
         .map(crate::media::RequestMedia::declared)
         .transpose()?;
     // The received response alone decides how it is read, so response declarations only
@@ -831,7 +846,7 @@ fn profile(
     }
     Ok(Profile {
         security,
-        body_required: d.request_body.as_ref().is_some_and(|b| b.required),
+        body_required: request_body.is_some_and(|b| b.required),
         body,
         accept,
         servers,

@@ -889,3 +889,69 @@ async fn get_request_body_uses_the_source_edition_semantics() {
         assert_eq!(count.get(), 1);
     }
 }
+
+/// OAS 3.0.4 makes consumers ignore the request body of an OPTIONS target, as of GET, HEAD
+/// and DELETE (OA30-013), and requires an Operation Object's `responses` (OA30-009). Under
+/// the 3.1 kind both are ordinary: OPTIONS content is sent and `responses` is optional.
+#[tokio::test]
+async fn the_30_edition_ignores_options_bodies_and_requires_responses() {
+    let sent = Rc::new(Cell::new(0));
+    let targets = Rc::new(RefCell::new(Vec::new()));
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let thirty = kind == KIND_30;
+        let mut api: serde_json_compat::Value = serde_json_compat::from_str(SIMPLE).unwrap();
+        api["openapi"] = version.into();
+        api["paths"]["/ping"]["options"] = serde_json_compat::json!({
+            "requestBody": {"content": {"application/json": {}}},
+            "responses": {"204": {"description": "No entity"}}
+        });
+        api["paths"]["/bare"] = serde_json_compat::json!({"get": {"operationId": "bare"}});
+        let src = source(kind, &api.to_string());
+        let provider = OpenApi::default().with_transport(transport(
+            sent.clone(),
+            targets.clone(),
+            204,
+            "",
+            BodyState::Complete,
+        ));
+        let before = sent.get();
+        // A body for an OPTIONS target, as a native member or through a body slot.
+        let body = invoke(
+            &provider,
+            &src,
+            "/ping",
+            "options",
+            &[r#"{"body":{"x":1}}"#],
+            None,
+        )
+        .await;
+        assert_eq!(body.is_err(), thirty, "{kind}: {body:?}");
+        let binding =
+            serde_json_compat::json!({"path":"/ping","method":"options","input":{"body":"*"}})
+                .to_string();
+        let request = BindingRequest::new(
+            sdk::document(&src.kind, Some(&src.data), Some(&binding)),
+            sdk::BINDING,
+        );
+        let slot = sdk::drive(&provider, request, &[r#"{"x":1}"#]).await.1;
+        assert_eq!(slot.is_err(), thirty, "{kind}: {slot:?}");
+        // Without content the OPTIONS request goes under either kind.
+        assert!(
+            invoke(&provider, &src, "/ping", "options", &["{}"], None)
+                .await
+                .is_ok()
+        );
+        // An operation without `responses` is unusable under the 3.0 kind only.
+        let bare = invoke(&provider, &src, "/bare", "get", &[], None).await;
+        assert_eq!(bare.is_err(), thirty, "{kind}: {bare:?}");
+        if thirty {
+            assert_eq!(body.unwrap_err().code(), "ERR_REFUSED");
+            assert_eq!(slot.unwrap_err().code(), "ERR_REFUSED");
+            assert_eq!(bare.unwrap_err().code(), "ERR_REFUSED");
+            // Only the OPTIONS request without content was sent.
+            assert_eq!(sent.get() - before, 1, "{kind}");
+        } else {
+            assert_eq!(sent.get() - before, 4, "{kind}");
+        }
+    }
+}
