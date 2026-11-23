@@ -1,7 +1,8 @@
 //! Redirects. A 301, 302, 303, 307 or 308 with a usable `Location` is followed, up to 20
-//! times, each hop a separate `Transport::execute` call: 303 becomes GET without content,
-//! 301 and 302 turn POST into GET without content, and otherwise the method and content
-//! are repeated. Credentials stay on the original origin. An https to http hop, a 3xx
+//! times, each hop a separate `Transport::execute` call: 303 makes every method but GET and
+//! HEAD a GET without content, 301 and 302 turn POST into GET without content, and
+//! otherwise the method and content are repeated (a 303 to a GET with content waits on a
+//! client change). Credentials stay on the original origin. An https to http hop, a 3xx
 //! without `Location` and an unusable `Location` are not followed: that 3xx is the final
 //! response, a non-2xx no `failure` maps. More redirects than the limit, incomplete header
 //! evidence and an opaque redirect are exchange failures.
@@ -303,8 +304,10 @@ async fn each_redirect_status_applies_its_method_and_content_rule() {
                 let (first, next) = (&hops[0], &hops[1]);
                 assert_eq!(first.target, format!("{ORIGIN}/items"), "{case}");
                 assert_eq!(next.target, format!("{ORIGIN}/moved"), "{case}");
-                // 303 makes every method GET without content; 301 and 302 do so for POST.
-                let to_get = status == 303 || (matches!(status, 301 | 302) && method == "post");
+                // 303 makes every method but GET and HEAD a GET without content; 301 and 302
+                // do so for POST.
+                let to_get = (status == 303 && method != "get")
+                    || (matches!(status, 301 | 302) && method == "post");
                 let method = method.to_ascii_uppercase();
                 if to_get {
                     assert_eq!(next.method, "GET", "{case}");
@@ -859,4 +862,43 @@ async fn dropping_the_invocation_cancels_a_pending_hop() {
         assert!(dropped.get(), "{version}: the pending hop is dropped");
         assert!(token.borrow().as_ref().unwrap().is_cancelled());
     }
+}
+
+#[tokio::test]
+#[ignore = "needs client change: the client's redirect step makes a 303 to a GET drop its content and content fields"]
+async fn a_303_keeps_a_get_and_its_content() {
+    // OA31-113 and OA31-114: a 303 after GET or HEAD keeps the method, so the content and
+    // the content fields a 3.1 GET carries are repeated, `Content-Language` included.
+    let ok = json!({"200": {"description": "ok"}});
+    let document = json!({
+        "openapi": "3.1.2",
+        "info": {"title": "Redirects", "version": "1"},
+        "servers": [{"url": ORIGIN}],
+        "paths": {"/search": {"get": {
+            "parameters": [{"name": "Content-Language", "in": "header", "schema": {"type": "string"}}],
+            "requestBody": {"content": {"application/json": {}}},
+            "responses": ok
+        }}}
+    });
+    let src = Source {
+        kind: KIND_31,
+        data: json!({"document": document.to_string()}).to_string(),
+    };
+    let (result, log) = run(
+        &src,
+        "/search",
+        "get",
+        r#"{"header":{"Content-Language":"en"},"body":{"q":1}}"#,
+        None,
+        vec![Reply::to(303, "/moved"), Reply::ok()],
+    )
+    .await;
+    assert_eq!(result.unwrap().as_deref(), Some(OK));
+    let hops = log.dispatched();
+    let (first, next) = (&hops[0], &hops[1]);
+    assert_eq!(next.method, "GET");
+    assert_eq!(next.body, first.body);
+    assert_eq!(first.body.as_deref(), Some(r#"{"q":1}"#));
+    assert_eq!(next.header("content-language"), Some("en"));
+    assert_eq!(next.header("content-type"), Some("application/json"));
 }
