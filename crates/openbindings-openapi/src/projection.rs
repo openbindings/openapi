@@ -34,14 +34,20 @@ use dynamic_openapi_client::{
     inspect::{EffectiveOperationDescription, MediaDescription},
     schema::{SchemaDescription, SchemaHandle, SchemaReferenceKind},
 };
-use openbindings::WorkControl;
-use std::collections::{BTreeMap, BTreeSet};
+use openbindings::{JsonLimits, JsonValue, WorkControl};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 /// A JSON value being written. Copied numbers keep their exact tokens.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum J {
     /// A number or `null`, as its exact token.
     Raw(String),
+    /// JSON text shared by every value that carries it, such as a constant several
+    /// bindings write: cloning it copies no text.
+    Shared(Rc<str>),
     Str(String),
     Bool(bool),
     Arr(Vec<J>),
@@ -71,21 +77,10 @@ impl J {
         }
         Self::obj(members)
     }
-    pub fn get(&self, name: &str) -> Option<&J> {
-        match self {
-            Self::Obj(members) => members.iter().find(|(k, _)| k == name).map(|(_, v)| v),
-            _ => None,
-        }
-    }
-    pub fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::Str(text) => Some(text),
-            _ => None,
-        }
-    }
     pub fn write(&self, out: &mut String) {
         match self {
             Self::Raw(token) => out.push_str(token),
+            Self::Shared(text) => out.push_str(text),
             Self::Str(text) => string(text, out),
             Self::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
             Self::Arr(items) => {
@@ -198,6 +193,18 @@ pub(crate) fn loss_message(code: &str) -> &'static str {
     }
 }
 
+/// The native request's parameter locations, in its order.
+pub(crate) const LOCATIONS: [&str; 4] = ["path", "query", "header", "cookie"];
+
+/// Parse limits for JSON text this projection wrote and charged already.
+fn unbounded() -> JsonLimits {
+    JsonLimits {
+        max_bytes: usize::MAX,
+        max_depth: usize::MAX,
+        max_nodes: u32::MAX as usize,
+    }
+}
+
 /// A schema relocated under the OBI's `schemas`.
 pub(crate) struct Relocated {
     /// Its JSON text; empty while it is being written.
@@ -208,26 +215,13 @@ pub(crate) struct Relocated {
     pub lossy: bool,
 }
 
-/// One slot of the member map a pull writes, by parameter.
-pub(crate) struct Slot {
-    pub location: &'static str,
-    /// The parameter's declared name.
-    pub name: String,
-    pub required: bool,
-    /// The input member that supplies it, or its constant.
-    pub value: J,
-}
-
 /// What a pull offers for one target.
 pub(crate) struct Projection {
     pub input: String,
     pub output: Option<String>,
-    /// The binding data, without `x-` members.
-    pub data: J,
-    /// The member map within it.
-    pub map: J,
-    /// The parameter slots of the member map, in effective order.
-    pub slots: Vec<Slot>,
+    /// The binding data, without `x-` members: `{path, method, media?, input}`, whose
+    /// `input` is the member map. Its text is charged to the projection's budget once.
+    pub data: JsonValue,
     /// The keys the input and the output refer to directly.
     pub input_refs: BTreeSet<String>,
     pub output_refs: BTreeSet<String>,
@@ -348,6 +342,9 @@ pub(crate) struct Projector<'a> {
     /// Keys claimed and not yet written, with what they relocate.
     pending: Vec<(String, Identity, Side)>,
     pub relocated: BTreeMap<String, Relocated>,
+    /// Each constant a member map's slot carries, by the identity of the value, written
+    /// and charged once however many bindings carry it.
+    constants: BTreeMap<Identity, Rc<str>>,
 }
 impl<'a> Projector<'a> {
     pub fn new(
@@ -378,6 +375,7 @@ impl<'a> Projector<'a> {
             differs: BTreeMap::new(),
             pending: Vec::new(),
             relocated: BTreeMap::new(),
+            constants: BTreeMap::new(),
         };
         // The entry document's components claim their own names first, in document order,
         // so a key never depends on which operations reach which schema first.
@@ -934,7 +932,7 @@ impl<'a> Projector<'a> {
 
     /// The single value a parameter's schema admits, through the references it starts with:
     /// its `const` (3.1), or the one item of its `enum`.
-    fn single_value(&self, description: &SchemaDescription) -> Result<Option<J>, Error> {
+    fn single_value(&mut self, description: &SchemaDescription) -> Result<Option<J>, Error> {
         let Some(mut handle) = self.handle(&description.value) else {
             return Ok(None);
         };
@@ -948,14 +946,14 @@ impl<'a> Projector<'a> {
                 if self.kind == Kind::OpenApi31
                     && let Some(constant) = value.get("const")
                 {
-                    return Ok(Some(J::copy(&constant)));
+                    return self.constant(&handle, &constant).map(Some);
                 }
-                if let Some(items) = value
-                    .get("enum")
-                    .and_then(|e| e.elements().map(|i| i.collect::<Vec<_>>()))
-                    && let [only] = items.as_slice()
+                let listed = value.get("enum");
+                let mut items = listed.as_ref().and_then(Value::elements);
+                if let Some(items) = &mut items
+                    && let (Some(only), None) = (items.next(), items.next())
                 {
-                    return Ok(Some(J::copy(only)));
+                    return self.constant(&handle, &only).map(Some);
                 }
             }
             if !reference {
@@ -967,6 +965,19 @@ impl<'a> Projector<'a> {
             }
         }
         Ok(None)
+    }
+    /// A constant of the schema at `schema`, written once: every slot carrying the same
+    /// value shares its text, which is charged when it is first written.
+    fn constant(&mut self, schema: &SchemaHandle, value: &Value) -> Result<J, Error> {
+        let identity = (self.resource(schema), value.location().pointer);
+        if let Some(text) = self.constants.get(&identity) {
+            return Ok(J::Shared(text.clone()));
+        }
+        // The authored text bounds the compact text closely enough to charge first.
+        self.charge(value.raw().len())?;
+        let text: Rc<str> = Rc::from(J::copy(value).text());
+        self.constants.insert(identity, text.clone());
+        Ok(J::Shared(text))
     }
 
     /// What a pull offers for `unit`, or why this implementation cannot offer it.
@@ -1053,14 +1064,14 @@ impl<'a> Projector<'a> {
         }
         input.push(("additionalProperties", J::Bool(false)));
         let input = J::obj(input);
-        // The member map, location by location in the native request's order.
+        // The member map, location by location in the native request's order. Each slot
+        // moves into it once; a constant's text is shared, not copied.
+        let mut locations: [Vec<(String, J)>; 4] = Default::default();
+        for (location, name, value) in slots {
+            locations[location].push((name, value));
+        }
         let mut map = Vec::new();
-        for location in ["path", "query", "header", "cookie"] {
-            let entries: Vec<_> = slots
-                .iter()
-                .filter(|s| s.location == location)
-                .map(|s| (s.name.clone(), s.value.clone()))
-                .collect();
+        for (location, entries) in LOCATIONS.into_iter().zip(locations) {
             if !entries.is_empty() {
                 map.push((location, J::Obj(entries)));
             }
@@ -1068,13 +1079,16 @@ impl<'a> Projector<'a> {
         if body.is_some() {
             map.push(("body", J::str("body")));
         }
-        let map = J::obj(map);
         let mut data = vec![("path", J::str(path)), ("method", J::str(method))];
         if let Some(media) = &media {
             data.push(("media", J::str(media)));
         }
-        data.push(("input", map.clone()));
-        let data = J::obj(data);
+        data.push(("input", J::obj(map)));
+        // The binding data is kept as its text, charged before it is kept.
+        let data = J::obj(data).text();
+        self.charge(data.len())?;
+        let data = JsonValue::parse_owned_with_limits(data.into_bytes(), unbounded())
+            .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))?;
         let mut output_emit = Emit::default();
         let output = if method == "head" {
             None
@@ -1103,8 +1117,6 @@ impl<'a> Projector<'a> {
             input,
             output,
             data,
-            map,
-            slots,
             input_refs: input_emit.refs,
             output_refs: output_emit.refs,
             input_lossy,
@@ -1113,7 +1125,9 @@ impl<'a> Projector<'a> {
         }))
     }
 
-    /// The input members and member map slots of a target's effective parameters.
+    /// The input members of a target's effective parameters, and the member map's slots in
+    /// effective order: each slot's location, as its position in [`LOCATIONS`], its
+    /// parameter's declared name, and the member that supplies it or its constant.
     #[allow(clippy::type_complexity)]
     fn parameters(
         &mut self,
@@ -1122,9 +1136,9 @@ impl<'a> Projector<'a> {
         body: bool,
         emit: &mut Emit,
         losses: &mut BTreeSet<&'static str>,
-    ) -> Result<(Vec<(String, J, bool)>, Vec<Slot>), Error> {
+    ) -> Result<(Vec<(String, J, bool)>, Vec<(usize, String, J)>), Error> {
         struct Parameter {
-            location: &'static str,
+            location: usize,
             name: String,
             required: bool,
             /// The member schema, or the constant that fills the slot.
@@ -1132,12 +1146,13 @@ impl<'a> Projector<'a> {
         }
         let mut parameters = Vec::new();
         for param in &d.parameters {
-            let location = match param.location() {
-                ParameterLocation::Path => "path",
-                ParameterLocation::Query => "query",
-                ParameterLocation::Header => "header",
-                ParameterLocation::Cookie => "cookie",
+            let index = match param.location() {
+                ParameterLocation::Path => 0,
+                ParameterLocation::Query => 1,
+                ParameterLocation::Header => 2,
+                ParameterLocation::Cookie => 3,
             };
+            let location = LOCATIONS[index];
             let compared = if location == "header" {
                 param.name().to_ascii_lowercase()
             } else {
@@ -1175,7 +1190,7 @@ impl<'a> Projector<'a> {
                 }
             };
             parameters.push(Parameter {
-                location,
+                location: index,
                 name: param.name().to_owned(),
                 required: param.required(),
                 schema,
@@ -1183,14 +1198,8 @@ impl<'a> Projector<'a> {
         }
         // Member names: every plain name first, in the native request's location order,
         // the body keeping `body`; a name already taken is qualified by location.
-        let order = |location: &str| {
-            ["path", "query", "header", "cookie"]
-                .iter()
-                .position(|l| *l == location)
-                .unwrap_or(4)
-        };
         let mut sorted: Vec<usize> = (0..parameters.len()).collect();
-        sorted.sort_by_key(|&i| order(parameters[i].location));
+        sorted.sort_by_key(|&i| parameters[i].location);
         let mut taken = BTreeSet::new();
         if body {
             taken.insert("body".to_owned());
@@ -1210,7 +1219,7 @@ impl<'a> Projector<'a> {
         }
         for i in qualify {
             let p = &parameters[i];
-            let base = format!("{}_{}", p.location, p.name);
+            let base = format!("{}_{}", LOCATIONS[p.location], p.name);
             let mut candidate = base.clone();
             let mut n = 2usize;
             while !taken.insert(candidate.clone()) {
@@ -1230,12 +1239,7 @@ impl<'a> Projector<'a> {
                 }
                 Err(constant) => J::obj(vec![("const", constant)]),
             };
-            slots.push(Slot {
-                location: p.location,
-                name: p.name,
-                required: p.required,
-                value,
-            });
+            slots.push((p.location, p.name, value));
         }
         Ok((members, slots))
     }

@@ -11,7 +11,7 @@ use crate::{
     Error, ErrorKind, OpenApi, analysis,
     binding::{BindingData, Unacted},
     check,
-    projection::{self, J, Projection, Projector, Relocated},
+    projection::{self, J, LOCATIONS, Projection, Projector, Relocated},
 };
 use openbindings::{ConformantDocument, JsonKind, JsonLimits, JsonRef, JsonValue, WorkControl};
 use openbindings_schema_comparison::{
@@ -86,7 +86,13 @@ impl<T> OpenApi<T> {
         for unit in &prepared.units {
             check(control)?;
             projections.push(match &unit.profile {
-                Ok(profile) => Some(projector.project(unit, profile)?),
+                Ok(profile) => {
+                    let projection = projector.project(unit, profile)?;
+                    #[cfg(test)]
+                    self.projections
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Some(projection)
+                }
                 Err(_) => None,
             });
         }
@@ -168,7 +174,8 @@ impl Bound {
 /// What a pull proposes for one existing binding, side by side.
 #[derive(Default)]
 struct Proposal {
-    data: Option<J>,
+    /// The proposed binding data, as JSON text.
+    data: Option<String>,
     input: Option<String>,
     output: Option<String>,
     remove_output: bool,
@@ -504,9 +511,9 @@ impl<'a> Pull<'a> {
         // The input side is pull's when its member map is one pull writes.
         let generated = data.input.is_some_and(|map| generated_map(map, projection));
         if generated {
-            let current = same(&meaningful(raw.view())?, &projection.data)?;
+            let current = meaningful(raw.view())?.semantic_eq(&projection.data) == Some(true);
             if !current {
-                proposal.data = Some(with_authored(raw.view(), &projection.data));
+                proposal.data = Some(with_authored(raw.view(), projection.data.view())?);
             }
             match self.judge_slot(&operation, index, false) {
                 Verdict::Same => {}
@@ -532,7 +539,7 @@ impl<'a> Pull<'a> {
         } else {
             match wire(raw.view(), &data, profile, projection) {
                 Some(fixed) => {
-                    proposal.data = Some(fixed);
+                    proposal.data = Some(fixed.text());
                     proposal.change(Change::Breaking);
                 }
                 None if data.input.is_none() => proposal.unassessed(
@@ -595,8 +602,7 @@ impl<'a> Pull<'a> {
             };
         };
         let mut fields = BTreeMap::new();
-        if let Some(data) = &proposal.data {
-            let data = data.text();
+        if let Some(data) = proposal.data {
             self.room(data.len())?;
             fields.insert("data", Json(data));
         }
@@ -695,7 +701,7 @@ impl<'a> Pull<'a> {
         if self.interface.binding(&binding_key).is_some() {
             return self.omit(Some(key), "binding-key-occupied", KEY_OCCUPIED, unit);
         }
-        let data = projection.data.text();
+        let data = projection.data.text().to_owned();
         let losses = projection.losses.clone();
         let reached = self.reach(index, true, true);
         let (realized, reused) = match self.interface.resolve_operation(key) {
@@ -1018,7 +1024,11 @@ fn property<'v>(schema: JsonRef<'v>, member: &str) -> Option<JsonRef<'v>> {
 /// `body`, and each parameter slot is a constant or names the parameter's own name,
 /// qualified by its location (`query_id`, `query_id_2`) or not.
 fn generated_map(map: JsonRef<'_>, projection: &Projection) -> bool {
-    if same_ref(map, &projection.map) {
+    if projection
+        .data
+        .get("input")
+        .is_some_and(|projected| map.to_owned().semantic_eq(&projected.to_owned()) == Some(true))
+    {
         return true;
     }
     let Some(members) = map.members() else {
@@ -1077,31 +1087,32 @@ fn meaningful(data: JsonRef<'_>) -> Result<JsonValue, Error> {
     out.push('}');
     JsonValue::parse(out).map_err(|_| Error::new(ErrorKind::Limit, "result-limit"))
 }
-/// Whether a JSON value equals what pull would write, as JSON values.
-fn same(value: &JsonValue, written: &J) -> Result<bool, Error> {
-    let written = JsonValue::parse(written.text())
-        .map_err(|_| Error::new(ErrorKind::Limit, "result-limit"))?;
-    Ok(value.semantic_eq(&written) == Some(true))
-}
-fn same_ref(value: JsonRef<'_>, written: &J) -> bool {
-    JsonValue::parse(written.text())
-        .ok()
-        .and_then(|written| value.to_owned().semantic_eq(&written))
-        == Some(true)
-}
-/// What pull would write, keeping the binding's response adaptation and `x-` members.
-fn with_authored(data: JsonRef<'_>, written: &J) -> J {
-    let J::Obj(mut members) = written.clone() else {
-        return written.clone();
-    };
-    for member in data.members().into_iter().flatten() {
-        if let Some(name) = member.name.as_str()
-            && (name.starts_with("x-") || matches!(name, "output" | "failure"))
-        {
-            members.push((name.to_owned(), J::Raw(member.value.text().to_owned())));
+/// What pull would write, keeping the binding's response adaptation and `x-` members, as
+/// JSON text.
+fn with_authored(data: JsonRef<'_>, written: JsonRef<'_>) -> Result<String, Error> {
+    let authored = data.members().into_iter().flatten().filter(|member| {
+        member
+            .name
+            .as_str()
+            .is_some_and(|name| name.starts_with("x-") || matches!(name, "output" | "failure"))
+    });
+    let mut out = String::from("{");
+    for (index, member) in written
+        .members()
+        .into_iter()
+        .flatten()
+        .chain(authored)
+        .enumerate()
+    {
+        if index > 0 {
+            out.push(',');
         }
+        out.push_str(&text(member.name.as_str().unwrap_or_default())?.0);
+        out.push(':');
+        out.push_str(member.value.text());
     }
-    J::Obj(members)
+    out.push('}');
+    Ok(out)
 }
 
 /// The binding data an author's input side needs now that the wire requires it, or `None`
@@ -1141,28 +1152,38 @@ fn wire(
             }
             locations.push((location, J::Obj(slots)));
         }
-        for slot in projection.slots.iter().filter(|s| s.required) {
-            let present = map.get(slot.location).is_some_and(|slots| {
-                slots.members().into_iter().flatten().any(|s| {
-                    s.name.as_str().is_some_and(|n| {
-                        if slot.location == "header" {
-                            n.eq_ignore_ascii_case(&slot.name)
-                        } else {
-                            n == slot.name
-                        }
+        // Each required parameter's slot as pull writes it, from the projected member map.
+        let projected = projection.data.get("input");
+        for location in LOCATIONS {
+            let written = projected.and_then(|m| m.get(location));
+            for slot in written.and_then(|w| w.members()).into_iter().flatten() {
+                let Some(name) = slot.name.as_str() else {
+                    continue;
+                };
+                if !requires(profile, location, name) {
+                    continue;
+                }
+                let present = map.get(location).is_some_and(|slots| {
+                    slots.members().into_iter().flatten().any(|s| {
+                        s.name.as_str().is_some_and(|n| {
+                            if location == "header" {
+                                n.eq_ignore_ascii_case(name)
+                            } else {
+                                n == name
+                            }
+                        })
                     })
-                })
-            });
-            if present {
-                continue;
-            }
-            changed = true;
-            match locations.iter_mut().find(|(l, _)| l == slot.location) {
-                Some((_, J::Obj(slots))) => slots.push((slot.name.clone(), slot.value.clone())),
-                _ => locations.push((
-                    slot.location.to_owned(),
-                    J::Obj(vec![(slot.name.clone(), slot.value.clone())]),
-                )),
+                });
+                if present {
+                    continue;
+                }
+                changed = true;
+                let value = J::Raw(slot.value.text().to_owned());
+                match locations.iter_mut().find(|(l, _)| l == location) {
+                    Some((_, J::Obj(slots))) => slots.push((name.to_owned(), value)),
+                    _ => locations
+                        .push((location.to_owned(), J::Obj(vec![(name.to_owned(), value)]))),
+                }
             }
         }
         if profile.body_required && map.get("body").is_none() {
@@ -1176,7 +1197,7 @@ fn wire(
         && data
             .input
             .is_none_or(|map| map.get("body").is_some() || profile.body_required);
-    let projected_media = projection.data.get("media").and_then(J::as_str);
+    let projected_media = projection.data.get("media").and_then(|m| m.as_str());
     let media = match (data.media, &profile.body) {
         (Some(media), Some(body)) if content && !body.matches(media) => {
             changed = true;
@@ -1214,6 +1235,22 @@ fn wire(
         }
     }
     Some(J::Obj(members))
+}
+
+/// Whether the target requires a parameter of this name in `location`, a header's name
+/// compared ignoring ASCII case.
+fn requires(profile: &analysis::Profile, location: &str, name: &str) -> bool {
+    let compared = if location == "header" {
+        name.to_ascii_lowercase()
+    } else {
+        name.to_owned()
+    };
+    profile
+        .parameters
+        .get(location)
+        .and_then(|declared| declared.get(&compared))
+        .copied()
+        == Some(true)
 }
 
 /// Why the report is not exhaustive, naming the resources that would establish more.
@@ -1306,6 +1343,101 @@ fn array(values: Vec<Json>) -> Result<Json, Error> {
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
+
+    /// A conformant document with one source embedding `description` and the given
+    /// operations and bindings.
+    fn document(
+        description: &serde_json_compat::Value,
+        operations: serde_json_compat::Value,
+        bindings: serde_json_compat::Value,
+    ) -> ConformantDocument {
+        let source = serde_json_compat::json!({"document": description.to_string()});
+        let document = serde_json_compat::json!({
+            "openbindings": "0.2.0",
+            "operations": operations,
+            "sources": {"api": {"kind": crate::KIND_31, "data": source}},
+            "bindings": bindings
+        });
+        openbindings::Document::parse(document.to_string())
+            .unwrap()
+            .validate()
+            .unwrap()
+            .conformant()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_shared_constant_is_charged_for_every_binding_that_carries_it() {
+        // One required parameter whose schema admits a single 48 KiB string, referenced by
+        // two hundred operations: each pulled binding carries the constant, which the
+        // result's budget must count before the binding is kept.
+        const OPERATIONS: usize = 200;
+        let get = serde_json_compat::json!({"get": {
+            "parameters": [{"$ref": "#/components/parameters/Tenant"}],
+            "responses": {"204": {"description": "empty"}}
+        }});
+        let paths: serde_json_compat::Map<_, _> = (0..OPERATIONS)
+            .map(|n| (format!("/p{n}"), get.clone()))
+            .collect();
+        let description = serde_json_compat::json!({
+            "openapi": "3.1.2",
+            "info": {"title": "Shared constant", "version": "1"},
+            "servers": [{"url": "https://api.example.test"}],
+            "paths": paths,
+            "components": {"parameters": {"Tenant": {
+                "name": "tenant", "in": "query", "required": true,
+                "schema": {"type": "string", "const": "t".repeat(48 << 10)}
+            }}}
+        });
+        let request = PullRequest::new(
+            document(
+                &description,
+                serde_json_compat::json!({}),
+                serde_json_compat::json!({}),
+            ),
+            "api",
+        );
+        let provider = OpenApi::default();
+        let error = provider
+            .pull(&request, &CancellationToken::new())
+            .err()
+            .unwrap();
+        assert_eq!(
+            (error.kind(), error.code()),
+            (ErrorKind::Limit, "pull-result-limit")
+        );
+        // The budget ran out while projecting, not after every binding was built.
+        let projected = provider.projections.load(Ordering::Relaxed);
+        assert!(projected < OPERATIONS, "{projected} targets projected");
+        // Half as many fit, each carrying the one shared constant.
+        let half: serde_json_compat::Map<_, _> = (0..OPERATIONS / 2)
+            .map(|n| (format!("/p{n}"), get.clone()))
+            .collect();
+        let mut description = description;
+        description["paths"] = serde_json_compat::Value::Object(half);
+        let request = PullRequest::new(
+            document(
+                &description,
+                serde_json_compat::json!({}),
+                serde_json_compat::json!({}),
+            ),
+            "api",
+        );
+        let result = OpenApi::default()
+            .pull(&request, &CancellationToken::new())
+            .unwrap();
+        let result =
+            serde_json_compat::from_str::<serde_json_compat::Value>(result.value().value().text())
+                .unwrap();
+        let bindings = result["additions"]["bindings"].as_object().unwrap();
+        assert_eq!(bindings.len(), OPERATIONS / 2);
+        assert!(bindings.values().all(|b| {
+            b["data"]["input"]["query"]["tenant"]["const"]
+                .as_str()
+                .map(str::len)
+                == Some(48 << 10)
+        }));
+    }
 
     #[test]
     fn bindings_of_one_operation_and_target_are_compared_once() {
