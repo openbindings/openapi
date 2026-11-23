@@ -138,32 +138,6 @@ impl J {
         }
     }
 }
-/// A form body's projected object schema with each member sent as octets made the Base64
-/// string its value is (or an array of them), as other octet content is projected: the
-/// member's value is a canonical Base64 string, whatever its source schema says. Only the
-/// members the projected `properties` list are rewritten, so one the request side leaves
-/// out, such as a `readOnly` one, stays out.
-fn as_base64(root: &mut J, members: &[(String, crate::form::Projected)]) {
-    use crate::form::Projected;
-    let J::Obj(object) = root else {
-        return;
-    };
-    let Some((_, J::Obj(properties))) = object.iter_mut().find(|(k, _)| k == "properties") else {
-        return;
-    };
-    for (name, projected) in members {
-        let schema = match projected {
-            Projected::AsDeclared => continue,
-            Projected::Base64 => J::string(true),
-            Projected::Base64Items => {
-                J::obj(vec![("type", J::str("array")), ("items", J::string(true))])
-            }
-        };
-        if let Some((_, slot)) = properties.iter_mut().find(|(k, _)| k == name) {
-            *slot = schema;
-        }
-    }
-}
 fn string(text: &str, out: &mut String) {
     out.push_str(&serde_json_compat::to_string(text).unwrap_or_else(|_| "\"\"".into()));
 }
@@ -443,6 +417,51 @@ impl<'a> Projector<'a> {
             .budget
             .checked_sub(bytes)
             .ok_or_else(|| Error::new(ErrorKind::Limit, "pull-result-limit"))?;
+        Ok(())
+    }
+
+    /// A form body's projected object schema with each member sent as octets made the
+    /// Base64 string its value is (or an array of them), as other octet content is
+    /// projected: the member's value is a canonical Base64 string, whatever its source
+    /// schema says. Only the members the projected `properties` list are rewritten, so one
+    /// the request side leaves out, such as a `readOnly` one, stays out. One pass over the
+    /// properties, each looked up once among the members rewritten, each rewritten schema
+    /// charged to the budget, and cancellation checked as it goes.
+    fn as_base64(
+        &mut self,
+        root: &mut J,
+        members: &[(String, crate::form::Projected)],
+    ) -> Result<(), Error> {
+        use crate::form::Projected;
+        let rewritten: BTreeMap<&str, Projected> = members
+            .iter()
+            .filter(|(_, projected)| *projected != Projected::AsDeclared)
+            .map(|(name, projected)| (name.as_str(), *projected))
+            .collect();
+        if rewritten.is_empty() {
+            return Ok(());
+        }
+        let J::Obj(object) = root else {
+            return Ok(());
+        };
+        let Some((_, J::Obj(properties))) = object.iter_mut().find(|(k, _)| k == "properties")
+        else {
+            return Ok(());
+        };
+        for (name, slot) in properties.iter_mut() {
+            check(self.control)?;
+            #[cfg(test)]
+            BASE64_EXAMINED.with(|e| e.set(e.get() + 1));
+            let schema = match rewritten.get(name.as_str()) {
+                Some(Projected::Base64) => J::string(true),
+                Some(Projected::Base64Items) => {
+                    J::obj(vec![("type", J::str("array")), ("items", J::string(true))])
+                }
+                Some(Projected::AsDeclared) | None => continue,
+            };
+            self.charge(schema.text().len())?;
+            *slot = schema;
+        }
         Ok(())
     }
 
@@ -1114,7 +1133,7 @@ impl<'a> Projector<'a> {
                 }
                 (Row::Form | Row::Multipart, Some(schema), Some(members)) => {
                     let mut root = self.root(&schema.value, Side::Request, &mut input_emit)?;
-                    as_base64(&mut root, &members);
+                    self.as_base64(&mut root, &members)?;
                     Some(root)
                 }
                 (Row::Json, None, _) => Some(J::any()),
@@ -1571,6 +1590,12 @@ fn unescape(token: &str) -> String {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Properties examined while projecting form members as Base64.
+    static BASE64_EXAMINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Options, analysis};
@@ -1760,5 +1785,58 @@ mod tests {
             "{} steps for {SHARED} shared names",
             projector.steps
         );
+    }
+
+    #[test]
+    fn form_members_are_projected_as_base64_in_linear_work() {
+        // Every member of a form body without `type` is sent as octets (OA31-078), so each
+        // is projected as a Base64 string: one look at each property.
+        const MEMBERS: usize = 2000;
+        let properties: serde_json_compat::Map<_, _> = (0..MEMBERS)
+            .map(|n| (format!("m{n:05}"), json!({})))
+            .collect();
+        let description = json!({
+            "openapi": "3.1.2",
+            "info": {"title": "Projection work", "version": "1"},
+            "servers": [{"url": "https://api.example.test"}],
+            "paths": {"/items": {"post": {
+                "requestBody": {"required": true, "content": {"application/x-www-form-urlencoded": {
+                    "schema": {"type": "object", "properties": properties}
+                }}},
+                "responses": {"204": {"description": "empty"}}
+            }}}
+        });
+        let prepared = prepared(&description);
+        BASE64_EXAMINED.with(|e| e.set(0));
+        let (_, projection) = project(&prepared);
+        let examined = BASE64_EXAMINED.with(std::cell::Cell::get);
+        assert!(
+            examined <= 2 * MEMBERS,
+            "{examined} properties examined for {MEMBERS} members"
+        );
+        let input: Json = serde_json_compat::from_str(&projection.input).unwrap();
+        let body = &input["properties"]["body"]["properties"];
+        assert_eq!(
+            body["m01999"],
+            json!({"type": "string", "contentEncoding": "base64"})
+        );
+        // The rewriting is charged to the budget and stops when the pull is cancelled.
+        static CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let cancellation = Cancellation::default();
+        let limits = dynamic_openapi_client::Limits::default();
+        let members = [("m".to_owned(), crate::form::Projected::Base64)];
+        let object = || J::obj(vec![("properties", J::obj(vec![("m", J::any())]))]);
+        let mut root = object();
+        let mut cancelled =
+            Projector::new(&prepared, &CANCELLED, &cancellation, usize::MAX, &limits);
+        let error = cancelled.as_base64(&mut root, &members).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Cancelled);
+        let written = J::string(true).text().len();
+        let mut short = Projector::new(&prepared, &NEVER, &cancellation, written - 1, &limits);
+        let error = short.as_base64(&mut object(), &members).unwrap_err();
+        assert_eq!(error.code(), "pull-result-limit");
+        let mut enough = Projector::new(&prepared, &NEVER, &cancellation, written, &limits);
+        assert!(enough.as_base64(&mut object(), &members).is_ok());
     }
 }
