@@ -380,8 +380,11 @@ pub(crate) fn prepare(
         })
         .unwrap_or_default();
     let mut remaining = options.result_bytes;
-    let mut servers =
-        crate::server::Lists::new(options.limits.target_bytes, kind == Kind::OpenApi30);
+    let mut servers = crate::server::Lists::new(
+        options.limits.target_bytes,
+        kind == Kind::OpenApi30,
+        options.caller_base_url,
+    );
     let mut seen = BTreeSet::new();
     let mut units = Vec::new();
     // Naming inputs per unit: lowercase method and the raw `operationId` value.

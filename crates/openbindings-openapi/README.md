@@ -55,10 +55,11 @@ any value context supplies, inserted as written (OA31-089), so in
 that passes on context it does not trust restricts destinations in its transport, as the
 kinds' security considerations advise ("Context chooses destinations", section 13).
 `Options.caller_base_url = false` removes the caller's base URL and nothing else: a
-context naming one is refused (`caller-base-url-refused`), no challenge offers one, and a
+context naming one is refused (`caller-base-url-refused`), no challenge offers one, a
 server only one could stand for, such as a relative server URL with no `location`, refuses
-(`server-needs-base-url`); a free server variable still names any host, so the transport
-check stays. Credentials stay keyed by the destination's canonical origin, so none reaches
+(`server-needs-base-url`), and a target whose every server names a scheme other than
+`http` or `https` is excluded; a free server variable still names any host, so the
+transport check stays. Credentials stay keyed by the destination's canonical origin, so none reaches
 such a destination unless the caller supplied it for that origin.
 
 **Evidence.** The portable record carries no status: a final non-2xx that no `failure`
@@ -471,8 +472,12 @@ defect, the default is inserted when nothing is supplied, and a supplied value i
 when the `enum` lists it or it equals the default. An operation none of whose effective servers can be
 used, and none of which needs a base URL, is implementation-unsupported
 (`openbindings.openapi.server-profile-unimplemented`), unless every one of them names a
-scheme other than `http` or `https` as written: the kinds exclude such servers (OA31-132),
-so a pull reports that operation `excluded` under `OA31-093`
+scheme other than `http` or `https` as written. The kinds exclude such servers (OA31-132),
+but a caller's `server.baseUrl` replaces the effective servers (OA31-088), so such an
+operation is offered: a call with a base URL of the caller's own goes there, and one
+without refuses (`server-scheme-excluded`), since it cannot be sent (OA31-093) and no case
+of OA31-130 asks for one (the corpus's Q096). Only a host with `Options.caller_base_url =
+false` leaves it outside the kind, and a pull then reports it `excluded` under `OA31-093`
 (`openbindings.openapi.server-scheme-excluded`).
 
 The target sent is the URL Standard's serialization of the URL built: lowercase scheme
@@ -1349,7 +1354,8 @@ it: a required request body declaring only `multipart/*` types other than
 `multipart/form-data` under `OA31-073` (`request-media-excluded`), every security
 alternative naming an http scheme other than basic or bearer under `OA31-098`
 (`security-scheme-excluded`), every effective server of another scheme than `http` or
-`https` under `OA31-093` (`server-scheme-excluded`), and a required parameter whose style
+`https`, when the host accepts no base URL of the caller's own in their place, under
+`OA31-093` (`server-scheme-excluded`), and a required parameter whose style
 combination OAS marks `n/a` under `OA31-059` (`parameter-style-unusable`). A TRACE target
 stays implementation-unsupported (`unqualified-method`), whatever its body. An
 implementation-unsupported omission whose reason is a kind rule short of an exclusion, a

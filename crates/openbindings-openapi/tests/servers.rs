@@ -699,10 +699,18 @@ async fn server_declarations_this_implementation_cannot_send_to_are_refused() {
 }
 
 #[tokio::test]
-async fn a_target_whose_every_server_is_another_protocols_is_excluded() {
-    // OA31-132 excludes servers whose scheme is not `http` or `https`, applied by OA31-093:
-    // a target with no other effective server is outside the kind, which a pull reports as
-    // an exclusion under that rule. Beside an `https` server, such a server is no choice.
+async fn a_target_whose_every_server_is_another_protocols_needs_a_callers_base_url() {
+    // OA31-132 excludes servers whose scheme is not `http` or `https`, applied by OA31-093,
+    // but context `server.baseUrl` replaces the effective servers (OA31-088). So a target
+    // with no other effective server is offered and called at a base URL of the caller's
+    // own. Without one it cannot be sent (OA31-093, the corpus's Q096), and no case of
+    // OA31-130 asks for one, so the call refuses. Only a host that refuses a caller's base
+    // URL leaves such a target outside the kind, which a pull reports as an exclusion under
+    // OA31-093.
+    let mut options = openbindings_openapi::Options::default();
+    options.caller_base_url = false;
+    let strict = OpenApi::new(options).unwrap();
+    let base = served(json!({"baseUrl": "https://mine.example.test/base/"}));
     for (kind, version) in KINDS {
         for servers in [
             json!([{"url": "ftp://files.example.test"}]),
@@ -710,6 +718,49 @@ async fn a_target_whose_every_server_is_another_protocols_is_excluded() {
         ] {
             let src = source(kind, &ping(version, Some(servers.clone())), Some(LOCATION));
             let result = sdk::pulled(&OpenApi::default(), &src.kind, &src.data).await;
+            assert!(
+                sdk::omissions(&result).is_empty(),
+                "{version} {servers}: {:?}",
+                sdk::omissions(&result)
+            );
+            assert!(
+                sdk::binding_for(&result, "/ping", "get").is_some(),
+                "{version} {servers}"
+            );
+            assert_eq!(
+                targets(&src, "/ping", "get", Some(&base)).await.unwrap(),
+                "https://mine.example.test/base/ping",
+                "{version} {servers}"
+            );
+            // Without a base URL, or naming one of them, the call refuses before any request.
+            let named = served(json!({"url": servers[0]["url"]}));
+            for context in [None, Some(&named)] {
+                assert_eq!(
+                    targets(&src, "/ping", "get", context)
+                        .await
+                        .unwrap_err()
+                        .code(),
+                    "ERR_REFUSED",
+                    "{version} {servers} {context:?}"
+                );
+                let request = sdk::request(
+                    kind,
+                    &src.data,
+                    &json!({"path": "/ping", "method": "get"}),
+                    context,
+                );
+                assert!(
+                    matches!(
+                        OpenApi::default().pre_request(&request, None),
+                        Ok(openbindings_openapi::PreRequest::Refused(
+                            "server-scheme-excluded"
+                        ))
+                    ),
+                    "{version} {servers} {context:?}"
+                );
+            }
+            // A host refusing a caller's base URL leaves the target excluded.
+            let result = sdk::pulled(&strict, &src.kind, &src.data).await;
             let entry = sdk::result_json(&result)["report"]["omitted"]
                 .as_array()
                 .unwrap()
@@ -723,12 +774,19 @@ async fn a_target_whose_every_server_is_another_protocols_is_excluded() {
                 "{version} {servers}"
             );
             assert_eq!(entry["rule"], "OA31-093", "{version} {servers}");
-            assert_eq!(
-                targets(&src, "/ping", "get", None)
-                    .await
-                    .unwrap_err()
-                    .code(),
-                "ERR_REFUSED",
+            let request = sdk::request(
+                kind,
+                &src.data,
+                &json!({"path": "/ping", "method": "get"}),
+                None,
+            );
+            assert!(
+                matches!(
+                    strict.pre_request(&request, None),
+                    Ok(openbindings_openapi::PreRequest::Refused(
+                        "server-scheme-excluded"
+                    ))
+                ),
                 "{version} {servers}"
             );
         }
@@ -738,6 +796,7 @@ async fn a_target_whose_every_server_is_another_protocols_is_excluded() {
             json!([{"url": "ftp://files.example.test"}, {"url": "https://q.example.test/?a=1"}]);
         let src = source(kind, &ping(version, Some(servers)), Some(LOCATION));
         unsupported(&src, "server-profile-unimplemented").await;
+        // Beside a usable one, such a server is no choice.
         let servers =
             json!([{"url": "ftp://files.example.test"}, {"url": "https://plain.example.test"}]);
         let src = source(kind, &ping(version, Some(servers)), None);

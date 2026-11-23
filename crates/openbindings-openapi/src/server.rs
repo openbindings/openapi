@@ -249,6 +249,9 @@ pub(crate) struct Lists {
     /// Whether the source is read under the 3.0 kind, whose `enum` limits only supplied
     /// values (OA30-021).
     openapi30: bool,
+    /// Whether the host accepts a caller's base URL (`Options::caller_base_url`), which can
+    /// stand for a list of servers the kinds exclude.
+    caller_base_url: bool,
     /// Each analyzed list by the [`identity`] of the value that identifies it.
     analyzed: BTreeMap<(usize, usize), Analyzed>,
     /// The entry document's own `servers` member, looked up once.
@@ -262,11 +265,13 @@ pub(crate) struct Lists {
 }
 impl Lists {
     /// No list analyzed yet, under the client's request-target budget, for a source read
-    /// under the 3.0 kind when `openapi30`.
-    pub fn new(target_bytes: usize, openapi30: bool) -> Self {
+    /// under the 3.0 kind when `openapi30`, by a host accepting a caller's base URL when
+    /// `caller_base_url`.
+    pub fn new(target_bytes: usize, openapi30: bool, caller_base_url: bool) -> Self {
         Self {
             target_bytes,
             openapi30,
+            caller_base_url,
             analyzed: BTreeMap::new(),
             document_servers: None,
             #[cfg(test)]
@@ -475,15 +480,23 @@ impl Lists {
         if let Some(Some(base)) = &base {
             charge(budget, base.len())?;
         }
-        // With every effective server another protocol's, the target is excluded under
-        // OA31-093, which applies that exclusion.
-        Ok(if servers.iter().any(|s| s.usable || s.needs_base) {
-            Ok(Arc::from(servers))
-        } else if !servers.is_empty() && servers.iter().all(|s| s.excluded) {
-            Err("server-scheme-excluded")
-        } else {
-            Err("server-profile-unimplemented")
-        })
+        // The kinds exclude a server of another protocol than `http` or `https` (OA31-093,
+        // OA31-132), but a caller's base URL replaces the effective servers (OA31-088). So a
+        // target whose every effective server is excluded is still called at a base URL of
+        // the caller's own, and is excluded under OA31-093 only when the host refuses one.
+        // Without one a call refuses ([`choose`]): no case of OA31-130 asks for it.
+        let excluded = !servers.is_empty() && servers.iter().all(|s| s.excluded);
+        Ok(
+            if servers.iter().any(|s| s.usable || s.needs_base)
+                || (excluded && self.caller_base_url)
+            {
+                Ok(Arc::from(servers))
+            } else if excluded {
+                Err("server-scheme-excluded")
+            } else {
+                Err("server-profile-unimplemented")
+            },
+        )
     }
 }
 /// Whether a later declaration of a URL elects exactly as the first does: it declares the
@@ -893,11 +906,16 @@ pub(crate) enum Chosen<'s, 'c> {
 }
 /// Choose one effective server from the caller's checked `server`. A `url` naming no
 /// usable effective server, or a variable the chosen server does not declare or whose
-/// value its `enum` excludes, refuses.
+/// value its `enum` excludes, refuses. So does a list whose every server names a scheme
+/// the kinds exclude (OA31-093), for which only a base URL of the caller's own, read
+/// before any server is chosen, can stand.
 pub(crate) fn choose<'s, 'c>(
     servers: &'s [Server],
     point: Option<JsonRef<'c>>,
 ) -> Result<Chosen<'s, 'c>, Stop> {
+    if !servers.is_empty() && servers.iter().all(|s| s.excluded) {
+        return Err(refuse("server-scheme-excluded"));
+    }
     let url = point.and_then(|p| p.get("url")).and_then(|u| u.as_str());
     let variables = point.and_then(|p| p.get("variables"));
     let named = url.map(|url| servers.iter().find(|s| s.url == url));

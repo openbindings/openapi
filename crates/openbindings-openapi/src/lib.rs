@@ -109,7 +109,10 @@ pub struct Options {
     /// Whether a caller's context may name a base URL of its own (`server.baseUrl`), which
     /// replaces the effective servers of any binding. Allowed by default. With `false`, a
     /// context naming one is refused (`caller-base-url-refused`), no challenge offers one,
-    /// and a server that only one could stand for refuses (`server-needs-base-url`).
+    /// a server that only one could stand for refuses (`server-needs-base-url`), and a
+    /// target whose every effective server names a scheme other than `http` or `https` is
+    /// excluded (`server-scheme-excluded`), where by default a call with a base URL of the
+    /// caller's own goes there.
     ///
     /// This switch removes the caller's base URL and nothing else: it does not confine
     /// requests to the origins the document declares. A server variable without `enum`

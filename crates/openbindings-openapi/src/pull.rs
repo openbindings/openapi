@@ -48,7 +48,7 @@ const EXCLUSIONS: [(&str, &str, &str); 4] = [
     (
         "server-scheme-excluded",
         "OA31-093",
-        "Every effective server's scheme is neither http nor https, which the kind excludes.",
+        "Every effective server's scheme is neither http nor https, which the kind excludes, and this host accepts no base URL of the caller's own in their place.",
     ),
     (
         "parameter-style-unusable",
