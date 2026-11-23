@@ -1315,6 +1315,287 @@ async fn coded_items_of_an_array_value_are_their_own_text_whatever_the_property_
 }
 
 #[tokio::test]
+async fn an_array_value_takes_its_coding_from_items_alone() {
+    // OA31-084 and OA30-019 name the schema whose coding counts: the member's property
+    // schema or, for a member whose value is an array, its `items`; JSON Schema applies
+    // `contentEncoding` to a string, never to an array's items. So a property schema
+    // declaring `contentEncoding` (3.1) or `format: byte` (3.0) codes no item of an array
+    // value whose `items` declares none, whatever the property's `type` (Q299). Such items
+    // take the media type OA31-078 or OA30-016 gives the member: beside an octet
+    // `contentType`, or under the default for a coded `string` (octets) or, in 3.1, for a
+    // schema without `type` (octets), they are the octets their Base64 encodes. A value that
+    // is not an array keeps its own text (OA31-085, OA30-020).
+    let octets = json!({"icon": {"contentType": "application/octet-stream"}});
+    let none = json!({});
+    for (version, kind, property, encoding, expected) in [
+        // Q299.
+        (
+            "3.1.2",
+            KIND_31,
+            json!({"contentEncoding": "base64"}),
+            &octets,
+            "icon=%00%01%3E%FF",
+        ),
+        (
+            "3.1.2",
+            KIND_31,
+            json!({"type": "string", "contentEncoding": "base64"}),
+            &octets,
+            "icon=%00%01%3E%FF",
+        ),
+        (
+            "3.1.2",
+            KIND_31,
+            json!({"type": "array", "contentEncoding": "base64", "items": {"type": "string"}}),
+            &octets,
+            "icon=%00%01%3E%FF",
+        ),
+        (
+            "3.1.2",
+            KIND_31,
+            json!({"contentEncoding": "base64"}),
+            &none,
+            "icon=%00%01%3E%FF",
+        ),
+        (
+            "3.1.2",
+            KIND_31,
+            json!({"type": "string", "contentEncoding": "base64"}),
+            &none,
+            "icon=%00%01%3E%FF",
+        ),
+        // Under an `array` property the items' own schema gives them text.
+        (
+            "3.1.2",
+            KIND_31,
+            json!({"type": "array", "contentEncoding": "base64", "items": {"type": "string"}}),
+            &none,
+            "icon=AAE%2B%2Fw%3D%3D",
+        ),
+        (
+            "3.0.4",
+            KIND_30,
+            json!({"format": "byte"}),
+            &octets,
+            "icon=%00%01%3E%FF",
+        ),
+        (
+            "3.0.4",
+            KIND_30,
+            json!({"type": "string", "format": "byte"}),
+            &octets,
+            "icon=%00%01%3E%FF",
+        ),
+        (
+            "3.0.4",
+            KIND_30,
+            json!({"type": "array", "format": "byte", "items": {"type": "string"}}),
+            &octets,
+            "icon=%00%01%3E%FF",
+        ),
+        (
+            "3.0.4",
+            KIND_30,
+            json!({"type": "string", "format": "byte"}),
+            &none,
+            "icon=%00%01%3E%FF",
+        ),
+        // A 3.0 schema without `type` follows the value: a string item is text.
+        (
+            "3.0.4",
+            KIND_30,
+            json!({"format": "byte"}),
+            &none,
+            "icon=AAE%2B%2Fw%3D%3D",
+        ),
+    ] {
+        let mut document = document(version);
+        document["paths"].as_object_mut().unwrap().insert(
+            "/icons".into(),
+            json!({"post": {
+                "requestBody": {"content": {"application/x-www-form-urlencoded": {
+                    "schema": {"type": "object", "properties": {"icon": property}},
+                    "encoding": encoding
+                }}},
+                "responses": {"204": {"description": "empty"}}
+            }}),
+        );
+        let src = source(kind, &document, None);
+        let wire = send(
+            &src,
+            "/icons",
+            "post",
+            None,
+            r#"{"body":{"icon":["AAE+/w=="]}}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            wire.body.as_deref(),
+            Some(expected),
+            "{version} {property} {encoding}"
+        );
+        // A value that is not an array is the member itself, which the property schema's own
+        // coding makes its own text (the `array`-typed property is given only arrays here).
+        if property["type"] != "array" {
+            let wire = send(
+                &src,
+                "/icons",
+                "post",
+                None,
+                r#"{"body":{"icon":"AAE+/w=="}}"#,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                wire.body.as_deref(),
+                Some("icon=AAE%2B%2Fw%3D%3D"),
+                "{version} {property} {encoding}"
+            );
+        }
+    }
+
+    // In multipart such a property codes no part of an array value either, so OA31-084 and
+    // OA30-019 do not exclude its parts, in either branch: each is the octets its Base64
+    // encodes, or in 3.0 under an untyped schema its text, as above.
+    for (version, kind, property, encoding, binary) in [
+        (
+            "3.1.2",
+            KIND_31,
+            json!({"contentEncoding": "base64"}),
+            json!({}),
+            true,
+        ),
+        (
+            "3.1.2",
+            KIND_31,
+            json!({"type": "string", "contentEncoding": "base64"}),
+            json!({}),
+            true,
+        ),
+        (
+            "3.1.2",
+            KIND_31,
+            json!({"type": "array", "contentEncoding": "base64", "items": {"type": "string"}}),
+            json!({"icon": {"contentType": "application/octet-stream"}}),
+            true,
+        ),
+        (
+            "3.0.4",
+            KIND_30,
+            json!({"type": "string", "format": "byte"}),
+            json!({}),
+            true,
+        ),
+        (
+            "3.0.4",
+            KIND_30,
+            json!({"format": "byte"}),
+            json!({}),
+            false,
+        ),
+    ] {
+        let mut document = document(version);
+        document["paths"].as_object_mut().unwrap().insert(
+            "/upload".into(),
+            json!({"post": {
+                "requestBody": {"content": {"multipart/form-data": {
+                    "schema": {"type": "object", "properties": {"icon": property}},
+                    "encoding": encoding
+                }}},
+                "responses": {"204": {"description": "empty"}}
+            }}),
+        );
+        let src = source(kind, &document, None);
+        let wire = send(
+            &src,
+            "/upload",
+            "post",
+            None,
+            r#"{"body":{"icon":["aGk=","b2s="]}}"#,
+        )
+        .await
+        .unwrap();
+        let boundary = wire
+            .header("content-type")
+            .unwrap()
+            .strip_prefix("multipart/form-data; boundary=")
+            .unwrap()
+            .to_owned();
+        let part = |content: &str| {
+            if binary {
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"icon\"; filename=\"blob\"\r\nContent-Type: application/octet-stream\r\n\r\n{content}\r\n"
+                )
+            } else {
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"icon\"\r\nContent-Type: text/plain\r\n\r\n{content}\r\n"
+                )
+            }
+        };
+        let (first, second) = if binary {
+            ("hi", "ok")
+        } else {
+            ("aGk=", "b2s=")
+        };
+        let expected = [part(first), part(second), format!("--{boundary}--\r\n")].concat();
+        assert_eq!(
+            wire.body.as_deref(),
+            Some(expected.as_str()),
+            "{version} {property}"
+        );
+        // A value that is not an array is the coded part itself, which cannot be sent.
+        if property["type"] != "array" {
+            assert_eq!(
+                send(&src, "/upload", "post", None, r#"{"body":{"icon":"aGk="}}"#)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED",
+                "{version} {property}"
+            );
+        }
+    }
+    // A style-branch array value under such a property is its pairs, as any other.
+    let mut document = document("3.1.2");
+    document["paths"].as_object_mut().unwrap().insert(
+        "/styled".into(),
+        json!({"post": {
+            "requestBody": {"content": {"multipart/form-data": {
+                "schema": {"type": "object", "properties": {"icon": {"contentEncoding": "base64"}}},
+                "encoding": {"icon": {"style": "form", "explode": true}}
+            }}},
+            "responses": {"204": {"description": "empty"}}
+        }}),
+    );
+    let src = source(KIND_31, &document, None);
+    let wire = send(
+        &src,
+        "/styled",
+        "post",
+        None,
+        r#"{"body":{"icon":["aGk="]}}"#,
+    )
+    .await
+    .unwrap();
+    let boundary = wire
+        .header("content-type")
+        .unwrap()
+        .strip_prefix("multipart/form-data; boundary=")
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        wire.body.as_deref(),
+        Some(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"icon\"\r\n\r\naGk=\r\n--{boundary}--\r\n"
+            )
+            .as_str()
+        )
+    );
+}
+
+#[tokio::test]
 async fn a_form_array_member_is_one_field_per_item_under_its_media_type() {
     // OA31-080: an array member is one field per item, each with the media type OA31-078
     // gives it, a declared `contentType` included; a null item contributes nothing. An item

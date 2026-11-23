@@ -870,19 +870,22 @@ async fn a_pull_offers_a_multipart_target_whose_every_member_can_be_sent() {
     // A multipart body is offered when every member its schema declares can be sent as a
     // part. A member sent as octets is projected as the Base64 string its value is, as other
     // octet content is, and so is each item of an array of them. The binding proposed sends
-    // the parts.
-    for (kind, version, file, files) in [
+    // the parts. An array property declaring its own coding codes none of its items, whose
+    // `items` declares none (Q299), so beside an octet `contentType` they are octet parts.
+    for (kind, version, file, files, codes) in [
         (
             KIND_31,
             "3.1.2",
             json!({}),
             json!({"type": "array", "items": {"description": "Any bytes"}}),
+            json!({"type": "array", "contentEncoding": "base64", "items": {"type": "string"}}),
         ),
         (
             KIND_30,
             "3.0.4",
             json!({"type": "string", "format": "binary"}),
             json!({"type": "array", "items": {"type": "string", "format": "binary"}}),
+            json!({"type": "array", "format": "byte", "items": {"type": "string"}}),
         ),
     ] {
         let description = json!({
@@ -896,9 +899,13 @@ async fn a_pull_offers_a_multipart_target_whose_every_member_can_be_sent() {
                         "meta": {"type": "object"},
                         "file": file,
                         "files": files,
+                        "codes": codes,
                         "png": {"type": "string"}
                     }},
-                    "encoding": {"png": {"contentType": "image/png"}}
+                    "encoding": {
+                        "png": {"contentType": "image/png"},
+                        "codes": {"contentType": "application/octet-stream"}
+                    }
                 }}},
                 "responses": {"204": {"description": "empty"}}}}}
         })
@@ -919,11 +926,16 @@ async fn a_pull_offers_a_multipart_target_whose_every_member_can_be_sent() {
             json!({"type": "array", "items": base64}),
             "{kind}"
         );
+        assert_eq!(
+            body["codes"],
+            json!({"type": "array", "items": base64}),
+            "{kind}"
+        );
         assert_eq!(body["title"]["type"], "string", "{kind}");
         let (wire, _) = run(
             &pulled.document,
             "upload",
-            r#"{"body":{"title":"a","file":"AAE=","files":["/w=="],"png":"AQ=="}}"#,
+            r#"{"body":{"title":"a","file":"AAE=","files":["/w=="],"codes":["Ag=="],"png":"AQ=="}}"#,
             None,
             reply(204, None, ""),
         )
@@ -949,6 +961,7 @@ async fn a_pull_offers_a_multipart_target_whose_every_member_can_be_sent() {
             out
         };
         let expected = [
+            part("codes", "application/octet-stream", &[2]),
             part("file", "application/octet-stream", &[0, 1]),
             part("files", "application/octet-stream", &[0xff]),
             part("png", "image/png", &[1]),

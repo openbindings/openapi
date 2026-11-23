@@ -640,7 +640,11 @@ compact and its members sorted. A member whose schema declares `contentEncoding`
 its `type`, is its own text and is never decoded, even beside a `contentType`, so a list or
 range there changes nothing (OA31-085, rulings R3-10 and R3-13), and so is each item of an
 array value whose `items` declares `contentEncoding`, whatever the property's `type`
-(ruling R3-12). A member's name and value
+(ruling R3-12). An array value takes its coding from `items` alone: under a property schema
+that declares `contentEncoding` and `items` that do not, or no `items`, its items take the
+member's media type, so beside an octet `contentType`, or under the default for a `string`
+with `contentEncoding` or a schema without `type`, each is the octets its Base64 encodes
+(Q299). A member's name and value
 take the URL Standard's `application/x-www-form-urlencoded` serializer: a space `+`, ASCII
 alphanumerics and `*-._` as themselves, every other octet `%HH`, and a line break in text
 `%0D%0A` (ruling R3-5). An array member is one field per item under its media type,
@@ -688,8 +692,8 @@ member or its member name holding `[` or `]`, cannot be sent, with or without
 pairs, and gives the client the member's value to serialize. A part name that is not
 ASCII or holds `"`, `\` or a control
 character, a part whose schema declares `contentEncoding`, the member's property schema or,
-for a member whose value is an array, its `items`, whatever `type` they declare, in either
-branch (OA31-084, rulings R3-10 to R3-12), text in a
+for a member whose value is an array, its `items` alone, whatever `type` they declare, in
+either branch (OA31-084, rulings R3-10 to R3-12), text in a
 charset other than UTF-8 or US-ASCII, and non-ASCII text under `charset=us-ascii` cannot be sent; text with no
 `charset`, a style-branch part's included, is sent as its UTF-8 octets, which RFC 7578
 reads in the form's charset. A property `type` that includes
@@ -728,8 +732,10 @@ schema without `type` as octets. A member whose schema declares `format: byte`, 
 its `type`, is sent as its own text in form-urlencoded content, whatever its `contentType`
 (OA30-020, ruling R3-13), and so is each item of an array value whose `items` declares it,
 whatever the property's `type`; a multipart part whose schema,
-the member's property schema or, for a member whose value is an array, its `items`,
-declares `format: byte` cannot be sent (OA30-019, rulings R3-10 and R3-12), where `contentEncoding` carries no meaning. `jsonSchemaDialect` and `$schema` carry no
+the member's property schema or, for a member whose value is an array, its `items` alone,
+declares `format: byte` cannot be sent (OA30-019, rulings R3-10 and R3-12), where `contentEncoding` carries no meaning.
+So the items of an array value under a `string` with `format: byte` whose `items` declare
+no coding are octets, as under `format: binary`. `jsonSchemaDialect` and `$schema` carry no
 meaning either. The same refusal for now applies to a property or `items` schema behind a
 Reference Object, and a multipart member whose media type its value decides is a part as
 in 3.1.
@@ -1205,10 +1211,8 @@ the adapter cannot refuse it without refusing a redirect the kinds follow.
   refuses a part `contentType` that names a parameter twice or holds a `*` inside its
   type or subtype, which RFC 9110 admits, and its coding fact reads a 3.0 `format` that
   is not a string as an invalid declaration of any part; such parts refuse here before any
-  challenge as well. Two refusals here go beyond the client's, which the kinds allow: a
-  multipart member whose value is an array and whose property schema itself declares
-  `contentEncoding`, where OA31-084 names only its `items`, and a 3.0 part schema with a
-  `nullable` that is not a boolean and no `type`.
+  challenge as well. One refusal here goes beyond the client's, which the kinds allow: a
+  3.0 part schema with a `nullable` that is not a boolean and no `type`.
 - **A `*` inside a media type token.** The client's media parser refuses a type or subtype
   holding `*` other than a range's own, which RFC 9110 admits. A binding `media`, a
   declared request key or a part `contentType` such as `application/x*y` is refused here
@@ -1325,8 +1329,9 @@ a range, `*/*` or `application/*` as `application/json` and `text/*` as `text/pl
 form-urlencoded body is offered unless this implementation sends nothing under it, whatever
 its members, such as one whose schema is reached through `$ref`. A `multipart/form-data`
 body is offered only when every member its schema declares can be sent as a part: one in
-a part it cannot carry (one whose schema, or an array-typed one's `items`, declares
-`contentEncoding` in 3.1, in either branch, or `format: byte` in 3.0, a name outside
+a part it cannot carry (one not typed `array` whose schema declares `contentEncoding` in
+3.1, or an array-typed one whose `items` declares it, in either branch, or likewise
+`format: byte` in 3.0, a name outside
 printable ASCII, a style combination OAS does not define) or one the client
 refuses whatever its value ([what waits on the client](#what-waits-on-the-client)), such
 as one whose schema or `items` holds an applicator or is `false`, or a media-branch member
