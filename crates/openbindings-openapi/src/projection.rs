@@ -181,7 +181,7 @@ pub(crate) const PARAMETER_LOSS: &str = "parameter-not-sendable";
 pub(crate) fn loss_message(code: &str) -> &'static str {
     match code {
         SCHEMA_LOSS => {
-            "Part of a source schema could not be carried into the operation's schemas and is left out: a reference that does not resolve here, a dynamic reference, another schema dialect, or a keyword JSON Schema 2020-12 does not admit."
+            "Part of a source schema could not be carried into the operation's schemas and is left out: a reference that does not resolve here, a dynamic reference, another schema dialect, a keyword JSON Schema 2020-12 does not admit, or a content parameter's schema."
         }
         HEADERS_LOSS => {
             "The success responses declare headers, which the operation's output does not carry."
@@ -193,7 +193,7 @@ pub(crate) fn loss_message(code: &str) -> &'static str {
             "The operation declares callbacks, requests the API makes, which no operation here represents."
         }
         _ => {
-            "An optional header or cookie parameter cannot be sent under the kind, so the operation's input leaves it out."
+            "An optional parameter cannot be sent under the kind, so the operation's input leaves it out."
         }
     }
 }
@@ -1157,8 +1157,16 @@ impl<'a> Projector<'a> {
                 None => {
                     let mut schema = match &description {
                         Some(description) => self.root(&description.value, Side::Request, emit)?,
+                        // A `content` parameter takes any value its media type represents;
+                        // the client describes no schema of its Media Type Object, so one
+                        // declared there is left out.
                         None => {
-                            emit.lossy = true;
+                            emit.lossy |= param.resolved().target.get("content").is_some_and(|c| {
+                                c.members()
+                                    .into_iter()
+                                    .flatten()
+                                    .any(|(_, media)| media.get("schema").is_some())
+                            });
                             J::any()
                         }
                     };

@@ -8,7 +8,7 @@
 //! members the map does not name never reach the request. No schema of the description is
 //! evaluated either: the value's own JSON type selects how it is written.
 use crate::{
-    analysis::Profile,
+    analysis::{Profile, Representation},
     binding::{NATIVE, Slot},
 };
 use dynamic_openapi_client::{Limits, ParameterLocation, RequestBuilder, exact::Value};
@@ -175,11 +175,11 @@ pub(crate) fn usable(map: JsonRef<'_>, profile: &Profile) -> bool {
 
 /// Give the native request's parameters to the builder, after the checks that need no
 /// context: each names a parameter the target declares in its location; a null value, an
-/// empty array and an empty object are undefined and contribute nothing; any other value is
-/// a string, number or boolean (other arrays and objects are outside this implementation's
-/// profile, which the kinds allow); a path value that would be an empty segment cannot be
-/// sent; every required parameter is present and defined; and a body is present exactly
-/// where the target declares one and requires it, or allows it.
+/// empty array and an empty object are undefined and contribute nothing; a value with a
+/// style is a scalar, or an array or object of scalars; a `content` parameter's value is its
+/// representation; a path value that would be an empty segment cannot be sent; every
+/// required parameter is present and defined; and a body is present exactly where the
+/// target declares one and requires it, or allows it.
 pub(crate) fn parameters(
     native: &Native<'_>,
     profile: &Profile,
@@ -212,14 +212,32 @@ pub(crate) fn parameters(
         } else {
             Cow::Borrowed(*name)
         };
+        let content = profile
+            .content
+            .get(&(*location, compared.to_string()))
+            .copied();
         if profile
             .unsendable
             .contains(&(*location, compared.to_string()))
-            || (*location == "cookie" && matches!(value.kind(), JsonKind::Array | JsonKind::Object))
+            || (content.is_none()
+                && *location == "cookie"
+                && matches!(value.kind(), JsonKind::Array | JsonKind::Object))
         {
             return Err(refused());
         }
         defined.push((*location, compared));
+        let parameter_location = match *location {
+            "path" => ParameterLocation::Path,
+            "query" => ParameterLocation::Query,
+            "header" => ParameterLocation::Header,
+            _ => ParameterLocation::Cookie,
+        };
+        if let Some(content) = content {
+            let text = represented(*value, content, location, limits).ok_or_else(refused)?;
+            let value = Value::parse(text.as_bytes(), limits.clone()).map_err(|_| refused())?;
+            input = input.parameter_exact(parameter_location, name, &value);
+            continue;
+        }
         // A `simple` path expansion that is empty names another resource.
         if *location == "path"
             && profile.simple_paths.contains(*name)
@@ -232,13 +250,7 @@ pub(crate) fn parameters(
         }
         let text = canonical(*value, *location == "header", limits).ok_or_else(refused)?;
         let value = Value::parse(text.as_bytes(), limits.clone()).map_err(|_| refused())?;
-        let location = match *location {
-            "path" => ParameterLocation::Path,
-            "query" => ParameterLocation::Query,
-            "header" => ParameterLocation::Header,
-            _ => ParameterLocation::Cookie,
-        };
-        input = input.parameter_exact(location, name, &value);
+        input = input.parameter_exact(parameter_location, name, &value);
     }
     // An absent or undefined required parameter, every path parameter included, cannot be
     // sent.
@@ -359,6 +371,60 @@ fn canonical(value: JsonRef<'_>, header: bool, limits: &Limits) -> Option<String
         }
         _ => scalar(value, chars).map(Cow::into_owned),
     }
+}
+
+/// A `content` parameter's value as the JSON text the client takes for it (OA31-063): under
+/// JSON, its compact JSON text, which the client writes as it is; under text, a JSON string
+/// of a string's characters or a number's or boolean's text. The client percent-encodes
+/// the representation once in a path, form-serializes it in a query and sends it as it is
+/// in a header or cookie. `None` when it cannot be sent: an array or object under text, a
+/// non-ASCII string under text without `charset=utf-8`, a path representation that is
+/// empty, `.` or `..`, or a cookie representation that is not cookie-octets. In a query, a
+/// line break in text is first made CR LF, as a media-branch form value's is (OA31-081).
+fn represented(
+    value: JsonRef<'_>,
+    content: Representation,
+    location: &str,
+    limits: &Limits,
+) -> Option<String> {
+    let chars = limits.number_conversion_chars;
+    let (representation, json) = match content {
+        Representation::Json => {
+            let text = crate::form::compact(value, chars)?;
+            (Cow::Owned(text), true)
+        }
+        Representation::Text { utf8 } => {
+            let text = match value.kind() {
+                JsonKind::String => Cow::Borrowed(value.as_str()?),
+                JsonKind::Boolean => Cow::Borrowed(value.text()),
+                JsonKind::Number => crate::number::canonical(value.number_text()?, chars)?,
+                _ => return None,
+            };
+            if !utf8 && !text.is_ascii() {
+                return None;
+            }
+            let text = if location == "query" && text.contains(['\r', '\n']) {
+                Cow::Owned(
+                    text.replace("\r\n", "\n")
+                        .replace('\r', "\n")
+                        .replace('\n', "\r\n"),
+                )
+            } else {
+                text
+            };
+            (text, false)
+        }
+    };
+    match location {
+        "path" if matches!(representation.as_ref(), "" | "." | "..") => return None,
+        "cookie" if !crate::analysis::cookie_octets(&representation) => return None,
+        _ => {}
+    }
+    Some(if json {
+        representation.into_owned()
+    } else {
+        serde_json_compat::to_string(representation.as_ref()).ok()?
+    })
 }
 
 /// Whether a parameter value is undefined in RFC 6570's sense: `null`, `[]` or `{}`.

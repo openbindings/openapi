@@ -452,15 +452,15 @@ async fn adding_an_unrelated_earlier_path_moves_no_existing_key() {
 #[tokio::test]
 async fn implementation_unsupported_operations_take_part_in_uniqueness_and_collisions() {
     for (kind, version) in EDITIONS {
-        let content = json!({"parameters": [
-            {"name": "q", "in": "query", "content": {"application/json": {}}}
+        let reserved = json!({"parameters": [
+            {"name": "q", "in": "query", "allowReserved": true, "schema": {"type": "string"}}
         ]});
         let text = document(
             version,
             &[
                 ("/a/b", json!({"get": op(json!({}))})),
                 // Unsupported here; it still collides with the supported `/a/b`.
-                ("/a_b", json!({"get": op(content)})),
+                ("/a_b", json!({"get": op(reserved)})),
                 (
                     "/items",
                     json!({

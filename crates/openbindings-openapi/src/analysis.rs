@@ -111,6 +111,17 @@ impl Metadata {
         )
     }
 }
+/// How a `content` parameter's media type represents its value (OA31-063): as compact JSON
+/// text, or as text, a string's characters or a number's or boolean's text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Representation {
+    Json,
+    /// `text/plain`; `utf8` when it carries `charset=utf-8`, without which a non-ASCII
+    /// string cannot be sent.
+    Text {
+        utf8: bool,
+    },
+}
 pub(crate) struct Profile {
     /// The effective servers, one per distinct URL, at least one of them usable, shared
     /// with every operation whose effective list they are and charged once with it.
@@ -118,9 +129,12 @@ pub(crate) struct Profile {
     /// Each location's declared parameters by name, with whether each is required. Header
     /// names are kept in lowercase, as they compare ignoring ASCII case.
     pub parameters: BTreeMap<&'static str, BTreeMap<String, bool>>,
-    /// The optional header and cookie parameters, by location and compared name, a value
-    /// for which cannot be sent.
+    /// The optional parameters, by location and compared name, a value for which cannot be
+    /// sent.
     pub unsendable: BTreeSet<(&'static str, String)>,
+    /// The parameters with `content`, by location and compared name, with how their one
+    /// media type represents a value.
+    pub content: BTreeMap<(&'static str, String), Representation>,
     /// The path parameters in `simple` style, whose expansion can be empty.
     pub simple_paths: BTreeSet<String>,
     /// The declared request body's media, when the operation has a request body.
@@ -684,6 +698,7 @@ fn profile(
         .map_err(NoProfile::Stopped)??;
     let mut parameters: BTreeMap<&'static str, BTreeMap<String, bool>> = BTreeMap::new();
     let mut unsendable = BTreeSet::new();
+    let mut content = BTreeMap::new();
     let mut simple_paths = BTreeSet::new();
     for param in d.parameters.iter() {
         let location = match param.location() {
@@ -745,8 +760,20 @@ fn profile(
             }
             param.name().to_owned()
         };
-        if raw.get("content").is_some()
-            || !styled
+        if let Some(declared) = raw.get("content") {
+            match representation(&declared, location, param.name())? {
+                Some(representation) => {
+                    content.insert((location, name.clone()), representation);
+                }
+                // A form media type, or text in a charset other than UTF-8 or US-ASCII,
+                // cannot be sent: a required parameter makes the target unusable, and a
+                // value for an optional one refuses.
+                None if param.required() => return Err("content-parameter-unusable".into()),
+                None => {
+                    unsendable.insert((location, name.clone()));
+                }
+            }
+        } else if !styled
             || raw
                 .get("allowReserved")
                 .is_some_and(|v| v.as_bool() == Some(true))
@@ -810,7 +837,47 @@ fn profile(
         servers,
         parameters,
         unsendable,
+        content,
         simple_paths,
+    })
+}
+/// How a `content` parameter's one media type represents its value, `Ok(None)` when the
+/// kinds say it cannot be sent: a form media type, whose representation holds its own
+/// encoding, or text in a charset other than UTF-8 or US-ASCII. The client represents JSON,
+/// and `text/plain` without a charset or in UTF-8; another media type, or a query name the
+/// client would form-encode where a query name is percent-encoded (a space, `*` or `~`), is
+/// this implementation's to refuse.
+fn representation(
+    declared: &dynamic_openapi_client::exact::Value,
+    location: &str,
+    name: &str,
+) -> Result<Option<Representation>, NoProfile> {
+    const UNIMPLEMENTED: &str = "parameter-representation-unimplemented";
+    let mut keys = declared.members().ok_or(UNIMPLEMENTED)?;
+    let (Some((key, _)), None) = (keys.next(), keys.next()) else {
+        return Err(UNIMPLEMENTED.into());
+    };
+    let media = crate::media::Media::parse(key)
+        .filter(crate::media::Media::concrete)
+        .ok_or(UNIMPLEMENTED)?;
+    if location == "query" && name.contains([' ', '*', '~']) {
+        return Err(UNIMPLEMENTED.into());
+    }
+    let charset = media.parameter("charset");
+    Ok(match media.row() {
+        crate::media::Row::Json if charset.is_none_or(|c| c == "utf-8") => {
+            Some(Representation::Json)
+        }
+        crate::media::Row::Form | crate::media::Row::Multipart => None,
+        crate::media::Row::Text if charset.is_some_and(|c| !matches!(c, "utf-8" | "us-ascii")) => {
+            None
+        }
+        crate::media::Row::Text if media.is("text", "plain") && charset != Some("us-ascii") => {
+            Some(Representation::Text {
+                utf8: charset == Some("utf-8"),
+            })
+        }
+        _ => return Err(UNIMPLEMENTED.into()),
     })
 }
 /// Header names an API key cannot be sent at: connection-specific fields, framing and

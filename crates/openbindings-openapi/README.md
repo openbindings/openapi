@@ -242,10 +242,22 @@ What the request carries:
   nothing: an optional query parameter so supplied sends no pair, and a required one,
   every path parameter included, refuses. The empty string is not undefined: it sends
   `name=` in the query.
-- Refused for now, before any request: a parameter with `content`, whose query encoding in
-  the client spells a space `+` and `~` `%7E` where the kinds encode `%20` and keep `~`;
-  `allowReserved`, which the client applies to `'` where the kinds keep it encoded; and a
-  duplicate member name anywhere in the value. The kinds allow these refusals.
+- A parameter with `content` is its value represented under its one media type: JSON as
+  compact JSON text, its members sorted and its numbers canonical; `text/plain` as a
+  string's characters or a number's or boolean's text, a non-ASCII string only under
+  `charset=utf-8`. The representation is percent-encoded once in a path, where it cannot
+  be empty, `.` or `..`; takes the URL Standard's form serializer in a query (a space `+`,
+  `*` as written, `~` `%7E`, a line break `%0D%0A`); and goes as it is in a header, which
+  then takes only visible US-ASCII, space and tab, or a cookie, which takes only
+  cookie-octets. A form media type, or text in a charset other than UTF-8 or US-ASCII,
+  cannot be sent: a required such parameter makes the target unusable
+  (`content-parameter-unusable`), and a value for an optional one refuses.
+- Refused for now, before any request: a `content` media type other than JSON and
+  `text/plain`, or `text/plain` in US-ASCII, which the client does not represent, and a
+  `content` query parameter whose name holds a space, `*` or `~`
+  (`parameter-representation-unimplemented`); `allowReserved`, which the client applies to
+  `'` where the kinds keep it encoded; and a duplicate member name anywhere in the value.
+  The kinds allow these refusals.
 - Any other member refuses, including the earlier `parameters` wrapper.
 - A required parameter that is absent or undefined, or a required request body that is
   absent, refuses before any challenge: no context could make that request sendable.
@@ -852,9 +864,12 @@ Some rules of the kinds cannot be applied in full until the pinned client change
 the adapter could send a request the kinds would not, it refuses instead, which the kinds
 allow; none of these leaves a request unrefused that the kinds would refuse.
 
-- **Content parameters and `allowReserved`.** The client's query encoding of a `content`
-  parameter spells a space `+` and `~` `%7E`, and its reserved expansion passes `'`, where
-  the kinds encode `%20`, keep `~` and encode `'`. Both refuse here.
+- **`allowReserved`.** The client's reserved expansion passes `'`, where the kinds encode
+  it, so a parameter or form member with `allowReserved` refuses here.
+- **A `content` query parameter's name.** The client form-encodes the name as it does the
+  value, a space `+`, `*` as written and `~` `%7E`, where the kinds percent-encode every
+  query name as RFC 3986 does. Such a parameter whose name holds a space, `*` or `~`
+  refuses here.
 - **A redirect's next target.** The client resolves `Location` as RFC 3986 does and sends
   the result as resolved; the kinds send its URL Standard serialization. Native and Fetch
   hosts parse the target that way, but a custom host sending the prepared target verbatim

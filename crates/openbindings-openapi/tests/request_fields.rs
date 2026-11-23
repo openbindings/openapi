@@ -409,3 +409,143 @@ async fn a_cookie_parameter_is_one_pair_of_one_scalar() {
         assert_eq!(wire.header("cookie"), Some("a+b~!=x%20y"), "{version}");
     }
 }
+
+#[tokio::test]
+async fn a_content_parameter_is_its_representation_placed_by_location() {
+    for (kind, version) in KINDS {
+        let param = |name: &str, location: &str, media: &str, required: bool| json!({"name": name, "in": location, "required": required, "content": {media: {}}});
+        let get = |parameters: Value| json!({"get": {"parameters": parameters, "responses": {"204": {"description": "empty"}}}});
+        let mut document = document(version);
+        let paths = document["paths"].as_object_mut().unwrap();
+        paths.insert(
+            "/content/{p}".into(),
+            get(json!([
+                param("p", "path", "application/json", true),
+                param("q", "query", "text/plain", false),
+                param("j", "query", "application/json", false),
+                param("u", "query", "text/plain; charset=utf-8", false),
+                param("X-Text", "header", "text/plain", false),
+                param("c", "cookie", "text/plain", false),
+                param("f", "query", "application/x-www-form-urlencoded", false)
+            ])),
+        );
+        paths.insert(
+            "/form-required".into(),
+            get(json!([param("f", "query", "multipart/form-data", true)])),
+        );
+        paths.insert(
+            "/csv".into(),
+            get(json!([param("t", "query", "text/csv", false)])),
+        );
+        paths.insert(
+            "/spaced".into(),
+            get(json!([param("a b", "query", "text/plain", false)])),
+        );
+        let src = source(kind, &document, None);
+        let call = |input: Value| {
+            let mut input = input;
+            input["path"] = json!({"p": "x"});
+            input.to_string()
+        };
+        // JSON is compact, its members sorted, its numbers canonical, and percent-encoded
+        // once in a path; a query value takes the form serializer (a space `+`, `*` kept,
+        // `~` encoded, a line break CR LF); a header or cookie carries it as it is.
+        let wire = send(
+            &src,
+            "/content/{p}",
+            "get",
+            &json!({
+                "path": {"p": {"b": [1e2, "/"], "a": true}},
+                "query": {"q": "a b*~\n", "j": {"z": 1.50, "a": "é"}, "u": "é"},
+                "header": {"x-text": "a/b+c"},
+                "cookie": {"c": "b+c=[1]"}
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            wire.target,
+            format!(
+                "{ORIGIN}/content/%7B%22a%22%3Atrue%2C%22b%22%3A%5B100%2C%22%2F%22%5D%7D\
+                 ?q=a+b*%7E%0D%0A&j=%7B%22a%22%3A%22%C3%A9%22%2C%22z%22%3A1.5%7D&u=%C3%A9"
+            ),
+            "{version}"
+        );
+        assert_eq!(wire.header("x-text"), Some("a/b+c"), "{version}");
+        assert_eq!(wire.header("cookie"), Some("c=b+c=[1]"), "{version}");
+        // A number or boolean under text is its text.
+        let wire = send(
+            &src,
+            "/content/{p}",
+            "get",
+            &call(json!({"query": {"q": 1e2}})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(wire.target, format!("{ORIGIN}/content/%22x%22?q=100"));
+        // Cannot be sent: an object under text, a non-ASCII string under text without
+        // `charset=utf-8`, a header value that is not visible US-ASCII, a cookie value that
+        // is not cookie-octets, a form media type, and a path representation that is empty.
+        for input in [
+            json!({"query": {"q": {"a": 1}}}),
+            json!({"query": {"q": "é"}}),
+            json!({"header": {"x-text": "é"}}),
+            json!({"header": {"x-text": " a"}}),
+            json!({"cookie": {"c": "a b"}}),
+            json!({"cookie": {"c": "a;b"}}),
+            json!({"cookie": {"c": "\"a\""}}),
+            json!({"query": {"f": "a=b"}}),
+        ] {
+            assert_eq!(
+                send(&src, "/content/{p}", "get", &call(input.clone()))
+                    .await
+                    .unwrap_err(),
+                "ERR_REFUSED",
+                "{version} {input}"
+            );
+        }
+        // A pull offers the target with each content parameter as a member taking any
+        // value, leaving out the optional one that cannot be sent.
+        let pulled = sdk::pulled(&OpenApi::default(), kind, &src.data).await;
+        let key = sdk::binding_for(&pulled, "/content/{p}", "get").unwrap();
+        let binding = &sdk::result_json(&pulled)["additions"]["bindings"][&key];
+        assert_eq!(
+            binding["data"]["input"],
+            json!({
+                "path": {"p": "p"},
+                "query": {"q": "q", "j": "j", "u": "u"},
+                "header": {"X-Text": "X-Text"},
+                "cookie": {"c": "c"}
+            }),
+            "{version}"
+        );
+        let added = sdk::added(&pulled);
+        let entry = added.iter().find(|a| a["binding"] == key.as_str()).unwrap();
+        assert!(
+            entry.to_string().contains("parameter-not-sendable"),
+            "{version}"
+        );
+        // A required parameter whose media type is a form makes the target unusable; text
+        // other than `text/plain`, and a query name the client would form-encode, are this
+        // implementation's to refuse.
+        for (path, code) in [
+            ("/form-required", "content-parameter-unusable"),
+            ("/csv", "parameter-representation-unimplemented"),
+            ("/spaced", "parameter-representation-unimplemented"),
+        ] {
+            assert_eq!(
+                send(&src, path, "get", "{}").await.unwrap_err(),
+                "ERR_REFUSED",
+                "{version} {path}"
+            );
+            let pulled = sdk::pulled(&OpenApi::default(), kind, &src.data).await;
+            assert!(
+                sdk::omissions(&pulled).iter().any(|(at, _, omitted)| at
+                    == &format!("/paths/{}/get", path.replace('/', "~1"))
+                    && omitted == &format!("openbindings.openapi.{code}")),
+                "{version} {path}"
+            );
+        }
+    }
+}
