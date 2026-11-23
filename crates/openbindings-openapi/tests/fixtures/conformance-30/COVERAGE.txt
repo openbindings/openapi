@@ -1,0 +1,26 @@
+# The conformance corpus vectors this adapter does not pass, one per line:
+# <vector> <class> <the adapter's reason> [-- note]
+# A reason is a source check's or a pull's code for the binding, or `call` for a
+# refusal at call time, which carries no code; its note says why. `needs client
+# change:` names the change to the HTTP client a vector waits on.
+# Written by tests/conformance.rs under CONFORMANCE_BLESS=1.
+Q30-003 profile document-admission
+Q30-009 profile call -- an OpenAPI 3.0 form body, whose Schema Objects this implementation does not read (OA30-014 to OA30-020)
+Q30-011 profile call -- an OpenAPI 3.0 form body, whose Schema Objects this implementation does not read (OA30-014 to OA30-020)
+Q30-023 profile call -- an OpenAPI 3.0 form body, whose Schema Objects this implementation does not read (OA30-014 to OA30-020)
+Q30-024 profile call -- an OpenAPI 3.0 form body, whose Schema Objects this implementation does not read (OA30-014 to OA30-020)
+Q30-025 profile call -- an OpenAPI 3.0 form body, whose Schema Objects this implementation does not read (OA30-014 to OA30-020)
+Q30-026 profile call -- an OpenAPI 3.0 form body, whose Schema Objects this implementation does not read (OA30-014 to OA30-020)
+Q30-027 profile call -- an OpenAPI 3.0 form body, whose Schema Objects this implementation does not read (OA30-014 to OA30-020)
+Q30-028 profile call -- an OpenAPI 3.0 form body, whose Schema Objects this implementation does not read (OA30-014 to OA30-020)
+Q30-029 profile call -- an OpenAPI 3.0 form body, whose Schema Objects this implementation does not read (OA30-014 to OA30-020)
+Q30-030 profile call -- an OpenAPI 3.0 form body, whose Schema Objects this implementation does not read (OA30-014 to OA30-020)
+Q30-032 profile call -- an OpenAPI 3.0 form body, whose Schema Objects this implementation does not read (OA30-014 to OA30-020)
+Q30-033 profile call -- an OpenAPI 3.0 form body, whose Schema Objects this implementation does not read (OA30-014 to OA30-020)
+Q30-034 profile call -- an OpenAPI 3.0 form body, whose Schema Objects this implementation does not read (OA30-014 to OA30-020)
+Q30-035 profile server-profile-unimplemented
+Q30-036 profile server-profile-unimplemented
+Q30-037 profile server-profile-unimplemented
+Q30-040 profile operation-description-unavailable
+Q30-042 profile security-unimplemented
+S30-004 profile adaptation-unimplemented

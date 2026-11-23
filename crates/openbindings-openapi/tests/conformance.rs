@@ -1,27 +1,31 @@
-//! The OpenAPI 3.1 kind's conformance corpus, run against this adapter.
+//! The OpenAPI kinds' conformance corpora, run against this adapter: the OpenAPI 3.1 kind's
+//! corpus and the OpenAPI 3.0 kind's delta corpus.
 //!
-//! The corpus is copied unchanged into `tests/fixtures/conformance/`, whose `PROVENANCE.md`
-//! names the specification commit it comes from. Every request and response vector is
-//! invoked through the SDK's checked binding invoker, with a scripted transport that records
-//! each request the adapter sends and plays the vector's responses in order. The candidate
-//! identifier in each vector's OBI selects this adapter's private 3.1 kind.
+//! Each corpus is copied unchanged into its folder under `tests/fixtures/`
+//! (`conformance/` for 3.1, `conformance-30/` for 3.0), whose `PROVENANCE.md` names the
+//! specification commit it comes from. Every request and response vector is invoked through
+//! the SDK's checked binding invoker, with a scripted transport that records each request the
+//! adapter sends and plays the vector's responses in order. Each candidate identifier a
+//! vector's OBI names as a source kind selects this adapter's private kind for the same
+//! OpenAPI line: `openbindings.openapi-3.1@1` the 3.1 kind and `openbindings.openapi-3.0@1`
+//! the 3.0 kind.
 //!
 //! Each vector ends in one of three classes:
 //!
-//! - **passed**: the same requests under the corpus's request equality (the specification's
+//! - **passed**: the same requests under the corpus's request equality (the 3.1 kind's
 //!   section 9.9), and the same values and outcome where the vector states them;
 //! - **profile**: the adapter refused before sending where the specification sends a request
 //!   or reaches another outcome. Conformance allows any refusal before the first request;
 //! - **failed**: anything else, such as a different request, a request where the
 //!   specification refuses, or a different value or outcome.
 //!
-//! Every vector that does not pass is listed with its reason in
-//! `tests/fixtures/conformance/COVERAGE.txt`, so a change in coverage shows in review. The
-//! test fails on any failed vector that file does not account for, and on any difference
-//! from it. A line whose reason begins `needs client change:` records a vector that needs a
-//! change to the HTTP client this adapter builds on; it counts as profile whether the vector
-//! is refused or still differs. Run with `CONFORMANCE_BLESS=1` to rewrite the file; notes
-//! after ` -- ` on an unchanged line are kept.
+//! Every vector that does not pass is listed with its reason in its corpus's
+//! `COVERAGE.txt`, so a change in coverage shows in review. The test fails on any failed
+//! vector that file does not account for, and on any difference from it. A line whose reason
+//! begins `needs client change:` records a vector that needs a change to the HTTP client this
+//! adapter builds on; it counts as profile whether the vector is refused or still differs.
+//! Run with `CONFORMANCE_BLESS=1` to rewrite the files; notes after ` -- ` on an unchanged
+//! line are kept.
 #[path = "support/sdk.rs"]
 mod sdk;
 
@@ -37,7 +41,7 @@ use openbindings::{JsonKind, JsonRef, JsonValue};
 use openbindings_invocation::{
     BindingInvokerExt, BindingRequest, CancellationToken, Context, InvocationError, OutputEvent,
 };
-use openbindings_openapi::{KIND_31, OpenApi, Options, ResourceInput};
+use openbindings_openapi::{KIND_30, KIND_31, OpenApi, Options, ResourceInput};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -47,15 +51,63 @@ use std::{
     sync::Arc,
 };
 
-const REQUESTS: &str = include_str!("fixtures/conformance/requests.json");
-const RESPONSES: &str = include_str!("fixtures/conformance/responses.json");
-const COVERAGE: &str = include_str!("fixtures/conformance/COVERAGE.txt");
-const COVERAGE_PATH: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/conformance/COVERAGE.txt"
-);
-/// The candidate identifier the vectors' OBIs carry, as a JSON string.
-const CANDIDATE: &str = "\"openbindings.openapi-3.1@1\"";
+/// One corpus: its vectors and the coverage file recording those this adapter does not pass.
+struct Corpus {
+    name: &'static str,
+    requests: &'static str,
+    responses: &'static str,
+    coverage: &'static str,
+    coverage_path: &'static str,
+}
+/// The OpenAPI 3.1 kind's corpus.
+const CORPUS_31: Corpus = Corpus {
+    name: "OpenAPI 3.1",
+    requests: include_str!("fixtures/conformance/requests.json"),
+    responses: include_str!("fixtures/conformance/responses.json"),
+    coverage: include_str!("fixtures/conformance/COVERAGE.txt"),
+    coverage_path: concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/conformance/COVERAGE.txt"
+    ),
+};
+/// The OpenAPI 3.0 kind's delta corpus.
+const CORPUS_30: Corpus = Corpus {
+    name: "OpenAPI 3.0",
+    requests: include_str!("fixtures/conformance-30/requests.json"),
+    responses: include_str!("fixtures/conformance-30/responses.json"),
+    coverage: include_str!("fixtures/conformance-30/COVERAGE.txt"),
+    coverage_path: concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/conformance-30/COVERAGE.txt"
+    ),
+};
+/// Each candidate identifier, as a JSON string, with this adapter's kind for the same
+/// OpenAPI line.
+const CANDIDATES: [(&str, &str); 2] = [
+    ("\"openbindings.openapi-3.1@1\"", KIND_31),
+    ("\"openbindings.openapi-3.0@1\"", KIND_30),
+];
+/// The vector's OBI with each candidate identifier replaced by this adapter's kind for its
+/// OpenAPI line, or why it cannot be: a candidate identifier anywhere but a source's kind.
+fn translated(vector: JsonRef<'_>) -> Result<String, String> {
+    let obi = vector.get("obi").unwrap();
+    let sources = obi
+        .get("sources")
+        .and_then(|s| s.members())
+        .map_or(0, Iterator::count);
+    let mut text = obi.text().to_owned();
+    let named: usize = CANDIDATES
+        .iter()
+        .map(|(candidate, _)| text.matches(candidate).count())
+        .sum();
+    if named != sources {
+        return Err("the OBI names a candidate identifier outside a source kind".into());
+    }
+    for (candidate, kind) in CANDIDATES {
+        text = text.replace(candidate, &serde_json_compat::to_string(kind).unwrap());
+    }
+    Ok(text)
+}
 /// The binding every vector invokes.
 const BINDING: &str = "call.api";
 
@@ -312,16 +364,7 @@ struct Run {
 }
 
 async fn invoke(vector: JsonRef<'_>) -> Result<Run, String> {
-    let obi = vector.get("obi").unwrap().text();
-    let sources = vector
-        .get("obi")
-        .and_then(|o| o.get("sources"))
-        .and_then(|s| s.members())
-        .map_or(0, Iterator::count);
-    if obi.matches(CANDIDATE).count() != sources {
-        return Err("the OBI names the candidate identifier outside a source kind".into());
-    }
-    let obi = obi.replace(CANDIDATE, &serde_json_compat::to_string(KIND_31).unwrap());
+    let obi = translated(vector)?;
     let document = openbindings::Document::parse(&obi)
         .map_err(|_| "the OBI does not parse".to_owned())?
         .validate()
@@ -942,11 +985,21 @@ async fn reason(vector: JsonRef<'_>) -> String {
     use openbindings_kind_description::{
         CheckFailure, CheckSourceRequest, KindError, SourceCheckerExt,
     };
-    let obi = vector
+    let Ok(obi) = translated(vector) else {
+        return "obi".into();
+    };
+    // The kind this adapter reads the vector's source under.
+    let kind = vector
         .get("obi")
-        .unwrap()
-        .text()
-        .replace(CANDIDATE, &serde_json_compat::to_string(KIND_31).unwrap());
+        .and_then(|o| o.at("/sources/api/kind"))
+        .and_then(|k| k.as_str())
+        .and_then(|candidate| {
+            CANDIDATES
+                .iter()
+                .find(|(c, _)| c.trim_matches('"') == candidate)
+                .map(|(_, kind)| *kind)
+        })
+        .unwrap_or(KIND_31);
     let Ok(document) = openbindings::Document::parse(&obi)
         .map_err(drop)
         .and_then(|d| d.validate().map_err(drop))
@@ -959,7 +1012,7 @@ async fn reason(vector: JsonRef<'_>) -> String {
         .get("obi")
         .and_then(|o| o.at("/sources/api/data"))
         .map(|d| d.to_owned());
-    let check = CheckSourceRequest::new(KIND_31, data, None).unwrap();
+    let check = CheckSourceRequest::new(kind, data, None).unwrap();
     match provider.check_source(check, CancellationToken::new()).await {
         Err(KindError::Provider(CheckFailure::Rejected(rejection))) => {
             return short(rejection.code().as_str().unwrap());
@@ -1013,7 +1066,7 @@ async fn reason(vector: JsonRef<'_>) -> String {
         .unwrap()
         .text()
         .to_owned();
-    let alone = sdk::pulled(&provider, KIND_31, &data).await;
+    let alone = sdk::pulled(&provider, kind, &data).await;
     sdk::omissions(&alone)
         .into_iter()
         .find(|(at, ..)| *at == pointer)
@@ -1064,9 +1117,10 @@ impl Line {
 }
 const CLIENT_CHANGE: &str = "needs client change:";
 
-#[tokio::test(flavor = "current_thread")]
-async fn the_conformance_corpus() {
-    let recorded: BTreeMap<String, Line> = COVERAGE
+/// Run one corpus and compare what it does with its coverage file.
+async fn run(corpus: &Corpus) {
+    let recorded: BTreeMap<String, Line> = corpus
+        .coverage
         .lines()
         .filter_map(Line::parse)
         .map(|l| (l.id.clone(), l))
@@ -1074,7 +1128,7 @@ async fn the_conformance_corpus() {
     let mut lines = Vec::new();
     let mut problems = Vec::new();
     let (mut passed, mut profile, mut failed) = (0, 0, 0);
-    for (file, requests) in [(REQUESTS, true), (RESPONSES, false)] {
+    for (file, requests) in [(corpus.requests, true), (corpus.responses, false)] {
         let vectors = JsonValue::parse(file).unwrap();
         for vector in vectors.view().elements().unwrap() {
             let id = string(vector, "id").unwrap().to_owned();
@@ -1147,7 +1201,10 @@ async fn the_conformance_corpus() {
             ));
         }
     }
-    println!("conformance corpus: {passed} passed, {profile} profile, {failed} failed");
+    println!(
+        "{} conformance corpus: {passed} passed, {profile} profile, {failed} failed",
+        corpus.name
+    );
     if std::env::var_os("CONFORMANCE_BLESS").is_some() {
         let mut text = String::from(
             "# The conformance corpus vectors this adapter does not pass, one per line:\n\
@@ -1161,16 +1218,27 @@ async fn the_conformance_corpus() {
             text.push_str(&line.render());
             text.push('\n');
         }
-        std::fs::write(COVERAGE_PATH, text).unwrap();
+        std::fs::write(corpus.coverage_path, text).unwrap();
         return;
     }
     assert!(
         problems.is_empty(),
-        "{} differences from the coverage file:\n{}",
+        "{} differences from the {} coverage file:\n{}",
         problems.len(),
+        corpus.name,
         problems.join("\n")
     );
     assert_eq!(failed, 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_openapi_31_conformance_corpus() {
+    run(&CORPUS_31).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_openapi_30_delta_corpus() {
+    run(&CORPUS_30).await;
 }
 
 #[test]
