@@ -540,3 +540,55 @@ async fn query_and_cookie_api_keys_are_alternatives_and_cookies_go_unchanged() {
         assert_eq!(wire.header("x-key"), Some("fixture-Key"), "{version}");
     }
 }
+
+#[tokio::test]
+async fn http_basic_takes_a_user_name_and_password_in_normalization_form_c() {
+    for (kind, version) in KINDS {
+        let mut document = document(version);
+        document["components"]["securitySchemes"]["Basic"] =
+            json!({"type": "http", "scheme": "Basic"});
+        let get = json!({"get": {"security": [{"Basic": []}], "servers": [{"url": "http://plain.example.test"}], "responses": {"204": {"description": "empty"}}}});
+        document["paths"]["/basic"] = get;
+        let src = source(kind, &document, None);
+        let basic =
+            |value: Value| json!({"credentials": {"http://plain.example.test": {"Basic": value}}});
+        // Each string is normalized to NFC, then joined, encoded as UTF-8 and Base64; a
+        // cleartext origin is allowed.
+        let wire = send(
+            &src,
+            "/basic",
+            Some(&basic(json!({"username": "e\u{301}", "password": "p"}))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            wire.header("authorization"),
+            Some("Basic w6k6cA=="),
+            "{version}"
+        );
+        for value in [
+            json!("user:pass"),
+            json!({"username": "u"}),
+            json!({"username": "u", "password": "p", "realm": "r"}),
+            json!({"username": "u", "password": 1}),
+            json!({"username": "a:b", "password": "p"}),
+            json!({"username": "u", "password": "p\n"}),
+        ] {
+            assert_eq!(
+                send(&src, "/basic", Some(&basic(value.clone())))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED",
+                "{version} {value}"
+            );
+        }
+        // Without one, the challenge asks for both strings, as secrets.
+        let schema = challenge(&send(&src, "/basic", None).await.unwrap_err())["schema"].clone();
+        let credential = &schema["properties"]["credentials"]["properties"]["http://plain.example.test"]
+            ["properties"]["Basic"];
+        assert_eq!(credential["type"], "object");
+        assert_eq!(credential["required"], json!(["username", "password"]));
+        assert_eq!(credential["properties"]["password"]["writeOnly"], true);
+    }
+}

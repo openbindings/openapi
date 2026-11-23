@@ -19,7 +19,14 @@ use openbindings_invocation::{ContextChallenge, InvocationError};
 /// scheme name with what its credential is.
 pub(crate) struct Credentials<'a> {
     pub origin: &'a str,
-    pub schemes: &'a [(&'a str, &'a str)],
+    pub schemes: &'a [(&'a str, Secret<'a>)],
+}
+/// What one credential is: a secret string, or a user name and password for HTTP Basic.
+#[derive(Clone, Copy)]
+pub(crate) struct Secret<'a> {
+    pub description: &'a str,
+    /// Whether the credential is `{username, password}` rather than a string.
+    pub basic: bool,
 }
 
 /// A challenge under construction: one titled branch per security alternative.
@@ -255,13 +262,17 @@ impl Bounded {
         self.raw("\"credentials\":{\"type\":\"object\",\"properties\":{")?;
         self.string(credentials.origin)?;
         self.raw(":{\"type\":\"object\",\"properties\":{")?;
-        for (i, (name, description)) in credentials.schemes.iter().enumerate() {
+        for (i, (name, secret)) in credentials.schemes.iter().enumerate() {
             if i > 0 {
                 self.raw(",")?;
             }
             self.string(name)?;
-            self.raw(":{\"type\":\"string\",\"writeOnly\":true,\"description\":")?;
-            self.string(description)?;
+            if secret.basic {
+                self.raw(":{\"type\":\"object\",\"properties\":{\"username\":{\"type\":\"string\",\"writeOnly\":true},\"password\":{\"type\":\"string\",\"writeOnly\":true}},\"required\":[\"username\",\"password\"],\"additionalProperties\":false,\"description\":")?;
+            } else {
+                self.raw(":{\"type\":\"string\",\"writeOnly\":true,\"description\":")?;
+            }
+            self.string(secret.description)?;
             self.raw("}")?;
         }
         self.raw("},\"required\":")?;
@@ -280,9 +291,15 @@ mod tests {
         let data = error.context_required().unwrap();
         serde_json_compat::from_str(data.value().value().get("schema").unwrap().text()).unwrap()
     }
+    fn secret(description: &str) -> Secret<'_> {
+        Secret {
+            description,
+            basic: false,
+        }
+    }
     fn challenge(limit: usize) -> Result<InvocationError, InvocationError> {
         let mut c = Challenge::new("Supply a token.", None, 1, limit)?;
-        let schemes = [("Token", "A bearer token.")];
+        let schemes = [("Token", secret("A bearer token."))];
         c.branch(
             "Token",
             &["Token"],
@@ -376,7 +393,7 @@ mod tests {
     fn branches_require_their_exact_scheme_sets_after_the_server_applied() {
         let server = r#"{"url":"https://two.test"}"#;
         let mut c = Challenge::new("Choose.", Some(server), 2, 4096).unwrap();
-        let schemes = [("A", "A key.")];
+        let schemes = [("A", secret("A key."))];
         c.branch(
             "A",
             &["A"],

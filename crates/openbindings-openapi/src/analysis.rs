@@ -726,6 +726,7 @@ fn profile(
                 }
                 let (family, location, name) = match &r.scheme {
                     SecurityScheme::Bearer { .. } => (Family::Bearer, "header", "authorization"),
+                    SecurityScheme::Basic => (Family::Basic, "header", "authorization"),
                     SecurityScheme::ApiKey { name, location } => {
                         let location = match location {
                             ParameterLocation::Header => "header",

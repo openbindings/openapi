@@ -12,17 +12,19 @@
 use crate::{
     Options,
     analysis::Profile,
-    challenge::{Challenge, Credentials},
+    challenge::{Challenge, Credentials, Secret},
     context::{Destination, Supplied},
 };
 use dynamic_openapi_client::{Credential, RequestBuilder};
-use openbindings::{JsonKind, WorkControl};
+use openbindings::{JsonKind, JsonRef, WorkControl};
 use openbindings_invocation::InvocationError;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Family {
     Bearer,
+    /// HTTP Basic: `{username, password}`.
+    Basic,
     /// An API key, in the location the scheme declares: `header`, `query` or `cookie`.
     Key(&'static str),
 }
@@ -31,6 +33,9 @@ impl Family {
     fn description(self) -> &'static str {
         match self {
             Self::Bearer => "A bearer token, sent in the Authorization header.",
+            Self::Basic => {
+                "A user name and password, sent in the Authorization header as HTTP Basic."
+            }
             Self::Key("query") => "An API key, sent in the query parameter the scheme declares.",
             Self::Key("cookie") => "An API key, sent in the cookie the scheme declares.",
             Self::Key(_) => "An API key, sent in the header the scheme declares.",
@@ -44,6 +49,7 @@ impl Family {
     /// leaves unchanged: RFC 3986's unreserved characters.
     fn sendable(self, value: &str) -> bool {
         match self {
+            Self::Basic => false,
             Self::Bearer => {
                 let token = value.trim_end_matches('=');
                 !token.is_empty()
@@ -56,6 +62,47 @@ impl Family {
             Self::Key("cookie") => crate::analysis::unreserved(value),
             Self::Key(_) => true,
         }
+    }
+    /// Whether a supplied credential is in this family's form: `{username, password}`, two
+    /// strings, for HTTP Basic, and a string otherwise.
+    fn in_form(self, value: JsonRef<'_>) -> bool {
+        match self {
+            Self::Basic => value.members().is_some_and(|members| {
+                let mut names = BTreeSet::new();
+                members.into_iter().all(|m| {
+                    matches!(m.name.as_str(), Some("username" | "password"))
+                        && m.value.kind() == JsonKind::String
+                        && names.insert(m.name.text())
+                }) && names.len() == 2
+            }),
+            _ => value.kind() == JsonKind::String,
+        }
+    }
+    /// The client credential for a supplied value in this family's form, released to
+    /// `origins` alone, or `None` when it cannot be sent. HTTP Basic normalizes each of its
+    /// strings to Unicode Normalization Form C before the client joins them, encodes them as
+    /// UTF-8 and Base64 (RFC 7617 section 2); a user name holding `:`, or either holding a
+    /// control character, cannot be sent.
+    fn credential(self, value: JsonRef<'_>, origins: Vec<String>) -> Option<Credential> {
+        if self == Self::Basic {
+            let nfc = icu_normalizer::ComposingNormalizerBorrowed::new_nfc();
+            let username = nfc.normalize(value.get("username")?.as_str()?);
+            let password = nfc.normalize(value.get("password")?.as_str()?);
+            if username.contains(':')
+                || username
+                    .chars()
+                    .chain(password.chars())
+                    .any(char::is_control)
+            {
+                return None;
+            }
+            return Some(Credential::basic(username, password, origins));
+        }
+        let value = value.as_str().filter(|v| self.sendable(v))?;
+        Some(match self {
+            Self::Key(_) => Credential::api_key(value, origins),
+            _ => Credential::bearer(value, origins),
+        })
     }
 }
 /// One security alternative: each scheme name with its credential's family, and whether a
@@ -143,20 +190,17 @@ pub(crate) fn apply(
     // than counting as absent and letting another alternative run.
     if let Some(entry) = entry {
         for alternative in &profile.security {
-            for name in alternative.schemes.keys() {
+            for (name, family) in &alternative.schemes {
                 if work.is_cancelled() {
                     return Err(InvocationError::cancelled());
                 }
-                if entry
-                    .get(name)
-                    .is_some_and(|v| v.kind() != JsonKind::String)
-                {
+                if entry.get(name).is_some_and(|v| !family.in_form(v)) {
                     return Err(refused());
                 }
             }
         }
     }
-    let credential = |name: &str| entry.and_then(|e| e.get(name)).and_then(|v| v.as_str());
+    let credential = |name: &str| entry.and_then(|e| e.get(name));
     let offer = |message: &str| {
         let usable: Vec<_> = alternatives
             .iter()
@@ -222,16 +266,10 @@ pub(crate) fn apply(
     }
     for (name, family) in alternative {
         let value = credential(name).ok_or_else(refused)?;
-        if !family.sendable(value) {
-            return Err(refused());
-        }
         // The client releases the credential to the destination origin alone, and checks
         // the actual request target against it.
         let origins = vec![destination.client.clone()];
-        let value = match family {
-            Family::Bearer => Credential::bearer(value, origins),
-            Family::Key(_) => Credential::api_key(value, origins),
-        };
+        let value = family.credential(value, origins).ok_or_else(refused)?;
         input = input.credential(name, value);
     }
     Ok(input)
@@ -295,7 +333,13 @@ fn challenge(
                 profile.security[i]
                     .schemes
                     .iter()
-                    .map(|(name, family)| (name.as_str(), family.description()))
+                    .map(|(name, family)| {
+                        let secret = Secret {
+                            description: family.description(),
+                            basic: *family == Family::Basic,
+                        };
+                        (name.as_str(), secret)
+                    })
                     .collect()
             })
             .unwrap_or_default();
