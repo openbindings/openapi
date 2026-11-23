@@ -131,20 +131,36 @@ pub(crate) struct Selection<'a> {
 
 /// The target's alternatives, ordered by their scheme names: each distinct scheme set
 /// once, at its first index, and the anonymous alternative when the target declares no
-/// security. `None` as the index means no alternative is elected in the client.
+/// security. `None` as the index means no alternative is elected in the client. The
+/// distinct sets were found once when the source was analyzed, so a call reads each once.
 fn alternatives(profile: &Profile) -> Vec<(Vec<&str>, Option<usize>)> {
     if profile.security.is_empty() {
         return vec![(vec![], None)];
     }
-    let mut distinct: Vec<(Vec<&str>, Option<usize>)> = Vec::new();
-    for (index, alternative) in profile.security.iter().enumerate() {
+    profile
+        .distinct
+        .iter()
+        .map(|&index| {
+            #[cfg(test)]
+            EXAMINED.with(|e| e.set(e.get() + 1));
+            let names = profile.security[index]
+                .schemes
+                .keys()
+                .map(String::as_str)
+                .collect();
+            (names, Some(index))
+        })
+        .collect()
+}
+/// Each distinct scheme set's first alternative, ordered by the set's scheme names
+/// (OA31-097: alternatives with the same set of names are one).
+pub(crate) fn distinct(security: &[Alternative]) -> Vec<usize> {
+    let mut first = BTreeMap::new();
+    for (index, alternative) in security.iter().enumerate() {
         let names: Vec<&str> = alternative.schemes.keys().map(String::as_str).collect();
-        if !distinct.iter().any(|(n, _)| *n == names) {
-            distinct.push((names, Some(index)));
-        }
+        first.entry(names).or_insert(index);
     }
-    distinct.sort();
-    distinct
+    first.into_values().collect()
 }
 /// Whether an alternative can be used at the destination: one no kind rule disables, and
 /// one needing a bearer token only at an `https` or loopback origin.
@@ -354,4 +370,67 @@ fn challenge(
         )?;
     }
     challenge.finish()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Scheme sets a call examines to list the alternatives.
+    static EXAMINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Kind, analysis};
+    use openbindings::JsonValue;
+
+    #[test]
+    fn a_call_lists_the_alternatives_in_linear_work() {
+        const N: usize = 2000;
+        let schemes: serde_json_compat::Map<_, _> = (0..N)
+            .map(|i| {
+                (
+                    format!("s{i}"),
+                    serde_json_compat::json!({"type": "http", "scheme": "bearer"}),
+                )
+            })
+            .collect();
+        let security: Vec<_> = (0..N)
+            .map(|i| serde_json_compat::json!({format!("s{i}"): []}))
+            .collect();
+        let document = serde_json_compat::json!({
+            "openapi": "3.1.2",
+            "info": {"title": "Alternatives", "version": "1"},
+            "servers": [{"url": "https://a.test"}],
+            "components": {"securitySchemes": schemes},
+            "security": security,
+            "paths": {"/x": {"get": {"responses": {"204": {"description": "empty"}}}}}
+        });
+        let data =
+            JsonValue::parse(serde_json_compat::json!({"document": document}).to_string()).unwrap();
+        let control = std::sync::atomic::AtomicBool::new(false);
+        let prepared = analysis::prepare(
+            Kind::OpenApi31,
+            &data,
+            &crate::Options::default(),
+            &control,
+            &dynamic_openapi_client::Cancellation::default(),
+        )
+        .unwrap();
+        let profile = prepared
+            .unit("/x", "get")
+            .unwrap()
+            .1
+            .profile
+            .as_ref()
+            .unwrap();
+        EXAMINED.with(|e| e.set(0));
+        let listed = alternatives(profile);
+        assert_eq!(listed.len(), N);
+        let examined = EXAMINED.with(std::cell::Cell::get);
+        assert!(
+            examined <= N,
+            "{examined} scheme sets examined for {N} alternatives"
+        );
+    }
 }

@@ -159,6 +159,9 @@ pub(crate) struct Profile {
     /// canonical spelling, in ascending order, joined by `, `; `None` when none are declared.
     pub accept: Option<String>,
     pub security: Vec<crate::security::Alternative>,
+    /// Each distinct scheme set's first alternative in `security`, ordered by the set's
+    /// scheme names, found once here so that a call reads each alternative once.
+    pub distinct: Vec<usize>,
 }
 impl Profile {
     /// Whether the target declares a parameter of this name in `location`.
@@ -191,7 +194,7 @@ impl Profile {
             let annotations = a.oauth2.values().map(String::len).sum::<usize>();
             a.schemes
                 .keys()
-                .fold(n.saturating_add(64 + annotations), |n, k| {
+                .fold(n.saturating_add(72 + annotations), |n, k| {
                     n.saturating_add(k.len()).saturating_add(64)
                 })
         });
@@ -868,6 +871,7 @@ fn profile(
         return Err("response-media-key-unusable".into());
     }
     Ok(Profile {
+        distinct: crate::security::distinct(&security),
         security,
         body_required: request_body.is_some_and(|b| b.required),
         body,
