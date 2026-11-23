@@ -1,0 +1,35 @@
+[package]
+name = "openapi-workerd-harness"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99"
+license = "Apache-2.0"
+repository = "https://github.com/openbindings/openapi"
+publish = false
+
+# Its own workspace: the harness adds the client's Fetch companion, which the adapter's
+# workspace graph does not carry, so its lockfile stays separate from the root lockfile.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+openbindings = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "0ef997233defca4ad0bfceae0e8b9ed86aab5414" }
+openbindings-invocation = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "0ef997233defca4ad0bfceae0e8b9ed86aab5414" }
+openbindings-json-schema-evaluator = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "0ef997233defca4ad0bfceae0e8b9ed86aab5414" }
+openbindings-source-pull = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "0ef997233defca4ad0bfceae0e8b9ed86aab5414" }
+openbindings-openapi = { version = "=0.2.0-alpha.1", path = "../../crates/openbindings-openapi" }
+dynamic-openapi-client = { git = "https://github.com/openbindings/openapi-client", rev = "c6a8236edbd02f4527d724bab60560861bf2722d", version = "=0.0.0" }
+dynamic-openapi-client-fetch = { git = "https://github.com/openbindings/openapi-client", rev = "c6a8236edbd02f4527d724bab60560861bf2722d", version = "=0.0.0" }
+serde_json = "1.0.151"
+wasm-bindgen = "=0.2.129"
+wasm-bindgen-futures = "=0.4.79"
+js-sys = "=0.3.106"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
