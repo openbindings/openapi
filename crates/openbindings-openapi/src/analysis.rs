@@ -706,13 +706,6 @@ fn profile(
     ) {
         return Err("unqualified-method".into());
     }
-    if operation
-        .value()
-        .get("callbacks")
-        .is_some_and(|v| v.members().is_none_or(|mut m| m.next().is_some()))
-    {
-        return Err("callbacks-unimplemented".into());
-    }
     let d = operation
         .describe_with_cancellation(stop.cancellation)
         .map_err(|diagnostic| {

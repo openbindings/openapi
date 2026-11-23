@@ -51,7 +51,6 @@ Q266 profile call -- a query API key is elected: needs client change, since the 
 Q270 profile security-unimplemented
 Q271 profile call -- a query API key is elected: needs client change, since the client's redirect step re-adds it on a same-origin redirect and removes its pairs from Location
 Q275 profile adaptation-unimplemented
-Q284 profile callbacks-unimplemented
 S027 profile adaptation-unimplemented
 S028 profile adaptation-unimplemented
 S029 profile adaptation-unimplemented

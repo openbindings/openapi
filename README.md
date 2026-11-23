@@ -36,7 +36,7 @@ one operation and one binding per operation it can represent and reports the sou
 existing bindings. Reloaded documents must pass SDK validation before invocation. It
 implements no published OpenAPI binding standard. The kinds follow the third revision of
 the project's candidate `openbindings.openapi-3.1@1` text, and its conformance corpus runs
-as a test: of 383 vectors, 293 pass and 90 are refused before any request, which the
+as a test: of 383 vectors, 294 pass and 89 are refused before any request, which the
 candidate allows; none fails.
 
 The finite profile admits GET, POST, PUT, PATCH and DELETE for OpenAPI 3.0 and 3.1,
