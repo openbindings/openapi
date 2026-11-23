@@ -81,16 +81,17 @@ target is not offered, with `openbindings.openapi.*` codes.
 | Setting | Default | Bounds | Past it |
 | --- | --- | --- | --- |
 | `source_bytes` | 16 MiB | Encoded source data, its document included | `source-limit`; a call is refused |
-| `limits.document_bytes` | 8 MiB | The entry document, below `source_bytes` | `document-limit`; a call is refused |
+| `limits.document_bytes` | 8 MiB | The entry document, below `source_bytes`; each header or cookie parameter's text | `document-limit`; a call is refused |
 | `limits.operations` | 20,000 | Operations in one document | the source is refused |
-| `limits.depth` | 128 | Nesting of a document and of JSON response content | the source is refused; a response fails as `ERR_EXECUTION_FAILED` |
+| `limits.depth` | 128 | Nesting of a document, of JSON response content, and of JSON written into form content | the source is refused; a response fails as `ERR_EXECUTION_FAILED`; a call is refused |
 | `limits.nodes` | 500,000 | JSON values in a document, and in JSON response content | the source is refused; a response fails as `ERR_EXECUTION_FAILED` |
 | `result_bytes` | 8 MiB | Retained analysis, a pull's additions, separately its report, and each challenge | `result-limit`, `pull-result-limit`, `pull-report-limit`; a challenge that does not fit refuses the call, or fails it after a 401 |
 | `context_bytes` | 64 KiB | One attempt's encoded context | the call is refused |
-| `limits.target_bytes` | 64 KiB | One request target | the call is refused |
+| `limits.target_bytes` | 64 KiB | One request target, each path or query parameter's text, and the expansions of one server URL declared several times | the call is refused |
 | `limits.headers` | 256 | Request and retained response header lines | the call is refused or fails |
-| `limits.body_bytes` | 4 MiB | A request body, and a delivered response body | a request is refused; a response fails as `ERR_EXECUTION_FAILED`, as a dropped connection does |
-| `limits.form_fields`, `limits.form_parts` | 128, 1,024 | Form fields, and form values or multipart parts | the call is refused |
+| `limits.body_bytes` | 4 MiB | A request body, form content as it is written included, and a delivered response body | a request is refused; a response fails as `ERR_EXECUTION_FAILED`, as a dropped connection does |
+| `limits.form_fields`, `limits.form_parts` | 128, 1,024 | Form members that contribute, and form fields or multipart parts | the call is refused |
+| `limits.form_metadata_bytes` | 64 KiB | Each multipart part's name and media type, together | the call is refused |
 | `limits.redirects` | 20 | Redirects followed in one call, never more than 20 | the call fails as `ERR_EXECUTION_FAILED` |
 | `graph_limits.resources` | 256 | Supplied resources | `resource-admission` |
 
@@ -149,8 +150,12 @@ before the first request. Some rules need client changes to apply in full; see
 The candidate's conformance corpus runs as a test, `tests/conformance.rs`, through the
 SDK's binding invoker with a scripted transport. Of its 385 vectors, 311 pass and 74 are
 refused before any request where the kinds send one or reach another outcome; none fails.
-Every vector that does not pass is listed with its reason in
-`tests/fixtures/conformance/COVERAGE.txt`.
+The 3.0 kind's delta corpus runs beside it: of its 47 vectors, 27 pass and 20 are refused,
+and none fails. Every vector that does not pass is listed with its reason in
+`tests/fixtures/conformance/COVERAGE.txt` or `tests/fixtures/conformance-30/COVERAGE.txt`.
+A vector that ends in a challenge passes only when a strict answer, holding exactly what
+the challenge's schema requires, proceeds: it is not refused, and its request goes to the
+destination the answer names, carrying the credentials it supplies.
 
 ### Source data
 
@@ -405,8 +410,9 @@ destinations in its transport ([embedding](#embedding)). A malformed choice refu
 effects. Several declarations of one URL count once when their
 variables are the same JSON value, however their members are ordered, spaced or escaped.
 With different variables, the URL elects a server only when the supplied variables make
-every declaration expand to the same URL; otherwise the challenge asks for that URL with
-the variables it uses that context has not supplied. Refused or unusable here, before any
+every declaration expand to the same URL, and every declaration's `enum` allows each
+supplied value; otherwise the challenge asks for that URL with the variables it uses that
+context has not supplied, beside each variable already supplied as a `const`. Refused or unusable here, before any
 request: a server URL with a query or fragment, one that does not reach an `http` or
 `https` origin, one the URL Standard's parser rejects, a template variable without a
 declaration, a declaration without a string `default`, or an `enum` that is empty, holds
@@ -422,7 +428,10 @@ path the parser would change, such as one holding a space or a dot segment, cann
 sent, and neither can a target whose path or query the parser would still change. A Paths key
 holding a `.` or `..` segment, plain or percent-encoded, or a `\`, and two Paths keys with
 the same template hierarchy, such as `/pets/{petId}` and `/pets/{name}`, make their
-targets unusable (`path-dot-segment-unusable`, `path-template-ambiguous`).
+targets unusable (`path-dot-segment-unusable`, `path-template-ambiguous`). A Path Item
+whose `$ref` chain holds a field that changes a request (a method, `parameters` or
+`servers`) in two Path Items is unusable as a whole: every method it mounts, not only the
+one repeated (`ambiguous-path-item-merge`).
 
 A server declared in a resource obtained by reference, such as a Path Item another
 document holds, is live input, whether the entry document is embedded or retrieved. It is
@@ -530,11 +539,14 @@ its property schema (`object` JSON, `string`, `number`, `integer` or `boolean` t
 by the value's JSON type), with JSON compact and its members sorted; its name and value
 take the URL Standard's `application/x-www-form-urlencoded` serializer: a space `+`, ASCII
 alphanumerics and `*-._` as themselves, every other octet `%HH`, and a line break in text
-`%0D%0A` (ruling R3-5). An array member is one field per item, and null contributes
-nothing. The client's own form writer spells these the same way, but it refuses a
+`%0D%0A` (ruling R3-5). An array member is one field per item under its media type,
+whatever that is, and null contributes nothing. Text under an explicit `charset` holds
+only what that charset can: US-ASCII text only ASCII, and any charset other than UTF-8 or
+US-ASCII cannot be sent. The client's own form writer spells these the same way, but it refuses a
 `contentEncoding` member and a Base64 octet member, which the kinds send, and leaves a
-line break as written, so the adapter writes these octets itself. Refused for now: a
-property schema reached through `$ref`, a schema of another dialect or OAS 3.0's, whose
+line break as written, so the adapter writes these octets itself, within the client's
+limits as it goes ([limits](#embedding)). Refused for now: a property or `items` schema
+reached through `$ref`, a schema of another dialect or OAS 3.0's, whose
 defaults differ, `allowReserved`, and a `contentType` list or range, which the kinds
 exclude.
 
@@ -555,9 +567,11 @@ member the description declares no property schema for, or whose `type` includes
 `"null"`, which the client does not choose a part media type for; and the same schema
 forms as form-urlencoded.
 
-In the 3.0 kind a request body on GET, HEAD or DELETE has no meaning: it is never sent, a
-supplied `body` refuses, and the proposed input schema has no `body`. In the 3.1 kind
-such a body is sent when declared.
+In the 3.0 kind a request body on GET, HEAD, DELETE, OPTIONS or TRACE has no meaning
+(OA30-013): it is never sent, a supplied `body` refuses, and the proposed input schema has
+no `body`. In the 3.1 kind such a body is sent when declared. A 3.0 operation without
+`responses` lacks a required field (OA30-009), so its target is unusable
+(`operation-responses-absent`).
 
 ### Fields the kinds set
 
@@ -642,9 +656,10 @@ most one value.
 
 How content becomes a value:
 
-- **No content emits no value:** a 204, a response to HEAD, and any other response whose
-  content is zero octets. HTTP framing gives a 204 and a response to HEAD no content, so
-  bytes a host delivers with one are an exchange failure. A 205 must have no content: an
+- **No content emits no value:** a 204, a 304, a response to HEAD, and any other
+  response whose content is zero octets. HTTP framing gives a 204, a 304 and a response to
+  HEAD no content, so bytes a host delivers with one are an exchange failure, and a 304 is
+  read before its codings, whatever its `Content-Encoding` or `Content-Type` says. A 205 must have no content: an
   empty 205 emits no value, and a 205 with content completes with
   `openbindings.openapi.response`.
 - **Otherwise the one `Content-Type` decides the value:**
@@ -690,13 +705,16 @@ authorize retry.
 A 301, 302, 303, 307 or 308 with a `Location` is followed, up to 20 times. The client
 derives each next request with `PreparedRequest::follow_redirect`, and the adapter sends it
 through the same `Transport::execute` as a separate call, so every hop passes the host's
-admission and destination policy. The client applies the rules; the adapter does not
-repeat them:
+admission and destination policy. The adapter first decides by the kinds' URL rules
+whether a redirect is followed at all, below; the client then applies these rules, which
+the adapter does not repeat:
 
-- **Methods and content.** 303 becomes GET without content (HEAD stays HEAD); 301 and 302
-  turn POST into GET without content; otherwise the method and content are repeated.
-  Dropping the content also drops `Content-Type`, `Content-Encoding`, `Content-Language`
-  and `Content-Location`.
+- **Methods and content.** A 303 changes every method but GET and HEAD to GET without
+  content; 301 and 302 turn POST into GET without content; otherwise the method and
+  content are repeated. Dropping the content also drops `Content-Type`,
+  `Content-Encoding`, `Content-Language` and `Content-Location`. The pinned client still
+  drops a GET's content on a 303, so a 3.1 GET that carries content is followed without it
+  ([what waits on the client](#what-waits-on-the-client)).
 - **Target.** `Location` resolves against the request's target as a URI reference, and
   its fragment is dropped. The result is the next target exactly: no query pair is added
   or removed, so a query API key reaches the next request only when `Location` carries
@@ -714,7 +732,8 @@ repeat them:
 Cancellation is checked between hops, and dropping the invocation still cancels the hop in
 progress. Each hop is a new request the server asked for, not a replay.
 
-A redirect that is not followed:
+A redirect that is not followed, decided before the limit applies, so neither the limit
+nor the client's own reading of a URL changes it:
 
 - **An https to http redirect** is not followed. That 3xx is the final response and is
   read under the outcome rules: a non-2xx that completes with
@@ -722,8 +741,10 @@ A redirect that is not followed:
 - **A 300, 304 or 305, or a redirect with no `Location`,** is the final response, read
   the same way.
 - **An unusable `Location`** is not followed, and the 3xx is the final response, read the
-  same way: one that is repeated, is not UTF-8 or not a URI reference, or does not resolve
-  to an absolute `http` or `https` URI with a host and no userinfo.
+  same way: one sent in several field lines, one that is not UTF-8 or not a URI reference,
+  or one that resolves to a URL that cannot be sent: one the URL Standard's parser rejects,
+  that is not `http` or `https`, that holds userinfo, or whose serialization is not an
+  RFC 3986 URI.
 - **A redirect beyond the limit** is an exchange failure, as the Fetch standard's
   network error is.
 - **A redirect received with a transport failure or a truncated body** is an exchange
@@ -762,8 +783,9 @@ prefix, and give no meaning to any other member, the earlier `configuration` inc
 
 A context the kinds cannot read refuses before anything it supplies is used: a `server`
 with another member or a non-string variable, a `security` that is not an array of
-distinct strings, or `credentials` whose keys are not canonical origins or whose values are
-not objects. A missing destination is challenged first, because the destination's origin
+distinct strings, `credentials` whose keys are not canonical origins or whose values are
+not objects, or a string among them, a credential's included, that does not decode, such
+as one holding an unpaired surrogate escape; such a string never counts as absent. A missing destination is challenged first, because the destination's origin
 keys the credentials, then security selection and credentials. No host is entered before a
 challenge or refusal, and a request that can be refused without context is refused
 before any challenge. Context applies to the one attempt it is passed with: supply
@@ -777,7 +799,9 @@ the recognized, non-secret fields that decided the destination, a `url` that nam
 server and the variables its URL substitutes, so a supplied value for a variable the URL
 does not use never reappears. Then it asks for what the step needs: a `server.url`, with
 the variables it still needs where one URL is declared twice or names a live server, or
-one security alternative. A security alternative requires its exact `security` set and every
+one security alternative. A server challenge requires every variable already chosen as a
+`const` beside those it asks for, so an answer cannot move the destination the caller
+chose. A security alternative requires its exact `security` set and every
 credential it names under the destination's canonical origin, whether or not some were
 supplied already; the anonymous alternative requires `security: []` alone. Alternatives
 are titled `oneOf` branches, told apart by their sets, so an answer to one never satisfies
@@ -930,7 +954,9 @@ nor a pull needs or stores secrets.
   `oauth2` annotation with the document's facts: the authorization code flow's endpoints,
   else the implicit flow's `authorizationUrl` and the client credentials or password
   flow's `tokenUrl`; OpenID Connect's discovery document as `metadataUrl`; and the scopes
-  the alternative names, with the descriptions a flow gives them.
+  the alternative names, with the descriptions a flow gives them. These URLs are the
+  document's claims, so only absolute `https` URLs are carried, and a scheme declared in a
+  resource obtained by reference, which is live input, gets no annotation.
 - **`security`** is an exact set of source-declared names with no duplicates and no
   ordering requirement, and it is optional: without it the alternative is chosen by the
   credentials supplied for the destination, as [security selection](#security-selection)
@@ -969,7 +995,9 @@ challenge describes.
 
 Some rules of the kinds cannot be applied in full until the pinned client changes. Where
 the adapter could send a request the kinds would not, it refuses instead, which the kinds
-allow; none of these leaves a request unrefused that the kinds would refuse.
+allow; none of these leaves a request unrefused that the kinds would refuse. The two
+redirect items are the exception: a followed redirect's next request is the client's to
+derive, and the adapter cannot refuse it without refusing a redirect the kinds follow.
 
 - **`allowReserved`.** The client's reserved expansion passes `'`, where the kinds encode
   it, so a parameter or form member with `allowReserved` refuses here.
@@ -981,6 +1009,10 @@ allow; none of these leaves a request unrefused that the kinds would refuse.
   value, a space `+`, `*` as written and `~` `%7E`, where the kinds percent-encode every
   query name as RFC 3986 does. Such a parameter whose name holds a space, `*` or `~`
   refuses here.
+- **A 303 after a GET with content.** The client's redirect step turns every method but
+  HEAD into GET without content, so a 3.1 GET that carries content is followed without its
+  content and content fields, where the kinds repeat them. The redirect test
+  `a_303_keeps_a_get_and_its_content` is ignored until the client changes.
 - **A redirect's next target.** The client resolves `Location` as RFC 3986 does and sends
   the result as resolved; the kinds send its URL Standard serialization. Native and Fetch
   hosts parse the target that way, but a custom host sending the prepared target verbatim
