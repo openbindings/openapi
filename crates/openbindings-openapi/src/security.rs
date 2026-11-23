@@ -14,6 +14,7 @@ use crate::{
     analysis::Profile,
     challenge::{Challenge, Credentials, Secret, offered},
     context::{Destination, Supplied},
+    request::Totals,
     stop::{Stop, refused as refuse},
 };
 use dynamic_openapi_client::{Credential, RequestBuilder};
@@ -131,14 +132,16 @@ pub(crate) struct Alternative {
 }
 
 /// What security is selected for: the target, the checked context, where the request goes,
-/// the server fields this attempt applied, which a challenge asks for again, and the query
-/// names only the input's values emit, empty when there is no input.
+/// the server fields this attempt applied, which a challenge asks for again, the query
+/// names only the input's values emit, empty when there is no input, and what the client
+/// counts of the call's values so far, the base URL included ([`Totals`]).
 pub(crate) struct Selection<'a> {
     pub profile: &'a Profile,
     pub supplied: &'a Supplied<'a>,
     pub destination: &'a Destination,
     pub server: Option<&'a str>,
     pub emitted: &'a BTreeSet<&'a str>,
+    pub totals: Totals,
 }
 
 /// The target's alternatives, ordered by their scheme names: each distinct scheme set
@@ -271,9 +274,28 @@ pub(crate) fn select<'p>(
         destination,
         server,
         emitted,
+        totals,
     } = selection;
     let entry = supplied.credentials_for(&destination.canonical);
     let alternatives = alternatives(profile);
+    // The client counts each credential's scheme name, and the origin it is released to,
+    // with the call's other values against `document_bytes`. Both are known before any
+    // credential is asked for, so a challenge every answer to which the client would refuse
+    // is a refusal instead: what the one alternative asked for adds, or the least any of
+    // several offered adds. Only a credential's own value is unknown until the answer.
+    let adds = |index: Option<usize>| {
+        index.map_or(0, |i| {
+            profile.security[i].schemes.keys().fold(0usize, |n, name| {
+                n.saturating_add(name.len())
+                    .saturating_add(destination.client.len())
+            })
+        })
+    };
+    let fits = |added: usize| {
+        let mut totals = totals;
+        totals.text(added);
+        totals.within(&options.limits)
+    };
     // A credential for the destination that is not in its scheme's form refuses, rather
     // than counting as absent and letting another alternative run.
     if let Some(entry) = entry {
@@ -296,6 +318,15 @@ pub(crate) fn select<'p>(
             .collect();
         if usable.is_empty() {
             return refuse("security-unusable");
+        }
+        if !fits(
+            usable
+                .iter()
+                .map(|(_, index)| adds(*index))
+                .min()
+                .unwrap_or(0),
+        ) {
+            return refuse("input-limit");
         }
         offered(challenge(
             message,
@@ -348,6 +379,9 @@ pub(crate) fn select<'p>(
         return Err(refuse("credential-collision"));
     }
     if !names.iter().all(|name| credential(name).is_some()) {
+        if !fits(adds(Some(index))) {
+            return Err(refuse("input-limit"));
+        }
         let one = [chosen];
         return Err(offered(challenge(
             CHOSEN,

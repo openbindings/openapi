@@ -702,6 +702,7 @@ fn preflight<T>(
                 destination: &destination,
                 server: applied.as_deref(),
                 emitted: &emitted,
+                totals,
             },
             options,
             control,
@@ -780,9 +781,10 @@ fn prepare_request<T>(
         return Err(refuse("credential-collision"));
     }
     let (base, destination, applied) = destination(&p, profile, &supplied, options)?;
-    // The base URL counts too, and is known before any credential is asked for. Past this
-    // point only context's own values, credentials, add to the totals, and a refusal for
-    // them comes after the answer that supplies them.
+    // The base URL counts too, and is known before any credential is asked for, as are the
+    // scheme names and origin each credential adds, which the security selection counts.
+    // Past that only a credential's own value, from context, adds to the totals, and a
+    // refusal for it comes after the answer that supplies it.
     totals.text(base.len());
     if !totals.within(&options.limits) {
         return Err(refuse("input-limit"));
@@ -812,6 +814,7 @@ fn prepare_request<T>(
             destination: &destination,
             server: applied.as_deref(),
             emitted: &emitted,
+            totals,
         },
         options,
         control,

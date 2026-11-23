@@ -99,7 +99,7 @@ not offered, with `openbindings.openapi.*` codes.
 | Setting | Default | Bounds | Past it |
 | --- | --- | --- | --- |
 | `source_bytes` | 16 MiB | Encoded source data, its document included | `source-limit`; a call is refused |
-| `limits.document_bytes` | 8 MiB | The entry document, below `source_bytes`; each header or cookie parameter's text; and a call's values together, as the client takes them: each parameter's name and text, the media type, a JSON body's text or each multipart field's name and value, the `Accept` line, the base URL, and context's credentials | `document-limit`; a call is refused (`input-limit`; see below) |
+| `limits.document_bytes` | 8 MiB | The entry document, below `source_bytes`; each header or cookie parameter's text; and a call's values together, as the client takes them: each parameter's name and text, the media type, a JSON body's text or each multipart field's name and value, the `Accept` line, the base URL, and each credential's scheme name, value and origin | `document-limit`; a call is refused (`input-limit`; see below) |
 | `limits.operations` | 20,000 | Operations in one document | the source is refused |
 | `limits.depth` | 128 | Nesting of a document, of JSON response content, and of JSON written into form content | the source is refused; a response fails as `ERR_EXECUTION_FAILED`; a call is refused |
 | `limits.nodes` | 500,000 | JSON values in a document, in JSON response content, and in a call's values together, as the client takes them | the source is refused; a response fails as `ERR_EXECUTION_FAILED`; a call is refused (`input-limit`) |
@@ -118,12 +118,17 @@ not offered, with `openbindings.openapi.*` codes.
 A call's values count together against `limits.document_bytes` and `limits.nodes`, as the
 client counts every value it takes. The adapter sums the input's values, the media type
 and the `Accept` line before it reads context, and refuses past either limit before any
-challenge (`input-limit`); it adds the base URL once the server is elected, before any
-credential is asked for. Context's own values can still pass a limit after the answer that
-supplies them: a base URL or server variables context names, refused then as
-`input-limit`, and credentials, which the client refuses (`request-unbuildable`). Those
-values did not exist before the challenge, so no earlier refusal could know them, and the
-adapter reserves no room for them, which would refuse calls the client sends.
+challenge (`input-limit`); it adds the base URL once the server is elected, and before it
+asks for a credential, each credential's scheme name and the origin it is released to,
+which the client counts too: those of the alternative asked for or, when a challenge
+offers several, the least any of them adds. A preflight sums a member map's constants, the
+`Accept` line and the base URL the same way. Context's own values can still pass a limit
+after the answer that supplies them: a base URL or server variables context names,
+refused then as `input-limit`, and a credential's value, which the client refuses
+(`request-unbuildable`). Those values did not exist before the challenge, so no earlier
+refusal could know them, and the adapter reserves no room for them, which would refuse
+calls the client sends. The challenge a first request's 401 completes with is not held to
+these totals: an answer past them is refused when the next attempt is built.
 
 ## Roles and kinds
 

@@ -2330,10 +2330,15 @@ async fn least_at<F: std::future::Future<Output = bool>>(
 }
 
 #[tokio::test]
-async fn a_preflight_counts_the_base_url_as_a_call_does() {
-    // A preflight adds the elected server's base URL to a member map's constants as a call
-    // does, so it predicts the challenge at the least `limits.document_bytes` at which a
-    // call meets it, and refuses below it, where every call is refused.
+async fn credential_names_and_origins_count_before_the_challenge_and_in_preflight() {
+    // The client counts each credential's scheme name and the origin it is released to
+    // against `limits.document_bytes`, with the call's other values and its base URL. The
+    // scheme names and the destination are known when a credential is asked for, so the
+    // least limit at which a call is challenged is the least at which its answer is sent,
+    // but for the credential's own value: here the one-octet `t` or `k`. With several
+    // alternatives a challenge offers, the least any of them adds counts. A preflight adds
+    // the elected server's base URL to a member map's constants as a call does, and so
+    // predicts the challenge at the same least limit.
     let operation = json!({
         "parameters": [{"name": "X-Note", "in": "header", "schema": {"type": "string"}}],
         "requestBody": {"required": true, "content": {"application/json": {}}},
@@ -2343,10 +2348,18 @@ async fn a_preflight_counts_the_base_url_as_a_call_does() {
         "header": {"X-Note": {"const": "a".repeat(2000)}},
         "body": {"const": "b".repeat(2000)}
     }});
-    for (security, asked) in [
-        (json!([{"Token": []}]), None),
-        (json!([{"Token": []}]), Some(json!({"security": ["Token"]}))),
-        (json!([{"Token": []}, {"Key": []}]), None),
+    for (security, asked, answer) in [
+        (json!([{"Token": []}]), None, json!({"Token": "t"})),
+        (
+            json!([{"Token": []}]),
+            Some(json!({"security": ["Token"]})),
+            json!({"Token": "t"}),
+        ),
+        (
+            json!([{"Token": []}, {"Key": []}]),
+            None,
+            json!({"Key": "k"}),
+        ),
     ] {
         let target = document(
             Ask::Credential,
@@ -2356,6 +2369,8 @@ async fn a_preflight_counts_the_base_url_as_a_call_does() {
             Some(security.clone()),
         );
         let data = sdk::source_data(&target, None);
+        let chosen: Vec<&String> = answer.as_object().unwrap().keys().collect();
+        let answered = json!({"security": chosen, "credentials": {ORIGIN: answer}});
         let pre = |limit: usize, context: Option<Value>| {
             let request = sdk::request(KIND_31, &data, &binding, context.as_ref());
             limited(|l| l.document_bytes = limit).pre_request(&request, None)
@@ -2371,6 +2386,12 @@ async fn a_preflight_counts_the_base_url_as_a_call_does() {
             }
         })
         .await;
+        let sent = least_at(3000, 6000, |limit| {
+            let decided = pre(limit, Some(answered.clone()));
+            async move { matches!(decided, Ok(PreRequest::Ready)) }
+        })
+        .await;
+        assert_eq!(sent, challenged + 1, "{security} {asked:?}");
         let predicted = least_at(3000, 6000, |limit| {
             let request = sdk::request(KIND_31, &data, &binding, asked.as_ref());
             let calling =
