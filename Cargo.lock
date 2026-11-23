@@ -1041,6 +1041,7 @@ dependencies = [
 name = "openbindings-openapi"
 version = "0.2.0-alpha.1"
 dependencies = [
+ "base64",
  "dynamic-openapi-client",
  "dynamic-openapi-client-reqwest",
  "fluent-uri",

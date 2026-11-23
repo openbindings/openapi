@@ -22,6 +22,7 @@ dynamic-openapi-client = { git = "file:///Users/matt/Code/ob-pj/openbindings/ope
 serde_json_compat = { package = "serde_json", version = "1.0.151", features = ["raw_value"] }
 fluent-uri = "0.4.1"
 url = "2.5.8"
+base64 = "0.23.1"
 icu_normalizer = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
 futures-core = "0.3.32"
 

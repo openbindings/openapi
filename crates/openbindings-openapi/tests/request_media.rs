@@ -187,20 +187,16 @@ async fn media_applies_the_most_specific_declared_key() {
                 );
             }
         }
-        // A non-JSON media is the kinds', but this implementation sends JSON only.
-        for (path, media) in [
-            ("/text-and-range", "text/plain"),
-            ("/xml-and-range", "application/xml"),
-            ("/two-json", "text/plain"),
+        // Any media type goes by the content table's row: text is a string's UTF-8 octets,
+        // and another type the octets a canonical Base64 string encodes.
+        for (path, media, input) in [
+            ("/text-and-range", "text/plain", r#"{"body":"x"}"#),
+            ("/xml-and-range", "application/xml", r#"{"body":"eA=="}"#),
+            ("/two-json", "text/plain", r#"{"body":"x"}"#),
         ] {
-            assert_eq!(
-                send(&src, path, "post", Some(media), r#"{"body":"x"}"#)
-                    .await
-                    .unwrap_err()
-                    .code(),
-                "ERR_REFUSED",
-                "{version} {path}"
-            );
+            let wire = send(&src, path, "post", Some(media), input).await.unwrap();
+            assert_eq!(wire.header("content-type"), Some(media), "{version} {path}");
+            assert_eq!(wire.body.as_deref(), Some("x"), "{version} {path}");
         }
     }
 }
@@ -272,31 +268,63 @@ async fn declared_media_parameters_take_part_in_matching() {
 }
 
 #[tokio::test]
-async fn request_bodies_without_json_media_are_implementation_unsupported() {
+async fn text_and_binary_bodies_follow_the_content_table() {
     for (kind, version) in KINDS {
         let src = source(kind, &document(version), None);
         let result = sdk::pulled(&OpenApi::default(), kind, &src.data).await;
-        let omitted = sdk::omissions(&result);
         for path in ["/text-range", "/text"] {
-            let reference = format!("/paths/{}/post", path.replace('/', "~1"));
             assert!(
-                omitted.contains(&(
-                    reference,
-                    "implementation-unsupported".to_owned(),
-                    "openbindings.openapi.request-media-unimplemented".to_owned()
-                )),
+                sdk::binding_for(&result, path, "post").is_some(),
                 "{version} {path}"
             );
-            for media in [None, Some("text/plain")] {
-                assert_eq!(
-                    send(&src, path, "post", media, r#"{"body":"x"}"#)
-                        .await
-                        .unwrap_err()
-                        .code(),
-                    "ERR_REFUSED"
-                );
-            }
+            // Without `media` neither declaration decides a media type.
+            assert_eq!(
+                send(&src, path, "post", None, r#"{"body":"x"}"#)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED"
+            );
+            let wire = send(&src, path, "post", Some("text/plain"), r#"{"body":"x"}"#)
+                .await
+                .unwrap();
+            assert_eq!(wire.body.as_deref(), Some("x"), "{version} {path}");
         }
+        for (media, input) in [
+            // Text is a string; a non-ASCII one needs `charset=utf-8`, and no other
+            // charset than UTF-8 or US-ASCII is sent.
+            ("text/plain", r#"{"body":1}"#),
+            ("text/plain", r#"{"body":"caf\u00e9"}"#),
+            ("text/plain; charset=iso-8859-1", r#"{"body":"x"}"#),
+            // Other media take canonical Base64 only.
+            ("application/xml", r#"{"body":"eA"}"#),
+            ("application/xml", r#"{"body":"eB=="}"#),
+            ("application/xml", r#"{"body":"e A=="}"#),
+        ] {
+            let path = if media.starts_with("text") {
+                "/text-range"
+            } else {
+                "/text"
+            };
+            assert_eq!(
+                send(&src, path, "post", Some(media), input)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED",
+                "{version} {media} {input}"
+            );
+        }
+        let wire = send(
+            &src,
+            "/text-range",
+            "post",
+            Some("text/plain; charset=utf-8"),
+            r#"{"body":"caf\u00e9"}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(wire.body.as_deref(), Some("café"), "{version}");
     }
 }
 
@@ -344,5 +372,83 @@ async fn a_get_or_delete_request_body_has_meaning_only_in_the_31_kind() {
             assert_eq!(wire.body, None);
             assert_eq!(wire.header("content-type"), None);
         }
+    }
+}
+
+#[tokio::test]
+async fn form_bodies_are_fields_in_name_order_encoded_as_a_query() {
+    for (kind, version) in KINDS {
+        let form = |schema: Value, encoding: Value| {
+            json!({"post": {
+                "requestBody": {"content": {"application/x-www-form-urlencoded": {"schema": schema, "encoding": encoding}}},
+                "responses": {"204": {"description": "empty"}}
+            }})
+        };
+        let mut document = document(version);
+        let paths = document["paths"].as_object_mut().unwrap();
+        paths.insert("/form".into(), form(
+            json!({"type": "object", "properties": {
+                "n": {"type": "number"}, "o": {"type": "object"}, "b": {}, "d": {"type": "object"}
+            }}),
+            json!({"d": {"style": "deepObject", "explode": true}}),
+        ));
+        paths.insert(
+            "/reference".into(),
+            form(
+                json!({"type": "object", "properties": {"r": {"$ref": "#/components/schemas/R"}}}),
+                json!({}),
+            ),
+        );
+        paths.insert(
+            "/reserved".into(),
+            form(json!({}), json!({"v": {"allowReserved": true}})),
+        );
+        paths.insert(
+            "/range".into(),
+            form(json!({}), json!({"v": {"contentType": "text/*"}})),
+        );
+        let src = source(kind, &document, None);
+        let body = r#"{"body":{"o":{"z":1,"a":"~*"},"n":1e2,"b":"AAE=","d":{"k":"v"}}}"#;
+        if version.starts_with("3.0") {
+            // OAS 3.0's defaults for a member's media type differ from 3.1's, so a form body
+            // whose schema decides them is refused under the 3.0 kind for now.
+            assert_eq!(
+                send(&src, "/form", "post", None, body)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED"
+            );
+            continue;
+        }
+        // Names in UTF-16 order; a number as its numeral, an object as compact JSON with
+        // sorted members, a schema without `type` as Base64 octets, deepObject brackets
+        // encoded, and `~` and `*` encoded too.
+        let wire = send(&src, "/form", "post", None, body).await.unwrap();
+        assert_eq!(
+            wire.body.as_deref(),
+            Some("b=%00%01&d%5Bk%5D=v&n=100&o=%7B%22a%22%3A%22%7E%2A%22%2C%22z%22%3A1%7D"),
+            "{version}"
+        );
+        // Not implemented here, and refused before sending: a property schema reached
+        // through `$ref`, `allowReserved`, and a `contentType` range, which the kinds exclude.
+        for path in ["/reference", "/reserved", "/range"] {
+            assert_eq!(
+                send(&src, path, "post", None, r#"{"body":{"r":"x","v":"x"}}"#)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED",
+                "{version} {path}"
+            );
+        }
+        // A body that is not an object cannot be form content.
+        assert_eq!(
+            send(&src, "/form", "post", None, r#"{"body":"n=1"}"#)
+                .await
+                .unwrap_err()
+                .code(),
+            "ERR_REFUSED"
+        );
     }
 }

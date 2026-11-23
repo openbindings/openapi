@@ -30,6 +30,13 @@ impl Body<'_> {
             Self::Rest(value) => value.text(),
         }
     }
+    /// The value itself.
+    pub fn view(&self) -> JsonRef<'_> {
+        match self {
+            Self::Value(value) => *value,
+            Self::Rest(value) => value.view(),
+        }
+    }
 }
 
 /// One native request: its parameters in the order it presents them, and its body.

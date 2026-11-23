@@ -2,6 +2,7 @@ use crate::{
     Kind, OpenApi, analysis,
     binding::{BindingData, Unacted},
     challenge,
+    content::Content,
     context::{Destination, Supplied},
     redirect, request, response,
     sealed::Slot,
@@ -127,6 +128,14 @@ pub(crate) fn unmapped() -> InvocationError {
 /// The unsuccessful completion of a final response that cannot become a value.
 pub(crate) fn unreadable() -> InvocationError {
     InvocationError::new(crate::CODE_RESPONSE, None).expect("a nonempty code")
+}
+
+/// The content a request is sent with.
+enum Sent {
+    /// JSON text, sent with its numbers exact.
+    Json(Value),
+    /// The octets the content table gives.
+    Octets(Vec<u8>),
 }
 
 /// What the final response is read against, once the request is prepared.
@@ -562,14 +571,28 @@ fn prepare_request<T>(
     {
         return Err(refused());
     }
+    // The body becomes content under the media type chosen, by the content table's first
+    // row that matches.
     let body = native
         .body
         .as_ref()
         .map(|body| {
             let media = profile.body.as_ref().ok_or_else(refused)?;
-            let sent = media.elect(data.media).ok_or_else(refused)?;
-            let body = Value::parse(body.text(), options.limits.clone()).map_err(|_| refused())?;
-            Ok::<_, InvocationError>((sent, body))
+            let (sent, form) = media.elect(data.media).ok_or_else(refused)?;
+            let content = crate::content::content(
+                sent,
+                body.view(),
+                form,
+                options.limits.number_conversion_chars,
+            )
+            .ok_or_else(refused)?;
+            let content = match content {
+                Content::Json => Sent::Json(
+                    Value::parse(body.text(), options.limits.clone()).map_err(|_| refused())?,
+                ),
+                Content::Octets(octets) => Sent::Octets(octets),
+            };
+            Ok::<_, InvocationError>((sent, content))
         })
         .transpose()?;
     // The context is admitted whole and checked before any member is used.
@@ -588,8 +611,10 @@ fn prepare_request<T>(
         None => elect(&p, profile, &supplied, options)?,
     };
     input = input.base_url(&base);
-    if let Some((media, body)) = body {
-        input = input.media(media).json_exact(&body);
+    match body {
+        Some((media, Sent::Json(body))) => input = input.media(media).json_exact(&body),
+        Some((media, Sent::Octets(octets))) => input = input.media(media).raw_body(octets),
+        None => {}
     }
     if let Some(accept) = &profile.accept {
         input = input.header(Header::new("Accept", accept));

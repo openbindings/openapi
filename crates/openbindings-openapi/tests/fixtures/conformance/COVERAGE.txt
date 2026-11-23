@@ -12,15 +12,7 @@ Q044 profile adaptation-unimplemented
 Q045 profile adaptation-unimplemented
 Q052 profile document-admission
 Q056 profile unqualified-method
-Q058 profile request-media-unimplemented
-Q059 profile request-media-unimplemented
-Q060 profile request-media-unimplemented
-Q064 profile request-media-unimplemented
-Q069 profile call -- this implementation sends JSON bodies only
-Q072 profile request-media-unimplemented
-Q073 profile request-media-unimplemented
 Q074 profile request-media-unimplemented
-Q076 profile request-media-unimplemented
 Q079 profile parameter-representation-unimplemented
 Q097 profile document-retrieval-unimplemented
 Q098 profile document-retrieval-unimplemented
@@ -29,20 +21,11 @@ Q100 profile target-absent
 Q111 profile call -- a query API key is elected: needs client change, since the client's redirect step re-adds it on a same-origin redirect and removes its pairs from Location
 Q120 profile security-unimplemented
 Q127 profile document-retrieval-unimplemented
-Q128 profile request-media-unimplemented
-Q129 profile request-media-unimplemented
-Q130 profile request-media-unimplemented
-Q131 profile request-media-unimplemented
 Q132 profile unqualified-method
-Q133 profile request-media-unimplemented
-Q134 profile request-media-unimplemented
 Q135 profile parameter-location-unimplemented
 Q136 profile call -- a query API key is elected: needs client change, since the client's redirect step re-adds it on a same-origin redirect and removes its pairs from Location
 Q137 profile call -- a query API key is elected: needs client change, since the client's redirect step re-adds it on a same-origin redirect and removes its pairs from Location
-Q145 profile request-media-unimplemented
-Q154 profile request-media-unimplemented
 Q157 profile parameter-representation-unimplemented
-Q158 profile request-encoding-unimplemented
 Q165 profile parameter-representation-unimplemented
 Q166 profile operation-description-unavailable
 Q168 profile adaptation-unimplemented
@@ -51,16 +34,13 @@ Q170 profile document-retrieval-unimplemented
 Q172 profile parameter-representation-unimplemented
 Q174 profile parameter-representation-unimplemented
 Q177 profile operation-description-unavailable
-Q178 profile request-media-unimplemented
 Q179 profile request-media-unimplemented
-Q180 profile request-media-unimplemented
-Q181 profile request-media-unimplemented
+Q181 profile call -- a form property schema reached through $ref is not read by this implementation
 Q182 profile parameter-location-unimplemented
 Q183 profile unqualified-method
 Q186 profile adaptation-unimplemented
 Q189 profile document-retrieval-unimplemented
 Q190 profile parameter-representation-unimplemented
-Q191 profile request-media-unimplemented
 Q194 profile request-media-unimplemented
 Q209 profile call -- a query API key is elected: needs client change, since the client's redirect step re-adds it on a same-origin redirect and removes its pairs from Location
 Q215 profile parameter-location-unimplemented
@@ -69,18 +49,14 @@ Q220 profile request-media-unimplemented
 Q221 profile target-absent
 Q230 profile call -- a query API key is elected: needs client change, since the client's redirect step re-adds it on a same-origin redirect and removes its pairs from Location
 Q231 profile parameter-location-unimplemented
-Q232 profile request-media-unimplemented
 Q242 profile request-media-unimplemented
 Q243 profile parameter-location-unimplemented
 Q248 profile literal-unicode-path-unimplemented
 Q254 profile document-retrieval-unimplemented
-Q257 profile request-encoding-unimplemented
-Q262 profile request-media-unimplemented
 Q263 profile request-media-unimplemented
 Q266 profile call -- a query API key is elected: needs client change, since the client's redirect step re-adds it on a same-origin redirect and removes its pairs from Location
 Q270 profile security-unimplemented
 Q271 profile call -- a query API key is elected: needs client change, since the client's redirect step re-adds it on a same-origin redirect and removes its pairs from Location
-Q273 profile request-media-unimplemented
 Q275 profile adaptation-unimplemented
 Q284 profile callbacks-unimplemented
 S024 profile unqualified-method
