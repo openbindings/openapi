@@ -3,18 +3,18 @@
 `README.md`, `format.json`, `requests.json` and `responses.json` are unchanged copies of
 the conformance corpus beside the OpenAPI 3.1 kind candidate,
 `binding-specs/openapi-3.1/conformance/` in the OpenBindings specification repository, at
-commit `b5467ff034070b77c91ad5ae5270da87b2dc476f` (branch `feat/openapi-kind`, 2026-11-23:
+commit `4ddf8ba80ed7519654ad6cdc608fa7de4ca1a03a` (branch `feat/openapi-kind`, 2026-11-23:
 the candidate's third revision, whose rule numbers differ from those of `2e1e696`, with
-rulings R3-1, R3-2 and R3-4 to R3-10 applied; R3-7 added Q288 to Q292, and R3-10 added Q293
-and Q294). The
+rulings R3-1, R3-2 and R3-4 to R3-11 applied; R3-7 added Q288 to Q292, R3-10 added Q293 and
+Q294, and R3-11 added Q295). The
 corpus is informative: where it and the defining document differ, the document governs. Its README's links are relative to its own folder in the specification
 repository.
 
 | File | SHA-256 |
 | --- | --- |
-| `README.md` | `345f1d170148ec72c8903d4e96fb6a873ba496c65cff6f6cd60dfeb6d5affb76` |
-| `format.json` | `6e1da9717736a55dfeaf59c65a031f4deedfb2f2269061c42b677db86ecb6281` |
-| `requests.json` | `12a79652a3e6e5f498a2d2c41076c9d5ab8e028ffa6f6e3b056ff71e95cee4e1` |
+| `README.md` | `9fb90cb68f8cfe13c414e61c115a5b317fb098213c027d984e549ef835f2411a` |
+| `format.json` | `cbff4eb42aaaaf07ab94862a639e55349d8605736f904569f8d2bf25d46b64c1` |
+| `requests.json` | `b9405d77d857149ea07d5afa1cf41d0c831af6e2c6efe6969d6ae917e7520adf` |
 | `responses.json` | `61d5855494b2b399884b85abcdff1c0da93243ce0dd92b9b4e18b6140d20e064` |
 
 `COVERAGE.txt` is this repository's own: the vectors this adapter does not pass, with the

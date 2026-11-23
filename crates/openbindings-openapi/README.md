@@ -160,7 +160,7 @@ native hosts retain `Send` when their futures and captured state are `Send`.
 
 This section states what the two kinds mean as this implementation applies them. Their
 meaning is the third revision of the candidate `openbindings.openapi-3.1@1` text, at
-specification commit `b5467ff`, which carries rulings R3-1, R3-2 and R3-4 to R3-10. Where the
+specification commit `4ddf8ba`, which carries rulings R3-1, R3-2 and R3-4 to R3-11. Where the
 kinds allow something this implementation does not handle yet, it refuses before any
 request, and each part below says what it refuses for now; the kinds allow any refusal
 before the first request. Some rules need client changes to apply in full; see
