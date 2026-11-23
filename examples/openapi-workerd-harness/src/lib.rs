@@ -25,6 +25,8 @@ use serde_json::{Value, json};
 use std::{cell::RefCell, future::Future, pin::Pin, rc::Rc, sync::Arc};
 use wasm_bindgen::prelude::*;
 
+mod coldstart;
+
 /// A fixed response, delivered without any network through the client's strict
 /// admission and a programmable declaration, which declares that nothing is resent.
 struct Scripted {

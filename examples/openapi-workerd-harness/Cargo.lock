@@ -563,6 +563,7 @@ dependencies = [
  "openbindings",
  "openbindings-invocation",
  "openbindings-json-schema-evaluator",
+ "openbindings-kind-description",
  "openbindings-openapi",
  "openbindings-source-pull",
  "serde_json",
