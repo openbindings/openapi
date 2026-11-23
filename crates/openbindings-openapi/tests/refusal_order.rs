@@ -1665,3 +1665,87 @@ async fn a_media_type_with_a_star_inside_a_token_is_an_implementation_limit() {
         assert_eq!(written, [&json!("text/plain")], "{ask:?}");
     }
 }
+
+/// A provider whose client limits are `limits` applied to the defaults.
+fn limited(limits: impl Fn(&mut openbindings_openapi::Limits)) -> OpenApi {
+    let mut options = openbindings_openapi::Options::default();
+    limits(&mut options.limits);
+    OpenApi::new(options).unwrap()
+}
+
+#[tokio::test]
+async fn a_body_past_the_clients_body_limit_is_refused_first() {
+    // The client holds a request body to `limits.body_bytes`: JSON text, text octets and
+    // the octets a Base64 string encodes. A body one octet past it is refused before any
+    // challenge, and one at it meets the challenge, or with nothing to ask for is sent.
+    const LIMIT: usize = 64;
+    use base64::Engine as _;
+    let base64 = |n: usize| base64::engine::general_purpose::STANDARD.encode("A".repeat(n));
+    for (key, at, past) in [
+        (
+            "application/octet-stream",
+            json!(base64(LIMIT)),
+            json!(base64(LIMIT + 1)),
+        ),
+        (
+            "text/plain",
+            json!("a".repeat(LIMIT)),
+            json!("a".repeat(LIMIT + 1)),
+        ),
+        // A JSON string's text is its characters and two quotes.
+        (
+            "application/json",
+            json!("a".repeat(LIMIT - 2)),
+            json!("a".repeat(LIMIT - 1)),
+        ),
+    ] {
+        let operation = json!({
+            "requestBody": {"required": true, "content": {key: {}}},
+            "responses": {"204": {"description": "empty"}}
+        });
+        let input = |body: &Value| JsonValue::parse(json!({"body": body}).to_string()).unwrap();
+        let provider = limited(|l| l.body_bytes = LIMIT);
+        for ask in ASKS {
+            let target = document(ask, "/upload", "post", operation.clone(), None);
+            let data = sdk::source_data(&target, None);
+            let binding = json!({"path": "/upload", "method": "post"});
+            let request = sdk::request(KIND_31, &data, &binding, None);
+            let decided = provider.pre_request(&request, Some(&input(&past)));
+            assert!(
+                matches!(decided, Ok(PreRequest::Refused("body-unsendable"))),
+                "{ask:?} {key}: {decided:?}"
+            );
+            let decided = provider.pre_request(&request, Some(&input(&at)));
+            assert!(
+                matches!(decided, Ok(PreRequest::Challenge(_))),
+                "{ask:?} {key}: {decided:?}"
+            );
+        }
+        // With one server and no security, the body at the limit is sent whole.
+        let mut open = document(Ask::Credential, "/upload", "post", operation, None);
+        open.as_object_mut().unwrap().remove("security");
+        let data = sdk::source_data(&open, None);
+        let request = || {
+            sdk::request(
+                KIND_31,
+                &data,
+                &json!({"path": "/upload", "method": "post"}),
+                None,
+            )
+        };
+        let seen = Seen::default();
+        let calling = limited(|l| l.body_bytes = LIMIT).with_transport(host(seen.clone()));
+        let value = json!({"body": at}).to_string();
+        let (_, terminal) = sdk::drive(&calling, request(), &[value.as_str()]).await;
+        assert!(terminal.is_ok(), "{key}: {terminal:?}");
+        assert_eq!(
+            seen.borrow()[0].body.as_ref().map(String::len),
+            Some(LIMIT),
+            "{key}"
+        );
+        let value = json!({"body": past}).to_string();
+        let (_, terminal) = sdk::drive(&calling, request(), &[value.as_str()]).await;
+        assert_eq!(terminal.unwrap_err().code(), "ERR_REFUSED", "{key}");
+        assert_eq!(seen.borrow().len(), 1, "{key}");
+    }
+}

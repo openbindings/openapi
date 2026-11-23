@@ -1213,7 +1213,7 @@ fn member_octets(
             };
             (text.len() <= remaining).then(|| text.into_owned().into_bytes())
         }
-        Kind::Octets => crate::content::binary(value),
+        Kind::Octets => crate::content::binary(value, remaining),
         Kind::ByValue => None,
     }
 }

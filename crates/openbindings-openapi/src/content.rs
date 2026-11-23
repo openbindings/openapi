@@ -11,7 +11,8 @@
 //!
 //! A body of a JSON type the row does not admit cannot be sent. Text in a `charset` other
 //! than `utf-8` or `us-ascii` cannot be sent, nor a non-ASCII string unless the media type
-//! carries `charset=utf-8`.
+//! carries `charset=utf-8`. The client holds every request body to its `body_bytes`, so
+//! content past it is refused here, before any challenge, and never built.
 use crate::media::{Form, Media};
 use base64::Engine as _;
 use dynamic_openapi_client::Limits;
@@ -57,7 +58,8 @@ fn row(media: &Media) -> Row {
 /// The content of `body` under the media type `sent`, the `Content-Type` chosen, or `None`
 /// when it cannot be sent here. `form` is the chosen Media Type Object's `schema` and
 /// `encoding`, which a form body reads within the client's request `limits`. JSON content is
-/// the body's own text, which the caller sends with its numbers exact.
+/// the body's own text, which the caller sends with its numbers exact, and which is held to
+/// `limits.body_bytes` as every other content is.
 pub(crate) fn content(
     sent: &str,
     body: JsonRef<'_>,
@@ -65,10 +67,11 @@ pub(crate) fn content(
     limits: &Limits,
 ) -> Option<Content> {
     let media = Media::parse(sent)?;
+    let limit = limits.body_bytes;
     match row(&media) {
-        Row::Json => Some(Content::Json),
-        Row::Text => text(&media, body).map(Content::Octets),
-        Row::Binary => binary(body).map(Content::Octets),
+        Row::Json => (body.text().len() <= limit).then_some(Content::Json),
+        Row::Text => text(&media, body, limit).map(Content::Octets),
+        Row::Binary => binary(body, limit).map(Content::Octets),
         Row::Form => crate::form::urlencoded(body, form, limits)
             .map(|text| Content::Octets(text.into_bytes())),
         // The client frames multipart content only in UTF-8.
@@ -78,9 +81,9 @@ pub(crate) fn content(
     }
 }
 
-/// A string's UTF-8 octets under a text media type.
-pub(crate) fn text(media: &Media, body: JsonRef<'_>) -> Option<Vec<u8>> {
-    let text = body.as_str()?;
+/// A string's UTF-8 octets under a text media type, at most `limit` of them.
+pub(crate) fn text(media: &Media, body: JsonRef<'_>, limit: usize) -> Option<Vec<u8>> {
+    let text = body.as_str().filter(|text| text.len() <= limit)?;
     match media.parameter("charset") {
         Some("utf-8") => {}
         Some("us-ascii") | None if text.is_ascii() => {}
@@ -89,13 +92,20 @@ pub(crate) fn text(media: &Media, body: JsonRef<'_>) -> Option<Vec<u8>> {
     Some(text.as_bytes().to_vec())
 }
 
-/// The octets a canonical Base64 string encodes: RFC 4648 section 4's alphabet, padded,
-/// with canonical pad bits and no whitespace.
-pub(crate) fn binary(body: JsonRef<'_>) -> Option<Vec<u8>> {
+/// The octets a canonical Base64 string encodes, at most `limit` of them: RFC 4648 section
+/// 4's alphabet, padded, with canonical pad bits and no whitespace. A string encoding more
+/// is refused before it is decoded: its four-character groups each encode three octets,
+/// less at most two of padding.
+pub(crate) fn binary(body: JsonRef<'_>, limit: usize) -> Option<Vec<u8>> {
     if body.kind() != JsonKind::String {
         return None;
     }
-    base64::engine::general_purpose::STANDARD
-        .decode(body.as_str()?)
-        .ok()
+    let text = body.as_str()?;
+    if (text.len() / 4).saturating_mul(3).saturating_sub(2) > limit {
+        return None;
+    }
+    let octets = base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .ok()?;
+    (octets.len() <= limit).then_some(octets)
 }
