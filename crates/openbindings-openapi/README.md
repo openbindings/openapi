@@ -840,8 +840,10 @@ prefix, and give no meaning to any other member, the earlier `configuration` inc
 A context the kinds cannot read refuses before anything it supplies is used: a `server`
 with another member or a non-string variable, a `security` that is not an array of
 distinct strings, `credentials` whose keys are not canonical origins or whose values are
-not objects, or a string among them, a credential's included, that does not decode, such
-as one holding an unpaired surrogate escape; such a string never counts as absent. A missing destination is challenged first, because the destination's origin
+not objects, or a string anywhere among them that does not decode, such as one holding an
+unpaired surrogate escape: a credential, a scheme name or any member name or string under
+any origin, not only the destination's or a scheme the target names (OA31-127). Such a
+string never counts as absent. A missing destination is challenged first, because the destination's origin
 keys the credentials, then security selection and credentials. No host is entered before a
 challenge or refusal, and a request that can be refused without context is refused
 before any challenge. Context applies to the one attempt it is passed with: supply

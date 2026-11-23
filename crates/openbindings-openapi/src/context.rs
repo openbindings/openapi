@@ -28,7 +28,9 @@ impl<'c> Supplied<'c> {
     /// Read a context admitted whole within `context_bytes`. Every member the kinds read is
     /// checked here: a `server` of `url` and string `variables`, or `baseUrl` alone, a
     /// `security` array of distinct names, and `credentials` objects under canonical
-    /// origins, every string decoding.
+    /// origins. Every string in them decodes, member names included, under every origin and
+    /// scheme name: one holding an unpaired surrogate refuses (OA31-127), so it is never read
+    /// as absent and an anonymous alternative never runs in its place.
     pub fn read(context: Option<&'c JsonValue>, context_bytes: usize) -> Result<Self, Stop> {
         let Some(context) = context else {
             return Ok(Self {
@@ -68,7 +70,7 @@ impl<'c> Supplied<'c> {
                 if !is_canonical_origin(origin) {
                     return Err(refuse("credentials-origin-invalid"));
                 }
-                if entry.value.kind() != JsonKind::Object {
+                if entry.value.kind() != JsonKind::Object || !decodes(entry.value) {
                     return Err(refused());
                 }
             }
@@ -84,6 +86,29 @@ impl<'c> Supplied<'c> {
     pub fn credentials_for(&self, origin: &str) -> Option<JsonRef<'c>> {
         self.credentials.and_then(|c| c.get(origin))
     }
+}
+
+/// Whether every string `value` holds decodes, member names included, at any depth: one
+/// holding an unpaired surrogate does not. The value was admitted within `context_bytes`, so
+/// the walk is bounded by it; it keeps its own stack, so depth costs no recursion.
+fn decodes(value: JsonRef<'_>) -> bool {
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value.kind() {
+            JsonKind::String if value.as_str().is_none() => return false,
+            JsonKind::Array => pending.extend(value.elements().into_iter().flatten()),
+            JsonKind::Object => {
+                for member in value.members().into_iter().flatten() {
+                    if member.name.as_str().is_none() {
+                        return false;
+                    }
+                    pending.push(member.value);
+                }
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 /// A `server` the kinds define: `url`, `variables` or both, or `baseUrl` alone;

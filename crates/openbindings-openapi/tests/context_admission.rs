@@ -326,6 +326,32 @@ async fn a_string_holding_an_unpaired_surrogate_refuses_rather_than_counting_as_
                 "/either",
                 r#"{"security":[],"credentials":{"https://only.example.test":{"Token":"a\uDBFF"}}}"#,
             ),
+            // Every string the kinds read refuses, keys included, under every origin and
+            // scheme name, not only the destination's and the effective security's.
+            (
+                "/either",
+                r#"{"credentials":{"https://only.example.test":{"Tok\uD800en":"secret"}}}"#,
+            ),
+            (
+                "/either",
+                r#"{"credentials":{"https://other.example.test":{"K":"\uD800"}}}"#,
+            ),
+            (
+                "/one",
+                r#"{"credentials":{"https://other.example.test":{"\uDC00":"x"}}}"#,
+            ),
+            (
+                "/one",
+                r#"{"credentials":{"https://only.example.test":{"Basic":{"username":"u","password":"\uD800"}}}}"#,
+            ),
+            (
+                "/one",
+                r#"{"credentials":{"https://only.example.test":{"Other":{"\uD800":"x"}}}}"#,
+            ),
+            (
+                "/one",
+                r#"{"credentials":{"https://only.example.test":{"Other":["a","\uDFFF"]}}}"#,
+            ),
         ] {
             let outcome = send(Options::default(), &src, path, "get", "{}", Some(context)).await;
             assert_eq!(
@@ -342,6 +368,12 @@ async fn a_string_holding_an_unpaired_surrogate_refuses_rather_than_counting_as_
                 r#"{"server":{"variables":{"region":"eu"}}}"#.to_owned(),
             ),
             ("/either", r#"{"security":[]}"#.to_owned()),
+            // Credentials the call does not use, in decodable strings, are no defect.
+            (
+                "/either",
+                r#"{"credentials":{"https://other.example.test":{"K":"x","B":{"username":"u","password":"p"},"N":[1,{"a":"b"}]}}}"#
+                    .to_owned(),
+            ),
         ] {
             let sent = send(Options::default(), &src, path, "get", "{}", Some(&context))
                 .await
