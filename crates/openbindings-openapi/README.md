@@ -40,7 +40,7 @@ own, so strict replay admission refuses every request there; a Worker host uses
 `ReplayPolicy::AllowHostManaged`, and then a 401 to a method that is not safe completes
 with `openbindings.openapi.status`, while GET, HEAD and OPTIONS still ask for credentials.
 The [workerd harness](../../examples/openapi-workerd-harness/) ran its 148 checks on
-workerd at adapter revision `cfb65ef` with the client at `90b9724`; it is qualification
+workerd at adapter revision `cdb95d9` with the client at `90b9724`; it is qualification
 code CI does not run.
 
 **Destinations.** The adapter never fetches. Every request, each followed redirect
