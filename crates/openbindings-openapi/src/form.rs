@@ -30,7 +30,8 @@
 //! client frames the parts and chooses a boundary that occurs in none of them. Under OAS's
 //! default the client chooses a part's media type itself, so it is given the part's value,
 //! and a part whose media type it would choose otherwise than the kinds cannot be sent
-//! here (see [`client_media`]). Each pair a
+//! here (see [`client_media`]). Nor can a media-branch member whose body schema, or whose
+//! own part schema, the client cannot read ([`composed`]). Each pair a
 //! style-branch member emits is a part carrying its name and the value's octets, with no
 //! `Content-Type` and no percent-encoding: the adapter checks and charges the pairs, and the
 //! client serializes the member's value into them. A part name that is not ASCII, or holds
@@ -41,8 +42,9 @@
 //!
 //! A `contentType` that is not a media type, or holds CR or LF, makes the request body
 //! unusable. Not implemented here, and refused before sending: a property, `items` or Media
-//! Type schema reached through `$ref`, a schema of another dialect, and an Encoding header
-//! of `multipart/form-data` reached through `$ref`, which may be required.
+//! Type schema reached through a reference ([`referenced`]), a schema of another dialect,
+//! and an Encoding header of `multipart/form-data` reached through `$ref`, which may be
+//! required.
 //!
 //! Under the 3.0 kind the same rules apply with OAS 3.0.4's differences (OA30-014 to
 //! OA30-020): in `multipart/form-data` an Encoding Object's `style`, `explode` and
@@ -539,14 +541,15 @@ fn plan<'a>(
 
 /// The rules a form body is written under, its schema and the schema's `properties`, or
 /// `None` when no body can be sent under it: a Media Type schema this implementation does
-/// not read, or reaches through `$ref`, or an Encoding Object that makes the body unusable.
+/// not read, or reaches through a reference ([`referenced`]), or an Encoding Object that
+/// makes the body unusable.
 fn readable(form: Form<'_>, multipart: bool) -> Option<(Rules, Option<&Value>, Option<Value>)> {
     let rules = Rules {
         multipart,
         openapi30: form.openapi30,
     };
     if form.unreadable
-        || form.schema.is_some_and(|s| s.get("$ref").is_some())
+        || form.schema.is_some_and(|s| referenced(s, form.openapi30))
         || !encodings_usable(form.encoding, rules)?
     {
         return None;
@@ -561,9 +564,11 @@ fn readable(form: Form<'_>, multipart: bool) -> Option<(Rules, Option<&Value>, O
 /// The schema the client selects for a media-branch member of a `multipart/form-data` body
 /// (`property`, its entry in `properties`), from which it chooses the member's default media
 /// type: that entry, or else an `additionalProperties` schema; `Some(None)` when it selects
-/// none, and `None` when it refuses the member: under the 3.1 kind a body schema with
-/// `patternProperties` or `unevaluatedProperties`, whose members it does not resolve, and an
-/// `additionalProperties` that is neither a schema nor a boolean.
+/// none, and `None` when it refuses the member: a body schema it cannot read ([`composed`]),
+/// which it reads for every media-branch member, under the 3.1 kind one with
+/// `patternProperties` or `unevaluatedProperties`, whose members it does not resolve, an
+/// `additionalProperties` that is neither a schema nor a boolean, and a selected schema it
+/// cannot read.
 fn selected(
     schema: Option<&Value>,
     property: Option<&Value>,
@@ -572,6 +577,9 @@ fn selected(
     let Some(schema) = schema else {
         return Some(None);
     };
+    if composed(schema) {
+        return None;
+    }
     if !rules.openapi30
         && (schema
             .get("patternProperties")
@@ -581,25 +589,44 @@ fn selected(
         return None;
     }
     if let Some(property) = property {
-        return Some(Some(property.clone()));
+        return (!composed(property)).then(|| Some(property.clone()));
     }
     match schema.get("additionalProperties") {
-        Some(additional) if additional.kind() == ValueKind::Object => Some(Some(additional)),
+        Some(additional) if additional.kind() == ValueKind::Object => {
+            (!composed(&additional)).then_some(Some(additional))
+        }
         Some(additional) if additional.kind() != ValueKind::Boolean => None,
         _ => Some(None),
     }
 }
 
+/// Whether the client refuses every fact of a schema it reads for a `multipart/form-data`
+/// part, the body schema's included: a `false` schema, and one holding `allOf`, `anyOf`,
+/// `oneOf`, `not`, `if`, `then` or `else`, whose facts it does not compose. It refuses such a
+/// part after any challenge, so the adapter refuses it before one.
+fn composed(schema: &Value) -> bool {
+    schema.as_bool() == Some(false)
+        || ["allOf", "anyOf", "oneOf", "not", "if", "then", "else"]
+            .into_iter()
+            .any(|keyword| schema.get(keyword).is_some())
+}
+
+/// Whether a form's schema is reached through a reference, which this implementation does not
+/// read: `$ref`, and under the 3.1 kind `$dynamicRef`, which the client follows too.
+fn referenced(schema: &Value, openapi30: bool) -> bool {
+    schema.get("$ref").is_some() || (!openapi30 && schema.get("$dynamicRef").is_some())
+}
+
 /// How one member is written, from its property schema and Encoding Object, `array` when
 /// its value is an array, or `None` when it cannot be sent here whatever its value: a
-/// property or `items` schema reached through `$ref`, which this implementation does not
-/// read, in multipart in either branch; a `contentType` that is a list, a range or a form;
+/// property or `items` schema reached through a reference ([`referenced`]), which this
+/// implementation does not read, in multipart in either branch; a `contentType` that is a list, a range or a form;
 /// in multipart a part whose schema declares a content coding ([`coded`]), in either branch
 /// (ruling R3-11); and in multipart a media-branch member the
 /// client refuses whatever its value: one for which `selected`, the schema the client
-/// selects ([`selected`]), is `None`, one whose schema for each part ([`client_schema`])
-/// declares a content coding, and one under OAS's default whose part schema it does not
-/// read.
+/// selects ([`selected`]), is `None`, one whose schema for each part ([`client_schema`]) it
+/// cannot read or declares a content coding, and one under OAS's default whose part schema's
+/// `type` it does not read.
 fn member(
     property: Option<&Value>,
     encoding: Option<Value>,
@@ -621,16 +648,16 @@ fn member(
     // R3-10), in either branch (ruling R3-11).
     let coded_part =
         multipart && (coded(property, openapi30) || coded(array_items.as_ref(), openapi30));
+    let unread = |schema: Option<&Value>| schema.is_some_and(|s| referenced(s, openapi30));
     if rules.styled(encoding.as_ref()) {
-        // A style-branch part's schema is read for its coding alone, so one reached through
-        // `$ref`, which this implementation does not read, cannot be sent in multipart.
-        let referenced = |schema: Option<&Value>| schema.is_some_and(|s| s.get("$ref").is_some());
-        if coded_part || (multipart && (referenced(property) || referenced(array_items.as_ref()))) {
+        // A style-branch part's schema is read for its coding alone, so one reached through a
+        // reference, which this implementation does not read, cannot be sent in multipart.
+        if coded_part || (multipart && (unread(property) || unread(array_items.as_ref()))) {
             return None;
         }
         return Some(Plan::Styled(encoding?));
     }
-    if property.is_some_and(|p| p.get("$ref").is_some()) {
+    if unread(property) {
         return None;
     }
     // The client selects a schema for every media-branch part, whatever its media type.
@@ -644,7 +671,7 @@ fn member(
     let items;
     let governing = if array && rules.property_type(property) == Some("array") {
         items = property.and_then(|p| p.get("items"));
-        if items.as_ref().is_some_and(|i| i.get("$ref").is_some()) {
+        if unread(items.as_ref()) {
             return None;
         }
         items.as_ref()
@@ -701,8 +728,8 @@ fn member(
 /// each a part, its `items`, whatever its `type`. `Some(None)` when there is none, and the
 /// client goes by the value. `None` when the client refuses the parts: under the 3.1 kind
 /// an array member with `prefixItems`, whose items it does not type alike, an `items` that
-/// is not a schema, and a schema it reaches through `$ref`, which this implementation does
-/// not read.
+/// is not a schema or that it cannot read ([`composed`]), and a schema it reaches through a
+/// reference, which this implementation does not read.
 fn client_schema(selected: Option<&Value>, array: bool, openapi30: bool) -> Option<Option<Value>> {
     let Some(selected) = selected else {
         return Some(None);
@@ -720,7 +747,7 @@ fn client_schema(selected: Option<&Value>, array: bool, openapi30: bool) -> Opti
     } else {
         selected.clone()
     };
-    if schema.get("$ref").is_some() {
+    if referenced(&schema, openapi30) || composed(&schema) {
         return None;
     }
     Some(Some(schema))

@@ -617,8 +617,8 @@ charset other than UTF-8 or US-ASCII cannot be sent. The client's own form write
 `contentEncoding` member and a Base64 octet member, which the kinds send, and leaves a
 line break as written, so the adapter writes these octets itself, within the client's
 limits as it goes ([limits](#embedding)). Refused for now: a property or `items` schema
-reached through `$ref`, a schema of another dialect, and a `contentType` list or range,
-which the kinds exclude.
+reached through `$ref`, or in the 3.1 kind `$dynamicRef`, a schema of another dialect, and
+a `contentType` list or range, which the kinds exclude.
 
 A multipart body has the same members, each a part in the same order: a media-branch
 member's part carries `Content-Disposition: form-data; name="<name>"`, with
@@ -655,8 +655,11 @@ part's value, its text as a JSON string or its compact JSON, so that it chooses 
 adapter's; where it would choose another, the part is refused before any challenge (see
 [what waits on the client](#what-waits-on-the-client)). Refused for now: an Encoding
 header reached through `$ref`, which may be required, the same schema forms as
-form-urlencoded, and a style-branch member's property or `items` schema reached through
-`$ref`, whose `contentEncoding` is not read here.
+form-urlencoded, and a style-branch member's property or `items` schema reached through a
+reference, whose `contentEncoding` is not read here. The client reads a schema of the body
+for every media-branch member, and of the part, and reads no fact of one holding `allOf`,
+`anyOf`, `oneOf`, `not`, `if`, `then` or `else`, or of a `false` schema; such a member is
+refused before any challenge (see [what waits on the client](#what-waits-on-the-client)).
 
 In the 3.0 kind a request body on GET, HEAD, DELETE, OPTIONS or TRACE has no meaning
 (OA30-013): it is never sent, a supplied `body` refuses, and the proposed input schema has
@@ -1123,10 +1126,14 @@ the adapter cannot refuse it without refusing a redirect the kinds follow.
   `patternProperties` or `unevaluatedProperties`. The adapter reads the same schemas'
   own `type` and refuses a part whose media type the client would choose otherwise,
   before any challenge, and a pull does not offer a multipart body it refuses whatever
-  the value. A `type` the client derives through `allOf` or another applicator is not
-  read here; the adapter elects each part's media type, so such a part is refused by the
-  client after any challenge, never sent otherwise. The client would need to take the
-  part media type the adapter elects whenever no `contentType` is declared. It also takes
+  the value. The client would need to take the part media type the adapter elects
+  whenever no `contentType` is declared. It also reads a fact of the body schema for
+  every media-branch member, and of each part's schema whatever its media type, and
+  reads none of a schema holding `allOf`, `anyOf`, `oneOf`, `not`, `if`, `then` or `else`
+  or of a `false` schema, so it refuses such a member, which the kinds send; and it
+  follows a 3.1 `$dynamicRef`, which the adapter does not read. The adapter refuses each
+  of these before any challenge, and a pull does not offer a required body holding one
+  and offers an optional one without its body. It also takes
   a part, and frames a body, only in UTF-8, so a part whose media type names
   `charset=us-ascii`, which the kinds send when its text is ASCII, and a body whose
   `multipart/form-data` media type names any charset but UTF-8, refuse here before any
@@ -1238,9 +1245,10 @@ its members, such as one whose schema is reached through `$ref`. A `multipart/fo
 body is offered only when every member its schema declares can be sent as a part: one in
 a part it cannot carry (one whose schema or `items` declares `contentEncoding` in 3.1,
 in either branch, or `format: byte` in 3.0, a name outside printable ASCII, a style combination OAS does not define) or one the client
-refuses whatever its value ([what waits on the client](#what-waits-on-the-client)) keeps
-it from being offered. A schema that declares no `properties` is offered when the client
-reads a schema for its members. Another `multipart` type, which the kinds exclude, is never written. A
+refuses whatever its value ([what waits on the client](#what-waits-on-the-client)), such
+as one whose schema or `items` holds an applicator or is `false`, or a media-branch member
+of a body schema that does, keeps it from being offered. A schema that declares no
+`properties` is offered when the client reads a schema for its members. Another `multipart` type, which the kinds exclude, is never written. A
 target whose required request body nothing can choose media for is omitted as
 `request-media-unchosen`, or `request-media-unusable` when a declared key makes the body
 unusable, though a binding naming a media type is still called; an optional one is left

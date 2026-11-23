@@ -847,6 +847,163 @@ async fn a_style_branch_multipart_part_whose_schema_declares_a_content_coding_is
     }
 }
 
+/// Whether a pull offers the one target of `document` without its request body, and
+/// discloses that the body could not be sent.
+async fn offered_without_body(document: &Value) -> bool {
+    let data = sdk::source_data(document, None);
+    let result = sdk::pulled(&OpenApi::default(), kind_of(document), &data).await;
+    let json = sdk::result_json(&result);
+    let Some((_, operation)) = json["additions"]["operations"]
+        .as_object()
+        .and_then(|o| o.iter().next())
+    else {
+        return false;
+    };
+    let lossy = sdk::added(&result)[0]["lossy"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|l| l["reasonCode"] == "openbindings.openapi.request-body-not-sendable");
+    sdk::omissions(&result).is_empty()
+        && operation["input"]["properties"].get("body").is_none()
+        && lossy
+}
+
+#[tokio::test]
+async fn a_multipart_schema_the_client_cannot_read_is_refused_first() {
+    // The client reads a fact of the body schema for every media-branch member, and of each
+    // part's schema, and refuses any schema holding `allOf`, `anyOf`, `oneOf`, `not`, `if`,
+    // `then` or `else`, and a `false` schema. Such a member is refused before any challenge,
+    // whatever its `contentType`; a pull does not offer a required body holding one, and
+    // offers an optional one without its body.
+    let string = json!({"type": "string"});
+    let mut members = vec![
+        ("3.1.2", json!({"anyOf": [string, {"type": "null"}]}), None),
+        ("3.1.2", json!({"allOf": [string]}), None),
+        ("3.1.2", json!({"oneOf": [string]}), None),
+        ("3.1.2", json!({"not": {"type": "object"}}), None),
+        (
+            "3.1.2",
+            json!({"if": string, "then": {"minLength": 1}}),
+            None,
+        ),
+        ("3.1.2", json!({"type": "string", "else": {}}), None),
+        ("3.1.2", json!(false), None),
+        (
+            "3.1.2",
+            json!({"anyOf": [string]}),
+            Some(json!({"contentType": "text/plain"})),
+        ),
+        // The client follows a `$dynamicRef`, which the adapter does not read.
+        (
+            "3.1.2",
+            json!({"$dynamicRef": "#/components/schemas/Text"}),
+            None,
+        ),
+        ("3.0.4", json!({"allOf": [string]}), None),
+        (
+            "3.0.4",
+            json!({"type": "string", "not": {"enum": ["x"]}}),
+            None,
+        ),
+    ];
+    for version in ["3.1.2", "3.0.4"] {
+        members.push((
+            version,
+            json!({"type": "array", "items": {"oneOf": [string]}}),
+            None,
+        ));
+    }
+    members.push(("3.1.2", json!({"type": "array", "items": false}), None));
+    let mut cases = Vec::new();
+    for (version, schema, encoding) in members {
+        let array = schema["type"] == "array";
+        let mut media =
+            json!({"schema": {"type": "object", "properties": {"v": schema, "w": string}}});
+        if let Some(encoding) = encoding {
+            media["encoding"] = json!({"v": encoding});
+        }
+        // Canonical Base64, which a member without `type` sends as octets in 3.1.
+        let value = if array {
+            r#"{"body":{"v":["AAE="]}}"#
+        } else {
+            r#"{"body":{"v":"AAE="}}"#
+        };
+        cases.push((version, media, value, r#"{"body":{"w":"abc"}}"#));
+    }
+    // The body schema itself, read for every media-branch member, whether `properties` names
+    // it or `additionalProperties` gives its schema. A style-branch member reads no schema, so
+    // one is still sent beside it.
+    cases.push((
+        "3.1.2",
+        json!({
+            "schema": {"allOf": [{"type": "object"}], "properties": {"v": string}},
+            "encoding": {"s": {"style": "form"}}
+        }),
+        r#"{"body":{"v":"a"}}"#,
+        r#"{"body":{"s":["a","b"]}}"#,
+    ));
+    for (version, schema) in [
+        ("3.1.2", json!(false)),
+        (
+            "3.1.2",
+            json!({"type": "object", "additionalProperties": {"anyOf": [string]}}),
+        ),
+        (
+            "3.0.4",
+            json!({"type": "object", "properties": {"v": string}, "oneOf": [{"required": ["v"]}]}),
+        ),
+        (
+            "3.0.4",
+            json!({"type": "object", "additionalProperties": {"not": {"type": "object"}}}),
+        ),
+    ] {
+        cases.push((
+            version,
+            json!({"schema": schema}),
+            r#"{"body":{"v":"a"}}"#,
+            r#"{"body":{}}"#,
+        ));
+    }
+    for (version, media, refused, challenged) in cases {
+        for ask in ASKS {
+            let mut target = document(
+                ask,
+                "/upload",
+                "post",
+                json!({
+                    "requestBody": {"required": true, "content": {"multipart/form-data": media}},
+                    "responses": {"204": {"description": "empty"}}
+                }),
+                None,
+            );
+            target["openapi"] = json!(version);
+            target["components"]["schemas"] = json!({"Text": string});
+            check(Case {
+                name: &format!("{ask:?} {version} {media}"),
+                document: target.clone(),
+                binding: json!({"path": "/upload", "method": "post"}),
+                context: None,
+                refused: Some(refused),
+                challenged: Some(challenged),
+                reason: "body-unsendable",
+                every_input: false,
+            })
+            .await;
+            assert_eq!(
+                omitted(&target).await,
+                [(
+                    "/paths/~1upload/post".to_owned(),
+                    "openbindings.openapi.form-body-unimplemented".to_owned()
+                )],
+                "{version} {media}"
+            );
+            target["paths"]["/upload"]["post"]["requestBody"]["required"] = json!(false);
+            assert!(offered_without_body(&target).await, "{version} {media}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_multipart_body_whose_media_names_a_charset_the_client_refuses_is_refused_first() {
     // The client frames `multipart/form-data` content only in UTF-8, refusing a body media
