@@ -20,6 +20,7 @@ use openbindings_invocation::{
     InvocationSupport, ProviderInput, ProviderIo, ProviderOutput,
 };
 use std::{
+    collections::BTreeSet,
     future::{Future, Ready, ready},
     pin::Pin,
     sync::Arc,
@@ -552,13 +553,14 @@ fn prepare_request<T>(
     input = request::parameters(&native, profile, &options.limits, control, input)?;
     // A request matches a concrete Paths key before a templated one, so a templated target
     // whose path expands to a concrete key cannot be sent: the server would read it as
-    // the other operation.
-    if data.path.contains('{') && !p.concrete.is_empty() {
-        let path =
-            request::expanded_path(data.path, &native, &options.limits).ok_or_else(refused)?;
-        if p.concrete.contains(&analysis::uppercase_escapes(&path)) {
-            return Err(refused());
-        }
+    // the other operation. A path of `simple` scalars is checked here, before any context
+    // is read; any other is checked on the target the client builds.
+    let templated = data.path.contains('{') && !p.concrete.is_empty();
+    if templated
+        && request::expanded_path(data.path, &native, profile, &options.limits)
+            .is_some_and(|path| p.concrete.contains(&analysis::uppercase_escapes(&path)))
+    {
+        return Err(refused());
     }
     let body = native
         .body
@@ -606,6 +608,9 @@ fn prepare_request<T>(
     let prepared = dynamic_openapi_client::advanced::prepare(input)
         .0
         .map_err(|_| refused())?;
+    if templated && concrete_target(prepared.target(), &base, &p.concrete) {
+        return Err(refused());
+    }
     // A header parameter is one field line whose value is visible US-ASCII, space and tab,
     // not beginning or ending with space or tab.
     if prepared
@@ -646,4 +651,18 @@ fn ascii_field_value(value: &[u8]) -> bool {
         .all(|&b| b == b'\t' || (0x20..=0x7E).contains(&b))
         && !value.first().is_some_and(|b| b" \t".contains(b))
         && !value.last().is_some_and(|b| b" \t".contains(b))
+}
+
+/// Whether a target's path is the path a Paths key without templates gives with the same
+/// base URL: the base URL's path, less one trailing `/`, followed by one of `concrete`.
+fn concrete_target(target: &str, base: &str, concrete: &BTreeSet<String>) -> bool {
+    let (Ok(target), Ok(base)) = (url::Url::parse(target), url::Url::parse(base)) else {
+        return false;
+    };
+    let base = base.path();
+    let base = base.strip_suffix('/').unwrap_or(base);
+    target
+        .path()
+        .strip_prefix(base)
+        .is_some_and(|rest| concrete.contains(&analysis::uppercase_escapes(rest)))
 }

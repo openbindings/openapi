@@ -129,6 +129,8 @@ pub(crate) struct Profile {
     pub parameters: BTreeMap<&'static str, BTreeMap<String, bool>>,
     /// The optional header parameters, in lowercase, a value for which cannot be sent.
     pub unsendable: BTreeSet<String>,
+    /// The path parameters in `simple` style, whose expansion can be empty.
+    pub simple_paths: BTreeSet<String>,
     /// The declared request body's media, when the operation has a request body.
     pub body: Option<crate::media::RequestMedia>,
     /// Whether the declared request body is required.
@@ -765,6 +767,7 @@ fn profile(
     let mut output_loss = false;
     let mut parameters: BTreeMap<&'static str, BTreeMap<String, bool>> = BTreeMap::new();
     let mut unsendable = BTreeSet::new();
+    let mut simple_paths = BTreeSet::new();
     // The reason a pull cannot project the native request's schema, when it cannot. No
     // schema of the description is evaluated on the request side, so a parameter's schema
     // only decides what a pull can describe, never whether a call can be made.
@@ -777,11 +780,28 @@ fn profile(
             _ => return Err("parameter-location-unimplemented".into()),
         };
         let raw = param.resolved().target;
-        let expected_style = if location == "query" {
-            "form"
-        } else {
-            "simple"
-        };
+        // The styles OAS defines for the location; `simple` and `form` are the defaults.
+        let style = raw
+            .get("style")
+            .map(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| {
+                Some(
+                    (if location == "query" {
+                        "form"
+                    } else {
+                        "simple"
+                    })
+                    .into(),
+                )
+            });
+        let styled = style.as_deref().is_some_and(|style| match location {
+            "path" => matches!(style, "simple" | "label" | "matrix"),
+            "query" => matches!(
+                style,
+                "form" | "spaceDelimited" | "pipeDelimited" | "deepObject"
+            ),
+            _ => style == "simple",
+        });
         // Header names compare ignoring ASCII case. A header parameter naming a field the
         // kinds own about content makes the target unusable; one naming a field that cannot
         // be sent, or whose name is not a token, does too when it is required, and
@@ -805,14 +825,15 @@ fn profile(
             param.name().to_owned()
         };
         if raw.get("content").is_some()
-            || raw
-                .get("style")
-                .is_some_and(|v| v.as_str() != Some(expected_style))
+            || !styled
             || raw
                 .get("allowReserved")
                 .is_some_and(|v| v.as_bool() == Some(true))
         {
             return Err("parameter-representation-unimplemented".into());
+        }
+        if location == "path" && style.as_deref() == Some("simple") {
+            simple_paths.insert(name.clone());
         }
         parameters
             .entry(location)
@@ -922,6 +943,7 @@ fn profile(
         servers,
         parameters,
         unsendable,
+        simple_paths,
         input_schema,
         unprojected,
         input_loss,

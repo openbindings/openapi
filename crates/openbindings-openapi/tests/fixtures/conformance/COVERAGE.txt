@@ -4,21 +4,7 @@
 # refusal at call time, which carries no code; its note says why. `needs client
 # change:` names the change to the HTTP client a vector waits on.
 # Written by tests/conformance.rs under CONFORMANCE_BLESS=1.
-Q002 profile call -- an array value is outside this implementation's profile, which sends scalar values
-Q003 profile call -- an object value is outside this implementation's profile, which sends scalar values
-Q004 profile parameter-representation-unimplemented
-Q005 profile parameter-representation-unimplemented
-Q006 profile parameter-representation-unimplemented
-Q007 profile parameter-representation-unimplemented
-Q008 profile parameter-representation-unimplemented
-Q012 profile call -- an array value is outside this implementation's profile, which sends scalar values
-Q013 profile call -- an object value is outside this implementation's profile, which sends scalar values
-Q014 profile call -- an object value is outside this implementation's profile, which sends scalar values
-Q016 profile parameter-representation-unimplemented
-Q017 profile parameter-representation-unimplemented
-Q018 profile parameter-representation-unimplemented
 Q019 profile parameter-representation-unimplemented
-Q022 profile call -- an object value is outside this implementation's profile, which sends scalar values
 Q027 profile parameter-location-unimplemented
 Q042 profile adaptation-unimplemented
 Q043 profile adaptation-unimplemented
@@ -60,14 +46,12 @@ Q145 profile request-media-unimplemented
 Q154 profile request-media-unimplemented
 Q157 profile parameter-representation-unimplemented
 Q158 profile request-encoding-unimplemented
-Q160 profile call -- an object value is outside this implementation's profile, which sends scalar values
 Q165 profile parameter-representation-unimplemented
 Q166 profile operation-description-unavailable
 Q168 profile adaptation-unimplemented
 Q169 profile adaptation-unimplemented
 Q170 profile document-retrieval-unimplemented
 Q172 profile parameter-representation-unimplemented
-Q173 profile call -- an array value is outside this implementation's profile, which sends scalar values
 Q174 profile security-unimplemented
 Q177 profile operation-description-unavailable
 Q178 profile request-media-unimplemented
@@ -89,7 +73,6 @@ Q221 profile target-absent
 Q230 profile security-unimplemented
 Q231 profile security-unimplemented
 Q232 profile request-media-unimplemented
-Q239 profile call -- the worked example's fields array is outside this implementation's profile, which sends scalar values
 Q242 profile request-media-unimplemented
 Q243 profile parameter-location-unimplemented
 Q248 profile literal-unicode-path-unimplemented
@@ -143,5 +126,4 @@ S081 profile adaptation-unimplemented
 S082 profile adaptation-unimplemented
 S083 profile adaptation-unimplemented
 S089 profile adaptation-unimplemented
-S092 profile call -- the worked example's fields array is outside this implementation's profile, which sends scalar values
 S095 profile adaptation-unimplemented

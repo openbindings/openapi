@@ -209,20 +209,17 @@ pub(crate) fn parameters(
             Cow::Borrowed(*name)
         };
         defined.push((*location, compared));
-        let text = match value.kind() {
-            JsonKind::String if *location == "path" && value.as_str() == Some("") => {
-                return Err(refused());
-            }
-            JsonKind::String | JsonKind::Boolean => Cow::Borrowed(value.text()),
-            // A number is written as the canonical decimal numeral of its exact value,
-            // within the client's numeral limit.
-            JsonKind::Number => crate::number::canonical(
-                value.number_text().ok_or_else(refused)?,
-                limits.number_conversion_chars,
-            )
-            .ok_or_else(refused)?,
-            _ => return Err(refused()),
-        };
+        // A `simple` path expansion that is empty names another resource.
+        if *location == "path"
+            && profile.simple_paths.contains(*name)
+            && (value.as_str() == Some("")
+                || value.elements().is_some_and(|mut items| {
+                    items.next().and_then(|i| i.as_str()) == Some("") && items.next().is_none()
+                }))
+        {
+            return Err(refused());
+        }
+        let text = canonical(*value, *location == "header", limits).ok_or_else(refused)?;
         let value = Value::parse(text.as_bytes(), limits.clone()).map_err(|_| refused())?;
         let location = match *location {
             "path" => ParameterLocation::Path,
@@ -249,10 +246,11 @@ pub(crate) fn parameters(
 /// The path a templated Paths key expands to with the native request's path values, each
 /// written as the client writes a scalar in `simple` style: its text, with every octet
 /// outside RFC 3986's unreserved set percent-encoded in uppercase. `None` when a value is
-/// not one this implementation sends, which [`parameters`] refuses.
+/// not a scalar in `simple` style, whose expansion only the client writes.
 pub(crate) fn expanded_path(
     template: &str,
     native: &Native<'_>,
+    profile: &Profile,
     limits: &Limits,
 ) -> Option<String> {
     let mut out = String::with_capacity(template.len());
@@ -261,6 +259,9 @@ pub(crate) fn expanded_path(
         out.push_str(&rest[..open]);
         let close = rest[open..].find('}')? + open;
         let name = &rest[open + 1..close];
+        if !profile.simple_paths.contains(name) {
+            return None;
+        }
         let value = native
             .parameters
             .iter()
@@ -285,6 +286,68 @@ pub(crate) fn expanded_path(
     }
     out.push_str(rest);
     Some(out)
+}
+
+/// A parameter value as the client serializes it under a style: a scalar, an array of
+/// scalars, or an object of scalars with its members in ascending order of their names'
+/// UTF-16 code units. A number is the canonical decimal numeral of its exact value, within
+/// the client's numeral limit. `None` when the value cannot be sent: an item or member
+/// value that is an array, an object or null, which OAS leaves undefined, or, in a header,
+/// an item or member holding `,` or `=`, which the recipient could not tell from the
+/// delimiters.
+fn canonical(value: JsonRef<'_>, header: bool, limits: &Limits) -> Option<String> {
+    fn scalar(value: JsonRef<'_>, chars: usize) -> Option<Cow<'_, str>> {
+        match value.kind() {
+            JsonKind::String | JsonKind::Boolean => Some(Cow::Borrowed(value.text())),
+            JsonKind::Number => crate::number::canonical(value.number_text()?, chars),
+            _ => None,
+        }
+    }
+    let chars = limits.number_conversion_chars;
+    let delimited = |text: &str| header && text.contains([',', '=']);
+    match value.kind() {
+        JsonKind::Array => {
+            let mut text = String::from("[");
+            for (i, item) in value.elements()?.enumerate() {
+                if i > 0 {
+                    text.push(',');
+                }
+                if item.as_str().is_some_and(delimited) {
+                    return None;
+                }
+                text.push_str(&scalar(item, chars)?);
+            }
+            text.push(']');
+            Some(text)
+        }
+        JsonKind::Object => {
+            let mut members: Vec<_> = value.members()?.collect();
+            for member in &members {
+                if member.name.as_str().is_none_or(delimited)
+                    || member.value.as_str().is_some_and(delimited)
+                {
+                    return None;
+                }
+            }
+            members.sort_by(|a, b| {
+                let (a, b) = (a.name.as_str(), b.name.as_str());
+                let (a, b) = (a.unwrap_or_default(), b.unwrap_or_default());
+                a.encode_utf16().cmp(b.encode_utf16())
+            });
+            let mut text = String::from("{");
+            for (i, member) in members.iter().enumerate() {
+                if i > 0 {
+                    text.push(',');
+                }
+                text.push_str(member.name.text());
+                text.push(':');
+                text.push_str(&scalar(member.value, chars)?);
+            }
+            text.push('}');
+            Some(text)
+        }
+        _ => scalar(value, chars).map(Cow::into_owned),
+    }
 }
 
 /// Whether a parameter value is undefined in RFC 6570's sense: `null`, `[]` or `{}`.
