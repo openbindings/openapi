@@ -26,7 +26,7 @@ use crate::{
     Error, ErrorKind, Kind,
     analysis::{self, Profile, Unit},
     check,
-    media::{Media, Row},
+    media::{Media, RequestMedia, Row},
 };
 use dynamic_openapi_client::{
     Cancellation, Document, ParameterLocation,
@@ -173,6 +173,9 @@ pub(crate) const HEADERS_LOSS: &str = "response-headers-not-projected";
 pub(crate) const MEDIA_LOSS: &str = "response-schema-not-projected";
 pub(crate) const CALLBACKS_LOSS: &str = "callbacks-not-represented";
 pub(crate) const PARAMETER_LOSS: &str = "parameter-not-sendable";
+pub(crate) const BODY_LOSS: &str = "request-body-not-sendable";
+/// Why a target whose required form body nothing can be sent under is not offered.
+const FORM_UNIMPLEMENTED: &str = "form-body-unimplemented";
 /// The message of each disclosure.
 pub(crate) fn loss_message(code: &str) -> &'static str {
     match code {
@@ -187,6 +190,9 @@ pub(crate) fn loss_message(code: &str) -> &'static str {
         }
         CALLBACKS_LOSS => {
             "The operation declares callbacks, requests the API makes, which no operation here represents."
+        }
+        BODY_LOSS => {
+            "The optional request body's form cannot be sent by this implementation, so the operation's input and binding leave it out."
         }
         _ => {
             "An optional parameter cannot be sent under the kind, so the operation's input leaves it out."
@@ -334,6 +340,8 @@ pub(crate) struct Projector<'a> {
     /// What remains of the bytes the projection may write.
     budget: usize,
     depth: usize,
+    /// The longest numeral a number written as text may take.
+    number_chars: usize,
     /// Each claimed key, with the schema and side it was claimed for.
     names: BTreeMap<String, (Identity, Option<Side>)>,
     /// The suffix the next claim of each name tries first, once one of its suffixes is
@@ -361,7 +369,7 @@ impl<'a> Projector<'a> {
         control: &'a dyn WorkControl,
         cancellation: &'a Cancellation,
         budget: usize,
-        depth: usize,
+        limits: &dynamic_openapi_client::Limits,
     ) -> Self {
         let document: &Document = &prepared.document;
         let resources: Vec<_> = document.resources().collect();
@@ -376,7 +384,8 @@ impl<'a> Projector<'a> {
             control,
             cancellation,
             budget,
-            depth,
+            depth: limits.depth,
+            number_chars: limits.number_conversion_chars,
             names: BTreeMap::new(),
             suffixes: BTreeMap::new(),
             bases: BTreeMap::new(),
@@ -970,6 +979,19 @@ impl<'a> Projector<'a> {
         Ok(J::Obj(members))
     }
 
+    /// Whether some form body can be sent under the media `written` elects. The form with
+    /// no members can be, unless this implementation sends nothing under the form's
+    /// representation whatever its members: its schema reached through `$ref` or written
+    /// in another dialect, OpenAPI 3.0's Schema Object among them, or an Encoding Object
+    /// it cannot use. The content table's own writer decides.
+    fn form_sendable(&self, requested: &RequestMedia, written: Option<&str>) -> bool {
+        let Some((sent, form)) = requested.elect(written) else {
+            return false;
+        };
+        let empty = JsonValue::parse("{}").expect("an empty object");
+        crate::content::content(sent, empty.view(), form, self.number_chars).is_some()
+    }
+
     /// The single value a parameter's schema admits, through the references it starts with:
     /// its `const` (3.1), or the one item of its `enum`.
     fn single_value(&mut self, description: &SchemaDescription) -> Result<Option<J>, Error> {
@@ -1062,21 +1084,31 @@ impl<'a> Projector<'a> {
             let Some((written, index, row)) = requested.choose() else {
                 return Ok(Err("request-media-unchosen"));
             };
-            media = written;
+            // No form body can be sent under the chosen media: a required body leaves the
+            // target nothing this implementation can call, and an optional one is left out
+            // of the input and the binding.
+            let sendable = row != Row::Form || self.form_sendable(requested, written.as_deref());
+            if !sendable && declared.required {
+                return Ok(Err(FORM_UNIMPLEMENTED));
+            }
             let schema = declared.media.get(index).and_then(|m| m.schema.as_ref());
             let member = match (row, schema) {
-                (Row::Json, Some(schema)) => {
-                    self.root(&schema.value, Side::Request, &mut input_emit)?
+                _ if !sendable => {
+                    losses.insert(BODY_LOSS);
+                    None
                 }
-                (Row::Json, None) => J::any(),
-                (Row::Form, Some(schema)) => {
-                    self.root(&schema.value, Side::Request, &mut input_emit)?
+                (Row::Json | Row::Form, Some(schema)) => {
+                    Some(self.root(&schema.value, Side::Request, &mut input_emit)?)
                 }
-                (Row::Form, None) => J::obj(vec![("type", J::str("object"))]),
-                (Row::Text, _) => J::string(false),
-                _ => J::string(true),
+                (Row::Json, None) => Some(J::any()),
+                (Row::Form, None) => Some(J::obj(vec![("type", J::str("object"))])),
+                (Row::Text, _) => Some(J::string(false)),
+                _ => Some(J::string(true)),
             };
-            body = Some((member, declared.required));
+            if let Some(member) = member {
+                media = written;
+                body = Some((member, declared.required));
+            }
         }
         let (members, slots) =
             self.parameters(&d, profile, body.is_some(), &mut input_emit, &mut losses)?;
@@ -1554,7 +1586,11 @@ mod tests {
     fn project(prepared: &analysis::Prepared) -> (Projector<'static>, Projection) {
         static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let cancellation: &'static Cancellation = Box::leak(Box::default());
-        let mut projector = Projector::new(prepared, &NEVER, cancellation, usize::MAX, 4096);
+        let limits = dynamic_openapi_client::Limits {
+            depth: 4096,
+            ..Default::default()
+        };
+        let mut projector = Projector::new(prepared, &NEVER, cancellation, usize::MAX, &limits);
         let unit = &prepared.units[0];
         let profile = unit.profile.as_ref().unwrap();
         let projection = projector.project(unit, profile).unwrap().unwrap();

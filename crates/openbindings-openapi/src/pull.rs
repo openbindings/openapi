@@ -80,7 +80,7 @@ impl<T> OpenApi<T> {
             control,
             &cancellation,
             self.options.result_bytes,
-            self.options.limits.depth,
+            &self.options.limits,
         );
         let mut projections = Vec::with_capacity(prepared.units.len());
         for unit in &prepared.units {

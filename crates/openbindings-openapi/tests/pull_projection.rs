@@ -735,6 +735,70 @@ async fn every_pulled_parcels_binding_runs_with_natural_input() {
 }
 
 #[tokio::test]
+async fn a_form_body_nothing_can_be_sent_under_is_omitted_when_required_and_left_out_when_optional()
+{
+    // A 3.0 form schema, and a 3.1 form schema behind `$ref`, are form representations
+    // this implementation sends no body under, whatever the value.
+    let form = |schema: Value| json!({"application/x-www-form-urlencoded": {"schema": schema}});
+    let object = json!({"type": "object", "properties": {"name": {"type": "string"}}});
+    for (kind, version, schema) in [
+        (KIND_30, "3.0.4", object.clone()),
+        (
+            KIND_31,
+            "3.1.2",
+            json!({"$ref": "#/components/schemas/Form"}),
+        ),
+    ] {
+        let description = json!({
+            "openapi": version,
+            "info": {"title": "Forms", "version": "1"},
+            "servers": [{"url": "https://api.example.test"}],
+            "paths": {
+                "/required": {"post": {"operationId": "required",
+                    "requestBody": {"required": true, "content": form(schema.clone())},
+                    "responses": {"204": {"description": "empty"}}}},
+                "/optional": {"post": {"operationId": "optional",
+                    "parameters": [{"name": "q", "in": "query", "schema": {"type": "string"}}],
+                    "requestBody": {"content": form(schema.clone())},
+                    "responses": {"204": {"description": "empty"}}}}
+            },
+            "components": {"schemas": {"Form": object}}
+        })
+        .to_string();
+        let pulled = pulled(kind, &description).await;
+        let omitted = sdk::omissions(&pulled.result);
+        assert_eq!(
+            omitted,
+            [(
+                "/paths/~1required/post".to_owned(),
+                "implementation-unsupported".to_owned(),
+                "openbindings.openapi.form-body-unimplemented".to_owned()
+            )],
+            "{kind}"
+        );
+        // The optional body is left out of the input and the binding, and disclosed.
+        let operations = sdk::added_operations(&pulled.result);
+        let input = &operations["optional"]["input"];
+        assert_eq!(input["properties"].as_object().unwrap().len(), 1, "{kind}");
+        assert!(input["properties"].get("q").is_some(), "{kind}");
+        let result = sdk::result_json(&pulled.result);
+        let data = &result["additions"]["bindings"]["optional.api"]["data"];
+        assert_eq!(data["input"], json!({"query": {"q": "q"}}), "{kind}");
+        assert!(data.get("media").is_none(), "{kind}");
+        let lossy: Vec<_> = sdk::added(&pulled.result)[0]["lossy"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["reasonCode"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(
+            lossy.contains(&"openbindings.openapi.request-body-not-sendable".to_owned()),
+            "{kind}: {lossy:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn every_description_fixture_pulls_into_a_conformant_document() {
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let mut pulled_any = 0;
