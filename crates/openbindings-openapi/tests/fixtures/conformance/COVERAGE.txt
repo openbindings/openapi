@@ -92,3 +92,5 @@ S082 profile adaptation-unimplemented
 S083 profile adaptation-unimplemented
 S089 profile adaptation-unimplemented
 S095 profile adaptation-unimplemented
+S096 profile adaptation-unimplemented
+S098 profile adaptation-unimplemented

@@ -29,8 +29,8 @@ use dynamic_openapi_client::{
     Cancellation, Diagnostic, Header, Outcome,
     diagnostics::Code,
     transport::{
-        BodyState, HeaderDelivery, HostCapabilities, PreparedRequest, Provenance, ResponseInput,
-        TransportResult, UploadState,
+        BodyState, HeaderDelivery, HostCapabilities, PreparedRequest, Provenance, ReplayPolicy,
+        ResponseInput, TransportResult, UploadState,
     },
 };
 use openbindings::{JsonKind, JsonRef, JsonValue};
@@ -104,6 +104,8 @@ struct Host {
     denied: Vec<String>,
     /// Octets the host delivers in place of each scripted body, its codings removed.
     decoded: Option<Vec<u8>>,
+    /// Whether the host may resend a request without reporting whether it did.
+    may_resend: bool,
 }
 
 fn transport(
@@ -120,10 +122,20 @@ fn transport(
                 );
             }
             let recorder = host.clone();
+            let capabilities = HostCapabilities {
+                no_retries: !host.may_resend,
+                ..HostCapabilities::programmable()
+            };
+            let policy = if host.may_resend {
+                ReplayPolicy::AllowHostManaged
+            } else {
+                ReplayPolicy::RequireNoReplay
+            };
             request
-                .invoke(
+                .invoke_with_replay(
                     cancellation,
-                    &HostCapabilities::programmable(),
+                    &capabilities,
+                    policy,
                     move |wire, _| async move {
                         recorder.sent.borrow_mut().push(Sent {
                             method: wire.method().as_str().to_owned(),
@@ -324,6 +336,7 @@ async fn invoke(vector: JsonRef<'_>) -> Result<Run, String> {
     let options = options(vector);
     let mut host = Host::default();
     if let Some(fixtures) = fixtures {
+        host.may_resend = boolean(fixtures, "mayResendUnreported", false);
         host.denied = fixtures
             .get("deniedResolvedUrls")
             .and_then(|d| d.elements())
