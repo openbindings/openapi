@@ -530,7 +530,7 @@ impl<'a> Pull<'a> {
         };
         let projection = match &self.projections[index] {
             Some(Ok(projection)) => projection,
-            Some(Err(reason)) => return unassessed(reason, PROFILE_UNSUPPORTED),
+            Some(Err(reason)) => return unassessed(reason, profile_message(reason)),
             None => return unassessed("profile-unsupported", PROFILE_UNSUPPORTED),
         };
         // `bound` read this data as a target form this implementation acts on.
@@ -742,7 +742,7 @@ impl<'a> Pull<'a> {
         let unit = &self.prepared.units[index];
         let projection = match (&unit.profile, &self.projections[index]) {
             (Err(reason), _) | (Ok(_), Some(Err(reason))) => {
-                return self.omit(unit.key.as_deref(), reason, PROFILE_UNSUPPORTED, unit);
+                return self.omit(unit.key.as_deref(), reason, profile_message(reason), unit);
             }
             (Ok(_), Some(Ok(projection))) => projection,
             (Ok(_), None) => {
@@ -1096,11 +1096,81 @@ impl<'a> Pull<'a> {
 /// incorporates it.
 const WEBHOOK_RULE: &str = "OA31-025";
 
-/// What a report says of a target this implementation has no profile for: that a kind
-/// excludes it, or that this implementation cannot represent it.
+/// What a report says of a target this implementation has no profile or projection for, by
+/// its reason: a kind's exclusion names its rule ([`exclusion`]); a reason a kind rule gives,
+/// a "cannot be sent" pin or an unusable declaration, names that rule; a reason that may come
+/// from a kind rule or from this implementation says so; and any other reason is this
+/// implementation's alone.
 fn profile_message(reason: &str) -> &'static str {
-    exclusion(reason).map_or(PROFILE_UNSUPPORTED, |(_, message)| message)
+    if let Some((_, message)) = exclusion(reason) {
+        return message;
+    }
+    KIND_RULES
+        .iter()
+        .find(|(ruled, _)| *ruled == reason)
+        .map_or(PROFILE_UNSUPPORTED, |(_, message)| message)
 }
+
+/// The reasons a kind rule gives for leaving a target out, short of an exclusion, with what
+/// the report says of each; and the reasons a kind rule or this implementation may give.
+const KIND_RULES: [(&str, &str); 14] = [
+    (
+        "path-key-unusable",
+        "The Paths key holds text the URL parser would change or reject, so no target URL built from it can be sent (OA31-091, OA31-093).",
+    ),
+    (
+        "path-dot-segment-unusable",
+        "The Paths key holds a dot segment or a backslash, which the URL parser would change, so its targets are unusable (OA31-027).",
+    ),
+    (
+        "path-template-ambiguous",
+        "Another Paths key equals this one once template names are disregarded, so both are unusable (OA31-027).",
+    ),
+    (
+        "ambiguous-path-item-merge",
+        "A field that changes a request is present in two Path Items of its reference chain, so the Path Item is unusable (OA31-028).",
+    ),
+    (
+        "parameter-name-unusable",
+        "A required deepObject parameter's name holds a bracket, its delimiter's written form, so it cannot be sent (OA31-067).",
+    ),
+    (
+        "header-parameter-unusable",
+        "A header parameter names a field the kind owns, or a required one names a field a header parameter cannot be sent as, or is not a token, so the target is unusable (OA31-071, OA31-104, OA31-108).",
+    ),
+    (
+        "cookie-parameter-unusable",
+        "A required cookie parameter's name is not a token, so it cannot be sent (OA31-072).",
+    ),
+    (
+        "content-parameter-unusable",
+        "A required content parameter's media type is a form, or text in a charset other than UTF-8 or US-ASCII, which cannot be sent (OA31-063, OA31-074).",
+    ),
+    (
+        "security-header-unusable",
+        "Every security alternative is unusable, so no call can elect one (OA31-098, OA31-100).",
+    ),
+    (
+        "response-media-key-unusable",
+        "A response media key is not a media range, or carries q, so the target is unusable (OA31-105).",
+    ),
+    (
+        "operation-responses-absent",
+        "The operation lacks its required responses field, so its target is unusable (OA30-009).",
+    ),
+    (
+        MEDIA_UNUSABLE,
+        "A key of the required request body is not a media type, carries boundary, holds CR or LF, or equals another, which makes the body unusable (OA31-035).",
+    ),
+    (
+        "server-profile-unimplemented",
+        "No effective server can be used: each is one this implementation cannot send to, or one a kind rule makes unusable.",
+    ),
+    (
+        crate::projection::FORM_UNIMPLEMENTED,
+        "No body is offered under the required request body's form media: a member a part cannot carry, a schema this implementation does not read, or a member the client refuses.",
+    ),
+];
 
 /// A closed object schema's property schema.
 fn property<'v>(schema: JsonRef<'v>, member: &str) -> Option<JsonRef<'v>> {

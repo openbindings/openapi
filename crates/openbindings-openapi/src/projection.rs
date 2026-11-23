@@ -175,7 +175,7 @@ pub(crate) const CALLBACKS_LOSS: &str = "callbacks-not-represented";
 pub(crate) const PARAMETER_LOSS: &str = "parameter-not-sendable";
 pub(crate) const BODY_LOSS: &str = "request-body-not-sendable";
 /// Why a target whose required form body nothing can be sent under is not offered.
-const FORM_UNIMPLEMENTED: &str = "form-body-unimplemented";
+pub(crate) const FORM_UNIMPLEMENTED: &str = "form-body-unimplemented";
 /// The message of each disclosure.
 pub(crate) fn loss_message(code: &str) -> &'static str {
     match code {

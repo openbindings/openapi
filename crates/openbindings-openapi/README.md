@@ -1327,7 +1327,13 @@ alternative naming an http scheme other than basic or bearer under `OA31-098`
 (`security-scheme-excluded`), every effective server of another scheme than `http` or
 `https` under `OA31-093` (`server-scheme-excluded`), and a required parameter whose style
 combination OAS marks `n/a` under `OA31-059` (`parameter-style-unusable`). A TRACE target
-stays implementation-unsupported (`unqualified-method`), whatever its body. A report is exhaustive when the
+stays implementation-unsupported (`unqualified-method`), whatever its body. An
+implementation-unsupported omission whose reason is a kind rule short of an exclusion, a
+"cannot be sent" pin or an unusable declaration such as `path-key-unusable` (OA31-091),
+names that rule in its message; one whose reason may be a kind rule's or this
+implementation's (`server-profile-unimplemented`, `form-body-unimplemented`) says so; and
+only a reason of this implementation's alone says that no kind rule declares the target
+invalid or excludes it. A report is exhaustive when the
 supplied resources establish every interaction; otherwise its limitation is
 `openbindings.openapi.inventory-incomplete`, with the resources that would establish
 more.

@@ -287,6 +287,9 @@ async fn a_query_style_combination_oas_marks_not_applicable_is_refused_before_an
             entry["reasonCode"], "openbindings.openapi.parameter-name-unusable",
             "{ask:?}"
         );
+        // Its message names the rule, never claiming that no kind rule applies.
+        let message = entry["message"].as_str().unwrap();
+        assert!(message.contains("OA31-067"), "{ask:?}: {message}");
     }
 }
 
@@ -374,8 +377,16 @@ async fn a_paths_key_the_url_parser_would_change_is_unusable() {
             let pointer = format!("/paths/{}/get", key.replace('~', "~0").replace('/', "~1"));
             assert_eq!(
                 omitted(&target).await,
-                [(pointer, "openbindings.openapi.path-key-unusable".to_owned())],
+                [(
+                    pointer.clone(),
+                    "openbindings.openapi.path-key-unusable".to_owned()
+                )],
                 "{ask:?} {key:?}"
+            );
+            let message = omission(&target, &pointer).await["message"].clone();
+            assert!(
+                message.as_str().unwrap().contains("OA31-091"),
+                "{ask:?} {key:?}: {message}"
             );
         }
     }
