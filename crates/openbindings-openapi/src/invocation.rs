@@ -676,15 +676,21 @@ fn preflight<T>(
     let decided = (|| {
         admit(request)?;
         let data = binding_data(request)?;
-        let (_, p, unit_index) = bound(provider, request, &data, control)?;
+        let (data, p, unit_index) = bound(provider, request, &data, control)?;
         let profile = p.units[unit_index]
             .profile
             .as_ref()
             .map_err(|code| refuse(code))?;
+        // A member map's constants are in every call, so one a call refuses at step 3
+        // refuses them all.
+        let emitted = constant_defects(&data, &p, profile, options, control)?;
         let supplied = Supplied::read(
             request.context.as_ref().map(|c| c.value().value()),
             options.context_bytes,
         )?;
+        if security::named_collides(profile, &supplied, &emitted) {
+            return Err(refuse("credential-collision"));
+        }
         let (_, destination, applied) = destination(&p, profile, &supplied, options)?;
         security::select(
             security::Selection {
@@ -692,7 +698,7 @@ fn preflight<T>(
                 supplied: &supplied,
                 destination: &destination,
                 server: applied.as_deref(),
-                emitted: &BTreeSet::new(),
+                emitted: &emitted,
             },
             options,
             control,
@@ -745,26 +751,7 @@ fn prepare_request<T>(
     let body = native
         .body
         .as_ref()
-        .map(|body| {
-            let media = profile
-                .body
-                .as_ref()
-                .ok_or_else(|| refuse("body-undeclared"))?;
-            let (sent, form) = media
-                .elect(data.media)
-                .ok_or_else(|| refuse("request-media-unchosen"))?;
-            let unsendable = || refuse("body-unsendable");
-            let content = crate::content::content(sent, body.view(), form, &options.limits)
-                .ok_or_else(unsendable)?;
-            let content = match content {
-                Content::Json => Sent::Json(
-                    Value::parse(body.text(), options.limits.clone()).map_err(|_| unsendable())?,
-                ),
-                Content::Octets(octets) => Sent::Octets(octets),
-                Content::Multipart(fields) => Sent::Multipart(fields),
-            };
-            Ok::<_, Stop>((sent, content))
-        })
+        .map(|body| content(body, profile, data.media, &options.limits))
         .transpose()?;
     // The context is admitted whole and checked before any member is used.
     let supplied = Supplied::read(
@@ -891,6 +878,63 @@ fn prepare_request<T>(
             reauthentication,
         },
     ))
+}
+
+/// A body's content under the media type chosen, by the content table's first row that
+/// matches, with the `Content-Type` it is sent with: the media `media` names, or the
+/// declarations' own choice.
+fn content<'p>(
+    body: &request::Body<'_>,
+    profile: &'p analysis::Profile,
+    media: Option<&'p str>,
+    limits: &dynamic_openapi_client::Limits,
+) -> Result<(&'p str, Sent), Stop> {
+    let declared = profile
+        .body
+        .as_ref()
+        .ok_or_else(|| refuse("body-undeclared"))?;
+    let (sent, form) = declared
+        .elect(media)
+        .ok_or_else(|| refuse("request-media-unchosen"))?;
+    let unsendable = || refuse("body-unsendable");
+    let content =
+        crate::content::content(sent, body.view(), form, limits).ok_or_else(unsendable)?;
+    let content = match content {
+        Content::Json => {
+            Sent::Json(Value::parse(body.text(), limits.clone()).map_err(|_| unsendable())?)
+        }
+        Content::Octets(octets) => Sent::Octets(octets),
+        Content::Multipart(fields) => Sent::Multipart(fields),
+    };
+    Ok((sent, content))
+}
+
+/// What every call of a binding meets at step 3, whatever its input: its member map's
+/// constants checked and serialized as a call checks them, a templated path they alone
+/// expand to a concrete Paths key, and a constant body's content. The query names the
+/// constants emit, which a credential cannot share, are returned.
+fn constant_defects<'d>(
+    data: &BindingData<'d>,
+    p: &analysis::Prepared,
+    profile: &analysis::Profile,
+    options: &crate::Options,
+    control: &CancellationToken,
+) -> Result<BTreeSet<&'d str>, Stop> {
+    let Some(map) = data.input else {
+        return Ok(BTreeSet::new());
+    };
+    let constants = request::mapped(map, None)?;
+    request::constants(&constants, profile, &options.limits, control)?;
+    if data.path.contains('{')
+        && request::expanded_path(data.path, &constants, profile, &options.limits)?
+            .is_some_and(|path| p.concrete.contains(&path))
+    {
+        return Err(refuse("path-concrete-collision"));
+    }
+    if let Some(body) = &constants.body {
+        content(body, profile, data.media, &options.limits)?;
+    }
+    Ok(request::emitted(&constants, profile))
 }
 
 /// Whether a target's path is the path a Paths key without templates gives with the same

@@ -833,3 +833,66 @@ async fn a_multipart_body_whose_media_names_a_charset_the_client_refuses_is_refu
         }
     }
 }
+
+#[tokio::test]
+async fn a_constant_slot_that_can_never_be_sent_makes_a_preflight_refuse() {
+    // A member map's constant is in every call of its binding, so one that a call refuses
+    // at step 3 refuses every call: a header value with a control character (OA31-071), a
+    // null for a required parameter, which is undefined (OA31-061), and an object for an
+    // optional query parameter whose style combination OAS marks `n/a` (OA31-059). A
+    // preflight refuses too, and a constant that can be sent leaves it predicting the
+    // challenge.
+    for ask in ASKS {
+        let target = document(
+            ask,
+            "/items",
+            "get",
+            query(json!([
+                {"name": "X-Tag", "in": "header", "schema": {"type": "string"}},
+                {"name": "q", "in": "query", "required": true, "schema": {"type": "string"}},
+                {"name": "filter", "in": "query", "style": "deepObject", "explode": false, "schema": {"type": "object"}}
+            ])),
+            None,
+        );
+        for (map, reason) in [
+            (
+                json!({"header": {"X-Tag": {"const": "a\u{1}b"}}, "query": {"q": "q"}}),
+                "parameter-value-unsendable",
+            ),
+            (
+                json!({"query": {"q": {"const": null}}}),
+                "parameter-required-absent",
+            ),
+            (
+                json!({"query": {"q": "q", "filter": {"const": {"a": 1}}}}),
+                "parameter-unsendable",
+            ),
+        ] {
+            check(Case {
+                name: &format!("{ask:?} {map}"),
+                document: target.clone(),
+                binding: json!({"path": "/items", "method": "get", "input": map}),
+                context: None,
+                refused: Some(r#"{"q":"x"}"#),
+                challenged: None,
+                reason,
+                every_input: true,
+            })
+            .await;
+        }
+        check(Case {
+            name: &format!("{ask:?} a constant that can be sent"),
+            document: target.clone(),
+            binding: json!({"path": "/items", "method": "get", "input": {
+                "header": {"X-Tag": {"const": "a b"}},
+                "query": {"q": "q", "filter": {"const": null}}
+            }}),
+            context: None,
+            refused: Some("{}"),
+            challenged: Some(r#"{"q":"x"}"#),
+            reason: "parameter-required-absent",
+            every_input: false,
+        })
+        .await;
+    }
+}

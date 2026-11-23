@@ -221,19 +221,85 @@ pub(crate) fn emitted<'a>(native: &Native<'a>, profile: &Profile) -> BTreeSet<&'
 }
 
 /// Give the native request's parameters to the builder, after the checks that need no
-/// context: each names a parameter the target declares in its location; a null value, an
-/// empty array and an empty object are undefined and contribute nothing; a value with a
-/// style is a scalar, or an array or object of scalars; a `content` parameter's value is its
-/// representation; a path value that would be an empty segment cannot be sent; every
-/// required parameter is present and defined; and a body is present exactly where the
-/// target declares one and requires it, or allows it.
+/// context ([`checked`]): every required parameter is present and defined, and a body is
+/// present exactly where the target declares one and requires it, or allows it.
 pub(crate) fn parameters(
     native: &Native<'_>,
     profile: &Profile,
     limits: &Limits,
     control: &dyn WorkControl,
-    mut input: RequestBuilder,
+    input: RequestBuilder,
 ) -> Result<RequestBuilder, Stop> {
+    let mut input = Some(input);
+    let defined = checked(native, profile, limits, control, |location, name, value| {
+        input = input
+            .take()
+            .map(|input| input.parameter_exact(location, name, value));
+    })?;
+    // An absent or undefined required parameter, every path parameter included, cannot be
+    // sent.
+    for (location, name) in profile.required() {
+        #[cfg(test)]
+        EXAMINED.with(|e| e.set(e.get() + 1));
+        if !defined.contains(&(location, Cow::Borrowed(name))) {
+            return Err(refuse("parameter-required-absent"));
+        }
+    }
+    match (&native.body, &profile.body, input) {
+        (Some(_), None, _) => Err(refuse("body-undeclared")),
+        (None, Some(_), _) if profile.body_required => Err(refuse("body-required-absent")),
+        (_, _, Some(input)) => Ok(input),
+        (_, _, None) => Err(refuse("request-unbuildable")),
+    }
+}
+
+/// The checks [`parameters`] makes of a member map's constants, which every call of its
+/// binding supplies (`constants`, the native request [`mapped`] takes from no input): a
+/// constant that cannot be sent, or that leaves a required parameter undefined, refuses
+/// every call, whatever its input. A parameter a member fills is not judged here.
+pub(crate) fn constants(
+    constants: &Native<'_>,
+    profile: &Profile,
+    limits: &Limits,
+    control: &dyn WorkControl,
+) -> Result<(), Stop> {
+    let defined = checked(constants, profile, limits, control, |_, _, _| {})?;
+    for (location, name, _) in &constants.parameters {
+        let compared = if *location == "header" {
+            Cow::Owned(name.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(*name)
+        };
+        let required = profile
+            .parameters
+            .get(location)
+            .and_then(|declared| declared.get(compared.as_ref()))
+            .copied()
+            .unwrap_or(false);
+        if required && !defined.contains(&(*location, compared)) {
+            return Err(refuse("parameter-required-absent"));
+        }
+    }
+    match (&constants.body, &profile.body) {
+        (Some(_), None) => Err(refuse("body-undeclared")),
+        _ => Ok(()),
+    }
+}
+
+/// Each of the native request's parameters checked and serialized in turn, given to `place`
+/// in its location with the exact value the client takes, after the checks that need no
+/// context: each names a parameter the target declares in its location; a null value, an
+/// empty array and an empty object are undefined and contribute nothing; a value with a
+/// style is a scalar, or an array or object of scalars; a `content` parameter's value is
+/// its representation; and a path value that would be an empty segment cannot be sent.
+/// Returns the parameters that contribute something, by location and compared name.
+fn checked<'n>(
+    native: &Native<'n>,
+    profile: &Profile,
+    limits: &Limits,
+    control: &dyn WorkControl,
+    mut place: impl FnMut(ParameterLocation, &str, &Value),
+) -> Result<BTreeSet<(&'static str, Cow<'n, str>)>, Stop> {
     let unsendable = || refuse("parameter-value-unsendable");
     if native.parameters.len() > limits.reference_steps {
         return Err(refuse("parameter-limit"));
@@ -300,7 +366,7 @@ pub(crate) fn parameters(
             let text =
                 represented(*value, content, location, limits, budget).ok_or_else(unsendable)?;
             let value = Value::parse(text.as_bytes(), limits.clone()).map_err(|_| unsendable())?;
-            input = input.parameter_exact(parameter_location, name, &value);
+            place(parameter_location, name, &value);
             continue;
         }
         // A `simple` path expansion that is empty names another resource.
@@ -330,22 +396,9 @@ pub(crate) fn parameters(
         let text = canonical(*value, *location == "header", reserved, limits, budget)
             .ok_or_else(unsendable)?;
         let value = Value::parse(text.as_bytes(), limits.clone()).map_err(|_| unsendable())?;
-        input = input.parameter_exact(parameter_location, name, &value);
+        place(parameter_location, name, &value);
     }
-    // An absent or undefined required parameter, every path parameter included, cannot be
-    // sent.
-    for (location, name) in profile.required() {
-        #[cfg(test)]
-        EXAMINED.with(|e| e.set(e.get() + 1));
-        if !defined.contains(&(location, Cow::Borrowed(name))) {
-            return Err(refuse("parameter-required-absent"));
-        }
-    }
-    match (&native.body, &profile.body) {
-        (Some(_), None) => Err(refuse("body-undeclared")),
-        (None, Some(_)) if profile.body_required => Err(refuse("body-required-absent")),
-        _ => Ok(input),
-    }
+    Ok(defined)
 }
 
 /// The path a templated Paths key expands to with the native request's path values, each

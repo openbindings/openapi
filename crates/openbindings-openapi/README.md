@@ -137,9 +137,9 @@ application-owned execution with `OpenApi::with_transport` to invoke, or bind an
 transport over the same analysis with `OpenApi::share`. Listing and
 description claim `openbindings.binding-invoker.invokeBinding` exactly when a transport is
 bound, and `InvocationSupport::can_invoke` agrees: true for the two kinds only then.
-Preflight runs admission, source preparation, context reading, server election and
-security selection without input or a request, and predicts the challenge or refusal they
-give ([challenges](#embedding)).
+Preflight runs admission, source preparation, the checks a call makes of a member map's
+constants, context reading, server election and security selection without input or a
+request, and predicts the challenge or refusal they give ([challenges](#embedding)).
 
 Call the roles through the SDK's checked extensions: `KindDescriptorExt`,
 `SourceCheckerExt`, `SourcePullerExt` and `BindingInvokerExt`. For operation-name
@@ -308,6 +308,9 @@ each value, the name of the top-level input member that supplies it:
   with no slot for a required parameter, or one with no `body` slot for a required request
   body, make the binding unusable, and every call of it is refused before any request:
   a preflight refuses it too, and a pull's repair proposal must leave none of these.
+- A literal is in every call, so one a call refuses (a header value it cannot carry, a
+  `null` for a required parameter, a value for a parameter whose style OAS marks `n/a`,
+  a body its media cannot carry) refuses every call, and a preflight refuses it too.
 - The map computes nothing: no defaults, nesting or computation. Anything more is the
   JSONata string form, refused for now.
 
