@@ -51,18 +51,18 @@ native hosts retain `Send` when their futures and captured state are `Send`.
 
 This section states what the two kinds mean as this implementation applies them. Their
 meaning is the third revision of the candidate `openbindings.openapi-3.1@1` text, at
-specification commit `2e1e696`. Where the kinds allow something this implementation does
-not handle yet, it refuses before any request, and each part below says what it refuses
-for now; the kinds allow any refusal before the first request. One rule waits on a client
-change; see [content codings on the native host](#content-codings-on-the-native-host).
-Others need client changes to apply in full; see
-[what waits on the client](#what-waits-on-the-client).
+specification commit `67cc173`, which carries rulings R3-1, R3-2 and R3-4. Where the
+kinds allow something this implementation does not handle yet, it refuses before any
+request, and each part below says what it refuses for now; the kinds allow any refusal
+before the first request. One rule waits on a client change; see
+[content codings on the native host](#content-codings-on-the-native-host). Others need
+client changes to apply in full; see [what waits on the client](#what-waits-on-the-client).
 
 The candidate's conformance corpus runs as a test, `tests/conformance.rs`, through the
-SDK's binding invoker with a scripted transport. Of its 380 vectors, 229 pass and 151 are
+SDK's binding invoker with a scripted transport. Of its 383 vectors, 293 pass and 90 are
 refused before any request where the kinds send one or reach another outcome; none fails.
-Eight of those refusals wait on the client's explicit base URL. Every vector that does
-not pass is listed with its reason in `tests/fixtures/conformance/COVERAGE.txt`.
+Every vector that does not pass is listed with its reason in
+`tests/fixtures/conformance/COVERAGE.txt`.
 
 ### Source data
 
@@ -197,8 +197,9 @@ each value, the name of the top-level input member that supplies it:
 
 What the request carries:
 
-- `path` and `query` name declared parameters. An undeclared name or a parameter in
-  another location refuses before any request.
+- `path`, `query`, `header` and `cookie` name declared parameters; `header` names compare
+  ignoring ASCII case, the others exactly. An undeclared name or a parameter in another
+  location refuses before any request, and so do two `header` members equal ignoring case.
 - No schema of the description is evaluated: a value is neither validated against its
   parameter's declared type nor coerced, and a `default` supplies nothing, so a
   parameter's schema, typed or not, in any dialect, never decides whether a call can be
@@ -216,18 +217,36 @@ What the request carries:
   another resource. Nor can a templated path whose expansion, as the URL Standard
   serializes it, equals a concrete Paths key, since a request matches a concrete key
   first: with `/pets/{id}` and `/pets/mine` declared, `{"path": {"id": "mine"}}` refuses.
-- `header` and `cookie` parameters are outside the supported profile, so no operation
-  here declares one: a non-empty `header` or `cookie` member names nothing declared and
-  refuses. An empty object contributes nothing.
+- A value may be a scalar, an array of scalars or an object of scalars, serialized by the
+  parameter's `style` and `explode` with OAS's defaults: path `simple`, `label` and
+  `matrix`; query `form`, `spaceDelimited`, `pipeDelimited` and `deepObject`; header
+  `simple`; cookie `form`. Object members go in ascending order of their names' UTF-16
+  code units, and each number is its canonical numeral, before the client serializes the
+  value. An item or member value that is an array, an object or null, a combination OAS
+  marks `n/a`, and data holding its style's delimiter (a space under `spaceDelimited`, `|`
+  under `pipeDelimited`, `[` or `]` in a `deepObject` member name, `.` in an exploded
+  `label` item, `,` or `=` in a header's items or members) cannot be sent.
+- A header parameter is one field line, never percent-encoded, whose value is visible
+  US-ASCII, space and tab, not beginning or ending with either. One named
+  `Accept-Encoding`, `Content-Encoding` or `Content-Length` makes the target unusable
+  (`header-parameter-unusable`); so does a required one naming a connection, framing,
+  `Host`, `Cookie` or `Proxy-` field, or one that is not a token, and a value for such an
+  optional one refuses. A declared `User-Agent` is sent as supplied.
+- A cookie parameter is one `name=value` pair of one scalar, its value percent-encoded as
+  in a path, in one `Cookie` field in effective parameter order, then the elected
+  alternative's cookie API keys. A required cookie whose name is not a token makes the
+  target unusable (`cookie-parameter-unusable`); this implementation also refuses a value
+  for a cookie whose name the client would percent-encode.
 - An absent `body` sends no content; `"body": null` sends JSON null. A `body` on an
   operation that declares no request body refuses.
 - `null`, `[]` and `{}` are undefined values (RFC 6570 section 2.3) and contribute
   nothing: an optional query parameter so supplied sends no pair, and a required one,
   every path parameter included, refuses. The empty string is not undefined: it sends
   `name=` in the query.
-- Any other array or object parameter value, a parameter with `content`, a `style`
-  other than the location's default, or `allowReserved`, and a duplicate member name
-  anywhere in the value refuse. The kinds allow these refusals.
+- Refused for now, before any request: a parameter with `content`, whose query encoding in
+  the client spells a space `+` and `~` `%7E` where the kinds encode `%20` and keep `~`;
+  `allowReserved`, which the client applies to `'` where the kinds keep it encoded; and a
+  duplicate member name anywhere in the value. The kinds allow these refusals.
 - Any other member refuses, including the earlier `parameters` wrapper.
 - A required parameter that is absent or undefined, or a required request body that is
   absent, refuses before any challenge: no context could make that request sendable.
@@ -242,26 +261,25 @@ required. Nothing is dispatched until input closes; a second value refuses befor
 The effective servers are the operation's, else the Path Item's, else the document's. An
 Operation or Path Item `servers` that is absent or empty defers to the next level; only
 the document's, absent or empty, means one server at `/`, against the entry document's
-`location`. The client elects the first list present and resolves an implied `/` against
-the document declaring the empty list, so a target whose empty Operation or Path Item list
-hides a later list, or is declared in another document, refuses before any request until
-the client takes an explicit base URL (`server-deferral-unimplemented`). One effective
-server is used.
+`location`, even when the empty list is declared in another document. One effective
+server is used. The adapter substitutes and resolves the elected server URL itself and
+gives the client its URL Standard serialization as the request's base URL.
 
 - A relative server URL resolves against the `location` of the document that declares
   it, including one that a supplied variable value makes relative when the default is
   absolute. A relative server with no `location`, or one resolving to a URL that is not
-  `http` or `https`, cannot be used, and no challenge is offered for it: the only choice
-  that could satisfy it is a `baseUrl`, which this implementation refuses.
+  `http` or `https`, needs a base URL of the caller's own: the call asks for
+  `server.baseUrl` alone.
 - A variable takes the value supplied for it, else its `default`. A supplied value
   outside a declared `enum`, a non-string value, or a name the chosen server does not
   declare refuses before any request. A declared variable the URL does not use changes
   nothing.
 - With several effective servers, the caller chooses one at context `server`. Without a
-  choice the result is a challenge asking for `server.url`, with an `enum` of the
-  declared URLs this implementation can use. Variables already supplied are asked for
-  again as a constant, and only declarations that declare each of them, with a value
-  their `enum` allows, are offered; when none does, the call refuses.
+  choice the result is a challenge whose `server` is two titled `oneOf` branches: a
+  declared server, asking for `server.url` with an `enum` of the declared URLs this
+  implementation can use, or a base URL of the caller's own. Variables already supplied
+  are asked for again as a constant, and only declarations that declare each of them,
+  with a value their `enum` allows, are offered; when none does, the call refuses.
 
 The context's `server` is an object with optional members:
 
@@ -275,9 +293,11 @@ The context's `server` is an object with optional members:
   longer declare, is asked for again with the declared URLs.
 - `variables` is an object of string values keyed by variable name. It applies with one
   server too.
-- `baseUrl`, an absolute `http` or `https` base URL of the caller's own, exclusive of the
-  other two, is defined by the kinds but refused before any request here: the client
-  has no API for it yet.
+- `baseUrl`, an absolute `http` or `https` base URL of the caller's own with no userinfo,
+  query or fragment, exclusive of the other two, replaces the effective servers. Its URL
+  Standard serialization, less one trailing `/`, is where the path is appended, and its
+  origin is the destination. A base URL in any other form, or beside `url` or
+  `variables`, refuses before any request.
 
 A choice selects a declared destination; it is not an arbitrary override. A malformed
 choice refuses before effects. Several declarations of one URL count once when their
@@ -289,15 +309,15 @@ request: a server URL with a query or fragment, one that does not reach an `http
 `https` origin, one the URL Standard's parser rejects, a template variable without a
 declaration, a declaration without a string `default`, or an `enum` that is empty, holds
 a non-string or omits the default. An operation none of whose effective servers can be
-used is implementation-unsupported (`openbindings.openapi.server-profile-unimplemented`).
+used, and none of which needs a base URL, is implementation-unsupported
+(`openbindings.openapi.server-profile-unimplemented`).
 
 The target sent is the URL Standard's serialization of the URL built: lowercase scheme
 and host, the default port dropped, IDNA A-labels, IPv4 and IPv6 in their one spelling.
-The client sends the server URL as written, so until it takes an explicit base URL a
-server URL the parser would rewrite, such as `HTTPS://API.Example.TEST/v1`,
-`https://api.example.test:443`, `http://127.1` or a U-label host, is not used
-(`server-profile-unimplemented`), and a template whose supplied value would be rewritten
-refuses at call time. No request goes to a target the kinds would not send. A Paths key
+So `HTTPS://API.Example.TEST/v1`, `https://api.example.test:443`, `http://127.1` and a
+U-label host are sent in that one spelling. Only those may change: a server URL whose
+path the parser would change, such as one holding a space or a dot segment, cannot be
+sent, and neither can a target whose path or query the parser would still change. A Paths key
 holding a `.` or `..` segment, plain or percent-encoded, or a `\`, and two Paths keys with
 the same template hierarchy, such as `/pets/{petId}` and `/pets/{name}`, make their
 targets unusable (`path-dot-segment-unusable`, `path-template-ambiguous`).
@@ -307,9 +327,9 @@ document holds, is live input, whether the entry document is embedded or retriev
 the destination only when it is at the origin of the source's `location` as written, or
 when context names it: a `server.url` whose template begins with a literal scheme, with
 every variable of its scheme and authority supplied. Otherwise the call asks for that
-`server.url`, and those variables; a relative URL there, whose origin would come from the
-resource's own location, needs a base URL and refuses. Servers of the entry document
-apply as written.
+`server.url`, and those variables, or a base URL; a relative URL there, whose origin would
+come from the resource's own location, needs a base URL, which the call asks for alone.
+Servers of the entry document apply as written.
 
 The destination origin is the origin of the server URL after election, variable
 substitution and relative resolution, written as its canonical origin: the ASCII
@@ -318,8 +338,10 @@ a bracketed IPv6 address, and no port when it is the scheme's default). So
 `https://api.example.test:8443/v1/` has the destination `https://api.example.test:8443`.
 
 Server URLs come from the document and are untrusted, so their analysis is linear in the
-declarations. Each distinct list is analyzed once per prepared source and shared by every
-operation whose effective list it is; what it retains is charged to `result_bytes` once,
+declarations. The effective list is found before the client describes anything, and the
+client describes each distinct list once per prepared source, on the first operation
+that inherits it. Each list is analyzed once and shared by every operation whose
+effective list it is; what it retains is charged to `result_bytes` once,
 as it is built, and cancellation is checked between declarations. A template is never
 expanded past the client's `Limits::target_bytes`, the most a request target may hold:
 expanded with its defaults beyond it, the source's analysis stops as an exhausted budget
@@ -342,10 +364,13 @@ equivalent transport security carries it. The alternative used is:
    several are satisfied it asks which.
 
 All schemes of the chosen alternative apply together, and credentials of other
-alternatives are never sent. Equal alternatives count once. A defect disables only the
-alternative that has it: an API key at a header name that is not a token, that cannot be
-sent, or that names a field the kinds own ([fields the kinds set](#fields-the-kinds-set)),
-or two credentials in one header. When no alternative is usable at the destination, the
+alternatives are never sent. Alternatives with the same schemes count once, whatever scope
+or role names they list, which never change the request. A defect disables only the
+alternative that has it: an API key whose name is not a token, a header API key that
+cannot be sent or that names a field the kinds own
+([fields the kinds set](#fields-the-kinds-set)), two credentials at one name of a
+location, or a credential sharing a declared parameter's name in its location. When no
+alternative is usable at the destination, the
 call cannot be sent and refuses; a target whose every alternative has a defect is not
 offered by a pull (`security-header-unusable`).
 [Authenticated calls](#authenticated-calls) describes the credentials themselves.
@@ -376,14 +401,35 @@ with or without a body. Two declared keys equal under these comparisons, such as
 `boundary` or holds CR or LF, make the request body unusable: no body is sent, with or
 without `media`.
 
-Only JSON media are implemented: a body whose media is not `application/json` or a
-`+json` type refuses before any request. The client sends JSON only under an
-`application/` type, so a `+json` type under another top-level type refuses too. A
-request body none of whose keys is a JSON type or a range matching `application/json` is
-implementation-unsupported (`openbindings.openapi.request-media-unimplemented`), as is
-one whose JSON media declare an `encoding`. Without a body no media is chosen. JSON Patch
-and Merge Patch are `+json` media types, so a PATCH body in either is sent as its JSON
-text.
+The body becomes content by the first row of the kinds' content table that matches the
+media type chosen:
+
+| Media type | Body value | Content |
+| --- | --- | --- |
+| JSON: `application/json`, or a `+json` subtype under any type | Any JSON value | Its JSON text, numbers exact |
+| `application/x-www-form-urlencoded` | An object | Form fields, below |
+| `multipart/form-data` | An object | Refused for now |
+| Text: `text/*`, or any type with a `charset` | A string | Its UTF-8 octets; a charset other than UTF-8 or US-ASCII, or a non-ASCII string without `charset=utf-8`, refuses |
+| Any other but `multipart/*` | A canonical Base64 string | The octets it encodes |
+
+A body of another JSON type refuses before any request. JSON Patch and Merge Patch are
+`+json` media types, so a PATCH body in either is sent as its JSON text. Without a body
+no media is chosen. A request body whose only keys are `multipart/*` is
+implementation-unsupported (`openbindings.openapi.request-media-unimplemented`).
+
+A form body is fields in ascending order of the member names' UTF-16 code units, a
+member's own fields in order, each name and value percent-encoded as in a query and `~`
+as `%7E` too. A member whose Encoding Object sets `style`, `explode` or `allowReserved`
+is serialized as a `query` parameter with those fields would be; any other member is its
+value under its Encoding Object's `contentType`, or OAS's default for its property schema
+(`object` JSON, `string`, `number`, `integer` or `boolean` text, a `string` with
+`contentEncoding` its own text, a schema without `type` Base64 octets, none by the
+value's JSON type), with JSON compact and its members sorted, and a line break in text
+sent as `%0D%0A`. An array member is one field per item, and null contributes nothing.
+The client's own form encoder spells a space `+` and leaves `*` and `~` as written, so
+the adapter writes these octets itself. Refused for now: a property schema reached
+through `$ref`, a schema of another dialect or OAS 3.0's, whose defaults differ,
+`allowReserved`, and a `contentType` list or range, which the kinds exclude.
 
 In the 3.0 kind a request body on GET, HEAD or DELETE has no meaning: it is never sent, a
 supplied `body` refuses, and the proposed input schema has no `body`. In the 3.1 kind
@@ -406,9 +452,8 @@ such a body is sent when declared.
   `Content-Length`; and `Content-Language` and `Content-Location`, which a redirect that
   changes the method removes with the content. An alternative using one is unusable, and
   other alternatives stay usable.
-- **Cookies:** no cookie parameter or cookie API key is supported, so the adapter adds no
-  `Cookie` field, and a `Set-Cookie` never affects a later request. A host keeps no cookie
-  jar.
+- **Cookies:** the only cookies are cookie parameters and cookie API keys, in one `Cookie`
+  field; a `Set-Cookie` never affects a later request. A host keeps no cookie jar.
 - **`Accept-Encoding`** names only the codings removed; it is a host duty, described under
   [content codings on the native host](#content-codings-on-the-native-host).
 
@@ -585,7 +630,7 @@ prefix, and give no meaning to any other member, the earlier `configuration` inc
 
 | Member | Holds |
 | --- | --- |
-| `server` | `{url?, variables?}` naming a declared server and its variable values ([servers](#servers)); `{baseUrl}` is refused here |
+| `server` | `{url?, variables?}` naming a declared server and its variable values, or `{baseUrl}` replacing the effective servers ([servers](#servers)) |
 | `security` | An array of distinct scheme names, the exact set of one alternative; `[]` is the anonymous one ([security selection](#security-selection)) |
 | `credentials` | An object keyed by canonical origin, each value an object of credentials keyed by scheme name ([authenticated calls](#authenticated-calls)) |
 
@@ -706,7 +751,9 @@ anonymous operation.
 
 ## Authenticated calls
 
-The two private kinds support HTTP bearer tokens and API keys declared in headers. The
+The two private kinds support HTTP bearer and Basic credentials, `oauth2` and
+`openIdConnect` access tokens, and API keys declared in headers and cookies; query API
+keys are read and refused when elected ([what waits on the client](#what-waits-on-the-client)). The
 application supplies already obtained credentials in the attempt's context, under the
 canonical origin of the request's destination, then the scheme name; it owns acquisition,
 storage, trust, TLS and transport policy. The adapter never logs in, refreshes, retries,
@@ -739,15 +786,28 @@ nor a pull needs or stores secrets.
   or `https://api.example.test/tenant-a`, refuses before any request rather than counting
   as absent, so a misspelled origin never lets an anonymous alternative run in its place.
   A canonical origin of another scheme, such as `wss://`, is a key the kinds can read.
-- **Forms.** An API key and a bearer token are each a string. A credential for the
-  destination whose value is not its scheme's form refuses before any request. API-key
-  strings are opaque: empty strings are preserved, while the client's HTTP field
-  validation rejects malformed values. A bearer token must be an RFC 6750 `b64token`, so
-  an empty or malformed token refuses. The adapter does not judge whether a server will
-  accept a key.
-- **Bearer tokens and transport.** A bearer token goes only to an `https` origin or a
-  loopback host; at a plain `http` origin the bearer alternative is unusable. API keys
-  have no such rule and travel in clear over `http`.
+- **Forms.** An API key, an http bearer token and an `oauth2` or `openIdConnect` access
+  token are each a string; HTTP Basic is `{"username": <string>, "password": <string>}`
+  and nothing else. A credential for the destination whose value is not its scheme's form
+  refuses before any request. A header API key must be an HTTP field value, sent
+  unchanged; a cookie API key is sent unchanged, and since the client percent-encodes a
+  cookie's name and value, this implementation sends one only when both are RFC 3986
+  unreserved characters. A bearer or access token must be an RFC 6750 `b64token`, sent as
+  `Authorization: Bearer <token>`. Basic normalizes each string to Unicode Normalization
+  Form C, and the client joins them as `username:password`, encoded as UTF-8 and Base64
+  (RFC 7617 section 2); a user name holding `:`, or either string holding a control
+  character, refuses. The adapter does not judge whether a server will accept a
+  credential, and acquires no token.
+- **Bearer tokens and transport.** A bearer or access token goes only to an `https`
+  origin or a loopback host; at a plain `http` origin its alternative is unusable. API
+  keys and Basic have no such rule and travel in clear over `http`.
+- **Challenges.** A challenge asks for each credential under the destination origin, as
+  a `writeOnly` string, or for Basic as an object of two `writeOnly` strings. For an
+  `oauth2` or `openIdConnect` scheme the property carries the context interface's
+  `oauth2` annotation with the document's facts: the authorization code flow's endpoints,
+  else the implicit flow's `authorizationUrl` and the client credentials or password
+  flow's `tokenUrl`; OpenID Connect's discovery document as `metadataUrl`; and the scopes
+  the alternative names, with the descriptions a flow gives them.
 - **`security`** is an exact set of source-declared names with no duplicates and no
   ordering requirement, and it is optional: without it the alternative is chosen by the
   credentials supplied for the destination, as [security selection](#security-selection)
@@ -771,13 +831,13 @@ oversized portable error becomes `ERR_EXECUTION_FAILED`, with zero host entries 
 path, under its existing behavior. No truncated challenge is offered as a usable subset.
 These are implementation policies, not requirements imposed on generic interfaces.
 
-Basic, OAuth/OIDC schemes, mTLS, query/cookie keys and nonempty bearer/key security
-requirement arrays remain unsupported, and an effective alternative using one excludes
-that operation as a whole in this profile. A defect a kind rule names disables only its
-alternative: two credentials in one header (compared ignoring case), an API key whose
-name is not an HTTP field name, or one at a header name an API key cannot use
-([fields the kinds set](#fields-the-kinds-set)). An operation whose every alternative has
-such a defect is not offered. Other supported operations survive.
+mutualTLS and http schemes other than basic and bearer remain unsupported, and an
+effective alternative using one excludes that operation as a whole in this profile. A
+defect a kind rule names disables only its alternative: two credentials at one name of a
+location (header names compared ignoring case), an API key whose name is not a token, a
+header API key an API key cannot use ([fields the kinds set](#fields-the-kinds-set)), or
+a credential sharing a declared parameter's name. An operation whose every alternative
+has such a defect is not offered. Other supported operations survive.
 Missing runtime credentials are not schema loss or a reason to exclude an otherwise
 supported operation; a pull reports no runtime prerequisites, which the call's
 challenge describes.
@@ -788,24 +848,16 @@ Some rules of the kinds cannot be applied in full until the pinned client change
 the adapter could send a request the kinds would not, it refuses instead, which the kinds
 allow; none of these leaves a request unrefused that the kinds would refuse.
 
-- **An explicit base URL.** With a client call that replaces an operation's effective
-  servers with one absolute URL, the adapter would pass the URL Standard's serialization
-  of the server it elects. Until then it refuses: a server URL the parser would rewrite
-  (capital letters, a default port, `127.1`, a U-label host), an empty Operation or Path
-  Item `servers` list that hides a later list or is declared in another document, a
-  relative server with no `location` or one resolving to a URL that is not `http` or
-  `https`, and every context `server.baseUrl`. The corpus records eight vectors waiting on
-  it.
-- **`+json` media under any type.** The client sends JSON only under an `application/`
-  type, so a request body in a `+json` type under another top-level type, such as
-  `model/gltf+json`, refuses. Responses in such types are already read as JSON.
-- **Describing an operation without its servers.** Each operation's description builds
-  every inherited server description, which costs time and memory on a document with many
-  operations; the result is unchanged.
-- **Query pair order.** The client writes query pairs in the effective parameter order,
-  the Path Item's parameters with each overridden one in place and then the Operation's,
-  as the kinds do. Query API keys, which would follow in ascending order of scheme name,
-  are not supported here yet.
+- **Query API keys on a redirect.** The client's redirect step re-adds a query API key on
+  a same-origin redirect and removes the key's pairs from `Location`, where the kinds add
+  and remove none. So an elected alternative with a query API key refuses before any
+  request; the alternative still takes part in election and challenges.
+- **Cookie API key and cookie parameter names, and cookie key values.** The client
+  percent-encodes them, where the kinds send them unchanged, so this implementation sends
+  only those made of RFC 3986 unreserved characters and refuses the rest.
+- **Content parameters and `allowReserved`.** The client's query encoding of a `content`
+  parameter spells a space `+` and `~` `%7E`, and its reserved expansion passes `'`, where
+  the kinds encode `%20`, keep `~` and encode `'`. Both refuse here.
 - **A redirect's next target.** The client resolves `Location` as RFC 3986 does and sends
   the result as resolved; the kinds send its URL Standard serialization. Native and Fetch
   hosts parse the target that way, but a custom host sending the prepared target verbatim
@@ -871,12 +923,14 @@ blank line; either alone is used as is. `deprecated` is carried only when it is 
 String `tags` are carried in order without duplicates, and omitted when none remain.
 `idempotent` is never set, and `externalDocs`, examples and extensions are not carried.
 Its input schema describes the native request, and its binding carries no member map:
-`path` and `query` objects naming the declared parameters with their scalar types,
+`path` and `query` objects, and `header` and `cookie` objects when such parameters are
+declared, naming the declared parameters with their scalar types,
 `required` lists and `additionalProperties: false`, plus `body` when a request body is
 declared. A location
 member is required when any parameter in it is required, and `body` when the request
-body is. The schema describes only the locations an operation can carry here, so it has
-no `header` or `cookie` member. No output schema is projected. An added entry whose
+body is. A parameter whose schema is not one scalar type, such as an array or object,
+leaves the input undescribed and the target unoffered, though a call may still send it.
+No output schema is projected. An added entry whose
 source declares value constraints, response schemas or response headers this projection
 leaves out carries one `lossy` disclosure, `openbindings.openapi.schema-contract-not-projected`.
 A parameter schema member that restricts no value is not such a constraint: the JSON
@@ -940,14 +994,15 @@ caller contract here. This guard does not translate schemas or validate source-s
 Regression tests cover the 3.0 and 3.1 rules for GET and DELETE request bodies that
 [request media](#request-media) states.
 
-The supported profile uses GET, POST, PUT, PATCH and DELETE, declared HTTP(S) servers
-with variables and relative URLs, scalar path and query parameters, finite request
-bodies in JSON media, finite responses in any media, and supplied references. Forms,
-security acquisition, streaming delivery, richer parameter locations, callbacks,
-webhook services, ambiguous Path Item merges, and literal non-ASCII path templates
-are not implemented. A Paths key with a `.` or `..` segment, plain or percent-encoded,
+The supported profile uses GET, POST, PUT, PATCH, DELETE, HEAD and OPTIONS, declared
+HTTP(S) servers with variables and relative URLs or a caller's base URL, path, query,
+header and cookie parameters, finite request bodies in JSON, text, Base64 and
+form-urlencoded media, finite responses in any media, and supplied references.
+Multipart bodies, `content` parameters, `allowReserved`, mutualTLS, security
+acquisition, streaming delivery, callbacks, webhook services, ambiguous Path Item merges,
+and literal non-ASCII path templates are not implemented. A Paths key with a `.` or `..` segment, plain or percent-encoded,
 such as `/a/../b`, or a `\`, makes its targets unusable (`path-dot-segment-unusable`).
-HEAD, OPTIONS and TRACE operations remain outside this
+TRACE operations remain outside this
 implementation's invocation profile. Percent-encoded Unicode paths preserve their
 spelling; the client gap for literal Unicode is tracked separately. Response
 declarations, `default` included, never make an operation unsupported, whatever media
