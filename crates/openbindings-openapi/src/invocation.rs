@@ -564,13 +564,13 @@ fn prepare_request<T>(
     let mut input = unit.operation.request().cancellation(cancellation.clone());
     input = request::parameters(&native, profile, &options.limits, control, input)?;
     // A request matches a concrete Paths key before a templated one, so a templated target
-    // whose path expands to a concrete key cannot be sent: the server would read it as
-    // the other operation. A path of `simple` scalars is checked here, before any context
-    // is read; any other is checked on the target the client builds.
-    let templated = data.path.contains('{') && !p.concrete.is_empty();
+    // whose path expands to a concrete key cannot be sent: the server would read it as the
+    // other operation. The path is expanded here, within the target budget, before any
+    // context is read; the target the client builds is checked again below.
+    let templated = data.path.contains('{');
     if templated
-        && request::expanded_path(data.path, &native, profile, &options.limits)
-            .is_some_and(|path| p.concrete.contains(&analysis::uppercase_escapes(&path)))
+        && request::expanded_path(data.path, &native, profile, &options.limits)?
+            .is_some_and(|path| p.concrete.contains(&path))
     {
         return Err(refused());
     }
@@ -666,6 +666,7 @@ fn prepare_request<T>(
     let prepared = dynamic_openapi_client::advanced::prepare(input)
         .0
         .map_err(|_| refused())?;
+    // The checks made before context was read, on what the client built.
     if templated && concrete_target(prepared.target(), &base, &p.concrete) {
         return Err(refused());
     }
@@ -674,7 +675,7 @@ fn prepare_request<T>(
     if prepared
         .headers()
         .iter()
-        .any(|h| profile.declares("header", h.name()) && !ascii_field_value(h.value()))
+        .any(|h| profile.declares("header", h.name()) && !request::ascii_field_value(h.value()))
     {
         return Err(refused());
     }
@@ -699,16 +700,6 @@ fn prepare_request<T>(
             reauthentication,
         },
     ))
-}
-
-/// Whether a header parameter's value can be sent: visible US-ASCII characters, space and
-/// tab, not beginning or ending with space or tab (RFC 9110 section 5.5, without obs-text).
-fn ascii_field_value(value: &[u8]) -> bool {
-    value
-        .iter()
-        .all(|&b| b == b'\t' || (0x20..=0x7E).contains(&b))
-        && !value.first().is_some_and(|b| b" \t".contains(b))
-        && !value.last().is_some_and(|b| b" \t".contains(b))
 }
 
 /// Whether a target's path is the path a Paths key without templates gives with the same

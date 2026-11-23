@@ -8,7 +8,7 @@
 //! members the map does not name never reach the request. No schema of the description is
 //! evaluated either: the value's own JSON type selects how it is written.
 use crate::{
-    analysis::{Profile, Representation},
+    analysis::{PathStyle, Profile, Representation, Style},
     binding::{NATIVE, Slot},
 };
 use dynamic_openapi_client::{Limits, ParameterLocation, RequestBuilder, exact::Value};
@@ -194,11 +194,17 @@ pub(crate) fn parameters(
     // The parameters that contribute something: a null value, an empty array and an empty
     // object are undefined (RFC 6570 section 2.3) and contribute nothing.
     let mut defined = Vec::with_capacity(native.parameters.len());
+    // Every supplied header member by its name compared ignoring ASCII case, undefined ones
+    // included: two equal names cannot be sent, whatever their values.
+    let mut headers = BTreeSet::new();
     for (location, name, value) in &native.parameters {
         if control.is_cancelled() {
             return Err(InvocationError::cancelled());
         }
         if !profile.declares(location, name) {
+            return Err(refused());
+        }
+        if *location == "header" && !headers.insert(name.to_ascii_lowercase()) {
             return Err(refused());
         }
         if undefined(*value) {
@@ -240,7 +246,10 @@ pub(crate) fn parameters(
         }
         // A `simple` path expansion that is empty names another resource.
         if *location == "path"
-            && profile.simple_paths.contains(*name)
+            && profile
+                .path_styles
+                .get(*name)
+                .is_some_and(|path| path.style == Style::Simple)
             && (value.as_str() == Some("")
                 || value.elements().is_some_and(|mut items| {
                     items.next().and_then(|i| i.as_str()) == Some("") && items.next().is_none()
@@ -267,68 +276,299 @@ pub(crate) fn parameters(
 }
 
 /// The path a templated Paths key expands to with the native request's path values, each
-/// written as the client writes a scalar in `simple` style: its text, with every octet
-/// outside RFC 3986's unreserved set percent-encoded in uppercase. `None` when a value is
-/// not a scalar in `simple` style, whose expansion only the client writes.
+/// written as the client writes its style (RFC 6570's `{id}`, `{.id}` and `{;id}`, exploded
+/// or not, OAS section 4.8.12.6): every octet of a name, member name or value outside RFC
+/// 3986's unreserved set percent-encoded in uppercase, a `content` parameter's
+/// representation percent-encoded once, and the key's own percent-encoded triples in
+/// uppercase, as the concrete keys it is compared with are kept.
+///
+/// The expansion is never longer than `limits.target_bytes`: each piece is checked before it
+/// is written, and a longer path refuses, as the client would refuse its target. Data holding
+/// an exploded `label` item's delimiter refuses too (OA31-067), and so does a path with a `.`
+/// or `..` segment (OA31-068). `Ok(None)` when the client
+/// alone writes the expansion: a value a style cannot carry, which the client refuses.
 pub(crate) fn expanded_path(
     template: &str,
     native: &Native<'_>,
     profile: &Profile,
     limits: &Limits,
-) -> Option<String> {
-    let mut out = String::with_capacity(template.len());
+) -> Result<Option<String>, InvocationError> {
+    let mut out = PathWriter {
+        text: String::new(),
+        limit: limits.target_bytes,
+    };
     let mut rest = template;
     while let Some(open) = rest.find('{') {
-        out.push_str(&rest[..open]);
-        let close = rest[open..].find('}')? + open;
+        out.literal(&rest[..open])?;
+        let Some(close) = rest[open..].find('}').map(|close| close + open) else {
+            return Ok(None);
+        };
         let name = &rest[open + 1..close];
-        if !profile.simple_paths.contains(name) {
-            return None;
-        }
-        let value = native
+        let Some(value) = native
             .parameters
             .iter()
             .find(|(location, n, _)| *location == "path" && *n == name)
-            .map(|(_, _, value)| *value)?;
-        let text = match value.kind() {
-            JsonKind::String => Cow::Borrowed(value.as_str()?),
-            JsonKind::Boolean => Cow::Borrowed(value.text()),
-            JsonKind::Number => {
-                crate::number::canonical(value.number_text()?, limits.number_conversion_chars)?
-            }
-            _ => return None,
+            .map(|(_, _, value)| *value)
+        else {
+            return Ok(None);
         };
-        for byte in text.bytes() {
-            if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
-                out.push(char::from(byte));
-            } else {
-                out.push_str(&format!("%{byte:02X}"));
-            }
+        let written = match profile.content.get(&("path", name.to_owned())) {
+            Some(content) => match representation(value, *content, "path", limits) {
+                Some((text, _)) => {
+                    out.encoded(&text)?;
+                    true
+                }
+                None => false,
+            },
+            None => match profile.path_styles.get(name) {
+                Some(style) => out.styled(name, value, *style, limits.number_conversion_chars)?,
+                None => false,
+            },
+        };
+        if !written {
+            return Ok(None);
         }
         rest = &rest[close + 1..];
     }
-    out.push_str(rest);
-    Some(out)
+    out.literal(rest)?;
+    // A value producing a `.` or `..` segment cannot be sent (OA31-068): RFC 3986 would
+    // remove it, and the client refuses it.
+    if out
+        .text
+        .split('/')
+        .any(|segment| matches!(segment, "." | ".."))
+    {
+        return Err(InvocationError::refused());
+    }
+    Ok(Some(out.text))
+}
+
+/// A path written within a byte budget: nothing is appended past it.
+struct PathWriter {
+    text: String,
+    limit: usize,
+}
+impl PathWriter {
+    fn reserve(&mut self, bytes: usize) -> Result<(), InvocationError> {
+        if self
+            .text
+            .len()
+            .checked_add(bytes)
+            .is_none_or(|n| n > self.limit)
+        {
+            return Err(InvocationError::refused());
+        }
+        Ok(())
+    }
+    /// A delimiter, written as it is.
+    fn delimiter(&mut self, text: &str) -> Result<(), InvocationError> {
+        self.reserve(text.len())?;
+        self.text.push_str(text);
+        Ok(())
+    }
+    /// The key's own text, each percent-encoded triple's hexadecimal digits in uppercase.
+    fn literal(&mut self, text: &str) -> Result<(), InvocationError> {
+        self.reserve(text.len())?;
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+                && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
+            {
+                self.text.push('%');
+                self.text
+                    .push(char::from(bytes[i + 1].to_ascii_uppercase()));
+                self.text
+                    .push(char::from(bytes[i + 2].to_ascii_uppercase()));
+                i += 3;
+            } else {
+                let c = text[i..].chars().next().unwrap_or_default();
+                self.text.push(c);
+                i += c.len_utf8();
+            }
+        }
+        Ok(())
+    }
+    /// Data, with every octet outside RFC 3986's unreserved set percent-encoded in uppercase.
+    fn encoded(&mut self, text: &str) -> Result<(), InvocationError> {
+        let unreserved = |b: u8| b.is_ascii_alphanumeric() || b"-._~".contains(&b);
+        let length = text.bytes().fold(0usize, |n, b| {
+            n.saturating_add(if unreserved(b) { 1 } else { 3 })
+        });
+        self.reserve(length)?;
+        for b in text.bytes() {
+            if unreserved(b) {
+                self.text.push(char::from(b));
+            } else {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                self.text.push('%');
+                self.text.push(char::from(HEX[usize::from(b >> 4)]));
+                self.text.push(char::from(HEX[usize::from(b & 15)]));
+            }
+        }
+        Ok(())
+    }
+    /// One styled path value, as the client writes it. `Ok(false)` for a value the style
+    /// cannot carry: an item or member value that is not a scalar, or an undefined value.
+    fn styled(
+        &mut self,
+        name: &str,
+        value: JsonRef<'_>,
+        path: PathStyle,
+        chars: usize,
+    ) -> Result<bool, InvocationError> {
+        let explode = path.explode;
+        let dotted = |text: &str| path.style == Style::Label && explode && text.contains('.');
+        match value.kind() {
+            JsonKind::Array => {
+                let Some(items) = value.elements().and_then(|items| {
+                    items
+                        .map(|item| text(item, chars))
+                        .collect::<Option<Vec<_>>>()
+                }) else {
+                    return Ok(false);
+                };
+                if items.is_empty() {
+                    return Ok(false);
+                }
+                if items.iter().any(|item| dotted(item)) {
+                    return Err(InvocationError::refused());
+                }
+                match path.style {
+                    Style::Matrix if explode => {
+                        for item in &items {
+                            self.delimiter(";")?;
+                            self.encoded(name)?;
+                            if !item.is_empty() {
+                                self.delimiter("=")?;
+                            }
+                            self.encoded(item)?;
+                        }
+                    }
+                    style => {
+                        match style {
+                            Style::Label => self.delimiter(".")?,
+                            Style::Matrix => {
+                                self.delimiter(";")?;
+                                self.encoded(name)?;
+                                self.delimiter("=")?;
+                            }
+                            Style::Simple => {}
+                        }
+                        let separator = if style == Style::Label && explode {
+                            "."
+                        } else {
+                            ","
+                        };
+                        for (i, item) in items.iter().enumerate() {
+                            if i > 0 {
+                                self.delimiter(separator)?;
+                            }
+                            self.encoded(item)?;
+                        }
+                    }
+                }
+            }
+            JsonKind::Object => {
+                let Some(mut members) = value.members().and_then(|members| {
+                    members
+                        .map(|m| Some((m.name.as_str()?, text(m.value, chars)?)))
+                        .collect::<Option<Vec<_>>>()
+                }) else {
+                    return Ok(false);
+                };
+                if members.is_empty() {
+                    return Ok(false);
+                }
+                if members.iter().any(|(k, v)| dotted(k) || dotted(v)) {
+                    return Err(InvocationError::refused());
+                }
+                members.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+                match path.style {
+                    Style::Matrix if explode => {
+                        for (key, member) in &members {
+                            self.delimiter(";")?;
+                            self.encoded(key)?;
+                            if !member.is_empty() {
+                                self.delimiter("=")?;
+                            }
+                            self.encoded(member)?;
+                        }
+                    }
+                    style => {
+                        match style {
+                            Style::Label => self.delimiter(".")?,
+                            Style::Matrix => {
+                                self.delimiter(";")?;
+                                self.encoded(name)?;
+                                self.delimiter("=")?;
+                            }
+                            Style::Simple => {}
+                        }
+                        let separator = if style == Style::Label && explode {
+                            "."
+                        } else {
+                            ","
+                        };
+                        let joiner = if explode { "=" } else { "," };
+                        for (i, (key, member)) in members.iter().enumerate() {
+                            if i > 0 {
+                                self.delimiter(separator)?;
+                            }
+                            self.encoded(key)?;
+                            self.delimiter(joiner)?;
+                            self.encoded(member)?;
+                        }
+                    }
+                }
+            }
+            _ => {
+                let Some(scalar) = text(value, chars) else {
+                    return Ok(false);
+                };
+                match path.style {
+                    Style::Simple => {}
+                    Style::Label => self.delimiter(".")?,
+                    Style::Matrix => {
+                        self.delimiter(";")?;
+                        self.encoded(name)?;
+                        if !scalar.is_empty() {
+                            self.delimiter("=")?;
+                        }
+                    }
+                }
+                self.encoded(&scalar)?;
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// A scalar's text under a style: a string's characters, a boolean, or a number's canonical
+/// numeral within the client's numeral limit. `None` for anything else.
+fn text(value: JsonRef<'_>, chars: usize) -> Option<Cow<'_, str>> {
+    match value.kind() {
+        JsonKind::String => value.as_str().map(Cow::Borrowed),
+        JsonKind::Boolean => Some(Cow::Borrowed(value.text())),
+        JsonKind::Number => crate::number::canonical(value.number_text()?, chars),
+        _ => None,
+    }
 }
 
 /// A parameter value as the client serializes it under a style: a scalar, an array of
 /// scalars, or an object of scalars with its members in ascending order of their names'
 /// UTF-16 code units. A number is the canonical decimal numeral of its exact value, within
 /// the client's numeral limit. `None` when the value cannot be sent: an item or member
-/// value that is an array, an object or null, which OAS leaves undefined, or, in a header,
-/// an item or member holding `,` or `=`, which the recipient could not tell from the
-/// delimiters.
+/// value that is an array, an object or null, which OAS leaves undefined; in a header, an
+/// item or member holding `,` or `=`, which the recipient could not tell from the
+/// delimiters, or a field value the header could not carry (OA31-071).
 fn canonical(value: JsonRef<'_>, header: bool, limits: &Limits) -> Option<String> {
-    fn scalar(value: JsonRef<'_>, chars: usize) -> Option<Cow<'_, str>> {
-        match value.kind() {
-            JsonKind::String | JsonKind::Boolean => Some(Cow::Borrowed(value.text())),
-            JsonKind::Number => crate::number::canonical(value.number_text()?, chars),
-            _ => None,
-        }
-    }
     let chars = limits.number_conversion_chars;
     let delimited = |text: &str| header && text.contains([',', '=']);
-    match value.kind() {
+    // The pieces in the order the field value writes them, for the header check.
+    let mut pieces: Vec<Cow<'_, str>> = Vec::new();
+    let text = match value.kind() {
         JsonKind::Array => {
             let mut text = String::from("[");
             for (i, item) in value.elements()?.enumerate() {
@@ -338,10 +578,18 @@ fn canonical(value: JsonRef<'_>, header: bool, limits: &Limits) -> Option<String
                 if item.as_str().is_some_and(delimited) {
                     return None;
                 }
-                text.push_str(&scalar(item, chars)?);
+                let scalar = self::text(item, chars)?;
+                if item.kind() == JsonKind::String {
+                    text.push_str(item.text());
+                } else {
+                    text.push_str(&scalar);
+                }
+                if header {
+                    pieces.push(scalar);
+                }
             }
             text.push(']');
-            Some(text)
+            text
         }
         JsonKind::Object => {
             let mut members: Vec<_> = value.members()?.collect();
@@ -364,29 +612,91 @@ fn canonical(value: JsonRef<'_>, header: bool, limits: &Limits) -> Option<String
                 }
                 text.push_str(member.name.text());
                 text.push(':');
-                text.push_str(&scalar(member.value, chars)?);
+                let scalar = self::text(member.value, chars)?;
+                if member.value.kind() == JsonKind::String {
+                    text.push_str(member.value.text());
+                } else {
+                    text.push_str(&scalar);
+                }
+                if header {
+                    pieces.push(Cow::Borrowed(member.name.as_str()?));
+                    pieces.push(scalar);
+                }
             }
             text.push('}');
-            Some(text)
+            text
         }
-        _ => scalar(value, chars).map(Cow::into_owned),
-    }
+        _ => {
+            let scalar = self::text(value, chars)?;
+            let text = if value.kind() == JsonKind::String {
+                value.text().to_owned()
+            } else {
+                scalar.clone().into_owned()
+            };
+            if header {
+                pieces.push(scalar);
+            }
+            text
+        }
+    };
+    (!header || field_pieces(&pieces)).then_some(text)
+}
+
+/// Whether the pieces of a `simple` header value, joined by its delimiters `,` and `=`, make
+/// a field value a header parameter can carry: visible US-ASCII characters, space and tab,
+/// not beginning or ending with space or tab (RFC 9110 section 5.5, without obs-text). The
+/// delimiters are visible, so only the first and last pieces can put space at an edge.
+fn field_pieces(pieces: &[Cow<'_, str>]) -> bool {
+    let edge = |b: Option<&u8>| b.is_some_and(|b| b" \t".contains(b));
+    pieces.iter().all(|piece| {
+        piece
+            .bytes()
+            .all(|b| b == b'\t' || (0x20..=0x7E).contains(&b))
+    }) && !pieces.first().is_some_and(|p| edge(p.as_bytes().first()))
+        && !pieces.last().is_some_and(|p| edge(p.as_bytes().last()))
+}
+
+/// Whether a header parameter's value can be sent: visible US-ASCII characters, space and
+/// tab, not beginning or ending with space or tab (RFC 9110 section 5.5, without obs-text).
+pub(crate) fn ascii_field_value(value: &[u8]) -> bool {
+    value
+        .iter()
+        .all(|&b| b == b'\t' || (0x20..=0x7E).contains(&b))
+        && !value.first().is_some_and(|b| b" \t".contains(b))
+        && !value.last().is_some_and(|b| b" \t".contains(b))
 }
 
 /// A `content` parameter's value as the JSON text the client takes for it (OA31-063): under
 /// JSON, its compact JSON text, which the client writes as it is; under text, a JSON string
 /// of a string's characters or a number's or boolean's text. The client percent-encodes
 /// the representation once in a path, form-serializes it in a query and sends it as it is
-/// in a header or cookie. `None` when it cannot be sent: an array or object under text, a
-/// non-ASCII string under text without `charset=utf-8`, a path representation that is
-/// empty, `.` or `..`, or a cookie representation that is not cookie-octets. In a query, a
-/// line break in text is first made CR LF, as a media-branch form value's is (OA31-081).
+/// in a header or cookie. `None` when it cannot be sent: see [`representation`].
 fn represented(
     value: JsonRef<'_>,
     content: Representation,
     location: &str,
     limits: &Limits,
 ) -> Option<String> {
+    let (representation, json) = representation(value, content, location, limits)?;
+    Some(if json {
+        representation.into_owned()
+    } else {
+        serde_json_compat::to_string(representation.as_ref()).ok()?
+    })
+}
+
+/// A `content` parameter's representation, and whether it is JSON text. `None` when it
+/// cannot be sent: an array or object under text, a non-ASCII string under text without
+/// `charset=utf-8`, a path representation that is empty, `.` or `..`, a header
+/// representation that is not a field value a header parameter can carry, or a cookie
+/// representation that is not cookie-octets. In a query, a line break in text is first made
+/// CR LF, as a media-branch form value's is (OA31-081).
+fn representation<'v>(
+    value: JsonRef<'v>,
+    content: Representation,
+    location: &str,
+    limits: &Limits,
+) -> Option<(Cow<'v, str>, bool)> {
     let chars = limits.number_conversion_chars;
     let (representation, json) = match content {
         Representation::Json => {
@@ -394,12 +704,7 @@ fn represented(
             (Cow::Owned(text), true)
         }
         Representation::Text { utf8 } => {
-            let text = match value.kind() {
-                JsonKind::String => Cow::Borrowed(value.as_str()?),
-                JsonKind::Boolean => Cow::Borrowed(value.text()),
-                JsonKind::Number => crate::number::canonical(value.number_text()?, chars)?,
-                _ => return None,
-            };
+            let text = text(value, chars)?;
             if !utf8 && !text.is_ascii() {
                 return None;
             }
@@ -417,14 +722,11 @@ fn represented(
     };
     match location {
         "path" if matches!(representation.as_ref(), "" | "." | "..") => return None,
+        "header" if !ascii_field_value(representation.as_bytes()) => return None,
         "cookie" if !crate::analysis::cookie_octets(&representation) => return None,
         _ => {}
     }
-    Some(if json {
-        representation.into_owned()
-    } else {
-        serde_json_compat::to_string(representation.as_ref()).ok()?
-    })
+    Some((representation, json))
 }
 
 /// Whether a parameter value is undefined in RFC 6570's sense: `null`, `[]` or `{}`.
@@ -506,6 +808,180 @@ mod tests {
                 .as_deref(),
             Some(r#"[1,{"a":null}]"#)
         );
+    }
+
+    #[test]
+    fn a_path_expansion_is_never_longer_than_the_target_budget() {
+        use crate::{Kind, Options, analysis};
+        // One template naming the same parameter 2,048 times.
+        let template: String = "/{id}".repeat(2048);
+        let document = serde_json_compat::json!({
+            "openapi": "3.1.2",
+            "info": {"title": "Long", "version": "1"},
+            "servers": [{"url": "https://a.test"}],
+            "paths": {
+                "/health": {"get": {"responses": {"204": {"description": "empty"}}}},
+                template.as_str(): {"get": {
+                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                    "responses": {"204": {"description": "empty"}}
+                }}
+            }
+        });
+        let data =
+            JsonValue::parse(serde_json_compat::json!({"document": document}).to_string()).unwrap();
+        let control = std::sync::atomic::AtomicBool::new(false);
+        let prepared = analysis::prepare(
+            Kind::OpenApi31,
+            &data,
+            &Options::default(),
+            &control,
+            &dynamic_openapi_client::Cancellation::default(),
+        )
+        .unwrap();
+        let profile = prepared
+            .unit(&template, "get")
+            .unwrap()
+            .1
+            .profile
+            .as_ref()
+            .unwrap();
+        let input =
+            JsonValue::parse(format!(r#"{{"path":{{"id":"{}"}}}}"#, "a".repeat(64))).unwrap();
+        let native = identity(Some(&input)).unwrap();
+        let limits = Limits {
+            target_bytes: 4096,
+            ..Limits::default()
+        };
+        // The expansion would be 133,120 bytes; it refuses at the budget instead of being
+        // built, and one that fits is written in full.
+        assert_eq!(
+            expanded_path(&template, &native, profile, &limits)
+                .unwrap_err()
+                .code(),
+            "ERR_REFUSED"
+        );
+        let fits = Limits {
+            target_bytes: 2048 * 65,
+            ..Limits::default()
+        };
+        let path = expanded_path(&template, &native, profile, &fits)
+            .unwrap()
+            .unwrap();
+        assert_eq!(path.len(), 2048 * 65);
+        let short = Limits {
+            target_bytes: 2048 * 65 - 1,
+            ..Limits::default()
+        };
+        assert!(expanded_path(&template, &native, profile, &short).is_err());
+    }
+
+    #[test]
+    fn each_path_style_is_expanded_as_the_client_writes_it() {
+        use crate::{Kind, Options, analysis};
+        // Every path style and `explode`, with scalars, arrays and objects, compared with
+        // the path of the target the client builds from the same values.
+        let mut paths = serde_json_compat::Map::new();
+        let styles = [
+            ("simple", false),
+            ("simple", true),
+            ("label", false),
+            ("label", true),
+            ("matrix", false),
+            ("matrix", true),
+        ];
+        for (style, explode) in styles {
+            paths.insert(
+                format!("/{style}/{explode}/{{p}}/x%2fy/{{p}}"),
+                serde_json_compat::json!({"get": {
+                    "parameters": [{"name": "p", "in": "path", "required": true, "style": style, "explode": explode, "schema": {}}],
+                    "responses": {"204": {"description": "empty"}}
+                }}),
+            );
+        }
+        paths.insert(
+            "/content/{p}".into(),
+            serde_json_compat::json!({"get": {
+                "parameters": [{"name": "p", "in": "path", "required": true, "content": {"application/json": {}}}],
+                "responses": {"204": {"description": "empty"}}
+            }}),
+        );
+        let document = serde_json_compat::json!({
+            "openapi": "3.1.2",
+            "info": {"title": "Styles", "version": "1"},
+            "servers": [{"url": "https://a.test/base"}],
+            "paths": paths
+        });
+        let data =
+            JsonValue::parse(serde_json_compat::json!({"document": document}).to_string()).unwrap();
+        let control = std::sync::atomic::AtomicBool::new(false);
+        let prepared = analysis::prepare(
+            Kind::OpenApi31,
+            &data,
+            &Options::default(),
+            &control,
+            &dynamic_openapi_client::Cancellation::default(),
+        )
+        .unwrap();
+        let limits = Limits::default();
+        let values = [
+            r#""a b/c~é""#,
+            r#""""#,
+            "1e2",
+            "-0.50",
+            "true",
+            r#"["x","y z",""]"#,
+            r#"["","w"]"#,
+            r#"{"b":"2","a":"1 1","é":""}"#,
+            r#"{"k":""}"#,
+            r#"[1,false]"#,
+        ];
+        let mut compared = 0;
+        let templates = styles
+            .iter()
+            .map(|(style, explode)| format!("/{style}/{explode}/{{p}}/x%2fy/{{p}}"))
+            .chain(["/content/{p}".to_owned()]);
+        for template in templates {
+            let (_, unit) = prepared.unit(&template, "get").unwrap();
+            let profile = unit.profile.as_ref().unwrap();
+            for value in values {
+                let input = JsonValue::parse(format!(r#"{{"path":{{"p":{value}}}}}"#)).unwrap();
+                let native = identity(Some(&input)).unwrap();
+                let control = std::sync::atomic::AtomicBool::new(false);
+                // A value the adapter refuses before expanding, such as an empty `simple`
+                // expansion, is not expanded at all.
+                let Ok(given) = parameters(
+                    &native,
+                    profile,
+                    &limits,
+                    &control,
+                    unit.operation.request(),
+                ) else {
+                    continue;
+                };
+                let built = dynamic_openapi_client::advanced::prepare(given).0.ok();
+                let expanded = expanded_path(&template, &native, profile, &limits);
+                match (built, expanded) {
+                    (Some(request), Ok(Some(path))) => {
+                        let target = request.target();
+                        let built = target.strip_prefix("https://a.test/base").unwrap();
+                        assert_eq!(
+                            analysis::uppercase_escapes(built),
+                            path,
+                            "{template} {value}"
+                        );
+                        compared += 1;
+                    }
+                    // The client refuses a value the adapter does not expand or refuses.
+                    (None, Ok(None) | Err(_)) => {}
+                    (built, expanded) => panic!(
+                        "{template} {value}: the client built {:?}, the adapter expanded {:?}",
+                        built.map(|r| r.target().to_owned()),
+                        expanded.map_err(|e| e.code().to_owned())
+                    ),
+                }
+            }
+        }
+        assert!(compared >= 50, "{compared} expansions compared");
     }
 
     #[test]

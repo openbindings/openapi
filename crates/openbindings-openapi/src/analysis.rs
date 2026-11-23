@@ -122,6 +122,19 @@ pub(crate) enum Representation {
         utf8: bool,
     },
 }
+/// A path parameter's style (OAS's `simple`, `label` or `matrix`) and its `explode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PathStyle {
+    pub style: Style,
+    pub explode: bool,
+}
+/// The styles a path parameter can have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Style {
+    Simple,
+    Label,
+    Matrix,
+}
 pub(crate) struct Profile {
     /// The effective servers, one per distinct URL, at least one of them usable, shared
     /// with every operation whose effective list they are and charged once with it.
@@ -135,8 +148,9 @@ pub(crate) struct Profile {
     /// The parameters with `content`, by location and compared name, with how their one
     /// media type represents a value.
     pub content: BTreeMap<(&'static str, String), Representation>,
-    /// The path parameters in `simple` style, whose expansion can be empty.
-    pub simple_paths: BTreeSet<String>,
+    /// Each path parameter with a style, by name: its style and whether it explodes. A
+    /// `simple` expansion can be empty.
+    pub path_styles: BTreeMap<String, PathStyle>,
     /// The declared request body's media, when the operation has a request body.
     pub body: Option<crate::media::RequestMedia>,
     /// Whether the declared request body is required.
@@ -706,7 +720,7 @@ fn profile(
     let mut parameters: BTreeMap<&'static str, BTreeMap<String, bool>> = BTreeMap::new();
     let mut unsendable = BTreeSet::new();
     let mut content = BTreeMap::new();
-    let mut simple_paths = BTreeSet::new();
+    let mut path_styles = BTreeMap::new();
     for param in d.parameters.iter() {
         let location = match param.location() {
             ParameterLocation::Path => "path",
@@ -787,8 +801,17 @@ fn profile(
         {
             return Err("parameter-representation-unimplemented".into());
         }
-        if location == "path" && style.as_deref() == Some("simple") {
-            simple_paths.insert(name.clone());
+        if location == "path" && raw.get("content").is_none() {
+            let style = match style.as_deref() {
+                Some("label") => Style::Label,
+                Some("matrix") => Style::Matrix,
+                _ => Style::Simple,
+            };
+            let explode = raw
+                .get("explode")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            path_styles.insert(name.clone(), PathStyle { style, explode });
         }
         parameters
             .entry(location)
@@ -853,7 +876,7 @@ fn profile(
         parameters,
         unsendable,
         content,
-        simple_paths,
+        path_styles,
     })
 }
 /// How a `content` parameter's one media type represents its value, `Ok(None)` when the

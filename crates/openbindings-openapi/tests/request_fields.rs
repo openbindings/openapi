@@ -549,3 +549,87 @@ async fn a_content_parameter_is_its_representation_placed_by_location() {
         }
     }
 }
+
+#[tokio::test]
+async fn closed_input_that_cannot_be_sent_is_refused_before_credentials_are_asked_for() {
+    // A secured target asks for its credential only once every check that needs no context
+    // has passed: a header value that cannot be sent, and a label or matrix path expanding to
+    // a concrete Paths key, refuse first.
+    for (kind, version) in KINDS {
+        let path = |name: &str, style: &str| {
+            json!({"get": {
+                "parameters": [
+                    {"name": name, "in": "path", "required": true, "style": style, "schema": {"type": "string"}},
+                    {"name": "X-Tag", "in": "header", "schema": {"type": "string"}}
+                ],
+                "responses": {"204": {"description": "empty"}}
+            }})
+        };
+        let concrete = json!({"get": {"responses": {"204": {"description": "empty"}}}});
+        let document = json!({
+            "openapi": version,
+            "info": {"title": "Order", "version": "1"},
+            "servers": [{"url": ORIGIN}],
+            "components": {"securitySchemes": {"Token": {"type": "http", "scheme": "bearer"}}},
+            "security": [{"Token": []}],
+            "paths": {
+                "/label/{id}": path("id", "label"),
+                "/label/.mine": concrete,
+                "/matrix/{id}": path("id", "matrix"),
+                "/matrix/;id=mine": concrete,
+            }
+        });
+        let src = source(kind, &document, None);
+        for (target, id, header, expected) in [
+            ("/label/{id}", "mine", None, "ERR_REFUSED"),
+            ("/matrix/{id}", "mine", None, "ERR_REFUSED"),
+            ("/label/{id}", "rex", Some(" leading"), "ERR_REFUSED"),
+            ("/label/{id}", "rex", Some("trailing\t"), "ERR_REFUSED"),
+            ("/label/{id}", "rex", Some("caf\u{e9}"), "ERR_REFUSED"),
+            // Another value, with a header that can be sent, is asked for the credential.
+            ("/label/{id}", "rex", Some("ok"), "CONTEXT_REQUIRED"),
+            ("/matrix/{id}", "rex", None, "CONTEXT_REQUIRED"),
+        ] {
+            let mut input = json!({"path": {"id": id}});
+            if let Some(header) = header {
+                input["header"] = json!({"X-Tag": header});
+            }
+            assert_eq!(
+                send(&src, target, "get", &input.to_string())
+                    .await
+                    .unwrap_err(),
+                expected,
+                "{version} {target} {input}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_undefined_header_member_does_not_hide_an_equal_name() {
+    // Two `header` members equal ignoring case cannot be sent, whatever their values: an
+    // undefined one is still a member.
+    for (kind, version) in KINDS {
+        let mut document = document(version);
+        document["paths"]["/tagged"] = json!({"get": {
+            "parameters": [{"name": "X-Tag", "in": "header", "schema": {"type": "string"}}],
+            "responses": {"204": {"description": "empty"}}
+        }});
+        let src = source(kind, &document, None);
+        for input in [
+            r#"{"header":{"X-Tag":null,"x-tag":"ok"}}"#,
+            r#"{"header":{"x-tag":"ok","X-TAG":null}}"#,
+            r#"{"header":{"X-Tag":null,"x-tag":null}}"#,
+        ] {
+            assert_eq!(
+                send(&src, "/tagged", "get", input).await.unwrap_err(),
+                "ERR_REFUSED",
+                "{version} {input}"
+            );
+        }
+        let wire = send(&src, "/tagged", "get", r#"{"header":{"x-tag":"ok"}}"#)
+            .await
+            .unwrap();
+        assert_eq!(wire.header("x-tag"), Some("ok"));
+    }
+}
