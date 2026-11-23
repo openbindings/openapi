@@ -240,7 +240,8 @@ pub(crate) fn parameters(
     }
     // The parameters that contribute something: a null value, an empty array and an empty
     // object are undefined (RFC 6570 section 2.3) and contribute nothing.
-    let mut defined = Vec::with_capacity(native.parameters.len());
+    // Kept as a set, so checking each required parameter against them is one lookup.
+    let mut defined = BTreeSet::new();
     // Every supplied header member by its name compared ignoring ASCII case, undefined ones
     // included: two equal names cannot be sent, whatever their values.
     let mut headers = BTreeSet::new();
@@ -283,7 +284,7 @@ pub(crate) fn parameters(
         {
             return Err(refuse("parameter-unsendable"));
         }
-        defined.push((*location, compared));
+        defined.insert((*location, compared));
         let parameter_location = match *location {
             "path" => ParameterLocation::Path,
             "query" => ParameterLocation::Query,
@@ -334,7 +335,9 @@ pub(crate) fn parameters(
     // An absent or undefined required parameter, every path parameter included, cannot be
     // sent.
     for (location, name) in profile.required() {
-        if !defined.iter().any(|(l, n)| *l == location && n == name) {
+        #[cfg(test)]
+        EXAMINED.with(|e| e.set(e.get() + 1));
+        if !defined.contains(&(location, Cow::Borrowed(name))) {
             return Err(refuse("parameter-required-absent"));
         }
     }
@@ -925,8 +928,70 @@ fn undefined(value: JsonRef<'_>) -> bool {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Lookups made while checking that every required parameter is supplied.
+    static EXAMINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn required_parameters_are_checked_in_linear_work() {
+        use crate::{Kind, Options, analysis};
+        // A target requiring 2,000 query parameters, all supplied, under a host that raises
+        // the client's parameter limit to admit them.
+        const N: usize = 2000;
+        let declared: Vec<_> = (0..N)
+            .map(|i| serde_json_compat::json!({"name": format!("p{i}"), "in": "query", "required": true, "schema": {"type": "string"}}))
+            .collect();
+        let document = serde_json_compat::json!({
+            "openapi": "3.1.2",
+            "info": {"title": "Wide", "version": "1"},
+            "servers": [{"url": "https://a.test"}],
+            "paths": {"/wide": {"get": {
+                "parameters": declared,
+                "responses": {"204": {"description": "empty"}}
+            }}}
+        });
+        let data =
+            JsonValue::parse(serde_json_compat::json!({"document": document}).to_string()).unwrap();
+        let control = std::sync::atomic::AtomicBool::new(false);
+        let prepared = analysis::prepare(
+            Kind::OpenApi31,
+            &data,
+            &Options::default(),
+            &control,
+            &dynamic_openapi_client::Cancellation::default(),
+        )
+        .unwrap();
+        let (_, unit) = prepared.unit("/wide", "get").unwrap();
+        let profile = unit.profile.as_ref().unwrap();
+        let query: serde_json_compat::Map<_, _> = (0..N)
+            .map(|i| (format!("p{i}"), serde_json_compat::json!("v")))
+            .collect();
+        let input =
+            JsonValue::parse(serde_json_compat::json!({"query": query}).to_string()).unwrap();
+        let native = identity(Some(&input)).unwrap();
+        let limits = Limits {
+            reference_steps: N,
+            ..Limits::default()
+        };
+        EXAMINED.with(|e| e.set(0));
+        assert!(
+            parameters(
+                &native,
+                profile,
+                &limits,
+                &control,
+                unit.operation.request()
+            )
+            .is_ok()
+        );
+        let examined = EXAMINED.with(std::cell::Cell::get);
+        assert!(examined <= 2 * N, "{examined} examined for {N} parameters");
+    }
 
     fn native(map: &str, input: Option<&str>) -> (Vec<(String, String, String)>, Option<String>) {
         let map = JsonValue::parse(map).unwrap();
