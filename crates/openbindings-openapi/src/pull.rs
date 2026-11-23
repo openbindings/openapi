@@ -214,7 +214,8 @@ struct Pull<'a> {
     /// What remains of the report's own budget, `Options.result_bytes`, beside the
     /// additions' bound. Every report entry is charged as it is written, and a schema an
     /// entry copies is checked against what remains before it is copied, so bindings that
-    /// each copy one proposal cannot build more than the budget.
+    /// each copy one proposal cannot build more than the budget; the whole encoded report
+    /// is held to the budget once it is built.
     report: usize,
     /// How an existing operation's slot compares with a target's offer, by the operation's
     /// key, the target and the slot, so bindings sharing all three are compared once.
@@ -1023,9 +1024,15 @@ impl<'a> Pull<'a> {
         if let Some(limitation) = limitation {
             report.insert("limitation", limitation);
         }
+        // Entries were charged as they were written, so building stops early; the whole
+        // encoded report, with its keys, arrays and separators, is held to the budget too.
+        let report = object(report)?;
+        if report.0.len() > limit {
+            return Err(Error::new(ErrorKind::Limit, "pull-report-limit"));
+        }
         let result = object(BTreeMap::from([
             ("additions", additions),
-            ("report", object(report)?),
+            ("report", report),
         ]))?;
         // The only parse of the result; every part above was encoded once.
         JsonValue::parse(result.0)
@@ -1533,6 +1540,51 @@ mod tests {
         );
         // One comparison of the input slot, then one of each common property, once.
         assert_eq!(provider.comparisons.load(Ordering::Relaxed), 1 + PROPERTIES);
+    }
+
+    #[test]
+    fn the_report_budget_counts_the_whole_encoded_report() {
+        let description = serde_json_compat::json!({
+            "openapi": "3.1.2",
+            "info": {"title": "Empty", "version": "1"},
+            "paths": {}
+        });
+        let request = || {
+            PullRequest::new(
+                document(
+                    &description,
+                    serde_json_compat::json!({}),
+                    serde_json_compat::json!({}),
+                ),
+                "api",
+            )
+        };
+        let pull = |result_bytes| {
+            let options = crate::Options {
+                result_bytes,
+                ..Default::default()
+            };
+            OpenApi::new(options)
+                .unwrap()
+                .pull(&request(), &CancellationToken::new())
+        };
+        let result = pull(1 << 20).unwrap();
+        let report = JsonValue::parse(result.value().value().text())
+            .unwrap()
+            .get("report")
+            .unwrap()
+            .text()
+            .len();
+        // The empty additions fit in two bytes; the empty report, with its keys, arrays and
+        // separators, does not.
+        let error = pull(2).err().unwrap();
+        assert_eq!(
+            (error.kind(), error.code()),
+            (ErrorKind::Limit, "pull-report-limit")
+        );
+        assert!(pull(report).is_ok());
+        let error = pull(report - 1).err().unwrap();
+        assert_eq!(error.code(), "pull-report-limit");
     }
 
     #[test]
