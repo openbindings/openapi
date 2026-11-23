@@ -48,6 +48,29 @@ pub(crate) struct BindingData<'a> {
     pub output: Option<OutputMap<'a>>,
 }
 
+impl BindingData<'_> {
+    /// Why a call cannot use this data with `profile`'s target, before it reads its input, or
+    /// `None` when it can: a member map slot naming a parameter the target does not declare
+    /// in that location, or a `body` slot for a target without a request body
+    /// (`member-map-unusable`), and a `media` no declared key matches (`media-unmatched`).
+    /// A call refuses with this reason, and a pull proposes a repair only where it is `None`.
+    pub fn unusable(&self, profile: &crate::analysis::Profile) -> Option<&'static str> {
+        if self
+            .input
+            .is_some_and(|map| !crate::request::usable(map, profile))
+        {
+            return Some("member-map-unusable");
+        }
+        if self
+            .media
+            .is_some_and(|media| !profile.body.as_ref().is_some_and(|b| b.matches(media)))
+        {
+            return Some("media-unmatched");
+        }
+        None
+    }
+}
+
 /// An output member map: the response view's shape with each value replaced by the name
 /// of the output member that holds it. Nothing is evaluated.
 pub(crate) struct OutputMap<'a> {

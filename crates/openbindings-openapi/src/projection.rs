@@ -26,7 +26,7 @@ use crate::{
     Error, ErrorKind, Kind,
     analysis::{self, Profile, Unit},
     check,
-    media::{Media, RequestMedia, Row},
+    media::{Media, Row},
 };
 use dynamic_openapi_client::{
     Cancellation, Document, ParameterLocation,
@@ -977,19 +977,6 @@ impl<'a> Projector<'a> {
         Ok(J::Obj(members))
     }
 
-    /// Whether some form body can be sent under the media `written` elects. The form with
-    /// no members can be, unless this implementation sends nothing under the form's
-    /// representation whatever its members: its schema reached through `$ref` or written
-    /// in another dialect, OpenAPI 3.0's Schema Object among them, or an Encoding Object
-    /// it cannot use. The content table's own writer decides.
-    fn form_sendable(&self, requested: &RequestMedia, written: Option<&str>) -> bool {
-        let Some((sent, form)) = requested.elect(written) else {
-            return false;
-        };
-        let empty = JsonValue::parse("{}").expect("an empty object");
-        crate::content::content(sent, empty.view(), form, &self.limits).is_some()
-    }
-
     /// The single value a parameter's schema admits, through the references it starts with:
     /// its `const` (3.1), or the one item of its `enum`.
     fn single_value(&mut self, description: &SchemaDescription) -> Result<Option<J>, Error> {
@@ -1079,13 +1066,13 @@ impl<'a> Projector<'a> {
         let mut body = None;
         let mut media = None;
         if let (Some(declared), Some(requested)) = (&d.request_body, &profile.body) {
-            let Some((written, index, row)) = requested.choose() else {
+            let Some((written, index, row)) = requested.choose(&self.limits) else {
                 return Ok(Err("request-media-unchosen"));
             };
             // No form body can be sent under the chosen media: a required body leaves the
             // target nothing this implementation can call, and an optional one is left out
             // of the input and the binding.
-            let sendable = row != Row::Form || self.form_sendable(requested, written.as_deref());
+            let sendable = requested.sendable(written.as_deref(), &self.limits);
             if !sendable && declared.required {
                 return Ok(Err(FORM_UNIMPLEMENTED));
             }

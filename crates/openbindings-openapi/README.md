@@ -1129,14 +1129,16 @@ each member: `{"path": {"id": "id"}, "query": {"id": "query_id"}, "body": "body"
 `{"const": ...}` for a constant slot and `{}` when the target takes nothing. `media` is
 written only when the kinds' media rules would not choose a request media type: then the
 first concrete declared key that can be sent, a JSON type before a form, text or any
-other type, and then a range, `*/*` or `application/*` as `application/json` and `text/*`
-as `text/plain`. Multipart form media is not offered. A target whose request media
-nothing can choose is omitted as `request-media-unchosen`, though a binding naming a
-media type is still called. When the chosen media is a form this implementation sends no
-body under, whatever its members, such as one whose schema is reached through `$ref` or is
-an OpenAPI 3.0 Schema Object, a required body omits the target as
-`form-body-unimplemented`, and an optional one is left out of the input and the binding
-and disclosed as `request-body-not-sendable`. The body
+other type, passing over a form this implementation sends no body under, whatever its
+members, such as one whose schema is reached through `$ref` or is an OpenAPI 3.0 Schema
+Object; and then a range, `*/*` or `application/*` as `application/json` and `text/*` as
+`text/plain`. Multipart form media is not offered. A target whose request media nothing
+can choose is omitted as `request-media-unchosen`, though a binding naming a media type is
+still called. When the kinds' own choice is such a form, the only key declared, a required
+body omits the target as `form-body-unimplemented`, and an optional one is left out of the
+input and the binding and disclosed as `request-body-not-sendable`. The pull's choice and
+its projection ask the one test the content writer answers, and a call and a pull's
+repair proposals check a binding's member map and `media` through one test too. The body
 member's schema follows the chosen media type's row of the content table: a JSON type's
 schema, a form's object schema, a string for text, and a string with `contentEncoding:
 base64` for any other type.

@@ -798,6 +798,47 @@ async fn a_form_body_nothing_can_be_sent_under_is_omitted_when_required_and_left
     }
 }
 
+#[tokio::test]
+async fn a_pull_passes_over_a_form_nothing_can_be_sent_under_for_another_key() {
+    // Neither declared key is chosen without `media`, so a pull writes the first concrete
+    // key a body can be sent under: the form, whose schema is behind `$ref`, carries no
+    // body here, so the text key is written, and the binding it proposes is called.
+    for (kind, version, schema) in [
+        (KIND_30, "3.0.4", json!({"type": "object"})),
+        (
+            KIND_31,
+            "3.1.2",
+            json!({"$ref": "#/components/schemas/Form"}),
+        ),
+    ] {
+        let description = json!({
+            "openapi": version,
+            "info": {"title": "Forms", "version": "1"},
+            "servers": [{"url": "https://api.example.test"}],
+            "paths": {"/notes": {"post": {"operationId": "note",
+                "requestBody": {"required": true, "content": {
+                    "application/x-www-form-urlencoded": {"schema": schema},
+                    "text/plain": {}
+                }},
+                "responses": {"204": {"description": "empty"}}}}},
+            "components": {"schemas": {"Form": {"type": "object"}}}
+        })
+        .to_string();
+        let pulled = pulled(kind, &description).await;
+        assert!(sdk::omissions(&pulled.result).is_empty(), "{kind}");
+        let result = sdk::result_json(&pulled.result);
+        let data = &result["additions"]["bindings"]["note.api"]["data"];
+        assert_eq!(data["media"], "text/plain", "{kind}");
+        assert_eq!(data["input"], json!({"body": "body"}), "{kind}");
+        let operations = sdk::added_operations(&pulled.result);
+        assert_eq!(
+            operations["note"]["input"]["properties"]["body"],
+            json!({"type": "string"}),
+            "{kind}"
+        );
+    }
+}
+
 /// Each description fixture's pull: `pulled` when the SDK's checked pull admits the result
 /// and the pulled document validates, or the code of the refusal it is permitted.
 const FIXTURE_PULLS: &[(&str, &str)] = &[

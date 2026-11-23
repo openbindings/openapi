@@ -637,14 +637,8 @@ fn bound<'d, T>(
     let profile = unit.profile.as_ref().map_err(|code| refuse(code))?;
     // A member map naming an undeclared parameter, or `media` matching no declared key,
     // makes the binding unusable.
-    if data.input.is_some_and(|map| !request::usable(map, profile)) {
-        return Err(refuse("member-map-unusable"));
-    }
-    if data
-        .media
-        .is_some_and(|media| !profile.body.as_ref().is_some_and(|b| b.matches(media)))
-    {
-        return Err(refuse("media-unmatched"));
+    if let Some(reason) = data.unusable(profile) {
+        return Err(refuse(reason));
     }
     Ok((data, p, unit_index))
 }

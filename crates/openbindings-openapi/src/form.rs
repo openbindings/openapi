@@ -41,7 +41,7 @@
 //! property schema, or a `type` of several names), since the client chooses a part's media
 //! type from the declarations alone, and an Encoding header of `multipart/form-data` reached
 //! through `$ref`, which may be required.
-use crate::media::Media;
+use crate::media::{Form, Media};
 use dynamic_openapi_client::{
     Limits,
     exact::{Value, ValueKind},
@@ -236,17 +236,12 @@ impl Urlencoded<'_> {
 
 /// The `application/x-www-form-urlencoded` content of `body`, within the client's request
 /// limits, or `None` when it cannot be sent here.
-pub(crate) fn urlencoded(
-    body: JsonRef<'_>,
-    schema: Option<&Value>,
-    encoding: Option<&Value>,
-    limits: &Limits,
-) -> Option<String> {
+pub(crate) fn urlencoded(body: JsonRef<'_>, form: Form<'_>, limits: &Limits) -> Option<String> {
     let mut out = Urlencoded {
         text: String::new(),
         budget: Budget::new(limits),
     };
-    for (name, value, plan) in plan(body, schema, encoding, limits, false)? {
+    for (name, value, plan) in plan(body, form, limits, false)? {
         match plan {
             Plan::Styled(encoding) => styled_fields(name, value, &encoding, limits, &mut out)?,
             Plan::Media { declared, kind } => {
@@ -276,15 +271,10 @@ pub(crate) fn urlencoded(
 /// The `multipart/form-data` fields of `body`, for the client to frame, within the client's
 /// request limits, or `None` when they cannot be sent here. A member that contributes no
 /// part is left out.
-pub(crate) fn multipart(
-    body: JsonRef<'_>,
-    schema: Option<&Value>,
-    encoding: Option<&Value>,
-    limits: &Limits,
-) -> Option<Vec<Field>> {
+pub(crate) fn multipart(body: JsonRef<'_>, form: Form<'_>, limits: &Limits) -> Option<Vec<Field>> {
     let mut budget = Budget::new(limits);
     let mut fields = Vec::new();
-    for (name, value, plan) in plan(body, schema, encoding, limits, true)? {
+    for (name, value, plan) in plan(body, form, limits, true)? {
         let (declared, kind) = match plan {
             Plan::Media { declared, kind } => (declared, kind),
             Plan::Styled(encoding) => {
@@ -445,17 +435,25 @@ fn text_part(media: &str, octets: &[u8]) -> Option<bool> {
 }
 
 /// The members of a form body in ascending order of their names' UTF-16 code units, each
-/// with how it is written, or `None` when the body cannot be sent here. Null members
-/// contribute nothing; more contributing members than the client's `form_fields` cannot be
-/// sent.
+/// with how it is written, or `None` when the body cannot be sent here: a Media Type schema
+/// this implementation does not read, or reaches through `$ref`, or an Encoding Object that
+/// makes the body unusable. Null members contribute nothing; more contributing members than
+/// the client's `form_fields` cannot be sent.
 fn plan<'a>(
     body: JsonRef<'a>,
-    schema: Option<&Value>,
-    encoding: Option<&Value>,
+    form: Form<'_>,
     limits: &Limits,
     multipart: bool,
 ) -> Option<Vec<(&'a str, JsonRef<'a>, Plan)>> {
-    if schema.is_some_and(|s| s.get("$ref").is_some()) || !encodings_usable(encoding, multipart)? {
+    let Form {
+        schema,
+        unreadable,
+        encoding,
+    } = form;
+    if unreadable
+        || schema.is_some_and(|s| s.get("$ref").is_some())
+        || !encodings_usable(encoding, multipart)?
+    {
         return None;
     }
     let properties = schema.and_then(|s| s.get("properties"));
@@ -1028,6 +1026,14 @@ mod tests {
     use super::*;
     use openbindings::JsonValue;
 
+    fn form<'a>(schema: Option<&'a Value>, encoding: Option<&'a Value>) -> Form<'a> {
+        Form {
+            schema,
+            unreadable: false,
+            encoding,
+        }
+    }
+
     #[test]
     fn form_content_is_bounded_before_it_is_built() {
         // A 1 KiB name repeated by 64 items needs 64 KiB of fields; with a 4 KiB body budget
@@ -1043,21 +1049,28 @@ mod tests {
             form_parts,
             ..Limits::default()
         };
-        assert!(urlencoded(body.view(), None, None, &limits(4096, 1024)).is_none());
+        assert!(urlencoded(body.view(), form(None, None), &limits(4096, 1024)).is_none());
         // The same budget for each limit: 64 fields of 1,026 bytes, with the 63 `&`.
         let fits = 64 * 1026 + 63;
-        let text = urlencoded(body.view(), None, None, &limits(fits, 64)).unwrap();
+        let text = urlencoded(body.view(), form(None, None), &limits(fits, 64)).unwrap();
         assert_eq!(text.len(), fits);
-        assert!(urlencoded(body.view(), None, None, &limits(fits - 1, 64)).is_none());
-        assert!(urlencoded(body.view(), None, None, &limits(fits, 63)).is_none());
+        assert!(urlencoded(body.view(), form(None, None), &limits(fits - 1, 64)).is_none());
+        assert!(urlencoded(body.view(), form(None, None), &limits(fits, 63)).is_none());
         // Each exploded style-branch pair counts too.
         let encoding = Value::parse(
             format!(r#"{{"{}":{{"style":"form"}}}}"#, "n".repeat(1024)),
             Limits::default(),
         )
         .unwrap();
-        assert!(urlencoded(body.view(), None, Some(&encoding), &limits(4096, 1024)).is_none());
-        assert!(urlencoded(body.view(), None, Some(&encoding), &limits(fits, 64)).is_some());
+        assert!(
+            urlencoded(
+                body.view(),
+                form(None, Some(&encoding)),
+                &limits(4096, 1024)
+            )
+            .is_none()
+        );
+        assert!(urlencoded(body.view(), form(None, Some(&encoding)), &limits(fits, 64)).is_some());
         // Multipart parts are charged alike, with the name and media type each copies: 64
         // parts of 1,024 + 10 bytes of metadata.
         let metadata = |form_parts, form_metadata_bytes| Limits {
@@ -1080,23 +1093,33 @@ mod tests {
         .unwrap();
         let schema = Some(&schema);
         assert_eq!(
-            parts(multipart(body.view(), schema, None, &metadata(64, copied)).unwrap()),
+            parts(multipart(body.view(), form(schema, None), &metadata(64, copied)).unwrap()),
             64
         );
-        assert!(multipart(body.view(), schema, None, &metadata(63, copied)).is_none());
-        assert!(multipart(body.view(), schema, None, &metadata(64, copied - 1)).is_none());
+        assert!(multipart(body.view(), form(schema, None), &metadata(63, copied)).is_none());
+        assert!(multipart(body.view(), form(schema, None), &metadata(64, copied - 1)).is_none());
         // A style-branch member's parts are charged alike, each with the name it carries.
         let styled = 64 * 1024;
         assert!(
-            multipart(body.view(), None, Some(&encoding), &metadata(64, styled))
-                .is_some_and(|fields| matches!(fields[0].content, FieldContent::Styled(_)))
+            multipart(
+                body.view(),
+                form(None, Some(&encoding)),
+                &metadata(64, styled)
+            )
+            .is_some_and(|fields| matches!(fields[0].content, FieldContent::Styled(_)))
         );
-        assert!(multipart(body.view(), None, Some(&encoding), &metadata(63, styled)).is_none());
         assert!(
             multipart(
                 body.view(),
-                None,
-                Some(&encoding),
+                form(None, Some(&encoding)),
+                &metadata(63, styled)
+            )
+            .is_none()
+        );
+        assert!(
+            multipart(
+                body.view(),
+                form(None, Some(&encoding)),
                 &metadata(64, styled - 1)
             )
             .is_none()
@@ -1107,9 +1130,9 @@ mod tests {
             form_fields,
             ..Limits::default()
         };
-        assert!(urlencoded(wide.view(), None, None, &fields(1)).is_none());
+        assert!(urlencoded(wide.view(), form(None, None), &fields(1)).is_none());
         assert_eq!(
-            urlencoded(wide.view(), None, None, &fields(2)).as_deref(),
+            urlencoded(wide.view(), form(None, None), &fields(2)).as_deref(),
             Some("a=1&b=2")
         );
     }

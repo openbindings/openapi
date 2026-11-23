@@ -236,8 +236,28 @@ pub(crate) fn accept<'k>(keys: impl Iterator<Item = &'k str>) -> Result<Option<S
 struct Key {
     written: String,
     media: Media,
-    schema: Option<Value>,
+    schema: Schema,
     encoding: Option<Value>,
+}
+/// A Media Type Object's `schema` as a form body reads it.
+enum Schema {
+    /// No `schema` is declared.
+    Absent,
+    /// A schema in OAS 3.1's own dialect or JSON Schema 2020-12.
+    Readable(Value),
+    /// A schema of another dialect, or OAS 3.0's Schema Object, whose default media types
+    /// for form members differ from 3.1's, which this implementation does not read.
+    Unreadable,
+}
+/// A form body's Media Type Object, as the content writer reads it.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Form<'a> {
+    /// The `schema`, when one is declared that this implementation reads.
+    pub schema: Option<&'a Value>,
+    /// Whether a declared `schema` is one this implementation does not read, under which
+    /// no form body is sent.
+    pub unreadable: bool,
+    pub encoding: Option<&'a Value>,
 }
 
 /// A declared request body's media keys.
@@ -266,18 +286,22 @@ impl RequestMedia {
         }
         for (key, declared) in media.keys.iter_mut().zip(&body.media) {
             key.encoding = declared.encoding.clone();
-            key.schema = declared.schema.as_ref().and_then(|schema| {
-                matches!(&schema.profile, SchemaProfile::JsonSchema { dialect_uri }
-                    if matches!(dialect_uri.as_str(),
-                        "https://spec.openapis.org/oas/3.1/dialect/base"
-                        | "https://spec.openapis.org/oas/3.1/dialect/2024-11-10"
-                        | "https://json-schema.org/draft/2020-12/schema"))
-                .then(|| schema.value.clone())
-                // A schema of another dialect, or OAS 3.0's Schema Object, whose default
-                // media types for form members differ, is not read here: a `$ref` stands
-                // for it, which a form body refuses.
-                .or_else(|| Value::parse("{\"$ref\":\"#\"}", Limits::default()).ok())
-            });
+            key.schema = match &declared.schema {
+                None => Schema::Absent,
+                Some(schema) => match &schema.profile {
+                    SchemaProfile::JsonSchema { dialect_uri }
+                        if matches!(
+                            dialect_uri.as_str(),
+                            "https://spec.openapis.org/oas/3.1/dialect/base"
+                                | "https://spec.openapis.org/oas/3.1/dialect/2024-11-10"
+                                | "https://json-schema.org/draft/2020-12/schema"
+                        ) =>
+                    {
+                        Schema::Readable(schema.value.clone())
+                    }
+                    _ => Schema::Unreadable,
+                },
+            };
         }
         Ok(media)
     }
@@ -293,7 +317,7 @@ impl RequestMedia {
             keys.push(Key {
                 written: written.to_owned(),
                 media,
-                schema: None,
+                schema: Schema::Absent,
                 encoding: None,
             });
         }
@@ -371,23 +395,47 @@ impl RequestMedia {
     }
     /// The `Content-Type` a body is sent with, as [`Self::elect_key`] chooses it, with the
     /// applicable key's `schema` and `encoding`.
-    #[allow(clippy::type_complexity)]
-    pub fn elect<'a>(
-        &'a self,
-        media: Option<&'a str>,
-    ) -> Option<(&'a str, (Option<&'a Value>, Option<&'a Value>))> {
+    pub fn elect<'a>(&'a self, media: Option<&'a str>) -> Option<(&'a str, Form<'a>)> {
         let (sent, index) = self.elect_key(media)?;
         let key = &self.keys[index];
-        Some((sent, (key.schema.as_ref(), key.encoding.as_ref())))
+        let (schema, unreadable) = match &key.schema {
+            Schema::Absent => (None, false),
+            Schema::Readable(schema) => (Some(schema), false),
+            Schema::Unreadable => (None, true),
+        };
+        Some((
+            sent,
+            Form {
+                schema,
+                unreadable,
+                encoding: key.encoding.as_ref(),
+            },
+        ))
+    }
+    /// Whether some body can be sent under the media `media` elects: always, but for a form
+    /// that this implementation sends nothing under, whatever its members, as the content
+    /// writer decides for the form with no members (its schema reached through `$ref` or
+    /// unreadable here, or an Encoding Object it cannot use). The one test a pull's choice
+    /// and its projection make.
+    pub fn sendable(&self, media: Option<&str>, limits: &Limits) -> bool {
+        let Some((sent, form)) = self.elect(media) else {
+            return false;
+        };
+        if Media::parse(sent).is_none_or(|m| m.row() != Row::Form) {
+            return true;
+        }
+        let empty = openbindings::JsonValue::parse("{}").expect("an empty object");
+        crate::content::content(sent, empty.view(), form, limits).is_some()
     }
     /// The request media a pull writes for a body: `None` in the first member when the
     /// declarations choose without `media`, else the `media` it writes; then the applicable
     /// key's position and the content table row of what is sent. Without `media`, the
     /// kinds' own choice stands. Otherwise the first concrete declared key that can be sent
-    /// is written, a JSON type before a form, text or any other type; then a range: a `*/*`
-    /// or `application/*` as `application/json`, a `text/*` as `text/plain`. Multipart is
-    /// not offered. `None` when nothing can be chosen.
-    pub fn choose(&self) -> Option<(Option<String>, usize, Row)> {
+    /// is written, a JSON type before a form, text or any other type, a form no body can be
+    /// sent under ([`Self::sendable`]) passed over; then a range: a `*/*` or
+    /// `application/*` as `application/json`, a `text/*` as `text/plain`. Multipart is not
+    /// offered. `None` when nothing can be chosen.
+    pub fn choose(&self, limits: &Limits) -> Option<(Option<String>, usize, Row)> {
         if let Some((sent, index)) = self.elect_key(None) {
             let row = Media::parse(sent)?.row();
             return (row != Row::Multipart).then_some((None, index, row));
@@ -412,7 +460,8 @@ impl RequestMedia {
         concrete.chain(ranges).find_map(|candidate| {
             let (sent, index) = self.elect_key(Some(&candidate))?;
             let row = Media::parse(sent)?.row();
-            (row != Row::Multipart).then(|| (Some(sent.to_owned()), index, row))
+            (row != Row::Multipart && (row != Row::Form || self.sendable(Some(sent), limits)))
+                .then(|| (Some(sent.to_owned()), index, row))
         })
     }
 }

@@ -12,9 +12,9 @@
 //! A body of a JSON type the row does not admit cannot be sent. Text in a `charset` other
 //! than `utf-8` or `us-ascii` cannot be sent, nor a non-ASCII string unless the media type
 //! carries `charset=utf-8`.
-use crate::media::Media;
+use crate::media::{Form, Media};
 use base64::Engine as _;
-use dynamic_openapi_client::{Limits, exact::Value};
+use dynamic_openapi_client::Limits;
 use openbindings::{JsonKind, JsonRef};
 
 /// The content of a request.
@@ -61,7 +61,7 @@ fn row(media: &Media) -> Row {
 pub(crate) fn content(
     sent: &str,
     body: JsonRef<'_>,
-    form: (Option<&Value>, Option<&Value>),
+    form: Form<'_>,
     limits: &Limits,
 ) -> Option<Content> {
     let media = Media::parse(sent)?;
@@ -69,11 +69,9 @@ pub(crate) fn content(
         Row::Json => Some(Content::Json),
         Row::Text => text(&media, body).map(Content::Octets),
         Row::Binary => binary(body).map(Content::Octets),
-        Row::Form => crate::form::urlencoded(body, form.0, form.1, limits)
+        Row::Form => crate::form::urlencoded(body, form, limits)
             .map(|text| Content::Octets(text.into_bytes())),
-        Row::Multipart => {
-            crate::form::multipart(body, form.0, form.1, limits).map(Content::Multipart)
-        }
+        Row::Multipart => crate::form::multipart(body, form, limits).map(Content::Multipart),
         Row::Excluded => None,
     }
 }

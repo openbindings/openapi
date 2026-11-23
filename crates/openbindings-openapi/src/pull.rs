@@ -1329,22 +1329,13 @@ fn wire(
 }
 
 /// Whether a call would admit binding data, given as JSON text, for the target: data the
-/// kind and this implementation act on, a member map whose parameter slots name declared
-/// parameters and whose `body` slot needs a declared request body, and a `media` that a
-/// declared key matches. These are the checks a call makes of a binding before it reads
-/// its input.
+/// kind and this implementation act on, which the call then checks against the target as
+/// [`BindingData::unusable`] does, the one test both use, before it reads its input.
 fn usable(data: &str, profile: &analysis::Profile) -> bool {
     let Ok(value) = JsonValue::parse(data) else {
         return false;
     };
-    let Ok(data) = BindingData::read(value.view()) else {
-        return false;
-    };
-    data.input
-        .is_none_or(|map| crate::request::usable(map, profile))
-        && data
-            .media
-            .is_none_or(|media| profile.body.as_ref().is_some_and(|b| b.matches(media)))
+    BindingData::read(value.view()).is_ok_and(|data| data.unusable(profile).is_none())
 }
 
 /// Whether the target requires a parameter of this name in `location`, a header's name
