@@ -783,9 +783,10 @@ async fn a_multipart_part_whose_schema_declares_a_content_coding_is_refused_firs
 async fn a_style_branch_multipart_part_whose_schema_declares_a_content_coding_is_refused_first() {
     // OA31-084, as ruling R3-11 reads it: the exclusion holds in either branch, so a
     // style-branch part (OA31-076, OA31-077) whose member schema, or an array member's
-    // `items`, declares `contentEncoding` cannot be sent either. A member schema reached
-    // through `$ref` is not read here, so it is refused too. Such a part is refused before
-    // any challenge, and a pull offers no body holding one.
+    // `items`, declares `contentEncoding` cannot be sent either. Such a part is refused
+    // before any challenge, and a pull offers no body holding one. (A member schema reached
+    // through `$ref`, which is not read here, refuses every body sent in 3.1: see
+    // `a_property_schema_reached_through_a_reference_refuses_every_call_sending_content`.)
     for (coded, encoding, value) in [
         (
             json!({"type": "string", "contentEncoding": "base64"}),
@@ -802,14 +803,9 @@ async fn a_style_branch_multipart_part_whose_schema_declares_a_content_coding_is
             json!({"explode": false}),
             r#"{"body":{"v":"AAE="}}"#,
         ),
-        (
-            json!({"$ref": "#/components/schemas/Coded"}),
-            json!({"style": "form"}),
-            r#"{"body":{"v":"AAE="}}"#,
-        ),
     ] {
         for ask in ASKS {
-            let mut target = document(
+            let target = document(
                 ask,
                 "/upload",
                 "post",
@@ -822,8 +818,6 @@ async fn a_style_branch_multipart_part_whose_schema_declares_a_content_coding_is
                 }),
                 None,
             );
-            target["components"]["schemas"] =
-                json!({"Coded": {"type": "string", "contentEncoding": "base64"}});
             check(Case {
                 name: &format!("{ask:?} {coded} {encoding}"),
                 document: target.clone(),
@@ -893,12 +887,6 @@ async fn a_multipart_schema_the_client_cannot_read_is_refused_first() {
             "3.1.2",
             json!({"anyOf": [string]}),
             Some(json!({"contentType": "text/plain"})),
-        ),
-        // The client follows a `$dynamicRef`, which the adapter does not read.
-        (
-            "3.1.2",
-            json!({"$dynamicRef": "#/components/schemas/Text"}),
-            None,
         ),
         ("3.0.4", json!({"allOf": [string]}), None),
         (
@@ -978,7 +966,6 @@ async fn a_multipart_schema_the_client_cannot_read_is_refused_first() {
                 None,
             );
             target["openapi"] = json!(version);
-            target["components"]["schemas"] = json!({"Text": string});
             check(Case {
                 name: &format!("{ask:?} {version} {media}"),
                 document: target.clone(),
@@ -1951,6 +1938,133 @@ async fn a_property_schema_of_another_dialect_makes_a_form_body_unusable() {
                 );
                 assert!(offered_with_body(&target).await, "{name}");
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_property_schema_reached_through_a_reference_refuses_every_call_sending_content() {
+    // OA31-079 makes a request body unusable when a member's property schema, read with its
+    // references followed, is of another dialect or holds a `$ref` and a keyword beside it
+    // that give different types, and OA31-023 makes a target depend on its request body
+    // whenever content is sent: so every call that sends content is refused, even one whose
+    // input omits the member at fault (Q300). This implementation does not follow a property
+    // or `items` schema's reference, so under the 3.1 kind any such reference may be that
+    // defect, and every call sending content is refused before any challenge, the body
+    // being this implementation's limit (`body-unsendable`); a call without content is
+    // challenged, and a pull offers an optional body without it and leaves out a target
+    // whose body is required. Under the 3.0 kind a Reference Object's siblings are ignored
+    // and a schema has no dialect (OA30-017), so no such reference makes the body unusable,
+    // and only a call that sends the member is refused.
+    let string = json!({"type": "string"});
+    let urlencoded = "application/x-www-form-urlencoded";
+    let multipart = "multipart/form-data";
+    let reference = json!({"$ref": "#/components/schemas/S"});
+    let media = json!({});
+    let styled = json!({"n": {"style": "form"}});
+    for (key, n, encoding) in [
+        // Q300's member: a `$ref` to a string beside `type: integer`.
+        (
+            multipart,
+            json!({"$ref": "#/components/schemas/S", "type": "integer"}),
+            &media,
+        ),
+        (
+            urlencoded,
+            json!({"$ref": "#/components/schemas/S", "type": "integer"}),
+            &media,
+        ),
+        (urlencoded, reference.clone(), &media),
+        (multipart, reference.clone(), &media),
+        // A style-branch part's schema is read for its coding, which a reference may hold.
+        (multipart, reference.clone(), &styled),
+        (urlencoded, reference.clone(), &styled),
+        (
+            urlencoded,
+            json!({"type": "array", "items": {"$ref": "#/components/schemas/S"}}),
+            &media,
+        ),
+        // The client follows a `$dynamicRef` too.
+        (
+            urlencoded,
+            json!({"$dynamicRef": "#/components/schemas/S"}),
+            &media,
+        ),
+        (
+            multipart,
+            json!({"$dynamicRef": "#/components/schemas/S"}),
+            &media,
+        ),
+    ] {
+        for ask in ASKS {
+            let mut target = document(
+                ask,
+                "/upload",
+                "post",
+                json!({
+                    "requestBody": {"content": {key: {
+                        "schema": {"type": "object", "properties": {"n": n, "m": string}},
+                        "encoding": encoding
+                    }}},
+                    "responses": {"204": {"description": "empty"}}
+                }),
+                None,
+            );
+            target["components"]["schemas"] = json!({"S": string});
+            let name = format!("{ask:?} {key} {n} {encoding}");
+            check(Case {
+                name: &name,
+                document: target.clone(),
+                binding: json!({"path": "/upload", "method": "post"}),
+                context: None,
+                refused: Some(r#"{"body":{"m":"x"}}"#),
+                challenged: Some("{}"),
+                reason: "body-unsendable",
+                every_input: false,
+            })
+            .await;
+            assert!(offered_without_body(&target).await, "{name}");
+            target["paths"]["/upload"]["post"]["requestBody"]["required"] = json!(true);
+            assert_eq!(
+                omitted(&target).await,
+                [(
+                    "/paths/~1upload/post".to_owned(),
+                    "openbindings.openapi.form-body-unimplemented".to_owned()
+                )],
+                "{name}"
+            );
+        }
+    }
+    // Under the 3.0 kind the member at fault refuses only when it is sent.
+    for key in [urlencoded, multipart] {
+        for ask in ASKS {
+            let mut target = document(
+                ask,
+                "/upload",
+                "post",
+                json!({
+                    "requestBody": {"content": {key: {"schema": {
+                        "type": "object",
+                        "properties": {"n": {"$ref": "#/components/schemas/S"}, "m": string}
+                    }}}},
+                    "responses": {"204": {"description": "empty"}}
+                }),
+                None,
+            );
+            target["openapi"] = json!("3.0.4");
+            target["components"]["schemas"] = json!({"S": string});
+            let name = format!("{ask:?} 3.0 {key}");
+            check(Case {
+                name: &name,
+                document: target,
+                binding: json!({"path": "/upload", "method": "post"}),
+                context: None,
+                refused: Some(r#"{"body":{"n":"x"}}"#),
+                challenged: Some(r#"{"body":{"m":"x"}}"#),
+                reason: "body-unsendable",
+                every_input: false,
+            })
+            .await;
         }
     }
 }

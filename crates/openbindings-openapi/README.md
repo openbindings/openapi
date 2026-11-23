@@ -662,10 +662,17 @@ read under its own dialect (OA31-079): one, or its `items`, that is an embedded 
 (`$id`) whose `$schema` names a dialect other than OAS's own or JSON Schema 2020-12, and
 every property schema of a Media Type schema of such a dialect, makes the request body
 unusable, in either form, so no body is sent (`request-body-dialect-unusable`) and a pull
-offers none. Refused for now: a property or `items` schema reached through `$ref`, or in
-the 3.1 kind `$dynamicRef`, a Media Type schema of another dialect that declares no
-property, and a `contentType` list or range beside a member that declares no
-`contentEncoding`, which the kinds exclude. A comma inside a
+offers none. Refused for now: in the 3.1 kind, every body sent under a Media Type schema
+with a property or `items` schema reached through `$ref` or `$dynamicRef`, even when the
+body omits that member, since this implementation does not follow the reference and
+OA31-079 makes the body unusable when such a schema is of another dialect or has a `$ref`
+and a keyword beside it that give different types, and a target depends on its request
+body whenever content is sent (OA31-023, Q300); a call without content is sent, and a pull
+offers an optional body without it and omits a target whose body is required
+(`form-body-unimplemented`). Refused for now as well: a Media Type schema reached through
+`$ref`, a Media Type schema of another dialect that declares no property, and a
+`contentType` list or range beside a member that declares no `contentEncoding`, which the
+kinds exclude. A comma inside a
 quoted parameter value is data, not a list's separator, so `text/plain; note="a,b"` is one
 media type, sent in either form.
 
@@ -707,9 +714,8 @@ default the client chooses each part's media type itself, and the adapter gives 
 part's value, its text as a JSON string or its compact JSON, so that it chooses the
 adapter's; where it would choose another, the part is refused before any challenge (see
 [what waits on the client](#what-waits-on-the-client)). Refused for now: an Encoding
-header reached through `$ref`, which may be required, the same schema forms as
-form-urlencoded, and a style-branch member's property or `items` schema reached through a
-reference, whose `contentEncoding` is not read here. The client reads a schema of the body
+header reached through `$ref`, which may be required, and the same schema forms as
+form-urlencoded, in either branch. The client reads a schema of the body
 for every media-branch member, and of the part, and reads no fact of one holding `allOf`,
 `anyOf`, `oneOf`, `not`, `if`, `then` or `else`, or of a `false` schema; such a member is
 refused before any challenge (see [what waits on the client](#what-waits-on-the-client)).
@@ -736,9 +742,11 @@ the member's property schema or, for a member whose value is an array, its `item
 declares `format: byte` cannot be sent (OA30-019, rulings R3-10 and R3-12), where `contentEncoding` carries no meaning.
 So the items of an array value under a `string` with `format: byte` whose `items` declare
 no coding are octets, as under `format: binary`. `jsonSchemaDialect` and `$schema` carry no
-meaning either. The same refusal for now applies to a property or `items` schema behind a
-Reference Object, and a multipart member whose media type its value decides is a part as
-in 3.1.
+meaning either, and the members beside a Reference Object's `$ref` are ignored (OA30-017),
+so no property schema behind a Reference Object makes the body unusable: such a member is
+refused for now only when it is sent in the media branch, and other members are sent
+beside it. A multipart member whose media type its value decides is a
+part as in 3.1.
 
 ### Fields the kinds set
 
@@ -1327,7 +1335,8 @@ first concrete declared key that can be sent, a JSON type before a form-urlencod
 multipart, text or any other type, passing over a form no body is offered under; and then
 a range, `*/*` or `application/*` as `application/json` and `text/*` as `text/plain`. A
 form-urlencoded body is offered unless this implementation sends nothing under it, whatever
-its members, such as one whose schema is reached through `$ref`. A `multipart/form-data`
+its members, such as one whose schema is reached through `$ref`, or in 3.1 one with a
+property or `items` schema reached through a reference. A `multipart/form-data`
 body is offered only when every member its schema declares can be sent as a part: one in
 a part it cannot carry (one not typed `array` whose schema declares `contentEncoding` in
 3.1, or an array-typed one whose `items` declares it, in either branch, or likewise

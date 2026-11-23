@@ -303,9 +303,14 @@ enum Schema {
     /// A schema a form body reads: in OAS 3.1's own dialect or JSON Schema 2020-12 under the
     /// 3.1 kind, or an OAS 3.0 Schema Object under the 3.0 kind, which has no dialect.
     Readable(Value),
-    /// A schema of another dialect, whose default media types for form members are not
-    /// OAS's, which this implementation does not read, where OA31-079 does not apply: one
-    /// that declares no property, or one under a key no form is read under.
+    /// A schema this implementation does not read a form body under, where OA31-079 is not
+    /// known to apply: one of another dialect, whose default media types for form members
+    /// are not OAS's, that declares no property or stands under a key no form is read
+    /// under; or, under the 3.1 kind, one with a property schema, or its `items`, reached
+    /// through a reference, which this implementation does not follow and which may be one
+    /// OA31-079 makes the body unusable by. No form body is sent under it, whatever members
+    /// a body holds, since a target depends on its request body whenever content is sent
+    /// (OA31-023).
     Unreadable,
     /// Under the 3.1 kind, a schema whose members have property schemas of another dialect
     /// than those a form reads ([`DIALECTS`]), its own or an embedded resource's, which
@@ -326,27 +331,49 @@ fn form_read(media: &Media) -> bool {
         || media.is("multipart", "form-data")
         || (!media.concrete() && matches!(media.kind(), "*" | "application" | "multipart"))
 }
-/// Whether a form schema read under a dialect a form reads has a member whose property
-/// schema is of another ([`DIALECTS`]): one that is, or whose `items` is, an embedded
-/// resource (`$id`) whose `$schema` names another, which makes the request body unusable
-/// (OA31-079). `Err` when `control` cancels the work, which is checked once per property.
-fn embeds_dialect(schema: &Value, control: &dyn WorkControl) -> Result<bool, Error> {
+/// What a form reads of a 3.1 form schema's property schemas, each with its `items`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Properties {
+    /// Each is read here.
+    Read,
+    /// One is reached through a reference (`$ref` or `$dynamicRef`), which this
+    /// implementation does not follow, so it cannot tell whether OA31-079 makes the body
+    /// unusable by it.
+    Referenced,
+    /// One is an embedded resource (`$id`) whose `$schema` names a dialect other than those a
+    /// form reads ([`DIALECTS`]), which makes the request body unusable (OA31-079).
+    Dialect,
+}
+/// What a form reads of the property schemas of a form schema read under a dialect a form
+/// reads, and of their `items` ([`Properties`]): a property schema of another dialect
+/// decides, whatever the others are, since it makes the body unusable. `Err` when
+/// `control` cancels the work, which is checked once per property.
+fn properties(schema: &Value, control: &dyn WorkControl) -> Result<Properties, Error> {
     let other = |schema: &Value| {
         schema.get("$id").is_some()
             && schema
                 .get("$schema")
                 .is_some_and(|dialect| !dialect.as_str().is_some_and(|d| DIALECTS.contains(&d)))
     };
+    let mut read = Properties::Read;
     let Some(properties) = schema.get("properties") else {
-        return Ok(false);
+        return Ok(read);
     };
     for (_, property) in properties.members().into_iter().flatten() {
         crate::check(control)?;
-        if other(&property) || property.get("items").is_some_and(|items| other(&items)) {
-            return Ok(true);
+        let items = property.get("items");
+        if other(&property) || items.as_ref().is_some_and(other) {
+            return Ok(Properties::Dialect);
+        }
+        if crate::form::referenced(&property, false)
+            || items
+                .as_ref()
+                .is_some_and(|items| crate::form::referenced(items, false))
+        {
+            read = Properties::Referenced;
         }
     }
-    Ok(false)
+    Ok(read)
 }
 /// Whether a form schema of another dialect than those a form reads declares a property,
 /// whose schema that dialect is then the effective dialect of (OA31-079).
@@ -386,10 +413,12 @@ pub(crate) struct RequestMedia {
 impl RequestMedia {
     /// Admit a declared request body. Under the 3.1 kind a form body reads its Media Type
     /// Object's schema, and each member's property schema or its `items` that is an embedded
-    /// resource, only under OAS's own dialect or JSON Schema 2020-12; under the 3.0
-    /// kind (`openapi30`) its schema is an OAS 3.0 Schema Object, which has no dialect to
-    /// choose, so `jsonSchemaDialect` and `$schema` carry no meaning (OA30-017). `Err` when
-    /// `control` cancels the work, which is checked once per key.
+    /// resource, only under OAS's own dialect or JSON Schema 2020-12, and none whose
+    /// property schema or `items` is reached through a reference ([`Properties`]); under
+    /// the 3.0 kind (`openapi30`) its schema is an OAS 3.0 Schema Object, which has no
+    /// dialect to choose, so `jsonSchemaDialect` and `$schema` carry no meaning, and the
+    /// members beside a Reference Object's `$ref` are ignored (OA30-017). `Err` when
+    /// `control` cancels the work, which is checked once per key and once per property.
     pub fn declared(
         body: &RequestBodyDescription,
         openapi30: bool,
@@ -459,11 +488,16 @@ impl RequestMedia {
                         if !openapi30 && DIALECTS.contains(&dialect_uri.as_str()) =>
                     {
                         // A form reads its members' property schemas under their own
-                        // dialects too.
-                        if form_read(&key.media) && embeds_dialect(&schema.value, control)? {
-                            Schema::Dialect
+                        // dialects too, and sends no body under one it cannot read.
+                        let read = if form_read(&key.media) {
+                            properties(&schema.value, control)?
                         } else {
-                            Schema::Readable(schema.value.clone())
+                            Properties::Read
+                        };
+                        match read {
+                            Properties::Read => Schema::Readable(schema.value.clone()),
+                            Properties::Referenced => Schema::Unreadable,
+                            Properties::Dialect => Schema::Dialect,
                         }
                     }
                     // Every property schema of a form schema of another dialect is of that

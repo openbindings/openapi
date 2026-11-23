@@ -55,10 +55,13 @@
 //! OAS's own or JSON Schema 2020-12 (OA31-079): one, or its `items`, that is an embedded
 //! resource of another, or any of a Media Type schema of another, which the declared key's
 //! [`Form`] reports as unreadable, for that rule. Not implemented here, and refused before
-//! sending: a property, `items` or Media Type schema reached through a reference
-//! ([`referenced`]), a Media Type schema of another dialect that declares no property, and
-//! an Encoding header of `multipart/form-data` reached through `$ref`, which may be
-//! required.
+//! sending: a Media Type schema reached through a reference ([`referenced`]); under the 3.1
+//! kind every body under a Media Type schema with a property or `items` schema reached
+//! through one, which may be a schema OA31-079 makes the body unusable by, so the declared
+//! key's [`Form`] reports it as unreadable; under the 3.0 kind, whose Reference Objects
+//! make no body unusable (OA30-017), a member sent under such a schema; a Media Type schema
+//! of another dialect that declares no property; and an Encoding header of
+//! `multipart/form-data` reached through `$ref`, which may be required.
 //!
 //! Under the 3.0 kind the same rules apply with OAS 3.0.4's differences (OA30-014 to
 //! OA30-020): in `multipart/form-data` an Encoding Object's `style`, `explode` and
@@ -1059,14 +1062,15 @@ fn indexed(schema: &Value, openapi30: bool, entry: bool) -> bool {
 
 /// Whether a form's schema is reached through a reference, which this implementation does not
 /// read: `$ref`, and under the 3.1 kind `$dynamicRef`, which the client follows too.
-fn referenced(schema: &Value, openapi30: bool) -> bool {
+pub(crate) fn referenced(schema: &Value, openapi30: bool) -> bool {
     schema.get("$ref").is_some() || (!openapi30 && schema.get("$dynamicRef").is_some())
 }
 
 /// How one member is written, from its property schema and Encoding Object, `array` when
 /// its value is an array, or `None` when it cannot be sent here with such a value: a
 /// property or `items` schema reached through a reference ([`referenced`]), which this
-/// implementation does not read, in multipart in either branch; a `contentType` that is a
+/// implementation does not read, in multipart in either branch (under the 3.1 kind no body
+/// with one is planned at all: see [`Form`]); a `contentType` that is a
 /// list, a range or a form, except beside a content coding in form-urlencoded content, which
 /// sends the member's own text whatever its `contentType` (ruling R3-13);
 /// in multipart a part whose schema declares a content coding ([`coded`]), the property
