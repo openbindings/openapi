@@ -792,13 +792,14 @@ fn styled_parts(
     if !emitted {
         return Some(None);
     }
-    // The JSON text the client reads is no content itself, and is longer than the content
-    // charged above by at most its escapes and punctuation, so it is held to `body_bytes`.
+    // The JSON text the client reads is no content itself: the client holds it, as every
+    // value it takes, to `document_bytes` and to the call's totals, which the caller sums,
+    // not to `body_bytes`, which the content charged above is held to.
     let text = compact(
         value,
         limits.number_conversion_chars,
         limits.depth,
-        limits.body_bytes,
+        limits.document_bytes,
     )?;
     Some(Some(Value::parse(text.as_bytes(), limits.clone()).ok()?))
 }

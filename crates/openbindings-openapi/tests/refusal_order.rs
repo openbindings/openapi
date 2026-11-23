@@ -2287,3 +2287,62 @@ async fn input_values_past_the_clients_request_totals_are_refused_first() {
         .await;
     assert_eq!(predicted.map(|_| ()).unwrap_err().code(), "ERR_REFUSED");
 }
+
+#[tokio::test]
+async fn a_style_branch_value_is_held_only_to_what_the_client_charges_it() {
+    // The client holds a style-branch member's content to `body_bytes`, as the adapter
+    // charges it while framing the parts, and the member's value, the JSON text it is given
+    // to serialize, only to the call's totals. A value whose JSON text is longer than
+    // `body_bytes`, while its framed content is within it, is sent.
+    let operation = json!({
+        "requestBody": {"required": true, "content": {"multipart/form-data": {
+            "schema": {"type": "object", "properties": {
+                "tags": {"type": "array", "items": {"type": "string"}}
+            }},
+            "encoding": {"tags": {"style": "form", "explode": false}}
+        }}},
+        "responses": {"204": {"description": "empty"}}
+    });
+    // 150 items: the content `a,a,...` is 299 octets, framed in 424 with the boundary lines
+    // and the part header, while the JSON text `["a","a",...]` is 601. 250 items frame 624.
+    let tags = |n: usize| json!({"body": {"tags": vec!["a"; n]}}).to_string();
+    let provider = limited(|l| l.body_bytes = 512);
+    for ask in ASKS {
+        let target = document(ask, "/upload", "post", operation.clone(), None);
+        let data = sdk::source_data(&target, None);
+        let request = sdk::request(
+            KIND_31,
+            &data,
+            &json!({"path": "/upload", "method": "post"}),
+            None,
+        );
+        let decided = provider.pre_request(&request, Some(&JsonValue::parse(tags(150)).unwrap()));
+        assert!(
+            matches!(decided, Ok(PreRequest::Challenge(_))),
+            "{ask:?}: {decided:?}"
+        );
+        let decided = provider.pre_request(&request, Some(&JsonValue::parse(tags(250)).unwrap()));
+        assert!(
+            matches!(decided, Ok(PreRequest::Refused("body-unsendable"))),
+            "{ask:?}: {decided:?}"
+        );
+    }
+    // With nothing to ask for, it is sent: one part holding the joined value.
+    let mut open = document(Ask::Credential, "/upload", "post", operation, None);
+    open.as_object_mut().unwrap().remove("security");
+    let data = sdk::source_data(&open, None);
+    let request = sdk::request(
+        KIND_31,
+        &data,
+        &json!({"path": "/upload", "method": "post"}),
+        None,
+    );
+    let seen = Seen::default();
+    let calling = limited(|l| l.body_bytes = 512).with_transport(host(seen.clone()));
+    let value = tags(150);
+    let (_, terminal) = sdk::drive(&calling, request, &[value.as_str()]).await;
+    assert!(terminal.is_ok(), "{terminal:?}");
+    let sent = seen.borrow()[0].body.clone().unwrap();
+    assert_eq!(sent.len(), 424);
+    assert!(sent.contains(&vec!["a"; 150].join(",")));
+}
