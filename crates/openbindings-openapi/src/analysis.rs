@@ -695,7 +695,13 @@ fn profile(
     }
     if !matches!(
         operation.method(),
-        Method::Get | Method::Post | Method::Put | Method::Patch | Method::Delete
+        Method::Get
+            | Method::Post
+            | Method::Put
+            | Method::Patch
+            | Method::Delete
+            | Method::Head
+            | Method::Options
     ) {
         return Err("unqualified-method".into());
     }

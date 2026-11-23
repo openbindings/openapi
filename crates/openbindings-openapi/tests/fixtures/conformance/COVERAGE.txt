@@ -11,7 +11,6 @@ Q043 profile adaptation-unimplemented
 Q044 profile adaptation-unimplemented
 Q045 profile adaptation-unimplemented
 Q052 profile document-admission
-Q056 profile unqualified-method
 Q074 profile request-media-unimplemented
 Q079 profile parameter-representation-unimplemented
 Q097 profile document-retrieval-unimplemented
@@ -21,7 +20,6 @@ Q100 profile target-absent
 Q111 profile call -- a query API key is elected: needs client change, since the client's redirect step re-adds it on a same-origin redirect and removes its pairs from Location
 Q120 profile security-unimplemented
 Q127 profile document-retrieval-unimplemented
-Q132 profile unqualified-method
 Q135 profile parameter-location-unimplemented
 Q136 profile call -- a query API key is elected: needs client change, since the client's redirect step re-adds it on a same-origin redirect and removes its pairs from Location
 Q137 profile call -- a query API key is elected: needs client change, since the client's redirect step re-adds it on a same-origin redirect and removes its pairs from Location
@@ -37,7 +35,6 @@ Q177 profile operation-description-unavailable
 Q179 profile request-media-unimplemented
 Q181 profile call -- a form property schema reached through $ref is not read by this implementation
 Q182 profile parameter-location-unimplemented
-Q183 profile unqualified-method
 Q186 profile adaptation-unimplemented
 Q189 profile document-retrieval-unimplemented
 Q190 profile parameter-representation-unimplemented
@@ -59,7 +56,6 @@ Q270 profile security-unimplemented
 Q271 profile call -- a query API key is elected: needs client change, since the client's redirect step re-adds it on a same-origin redirect and removes its pairs from Location
 Q275 profile adaptation-unimplemented
 Q284 profile callbacks-unimplemented
-S024 profile unqualified-method
 S027 profile adaptation-unimplemented
 S028 profile adaptation-unimplemented
 S029 profile adaptation-unimplemented

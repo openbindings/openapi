@@ -463,7 +463,7 @@ async fn implementation_unsupported_operations_take_part_in_uniqueness_and_colli
                     json!({
                         "get": op(json!({"operationId": "listItems"})),
                         // Outside the invocation profile; its identifier still counts.
-                        "head": op(json!({"operationId": "listItems"}))
+                        "trace": op(json!({"operationId": "listItems"}))
                     }),
                 ),
             ],
@@ -483,7 +483,7 @@ async fn implementation_unsupported_operations_take_part_in_uniqueness_and_colli
                 ("get /a/b", Some("get_a_b_18cf5906")),
                 ("get /a_b", Some("get_a_b_17523906")),
                 ("get /items", Some("get_items")),
-                ("head /items", Some("head_items")),
+                ("trace /items", Some("trace_items")),
             ])
         );
         assert_eq!(
@@ -494,7 +494,7 @@ async fn implementation_unsupported_operations_take_part_in_uniqueness_and_colli
                     "openbindings.openapi.callbacks-unimplemented".to_owned()
                 ),
                 (
-                    "head /items".to_owned(),
+                    "trace /items".to_owned(),
                     "openbindings.openapi.unqualified-method".to_owned()
                 ),
             ])

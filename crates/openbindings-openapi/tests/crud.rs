@@ -315,15 +315,21 @@ async fn empty_delivery_still_requires_complete_evidence_and_obeys_cancellation(
 #[tokio::test]
 async fn unsupported_methods_remain_explicit_and_response_media_do_not_exclude() {
     for v30 in [true, false] {
-        for method in ["head", "options", "trace"] {
+        // TRACE stays outside this implementation's profile.
+        let src = source(v30, "trace", json!({"202":empty_response()}), false);
+        let result = sdk::pulled(&OpenApi::default(), src.kind, &src.data).await;
+        assert_eq!(sdk::omissions(&result)[0].1, "implementation-unsupported");
+        assert!(sdk::added(&result).is_empty());
+        assert_eq!(
+            run(&src, "trace", "{}", 202, "").await,
+            (Err("ERR_REFUSED".into()), 0)
+        );
+        // HEAD and OPTIONS are sent; a HEAD response carries no content.
+        for method in ["head", "options"] {
             let src = source(v30, method, json!({"202":empty_response()}), false);
             let result = sdk::pulled(&OpenApi::default(), src.kind, &src.data).await;
-            assert_eq!(sdk::omissions(&result)[0].1, "implementation-unsupported");
-            assert!(sdk::added(&result).is_empty());
-            assert_eq!(
-                run(&src, method, "{}", 202, "").await,
-                (Err("ERR_REFUSED".into()), 0)
-            );
+            assert_eq!(sdk::added(&result).len(), 1, "{method}");
+            assert_eq!(run(&src, method, "{}", 202, "").await, (Ok(vec![]), 1));
         }
         // A declared non-JSON success media no longer excludes the operation: the
         // received response decides, and this one is JSON.
@@ -348,7 +354,7 @@ async fn usable_crud_targets_survive_unsupported_neighbors_and_analysis_limits_h
         let mut document: Value =
             serde_json_compat::from_str(data["document"].as_str().unwrap()).unwrap();
         document["paths"]["/unimplemented"] =
-            json!({"head":{"responses":{"200":empty_response()}}});
+            json!({"trace":{"responses":{"200":empty_response()}}});
         src.data = json!({"document":document.to_string()}).to_string();
         let result = sdk::pulled(&OpenApi::default(), src.kind, &src.data).await;
         assert!(!result.report().is_complete());
