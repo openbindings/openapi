@@ -197,7 +197,18 @@ pub(crate) fn parameters(
         if undefined(*value) {
             continue;
         }
-        defined.push((*location, *name));
+        // Header names compare ignoring ASCII case; a value for a header parameter whose
+        // field cannot be sent is refused.
+        let compared = if *location == "header" {
+            let lower = name.to_ascii_lowercase();
+            if profile.unsendable.contains(&lower) {
+                return Err(refused());
+            }
+            Cow::Owned(lower)
+        } else {
+            Cow::Borrowed(*name)
+        };
+        defined.push((*location, compared));
         let text = match value.kind() {
             JsonKind::String if *location == "path" && value.as_str() == Some("") => {
                 return Err(refused());
@@ -224,7 +235,7 @@ pub(crate) fn parameters(
     // An absent or undefined required parameter, every path parameter included, cannot be
     // sent.
     for (location, name) in profile.required() {
-        if !defined.iter().any(|(l, n)| *l == location && *n == name) {
+        if !defined.iter().any(|(l, n)| *l == location && n == name) {
             return Err(refused());
         }
     }

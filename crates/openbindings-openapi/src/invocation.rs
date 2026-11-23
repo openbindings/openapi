@@ -596,6 +596,15 @@ fn prepare_request<T>(
     let prepared = dynamic_openapi_client::advanced::prepare(input)
         .0
         .map_err(|_| refused())?;
+    // A header parameter is one field line whose value is visible US-ASCII, space and tab,
+    // not beginning or ending with space or tab.
+    if prepared
+        .headers()
+        .iter()
+        .any(|h| profile.declares("header", h.name()) && !ascii_field_value(h.value()))
+    {
+        return Err(refused());
+    }
     // The target URL is the URL Standard's serialization of the URL built, so every host
     // sends the same target. The server URL is already serialized, so a target the parser
     // would still change has a path or query it would change, which cannot be sent.
@@ -617,4 +626,14 @@ fn prepare_request<T>(
             reauthentication,
         },
     ))
+}
+
+/// Whether a header parameter's value can be sent: visible US-ASCII characters, space and
+/// tab, not beginning or ending with space or tab (RFC 9110 section 5.5, without obs-text).
+fn ascii_field_value(value: &[u8]) -> bool {
+    value
+        .iter()
+        .all(|&b| b == b'\t' || (0x20..=0x7E).contains(&b))
+        && !value.first().is_some_and(|b| b" \t".contains(b))
+        && !value.last().is_some_and(|b| b" \t".contains(b))
 }

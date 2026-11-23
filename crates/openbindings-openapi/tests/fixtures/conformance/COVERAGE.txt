@@ -18,7 +18,7 @@ Q016 profile parameter-representation-unimplemented
 Q017 profile parameter-representation-unimplemented
 Q018 profile parameter-representation-unimplemented
 Q019 profile parameter-representation-unimplemented
-Q022 profile parameter-location-unimplemented
+Q022 profile call -- an object value is outside this implementation's profile, which sends scalar values
 Q027 profile parameter-location-unimplemented
 Q042 profile adaptation-unimplemented
 Q043 profile adaptation-unimplemented
@@ -45,7 +45,6 @@ Q112 profile security-unimplemented
 Q118 profile security-unimplemented
 Q119 profile security-roles-unimplemented
 Q120 profile security-unimplemented
-Q123 profile parameter-location-unimplemented
 Q127 profile document-retrieval-unimplemented
 Q128 profile request-media-unimplemented
 Q129 profile request-media-unimplemented
@@ -58,9 +57,8 @@ Q135 profile security-unimplemented
 Q136 profile security-unimplemented
 Q137 profile security-unimplemented
 Q145 profile request-media-unimplemented
-Q146 profile parameter-location-unimplemented
 Q154 profile request-media-unimplemented
-Q157 profile parameter-location-unimplemented
+Q157 profile parameter-representation-unimplemented
 Q158 profile request-encoding-unimplemented
 Q160 profile call -- an object value is outside this implementation's profile, which sends scalar values
 Q165 profile parameter-representation-unimplemented
@@ -102,7 +100,7 @@ Q263 profile request-media-unimplemented
 Q266 profile security-unimplemented
 Q270 profile security-unimplemented
 Q271 profile security-unimplemented
-Q273 profile parameter-location-unimplemented
+Q273 profile request-media-unimplemented
 Q275 profile adaptation-unimplemented
 Q284 profile callbacks-unimplemented
 S024 profile unqualified-method

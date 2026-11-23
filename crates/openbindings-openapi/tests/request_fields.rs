@@ -277,3 +277,81 @@ async fn a_templated_target_that_expands_to_a_concrete_key_is_refused_before_any
         );
     }
 }
+
+#[tokio::test]
+async fn header_parameters_are_one_field_line_each_named_ignoring_case() {
+    for (kind, version) in KINDS {
+        let header = |name: &str, required: bool| json!({"name": name, "in": "header", "required": required, "schema": {"type": "string"}});
+        let get = |parameters: Value| json!({"get": {"parameters": parameters, "responses": {"204": {"description": "empty"}}}});
+        let mut document = document(version);
+        let paths = document["paths"].as_object_mut().unwrap();
+        paths.insert(
+            "/headers".into(),
+            get(json!([
+                header("X-Trace", false),
+                header("Connection", false)
+            ])),
+        );
+        paths.insert(
+            "/required-expect".into(),
+            get(json!([header("Expect", true)])),
+        );
+        paths.insert(
+            "/accept-encoding".into(),
+            get(json!([header("Accept-Encoding", false)])),
+        );
+        let src = source(kind, &document, None);
+        // A native `header` member names its parameter ignoring ASCII case.
+        let wire = send(&src, "/headers", "get", r#"{"header":{"x-TRACE":"a/b c"}}"#)
+            .await
+            .unwrap();
+        assert_eq!(wire.header("x-trace"), Some("a/b c"), "{version}");
+        for input in [
+            // A value for an optional header whose field cannot be sent.
+            r#"{"header":{"connection":"close"}}"#,
+            // Not visible US-ASCII, or beginning or ending with space or tab.
+            r#"{"header":{"X-Trace":"café"}}"#,
+            r#"{"header":{"X-Trace":" a"}}"#,
+            r#"{"header":{"X-Trace":"a\t"}}"#,
+            r#"{"header":{"X-Trace":"a\r\nX-Injected: 1"}}"#,
+            // Two members equal ignoring case.
+            r#"{"header":{"X-Trace":"a","x-trace":"b"}}"#,
+        ] {
+            assert_eq!(
+                send(&src, "/headers", "get", input).await.unwrap_err(),
+                "ERR_REFUSED",
+                "{version} {input}"
+            );
+        }
+        // An empty value is sent as written, and an absent optional one contributes nothing.
+        let wire = send(&src, "/headers", "get", r#"{"header":{"X-Trace":""}}"#)
+            .await
+            .unwrap();
+        assert_eq!(wire.header("x-trace"), Some(""), "{version}");
+        assert_eq!(
+            send(&src, "/headers", "get", "{}")
+                .await
+                .unwrap()
+                .header("x-trace"),
+            None
+        );
+        // A required header that cannot be sent, or one naming a content field the kinds
+        // own, makes the target unusable.
+        for path in ["/required-expect", "/accept-encoding"] {
+            assert_eq!(
+                send(&src, path, "get", r#"{"header":{"Expect":"x"}}"#)
+                    .await
+                    .unwrap_err(),
+                "ERR_REFUSED",
+                "{version} {path}"
+            );
+            let pulled = sdk::pulled(&OpenApi::default(), kind, &src.data).await;
+            assert!(
+                sdk::omissions(&pulled).iter().any(|(at, _, code)| at
+                    == &format!("/paths/{}/get", path.replace('/', "~1"))
+                    && code == "openbindings.openapi.header-parameter-unusable"),
+                "{version} {path}"
+            );
+        }
+    }
+}

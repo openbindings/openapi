@@ -18,7 +18,7 @@ use crate::{
 use dynamic_openapi_client::{Credential, RequestBuilder};
 use openbindings::{JsonKind, WorkControl};
 use openbindings_invocation::InvocationError;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Family {
@@ -41,6 +41,9 @@ impl Family {
 #[derive(Default)]
 pub(crate) struct Alternative {
     pub schemes: BTreeMap<String, Family>,
+    /// Where its credentials go: each location and the name compared there (a header name
+    /// in lowercase).
+    pub fields: BTreeSet<(&'static str, String)>,
     pub defective: bool,
 }
 

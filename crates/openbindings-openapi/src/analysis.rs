@@ -124,8 +124,11 @@ pub(crate) struct Profile {
     /// The effective servers, one per distinct URL, at least one of them usable, shared
     /// with every operation whose effective list they are and charged once with it.
     pub servers: Arc<[crate::server::Server]>,
-    /// Each location's declared parameters by name, with whether each is required.
+    /// Each location's declared parameters by name, with whether each is required. Header
+    /// names are kept in lowercase, as they compare ignoring ASCII case.
     pub parameters: BTreeMap<&'static str, BTreeMap<String, bool>>,
+    /// The optional header parameters, in lowercase, a value for which cannot be sent.
+    pub unsendable: BTreeSet<String>,
     /// The declared request body's media, when the operation has a request body.
     pub body: Option<crate::media::RequestMedia>,
     /// Whether the declared request body is required.
@@ -150,9 +153,13 @@ impl Profile {
     }
     /// Whether the target declares a parameter of this name in `location`.
     pub fn declares(&self, location: &str, name: &str) -> bool {
-        self.parameters
-            .get(location)
-            .is_some_and(|declared| declared.contains_key(name))
+        self.parameters.get(location).is_some_and(|declared| {
+            if location == "header" {
+                declared.contains_key(&name.to_ascii_lowercase())
+            } else {
+                declared.contains_key(name)
+            }
+        })
     }
     /// The required parameters, by location and name.
     pub fn required(&self) -> impl Iterator<Item = (&'static str, &str)> {
@@ -728,22 +735,16 @@ fn profile(
                 // field the kinds own, and two credentials in one header, make the
                 // alternative unusable; other alternatives stay usable.
                 alternative.defective |= (family == Family::Key
-                    && (header.is_empty()
-                        || !header.bytes().all(|b| {
-                            b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
-                        })
-                        || unsendable_header(header)
-                        || owned_header(header)))
+                    && (!token(header) || unsendable_header(header) || owned_header(header)))
                     || !headers.insert(header.to_ascii_lowercase());
                 alternative.schemes.insert(r.name.clone(), family);
+                alternative
+                    .fields
+                    .insert(("header", header.to_ascii_lowercase()));
             }
             Ok(alternative)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    // With every alternative unusable, no call of the target can be made.
-    if !security.is_empty() && security.iter().all(|a| a.defective) {
-        return Err("security-header-unusable".into());
-    }
     let servers = servers
         .effective(
             document,
@@ -763,6 +764,7 @@ fn profile(
     let mut input_loss = false;
     let mut output_loss = false;
     let mut parameters: BTreeMap<&'static str, BTreeMap<String, bool>> = BTreeMap::new();
+    let mut unsendable = BTreeSet::new();
     // The reason a pull cannot project the native request's schema, when it cannot. No
     // schema of the description is evaluated on the request side, so a parameter's schema
     // only decides what a pull can describe, never whether a call can be made.
@@ -771,10 +773,37 @@ fn profile(
         let location = match param.location() {
             ParameterLocation::Path => "path",
             ParameterLocation::Query => "query",
+            ParameterLocation::Header => "header",
             _ => return Err("parameter-location-unimplemented".into()),
         };
         let raw = param.resolved().target;
-        let expected_style = if location == "path" { "simple" } else { "form" };
+        let expected_style = if location == "query" {
+            "form"
+        } else {
+            "simple"
+        };
+        // Header names compare ignoring ASCII case. A header parameter naming a field the
+        // kinds own about content makes the target unusable; one naming a field that cannot
+        // be sent, or whose name is not a token, does too when it is required, and
+        // otherwise a value supplied for it cannot be sent.
+        let name = if location == "header" {
+            let lower = param.name().to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "accept-encoding" | "content-encoding" | "content-length"
+            ) {
+                return Err("header-parameter-unusable".into());
+            }
+            if unsendable_header(&lower) || !token(&lower) {
+                if param.required() {
+                    return Err("header-parameter-unusable".into());
+                }
+                unsendable.insert(lower.clone());
+            }
+            lower
+        } else {
+            param.name().to_owned()
+        };
         if raw.get("content").is_some()
             || raw
                 .get("style")
@@ -788,7 +817,7 @@ fn profile(
         parameters
             .entry(location)
             .or_default()
-            .insert(param.name().into(), param.required());
+            .insert(name, param.required());
         if unprojected.is_some() {
             continue;
         }
@@ -808,6 +837,19 @@ fn profile(
             }
             Err(reason) => unprojected = Some(reason),
         }
+    }
+    // A credential sharing a name with a declared parameter of its location makes its
+    // alternative unusable; with every alternative unusable, no call can be made.
+    let mut security = security;
+    for alternative in &mut security {
+        alternative.defective |= alternative.fields.iter().any(|(location, name)| {
+            parameters
+                .get(location)
+                .is_some_and(|p| p.contains_key(name))
+        });
+    }
+    if !security.is_empty() && security.iter().all(|a| a.defective) {
+        return Err("security-header-unusable".into());
     }
     let body = d
         .request_body
@@ -879,6 +921,7 @@ fn profile(
         accept,
         servers,
         parameters,
+        unsendable,
         input_schema,
         unprojected,
         input_loss,
@@ -917,6 +960,13 @@ fn owned_header(name: &str) -> bool {
         "content-location",
     ];
     NAMES.contains(&name.to_ascii_lowercase().as_str())
+}
+/// Whether `name` is a token (RFC 9110 section 5.6.2).
+pub(crate) fn token(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 /// Whether `value` is an HTTP field value (RFC 9110 section 5.5): visible characters,
 /// space and tab, obs-text, and no leading or trailing space or tab. Empty is one.

@@ -449,15 +449,15 @@ async fn adding_an_unrelated_earlier_path_moves_no_existing_key() {
 #[tokio::test]
 async fn implementation_unsupported_operations_take_part_in_uniqueness_and_collisions() {
     for (kind, version) in EDITIONS {
-        let header = json!({"parameters": [
-            {"name": "X-Trace", "in": "header", "schema": {"type": "string"}}
-        ]});
+        let callbacks = json!({"callbacks": {"done": {"{$request.query.to}": {
+            "post": {"responses": {"204": {"description": "empty"}}}
+        }}}});
         let text = document(
             version,
             &[
                 ("/a/b", json!({"get": op(json!({}))})),
                 // Unsupported here; it still collides with the supported `/a/b`.
-                ("/a_b", json!({"get": op(header)})),
+                ("/a_b", json!({"get": op(callbacks)})),
                 (
                     "/items",
                     json!({
@@ -491,7 +491,7 @@ async fn implementation_unsupported_operations_take_part_in_uniqueness_and_colli
             BTreeMap::from([
                 (
                     "get /a_b".to_owned(),
-                    "openbindings.openapi.parameter-location-unimplemented".to_owned()
+                    "openbindings.openapi.callbacks-unimplemented".to_owned()
                 ),
                 (
                     "head /items".to_owned(),
