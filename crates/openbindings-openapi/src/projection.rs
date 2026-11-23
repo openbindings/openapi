@@ -335,16 +335,24 @@ pub(crate) struct Projector<'a> {
     depth: usize,
     /// Each claimed key, with the schema and side it was claimed for.
     names: BTreeMap<String, (Identity, Option<Side>)>,
+    /// The suffix the next claim of each name tries first, once one of its suffixes is
+    /// claimed.
+    suffixes: BTreeMap<String, usize>,
     bases: BTreeMap<Identity, String>,
     variants: BTreeMap<(Identity, Side), String>,
     facts: BTreeMap<Identity, Facts>,
-    differs: BTreeMap<(Identity, Side), bool>,
+    /// Whether each relocated schema's side differs from it, by side, once settled.
+    differs: [BTreeMap<Identity, bool>; 2],
     /// Keys claimed and not yet written, with what they relocate.
     pending: Vec<(String, Identity, Side)>,
     pub relocated: BTreeMap<String, Relocated>,
     /// Each constant a member map's slot carries, by the identity of the value, written
     /// and charged once however many bindings carry it.
     constants: BTreeMap<Identity, Rc<str>>,
+    /// Steps taken by the loops whose work grows with the schemas: key claims and side
+    /// propagation.
+    #[cfg(test)]
+    pub steps: usize,
 }
 impl<'a> Projector<'a> {
     pub fn new(
@@ -369,13 +377,16 @@ impl<'a> Projector<'a> {
             budget,
             depth,
             names: BTreeMap::new(),
+            suffixes: BTreeMap::new(),
             bases: BTreeMap::new(),
             variants: BTreeMap::new(),
             facts: BTreeMap::new(),
-            differs: BTreeMap::new(),
+            differs: Default::default(),
             pending: Vec::new(),
             relocated: BTreeMap::new(),
             constants: BTreeMap::new(),
+            #[cfg(test)]
+            steps: 0,
         };
         // The entry document's components claim their own names first, in document order,
         // so a key never depends on which operations reach which schema first.
@@ -402,19 +413,33 @@ impl<'a> Projector<'a> {
     }
 
     /// Claim `name`, or the first of `name_2`, `name_3`, ... that is free, for `claim`.
+    /// Each schema and side is claimed once, and a claimed key is never released, so every
+    /// suffix of `name` below the next one it would try is taken: the search resumes there,
+    /// and claiming many schemas of one name takes steps linear in their number.
     fn claim(&mut self, name: &str, claim: (Identity, Option<Side>)) -> String {
         let mut candidate = name.to_owned();
-        let mut n = 2usize;
+        let mut suffix = None;
         loop {
+            #[cfg(test)]
+            {
+                self.steps += 1;
+            }
             match self.names.get(&candidate) {
                 None => {
                     self.names.insert(candidate.clone(), claim);
+                    if let Some(n) = suffix {
+                        self.suffixes.insert(name.to_owned(), n + 1);
+                    }
                     return candidate;
                 }
                 Some(owner) if *owner == claim => return candidate,
                 Some(_) => {
+                    let n = match suffix {
+                        Some(n) => n + 1,
+                        None => self.suffixes.get(name).copied().unwrap_or(2),
+                    };
+                    suffix = Some(n);
                     candidate = format!("{name}_{n}");
-                    n += 1;
                 }
             }
         }
@@ -503,8 +528,13 @@ impl<'a> Projector<'a> {
         Ok(false)
     }
     /// The names of the properties a schema object leaves out on `side`.
-    fn removed(&self, value: &Value, resource: usize, side: Side) -> Result<Vec<String>, Error> {
-        let mut removed = Vec::new();
+    fn removed(
+        &self,
+        value: &Value,
+        resource: usize,
+        side: Side,
+    ) -> Result<BTreeSet<String>, Error> {
+        let mut removed = BTreeSet::new();
         if self.kind == Kind::OpenApi30 && value.get("$ref").is_some() {
             return Ok(removed);
         }
@@ -515,7 +545,7 @@ impl<'a> Projector<'a> {
                 if property.kind() == ValueKind::Object
                     && self.flagged(&property, resource, side)?
                 {
-                    removed.push(name.to_owned());
+                    removed.insert(name.to_owned());
                 }
             }
         }
@@ -607,54 +637,63 @@ impl<'a> Projector<'a> {
     }
 
     /// Whether a relocated schema's `side` differs from it: it, or a schema it reaches,
-    /// leaves a property out on that side.
-    fn differs(&mut self, identity: &Identity, side: Side) -> bool {
-        if let Some(differs) = self.differs.get(&(identity.clone(), side)) {
-            return *differs;
+    /// leaves a property out on that side. Every schema it reaches is settled at once: the
+    /// flag spreads from each schema that leaves a property out itself back along the
+    /// references that reach it, and a schema settled before is not entered again, so each
+    /// schema and reference is visited once however the schemas are named or ordered.
+    fn differs(&mut self, identity: &Identity, side: Side) -> Result<bool, Error> {
+        let settled = &self.differs[side.index()];
+        if let Some(differs) = settled.get(identity) {
+            return Ok(*differs);
         }
-        // Every schema the identity reaches; their facts are known.
-        let mut reach = BTreeSet::new();
-        let mut work = vec![identity.clone()];
+        let facts = &self.facts;
+        // Every unsettled schema the identity reaches, who refers to each, and where the
+        // flag starts: a schema leaving a property out itself, or one settled as differing.
+        let mut reach: BTreeSet<&Identity> = BTreeSet::new();
+        let mut referrers: BTreeMap<&Identity, Vec<&Identity>> = BTreeMap::new();
+        let mut spread = Vec::new();
+        let mut work = vec![identity];
         while let Some(at) = work.pop() {
-            if reach.insert(at.clone())
-                && let Some(facts) = self.facts.get(&at)
+            #[cfg(test)]
             {
-                work.extend(facts.edges.iter().cloned());
+                self.steps += 1;
+            }
+            if let Some(differs) = settled.get(at) {
+                if *differs {
+                    spread.push(at);
+                }
+                continue;
+            }
+            if !reach.insert(at) {
+                continue;
+            }
+            check(self.control)?;
+            let facts = facts.get(at);
+            if facts.is_some_and(|f| f.removes[side.index()]) {
+                spread.push(at);
+            }
+            for edge in facts.into_iter().flat_map(|f| &f.edges) {
+                referrers.entry(edge).or_default().push(at);
+                work.push(edge);
             }
         }
-        let mut differs: BTreeMap<&Identity, bool> = reach
-            .iter()
-            .map(|at| {
-                let own = self.facts.get(at).is_some_and(|f| f.removes[side.index()]);
-                (at, own)
-            })
-            .collect();
-        loop {
-            let mut changed = false;
-            for at in &reach {
-                if differs[at] {
-                    continue;
-                }
-                let reaches = self
-                    .facts
-                    .get(at)
-                    .is_some_and(|f| f.edges.iter().any(|e| differs.get(e) == Some(&true)));
-                if reaches {
-                    differs.insert(at, true);
-                    changed = true;
-                }
+        let mut differing: BTreeSet<&Identity> = BTreeSet::new();
+        while let Some(at) = spread.pop() {
+            #[cfg(test)]
+            {
+                self.steps += 1;
             }
-            if !changed {
-                break;
+            if differing.insert(at) {
+                spread.extend(referrers.get(at).into_iter().flatten().copied());
             }
         }
-        let result = differs.get(identity) == Some(&true);
-        let settled: Vec<_> = differs
+        let result = differing.contains(identity);
+        let newly: Vec<_> = reach
             .into_iter()
-            .map(|(at, d)| ((at.clone(), side), d))
+            .map(|at| (at.clone(), differing.contains(at)))
             .collect();
-        self.differs.extend(settled);
-        result
+        self.differs[side.index()].extend(newly);
+        Ok(result)
     }
 
     /// The key the schema `target` is relocated under for `side`, claimed and queued for
@@ -671,7 +710,7 @@ impl<'a> Projector<'a> {
                 key
             }
         };
-        let key = if self.differs(&identity, side) {
+        let key = if self.differs(&identity, side)? {
             match self.variants.get(&(identity.clone(), side)) {
                 Some(key) => key.clone(),
                 None => {
@@ -888,7 +927,7 @@ impl<'a> Projector<'a> {
                     };
                     let mut written = Vec::new();
                     for (property, sub) in entries {
-                        if name == "properties" && removed.iter().any(|r| r == property) {
+                        if name == "properties" && removed.contains(property) {
                             continue;
                         }
                         self.charge(property.len())?;
@@ -1270,7 +1309,9 @@ impl<'a> Projector<'a> {
         } else {
             exact.into_iter().chain(range).collect()
         };
+        // The distinct schemas, told apart by their text.
         let mut schemas: Vec<J> = Vec::new();
+        let mut distinct = BTreeSet::new();
         for response in chosen {
             if response
                 .declaration
@@ -1286,7 +1327,7 @@ impl<'a> Projector<'a> {
             }
             for media in &response.media {
                 let schema = self.response_media(media, emit, losses)?;
-                if !schemas.contains(&schema) {
+                if distinct.insert(schema.text()) {
                     schemas.push(schema);
                 }
             }
@@ -1294,7 +1335,7 @@ impl<'a> Projector<'a> {
         Ok(match schemas.len() {
             0 => None,
             1 => schemas.pop(),
-            _ if schemas.contains(&J::any()) => Some(J::any()),
+            _ if distinct.contains("{}") => Some(J::any()),
             _ => Some(J::obj(vec![("anyOf", J::Arr(schemas))])),
         })
     }
@@ -1420,15 +1461,16 @@ fn type_value(member: &Value, nullable: bool) -> Option<J> {
 }
 /// A `required` list without the removed properties and repeats. `None` when it is not a
 /// list of strings.
-fn required(member: &Value, removed: &[String]) -> Option<J> {
+fn required(member: &Value, removed: &BTreeSet<String>) -> Option<J> {
+    let mut seen = BTreeSet::new();
     let mut names = Vec::new();
     for item in member.elements()? {
-        let name = item.as_str()?.to_owned();
-        if !removed.contains(&name) && !names.contains(&name) {
-            names.push(name);
+        let name = item.as_str()?;
+        if !removed.contains(name) && seen.insert(name.to_owned()) {
+            names.push(J::Str(name.to_owned()));
         }
     }
-    Some(J::Arr(names.into_iter().map(J::Str).collect()))
+    Some(J::Arr(names))
 }
 /// Whether a keyword copied as written has a value JSON Schema 2020-12's meta-schemas
 /// admit. Keywords they do not define admit any value.
@@ -1483,4 +1525,140 @@ fn escape(name: &str) -> String {
 }
 fn unescape(token: &str) -> String {
     token.replace("~1", "/").replace("~0", "~")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Options, analysis};
+    use serde_json_compat::{Value as Json, json};
+
+    /// The prepared source of a 3.1 description.
+    fn prepared(description: &Json) -> analysis::Prepared {
+        let data = crate::json(&json!({"document": description.to_string()})).unwrap();
+        analysis::prepare(
+            Kind::OpenApi31,
+            &data,
+            &Options::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+            &Cancellation::default(),
+        )
+        .unwrap()
+    }
+    /// A description of one POST whose JSON request body has `schema`.
+    fn posting(schema: Json, schemas: serde_json_compat::Map<String, Json>) -> Json {
+        json!({
+            "openapi": "3.1.2",
+            "info": {"title": "Projection work", "version": "1"},
+            "servers": [{"url": "https://api.example.test"}],
+            "paths": {"/items": {"post": {
+                "requestBody": {"required": true, "content": {"application/json": {"schema": schema}}},
+                "responses": {"204": {"description": "empty"}}
+            }}},
+            "components": {"schemas": schemas}
+        })
+    }
+    /// Project the one target of `prepared`, returning the projector after its work.
+    fn project(prepared: &analysis::Prepared) -> (Projector<'static>, Projection) {
+        static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let cancellation: &'static Cancellation = Box::leak(Box::default());
+        let mut projector = Projector::new(prepared, &NEVER, cancellation, usize::MAX, 4096);
+        let unit = &prepared.units[0];
+        let profile = unit.profile.as_ref().unwrap();
+        let projection = projector.project(unit, profile).unwrap().unwrap();
+        (projector, projection)
+    }
+
+    #[test]
+    fn a_request_side_reaching_down_a_long_chain_is_settled_in_linear_steps() {
+        // `A0000` refers to `A0001`, and so on; only the last leaves a property out of
+        // request-side schemas, so every schema of the chain differs on that side.
+        const CHAIN: usize = 2000;
+        let mut schemas = serde_json_compat::Map::new();
+        for n in 0..CHAIN {
+            let schema = if n + 1 < CHAIN {
+                json!({"type": "object", "properties": {"next": {"$ref": format!("#/components/schemas/A{:04}", n + 1)}}})
+            } else {
+                json!({"type": "object", "properties": {"id": {"type": "string", "readOnly": true}}})
+            };
+            schemas.insert(format!("A{n:04}"), schema);
+        }
+        let prepared = prepared(&posting(
+            json!({"$ref": "#/components/schemas/A0000"}),
+            schemas,
+        ));
+        let (projector, projection) = project(&prepared);
+        assert!(projection.input.contains("#/schemas/A0000-Input"));
+        assert!(projector.relocated.contains_key("A1999-Input"));
+        assert!(
+            projector.steps <= 8 * CHAIN,
+            "{} steps for a chain of {CHAIN}",
+            projector.steps
+        );
+    }
+
+    #[test]
+    fn a_wide_schema_leaves_out_its_flagged_properties_and_repeated_requirements() {
+        // Twenty thousand properties, every other one read-only, each required twice.
+        const WIDE: usize = 20_000;
+        let properties: serde_json_compat::Map<_, _> = (0..WIDE)
+            .map(|n| {
+                let schema = if n % 2 == 0 {
+                    json!({"type": "string", "readOnly": true})
+                } else {
+                    json!({"type": "string"})
+                };
+                (format!("f{n}"), schema)
+            })
+            .collect();
+        let required: Vec<String> = (0..2 * WIDE).map(|n| format!("f{}", n % WIDE)).collect();
+        let schema = json!({"type": "object", "properties": properties, "required": required});
+        let prepared = prepared(&posting(schema, serde_json_compat::Map::new()));
+        let (_, projection) = project(&prepared);
+        let input: Json = serde_json_compat::from_str(&projection.input).unwrap();
+        let body = &input["properties"]["body"];
+        let kept: Vec<String> = (0..WIDE)
+            .filter(|n| n % 2 == 1)
+            .map(|n| format!("f{n}"))
+            .collect();
+        assert_eq!(body["properties"].as_object().unwrap().len(), kept.len());
+        assert_eq!(body["required"], json!(kept));
+    }
+
+    #[test]
+    fn schemas_sharing_a_name_claim_their_keys_in_linear_steps() {
+        // Every definition's pointer ends in a number, so each is relocated under the name
+        // of the keyword holding them, suffixed.
+        const SHARED: usize = 2000;
+        let definitions: serde_json_compat::Map<_, _> = (0..SHARED)
+            .map(|n| {
+                (
+                    n.to_string(),
+                    json!({"type": "string", "title": n.to_string()}),
+                )
+            })
+            .collect();
+        let properties: serde_json_compat::Map<_, _> = (0..SHARED)
+            .map(|n| {
+                (
+                    format!("p{n}"),
+                    json!({"$ref": format!("#/components/schemas/Holder/$defs/{n}")}),
+                )
+            })
+            .collect();
+        let mut schemas = serde_json_compat::Map::new();
+        schemas.insert("Holder".into(), json!({"$defs": definitions}));
+        let prepared = prepared(&posting(
+            json!({"type": "object", "properties": properties}),
+            schemas,
+        ));
+        let (projector, _) = project(&prepared);
+        assert_eq!(projector.relocated.len(), SHARED);
+        assert!(projector.relocated.contains_key(&format!("_defs_{SHARED}")));
+        assert!(
+            projector.steps <= 4 * SHARED,
+            "{} steps for {SHARED} shared names",
+            projector.steps
+        );
+    }
 }
