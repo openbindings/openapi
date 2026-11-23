@@ -1135,7 +1135,7 @@ request's context or the rest of a pulled document is not kept alive with it.
 `result_bytes` also bounds a pull's encoded additions (`pull-result-limit`), separately
 its encoded report (`pull-report-limit`), whose entries are charged as they are written,
 and every challenge. Existing bindings that realize one operation at one target share
-one schema comparison. Alternating sources on one provider re-analyzes each source. A cache miss evicts the previous
+one schema comparison and one classification of the change a proposal makes. Alternating sources on one provider re-analyzes each source. A cache miss evicts the previous
 entry, then analysis runs outside the cache lock before inserting its bounded result.
 Concurrent misses may compute identical results more than once; the last completed
 analysis replaces the single entry. A failed analysis retains no new entry.

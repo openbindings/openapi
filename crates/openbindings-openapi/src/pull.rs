@@ -219,6 +219,9 @@ struct Pull<'a> {
     /// How an existing operation's slot compares with a target's offer, by the operation's
     /// key, the target and the slot, so bindings sharing all three are compared once.
     judged: RefCell<BTreeMap<(String, usize, bool), Verdict>>,
+    /// The change a target's offered input makes for an existing operation's callers, by
+    /// the operation's key and the target, so bindings sharing both classify it once.
+    classified: RefCell<BTreeMap<(String, usize), Change>>,
     /// How each existing `schemas` entry compares with the schema relocated under its key.
     schema_verdicts: RefCell<BTreeMap<String, Verdict>>,
     /// The relocated keys a report entry relies on: each is added, or listed in `existing`
@@ -290,6 +293,7 @@ impl<'a> Pull<'a> {
             omitted: Vec::new(),
             report,
             judged: RefCell::default(),
+            classified: RefCell::default(),
             schema_verdicts: RefCell::default(),
             reached: BTreeSet::new(),
             needed: BTreeSet::new(),
@@ -636,8 +640,17 @@ impl<'a> Pull<'a> {
 
     /// The change a new input schema makes for callers of the old one: adding optional
     /// members only is non-breaking; leaving out a member, or requiring a new one, is
-    /// breaking; anything else is dangerous.
+    /// breaking; anything else is dangerous. Once per operation and target.
     fn classify(&self, operation: &openbindings::Operation, index: usize) -> Change {
+        let pair = (operation.key().to_owned(), index);
+        if let Some(change) = self.classified.borrow().get(&pair) {
+            return *change;
+        }
+        let change = self.classify_input(operation, index);
+        self.classified.borrow_mut().insert(pair, change);
+        change
+    }
+    fn classify_input(&self, operation: &openbindings::Operation, index: usize) -> Change {
         let Some(old) = operation.input().map(|s| s.json()) else {
             return Change::Dangerous;
         };
@@ -1454,6 +1467,72 @@ mod tests {
             .unwrap()
             .conformant()
             .unwrap()
+    }
+
+    #[test]
+    fn an_input_change_is_classified_once_for_bindings_of_one_operation_and_target() {
+        // The closed input has twenty properties equal to what pull writes; the source now
+        // adds a twenty-first, optional. Forty bindings realize the operation at the target.
+        const PROPERTIES: usize = 20;
+        const BINDINGS: usize = 40;
+        let parameters: Vec<_> = (0..=PROPERTIES)
+            .map(|n| serde_json_compat::json!({"name": format!("p{n}"), "in": "query", "schema": {"type": "string"}}))
+            .collect();
+        let description = serde_json_compat::json!({
+            "openapi": "3.1.2",
+            "info": {"title": "Repeated", "version": "1"},
+            "servers": [{"url": "https://api.example.test"}],
+            "paths": {"/items": {"get": {
+                "parameters": parameters,
+                "responses": {"204": {"description": "empty"}}
+            }}}
+        });
+        let properties: serde_json_compat::Map<_, _> = (0..PROPERTIES)
+            .map(|n| {
+                (
+                    format!("p{n}"),
+                    serde_json_compat::json!({"type": "string"}),
+                )
+            })
+            .collect();
+        let slots: serde_json_compat::Map<_, _> = (0..PROPERTIES)
+            .map(|n| (format!("p{n}"), serde_json_compat::json!(format!("p{n}"))))
+            .collect();
+        let bindings: serde_json_compat::Map<_, _> = (0..BINDINGS)
+            .map(|n| {
+                (
+                    format!("b{n}"),
+                    serde_json_compat::json!({"operation": "op", "source": "api",
+                        "data": {"path": "/items", "method": "get", "input": {"query": slots}}}),
+                )
+            })
+            .collect();
+        let operations = serde_json_compat::json!({"op": {"input": {
+            "type": "object", "properties": properties, "additionalProperties": false
+        }}});
+        let request = PullRequest::new(
+            document(
+                &description,
+                operations,
+                serde_json_compat::Value::Object(bindings),
+            ),
+            "api",
+        );
+        let provider = OpenApi::default();
+        let result = provider.pull(&request, &CancellationToken::new()).unwrap();
+        let report =
+            serde_json_compat::from_str::<serde_json_compat::Value>(result.value().value().text())
+                .unwrap();
+        let existing = report["report"]["existing"].as_array().unwrap();
+        assert_eq!(existing.len(), BINDINGS);
+        assert!(
+            existing
+                .iter()
+                .all(|e| e["status"] == "stale" && e["change"] == "non-breaking"),
+            "{report}"
+        );
+        // One comparison of the input slot, then one of each common property, once.
+        assert_eq!(provider.comparisons.load(Ordering::Relaxed), 1 + PROPERTIES);
     }
 
     #[test]
