@@ -101,7 +101,7 @@ function coldJob(large, origin, marks) {
     operation: large.operation,
     binding: large.binding,
     context: JSON.stringify({ security: ['ApiKey'], credentials: { [origin]: { ApiKey: KEY } } }),
-    input: '{"path":{"id":"item-17"},"query":{"limit":25}}',
+    input: '{"id":"item-17","limit":25}',
     scripted: { scripted: { status: 200, headers: [['content-type', 'application/json']], body: ITEM } },
     marks,
     bindingOnly: options['binding-only'],

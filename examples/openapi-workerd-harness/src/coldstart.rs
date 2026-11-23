@@ -127,7 +127,10 @@ pub fn cs_parse() -> Result<(), JsValue> {
 #[wasm_bindgen]
 pub fn cs_validate() -> Result<(), JsValue> {
     with(|steps| {
-        let parsed = steps.parsed.take().ok_or_else(|| harness("nothing parsed"))?;
+        let parsed = steps
+            .parsed
+            .take()
+            .ok_or_else(|| harness("nothing parsed"))?;
         steps.document = Some(
             parsed
                 .validate()
@@ -143,7 +146,10 @@ pub fn cs_validate() -> Result<(), JsValue> {
 #[wasm_bindgen]
 pub fn cs_source() -> Result<(), JsValue> {
     with(|steps| {
-        let document = steps.document.as_ref().ok_or_else(|| harness("nothing validated"))?;
+        let document = steps
+            .document
+            .as_ref()
+            .ok_or_else(|| harness("nothing validated"))?;
         let source = document
             .binding(&steps.binding)
             .ok_or_else(|| harness("binding"))?
@@ -175,7 +181,10 @@ pub fn cs_source_unchecked(kind: &str, data: &str) -> Result<(), JsValue> {
 pub async fn cs_analyze() -> Result<(), JsValue> {
     let (provider, check) = with(|steps| {
         Ok((
-            steps.provider.clone().ok_or_else(|| harness("no provider"))?,
+            steps
+                .provider
+                .clone()
+                .ok_or_else(|| harness("no provider"))?,
             steps.check.take().ok_or_else(|| harness("no source"))?,
         ))
     })?;
@@ -191,10 +200,19 @@ pub async fn cs_analyze() -> Result<(), JsValue> {
 #[wasm_bindgen]
 pub fn cs_prepare() -> Result<(), JsValue> {
     with(|steps| {
-        let provider = steps.provider.clone().ok_or_else(|| harness("no provider"))?;
-        let document = steps.document.clone().ok_or_else(|| harness("nothing validated"))?;
-        let invoker =
-            DefaultOperationInvoker::new(provider, DefaultEvaluator::new(), ExternalSchemas::default());
+        let provider = steps
+            .provider
+            .clone()
+            .ok_or_else(|| harness("no provider"))?;
+        let document = steps
+            .document
+            .clone()
+            .ok_or_else(|| harness("nothing validated"))?;
+        let invoker = DefaultOperationInvoker::new(
+            provider,
+            DefaultEvaluator::new(),
+            ExternalSchemas::default(),
+        );
         steps.prepared = Some(
             invoker
                 .prepare(document, &steps.operation, &CancellationToken::new())
@@ -216,8 +234,14 @@ pub async fn cs_call(path: String, lane: String) -> Result<String, JsValue> {
             _ => return Err(harness("lane")),
         });
         Ok((
-            steps.provider.clone().ok_or_else(|| harness("no provider"))?,
-            steps.document.clone().ok_or_else(|| harness("nothing validated"))?,
+            steps
+                .provider
+                .clone()
+                .ok_or_else(|| harness("no provider"))?,
+            steps
+                .document
+                .clone()
+                .ok_or_else(|| harness("nothing validated"))?,
             steps.prepared.clone(),
             steps.binding.clone(),
             steps.context.clone(),

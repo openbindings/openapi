@@ -62,22 +62,25 @@ The `internet` service allows `local` addresses only.
 3. A cross-origin 307 on a POST carrying an API key and a bearer token: the adapter
    receives the 307 and sends the next hop itself, and the second origin receives the
    repeated POST with neither credential. A same-origin 307 keeps both.
-4. A 401 to the first request under three hosts: Fetch with host-managed replay, Fetch
-   with strict admission, and a scripted host in the same isolate that declares no replay.
+4. A 401 to the first request under three hosts: Fetch with host-managed replay, for a
+   GET and for a POST; Fetch with strict admission; and a scripted host in the same
+   isolate that declares no replay.
 5. An unmapped 404 completes with `openbindings.openapi.status` and no data; with
    `failure: ["404"]` its content is the value.
 6. The replay assurance each transport entry records, and whether workerd's fetch sends a
    request again when the origin ends the connection after reading the request, on a new
    or a pooled connection, or has closed a pooled connection while it sat idle.
 7. A 300-operation document (150 collections, each with a GET by id and a POST; 125 KB of
-   OpenAPI, 267 KB once pulled into an OBI document): cold start in fresh workerd
-   processes, and the time per warm call.
+   OpenAPI, 252 KB once pulled into an OBI document of natural operations): cold start in
+   fresh workerd processes, and the time per warm call.
 
 ## Observed
 
-On 2026-11-22, with workerd 1.20260410.1 on darwin-arm64, at adapter revision `05cd6d6`,
-all 145 checks passed with no change to the adapter. The Mac has 10 cores and was shared:
-its load average was 8 to 16 during the run.
+On 2026-11-22, with workerd 1.20260410.1 on darwin-arm64, at adapter revision `7db39aa`
+with the client at `76e711b`, all 148 checks passed with no change to the adapter. The Mac
+has 10 cores and was shared: its load average was 4 to 6 during the run. The first run, at
+`05cd6d6`, passed its 145 checks; the 401 rule and the pulled operations have changed
+since, as below.
 
 ### Replay and the first-request 401
 
@@ -89,12 +92,14 @@ for what the platform's fetch does after it hands a request over. So:
   refuses the call with `ERR_REFUSED`. Nothing reaches the origin. Strict admission cannot
   be used with this transport.
 - Under `ReplayPolicy::AllowHostManaged` every transport entry records
-  `ReplayAssurance::HostManaged`. Every other check passes, but a first-request 401 is an
-  ordinary non-2xx, `openbindings.openapi.status` with no data, because the 401 rule
-  needs `NoReplayDeclared`, which this transport never records.
-- The scripted host declaring no replay turns the same 401 into `CONTEXT_REQUIRED`,
-  asking again for the API key at the origin. The challenge holds neither the response
-  text, its realm nor the key.
+  `ReplayAssurance::HostManaged`. A first-request 401 to the GET is `CONTEXT_REQUIRED`,
+  asking again for the API key at the origin: a safe method requested no effect, so the
+  401 answers the call whatever the platform resent (ruling R3-4). A first-request 401 to
+  the POST is an ordinary non-2xx, `openbindings.openapi.status` with no data, since a
+  host that does not report resends may have sent it twice (R3-1). At `05cd6d6`, before
+  R3-4, the GET's 401 was an ordinary non-2xx too.
+- The scripted host declaring no replay turns the same 401 into `CONTEXT_REQUIRED` as
+  well. Neither challenge holds the response text, its realm or the key.
 - Local workerd sent no request twice. When the origin ended the connection after reading
   a GET or a POST, on a new or on a pooled connection, the origin received it once and the
   adapter completed with `ERR_EXECUTION_FAILED` from its one transport entry. When the
@@ -112,14 +117,14 @@ advances in 1 ms steps there):
 
 | Step | Median | Range |
 | --- | ---: | ---: |
-| workerd ready after spawn, this Worker (timed from outside) | 27.0 ms | 22.6 to 28.8 |
-| The same, a Worker with no Wasm module | 15.3 ms | 15.1 to 15.4 |
+| workerd ready after spawn, this Worker (timed from outside) | 21.8 ms | 21.4 to 28.7 |
+| The same, a Worker with no Wasm module | 14.7 ms | 14.7 to 15.2 |
 | Instantiate the module | 1 ms | 1 to 1 |
-| Load: parse and validate the 267 KB document | 70 ms | 69 to 78 |
-| First call, operation invoker over Fetch: source analysis, schema preparation, lazy compilation and one request | 83 ms | 82 to 85 |
-| Second call | 4 ms | 3 to 4 |
-| First call on a second provider: source analysis with compiled code | 15 ms | 15 to 19 |
-| Its next call | 0 ms | 0 to 1 |
+| Load: parse and validate the 252 KB document | 68 ms | 68 to 69 |
+| First call, operation invoker over Fetch: source analysis, schema preparation, lazy compilation and one request | 82 ms | 80 to 82 |
+| Second call | 5 ms | 4 to 5 |
+| First call on a second provider: source analysis with compiled code | 12 ms | 12 to 13 |
+| Its next call | 1 ms | 0 to 1 |
 
 Warm calls, in milliseconds per call: 15 batches of 200 sequential calls over the three
 processes, each after 200 unmeasured calls, as the median and range of the batch means.
@@ -129,20 +134,24 @@ the workerd process's CPU time from `ps` over the same Fetch batches, all thread
 
 | Path | Scripted, no network | Fetch to the local origin | workerd process CPU, Fetch |
 | --- | ---: | ---: | ---: |
-| Binding invoker | 0.115 (0.11 to 0.12) | 0.385 (0.345 to 0.52) | 0.45 (0.3 to 0.6) |
-| Operation invoker, schemas prepared per call | 1.24 (1.19 to 1.325) | 1.795 (1.65 to 2.1) | 1.9 (1.65 to 2.4) |
-| Prepared operation | 0.115 (0.11 to 0.12) | 0.375 (0.335 to 0.45) | 0.3 (0.25 to 0.4) |
-| The same request by a plain JavaScript fetch | | 0.085 (0.075 to 0.13) | 0.05 (0.05 to 0.1) |
+| Binding invoker | 0.11 (0.11 to 0.115) | 0.355 (0.32 to 0.44) | 0.35 (0.3 to 0.65) |
+| Operation invoker, schemas prepared per call | 2.21 (2.2 to 2.235) | 2.65 (2.585 to 2.75) | 2.7 (2.55 to 3.15) |
+| Prepared operation | 0.115 (0.11 to 0.115) | 0.34 (0.33 to 0.385) | 0.3 (0.25 to 0.35) |
+| The same request by a plain JavaScript fetch | | 0.08 (0.07 to 0.09) | 0.05 (0.05 to 0.1) |
 
-Wasm linear memory was 10 MiB after the cold path and 17 MiB after every warm batch, in
-each process. The module is 11,035,951 bytes, 2,854,830 gzipped at level 9; without its
-name section, 9,384,616 and 2,684,964.
+The operation invoker's per-call cost rose from 1.24 ms at `05cd6d6` because a pulled
+operation now declares a natural input and an output schema, which it prepares on every
+call; a prepared operation is unchanged. Wasm linear memory was 9.4 MiB after the cold
+path and 15.2 MiB after every warm batch, in each process. The release module is
+11,775,817 bytes, 3,066,315 gzipped at level 9; without its name section, 10,052,941 and
+2,887,333. The recommended build below is 5,855,900 bytes, 1,933,021 gzipped.
 
 ### What a Worker host configures
 
 - Pass `ReplayPolicy::AllowHostManaged` to the Fetch companion; strict admission refuses
-  every call. A first-request 401 then completes with `openbindings.openapi.status` rather
-  than a challenge, so the host re-acquires credentials on its own policy.
+  every call. A first-request 401 to GET, HEAD or OPTIONS then asks for credentials again;
+  one to another method completes with `openbindings.openapi.status`, so the host
+  re-acquires credentials for those on its own policy.
 - Restrict destinations in the transport. Server URLs come from the document and redirect
   locations from servers, and each hop the adapter follows enters the transport as a new
   request, so a transport that wraps the companion can check every target before
@@ -150,11 +159,34 @@ name section, 9,384,616 and 2,684,964.
 - Keep the conformant document, the providers and prepared operations for the isolate's
   life. Preparing schemas on every call costs about 1.1 ms of the 1.24 ms above; a
   prepared operation costs 0.115 ms.
-- Budget the first request in an isolate: here about 154 ms for a 300-operation document
-  (instantiation, load and the first call), against 0.4 ms for a warm prepared call.
-  Building with fat LTO and `opt-level = "s"` and removing the name section cuts it to
-  about 123 ms (see Cold start).
-- Mind the module size against the platform's compressed script limit.
+- Budget the first request in an isolate: here about 151 ms for a 300-operation document
+  (instantiation, load and the first call), against 0.34 ms for a warm prepared call.
+  The recommended build below cut it from 156 to 123 ms in the cold-start study.
+- Mind the module size against the platform's compressed script limit: the release build
+  is now 3.07 MB gzipped, over a 3 MB limit, and the recommended build 1.93 MB.
+
+## Recommended deployable build
+
+From the cold-start study below: fat LTO, `opt-level = "s"`, `codegen-units = 1`, names
+stripped, and no wasm-opt.
+
+```toml
+[profile.deploy]
+inherits = "release"
+lto = "fat"
+opt-level = "s"
+codegen-units = 1
+strip = "symbols"
+```
+
+`strip = "symbols"` and `wasm-bindgen --remove-name-section` give the same module. This
+is the `cs-fat-s` profile with names removed: in the study it took the first request from
+156 to 123 ms and the module from 2.90 to 1.83 MB gzipped, left warm calls unchanged, and
+cut the process's CPU across threads during the first request from 510 to 320 ms. A full
+build took 51 s at a 2.6 GB peak. `opt-level = "z"` is smaller but slower (141 ms, warm
+calls about 15% slower); every wasm-opt level tried made the first request slower; thin
+LTO with `opt-level = "s"` (131 ms, 2.18 MB) is the fallback when build time matters. At
+`7db39aa` this build is 5.86 MB, 1.93 MB gzipped.
 
 ## Cold start
 
@@ -192,8 +224,9 @@ batches of calls. Cold minus warm is what the isolate pays once.
 
 ### What the first request costs
 
-Release build as committed, 300 operations, five fresh processes on a quiet machine
-(load average about 2), medians: the first request, through the first prepared call over
+At adapter revision `05cd6d6`, release build as committed, 300 operations (a 267 KB saved
+document of native-request operations), five fresh processes on a quiet machine (load
+average about 2), medians: the first request, through the first prepared call over
 Fetch, took 156 ms; the same steps on compiled code took 20 ms. The trace charges 86 ms
 to Liftoff compiling 1,694 functions (2.5 MB of function bodies, about 29% of the code
 section) on the request's thread, the first time each runs. Compiling everything at

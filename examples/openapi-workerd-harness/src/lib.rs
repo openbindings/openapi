@@ -140,8 +140,8 @@ fn mode(text: &str) -> Result<Mode, JsValue> {
         .as_u64()
         .and_then(|s| u16::try_from(s).ok())
         .ok_or_else(|| harness("status"))?;
-    let headers = serde_json::from_value(scripted["headers"].clone())
-        .map_err(|_| harness("headers"))?;
+    let headers =
+        serde_json::from_value(scripted["headers"].clone()).map_err(|_| harness("headers"))?;
     let body = scripted["body"].as_str().unwrap_or_default().to_owned();
     Ok(Mode::Scripted(Rc::new(Scripted {
         status,

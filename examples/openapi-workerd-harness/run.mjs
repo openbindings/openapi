@@ -156,7 +156,10 @@ function proofDescription(origin) {
       '/orders': { post: { requestBody: { required: true, ...json }, responses: { 201: { description: 'Accepted', ...json } } } },
       '/cross-307': { post: { security: both, requestBody: { required: true, ...json }, responses: { 200: { description: 'Landed', ...json } } } },
       '/same-307': { get: { security: both, responses: { 200: { description: 'Landed', ...json } } } },
-      '/secure': { get: { responses: { 200: { description: 'Secret', ...json }, 401: { description: 'Unauthorized' } } } },
+      '/secure': {
+        get: { responses: { 200: { description: 'Secret', ...json }, 401: { description: 'Unauthorized' } } },
+        post: { requestBody: { required: true, ...json }, responses: { 200: { description: 'Secret', ...json }, 401: { description: 'Unauthorized' } } },
+      },
       '/missing/{id}': { get: { parameters: [id], responses: { 200: { description: 'Found', ...json }, 404: { description: 'Missing', ...json } } } },
     },
   });
@@ -255,9 +258,19 @@ async function proofs(worker) {
   const secure = { binding: { path: '/secure', method: 'get' }, context: keyOnly };
   const leaks = ['fake-realm-should-not-leak', 'fake-response-text-should-not-leak', KEY];
   {
+    // A GET is safe, so its 401 answers the call whatever the platform resent (R3-4).
     const { result, requests } = await invoke('first-401-fetch-host-managed', secure);
+    const data = result.data ?? '';
     check(4, 'Fetch, host-managed: one request carrying the key reaches the origin', requests.length === 1 && values(requests[0], 'x-api-key').join('|') === KEY);
-    check(4, 'Fetch, host-managed: the 401 is an ordinary non-2xx, not a challenge, because the outcome records HostManaged', result.code === 'openbindings.openapi.status' && result.data === null && result.hops[0]?.replayAssurance === 'HostManaged', [result.code, result.hops[0]?.replayAssurance]);
+    check(4, 'Fetch, host-managed GET: CONTEXT_REQUIRED asking for the origin credential again, though the outcome records HostManaged', result.code === 'CONTEXT_REQUIRED' && data.includes(A) && data.includes('ApiKey') && result.hops[0]?.replayAssurance === 'HostManaged', [result.code, result.hops[0]?.replayAssurance]);
+    check(4, 'Fetch, host-managed GET: the challenge holds no response text, realm or credential', leaks.every((leak) => !data.includes(leak)));
+  }
+  {
+    // A POST may have been resent by a host that does not say, so its 401 is an ordinary
+    // non-2xx (R3-1).
+    const { result, requests } = await invoke('first-401-fetch-host-managed-post', { binding: { path: '/secure', method: 'post' }, context: keyOnly, input: '{"body":{"n":1}}' });
+    check(4, 'Fetch, host-managed POST: one request carrying the key reaches the origin', requests.length === 1 && requests[0].method === 'POST' && values(requests[0], 'x-api-key').join('|') === KEY);
+    check(4, 'Fetch, host-managed POST: the 401 is an ordinary non-2xx, openbindings.openapi.status with no data', result.code === 'openbindings.openapi.status' && result.data === null && result.hops[0]?.replayAssurance === 'HostManaged', [result.code, result.hops[0]?.replayAssurance]);
   }
   {
     const { result, requests } = await invoke('first-401-fetch-strict', { ...secure, host: STRICT });
@@ -371,7 +384,7 @@ async function measure(directory, large) {
         operation: large.operation,
         binding: large.binding,
         context: context(A, ['ApiKey']),
-        input: '{"path":{"id":"item-17"},"query":{"limit":25}}',
+        input: '{"id":"item-17","limit":25}',
         scripted: { scripted: { status: 200, headers: [['content-type', 'application/json']], body: ITEM } },
       });
       const coldRequests = received.splice(0);
