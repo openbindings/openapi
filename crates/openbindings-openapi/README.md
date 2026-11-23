@@ -105,9 +105,9 @@ not offered, with `openbindings.openapi.*` codes.
 | `result_bytes` | 8 MiB | Retained analysis, a pull's additions, separately its report, and each challenge | `result-limit`, `pull-result-limit`, `pull-report-limit`; a challenge that does not fit refuses the call, or fails it after a 401 |
 | `context_bytes` | 64 KiB | One attempt's encoded context | the call is refused |
 | `limits.target_bytes` | 64 KiB | One request target, each path or query parameter's text, and the expansions of one server URL declared several times | the call is refused |
-| `limits.headers` | 256 | Request and retained response header lines | the call is refused or fails |
+| `limits.headers` | 256 | Request and retained response header lines, and separately a multipart body's part header lines: two for each media-branch part, one for each style-branch part | the call is refused or fails |
 | `limits.body_bytes` | 4 MiB | A request body, form content as it is written included, and a delivered response body | a request is refused; a response fails as `ERR_EXECUTION_FAILED`, as a dropped connection does |
-| `limits.form_fields`, `limits.form_parts` | 128, 1,024 | Form members that contribute, and form fields or multipart parts | the call is refused |
+| `limits.form_fields`, `limits.form_parts` | 128, 1,024 | Form members that contribute, and form fields or multipart parts; at the default `limits.headers` a multipart body holds at most 128 media-branch parts, or 256 style-branch parts | the call is refused |
 | `limits.form_metadata_bytes` | 64 KiB | Each multipart part's name and media type, together | the call is refused |
 | `limits.redirects` | 20 | Redirects followed in one call, never more than 20 | the call fails as `ERR_EXECUTION_FAILED` |
 | `graph_limits.resources` | 256 | Supplied resources | `resource-admission` |

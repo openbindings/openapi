@@ -11,9 +11,9 @@
 //!
 //! Content is written within the client's request limits as it is built: its octets within
 //! `body_bytes`, its fields or parts within `form_parts`, contributing members within
-//! `form_fields`, each part's copied name and media type within `form_metadata_bytes`, and
-//! JSON members within `depth` levels. Past any of them the body refuses, and nothing past
-//! the limit is built.
+//! `form_fields`, each part's copied name and media type within `form_metadata_bytes`, each
+//! multipart part's header lines within `headers`, and JSON members within `depth` levels.
+//! Past any of them the body refuses, and nothing past the limit is built.
 //!
 //! In `application/x-www-form-urlencoded`, a style-branch member's names and values are
 //! percent-encoded as in a query. A media-branch member's name and value take the URL
@@ -143,12 +143,15 @@ enum Plan {
 
 /// The client's request limits, charged as a form body is written: its content octets
 /// (`body_bytes`), its fields or parts (`form_parts`) and, in multipart, the names and media
-/// types copied for each part (`form_metadata_bytes`). Nothing is built past them.
+/// types copied for each part (`form_metadata_bytes`) and each part's header lines
+/// (`headers`): `Content-Disposition`, and `Content-Type` for a media-branch part. Nothing
+/// is built past them.
 struct Budget<'l> {
     limits: &'l Limits,
     bytes: usize,
     parts: usize,
     metadata: usize,
+    headers: usize,
 }
 impl<'l> Budget<'l> {
     fn new(limits: &'l Limits) -> Self {
@@ -157,6 +160,7 @@ impl<'l> Budget<'l> {
             bytes: 0,
             parts: 0,
             metadata: 0,
+            headers: 0,
         }
     }
     /// The content octets still available.
@@ -182,6 +186,14 @@ impl<'l> Budget<'l> {
             .metadata
             .checked_add(n)
             .filter(|m| *m <= self.limits.form_metadata_bytes)?;
+        Some(())
+    }
+    /// One multipart part's header lines, which the client writes within `headers`.
+    fn headers(&mut self, n: usize) -> Option<()> {
+        self.headers = self
+            .headers
+            .checked_add(n)
+            .filter(|h| *h <= self.limits.headers)?;
         Some(())
     }
 }
@@ -348,6 +360,8 @@ pub(crate) fn multipart(body: JsonRef<'_>, form: Form<'_>, limits: &Limits) -> O
                 return None;
             }
             budget.part()?;
+            // `Content-Disposition` and `Content-Type`.
+            budget.headers(2)?;
             budget.bytes(piece.octets.len())?;
             budget.metadata(name.len().saturating_add(piece.media.len()))?;
             let binary = piece.binary();
@@ -413,7 +427,8 @@ fn part_name(name: &str) -> bool {
 /// A style-branch `multipart/form-data` member's value as compact JSON text for the client
 /// to serialize, after checking and charging each part its pairs make: its name, `name[key]`
 /// for a `deepObject` member, can be sent; and each part counts against `form_parts`, its
-/// content against `body_bytes` and its name against `form_metadata_bytes`. Its content is
+/// one header line against `headers`, its content against `body_bytes` and its name against
+/// `form_metadata_bytes`. Its content is
 /// the value's UTF-8 octets, which a part without `Content-Type` carries in the form's
 /// charset (OA31-077, RFC 7578 sections 4.4 and 5.1.2). `Some(None)` when the member emits
 /// no pair; `None` when it cannot be sent here.
@@ -437,6 +452,8 @@ fn styled_parts(
         }
         let brackets = if pair.key.is_some() { 2 } else { 0 };
         budget.part()?;
+        // `Content-Disposition` alone.
+        budget.headers(1)?;
         budget.bytes(octets)?;
         budget.metadata(
             pair.name

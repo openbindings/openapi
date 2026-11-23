@@ -1180,6 +1180,102 @@ async fn a_form_body_schema_whose_properties_is_not_an_object_is_never_described
 }
 
 #[tokio::test]
+async fn multipart_parts_past_the_clients_header_limit_are_refused_first() {
+    // The client writes each multipart part's header lines within `limits.headers`, 256 by
+    // default: `Content-Disposition`, and `Content-Type` for a media-branch part. So 128
+    // media-branch parts fit and 129 do not, nor 257 style-branch parts, nor 127 of the one
+    // beside two of the other.
+    let items = |n: usize| (0..n).map(|i| json!(i.to_string())).collect::<Vec<_>>();
+    for (body, fits) in [
+        (json!({"v": items(128)}), true),
+        (json!({"v": items(129)}), false),
+        (json!({"s": items(256)}), true),
+        (json!({"s": items(257)}), false),
+        (json!({"v": items(127), "s": items(2)}), true),
+        (json!({"v": items(127), "s": items(3)}), false),
+    ] {
+        for ask in ASKS {
+            let target = document(
+                ask,
+                "/upload",
+                "post",
+                json!({
+                    "requestBody": {"required": true, "content": {"multipart/form-data": {
+                        "schema": {"type": "object", "properties": {
+                            "v": {"type": "array", "items": {"type": "string"}},
+                            "s": {"type": "array", "items": {"type": "string"}}
+                        }},
+                        "encoding": {"s": {"style": "form", "explode": true}}
+                    }}},
+                    "responses": {"204": {"description": "empty"}}
+                }),
+                None,
+            );
+            let value = json!({"body": body}).to_string();
+            let name = format!(
+                "{ask:?} {} {} parts",
+                body["v"].as_array().map_or(0, Vec::len),
+                body["s"].as_array().map_or(0, Vec::len)
+            );
+            if fits {
+                let data = sdk::source_data(&target, None);
+                let request = sdk::request(
+                    KIND_31,
+                    &data,
+                    &json!({"path": "/upload", "method": "post"}),
+                    None,
+                );
+                let decided = OpenApi::default()
+                    .pre_request(&request, Some(&JsonValue::parse(&value).unwrap()));
+                assert!(
+                    matches!(decided, Ok(PreRequest::Challenge(_))),
+                    "{name}: {decided:?}"
+                );
+            } else {
+                check(Case {
+                    name: &name,
+                    document: target,
+                    binding: json!({"path": "/upload", "method": "post"}),
+                    context: None,
+                    refused: Some(&value),
+                    challenged: Some(r#"{"body":{"v":["a"]}}"#),
+                    reason: "body-unsendable",
+                    every_input: false,
+                })
+                .await;
+            }
+        }
+    }
+    // With one server and no security, 128 media-branch parts are sent.
+    let mut open = document(
+        Ask::Credential,
+        "/upload",
+        "post",
+        json!({
+            "requestBody": {"required": true, "content": {"multipart/form-data": {
+                "schema": {"type": "object", "properties": {"v": {"type": "array", "items": {"type": "string"}}}}
+            }}},
+            "responses": {"204": {"description": "empty"}}
+        }),
+        None,
+    );
+    open.as_object_mut().unwrap().remove("security");
+    let data = sdk::source_data(&open, None);
+    let request = sdk::request(
+        KIND_31,
+        &data,
+        &json!({"path": "/upload", "method": "post"}),
+        None,
+    );
+    let seen = Seen::default();
+    let calling = OpenApi::default().with_transport(host(seen.clone()));
+    let value = json!({"body": {"v": items(128)}}).to_string();
+    let (_, terminal) = sdk::drive(&calling, request, &[value.as_str()]).await;
+    assert!(terminal.is_ok(), "{terminal:?}");
+    assert_eq!(seen.borrow().len(), 1);
+}
+
+#[tokio::test]
 async fn a_multipart_body_whose_media_names_a_charset_the_client_refuses_is_refused_first() {
     // The client frames `multipart/form-data` content only in UTF-8, refusing a body media
     // type that names another charset, and `charset` there names no charset the kinds send
