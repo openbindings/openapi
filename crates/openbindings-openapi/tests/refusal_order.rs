@@ -2310,6 +2310,88 @@ async fn input_values_past_the_clients_request_totals_are_refused_first() {
     assert_eq!(predicted.map(|_| ()).unwrap_err().code(), "ERR_REFUSED");
 }
 
+/// The least value in `low..=high` at which `holds`, which holds at every greater value.
+async fn least_at<F: std::future::Future<Output = bool>>(
+    low: usize,
+    high: usize,
+    holds: impl Fn(usize) -> F,
+) -> usize {
+    assert!(holds(high).await && !holds(low).await, "{low}..={high}");
+    let (mut low, mut high) = (low, high);
+    while low + 1 < high {
+        let middle = low + (high - low) / 2;
+        if holds(middle).await {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    high
+}
+
+#[tokio::test]
+async fn a_preflight_counts_the_base_url_as_a_call_does() {
+    // A preflight adds the elected server's base URL to a member map's constants as a call
+    // does, so it predicts the challenge at the least `limits.document_bytes` at which a
+    // call meets it, and refuses below it, where every call is refused.
+    let operation = json!({
+        "parameters": [{"name": "X-Note", "in": "header", "schema": {"type": "string"}}],
+        "requestBody": {"required": true, "content": {"application/json": {}}},
+        "responses": {"204": {"description": "empty"}}
+    });
+    let binding = json!({"path": "/upload", "method": "post", "input": {
+        "header": {"X-Note": {"const": "a".repeat(2000)}},
+        "body": {"const": "b".repeat(2000)}
+    }});
+    for (security, asked) in [
+        (json!([{"Token": []}]), None),
+        (json!([{"Token": []}]), Some(json!({"security": ["Token"]}))),
+        (json!([{"Token": []}, {"Key": []}]), None),
+    ] {
+        let target = document(
+            Ask::Credential,
+            "/upload",
+            "post",
+            operation.clone(),
+            Some(security.clone()),
+        );
+        let data = sdk::source_data(&target, None);
+        let pre = |limit: usize, context: Option<Value>| {
+            let request = sdk::request(KIND_31, &data, &binding, context.as_ref());
+            limited(|l| l.document_bytes = limit).pre_request(&request, None)
+        };
+        let challenged = least_at(3000, 6000, |limit| {
+            let decided = pre(limit, asked.clone());
+            async move {
+                match decided {
+                    Ok(PreRequest::Challenge(_)) => true,
+                    Ok(PreRequest::Refused("input-limit")) => false,
+                    other => panic!("{limit}: {other:?}"),
+                }
+            }
+        })
+        .await;
+        let predicted = least_at(3000, 6000, |limit| {
+            let request = sdk::request(KIND_31, &data, &binding, asked.as_ref());
+            let calling =
+                limited(|l| l.document_bytes = limit).with_transport(host(Seen::default()));
+            async move {
+                match calling
+                    .preflight(request, CancellationToken::new())
+                    .unwrap()
+                    .await
+                {
+                    Ok(Some(_)) => true,
+                    Err(error) if error.code() == "ERR_REFUSED" => false,
+                    other => panic!("{limit}: {other:?}"),
+                }
+            }
+        })
+        .await;
+        assert_eq!(predicted, challenged, "{security} {asked:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_style_branch_value_is_held_only_to_what_the_client_charges_it() {
     // The client holds a style-branch member's content to `body_bytes`, as the adapter

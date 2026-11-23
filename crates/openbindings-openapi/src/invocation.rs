@@ -681,7 +681,7 @@ fn preflight<T>(
             .map_err(|code| refuse(code))?;
         // A member map's constants are in every call, so one a call refuses at step 3
         // refuses them all.
-        let emitted = constant_defects(&data, &p, profile, options, control)?;
+        let (emitted, mut totals) = constant_defects(&data, &p, profile, options, control)?;
         let supplied = Supplied::read(
             request.context.as_ref().map(|c| c.value().value()),
             options.context_bytes,
@@ -689,7 +689,12 @@ fn preflight<T>(
         if security::named_collides(profile, &supplied, &emitted) {
             return Err(refuse("credential-collision"));
         }
-        let (_, destination, applied) = destination(&p, profile, &supplied, options)?;
+        let (base, destination, applied) = destination(&p, profile, &supplied, options)?;
+        // Every call counts the base URL with its values, as the constants are counted.
+        totals.text(base.len());
+        if !totals.within(&options.limits) {
+            return Err(refuse("input-limit"));
+        }
         security::select(
             security::Selection {
                 profile,
@@ -918,36 +923,39 @@ fn content<'p>(
 /// What every call of a binding meets at step 3, whatever its input: its member map's
 /// constants checked and serialized as a call checks them, a templated path they alone
 /// expand to a concrete Paths key, a constant body's content, and the client's totals over
-/// the constants. The query names the constants emit, which a credential cannot share, are
-/// returned.
+/// the constants and the `Accept` line, which every call holds. The query names the
+/// constants emit, which a credential cannot share, are returned with those totals.
 fn constant_defects<'d>(
     data: &BindingData<'d>,
     p: &analysis::Prepared,
     profile: &analysis::Profile,
     options: &crate::Options,
     control: &CancellationToken,
-) -> Result<BTreeSet<&'d str>, Stop> {
-    let Some(map) = data.input else {
-        return Ok(BTreeSet::new());
+) -> Result<(BTreeSet<&'d str>, request::Totals), Stop> {
+    let (emitted, mut totals) = match data.input {
+        Some(map) => {
+            let constants = request::mapped(map, None)?;
+            let mut totals = request::constants(&constants, profile, &options.limits, control)?;
+            if data.path.contains('{')
+                && request::expanded_path(data.path, &constants, profile, &options.limits)?
+                    .is_some_and(|path| p.concrete.contains(&path))
+            {
+                return Err(refuse("path-concrete-collision"));
+            }
+            if let Some(body) = &constants.body {
+                totals.add(content(body, profile, data.media, &options.limits)?.2);
+            }
+            (request::emitted(&constants, profile), totals)
+        }
+        None => (BTreeSet::new(), request::Totals::default()),
     };
-    let constants = request::mapped(map, None)?;
-    let mut totals = request::constants(&constants, profile, &options.limits, control)?;
-    if data.path.contains('{')
-        && request::expanded_path(data.path, &constants, profile, &options.limits)?
-            .is_some_and(|path| p.concrete.contains(&path))
-    {
-        return Err(refuse("path-concrete-collision"));
-    }
-    if let Some(body) = &constants.body {
-        totals.add(content(body, profile, data.media, &options.limits)?.2);
-    }
     if let Some(accept) = &profile.accept {
         totals.text("Accept".len().saturating_add(accept.len()));
     }
     if !totals.within(&options.limits) {
         return Err(refuse("input-limit"));
     }
-    Ok(request::emitted(&constants, profile))
+    Ok((emitted, totals))
 }
 
 /// Whether a target's path is the path a Paths key without templates gives with the same
