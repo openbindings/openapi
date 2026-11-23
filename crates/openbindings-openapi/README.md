@@ -582,7 +582,8 @@ A body of another JSON type refuses before any request. JSON Patch and Merge Pat
 `+json` media types, so a PATCH body in either is sent as its JSON text. Without a body
 no media is chosen. A request body whose only keys are `multipart/*` types other than
 `multipart/form-data`, which the kinds exclude, cannot be sent, and its target is not
-offered (`openbindings.openapi.request-media-unimplemented`).
+offered: a pull reports it `excluded` under rule `OA31-073`, which applies that exclusion of
+OA31-132 (`openbindings.openapi.request-media-excluded`).
 
 A form body is fields in ascending order of the member names' UTF-16 code units, a
 member's own fields in order. A member whose Encoding Object sets `style`, `explode` or
@@ -1276,7 +1277,10 @@ has a binding under the target's binding key, the target is omitted as
 implementation-unsupported with `openbindings.openapi.binding-key-occupied`; the key is
 never changed to avoid it. Implementation-unsupported omissions carry the target's
 operation pointer as `details.target` and, when it has one, its key as `item`. Each
-webhook is reported as `excluded` under rule `OA31-025`. A report is exhaustive when the
+webhook is reported as `excluded` under rule `OA31-025`, and so is a target whose request
+body declares only `multipart/*` types other than `multipart/form-data`, under rule
+`OA31-073` (`request-media-excluded`); a TRACE target stays implementation-unsupported
+(`unqualified-method`), whatever its body. A report is exhaustive when the
 supplied resources establish every interaction; otherwise its limitation is
 `openbindings.openapi.inventory-incomplete`, with the resources that would establish
 more.

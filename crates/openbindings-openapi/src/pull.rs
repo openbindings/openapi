@@ -28,6 +28,12 @@ use std::{
 };
 
 const PROFILE_UNSUPPORTED: &str = "This implementation cannot faithfully represent the declared operation profile; the target is not declared invalid or excluded by a kind rule";
+/// The reason a target is excluded when its request body declares only `multipart/*` types
+/// other than `multipart/form-data`, which the kinds exclude (OA31-132).
+pub(crate) const MEDIA_EXCLUDED: &str = "request-media-excluded";
+/// The rule that applies that exclusion; the 3.0 kind incorporates it.
+const MEDIA_EXCLUDED_RULE: &str = "OA31-073";
+const MEDIA_EXCLUDED_MESSAGE: &str = "The request body declares only multipart media other than multipart/form-data, which the kind excludes.";
 const KEY_UNRESOLVED: &str = "No generated operation key is unique for this target; the target is not declared invalid or excluded by a kind rule";
 const KEY_OCCUPIED: &str = "The document already has a binding under this target's generated key.";
 const COMPARISON: &str =
@@ -491,7 +497,7 @@ impl<'a> Pull<'a> {
         let unit = &self.prepared.units[index];
         let profile = match &unit.profile {
             Ok(profile) => profile,
-            Err(reason) => return unassessed(reason, PROFILE_UNSUPPORTED),
+            Err(reason) => return unassessed(reason, profile_message(reason)),
         };
         let projection = match &self.projections[index] {
             Some(Ok(projection)) => projection,
@@ -869,7 +875,8 @@ impl<'a> Pull<'a> {
         self.omitted.push(entry);
         Ok(())
     }
-    /// An implementation-unsupported omission of one target.
+    /// An implementation-unsupported omission of one target, or an exclusion when the
+    /// reason is a kind's exclusion (OA31-132), which names the rule applying it.
     fn omit(
         &mut self,
         key: Option<&str>,
@@ -877,15 +884,33 @@ impl<'a> Pull<'a> {
         message: &str,
         unit: &analysis::Unit,
     ) -> Result<(), Error> {
+        let excluded = reason == MEDIA_EXCLUDED;
         let mut entry = BTreeMap::from([
-            ("status", text("implementation-unsupported")?),
+            (
+                "status",
+                text(if excluded {
+                    "excluded"
+                } else {
+                    "implementation-unsupported"
+                })?,
+            ),
             ("reasonCode", text(&crate::qualified(reason))?),
-            ("message", text(message)?),
+            (
+                "message",
+                text(if excluded {
+                    MEDIA_EXCLUDED_MESSAGE
+                } else {
+                    message
+                })?,
+            ),
             (
                 "details",
                 object(BTreeMap::from([("target", text(&unit.source_ref)?)]))?,
             ),
         ]);
+        if excluded {
+            entry.insert("rule", text(MEDIA_EXCLUDED_RULE)?);
+        }
         if let Some(key) = key {
             entry.insert("item", text(&format!("operations/{key}"))?);
             if let Some(existing) = self.interface.resolve_operation(key) {
@@ -1045,6 +1070,16 @@ impl<'a> Pull<'a> {
 /// The rule of the kinds that leaves webhooks out of the targets; the 3.0 kind
 /// incorporates it.
 const WEBHOOK_RULE: &str = "OA31-025";
+
+/// What a report says of a target this implementation has no profile for: that a kind
+/// excludes it, or that this implementation cannot represent it.
+fn profile_message(reason: &str) -> &'static str {
+    if reason == MEDIA_EXCLUDED {
+        MEDIA_EXCLUDED_MESSAGE
+    } else {
+        PROFILE_UNSUPPORTED
+    }
+}
 
 /// A closed object schema's property schema.
 fn property<'v>(schema: JsonRef<'v>, member: &str) -> Option<JsonRef<'v>> {

@@ -481,3 +481,66 @@ async fn a_path_with_a_literal_dot_segment_is_left_out_and_its_binding_refused()
     assert_eq!(terminal.unwrap_err().code(), "ERR_REFUSED");
     assert_eq!(entered.get(), 0);
 }
+
+#[tokio::test]
+async fn a_body_only_multipart_types_the_kinds_exclude_can_carry_is_an_exclusion() {
+    // OA31-132 excludes requests with `multipart/*` content other than `multipart/form-data`
+    // (applied by OA31-073), so a target whose request body declares only such types is
+    // outside the kind: excluded under that rule, not an implementation gap. A TRACE target
+    // stays outside this implementation's invocation profile, as before.
+    let body =
+        json!({"required": true, "content": {"multipart/mixed": {}, "multipart/related": {}}});
+    for version in ["3.1.2", "3.0.4"] {
+        let document = json!({
+            "openapi": version,
+            "info": {"title": "Mixed", "version": "1"},
+            "servers": [{"url": "https://api.example.test"}],
+            "paths": {"/bundle": {
+                "post": {"requestBody": body, "responses": {"204": {"description": "empty"}}},
+                "trace": {"responses": {"204": {"description": "empty"}}}
+            }}
+        })
+        .to_string();
+        let kind = if version.starts_with("3.0") {
+            openbindings_openapi::KIND_30
+        } else {
+            KIND_31
+        };
+        let result = sdk::pulled(&OpenApi::default(), kind, &data(&document)).await;
+        let report = sdk::result_json(&result)["report"].clone();
+        let omitted = report["omitted"].as_array().unwrap();
+        let post = omitted
+            .iter()
+            .find(|e| e["details"]["target"] == "/paths/~1bundle/post")
+            .unwrap();
+        assert_eq!(post["status"], "excluded", "{version}");
+        assert_eq!(
+            post["reasonCode"], "openbindings.openapi.request-media-excluded",
+            "{version}"
+        );
+        assert_eq!(post["rule"], "OA31-073", "{version}");
+        let trace = omitted
+            .iter()
+            .find(|e| e["details"]["target"] == "/paths/~1bundle/trace")
+            .unwrap();
+        assert_eq!(trace["status"], "implementation-unsupported", "{version}");
+        assert_eq!(
+            trace["reasonCode"], "openbindings.openapi.unqualified-method",
+            "{version}"
+        );
+        // A call refuses before any request, for the same reason.
+        let request = sdk::request(
+            kind,
+            &data(&document),
+            &json!({"path": "/bundle", "method": "post"}),
+            None,
+        );
+        let value = openbindings::JsonValue::parse(r#"{"body":"AAE="}"#).unwrap();
+        assert!(matches!(
+            OpenApi::default().pre_request(&request, Some(&value)),
+            Ok(openbindings_openapi::PreRequest::Refused(
+                "request-media-excluded"
+            ))
+        ));
+    }
+}

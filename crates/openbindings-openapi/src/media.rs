@@ -285,14 +285,19 @@ impl RequestMedia {
         }
         let mut media = Self::from_keys(body.media.iter().map(|media| media.media_type.as_str()));
         media.openapi30 = openapi30;
-        // `multipart/*` types other than `multipart/form-data` are outside the kinds; a body
-        // that can take no other media cannot be sent.
+        // A body declaring no media key this implementation reads cannot be sent.
+        if media.keys.is_empty() {
+            return Err("request-media-unimplemented");
+        }
+        // `multipart/*` types other than `multipart/form-data` are outside the kinds
+        // (OA31-132, applied by OA31-073); a body that can take no other media cannot be
+        // sent, and its target is excluded under that rule.
         if media
             .keys
             .iter()
             .all(|key| key.media.kind == "multipart" && key.media.subtype != "form-data")
         {
-            return Err("request-media-unimplemented");
+            return Err(crate::pull::MEDIA_EXCLUDED);
         }
         for (key, declared) in media.keys.iter_mut().zip(&body.media) {
             key.encoding = declared.encoding.clone();
