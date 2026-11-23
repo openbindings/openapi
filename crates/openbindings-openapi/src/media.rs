@@ -38,6 +38,11 @@ pub(crate) struct Media {
     subtype: String,
     /// Each parameter's lowercase name and its value, a `charset` value lowercase.
     parameters: Vec<(String, String)>,
+    /// Each parameter name's first position in `parameters`, indexed as the text is read so
+    /// that a lookup never scans the list.
+    index: std::collections::BTreeMap<String, usize>,
+    /// Whether a parameter name occurs more than once.
+    repeated: bool,
 }
 impl Media {
     /// Read `type "/" subtype *( OWS ";" OWS parameter )`, where `type/*` and `*/*` are
@@ -53,6 +58,8 @@ impl Media {
             return None;
         }
         let mut parameters = Vec::new();
+        let mut index = std::collections::BTreeMap::new();
+        let mut repeated = false;
         loop {
             rest = ows(rest);
             if rest.is_empty() {
@@ -98,6 +105,14 @@ impl Media {
             } else {
                 value
             };
+            #[cfg(test)]
+            COMPARED.with(|c| c.set(c.get() + 1));
+            match index.entry(name.clone()) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(parameters.len());
+                }
+                std::collections::btree_map::Entry::Occupied(_) => repeated = true,
+            }
             parameters.push((name, value));
             rest = after;
         }
@@ -105,6 +120,8 @@ impl Media {
             kind: kind.to_ascii_lowercase(),
             subtype: subtype.to_ascii_lowercase(),
             parameters,
+            index,
+            repeated,
         })
     }
     pub fn concrete(&self) -> bool {
@@ -124,21 +141,18 @@ impl Media {
             && ((self.kind == "application" && self.subtype == "json")
                 || self.subtype.ends_with("+json"))
     }
+    /// The first value of the parameter `name`, which is lowercase.
     pub fn parameter(&self, name: &str) -> Option<&str> {
-        self.parameters
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, v)| v.as_str())
+        #[cfg(test)]
+        COMPARED.with(|c| c.set(c.get() + 1));
+        self.index
+            .get(name)
+            .map(|&at| self.parameters[at].1.as_str())
     }
     /// Whether a parameter names the same thing twice, or names the boundary, which the
     /// kinds choose themselves.
     fn defective(&self) -> bool {
-        self.parameter("boundary").is_some()
-            || self
-                .parameters
-                .iter()
-                .enumerate()
-                .any(|(i, (n, _))| self.parameters[..i].iter().any(|(m, _)| m == n))
+        self.repeated || self.parameter("boundary").is_some()
     }
     /// The same parameters, in any order.
     fn same(&self, other: &Self) -> bool {
@@ -436,8 +450,32 @@ impl Media {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Parameter names compared or looked up while reading and matching media types.
+    static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests {
-    use super::{Media, RequestMedia, accept};
+    use super::{COMPARED, Media, RequestMedia, accept, valid};
+
+    #[test]
+    fn many_parameters_are_read_and_matched_in_linear_work() {
+        const N: usize = 3000;
+        let parameters: String = (0..N).map(|i| format!("; p{i}=v")).collect();
+        let concrete = format!("application/json{parameters}");
+        COMPARED.with(|c| c.set(0));
+        assert!(valid(&concrete));
+        let declared = media(&[&concrete, "application/*"]);
+        assert!(declared.matches(&concrete));
+        let compared = COMPARED.with(std::cell::Cell::get);
+        assert!(
+            compared <= 8 * N,
+            "{compared} comparisons for {N} parameters"
+        );
+        // A repeated name is still a defect, wherever it is.
+        assert!(!valid(&format!("{concrete}; p{}=w", N / 2)));
+    }
 
     fn media(keys: &[&str]) -> RequestMedia {
         RequestMedia::from_keys(keys.iter().copied())
