@@ -44,13 +44,14 @@ candidate allows; none fails.
 
 The finite profile admits GET, POST, PUT, PATCH, DELETE, HEAD and OPTIONS for OpenAPI 3.0
 and 3.1, supplied references, declared servers with variables or a caller's base URL,
-path, query, header and cookie parameters, JSON, text, Base64 and form-urlencoded request
-bodies, finite responses read by their received media, followed redirects, and
+path, query, header and cookie parameters, `content` parameters, JSON, text, Base64,
+form-urlencoded and multipart form request bodies, finite responses read by their
+received media, followed redirects, and
 caller-supplied API keys, HTTP Basic credentials and bearer, OAuth 2 and OpenID Connect
 tokens. No request schema is evaluated, and no security acquisition, implicit fetching,
 automatic retry or full OpenAPI coverage is claimed. YAML documents and bindings carrying
-JSONata expressions are refused for now. Multipart bodies, TRACE, streaming delivery and
-literal Unicode path templates remain outside the invocation profile. See the
+JSONata expressions are refused for now. TRACE, streaming delivery and literal Unicode
+path templates remain outside the invocation profile. See the
 [complete package guide](crates/openbindings-openapi/README.md) for the kind contract,
 each role, what is refused for now, budgets, security policy and pull reports.
 

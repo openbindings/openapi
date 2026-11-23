@@ -5,7 +5,7 @@
 //! | --- | --- | --- |
 //! | JSON: `application/json`, or a `+json` subtype | Any JSON value | Its JSON text, numbers exact |
 //! | `application/x-www-form-urlencoded` | An object | Form fields |
-//! | `multipart/form-data` | An object | Form parts (not implemented here) |
+//! | `multipart/form-data` | An object | Form parts, framed by the client |
 //! | Text: `text/*`, or any type with a `charset` parameter | A string | Its UTF-8 octets |
 //! | Any other but `multipart/*` | A string in canonical Base64 | The octets it encodes |
 //!
@@ -23,6 +23,8 @@ pub(crate) enum Content {
     Json,
     /// The octets sent.
     Octets(Vec<u8>),
+    /// `multipart/form-data` fields, which the client frames.
+    Multipart(Vec<crate::form::Field>),
 }
 
 /// Which row of the content table a concrete media type falls in.
@@ -69,7 +71,10 @@ pub(crate) fn content(
         Row::Binary => binary(body).map(Content::Octets),
         Row::Form => crate::form::urlencoded(body, form.0, form.1, number_chars)
             .map(|text| Content::Octets(text.into_bytes())),
-        Row::Multipart | Row::Excluded => None,
+        Row::Multipart => {
+            crate::form::multipart(body, form.0, form.1, number_chars).map(Content::Multipart)
+        }
+        Row::Excluded => None,
     }
 }
 

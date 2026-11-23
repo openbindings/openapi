@@ -419,14 +419,15 @@ media type chosen:
 | --- | --- | --- |
 | JSON: `application/json`, or a `+json` subtype under any type | Any JSON value | Its JSON text, numbers exact |
 | `application/x-www-form-urlencoded` | An object | Form fields, below |
-| `multipart/form-data` | An object | Refused for now |
+| `multipart/form-data` | An object | Form parts, below |
 | Text: `text/*`, or any type with a `charset` | A string | Its UTF-8 octets; a charset other than UTF-8 or US-ASCII, or a non-ASCII string without `charset=utf-8`, refuses |
 | Any other but `multipart/*` | A canonical Base64 string | The octets it encodes |
 
 A body of another JSON type refuses before any request. JSON Patch and Merge Patch are
 `+json` media types, so a PATCH body in either is sent as its JSON text. Without a body
-no media is chosen. A request body whose only keys are `multipart/*` is
-implementation-unsupported (`openbindings.openapi.request-media-unimplemented`).
+no media is chosen. A request body whose only keys are `multipart/*` types other than
+`multipart/form-data`, which the kinds exclude, cannot be sent, and its target is not
+offered (`openbindings.openapi.request-media-unimplemented`).
 
 A form body is fields in ascending order of the member names' UTF-16 code units, a
 member's own fields in order. A member whose Encoding Object sets `style`, `explode` or
@@ -445,6 +446,23 @@ line break as written, so the adapter writes these octets itself. Refused for no
 property schema reached through `$ref`, a schema of another dialect or OAS 3.0's, whose
 defaults differ, `allowReserved`, and a `contentType` list or range, which the kinds
 exclude.
+
+A multipart body has the same members, each a part in the same order: a media-branch
+member's part carries `Content-Disposition: form-data; name="<name>"`, with
+`filename="blob"` when its media type falls in the content table's last row, and
+`Content-Type` with that media type; its content is the value's octets under it, text as
+written. The adapter gives the client each part's name, media type and octets, and the
+client frames them and chooses a boundary that occurs in none of them. A part name that is
+not ASCII or holds `"`, `\` or a control character, a `string` member with
+`contentEncoding`, text in a charset other than UTF-8 or US-ASCII, and a non-ASCII text
+part without `charset=utf-8` cannot be sent. A required Encoding header other than
+`Content-Type` makes the request body unusable, and so, in either form, does a
+`contentType` that is not a media type, even for a member not sent. Refused for now: a
+style-branch member, since the client gives its part `Content-Type: text/plain` where the
+kinds send none; an Encoding header reached through `$ref`, which may be required; a
+member the description declares no property schema for, or whose `type` includes
+`"null"`, which the client does not choose a part media type for; and the same schema
+forms as form-urlencoded.
 
 In the 3.0 kind a request body on GET, HEAD or DELETE has no meaning: it is never sent, a
 supplied `body` refuses, and the proposed input schema has no `body`. In the 3.1 kind
@@ -866,6 +884,10 @@ allow; none of these leaves a request unrefused that the kinds would refuse.
 
 - **`allowReserved`.** The client's reserved expansion passes `'`, where the kinds encode
   it, so a parameter or form member with `allowReserved` refuses here.
+- **Multipart parts.** The client gives a style-branch part `Content-Type: text/plain`,
+  where the kinds send none, and chooses no part media type for a member without a
+  property schema or one whose `type` includes `"null"`, where the kinds decide by the
+  value or by the other type. A body needing one of these refuses here.
 - **A `content` query parameter's name.** The client form-encodes the name as it does the
   value, a space `+`, `*` as written and `~` `%7E`, where the kinds percent-encode every
   query name as RFC 3986 does. Such a parameter whose name holds a space, `*` or `~`
@@ -964,8 +986,9 @@ each member: `{"path": {"id": "id"}, "query": {"id": "query_id"}, "body": "body"
 written only when the kinds' media rules would not choose a request media type: then the
 first concrete declared key that can be sent, a JSON type before a form, text or any
 other type, and then a range, `*/*` or `application/*` as `application/json` and `text/*`
-as `text/plain`. A target whose request media nothing can choose is omitted as
-`request-media-unchosen`, though a binding naming a media type is still called. The body
+as `text/plain`. Multipart form media is not offered. A target whose request media
+nothing can choose is omitted as `request-media-unchosen`, though a binding naming a
+media type is still called. The body
 member's schema follows the chosen media type's row of the content table: a JSON type's
 schema, a form's object schema, a string for text, and a string with `contentEncoding:
 base64` for any other type.
@@ -1074,10 +1097,9 @@ make an entry stale.
 
 The supported profile uses GET, POST, PUT, PATCH, DELETE, HEAD and OPTIONS, declared
 HTTP(S) servers with variables and relative URLs or a caller's base URL, path, query,
-header and cookie parameters, finite request bodies in JSON, text, Base64 and
-form-urlencoded media, finite responses in any media, and supplied references.
-Multipart bodies, `content` parameters, `allowReserved`, mutualTLS, security
-acquisition, streaming delivery, webhook services, ambiguous Path Item merges, and literal
+header and cookie parameters, finite request bodies in JSON, text, Base64,
+form-urlencoded and multipart form media, finite responses in any media, and supplied
+references. `allowReserved`, mutualTLS, security acquisition, streaming delivery, webhook services, ambiguous Path Item merges, and literal
 non-ASCII path templates are not implemented. An operation's callbacks do not affect its
 request. A Paths key with a `.` or `..` segment, plain or percent-encoded,
 such as `/a/../b`, or a `\`, makes its targets unusable (`path-dot-segment-unusable`).

@@ -1,19 +1,34 @@
-//! `application/x-www-form-urlencoded` request content.
+//! Form request content: `application/x-www-form-urlencoded` and `multipart/form-data`.
 //!
-//! Each member of the body object is a field named by the member name, in ascending order
-//! of the names' UTF-16 code units, a member's own fields in their order. A member whose
-//! Encoding Object sets `style`, `explode` or `allowReserved` takes the style branch: it is
-//! serialized as a `query` parameter with those fields would be. Each other member takes
-//! the media branch: its media type is its Encoding Object's `contentType`, else OAS's
-//! default for its property schema, and its content is its value under that media type by
-//! the content table. A style-branch member's names and values are percent-encoded as in a
-//! query. A media-branch member's name and value take the URL Standard's
-//! `application/x-www-form-urlencoded` serializer: a space as `+`, ASCII alphanumerics and
-//! `*-._` as themselves, every other octet `%HH`, and a line break in a text value sent as
-//! `%0D%0A`. A null member or item contributes nothing.
+//! Each member of the body object is a field or part named by the member name, in
+//! ascending order of the names' UTF-16 code units, a member's own fields or parts in their
+//! order. A member whose Encoding Object sets `style`, `explode` or `allowReserved` takes
+//! the style branch: it is serialized as a `query` parameter with those fields would be.
+//! Each other member takes the media branch: its media type is its Encoding Object's
+//! `contentType`, else OAS's default for its property schema, and its content is its value
+//! under that media type by the content table. An array member is one field or part per
+//! item, and a null member or item contributes nothing.
 //!
-//! Not implemented here, and refused before sending: a property schema or Media Type
-//! schema reached through `$ref`, a schema of another dialect, and `allowReserved`.
+//! In `application/x-www-form-urlencoded`, a style-branch member's names and values are
+//! percent-encoded as in a query. A media-branch member's name and value take the URL
+//! Standard's `application/x-www-form-urlencoded` serializer: a space as `+`, ASCII
+//! alphanumerics and `*-._` as themselves, every other octet `%HH`, and a line break in a
+//! text value sent as `%0D%0A`. A `string` member with `contentEncoding` is its own text.
+//!
+//! In `multipart/form-data`, each media-branch field is a part carrying its media type,
+//! with `filename="blob"` when that media type falls in the content table's last row; the
+//! client frames the parts and chooses a boundary that occurs in none of them. A part name
+//! that is not ASCII, or holds `"`, `\`, or a control character, and a `string` member with
+//! `contentEncoding`, cannot be sent; neither can text in a charset other than UTF-8 or
+//! US-ASCII, nor a non-ASCII text part without `charset=utf-8`. A required Encoding header
+//! other than `Content-Type` makes the request body unusable.
+//!
+//! A `contentType` that is not a media type, or holds CR or LF, makes the request body
+//! unusable. Not implemented here, and refused before sending: a property schema or Media
+//! Type schema reached through `$ref`, a schema of another dialect, `allowReserved`, a
+//! style-branch member of `multipart/form-data`, whose part the client gives a
+//! `Content-Type` the kinds leave out, and an Encoding header of `multipart/form-data`
+//! reached through `$ref`, which may be required.
 use crate::media::Media;
 use dynamic_openapi_client::exact::{Value, ValueKind};
 use openbindings::{JsonKind, JsonRef};
@@ -31,14 +46,125 @@ enum Kind {
     ByValue,
 }
 
-/// The form content of `body`, or `None` when it cannot be sent here.
+/// One media-branch field or part: its media type and its octets.
+pub(crate) struct Piece {
+    /// The Encoding Object's `contentType` as written, or OAS's default.
+    pub media: String,
+    pub octets: Vec<u8>,
+    /// Whether the media type falls in the content table's last row, whose octets come
+    /// from Base64 and whose part carries `filename="blob"`.
+    pub binary: bool,
+}
+
+/// One `multipart/form-data` field: a member's name and its parts in order. `array` when
+/// the member's value is an array whose items are each a part.
+pub(crate) struct Field {
+    pub name: String,
+    pub parts: Vec<Piece>,
+    pub array: bool,
+}
+
+/// What one member contributes.
+enum Contribution {
+    /// Media-branch fields or parts; `array` when they are an array's items.
+    Media { pieces: Vec<Piece>, array: bool },
+    /// Style-branch pairs, each name and value already encoded as in a query.
+    Styled(Vec<(String, String)>),
+}
+
+/// The `application/x-www-form-urlencoded` content of `body`, or `None` when it cannot be
+/// sent here.
 pub(crate) fn urlencoded(
     body: JsonRef<'_>,
     schema: Option<&Value>,
     encoding: Option<&Value>,
     number_chars: usize,
 ) -> Option<String> {
-    if schema.is_some_and(|s| s.get("$ref").is_some()) {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for (name, contribution) in members(body, schema, encoding, number_chars, false)? {
+        match contribution {
+            Contribution::Styled(styled) => pairs.extend(styled),
+            Contribution::Media { pieces, .. } => {
+                let name = serialize(name.as_bytes());
+                for piece in pieces {
+                    pairs.push((name.clone(), serialize(&piece.octets)));
+                }
+            }
+        }
+    }
+    let mut text = String::new();
+    for (i, (name, value)) in pairs.iter().enumerate() {
+        if i > 0 {
+            text.push('&');
+        }
+        text.push_str(name);
+        text.push('=');
+        text.push_str(value);
+    }
+    Some(text)
+}
+
+/// The `multipart/form-data` fields of `body`, for the client to frame, or `None` when they
+/// cannot be sent here. A member that contributes no part is left out.
+pub(crate) fn multipart(
+    body: JsonRef<'_>,
+    schema: Option<&Value>,
+    encoding: Option<&Value>,
+    number_chars: usize,
+) -> Option<Vec<Field>> {
+    let mut fields = Vec::new();
+    for (name, contribution) in members(body, schema, encoding, number_chars, true)? {
+        let Contribution::Media { pieces, array } = contribution else {
+            return None;
+        };
+        if pieces.is_empty() {
+            continue;
+        }
+        if !name
+            .bytes()
+            .all(|b| (0x20..0x7F).contains(&b) && !matches!(b, b'"' | b'\\'))
+        {
+            return None;
+        }
+        for piece in &pieces {
+            if !piece.binary && !text_part(&piece.media, &piece.octets)? {
+                return None;
+            }
+        }
+        fields.push(Field {
+            name: name.to_owned(),
+            parts: pieces,
+            array,
+        });
+    }
+    Some(fields)
+}
+
+/// Whether a part's octets can be sent under its media type when that type falls in the
+/// text row: in a `charset` of UTF-8 or US-ASCII, and non-ASCII only under `charset=utf-8`.
+/// `Some(true)` for a media type in another row, `None` when the type does not parse.
+fn text_part(media: &str, octets: &[u8]) -> Option<bool> {
+    let media = Media::parse(media)?;
+    if media.row() != crate::media::Row::Text {
+        return Some(true);
+    }
+    Some(match media.parameter("charset") {
+        Some("utf-8") => true,
+        Some("us-ascii") | None => octets.is_ascii(),
+        Some(_) => false,
+    })
+}
+
+/// The members of a form body in ascending order of their names' UTF-16 code units, each
+/// with what it contributes, or `None` when the body cannot be sent here.
+fn members<'a>(
+    body: JsonRef<'a>,
+    schema: Option<&Value>,
+    encoding: Option<&Value>,
+    number_chars: usize,
+    multipart: bool,
+) -> Option<Vec<(&'a str, Contribution)>> {
+    if schema.is_some_and(|s| s.get("$ref").is_some()) || !encodings_usable(encoding, multipart)? {
         return None;
     }
     let properties = schema.and_then(|s| s.get("properties"));
@@ -49,7 +175,7 @@ pub(crate) fn urlencoded(
             .encode_utf16()
             .cmp(b.unwrap_or_default().encode_utf16())
     });
-    let mut fields: Vec<(String, String)> = Vec::new();
+    let mut out = Vec::with_capacity(members.len());
     for member in members {
         let name = member.name.as_str()?;
         let value = member.value;
@@ -57,60 +183,161 @@ pub(crate) fn urlencoded(
             continue;
         }
         let encoding = encoding.and_then(|e| e.get(name));
-        let styled = encoding.as_ref().is_some_and(|e| {
-            e.get("style").is_some()
-                || e.get("explode").is_some()
-                || e.get("allowReserved").is_some()
-        });
-        if styled {
-            styled_fields(name, value, encoding.as_ref()?, number_chars, &mut fields)?;
+        if styled(encoding.as_ref()) {
+            let mut pairs = Vec::new();
+            styled_fields(name, value, encoding.as_ref()?, number_chars, &mut pairs)?;
+            out.push((name, Contribution::Styled(pairs)));
             continue;
         }
         let property = properties.as_ref().and_then(|p| p.get(name));
         if property.as_ref().is_some_and(|p| p.get("$ref").is_some()) {
             return None;
         }
-        let content_type = match encoding.as_ref().and_then(|e| e.get("contentType")) {
-            Some(declared) => Some(content_type(declared.as_str()?)?),
+        // A multipart string member with `contentEncoding` would need a
+        // `Content-Transfer-Encoding`, which RFC 7578 deprecates.
+        if multipart
+            && property_type(property.as_ref()).as_deref() == Some("string")
+            && property
+                .as_ref()
+                .is_some_and(|p| p.get("contentEncoding").is_some())
+        {
+            return None;
+        }
+        let declared = match encoding.as_ref().and_then(|e| e.get("contentType")) {
+            Some(declared) => {
+                let text = declared.as_str()?.trim_matches([' ', '\t']).to_owned();
+                let kind = content_type(&text)?;
+                Some((text, kind))
+            }
             None => None,
         };
-        let kind = match content_type {
-            Some(kind) => kind,
-            None => default_kind(property.as_ref()),
-        };
-        let encoded_name = serialize(name.as_bytes());
-        if value.kind() == JsonKind::Array && kind != Kind::Json {
+        let breaks = !multipart;
+        if value.kind() == JsonKind::Array
+            && declared
+                .as_ref()
+                .is_none_or(|(_, kind)| *kind != Kind::Json)
+        {
             // One field per item, each with the media type its items schema gives it.
             let items = property.as_ref().and_then(|p| p.get("items"));
-            let item_kind = match content_type {
-                Some(kind) => kind,
+            let item_kind = match &declared {
+                Some((_, kind)) => *kind,
                 None if property_type(property.as_ref()).as_deref() == Some("array") => {
                     default_kind(items.as_ref())
                 }
                 None => Kind::ByValue,
             };
+            let mut pieces = Vec::new();
             for item in value.elements()? {
                 if item.kind() == JsonKind::Null {
                     continue;
                 }
-                let octets = member_octets(item, item_kind, number_chars)?;
-                fields.push((encoded_name.clone(), serialize(&octets)));
+                pieces.push(piece(
+                    item,
+                    item_kind,
+                    declared.as_ref(),
+                    number_chars,
+                    breaks,
+                )?);
             }
+            out.push((
+                name,
+                Contribution::Media {
+                    pieces,
+                    array: true,
+                },
+            ));
             continue;
         }
-        let octets = member_octets(value, kind, number_chars)?;
-        fields.push((encoded_name, serialize(&octets)));
+        let kind = match &declared {
+            Some((_, kind)) => *kind,
+            None => default_kind(property.as_ref()),
+        };
+        let one = piece(value, kind, declared.as_ref(), number_chars, breaks)?;
+        out.push((
+            name,
+            Contribution::Media {
+                pieces: vec![one],
+                array: false,
+            },
+        ));
     }
-    let mut text = String::new();
-    for (i, (name, value)) in fields.iter().enumerate() {
-        if i > 0 {
-            text.push('&');
+    Some(out)
+}
+
+/// Whether an Encoding Object puts its member in the style branch.
+fn styled(encoding: Option<&Value>) -> bool {
+    encoding.is_some_and(|e| {
+        e.get("style").is_some() || e.get("explode").is_some() || e.get("allowReserved").is_some()
+    })
+}
+
+/// Whether every Encoding Object leaves the request body usable, `None` when the encoding
+/// map cannot be read. A media-branch `contentType` that is not one or more media types,
+/// or holds CR or LF, makes it unusable; in `multipart/form-data` so does a required
+/// Encoding header other than `Content-Type`, and this implementation counts one reached
+/// through `$ref` among them, since it may be required.
+fn encodings_usable(encoding: Option<&Value>, multipart: bool) -> Option<bool> {
+    let Some(encoding) = encoding else {
+        return Some(true);
+    };
+    for (_, entry) in encoding.members()? {
+        if !styled(Some(&entry))
+            && let Some(declared) = entry.get("contentType")
+        {
+            let text = declared.as_str()?;
+            if !text.split(',').all(|media| Media::parse(media).is_some()) {
+                return Some(false);
+            }
         }
-        text.push_str(name);
-        text.push('=');
-        text.push_str(value);
+        if multipart && let Some(headers) = entry.get("headers") {
+            for (name, header) in headers.members()? {
+                if name.eq_ignore_ascii_case("content-type") {
+                    continue;
+                }
+                if header.get("$ref").is_some()
+                    || header
+                        .get("required")
+                        .is_some_and(|r| r.as_bool() != Some(false))
+                {
+                    return Some(false);
+                }
+            }
+        }
     }
-    Some(text)
+    Some(true)
+}
+
+/// A media-branch value's field or part: under `declared`, the member's `contentType` as
+/// written with its kind, or else OAS's default for `kind`. `breaks` makes a line break in
+/// text CR LF, as `application/x-www-form-urlencoded` sends it.
+fn piece(
+    value: JsonRef<'_>,
+    kind: Kind,
+    declared: Option<&(String, Kind)>,
+    number_chars: usize,
+    breaks: bool,
+) -> Option<Piece> {
+    let kind = match kind {
+        Kind::ByValue => match value.kind() {
+            JsonKind::Object | JsonKind::Array => Kind::Json,
+            _ => Kind::Text,
+        },
+        kind => kind,
+    };
+    let media = match declared {
+        Some((text, _)) => text.clone(),
+        None => match kind {
+            Kind::Json => "application/json",
+            Kind::Octets => "application/octet-stream",
+            _ => "text/plain",
+        }
+        .to_owned(),
+    };
+    Some(Piece {
+        media,
+        octets: member_octets(value, kind, number_chars, breaks)?,
+        binary: kind == Kind::Octets,
+    })
 }
 
 /// A property schema's one type name, or the one beside `"null"`; `None` for any other
@@ -178,26 +405,26 @@ fn content_type(declared: &str) -> Option<Kind> {
     })
 }
 
-/// A media-branch value's octets under `kind`.
-fn member_octets(value: JsonRef<'_>, kind: Kind, number_chars: usize) -> Option<Vec<u8>> {
-    let kind = match kind {
-        Kind::ByValue => match value.kind() {
-            JsonKind::Object | JsonKind::Array => Kind::Json,
-            _ => Kind::Text,
-        },
-        kind => kind,
-    };
+/// A media-branch value's octets under a decided `kind`; with `breaks`, a line break in
+/// text, CR LF or a CR or LF alone, is made CR LF.
+fn member_octets(
+    value: JsonRef<'_>,
+    kind: Kind,
+    number_chars: usize,
+    breaks: bool,
+) -> Option<Vec<u8>> {
     match kind {
         Kind::Json => Some(compact(value, number_chars)?.into_bytes()),
         Kind::Text => {
             let text = scalar(value, number_chars)?;
-            // A line break, CR LF or a CR or LF alone, is sent as CR LF.
-            Some(
+            Some(if breaks {
                 text.replace("\r\n", "\n")
                     .replace('\r', "\n")
                     .replace('\n', "\r\n")
-                    .into_bytes(),
-            )
+                    .into_bytes()
+            } else {
+                text.into_bytes()
+            })
         }
         Kind::Octets => crate::content::binary(value),
         Kind::ByValue => None,

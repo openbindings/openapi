@@ -477,3 +477,139 @@ async fn form_bodies_are_fields_in_name_order_and_media_values_form_serialized()
         );
     }
 }
+
+#[tokio::test]
+async fn multipart_bodies_are_parts_in_name_order_framed_by_the_client() {
+    for (kind, version) in KINDS {
+        let multipart = |schema: Value, encoding: Value| {
+            json!({"post": {
+                "requestBody": {"content": {"multipart/form-data": {"schema": schema, "encoding": encoding}}},
+                "responses": {"204": {"description": "empty"}}
+            }})
+        };
+        let mut document = document(version);
+        let paths = document["paths"].as_object_mut().unwrap();
+        paths.insert(
+            "/upload".into(),
+            multipart(
+                json!({"type": "object", "properties": {
+                    "tag": {"type": "array", "items": {"type": "string"}},
+                    "file": {},
+                    "meta": {"type": "object"},
+                    "n": {"type": "integer"},
+                    "png": {"type": "string"},
+                    "csv": {"type": "string"},
+                    "skip": {"type": "string"},
+                    "files": {"type": "array", "items": {}},
+                    "coded": {"type": "string", "contentEncoding": "base64"}
+                }}),
+                json!({"png": {"contentType": "image/png"}, "csv": {"contentType": "text/csv; charset=utf-8"}}),
+            ),
+        );
+        paths.insert(
+            "/styled".into(),
+            multipart(
+                json!({"type": "object", "properties": {"v": {"type": "string"}}}),
+                json!({"v": {"style": "form"}}),
+            ),
+        );
+        paths.insert(
+            "/required-header".into(),
+            multipart(
+                json!({"type": "object", "properties": {"f": {"type": "string"}, "g": {"type": "string"}}}),
+                json!({"f": {"headers": {"X-Part": {"required": true, "schema": {"type": "string"}}}}}),
+            ),
+        );
+        for media in ["multipart/form-data", "application/x-www-form-urlencoded"] {
+            paths.insert(
+                format!("/bad-type/{}", media.split('/').next().unwrap()),
+                json!({"post": {
+                    "requestBody": {"content": {media: {
+                        "schema": {"type": "object", "properties": {"f": {"type": "string"}, "g": {"type": "string"}}},
+                        "encoding": {"f": {"contentType": "not a media type"}}
+                    }}},
+                    "responses": {"204": {"description": "empty"}}
+                }}),
+            );
+        }
+        let src = source(kind, &document, None);
+        let body = r#"{"body":{"tag":["red",null,"blue"],"file":"AAE=","meta":{"z":1.50,"a":"x"},"n":1e2,"png":"AAE=","csv":"a,é","skip":null,"files":[]}}"#;
+        if version.starts_with("3.0") {
+            // As for form-urlencoded, a multipart body whose schema decides its parts' media
+            // types is refused under the 3.0 kind for now.
+            assert_eq!(
+                send(&src, "/upload", "post", None, body)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED"
+            );
+            continue;
+        }
+        // Parts in UTF-16 order of their names, an array's items each a part, null and an
+        // empty array contributing nothing. A part carries its media type, `filename="blob"`
+        // when it is binary, and its content: text as written, JSON compact with sorted
+        // members and canonical numbers, and Base64 decoded.
+        let wire = send(&src, "/upload", "post", None, body).await.unwrap();
+        let content_type = wire.header("content-type").unwrap();
+        let boundary = content_type
+            .strip_prefix("multipart/form-data; boundary=")
+            .unwrap();
+        let part = |disposition: &str, media: &str, content: &str| {
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; {disposition}\r\nContent-Type: {media}\r\n\r\n{content}\r\n"
+            )
+        };
+        let expected = [
+            part(r#"name="csv""#, "text/csv; charset=utf-8", "a,é"),
+            part(
+                r#"name="file"; filename="blob""#,
+                "application/octet-stream",
+                "\u{0}\u{1}",
+            ),
+            part(r#"name="meta""#, "application/json", r#"{"a":"x","z":1.5}"#),
+            part(r#"name="n""#, "text/plain", "100"),
+            part(r#"name="png"; filename="blob""#, "image/png", "\u{0}\u{1}"),
+            part(r#"name="tag""#, "text/plain", "red"),
+            part(r#"name="tag""#, "text/plain", "blue"),
+            format!("--{boundary}--\r\n"),
+        ]
+        .concat();
+        assert_eq!(wire.body.as_deref(), Some(expected.as_str()), "{version}");
+        // Cannot be sent: a string member with `contentEncoding`, a part name holding `"` or
+        // a non-ASCII character, and a non-ASCII text part without `charset=utf-8`.
+        for input in [
+            r#"{"body":{"coded":"AA=="}}"#,
+            r#"{"body":{"a\"b":"x"}}"#,
+            r#"{"body":{"é":"x"}}"#,
+            r#"{"body":{"n":"é"}}"#,
+        ] {
+            assert_eq!(
+                send(&src, "/upload", "post", None, input)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED",
+                "{version} {input}"
+            );
+        }
+        // A required Encoding header other than `Content-Type`, and a `contentType` that is
+        // not a media type, make the request body unusable, even when that member is not
+        // sent. A style-branch part is refused here: the client gives it a `Content-Type`.
+        for (path, input) in [
+            ("/required-header", r#"{"body":{"g":"x"}}"#),
+            ("/bad-type/multipart", r#"{"body":{"g":"x"}}"#),
+            ("/bad-type/application", r#"{"body":{"g":"x"}}"#),
+            ("/styled", r#"{"body":{"v":"x"}}"#),
+        ] {
+            assert_eq!(
+                send(&src, path, "post", None, input)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED",
+                "{version} {path}"
+            );
+        }
+    }
+}

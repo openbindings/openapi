@@ -14,7 +14,7 @@
 //! exactly one concrete JSON type (`application/json` or any `+json` subtype) is used.
 //! Otherwise a body cannot be sent. Two declared keys equal under these comparisons, and a
 //! key that is not a media type or range, carries `boundary` or holds CR or LF, make the
-//! request body unusable. This implementation sends JSON media only.
+//! request body unusable.
 use dynamic_openapi_client::{
     Limits, exact::Value, inspect::RequestBodyDescription, schema::SchemaProfile,
 };
@@ -241,9 +241,13 @@ impl RequestMedia {
             return Err("request-media-unimplemented");
         }
         let mut media = Self::from_keys(body.media.iter().map(|media| media.media_type.as_str()));
-        // `multipart/form-data` is not implemented here, and other `multipart/*` types are
-        // outside the kinds; a body that can take no other media cannot be sent here.
-        if !media.keys.iter().any(|key| key.media.kind != "multipart") {
+        // `multipart/*` types other than `multipart/form-data` are outside the kinds; a body
+        // that can take no other media cannot be sent.
+        if media
+            .keys
+            .iter()
+            .all(|key| key.media.kind == "multipart" && key.media.subtype != "form-data")
+        {
             return Err("request-media-unimplemented");
         }
         for (key, declared) in media.keys.iter_mut().zip(&body.media) {

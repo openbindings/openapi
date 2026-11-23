@@ -11,6 +11,7 @@ use crate::{
 use dynamic_openapi_client::{
     Cancellation, Header, Outcome,
     exact::Value,
+    form::{FormField, Part},
     inspect::Method,
     transport::{DispatchEvidence, PreparedRequest, ReplayAssurance},
 };
@@ -136,6 +137,8 @@ enum Sent {
     Json(Value),
     /// The octets the content table gives.
     Octets(Vec<u8>),
+    /// `multipart/form-data` fields, which the client frames.
+    Multipart(Vec<crate::form::Field>),
 }
 
 /// What the final response is read against, once the request is prepared.
@@ -591,6 +594,7 @@ fn prepare_request<T>(
                     Value::parse(body.text(), options.limits.clone()).map_err(|_| refused())?,
                 ),
                 Content::Octets(octets) => Sent::Octets(octets),
+                Content::Multipart(fields) => Sent::Multipart(fields),
             };
             Ok::<_, InvocationError>((sent, content))
         })
@@ -614,6 +618,35 @@ fn prepare_request<T>(
     match body {
         Some((media, Sent::Json(body))) => input = input.media(media).json_exact(&body),
         Some((media, Sent::Octets(octets))) => input = input.media(media).raw_body(octets),
+        Some((media, Sent::Multipart(fields))) => {
+            // Each field's parts, which the builder copies as it admits the fields: a part
+            // carries its media type, and a binary one `filename="blob"`.
+            let parts: Vec<Vec<Part<'_>>> = fields
+                .iter()
+                .map(|field| {
+                    field
+                        .parts
+                        .iter()
+                        .map(|piece| {
+                            let part = Part::bytes(piece.octets.as_slice())
+                                .media_type(piece.media.as_str());
+                            if piece.binary {
+                                part.filename("blob")
+                            } else {
+                                part
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            let form = fields.iter().zip(&parts).map(|(field, parts)| {
+                match (field.array, parts.as_slice()) {
+                    (false, [one]) => FormField::part(field.name.as_str(), one.clone()),
+                    _ => FormField::parts(field.name.as_str(), parts.as_slice()),
+                }
+            });
+            input = input.media(media).form_fields(form);
+        }
         None => {}
     }
     if let Some(accept) = &profile.accept {
