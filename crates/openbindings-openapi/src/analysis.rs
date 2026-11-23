@@ -672,6 +672,7 @@ fn profile(
                 NoProfile::Stopped,
             )
         })?;
+    let entry = document.root().source_context().id;
     let security = d
         .security
         .iter()
@@ -681,19 +682,27 @@ fn profile(
             let mut alternative = Alternative::default();
             for r in &a.requirements {
                 // A requirement's scope or role names never change the request; an OAuth
-                // or OpenID Connect scheme's facts go to the challenge's `oauth2` annotation.
+                // or OpenID Connect scheme's facts go to the challenge's `oauth2` annotation,
+                // unless the scheme was declared in a resource obtained by reference: its
+                // URLs would choose where an application sends the user to sign in, and such
+                // a resource is live input.
+                let declared_here = r.declaration.target.source_context().id == entry;
                 let (family, location, name) = match &r.scheme {
                     SecurityScheme::Bearer { .. } => (Family::Bearer, "header", "authorization"),
                     SecurityScheme::OAuth2 { flows } => {
-                        alternative
-                            .oauth2
-                            .insert(r.name.clone(), oauth2(flows, None, &r.scopes));
+                        if declared_here {
+                            alternative
+                                .oauth2
+                                .insert(r.name.clone(), oauth2(flows, None, &r.scopes));
+                        }
                         (Family::Bearer, "header", "authorization")
                     }
                     SecurityScheme::OpenIdConnect { url } => {
-                        alternative
-                            .oauth2
-                            .insert(r.name.clone(), oauth2(&[], Some(url), &r.scopes));
+                        if declared_here {
+                            alternative
+                                .oauth2
+                                .insert(r.name.clone(), oauth2(&[], Some(url), &r.scopes));
+                        }
                         (Family::Bearer, "header", "authorization")
                     }
                     SecurityScheme::Basic => (Family::Basic, "header", "authorization"),
@@ -977,19 +986,24 @@ fn owned_header(name: &str) -> bool {
 /// authorization code flow's, else the implicit flow's authorization endpoint and the
 /// client credentials or password flow's token endpoint), OpenID Connect's discovery
 /// document as `metadataUrl`, and the scopes the alternative names, each with the
-/// description a flow gives it. These are the document's facts; nothing is fetched.
+/// description a flow gives it. These are the document's facts, its claims; nothing is
+/// fetched. Only an absolute `https` URL is carried, so a relative, `http` or `javascript:`
+/// URL never reaches an application as a place to sign in.
 fn oauth2(
     flows: &[dynamic_openapi_client::inspect::OAuthFlowDescription],
     metadata: Option<&str>,
     scopes: &[String],
 ) -> String {
+    let https = |url: &String| url::Url::parse(url).is_ok_and(|u| u.scheme() == "https");
     let flow = |name: &str| flows.iter().find(|f| f.flow == name);
     let authorization = ["authorizationCode", "implicit"]
         .into_iter()
-        .find_map(|name| flow(name)?.authorization_url.clone());
+        .find_map(|name| flow(name)?.authorization_url.clone())
+        .filter(https);
     let token = ["authorizationCode", "clientCredentials", "password"]
         .into_iter()
-        .find_map(|name| flow(name)?.token_url.clone());
+        .find_map(|name| flow(name)?.token_url.clone())
+        .filter(https);
     let mut annotation = serde_json_compat::Map::new();
     if let Some(url) = authorization {
         annotation.insert("authorizationUrl".into(), url.into());
@@ -997,7 +1011,7 @@ fn oauth2(
     if let Some(url) = token {
         annotation.insert("tokenUrl".into(), url.into());
     }
-    if let Some(url) = metadata {
+    if let Some(url) = metadata.map(str::to_owned).filter(https) {
         annotation.insert("metadataUrl".into(), url.into());
     }
     if !scopes.is_empty() {

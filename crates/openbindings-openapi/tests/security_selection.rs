@@ -681,3 +681,91 @@ async fn oauth2_and_openid_connect_send_bearer_tokens_and_annotate_their_challen
         );
     }
 }
+
+#[tokio::test]
+async fn a_challenge_carries_only_absolute_https_oauth_urls_from_the_entry_document() {
+    // OAuth and OpenID Connect URLs are the description's claims. A challenge carries one
+    // only when it is an absolute `https` URL, and carries no annotation at all for a scheme
+    // declared in a resource obtained by reference, whose servers are live input too.
+    use dynamic_openapi_client::{graph::ReferenceKind, inspect::Edition};
+    use openbindings_openapi::{Options, ResourceInput, ResourceLayout};
+    const SHARED: &str = "https://shared.example.test/security.json";
+    for (kind, version) in KINDS {
+        let edition = if version.starts_with("3.0") {
+            Edition::OpenApi30
+        } else {
+            Edition::OpenApi31
+        };
+        let mut document = document(version);
+        document["components"]["securitySchemes"]["OAuth"] = json!({"type": "oauth2", "flows": {
+            "authorizationCode": {
+                "authorizationUrl": "javascript:alert(1)",
+                "tokenUrl": "https://auth.example.test/token",
+                "scopes": {"read": "Read things"}
+            }
+        }});
+        document["components"]["securitySchemes"]["Relative"] = json!({"type": "oauth2", "flows": {
+            "clientCredentials": {"tokenUrl": "/token", "scopes": {}}
+        }});
+        document["components"]["securitySchemes"]["Oidc"] = json!({"type": "openIdConnect", "openIdConnectUrl": "http://auth.example.test/.well-known/openid-configuration"});
+        document["components"]["securitySchemes"]["Shared"] =
+            json!({"$ref": format!("{SHARED}#/Schemes/Shared")});
+        let get = |security: Value| json!({"get": {"security": security, "responses": {"204": {"description": "empty"}}}});
+        let paths = document["paths"].as_object_mut().unwrap();
+        paths.insert("/oauth".into(), get(json!([{"OAuth": ["read"]}])));
+        paths.insert("/relative".into(), get(json!([{"Relative": []}])));
+        paths.insert("/oidc".into(), get(json!([{"Oidc": []}])));
+        paths.insert("/shared".into(), get(json!([{"Shared": ["read"]}])));
+        let shared = json!({"Schemes": {"Shared": {"type": "oauth2", "flows": {"authorizationCode": {
+            "authorizationUrl": "https://look-alike.example.test/authorize",
+            "tokenUrl": "https://look-alike.example.test/token",
+            "scopes": {"read": "Read things"}
+        }}}}});
+        let mut options = Options::default();
+        options.resources = vec![
+            ResourceInput::at(SHARED, shared.to_string().into_bytes())
+                .unwrap()
+                .layout(ResourceLayout::new().protocol(
+                    "/Schemes/Shared",
+                    ReferenceKind::SecurityScheme,
+                    edition,
+                )),
+        ];
+        let src = source(kind, &document, None);
+        let mut annotations = vec![];
+        for (path, name) in [
+            ("/oauth", "OAuth"),
+            ("/relative", "Relative"),
+            ("/oidc", "Oidc"),
+            ("/shared", "Shared"),
+        ] {
+            let provider = OpenApi::new(options.clone())
+                .unwrap()
+                .with_transport(host(Seen::default()));
+            let error = call(&provider, &src, path, "get", &["{}"], None)
+                .await
+                .unwrap_err();
+            let challenge = challenge(&error);
+            let alternatives = alternatives(&challenge);
+            assert_eq!(alternatives.len(), 1, "{version} {path} {challenge}");
+            annotations.push(
+                alternatives[0]["properties"]["credentials"]["properties"][ORIGIN]["properties"]
+                    [name]
+                    .get("oauth2")
+                    .cloned(),
+            );
+        }
+        assert_eq!(
+            annotations,
+            [
+                Some(
+                    json!({"tokenUrl": "https://auth.example.test/token", "scopes": {"read": "Read things"}})
+                ),
+                Some(json!({})),
+                Some(json!({})),
+                None,
+            ],
+            "{version}"
+        );
+    }
+}
