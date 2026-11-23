@@ -538,6 +538,22 @@ impl RequestMedia {
             .get(index)
             .is_some_and(|key| matches!(key.schema, Schema::Dialect))
     }
+    /// Whether there is a concrete form key the client reads, `application/x-www-form-urlencoded`
+    /// or `multipart/form-data`, and a property schema of another dialect makes the body
+    /// unusable under each of them (OA31-079): when no media can be chosen for the body, that
+    /// rule alone is why no form could be.
+    pub fn forms_dialect(&self) -> bool {
+        let mut forms = self
+            .keys
+            .iter()
+            .filter(|key| {
+                key.media.concrete()
+                    && key.media.client_reads()
+                    && (key.media.row() == Row::Form || key.media.is("multipart", "form-data"))
+            })
+            .peekable();
+        forms.peek().is_some() && forms.all(|key| matches!(key.schema, Schema::Dialect))
+    }
     /// The position of the key at `index` among the keys the client describes, whose
     /// description holds its schema; `None` for a key the client cannot read.
     pub fn described(&self, index: usize) -> Option<usize> {

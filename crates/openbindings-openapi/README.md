@@ -1338,7 +1338,10 @@ would otherwise refuse. Another `multipart` type, which the kinds exclude, is ne
 target whose required request body nothing can choose media for is omitted as
 `request-media-unchosen`, or `request-media-unusable` when a declared key makes the body
 unusable, or `request-media-unimplemented` when a key the client cannot read stands in
-the way, though a binding naming a media type is still called; an optional one is left
+the way, or `request-body-dialect-unusable`, naming OA31-079, when every form key it
+declares, such as both `application/x-www-form-urlencoded` and `multipart/form-data`, is
+one a property schema of another dialect makes unusable, though a binding naming a media
+type is still called; an optional one is left
 out of the input and the binding and disclosed as `request-body-not-sendable`. When the
 kinds' own choice is a form
 no body is offered under, the only key declared, a required body omits the target as

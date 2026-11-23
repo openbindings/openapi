@@ -1956,6 +1956,86 @@ async fn a_property_schema_of_another_dialect_makes_a_form_body_unusable() {
 }
 
 #[tokio::test]
+async fn a_body_whose_every_form_key_oa31_079_makes_unusable_names_the_rule_in_pull() {
+    // A required body declaring both form media types, neither of which the kinds choose
+    // without a binding's `media`, over a schema OA31-079 makes unusable under each: a pull
+    // can offer neither, and reports the rule, not that no media could be chosen. A binding
+    // naming either is refused under the same reason. When only one key is unusable by that
+    // rule and the other for this implementation's own reason, no one rule is the reason.
+    // Each key's embedded resource has its own `$id`, as two resources in one document must.
+    const DRAFT07: &str = "http://json-schema.org/draft-07/schema#";
+    let string = json!({"type": "string"});
+    let embedded = |id: &str| {
+        json!({"type": "object", "properties": {
+            "p": {"$id": format!("https://example.test/{id}"), "$schema": DRAFT07, "type": "string"},
+            "w": string
+        }})
+    };
+    let root = json!({"$schema": DRAFT07, "type": "object", "properties": {"p": string}});
+    let referenced =
+        json!({"type": "object", "properties": {"p": {"$ref": "#/components/schemas/S"}}});
+    let urlencoded = "application/x-www-form-urlencoded";
+    let multipart = "multipart/form-data";
+    for (form, parts, reason) in [
+        (
+            embedded("a"),
+            embedded("b"),
+            "request-body-dialect-unusable",
+        ),
+        (root.clone(), root.clone(), "request-body-dialect-unusable"),
+        (embedded("a"), referenced.clone(), "request-media-unchosen"),
+    ] {
+        for ask in ASKS {
+            let mut target = document(
+                ask,
+                "/upload",
+                "post",
+                json!({
+                    "requestBody": {"required": true, "content": {
+                        urlencoded: {"schema": form},
+                        multipart: {"schema": parts}
+                    }},
+                    "responses": {"204": {"description": "empty"}}
+                }),
+                None,
+            );
+            target["components"]["schemas"] = json!({"S": string});
+            let name = format!("{ask:?} {form} {parts}");
+            let entry = omission(&target, "/paths/~1upload/post").await;
+            assert_eq!(entry["status"], "implementation-unsupported", "{name}");
+            assert_eq!(
+                entry["reasonCode"],
+                format!("openbindings.openapi.{reason}"),
+                "{name}: {entry}"
+            );
+            assert_eq!(
+                entry["message"].as_str().unwrap().contains("(OA31-079)"),
+                reason == "request-body-dialect-unusable",
+                "{name}: {entry}"
+            );
+            let data = sdk::source_data(&target, None);
+            let request = sdk::request(
+                KIND_31,
+                &data,
+                &json!({"path": "/upload", "method": "post", "media": urlencoded}),
+                None,
+            );
+            let decided = OpenApi::default().pre_request(
+                &request,
+                Some(&JsonValue::parse(r#"{"body":{"w":"x"}}"#).unwrap()),
+            );
+            assert!(
+                matches!(
+                    decided,
+                    Ok(PreRequest::Refused("request-body-dialect-unusable"))
+                ),
+                "{name}: {decided:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_multipart_schema_or_encoding_the_client_refuses_is_refused_first() {
     // The client reads each schema it selects for a media-branch part through its schema
     // index, which refuses a node that is not a schema (an object, or in 3.1 a boolean), and
