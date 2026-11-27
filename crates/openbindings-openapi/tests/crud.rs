@@ -313,19 +313,9 @@ async fn empty_delivery_still_requires_complete_evidence_and_obeys_cancellation(
 }
 
 #[tokio::test]
-async fn unsupported_methods_remain_explicit_and_response_media_do_not_exclude() {
+async fn bodyless_methods_are_offered_and_response_media_do_not_exclude() {
     for v30 in [true, false] {
-        // TRACE stays outside this implementation's profile.
-        let src = source(v30, "trace", json!({"202":empty_response()}), false);
-        let result = sdk::pulled(&OpenApi::default(), src.kind, &src.data).await;
-        assert_eq!(sdk::omissions(&result)[0].1, "implementation-unsupported");
-        assert!(sdk::added(&result).is_empty());
-        assert_eq!(
-            run(&src, "trace", "{}", 202, "").await,
-            (Err("ERR_REFUSED".into()), 0)
-        );
-        // HEAD and OPTIONS are sent; a HEAD response carries no content.
-        for method in ["head", "options"] {
+        for method in ["head", "options", "trace"] {
             let src = source(v30, method, json!({"202":empty_response()}), false);
             let result = sdk::pulled(&OpenApi::default(), src.kind, &src.data).await;
             assert_eq!(sdk::added(&result).len(), 1, "{method}");
@@ -353,8 +343,7 @@ async fn usable_crud_targets_survive_unsupported_neighbors_and_analysis_limits_h
         let data: Value = serde_json_compat::from_str(&src.data).unwrap();
         let mut document: Value =
             serde_json_compat::from_str(data["document"].as_str().unwrap()).unwrap();
-        document["paths"]["/unimplemented"] =
-            json!({"trace":{"responses":{"200":empty_response()}}});
+        document["paths"]["/unimplemented"] = json!({"trace":{"parameters":[{"in":"cookie","name":"sid","required":true,"schema":{"type":"string"}}],"responses":{"200":empty_response()}}});
         src.data = json!({"document":document.to_string()}).to_string();
         let result = sdk::pulled(&OpenApi::default(), src.kind, &src.data).await;
         assert!(!result.report().is_complete());

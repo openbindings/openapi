@@ -872,6 +872,9 @@ fn content<'p>(
     media: Option<&'p str>,
     limits: &dynamic_openapi_client::Limits,
 ) -> Result<(&'p str, Sent, request::Totals), Stop> {
+    if profile.trace {
+        return Err(refuse(analysis::TRACE_UNSENDABLE));
+    }
     let declared = profile
         .body
         .as_ref()

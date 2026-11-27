@@ -152,7 +152,11 @@ pub(crate) enum QueryKind {
     PipeDelimited,
     DeepObject,
 }
+pub(crate) const TRACE_UNSENDABLE: &str = "trace-unsendable";
+
 pub(crate) struct Profile {
+    /// OA31-109 permits only anonymous TRACE without content, cookies or header parameters.
+    pub trace: bool,
     /// The effective servers, one per distinct URL, at least one of them usable, shared
     /// with every operation whose effective list they are and charged once with it.
     pub servers: Arc<[crate::server::Server]>,
@@ -686,6 +690,7 @@ fn profile(
             | Method::Delete
             | Method::Head
             | Method::Options
+            | Method::Trace
     ) {
         return Err("unqualified-method".into());
     }
@@ -793,6 +798,7 @@ fn profile(
         )
         .map_err(NoProfile::Stopped)??;
     let mut parameters: BTreeMap<&'static str, BTreeMap<String, bool>> = BTreeMap::new();
+    let trace = operation.method() == Method::Trace;
     let mut unsendable = BTreeSet::new();
     let mut content = BTreeMap::new();
     let mut path_styles = BTreeMap::new();
@@ -857,6 +863,12 @@ fn profile(
             }
             param.name().to_owned()
         };
+        if trace && matches!(location, "header" | "cookie") {
+            if param.required() {
+                return Err(TRACE_UNSENDABLE.into());
+            }
+            unsendable.insert((location, name.clone()));
+        }
         if let Some(declared) = raw.get("content") {
             match representation(&declared)? {
                 Some(representation) => {
@@ -960,6 +972,12 @@ fn profile(
                 Method::Get | Method::Head | Method::Delete | Method::Options | Method::Trace
             )
     });
+    if trace
+        && (request_body.is_some_and(|b| b.required)
+            || (!security.is_empty() && security.iter().all(|a| !a.schemes.is_empty())))
+    {
+        return Err(TRACE_UNSENDABLE.into());
+    }
     let body = request_body
         .map(|body| {
             crate::media::RequestMedia::declared(body, kind == Kind::OpenApi30, stop.control)
@@ -991,6 +1009,7 @@ fn profile(
         return Err("response-media-key-unusable".into());
     }
     Ok(Profile {
+        trace,
         distinct: crate::security::distinct(&security),
         security,
         body_required: request_body.is_some_and(|b| b.required),

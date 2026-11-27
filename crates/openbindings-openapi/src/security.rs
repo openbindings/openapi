@@ -396,6 +396,10 @@ pub(crate) fn select<'p>(
     let Some(index) = index.filter(|_| !names.is_empty()) else {
         return Ok(selected);
     };
+    // Preserve election: a chosen credentialed alternative cannot be sent on TRACE.
+    if profile.trace {
+        return Err(refuse(crate::analysis::TRACE_UNSENDABLE));
+    }
     let alternative = &profile.security[index].schemes;
     // The elected alternative's credentials sharing a name only the input emits make the
     // request one that cannot be sent, before any credential is asked for.

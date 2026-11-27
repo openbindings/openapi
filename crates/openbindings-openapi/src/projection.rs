@@ -1126,7 +1126,11 @@ impl<'a> Projector<'a> {
             // the binding, as an optional form no body is offered under is.
             // When every key that could carry the body is one OA31-079 makes unusable, that
             // rule names the reason, as it does for a form chosen alone.
-            let chosen = requested.choose(self.control)?;
+            let chosen = if profile.trace {
+                None
+            } else {
+                requested.choose(self.control)?
+            };
             if chosen.is_none() && declared.required {
                 return Ok(Err(if requested.unusable() {
                     crate::pull::MEDIA_UNUSABLE

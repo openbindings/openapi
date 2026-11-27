@@ -834,3 +834,65 @@ async fn a_path_item_conflict_makes_every_method_of_the_path_item_unusable() {
         );
     }
 }
+
+#[tokio::test]
+async fn trace_sends_an_anonymous_request_and_refuses_sensitive_fields() {
+    for (kind, version) in KINDS {
+        let mut doc = document(version);
+        let trace = json!({"responses":{"204":{"description":"empty"}}});
+        doc["paths"] = json!({"/echo": {"trace": trace}});
+        let src = source(kind, &doc, None);
+        let pulled = sdk::pulled(&OpenApi::default(), kind, &src.data).await;
+        assert!(
+            sdk::binding_for(&pulled, "/echo", "trace").is_some(),
+            "{version}"
+        );
+        let wire = send(&src, "/echo", "trace", "{}").await.unwrap();
+        assert_eq!(wire.method, "TRACE");
+        assert!(wire.body.is_none());
+        assert!(wire.headers.is_empty());
+
+        let op = &mut doc["paths"]["/echo"]["trace"];
+        op["parameters"] = json!([
+            {"name":"note","in":"header","schema":{"type":"string"}},
+            {"name":"sid","in":"cookie","schema":{"type":"string"}}
+        ]);
+        op["requestBody"] = json!({"content":{"text/plain":{}}});
+        let src = source(kind, &doc, None);
+        assert!(send(&src, "/echo", "trace", "{}").await.is_ok());
+        for input in [
+            r#"{"header":{"note":"x"}}"#,
+            r#"{"cookie":{"sid":"x"}}"#,
+            r#"{"body":""}"#,
+        ] {
+            assert_eq!(
+                send(&src, "/echo", "trace", input).await.unwrap_err(),
+                "ERR_REFUSED"
+            );
+        }
+
+        doc["paths"]["/echo"]["trace"]["security"] = json!([{"Token":[]}, {}]);
+        let src = source(kind, &doc, None);
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        let ctx = json!({"credentials": {ORIGIN: {"Token": "secret"}}});
+        assert_eq!(
+            call(&provider, &src, "/echo", "trace", &["{}"], Some(&ctx))
+                .await
+                .unwrap_err()
+                .code(),
+            "ERR_REFUSED"
+        );
+        assert!(seen.borrow().is_empty());
+        assert!(send(&src, "/echo", "trace", "{}").await.is_ok());
+
+        doc["paths"]["/echo"]["trace"]["security"] = json!([{"Token":[]}]);
+        let src = source(kind, &doc, None);
+        let pulled = sdk::pulled(&OpenApi::default(), kind, &src.data).await;
+        assert!(sdk::binding_for(&pulled, "/echo", "trace").is_none());
+        assert_eq!(
+            send(&src, "/echo", "trace", "{}").await.unwrap_err(),
+            "ERR_REFUSED"
+        );
+    }
+}

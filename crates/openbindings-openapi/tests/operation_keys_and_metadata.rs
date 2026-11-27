@@ -466,7 +466,9 @@ async fn implementation_unsupported_operations_take_part_in_uniqueness_and_colli
                     json!({
                         "get": op(json!({"operationId": "listItems"})),
                         // Outside the invocation profile; its identifier still counts.
-                        "trace": op(json!({"operationId": "listItems"}))
+                        "trace": op(json!({"operationId": "listItems", "parameters":[
+                            {"in":"header","name":"X-Note","required":true,"schema":{"type":"string"}}
+                        ]}))
                     }),
                 ),
             ],
@@ -498,7 +500,7 @@ async fn implementation_unsupported_operations_take_part_in_uniqueness_and_colli
                 ),
                 (
                     "trace /items".to_owned(),
-                    "openbindings.openapi.unqualified-method".to_owned()
+                    "openbindings.openapi.trace-unsendable".to_owned()
                 ),
             ])
         );

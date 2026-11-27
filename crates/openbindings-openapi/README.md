@@ -1453,8 +1453,8 @@ alternative naming an http scheme other than basic or bearer under `OA31-098`
 (`security-scheme-excluded`), every effective server of another scheme than `http` or
 `https`, when the host accepts no base URL of the caller's own in their place, under
 `OA31-093` (`server-scheme-excluded`), and a required parameter whose style
-combination OAS marks `n/a` under `OA31-059` (`parameter-style-unusable`). A TRACE target
-stays implementation-unsupported (`unqualified-method`), whatever its body. An
+combination OAS marks `n/a` under `OA31-059` (`parameter-style-unusable`). A TRACE target requiring content, a credential, a cookie or a header parameter is omitted
+with `trace-unsendable` (OA31-109). An
 implementation-unsupported omission whose reason is a kind rule short of an exclusion, a
 "cannot be sent" pin or an unusable declaration such as `path-key-unusable` (OA31-091) or
 `request-body-dialect-unusable` (OA31-079), names that rule in its message; one whose reason may be a kind rule's or this
@@ -1505,7 +1505,7 @@ own entry; every other reference is followed. A comparison that cannot finish, s
 through a reference cycle, makes the entry unassessed. Annotations an author adds never
 make an entry stale.
 
-The supported profile uses GET, POST, PUT, PATCH, DELETE, HEAD and OPTIONS, declared
+The supported profile uses GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS and anonymous bodyless TRACE, declared
 HTTP(S) servers with variables and relative URLs or a caller's base URL, path, query,
 header and cookie parameters, finite request bodies in JSON, text, Base64,
 form-urlencoded and multipart form media, finite responses in any media, and supplied
@@ -1515,8 +1515,8 @@ request. A Paths key with a `.` or `..` segment, plain or percent-encoded,
 such as `/a/../b`, or a `\`, makes its targets unusable (`path-dot-segment-unusable`), and
 so does one whose literal text the URL Standard's parser would change or no RFC 3986 URI
 holds, such as `/my files` (`path-key-unusable`).
-TRACE operations remain outside this
-implementation's invocation profile. Percent-encoded Unicode paths preserve their
+A TRACE request can send path and query parameters. Its optional header, cookie and body
+slots are omitted from pull, and selecting a credentialed alternative refuses the call. Percent-encoded Unicode paths preserve their
 spelling; the client gap for literal Unicode is tracked separately. Response
 declarations, `default` included, never make an operation unsupported, whatever media
 or headers they declare, except a media key that is not a media range, which `Accept`

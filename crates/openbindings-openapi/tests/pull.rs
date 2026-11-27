@@ -486,8 +486,7 @@ async fn a_path_with_a_literal_dot_segment_is_left_out_and_its_binding_refused()
 async fn a_body_only_multipart_types_the_kinds_exclude_can_carry_is_an_exclusion() {
     // OA31-132 excludes requests with `multipart/*` content other than `multipart/form-data`
     // (applied by OA31-073), so a target whose request body declares only such types is
-    // outside the kind: excluded under that rule, not an implementation gap. A TRACE target
-    // stays outside this implementation's invocation profile, as before.
+    // excluded. Its TRACE neighbor needs a header parameter and is unsendable under OA31-109.
     let body =
         json!({"required": true, "content": {"multipart/mixed": {}, "multipart/related": {}}});
     for version in ["3.1.2", "3.0.4"] {
@@ -497,7 +496,8 @@ async fn a_body_only_multipart_types_the_kinds_exclude_can_carry_is_an_exclusion
             "servers": [{"url": "https://api.example.test"}],
             "paths": {"/bundle": {
                 "post": {"requestBody": body, "responses": {"204": {"description": "empty"}}},
-                "trace": {"responses": {"204": {"description": "empty"}}}
+                "trace": {"parameters":[{"name":"X-Note","in":"header","required":true,"schema":{"type":"string"}}],
+                    "responses": {"204": {"description": "empty"}}}
             }}
         })
         .to_string();
@@ -525,7 +525,7 @@ async fn a_body_only_multipart_types_the_kinds_exclude_can_carry_is_an_exclusion
             .unwrap();
         assert_eq!(trace["status"], "implementation-unsupported", "{version}");
         assert_eq!(
-            trace["reasonCode"], "openbindings.openapi.unqualified-method",
+            trace["reasonCode"], "openbindings.openapi.trace-unsendable",
             "{version}"
         );
         // A call refuses before any request, for the same reason.

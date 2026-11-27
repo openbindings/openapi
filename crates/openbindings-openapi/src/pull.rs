@@ -1117,7 +1117,11 @@ fn profile_message(reason: &str) -> &'static str {
 
 /// The reasons a kind rule gives for leaving a target out, short of an exclusion, with what
 /// the report says of each; and the reasons a kind rule or this implementation may give.
-const KIND_RULES: [(&str, &str); 15] = [
+const KIND_RULES: [(&str, &str); 16] = [
+    (
+        crate::analysis::TRACE_UNSENDABLE,
+        "The TRACE request requires content, a credential, a cookie or a header parameter, so it cannot be sent (OA31-109).",
+    ),
     (
         "path-key-unusable",
         "The Paths key holds text the URL parser would change or reject, so no target URL built from it can be sent (OA31-091, OA31-093).",
