@@ -593,8 +593,9 @@ two equally specific keys tie, so no body is sent. Types, subtypes, parameter na
 `charset` value compare ignoring ASCII case, other values exactly, and a quoted value
 equals the same unquoted one. So `"media": "application/ld+json; profile=\"p\""` applies
 the key with that profile, and a `media` carrying no profile matches neither of two keys
-that each carry one. A `media` that no declared key matches makes the binding unusable,
-with or without a body. Two declared keys equal under these comparisons, such as
+that each carry one. An optional request body can be omitted even if its content map is
+empty or no key matches the binding’s `media`. A pull offers the empty-map operation
+without a body slot. Sending content requires a matching key (OA31-033). Two declared keys equal under these comparisons, such as
 `application/json` and `Application/JSON`, and a key that does not parse, carries
 `boundary` or holds CR or LF, make the request body unusable: no body is sent, with or
 without `media`. The client describes only the keys its parser reads, so the adapter

@@ -52,7 +52,7 @@ impl BindingData<'_> {
     /// Why a call cannot use this data with `profile`'s target, before it reads its input, or
     /// `None` when it can: a member map slot naming a parameter the target does not declare
     /// in that location, or a `body` slot for a target without a request body
-    /// (`member-map-unusable`), and a `media` no declared key matches (`media-unmatched`).
+    /// (`member-map-unusable`), and a `media` with no body declaration or no match for required content.
     /// A call refuses with this reason, and a pull proposes a repair only where it is `None`.
     pub fn unusable(&self, profile: &crate::analysis::Profile) -> Option<&'static str> {
         if self
@@ -61,10 +61,12 @@ impl BindingData<'_> {
         {
             return Some("member-map-unusable");
         }
-        if self
-            .media
-            .is_some_and(|media| !profile.body.as_ref().is_some_and(|b| b.matches(media)))
-        {
+        if self.media.is_some_and(|media| {
+            profile
+                .body
+                .as_ref()
+                .is_none_or(|body| profile.body_required && !body.matches(media))
+        }) {
             return Some("media-unmatched");
         }
         None

@@ -633,8 +633,7 @@ fn bound<'d, T>(
         .unit(data.path, data.method)
         .ok_or_else(|| refuse("target-absent"))?;
     let profile = unit.profile.as_ref().map_err(|code| refuse(code))?;
-    // A member map naming an undeclared parameter, or `media` matching no declared key,
-    // makes the binding unusable.
+    // Check the static slots and any media match already required by the declaration.
     if let Some(reason) = data.unusable(profile) {
         return Err(refuse(reason));
     }

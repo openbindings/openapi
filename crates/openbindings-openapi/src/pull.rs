@@ -1762,10 +1762,12 @@ mod tests {
                 r#"{"path":"/pets/{petId}","method":"post","input":{"query":{"petId":"id"}}}"#,
                 false,
             ),
+            // A valid media selection that matches no key is checked only for calls
+            // that supply content. This POST also accepts a call without its optional body.
             (
                 "post",
                 r#"{"path":"/pets/{petId}","method":"post","media":"text/plain"}"#,
-                false,
+                true,
             ),
             (
                 "post",

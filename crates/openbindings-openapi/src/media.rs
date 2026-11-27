@@ -456,9 +456,9 @@ impl RequestMedia {
             }
         }
         media.unusable |= next != body.media.len();
-        // A body declaring no media key this implementation reads cannot be sent; one whose
-        // every key is unusable is a body no media can be chosen for, as any unusable one is.
-        if media.keys.is_empty() && !media.unusable {
+        // With no declared key, content cannot be sent. An optional body still leaves
+        // the operation a request without content (OA31-023, OA31-033, OA31-055).
+        if body.required && media.keys.is_empty() && !media.unusable {
             return Ok(Err("request-media-unimplemented"));
         }
         // `multipart/*` types other than `multipart/form-data` are outside the kinds

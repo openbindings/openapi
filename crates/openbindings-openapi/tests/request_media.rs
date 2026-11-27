@@ -167,8 +167,8 @@ async fn media_applies_the_most_specific_declared_key() {
             assert_eq!(wire.header("content-type"), Some(media), "{version} {path}");
             assert_eq!(wire.body.as_deref(), Some(r#"{"n":1}"#));
         }
-        // A `media` no declared key matches, or that is not a concrete type, makes the
-        // binding unusable, with or without a body.
+        // An unmatched concrete media type matters only when sending content (OA31-033).
+        // A malformed binding media is refused even without content (OA31-024).
         for (path, media) in [
             ("/json", "application/xml"),
             ("/two-json", "application/problem+json"),
@@ -176,16 +176,18 @@ async fn media_applies_the_most_specific_declared_key() {
             ("/json", "application/*"),
             ("/json", "json"),
         ] {
-            for input in [r#"{"body":{}}"#, "{}"] {
-                assert_eq!(
-                    send(&src, path, "post", Some(media), input)
-                        .await
-                        .unwrap_err()
-                        .code(),
-                    "ERR_REFUSED",
-                    "{version} {path} {media} {input}"
-                );
-            }
+            assert_eq!(
+                send(&src, path, "post", Some(media), r#"{"body":{}}"#)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED"
+            );
+            assert_eq!(
+                send(&src, path, "post", Some(media), "{}").await.is_ok(),
+                matches!(media, "application/xml" | "application/problem+json"),
+                "{version} {path} {media}"
+            );
         }
         // Any media type goes by the content table's row: text is a string's UTF-8 octets,
         // and another type the octets a canonical Base64 string encodes.
@@ -246,24 +248,27 @@ async fn declared_media_parameters_take_part_in_matching() {
             .await
             .unwrap();
         assert_eq!(wire.header("content-type"), Some(media), "{version}");
-        // `media` carrying neither parameter matches neither key: the binding is unusable,
-        // with or without content.
-        for input in [r#"{"body":{}}"#, "{}"] {
-            assert_eq!(
-                send(
-                    &src,
-                    "/profiles",
-                    "post",
-                    Some("application/ld+json"),
-                    input
-                )
+        // With neither parameter, content cannot be sent. Omission remains possible.
+        assert_eq!(
+            send(
+                &src,
+                "/profiles",
+                "post",
+                Some("application/ld+json"),
+                r#"{"body":{}}"#
+            )
+            .await
+            .unwrap_err()
+            .code(),
+            "ERR_REFUSED"
+        );
+        assert!(
+            send(&src, "/profiles", "post", Some("application/ld+json"), "{}")
                 .await
-                .unwrap_err()
-                .code(),
-                "ERR_REFUSED",
-                "{version} {input}"
-            );
-        }
+                .unwrap()
+                .body
+                .is_none()
+        );
     }
 }
 
@@ -1733,5 +1738,45 @@ async fn a_comma_inside_a_quoted_content_type_parameter_does_not_make_a_list() {
                 .is_ok(),
             "{path}"
         );
+    }
+}
+
+#[tokio::test]
+async fn empty_request_content_offers_only_a_bodyless_call_when_optional() {
+    for (kind, version) in KINDS {
+        let mut doc = document(version);
+        doc["paths"] = json!({"/ping": {"post": {
+            "operationId": "ping",
+            "requestBody": {"content": {}},
+            "responses": {"204": {"description": "empty"}}
+        }}});
+        for required in [false, true] {
+            doc["paths"]["/ping"]["post"]["requestBody"]["required"] = json!(required);
+            let src = source(kind, &doc, None);
+            let result = sdk::pulled(&OpenApi::default(), kind, &src.data).await;
+            let binding = sdk::binding_for(&result, "/ping", "post");
+            if required {
+                assert!(binding.is_none(), "{version}");
+                assert!(send(&src, "/ping", "post", None, "{}").await.is_err());
+            } else {
+                let result = sdk::result_json(&result);
+                let binding = &result["additions"]["bindings"][binding.unwrap()]["data"];
+                assert_eq!(binding["input"], json!({}));
+                assert!(binding.get("media").is_none());
+                for media in [None, Some("application/json")] {
+                    let wire = send(&src, "/ping", "post", media, "{}").await.unwrap();
+                    assert_eq!(wire.method, "POST");
+                    assert!(wire.body.is_none());
+                    assert!(wire.header("content-type").is_none());
+                }
+            }
+            for media in [None, Some("application/json")] {
+                assert!(
+                    send(&src, "/ping", "post", media, r#"{"body":null}"#)
+                        .await
+                        .is_err()
+                );
+            }
+        }
     }
 }
