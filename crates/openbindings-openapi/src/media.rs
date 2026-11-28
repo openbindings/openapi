@@ -15,10 +15,8 @@
 //! Otherwise a body cannot be sent. Two declared keys equal under these comparisons, and a
 //! key that is not a media type or range, carries `boundary` or holds CR or LF, make the
 //! request body unusable.
-use crate::Error;
-use dynamic_openapi_client::{
-    exact::Value, inspect::RequestBodyDescription, schema::SchemaProfile,
-};
+use crate::{Error, form_schema::Schema};
+use dynamic_openapi_client::{exact::Value, inspect::RequestBodyDescription};
 use openbindings::WorkControl;
 
 /// Whether `b` is a token character (RFC 9110 section 5.6.2).
@@ -296,92 +294,12 @@ struct Key {
     encoding: Option<Value>,
     described: Option<usize>,
 }
-/// A Media Type Object's `schema` as a form body reads it.
-enum Schema {
-    /// No `schema` is declared.
-    Absent,
-    /// A schema a form body reads: in OAS 3.1's own dialect or JSON Schema 2020-12 under the
-    /// 3.1 kind, or an OAS 3.0 Schema Object under the 3.0 kind, which has no dialect.
-    Readable(Value),
-    /// A schema this implementation does not read a form body under, where OA31-079 is not
-    /// known to apply: one of another dialect, whose default media types for form members
-    /// are not OAS's, that declares no property or stands under a key no form is read
-    /// under; or, under the 3.1 kind, one with a property schema, or its `items`, reached
-    /// through a reference, which this implementation does not follow and which may be one
-    /// OA31-079 makes the body unusable by. No form body is sent under it, whatever members
-    /// a body holds, since a target depends on its request body whenever content is sent
-    /// (OA31-023).
-    Unreadable,
-    /// Under the 3.1 kind, a schema whose members have property schemas of another dialect
-    /// than those a form reads ([`DIALECTS`]), its own or an embedded resource's, which
-    /// makes a form body unusable (OA31-079).
-    Dialect,
-}
-/// The dialects a form body's schemas are read under in the 3.1 kind: OAS's own and JSON
-/// Schema 2020-12 (OA31-079).
-const DIALECTS: [&str; 3] = [
-    "https://spec.openapis.org/oas/3.1/dialect/base",
-    "https://spec.openapis.org/oas/3.1/dialect/2024-11-10",
-    "https://json-schema.org/draft/2020-12/schema",
-];
 /// Whether a body under this declared key may be read as a form: a form media type, or a
 /// range a binding's form `media` can apply.
 fn form_read(media: &Media) -> bool {
     media.row() == Row::Form
         || media.is("multipart", "form-data")
         || (!media.concrete() && matches!(media.kind(), "*" | "application" | "multipart"))
-}
-/// What a form reads of a 3.1 form schema's property schemas, each with its `items`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Properties {
-    /// Each is read here.
-    Read,
-    /// One is reached through a reference (`$ref` or `$dynamicRef`), which this
-    /// implementation does not follow, so it cannot tell whether OA31-079 makes the body
-    /// unusable by it.
-    Referenced,
-    /// One is an embedded resource (`$id`) whose `$schema` names a dialect other than those a
-    /// form reads ([`DIALECTS`]), which makes the request body unusable (OA31-079).
-    Dialect,
-}
-/// What a form reads of the property schemas of a form schema read under a dialect a form
-/// reads, and of their `items` ([`Properties`]): a property schema of another dialect
-/// decides, whatever the others are, since it makes the body unusable. `Err` when
-/// `control` cancels the work, which is checked once per property.
-fn properties(schema: &Value, control: &dyn WorkControl) -> Result<Properties, Error> {
-    let other = |schema: &Value| {
-        schema.get("$id").is_some()
-            && schema
-                .get("$schema")
-                .is_some_and(|dialect| !dialect.as_str().is_some_and(|d| DIALECTS.contains(&d)))
-    };
-    let mut read = Properties::Read;
-    let Some(properties) = schema.get("properties") else {
-        return Ok(read);
-    };
-    for (_, property) in properties.members().into_iter().flatten() {
-        crate::check(control)?;
-        let items = property.get("items");
-        if other(&property) || items.as_ref().is_some_and(other) {
-            return Ok(Properties::Dialect);
-        }
-        if crate::form::referenced(&property, false)
-            || items
-                .as_ref()
-                .is_some_and(|items| crate::form::referenced(items, false))
-        {
-            read = Properties::Referenced;
-        }
-    }
-    Ok(read)
-}
-/// Whether a form schema of another dialect than those a form reads declares a property,
-/// whose schema that dialect is then the effective dialect of (OA31-079).
-fn declares_property(schema: &Value) -> bool {
-    schema
-        .get("properties")
-        .and_then(|p| p.members().map(|mut m| m.next().is_some()))
-        .unwrap_or(false)
 }
 /// A form body's Media Type Object, as the content writer reads it.
 #[derive(Clone, Copy, Default)]
@@ -411,19 +329,14 @@ pub(crate) struct RequestMedia {
     openapi30: bool,
 }
 impl RequestMedia {
-    /// Admit a declared request body. Under the 3.1 kind a form body reads its Media Type
-    /// Object's schema, and each member's property schema or its `items` that is an embedded
-    /// resource, only under OAS's own dialect or JSON Schema 2020-12, and none whose
-    /// property schema or `items` is reached through a reference ([`Properties`]); under
-    /// the 3.0 kind (`openapi30`) its schema is an OAS 3.0 Schema Object, which has no
-    /// dialect to choose, so `jsonSchemaDialect` and `$schema` carry no meaning, and the
-    /// members beside a Reference Object's `$ref` are ignored (OA30-017). `Err` when
-    /// `control` cancels the work, which is checked once per key and once per property.
+    /// Read the request media and prepare the schema facts a form writer needs.
     pub fn declared(
         body: &RequestBodyDescription,
-        openapi30: bool,
-        control: &dyn WorkControl,
+        reader: &crate::form_schema::Reader<'_>,
+        budget: &mut usize,
     ) -> Result<Result<Self, &'static str>, Error> {
+        let openapi30 = reader.openapi30;
+        let control = reader.control;
         if body.media_unrestricted {
             return Ok(Err("request-media-unimplemented"));
         }
@@ -480,38 +393,7 @@ impl RequestMedia {
                 continue;
             };
             key.encoding = declared.encoding.clone();
-            key.schema = match &declared.schema {
-                None => Schema::Absent,
-                Some(schema) => match &schema.profile {
-                    SchemaProfile::OpenApi30 if openapi30 => Schema::Readable(schema.value.clone()),
-                    SchemaProfile::JsonSchema { dialect_uri }
-                        if !openapi30 && DIALECTS.contains(&dialect_uri.as_str()) =>
-                    {
-                        // A form reads its members' property schemas under their own
-                        // dialects too, and sends no body under one it cannot read.
-                        let read = if form_read(&key.media) {
-                            properties(&schema.value, control)?
-                        } else {
-                            Properties::Read
-                        };
-                        match read {
-                            Properties::Read => Schema::Readable(schema.value.clone()),
-                            Properties::Referenced => Schema::Unreadable,
-                            Properties::Dialect => Schema::Dialect,
-                        }
-                    }
-                    // Every property schema of a form schema of another dialect is of that
-                    // dialect too.
-                    SchemaProfile::JsonSchema { .. }
-                        if !openapi30
-                            && form_read(&key.media)
-                            && declares_property(&schema.value) =>
-                    {
-                        Schema::Dialect
-                    }
-                    _ => Schema::Unreadable,
-                },
-            };
+            key.schema = reader.read(declared.schema.as_ref(), form_read(&key.media), budget)?;
         }
         Ok(Ok(media))
     }
@@ -596,6 +478,13 @@ impl RequestMedia {
     pub fn described(&self, index: usize) -> Option<usize> {
         self.keys.get(index).and_then(|key| key.described)
     }
+    /// The original root schemas whose keywords contribute to this form.
+    pub fn roots(&self, index: usize) -> Option<&[Value]> {
+        match &self.keys.get(index)?.schema {
+            Schema::Readable { roots, .. } if !roots.is_empty() => Some(roots),
+            _ => None,
+        }
+    }
     pub fn retained_bytes(&self) -> usize {
         self.keys.iter().fold(0usize, |n, key| {
             n.saturating_add(2 * key.written.len() + 64)
@@ -677,7 +566,7 @@ impl RequestMedia {
         let key = &self.keys[index];
         let (schema, unreadable, dialect) = match &key.schema {
             Schema::Absent => (None, false, false),
-            Schema::Readable(schema) => (Some(schema), false, false),
+            Schema::Readable { wire, .. } => (Some(wire), false, false),
             Schema::Unreadable => (None, true, false),
             Schema::Dialect => (None, true, true),
         };
@@ -693,7 +582,7 @@ impl RequestMedia {
     /// `media` elects: `Some` of none for a body that is not a form, and `None` when the
     /// body is not offered. A body is offered always, but for a form body. A
     /// form-urlencoded body is offered unless this implementation sends nothing under it,
-    /// whatever its members (its schema reached through `$ref` or unreadable here, or an
+    /// whatever its members (its schema is unreadable here, or an
     /// Encoding Object it cannot use); a `multipart/form-data` body only when its media type
     /// names no charset but UTF-8 and every member its schema declares can be sent as a part
     /// ([`crate::form::projected`]); and another `multipart` type, which the kinds exclude,

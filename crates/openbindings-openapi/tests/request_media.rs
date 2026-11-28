@@ -1604,8 +1604,8 @@ async fn an_array_value_takes_its_coding_from_items_alone() {
 async fn a_form_array_member_is_one_field_per_item_under_its_media_type() {
     // OA31-080: an array member is one field per item, each with the media type OA31-078
     // gives it, a declared `contentType` included; a null item contributes nothing. An item
-    // schema reached through `$ref` is not read here, and text in an explicit charset other
-    // than UTF-8 holds only what that charset can (OA31-074).
+    // schema reached through `$ref` supplies the same type as an inline schema.
+    // Text in an explicit charset holds only what that charset can (OA31-074).
     let form = |schema: Value, encoding: Value| {
         json!({"post": {
             "requestBody": {"content": {"application/x-www-form-urlencoded": {"schema": schema, "encoding": encoding}}},
@@ -1657,14 +1657,11 @@ async fn a_form_array_member_is_one_field_per_item_under_its_media_type() {
         .await
         .unwrap();
     assert_eq!(wire.body.as_deref(), Some("x=%22s%22&x=true"));
-    // An item schema behind `$ref` is refused, not read as a schema without `type`.
-    assert_eq!(
-        sent("/referenced-items", r#"{"body":{"x":["QQ=="]}}"#)
-            .await
-            .unwrap_err()
-            .code(),
-        "ERR_REFUSED"
-    );
+    // The referenced string schema gives text, so the Base64-looking value stays text.
+    let wire = sent("/referenced-items", r#"{"body":{"x":["QQ=="]}}"#)
+        .await
+        .unwrap();
+    assert_eq!(wire.body.as_deref(), Some("x=QQ%3D%3D"));
     // US-ASCII text holds no "é"; UTF-8 text does.
     assert_eq!(
         sent("/ascii", r#"{"body":{"x":"é"}}"#)

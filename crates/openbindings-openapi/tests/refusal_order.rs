@@ -784,9 +784,7 @@ async fn a_style_branch_multipart_part_whose_schema_declares_a_content_coding_is
     // OA31-084, as ruling R3-11 reads it: the exclusion holds in either branch, so a
     // style-branch part (OA31-076, OA31-077) whose member schema, or an array member's
     // `items`, declares `contentEncoding` cannot be sent either. Such a part is refused
-    // before any challenge, and a pull offers no body holding one. (A member schema reached
-    // through `$ref`, which is not read here, refuses every body sent in 3.1: see
-    // `a_property_schema_reached_through_a_reference_refuses_every_call_sending_content`.)
+    // before any challenge, and a pull offers no body holding one.
     for (coded, encoding, value) in [
         (
             json!({"type": "string", "contentEncoding": "base64"}),
@@ -1943,23 +1941,18 @@ async fn a_property_schema_of_another_dialect_makes_a_form_body_unusable() {
 }
 
 #[tokio::test]
-async fn a_property_schema_reached_through_a_reference_refuses_every_call_sending_content() {
+async fn unresolved_or_conflicting_form_references_refuse_before_any_challenge() {
     // OA31-079 makes a request body unusable when a member's property schema, read with its
     // references followed, is of another dialect or holds a `$ref` and a keyword beside it
     // that give different types, and OA31-023 makes a target depend on its request body
     // whenever content is sent: so every call that sends content is refused, even one whose
-    // input omits the member at fault (Q300). This implementation does not follow a property
-    // or `items` schema's reference, so under the 3.1 kind any such reference may be that
-    // defect, and every call sending content is refused before any challenge, the body
-    // being this implementation's limit (`body-unsendable`); a call without content is
-    // challenged, and a pull offers an optional body without it and leaves out a target
-    // whose body is required. Under the 3.0 kind a Reference Object's siblings are ignored
-    // and a schema has no dialect (OA30-017), so no such reference makes the body unusable,
-    // and only a call that sends the member is refused.
+    // input omits the member at fault (Q300). An unresolved or dynamic reference
+    // likewise leaves the 3.1 property facts unknown. In 3.0, siblings are ignored and
+    // an unresolved property affects only a member whose serialization needs it.
     let string = json!({"type": "string"});
     let urlencoded = "application/x-www-form-urlencoded";
     let multipart = "multipart/form-data";
-    let reference = json!({"$ref": "#/components/schemas/S"});
+    let reference = json!({"$ref": "#/components/schemas/Missing"});
     let media = json!({});
     let styled = json!({"n": {"style": "form"}});
     for (key, n, encoding) in [
@@ -1981,7 +1974,7 @@ async fn a_property_schema_reached_through_a_reference_refuses_every_call_sendin
         (urlencoded, reference.clone(), &styled),
         (
             urlencoded,
-            json!({"type": "array", "items": {"$ref": "#/components/schemas/S"}}),
+            json!({"type": "array", "items": reference}),
             &media,
         ),
         // The client follows a `$dynamicRef` too.
@@ -2045,7 +2038,7 @@ async fn a_property_schema_reached_through_a_reference_refuses_every_call_sendin
                 json!({
                     "requestBody": {"content": {key: {"schema": {
                         "type": "object",
-                        "properties": {"n": {"$ref": "#/components/schemas/S"}, "m": string}
+                        "properties": {"n": reference, "m": string}
                     }}}},
                     "responses": {"204": {"description": "empty"}}
                 }),
@@ -2087,7 +2080,7 @@ async fn a_body_whose_every_form_key_oa31_079_makes_unusable_names_the_rule_in_p
     };
     let root = json!({"$schema": DRAFT07, "type": "object", "properties": {"p": string}});
     let referenced =
-        json!({"type": "object", "properties": {"p": {"$ref": "#/components/schemas/S"}}});
+        json!({"type": "object", "properties": {"p": {"$ref": "#/components/schemas/Missing"}}});
     let urlencoded = "application/x-www-form-urlencoded";
     let multipart = "multipart/form-data";
     for (form, parts, reason) in [

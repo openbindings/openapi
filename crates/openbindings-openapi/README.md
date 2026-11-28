@@ -186,9 +186,9 @@ before the first request. Some rules need client changes to apply in full; see
 [what waits on the client](#what-waits-on-the-client).
 
 The candidate's conformance corpus runs as a test, `tests/conformance.rs`, through the
-SDK's binding invoker with a scripted transport. Of its 398 vectors, 331 pass and 67 are
+SDK's binding invoker with a scripted transport. Of its 398 vectors, 333 pass and 65 are
 refused before any request where the kinds send one or reach another outcome; none fails.
-The 3.0 kind's delta corpus runs beside it: of its 50 vectors, 43 pass and 7 are refused,
+The 3.0 kind's delta corpus runs beside it: of its 50 vectors, 45 pass and 5 are refused,
 and none fails. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` or `tests/fixtures/conformance-30/COVERAGE.txt`.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
@@ -664,17 +664,15 @@ read under its own dialect (OA31-079): one, or its `items`, that is an embedded 
 (`$id`) whose `$schema` names a dialect other than OAS's own or JSON Schema 2020-12, and
 every property schema of a Media Type schema of such a dialect, makes the request body
 unusable, in either form, so no body is sent (`request-body-dialect-unusable`) and a pull
-offers none. Refused for now: in the 3.1 kind, every body sent under a Media Type schema
-with a property or `items` schema reached through `$ref` or `$dynamicRef`, even when the
-body omits that member, since this implementation does not follow the reference and
-OA31-079 makes the body unusable when such a schema is of another dialect or has a `$ref`
-and a keyword beside it that give different types, and a target depends on its request
-body whenever content is sent (OA31-023, Q300); a call without content is sent, and a pull
-offers an optional body without it and omits a target whose body is required
-(`form-body-unimplemented`). Refused for now as well: a Media Type schema reached through
-`$ref`, a Media Type schema of another dialect that declares no property, and a
-`contentType` list or range beside a member that declares no `contentEncoding`, which the
-kinds exclude. A comma inside a
+offers none. The adapter follows static schema references in the Media Type schema,
+its named properties and their items through the supplied resource graph. In 3.1 the
+property's dialect and the keywords beside its reference apply together (OA31-019,
+OA31-079). An unresolved reference, a dynamic reference, or conflicting wire facts can
+prevent the adapter from preparing the form. Pull omits an unsendable required body
+and still offers an operation with an optional body for calls without content
+(OA31-023). A Media Type schema of another dialect that declares no property, and a
+`contentType` list or range beside a member that declares no `contentEncoding`, are
+also refused. A comma inside a
 quoted parameter value is data, not a list's separator, so `text/plain; note="a,b"` is one
 media type, sent in either form.
 
@@ -724,7 +722,7 @@ refused before any challenge (see [what waits on the client](#what-waits-on-the-
 
 In the 3.0 kind a request body on GET, HEAD, DELETE, OPTIONS or TRACE has no meaning
 (OA30-013): it is never sent, a supplied `body` refuses, and the proposed input schema has
-no `body`. In the 3.1 kind such a body is sent when declared. A 3.0 operation without
+no `body`. In the 3.1 kind these methods can send a declared body except on TRACE (OA31-109). A 3.0 operation without
 `responses` lacks a required field (OA30-009), so its target is unusable
 (`operation-responses-absent`).
 
@@ -745,9 +743,8 @@ declares `format: byte` cannot be sent (OA30-019, rulings R3-10 and R3-12), wher
 So the items of an array value under a `string` with `format: byte` whose `items` declare
 no coding are octets, as under `format: binary`. `jsonSchemaDialect` and `$schema` carry no
 meaning either, and the members beside a Reference Object's `$ref` are ignored (OA30-017),
-so no property schema behind a Reference Object makes the body unusable: such a member is
-refused for now only when it is sent in the media branch, and other members are sent
-beside it. A multipart member whose media type its value decides is a
+so a static reference supplies its target’s wire facts. If the reference cannot be resolved,
+a member that needs those facts refuses when supplied. Other members can still be sent. A multipart member whose media type its value decides is a
 part as in 3.1.
 
 ### Fields the kinds set
@@ -1337,8 +1334,8 @@ first concrete declared key that can be sent, a JSON type before a form-urlencod
 multipart, text or any other type, passing over a form no body is offered under; and then
 a range, `*/*` or `application/*` as `application/json` and `text/*` as `text/plain`. A
 form-urlencoded body is offered unless this implementation sends nothing under it, whatever
-its members, such as one whose schema is reached through `$ref`, or in 3.1 one with a
-property or `items` schema reached through a reference. A `multipart/form-data`
+its members, for example when the Media Type schema reference cannot be resolved, or
+in 3.1 when a referenced property has an unsupported dialect or conflicting types. A `multipart/form-data`
 body is offered only when every member its schema declares can be sent as a part: one in
 a part it cannot carry (one not typed `array` whose schema declares `contentEncoding` in
 3.1, or an array-typed one whose `items` declares it, in either branch, or likewise

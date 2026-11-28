@@ -737,10 +737,8 @@ async fn every_pulled_parcels_binding_runs_with_natural_input() {
 #[tokio::test]
 async fn a_form_body_nothing_can_be_sent_under_is_omitted_when_required_and_left_out_when_optional()
 {
-    // A form schema behind `$ref` is a form representation this implementation sends no
-    // body under, whatever the value, in either kind.
+    // A root reference cycle supplies no form schema in either kind.
     let form = |schema: Value| json!({"application/x-www-form-urlencoded": {"schema": schema}});
-    let object = json!({"type": "object", "properties": {"name": {"type": "string"}}});
     for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
         let schema = json!({"$ref": "#/components/schemas/Form"});
         let description = json!({
@@ -756,7 +754,7 @@ async fn a_form_body_nothing_can_be_sent_under_is_omitted_when_required_and_left
                     "requestBody": {"content": form(schema.clone())},
                     "responses": {"204": {"description": "empty"}}}}
             },
-            "components": {"schemas": {"Form": object}}
+            "components": {"schemas": {"Form": schema}}
         })
         .to_string();
         let pulled = pulled(kind, &description).await;
@@ -795,7 +793,7 @@ async fn a_form_body_nothing_can_be_sent_under_is_omitted_when_required_and_left
 #[tokio::test]
 async fn a_pull_passes_over_a_form_nothing_can_be_sent_under_for_another_key() {
     // Neither declared key is chosen without `media`, so a pull writes the first concrete
-    // key a body can be sent under: the form, whose schema is behind `$ref`, carries no
+    // key a body can be sent under: the form, whose root reference cycles, carries no
     // body here, so the text key is written, and the binding it proposes is called.
     for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
         let schema = json!({"$ref": "#/components/schemas/Form"});
@@ -809,7 +807,7 @@ async fn a_pull_passes_over_a_form_nothing_can_be_sent_under_for_another_key() {
                     "text/plain": {}
                 }},
                 "responses": {"204": {"description": "empty"}}}}},
-            "components": {"schemas": {"Form": {"type": "object"}}}
+            "components": {"schemas": {"Form": schema}}
         })
         .to_string();
         let pulled = pulled(kind, &description).await;
@@ -1578,4 +1576,75 @@ async fn adapted_responses_and_native_inputs_are_the_authors() {
         native["proposal"]["data"],
         json!({"path": "/repos/{owner}/{repo}/issues/{issue_number}/lock", "method": "put"})
     );
+}
+
+#[tokio::test]
+async fn referenced_form_schemas_and_members_serialize_like_inline_declarations() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        for media in ["application/x-www-form-urlencoded", "multipart/form-data"] {
+            let item = if kind == KIND_30 {
+                // OA30-010 ignores the sibling, including a contradictory type.
+                json!({"$ref":"#/components/schemas/Item~1name~0", "type":"integer"})
+            } else {
+                // OA31-079 reads the referenced type together with its nullable sibling.
+                json!({"$ref":"#/components/schemas/Item~1name~0", "type":["null", "string"]})
+            };
+            let doc = json!({
+                "openapi":version, "info":{"title":"Forms","version":"1"},
+                "servers":[{"url":"https://form.example.test"}],
+                "paths":{"/send":{"post":{"operationId":"send",
+                    "requestBody":{"required":true,"content":{media:{
+                        "schema":{"$ref":"#/components/schemas/Form"},
+                        "encoding":{"file":{"contentType":"application/octet-stream"}}
+                    }}}, "responses":{"204":{"description":"empty"}}
+                }}, "/json":{"post":{"operationId":"sendJson",
+                    "requestBody":{"required":true,"content":{"application/json":{
+                        "schema":{"$ref":"#/components/schemas/Envelope"}
+                    }}}, "responses":{"204":{"description":"empty"}}
+                }}},
+                "components":{"schemas":{
+                    "Form":{"$ref":"#/components/schemas/Envelope"},
+                    "Envelope":{"type":"object","properties":{
+                        "names":{"$ref":"#/components/schemas/Names"},
+                        "file":{"type":"string"}
+                    }},
+                    "Names":{"type":"array","items":item}, "Item/name~":{"type":"string"}
+                }}
+            });
+            let pulled = pulled(kind, &doc.to_string()).await;
+            let offer = Offer::new(&pulled);
+            assert_eq!(
+                offer.data("send")["input"],
+                json!({"body":"body"}),
+                "{kind} {media}"
+            );
+            // The form's wire encoding affects this input alone, even when the body schema is shared.
+            let body = &offer.operation("send")["input"]["properties"]["body"];
+            assert_eq!(body["properties"]["file"]["contentEncoding"], "base64");
+            assert_eq!(
+                offer.schema("Envelope")["properties"]["file"],
+                json!({"type":"string"})
+            );
+            let (wire, _) = run(
+                &pulled.document,
+                "send",
+                r#"{"body":{"names":["a b","c"],"file":"QQ=="}}"#,
+                None,
+                reply(204, None, ""),
+            )
+            .await;
+            if media == "application/x-www-form-urlencoded" {
+                assert_eq!(wire.text(), Some("file=A&names=a+b&names=c"));
+            } else {
+                let boundary = wire
+                    .header("content-type")
+                    .unwrap()
+                    .strip_prefix("multipart/form-data; boundary=")
+                    .unwrap();
+                assert_eq!(wire.text(), Some(format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"blob\"\r\nContent-Type: application/octet-stream\r\n\r\nA\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"names\"\r\nContent-Type: text/plain\r\n\r\na b\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"names\"\r\nContent-Type: text/plain\r\n\r\nc\r\n--{boundary}--\r\n"
+                ).as_str()));
+            }
+        }
+    }
 }

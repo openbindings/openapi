@@ -54,14 +54,11 @@
 //! unusable, and so, under the 3.1 kind, does a property schema of another dialect than
 //! OAS's own or JSON Schema 2020-12 (OA31-079): one, or its `items`, that is an embedded
 //! resource of another, or any of a Media Type schema of another, which the declared key's
-//! [`Form`] reports as unreadable, for that rule. Not implemented here, and refused before
-//! sending: a Media Type schema reached through a reference ([`referenced`]); under the 3.1
-//! kind every body under a Media Type schema with a property or `items` schema reached
-//! through one, which may be a schema OA31-079 makes the body unusable by, so the declared
-//! key's [`Form`] reports it as unreadable; under the 3.0 kind, whose Reference Objects
-//! make no body unusable (OA30-017), a member sent under such a schema; a Media Type schema
-//! of another dialect that declares no property; and an Encoding header of
-//! `multipart/form-data` reached through `$ref`, which may be required.
+//! [`Form`] reports as unreadable, for that rule. [`crate::form_schema`] resolves static
+//! references in the Media Type schema, its named properties and their items. Unreadable
+//! references and 3.1 dynamic references retain their pre-send refusal. A 3.0 member's
+//! unresolved reference affects that member alone (OA30-017). An Encoding header of
+//! `multipart/form-data` reached through `$ref` is also refused since it may be required.
 //!
 //! Under the 3.0 kind the same rules apply with OAS 3.0.4's differences (OA30-014 to
 //! OA30-020): in `multipart/form-data` an Encoding Object's `style`, `explode` and
@@ -884,8 +881,8 @@ fn text_sendable(piece: &Piece) -> bool {
 
 /// The members of a form body that send a field or part ([`sends`]), in ascending order of
 /// their names' UTF-16 code units, each with how it is written, or `None` when the body
-/// cannot be sent here: a Media Type schema this implementation does not read, or reaches
-/// through `$ref`, an Encoding Object that makes the body unusable, or a member [`member`]
+/// cannot be sent here: an unreadable Media Type schema, including an unresolved reference,
+/// an Encoding Object that makes the body unusable, or a member [`member`]
 /// cannot plan. More such members than the client's `form_fields`, which counts each field
 /// it takes, cannot be sent; a member that sends nothing is no field and is not planned.
 fn plan<'a>(
@@ -929,7 +926,7 @@ fn plan<'a>(
 
 /// The rules a form body is written under, its schema and the schema's `properties`, or
 /// `None` when no body can be sent under it: a Media Type schema this implementation does
-/// not read, or reaches through a reference ([`referenced`]), or an Encoding Object that
+/// not read, including an unresolved reference ([`referenced`]), or an Encoding Object that
 /// makes the body unusable.
 fn readable(form: Form<'_>, multipart: bool) -> Option<(Rules, Option<&Value>, Option<Value>)> {
     let rules = Rules {
@@ -1060,16 +1057,14 @@ fn indexed(schema: &Value, openapi30: bool, entry: bool) -> bool {
         })
 }
 
-/// Whether a form's schema is reached through a reference, which this implementation does not
-/// read: `$ref`, and under the 3.1 kind `$dynamicRef`, which the client follows too.
+/// Whether this schema has a reference. Planning only sees one when it could not be resolved.
 pub(crate) fn referenced(schema: &Value, openapi30: bool) -> bool {
     schema.get("$ref").is_some() || (!openapi30 && schema.get("$dynamicRef").is_some())
 }
 
 /// How one member is written, from its property schema and Encoding Object, `array` when
 /// its value is an array, or `None` when it cannot be sent here with such a value: a
-/// property or `items` schema reached through a reference ([`referenced`]), which this
-/// implementation does not read, in multipart in either branch (under the 3.1 kind no body
+/// property or `items` schema retaining an unresolved reference ([`referenced`]), in multipart in either branch (under the 3.1 kind no body
 /// with one is planned at all: see [`Form`]); a `contentType` that is a
 /// list, a range or a form, except beside a content coding in form-urlencoded content, which
 /// sends the member's own text whatever its `contentType` (ruling R3-13);
@@ -1112,7 +1107,7 @@ fn member(
     let unread = |schema: Option<&Value>| schema.is_some_and(|s| referenced(s, openapi30));
     if rules.styled(encoding.as_ref()) {
         // A style-branch part's schema is read for its coding alone, so one reached through a
-        // reference, which this implementation does not read, cannot be sent in multipart.
+        // reference that remains unresolved cannot be sent in multipart.
         if coded_part || (multipart && (unread(property) || unread(array_items.as_ref()))) {
             return None;
         }
@@ -1202,7 +1197,7 @@ fn member(
 /// an array member with `prefixItems`, whose items it does not type alike, an `items` that
 /// is not a schema or that it cannot read ([`composed`], [`indexed`]), under the 3.0 kind a schema whose
 /// `format` is not a string, which its coding fact reads for every part, and a schema it
-/// reaches through a reference, which this implementation does not read.
+/// cannot read because a reference remains unresolved.
 fn client_schema(selected: Option<&Value>, array: bool, openapi30: bool) -> Option<Option<Value>> {
     let Some(selected) = selected else {
         return Some(None);

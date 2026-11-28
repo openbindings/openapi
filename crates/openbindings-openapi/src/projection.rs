@@ -834,7 +834,7 @@ impl<'a> Projector<'a> {
                 .and_then(|r| r.schema_at(&identity.1).ok())
             {
                 Some(handle) if handle.keywords_supported() => {
-                    self.emit(&handle.authored(), identity.0, side, &mut emit, 0)?
+                    self.emit(&handle.authored(), identity.0, side, &mut emit, 0, true)?
                 }
                 _ => {
                     emit.lossy = true;
@@ -861,8 +861,54 @@ impl<'a> Projector<'a> {
             emit.lossy = true;
             return Ok(J::any());
         };
-        let schema = self.emit(&handle.authored(), self.resource(&handle), side, emit, 0)?;
+        let schema = self.emit(
+            &handle.authored(),
+            self.resource(&handle),
+            side,
+            emit,
+            0,
+            true,
+        )?;
         self.drain()?;
+        Ok(schema)
+    }
+
+    /// A form's binary projections belong to this request media. Expand a referenced
+    /// body root locally when such a rewrite is needed, retaining 3.1 sibling constraints
+    /// as a conjunction and keeping shared components available to other media.
+    fn form_root(
+        &mut self,
+        value: &Value,
+        roots: Option<&[Value]>,
+        members: &[(String, crate::form::Projected)],
+        emit: &mut Emit,
+    ) -> Result<J, Error> {
+        let binary = members
+            .iter()
+            .any(|(_, p)| *p != crate::form::Projected::AsDeclared);
+        if let Some(roots) = roots.filter(|_| binary && value.get("$ref").is_some()) {
+            let mut schemas = Vec::new();
+            for root in roots {
+                let Some(handle) = self.handle(root) else {
+                    emit.lossy = true;
+                    continue;
+                };
+                let mut schema =
+                    self.emit(root, self.resource(&handle), Side::Request, emit, 0, false)?;
+                self.as_base64(&mut schema, members)?;
+                if schema != J::any() {
+                    schemas.push(schema);
+                }
+            }
+            self.drain()?;
+            return Ok(match schemas.len() {
+                0 => J::any(),
+                1 => schemas.pop().unwrap(),
+                _ => J::obj(vec![("allOf", J::Arr(schemas))]),
+            });
+        }
+        let mut schema = self.root(value, Side::Request, emit)?;
+        self.as_base64(&mut schema, members)?;
         Ok(schema)
     }
 
@@ -874,6 +920,7 @@ impl<'a> Projector<'a> {
         side: Side,
         emit: &mut Emit,
         depth: usize,
+        write_reference: bool,
     ) -> Result<J, Error> {
         check(self.control)?;
         if depth > self.limits.depth {
@@ -891,7 +938,7 @@ impl<'a> Projector<'a> {
         let reference = value.get("$ref").is_some() || value.get("$dynamicRef").is_some();
         // One reference is written; a schema with both keywords loses the dynamic one.
         emit.lossy |= value.get("$ref").is_some() && value.get("$dynamicRef").is_some();
-        let written = if reference {
+        let written = if reference && write_reference {
             let target = match self.handle_at(resource, value) {
                 Some(handle) => self.target(&handle)?,
                 None => None,
@@ -973,7 +1020,7 @@ impl<'a> Projector<'a> {
                 },
                 _ if SCHEMA_KEYWORDS.contains(&name) => {
                     if matches!(member.kind(), ValueKind::Object | ValueKind::Boolean) {
-                        let written = self.emit(&member, resource, side, emit, depth + 1)?;
+                        let written = self.emit(&member, resource, side, emit, depth + 1, true)?;
                         members.push((name.into(), written));
                     } else {
                         emit.lossy = true;
@@ -991,7 +1038,7 @@ impl<'a> Projector<'a> {
                         }
                         self.charge(property.len())?;
                         if matches!(sub.kind(), ValueKind::Object | ValueKind::Boolean) {
-                            let sub = self.emit(&sub, resource, side, emit, depth + 1)?;
+                            let sub = self.emit(&sub, resource, side, emit, depth + 1, true)?;
                             written.push((property.to_owned(), sub));
                         } else {
                             emit.lossy = true;
@@ -1011,7 +1058,7 @@ impl<'a> Projector<'a> {
                     }
                     let mut written = Vec::with_capacity(items.len());
                     for item in items {
-                        written.push(self.emit(&item, resource, side, emit, depth + 1)?);
+                        written.push(self.emit(&item, resource, side, emit, depth + 1, true)?);
                     }
                     members.push((name.into(), J::Arr(written)));
                 }
@@ -1175,11 +1222,12 @@ impl<'a> Projector<'a> {
                 (Row::Json, Some(schema), _) => {
                     Some(self.root(&schema.value, Side::Request, &mut input_emit)?)
                 }
-                (Row::Form | Row::Multipart, Some(schema), Some(members)) => {
-                    let mut root = self.root(&schema.value, Side::Request, &mut input_emit)?;
-                    self.as_base64(&mut root, &members)?;
-                    Some(root)
-                }
+                (Row::Form | Row::Multipart, Some(schema), Some(members)) => Some(self.form_root(
+                    &schema.value,
+                    requested.roots(index),
+                    &members,
+                    &mut input_emit,
+                )?),
                 (Row::Json, None, _) => Some(J::any()),
                 (Row::Form | Row::Multipart, None, _) => {
                     Some(J::obj(vec![("type", J::str("object"))]))

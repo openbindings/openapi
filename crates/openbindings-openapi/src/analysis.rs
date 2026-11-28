@@ -454,6 +454,7 @@ pub(crate) fn prepare(
                 Stop {
                     control,
                     cancellation,
+                    limits: &options.limits,
                 },
             ) {
                 Ok(profile) => Ok(profile),
@@ -636,6 +637,7 @@ fn detached(data: &JsonValue) -> Result<JsonValue, Error> {
 /// adapter's own steps, and the client token that follows it into the client's stages.
 #[derive(Clone, Copy)]
 struct Stop<'a> {
+    limits: &'a dynamic_openapi_client::Limits,
     control: &'a dyn WorkControl,
     cancellation: &'a Cancellation,
 }
@@ -980,7 +982,17 @@ fn profile(
     }
     let body = request_body
         .map(|body| {
-            crate::media::RequestMedia::declared(body, kind == Kind::OpenApi30, stop.control)
+            crate::media::RequestMedia::declared(
+                body,
+                &crate::form_schema::Reader {
+                    document,
+                    limits: stop.limits,
+                    control: stop.control,
+                    cancellation: stop.cancellation,
+                    openapi30: kind == Kind::OpenApi30,
+                },
+                budget,
+            )
         })
         .transpose()
         .map_err(NoProfile::Stopped)?

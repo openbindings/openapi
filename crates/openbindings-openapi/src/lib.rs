@@ -14,6 +14,7 @@ mod content;
 mod context;
 mod description;
 mod form;
+mod form_schema;
 mod invocation;
 mod media;
 mod naming;
