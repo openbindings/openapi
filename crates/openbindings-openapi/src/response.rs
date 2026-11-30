@@ -1,29 +1,25 @@
 //! Reading a received response. The received response decides: the description's
 //! response declarations never change how a response is read.
 //!
-//! A final 2xx succeeds only with complete evidence: dispatched with no execution error
+//! A final response counts only with complete evidence: dispatched with no execution error
 //! and no cancellation, a complete body, and header delivery `Complete` with nothing
-//! omitted. A 204, a response to HEAD and any other 2xx whose content is zero octets emit
-//! no value; content on a 205 fails. Otherwise the `Content-Type` decides the one value:
+//! omitted; anything less is an exchange failure. Its content then becomes at most one
+//! value: a 204, a 304, a response to HEAD and any other response whose content is zero
+//! octets emit none; content on a 205 cannot become a value. Otherwise the `Content-Type` decides:
 //! JSON media become the JSON value, text a string, and anything else, including no
 //! `Content-Type`, a Base64 string of the octets. Nothing from a header reaches the value.
 use dynamic_openapi_client::{
     Header, Limits, Outcome,
     transport::{BodyState, DispatchEvidence, HeaderDelivery, Provenance},
 };
-use openbindings::{JsonKind, JsonLimits, JsonMember, JsonRef, JsonValue};
+use openbindings::{InputErrorKind, JsonKind, JsonLimits, JsonMember, JsonRef, JsonValue};
 use openbindings_invocation::InvocationError;
-use std::{borrow::Cow, collections::HashSet};
+use std::{borrow::Cow, collections::BTreeSet};
 
 const BYTE_ORDER_MARK: &[u8] = b"\xEF\xBB\xBF";
 
-/// The value a received response emits, `Ok(None)` for success without a value.
-/// `head` says whether the request was a HEAD request.
-pub(crate) fn read(
-    outcome: &Outcome,
-    head: bool,
-    limits: &Limits,
-) -> Result<Option<JsonValue>, InvocationError> {
+/// The status of a complete final response, or how the exchange failed.
+pub(crate) fn complete(outcome: &Outcome) -> Result<u16, InvocationError> {
     let failed = InvocationError::execution_failed;
     if outcome.cancelled() {
         return Err(InvocationError::cancelled());
@@ -39,16 +35,40 @@ pub(crate) fn read(
     {
         return Err(failed());
     }
-    // A protocol outcome reaches the operation only through the binding's adaptation,
-    // and none is supported yet: a final non-2xx completes unsuccessfully with no data.
-    if !(200..300).contains(&status) {
-        return Err(failed());
+    Ok(status)
+}
+
+/// Why content does not become a value.
+enum Unread {
+    /// The kinds cannot read it: the response cannot become a value.
+    Unreadable,
+    /// It exceeds a bound this implementation keeps, a host policy: an exchange failure.
+    Bound,
+}
+impl Unread {
+    fn error(self) -> InvocationError {
+        match self {
+            Self::Unreadable => crate::invocation::unreadable(),
+            Self::Bound => InvocationError::execution_failed(),
+        }
     }
+}
+
+/// The value a complete final response of `status` carries, `Ok(None)` for none. `head`
+/// says whether the request was a HEAD request.
+pub(crate) fn content(
+    outcome: &Outcome,
+    status: u16,
+    head: bool,
+    limits: &Limits,
+) -> Result<Option<JsonValue>, InvocationError> {
+    let failed = InvocationError::execution_failed;
     let headers = outcome.headers().ok_or_else(failed)?;
     let content = outcome.raw().ok_or_else(failed)?;
-    // HTTP framing ends a 204 and a response to HEAD at the header section, so they carry
-    // no content; delivered bytes there are evidence HTTP cannot produce.
-    if status == 204 || head {
+    // HTTP framing ends a 204, a 304 and a response to HEAD at the header section, so they
+    // carry no content whatever their `Content-Type` or `Content-Encoding` (OA31-119);
+    // delivered bytes there are evidence HTTP cannot produce.
+    if status == 204 || status == 304 || head {
         return if content.is_empty() {
             Ok(None)
         } else {
@@ -61,16 +81,144 @@ pub(crate) fn read(
         Some(Provenance::Decoded | Provenance::HostDelivered)
     ) && coded(headers)
     {
-        return Err(failed());
+        return Err(Unread::Unreadable.error());
     }
     if content.is_empty() {
         return Ok(None);
     }
     // A server must not generate content on a 205, and HTTP framing does not prevent it.
     if status == 205 {
-        return Err(failed());
+        return Err(Unread::Unreadable.error());
     }
-    value(headers, content, limits).map(Some).ok_or_else(failed)
+    value(headers, content, limits)
+        .map(Some)
+        .map_err(Unread::error)
+}
+
+/// An output member map, owned: the member holding the value content becomes, or `None`
+/// for its members, and each header field's lowercase name with the member holding it.
+pub(crate) struct Output {
+    pub body: Option<Option<String>>,
+    pub header: Vec<(String, String)>,
+    /// The members the header fields are held in, which a spread member may not share.
+    held: BTreeSet<String>,
+}
+impl Output {
+    pub fn of(map: &crate::binding::OutputMap<'_>) -> Self {
+        use crate::binding::Slot;
+        Self {
+            body: map.body.map(|slot| match slot {
+                Slot::Member(name) => Some(name.to_owned()),
+                _ => None,
+            }),
+            header: map
+                .header
+                .iter()
+                .map(|(field, member)| (field.clone(), (*member).to_owned()))
+                .collect(),
+            held: map
+                .header
+                .iter()
+                .map(|(_, member)| (*member).to_owned())
+                .collect(),
+        }
+    }
+    /// The output value a complete final 2xx becomes under this map: an object whose body
+    /// member holds `value`, omitted without content, or, for `"*"`, the members of an
+    /// object value; and whose header members hold the response view's field values,
+    /// each omitted when the field is absent. A value that is not an object under `"*"`,
+    /// or a spread member sharing a header member's name, cannot become a value. The
+    /// status is never available, and nothing is evaluated.
+    pub fn shape(
+        &self,
+        headers: &[Header],
+        value: Option<JsonValue>,
+    ) -> Result<JsonValue, InvocationError> {
+        let unreadable = crate::invocation::unreadable;
+        let mut members: Vec<(String, String)> = Vec::new();
+        match (&self.body, &value) {
+            (Some(Some(name)), Some(value)) => {
+                members.push((json_string(name)?, value.text().to_owned()));
+            }
+            (Some(None), Some(value)) => {
+                let spread = value.view().members().ok_or_else(unreadable)?;
+                for member in spread {
+                    let name = member.name.as_str().ok_or_else(unreadable)?;
+                    #[cfg(test)]
+                    COMPARED.with(|c| c.set(c.get() + 1));
+                    if self.held.contains(name) {
+                        return Err(unreadable());
+                    }
+                    members.push((
+                        member.name.text().to_owned(),
+                        member.value.text().to_owned(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+        let view = view(headers);
+        for (field, member) in &self.header {
+            if let Some(value) = view.get(field) {
+                members.push((json_string(member)?, json_string(value)?));
+            }
+        }
+        let mut text = String::from("{");
+        for (i, (name, value)) in members.iter().enumerate() {
+            if i > 0 {
+                text.push(',');
+            }
+            text.push_str(name);
+            text.push(':');
+            text.push_str(value);
+        }
+        text.push('}');
+        JsonValue::parse(text).map_err(|_| InvocationError::execution_failed())
+    }
+}
+fn json_string(text: &str) -> Result<String, InvocationError> {
+    serde_json_compat::to_string(text).map_err(|_| InvocationError::execution_failed())
+}
+
+/// The response view's header fields: the final response's fields keyed by lowercase name,
+/// repeated field lines joined with `, ` in the order received, each octet of a value the
+/// character of the same number. `set-cookie`, the connection and framing fields,
+/// `content-length`, `content-encoding` and every field `Connection` nominates are absent,
+/// since hosts differ in exposing them.
+pub(crate) fn view(headers: &[Header]) -> std::collections::BTreeMap<String, String> {
+    const ABSENT: [&str; 9] = [
+        "set-cookie",
+        "connection",
+        "keep-alive",
+        "transfer-encoding",
+        "te",
+        "trailer",
+        "upgrade",
+        "content-length",
+        "content-encoding",
+    ];
+    let nominated: BTreeSet<String> = headers
+        .iter()
+        .filter(|h| h.name().eq_ignore_ascii_case("connection"))
+        .flat_map(|h| h.value().split(|&b| b == b','))
+        .map(|token| String::from_utf8_lossy(ows_trim(token)).to_ascii_lowercase())
+        .filter(|token| !token.is_empty())
+        .collect();
+    let mut view = std::collections::BTreeMap::<String, String>::new();
+    for header in headers {
+        let name = header.name().to_ascii_lowercase();
+        if ABSENT.contains(&name.as_str()) || nominated.contains(&name) {
+            continue;
+        }
+        let value: String = header.value().iter().map(|&b| char::from(b)).collect();
+        view.entry(name)
+            .and_modify(|joined| {
+                joined.push_str(", ");
+                joined.push_str(&value);
+            })
+            .or_insert(value);
+    }
+    view
 }
 
 /// Whether `Content-Encoding` lists a coding other than `identity`. Its field lines form
@@ -84,9 +232,8 @@ fn coded(headers: &[Header]) -> bool {
         .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case(b"identity"))
 }
 
-/// The value of non-empty content, chosen by its one `Content-Type`; `None` when the
-/// response cannot become a value.
-fn value(headers: &[Header], content: &[u8], limits: &Limits) -> Option<JsonValue> {
+/// The value of non-empty content, chosen by its one `Content-Type`.
+fn value(headers: &[Header], content: &[u8], limits: &Limits) -> Result<JsonValue, Unread> {
     let mut fields = headers
         .iter()
         .filter(|h| h.name().eq_ignore_ascii_case("content-type"));
@@ -95,13 +242,14 @@ fn value(headers: &[Header], content: &[u8], limits: &Limits) -> Option<JsonValu
         return base64(content);
     };
     if fields.next().is_some() {
-        return None;
+        return Err(Unread::Unreadable);
     }
-    let media = MediaType::parse(field.value())?;
+    let media = MediaType::parse(field.value()).ok_or(Unread::Unreadable)?;
     if media.is_json() {
         json(content, limits)
     } else if media.is_text() {
-        JsonValue::string(text(&media, content)?).ok()
+        JsonValue::string(text(&media, content).ok_or(Unread::Unreadable)?)
+            .map_err(|_| Unread::Bound)
     } else {
         base64(content)
     }
@@ -196,26 +344,62 @@ fn text<'a>(media: &MediaType<'_>, content: &'a [u8]) -> Option<&'a str> {
 /// The JSON value of content in JSON media, parsed once from the delivered bytes with
 /// exact numbers. A leading byte order mark is ignored. Duplicate member names take the
 /// last occurrence's value, at every depth; only a value that has duplicates is rebuilt.
-/// Invalid JSON, including an escape denoting an unpaired surrogate, is `None`.
-fn json(content: &[u8], limits: &Limits) -> Option<JsonValue> {
+/// Invalid JSON, including an escape denoting an unpaired surrogate, is unreadable; JSON
+/// beyond the client's byte, depth or value bounds exceeds a bound.
+fn json(content: &[u8], limits: &Limits) -> Result<JsonValue, Unread> {
     let content = content.strip_prefix(BYTE_ORDER_MARK).unwrap_or(content);
+    let values = limits.nodes;
     let sdk = JsonLimits::default();
-    // The client's response bounds, within the SDK's own: a member name and its value
-    // count as up to two parsed nodes where the client counts one value.
+    // The client's response bounds, within the SDK's own. The SDK also counts each member
+    // name as a parsed node, so the parse allows two nodes per value; the client's count
+    // of values is enforced on its own below.
     let limits = JsonLimits {
         max_bytes: limits.body_bytes.min(sdk.max_bytes),
         max_depth: limits.depth.min(sdk.max_depth),
         max_nodes: limits.nodes.saturating_mul(2).min(sdk.max_nodes),
     };
-    let value = JsonValue::parse_with_limits(content, limits).ok()?;
+    let value = JsonValue::parse_with_limits(content, limits).map_err(|e| match e.kind() {
+        InputErrorKind::Limit => Unread::Bound,
+        _ => Unread::Unreadable,
+    })?;
     if unpaired_surrogate_escape(content) {
-        return None;
+        return Err(Unread::Unreadable);
+    }
+    if !within_values(value.view(), values) {
+        return Err(Unread::Bound);
     }
     if value.has_duplicate_names() {
-        last_occurrences(&value, limits)
+        last_occurrences(&value, limits).ok_or(Unread::Bound)
     } else {
-        Some(value)
+        Ok(value)
     }
+}
+
+/// Whether `value` holds at most `maximum` JSON values, counting every element and member
+/// value at every depth but no member name. Containers are visited with one iterator per
+/// open level, so the work is bounded by the parse and the memory by its depth.
+fn within_values(value: JsonRef<'_>, maximum: usize) -> bool {
+    fn children<'a>(value: JsonRef<'a>) -> Option<Box<dyn Iterator<Item = JsonRef<'a>> + 'a>> {
+        match value.kind() {
+            JsonKind::Array => Some(Box::new(value.elements()?)),
+            JsonKind::Object => Some(Box::new(value.members()?.map(|m| m.value))),
+            _ => None,
+        }
+    }
+    let mut count = 1usize;
+    let mut open: Vec<_> = children(value).into_iter().collect();
+    while let Some(level) = open.last_mut() {
+        let Some(child) = level.next() else {
+            open.pop();
+            continue;
+        };
+        count += 1;
+        if count > maximum {
+            return false;
+        }
+        open.extend(children(child));
+    }
+    count <= maximum
 }
 
 /// Whether valid JSON text holds a `\u` escape denoting an unpaired UTF-16 surrogate: a
@@ -292,7 +476,7 @@ fn last_occurrences(value: &JsonValue, limits: JsonLimits) -> Option<JsonValue> 
             out.push(b'{');
             steps.push(Step::Text(b"}"));
             let members: Vec<JsonMember<'_>> = value.members()?.collect();
-            let mut seen = HashSet::with_capacity(members.len());
+            let mut seen = BTreeSet::new();
             // From the last member back: each name's first sighting is its last occurrence.
             let mut kept = Vec::with_capacity(members.len());
             for member in members.iter().rev() {
@@ -314,18 +498,24 @@ fn last_occurrences(value: &JsonValue, limits: JsonLimits) -> Option<JsonValue> 
     JsonValue::parse_owned_with_limits(out, limits).ok()
 }
 
-/// The octets as a JSON string of their padded Base64 encoding (RFC 4648 section 4).
-fn base64(content: &[u8]) -> Option<JsonValue> {
+/// The octets as a JSON string of their padded Base64 encoding (RFC 4648 section 4),
+/// within the SDK's default JSON byte limit.
+fn base64(content: &[u8]) -> Result<JsonValue, Unread> {
     let limits = JsonLimits::default();
-    let length = content.len().div_ceil(3).checked_mul(4)?.checked_add(2)?;
+    let length = content
+        .len()
+        .div_ceil(3)
+        .checked_mul(4)
+        .and_then(|n| n.checked_add(2))
+        .ok_or(Unread::Bound)?;
     if length > limits.max_bytes {
-        return None;
+        return Err(Unread::Bound);
     }
     let mut out = Vec::with_capacity(length);
     out.push(b'"');
     base64_into(content, &mut out);
     out.push(b'"');
-    JsonValue::parse_owned_with_limits(out, limits).ok()
+    JsonValue::parse_owned_with_limits(out, limits).map_err(|_| Unread::Bound)
 }
 fn base64_into(content: &[u8], out: &mut Vec<u8>) {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -400,8 +590,50 @@ fn quoted<'a>(value: &'a [u8], at: &mut usize) -> Option<Cow<'a, [u8]>> {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Lookups a spread makes among the header members' names.
+    static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spread_checks_each_member_against_the_header_members_once() {
+        const N: usize = 3000;
+        let map = format!(
+            r#"{{"body":"*","header":{{{}}}}}"#,
+            (0..N)
+                .map(|i| format!(r#""x-{i}":"h{i}""#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let map = JsonValue::parse(map).unwrap();
+        let data = JsonValue::parse(format!(
+            r#"{{"path":"/a","method":"get","output":{}}}"#,
+            map.text()
+        ))
+        .unwrap();
+        let binding = crate::binding::BindingData::read(data.view()).ok().unwrap();
+        let output = Output::of(binding.output.as_ref().unwrap());
+        let value = JsonValue::parse(format!(
+            "{{{}}}",
+            (0..N)
+                .map(|i| format!(r#""m{i}":{i}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        ))
+        .unwrap();
+        COMPARED.with(|c| c.set(0));
+        let shaped = output.shape(&[], Some(value)).unwrap();
+        assert_eq!(shaped.view().members().unwrap().count(), N);
+        let compared = COMPARED.with(std::cell::Cell::get);
+        assert!(compared <= N, "{compared} lookups for {N} members");
+        // A spread member sharing a header member's name still cannot become a value.
+        let clash = JsonValue::parse(r#"{"h7":1}"#).unwrap();
+        assert!(output.shape(&[], Some(clash)).is_err());
+    }
 
     #[test]
     fn base64_matches_the_rfc_4648_test_vectors() {
@@ -418,7 +650,7 @@ mod tests {
             base64_into(input.as_bytes(), &mut out);
             assert_eq!(out, encoded.as_bytes(), "{input}");
             assert_eq!(
-                base64(input.as_bytes()).unwrap().text(),
+                base64(input.as_bytes()).ok().unwrap().text(),
                 format!("\"{encoded}\"")
             );
         }
@@ -503,10 +735,12 @@ mod tests {
         for (head, body, coding, expected) in [
             (true, "", None, Ok(None)),
             (true, "", Some("gzip"), Ok(None)),
-            (true, "[1]", None, Err(())),
+            // Bytes HTTP framing cannot deliver are an exchange failure.
+            (true, "[1]", None, Err("ERR_EXECUTION_FAILED")),
             (false, "[1]", None, Ok(Some("[1]"))),
             (false, "", None, Ok(None)),
-            (false, "", Some("gzip"), Err(())),
+            // A coding this implementation cannot remove leaves content it cannot read.
+            (false, "", Some("gzip"), Err(crate::CODE_RESPONSE)),
         ] {
             let outcome = request
                 .invoke(
@@ -534,14 +768,41 @@ mod tests {
                     },
                 )
                 .await;
-            let read = read(&outcome, head, &Limits::default());
+            let read = complete(&outcome)
+                .and_then(|status| content(&outcome, status, head, &Limits::default()));
             assert_eq!(
                 read.as_ref()
                     .map(|v| v.as_ref().map(|v| v.text()))
                     .map_err(|e| e.code()),
-                expected.map_err(|()| "ERR_EXECUTION_FAILED"),
+                expected,
                 "head={head} body={body} coding={coding:?}"
             );
+        }
+    }
+
+    #[test]
+    fn json_values_stay_within_the_client_node_limit() {
+        let limits = Limits {
+            nodes: 64,
+            ..Limits::default()
+        };
+        let array = |n: usize| format!("[{}]", vec!["1"; n].join(","));
+        let object = |n: usize| {
+            let members: Vec<_> = (0..n).map(|i| format!(r#""m{i}":{i}"#)).collect();
+            format!("{{{}}}", members.join(","))
+        };
+        // The client counts JSON values; member names are not values.
+        for (text, within) in [
+            (array(63), true),
+            (array(64), false),
+            (object(63), true),
+            (object(64), false),
+            (format!("[{},[1]]", vec!["1"; 61].join(",")), true),
+            (format!("[{},[1]]", vec!["1"; 62].join(",")), false),
+            ("[]".to_owned(), true),
+            ("7".to_owned(), true),
+        ] {
+            assert_eq!(json(text.as_bytes(), &limits).is_ok(), within, "{text}");
         }
     }
 

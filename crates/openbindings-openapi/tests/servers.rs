@@ -1,23 +1,17 @@
 //! Servers: the effective servers are the operation's, else the Path Item's, else the
 //! document's, and none means `/`. Relative URLs resolve against `location`; variables
-//! take a supplied value, else their default; several servers are chosen at
-//! `<kind>.server` by a declared URL.
+//! take a supplied value, else their default; several servers are chosen at context
+//! `server` by a declared URL. The destination, after election, substitution and
+//! resolution, is the canonical origin that keys the request's credentials.
+#[path = "support/sdk.rs"]
+mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
-use openbindings_interface_synthesis::{
-    CoverageStatus, SynthesisRequest, SynthesisSource, Synthesizer,
-};
-use openbindings_openapi::{
-    KIND_30, KIND_31, OpenApi, SECURITY_POINT_30, SECURITY_POINT_31, SERVER_POINT_30,
-    SERVER_POINT_31,
-};
+use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
 use serde_json_compat::{Value, json};
-use wire::{Seen, call, challenge, host, source};
+use wire::{Seen, Source, call, challenge, host, source};
 
-const KINDS: [(&str, &str, &str, &str); 2] = [
-    (KIND_31, "3.1.2", SERVER_POINT_31, SECURITY_POINT_31),
-    (KIND_30, "3.0.4", SERVER_POINT_30, SECURITY_POINT_30),
-];
+const KINDS: [(&str, &str); 2] = [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")];
 const LOCATION: &str = "https://descriptions.example.test/apis/openapi.json";
 
 fn empty() -> Value {
@@ -35,11 +29,12 @@ fn ping(version: &str, servers: Option<Value>) -> Value {
     }
     document
 }
-fn configured(point: &str, value: Value) -> Value {
-    json!({"configuration": {point: value}})
+/// A context whose `server` is `value`.
+fn served(value: Value) -> Value {
+    json!({"server": value})
 }
 async fn targets(
-    src: &openbindings::Source,
+    src: &Source,
     path: &str,
     method: &str,
     context: Option<&Value>,
@@ -56,27 +51,26 @@ async fn targets(
         }
     }
 }
-async fn unsupported(src: &openbindings::Source, reason: &str) {
-    let sources = [SynthesisSource {
-        name: None,
-        source: src,
-    }];
-    let result = Synthesizer::new(OpenApi::default())
-        .synthesize_with_coverage(&SynthesisRequest {
-            sources: &sources,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert!(
-        result
-            .coverage()
-            .entries()
-            .iter()
-            .any(|e| e.source_ref == "/paths/~1ping/get"
-                && e.status == CoverageStatus::ImplementationUnsupported
-                && e.reason_code.as_deref() == Some(&format!("openbindings.openapi.{reason}")))
+/// Assert that the target needs a base URL of the caller's own, asked for alone, and goes
+/// where one sends it.
+async fn needs_base_url(src: &Source, context: Option<&Value>) {
+    let error = targets(src, "/ping", "get", context).await.unwrap_err();
+    let challenge = challenge(&error);
+    assert!(sdk::base_url_offered(&challenge), "{challenge}");
+    assert!(sdk::server_choices(&challenge).is_empty(), "{challenge}");
+    let base = served(json!({"baseUrl": "https://mine.example.test/base/"}));
+    assert_eq!(
+        targets(src, "/ping", "get", Some(&base)).await.unwrap(),
+        "https://mine.example.test/base/ping"
     );
+}
+async fn unsupported(src: &Source, reason: &str) {
+    let result = sdk::pulled(&OpenApi::default(), &src.kind, &src.data).await;
+    assert!(sdk::omissions(&result).contains(&(
+        "/paths/~1ping/get".to_owned(),
+        "implementation-unsupported".to_owned(),
+        format!("openbindings.openapi.{reason}")
+    )));
     assert_eq!(
         targets(src, "/ping", "get", None).await.unwrap_err().code(),
         "ERR_REFUSED"
@@ -85,7 +79,7 @@ async fn unsupported(src: &openbindings::Source, reason: &str) {
 
 #[tokio::test]
 async fn effective_servers_are_the_operations_else_the_path_items_else_the_documents() {
-    for (kind, version, _, _) in KINDS {
+    for (kind, version) in KINDS {
         let document = json!({
             "openapi": version,
             "info": {"title": "Precedence", "version": "1"},
@@ -120,7 +114,7 @@ async fn effective_servers_are_the_operations_else_the_path_items_else_the_docum
 
 #[tokio::test]
 async fn no_servers_mean_one_server_at_the_location_root() {
-    for (kind, version, _, _) in KINDS {
+    for (kind, version) in KINDS {
         for servers in [None, Some(json!([]))] {
             let document = ping(version, servers.clone());
             let src = source(kind, &document, Some(LOCATION));
@@ -129,21 +123,17 @@ async fn no_servers_mean_one_server_at_the_location_root() {
                 "https://descriptions.example.test/ping",
                 "{version} {servers:?}"
             );
-            // Without a `location`, the implied `/` has nothing to resolve against.
-            unsupported(
-                &source(kind, &document, None),
-                "server-profile-unimplemented",
-            )
-            .await;
+            // Without a `location`, the implied `/` has nothing to resolve against, so only a
+            // base URL of the caller's own can stand for it.
+            needs_base_url(&source(kind, &document, None), None).await;
         }
     }
 }
 
 #[tokio::test]
-async fn an_implied_root_resolves_against_the_document_declaring_the_empty_list() {
+async fn an_empty_list_defers_and_the_implied_root_is_the_entry_documents() {
     use dynamic_openapi_client::{graph::ReferenceKind, inspect::Edition};
     use openbindings_openapi::{Options, ResourceInput, ResourceLayout};
-    use openbindings_source_inspection::Inspector;
     const PIECES: &str = "https://pieces.example.test/shared/routes.json";
     let get = |servers: Option<Value>| {
         let mut operation = json!({"responses": empty()});
@@ -152,7 +142,7 @@ async fn an_implied_root_resolves_against_the_document_declaring_the_empty_list(
         }
         operation
     };
-    for (kind, version, _, _) in KINDS {
+    for (kind, version) in KINDS {
         let edition = if version.starts_with("3.0") {
             Edition::OpenApi30
         } else {
@@ -175,7 +165,11 @@ async fn an_implied_root_resolves_against_the_document_declaring_the_empty_list(
                 .unwrap()
                 .layout(layout),
         ];
-        for document_servers in [None, Some(json!([]))] {
+        for document_servers in [
+            None,
+            Some(json!([])),
+            Some(json!([{"url": "https://document.example.test"}])),
+        ] {
             let mut document = json!({
                 "openapi": version,
                 "info": {"title": "Implied servers", "version": "1"},
@@ -193,33 +187,27 @@ async fn an_implied_root_resolves_against_the_document_declaring_the_empty_list(
             }
             for location in [Some(LOCATION), None] {
                 let src = source(kind, &document, location);
-                let inspection = Inspector::new(OpenApi::new(options.clone()).unwrap())
-                    .inspect(&src)
-                    .await
-                    .unwrap();
-                for (path, declared_elsewhere) in [
-                    ("/document", false),
-                    ("/operation", false),
-                    ("/path-item", false),
-                    ("/declared", true),
-                    ("/own", true),
-                    ("/inherits", false),
+                let pulled =
+                    sdk::pulled(&OpenApi::new(options.clone()).unwrap(), kind, &src.data).await;
+                for path in [
+                    "/document",
+                    "/operation",
+                    "/path-item",
+                    "/declared",
+                    "/own",
+                    "/inherits",
                 ] {
-                    // `/` resolves against the location of the document declaring the empty
-                    // list, or the entry document's when none is declared.
-                    let origin = if declared_elsewhere {
-                        Some("https://pieces.example.test")
-                    } else {
-                        location.map(|_| "https://descriptions.example.test")
+                    // An empty list defers to the next level, and only the entry document
+                    // gives the default `/`, against its own location, even when the empty
+                    // list is declared in another document.
+                    let origin = match &document_servers {
+                        Some(servers) if servers[0].is_object() => {
+                            Some("https://document.example.test")
+                        }
+                        _ => location.map(|_| "https://descriptions.example.test"),
                     };
                     let case = format!("{version} {path} {location:?} {document_servers:?}");
-                    let source_ref = format!("/paths/{}/get", path.replace('/', "~1"));
-                    let target = inspection
-                        .targets
-                        .iter()
-                        .find(|t| t.source_ref == source_ref)
-                        .unwrap();
-                    assert_eq!(target.operation.is_some(), origin.is_some(), "{case}");
+                    assert!(sdk::binding_for(&pulled, path, "get").is_some(), "{case}");
                     let seen = Seen::default();
                     let provider = OpenApi::new(options.clone())
                         .unwrap()
@@ -234,8 +222,12 @@ async fn an_implied_root_resolves_against_the_document_declaring_the_empty_list(
                                 "{case}"
                             );
                         }
+                        // With no base, only a base URL of the caller's own can stand
+                        // for the implied `/`.
                         None => {
-                            assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{case}");
+                            let challenge = challenge(&result.unwrap_err());
+                            assert!(sdk::base_url_offered(&challenge), "{case}");
+                            assert!(sdk::server_choices(&challenge).is_empty(), "{case}");
                             assert!(seen.borrow().is_empty(), "{case}");
                         }
                     }
@@ -247,7 +239,7 @@ async fn an_implied_root_resolves_against_the_document_declaring_the_empty_list(
 
 #[tokio::test]
 async fn relative_server_urls_resolve_against_the_location() {
-    for (kind, version, point, _) in KINDS {
+    for (kind, version) in KINDS {
         for (url, target) in [
             ("/v2", "https://descriptions.example.test/v2/ping"),
             ("v2/", "https://descriptions.example.test/apis/v2/ping"),
@@ -270,46 +262,27 @@ async fn relative_server_urls_resolve_against_the_location() {
                 target,
                 "{version} {url}"
             );
-            unsupported(
-                &source(kind, &document, None),
-                "server-profile-unimplemented",
-            )
-            .await;
+            needs_base_url(&source(kind, &document, None), None).await;
         }
         // Beside an absolute server, a relative one without a `location` is offered as no
-        // choice and refused when named.
+        // declared choice, and named it needs a base URL of the caller's own.
         let document = ping(
             version,
             Some(json!([{"url": "/v2"}, {"url": "https://absolute.example.test"}])),
         );
         let src = source(kind, &document, None);
         let error = targets(&src, "/ping", "get", None).await.unwrap_err();
-        let requirement = &challenge(&error)["alternatives"][0]["requirements"][0];
         assert_eq!(
-            requirement["schema"]["enum"],
-            json!(["https://absolute.example.test"])
+            sdk::server_choices(&challenge(&error)),
+            ["https://absolute.example.test"]
         );
+        needs_base_url(&src, Some(&served(json!({"url": "/v2"})))).await;
         assert_eq!(
             targets(
                 &src,
                 "/ping",
                 "get",
-                Some(&configured(point, json!({"url": "/v2"})))
-            )
-            .await
-            .unwrap_err()
-            .code(),
-            "ERR_REFUSED"
-        );
-        assert_eq!(
-            targets(
-                &src,
-                "/ping",
-                "get",
-                Some(&configured(
-                    point,
-                    json!({"url": "https://absolute.example.test"})
-                ))
+                Some(&served(json!({"url": "https://absolute.example.test"})))
             )
             .await
             .unwrap(),
@@ -318,14 +291,9 @@ async fn relative_server_urls_resolve_against_the_location() {
         // With a `location`, both resolve.
         let src = source(kind, &document, Some(LOCATION));
         assert_eq!(
-            targets(
-                &src,
-                "/ping",
-                "get",
-                Some(&configured(point, json!({"url": "/v2"})))
-            )
-            .await
-            .unwrap(),
+            targets(&src, "/ping", "get", Some(&served(json!({"url": "/v2"}))))
+                .await
+                .unwrap(),
             "https://descriptions.example.test/v2/ping"
         );
     }
@@ -333,7 +301,7 @@ async fn relative_server_urls_resolve_against_the_location() {
 
 #[tokio::test]
 async fn variables_take_a_supplied_value_else_their_default() {
-    for (kind, version, point, _) in KINDS {
+    for (kind, version) in KINDS {
         let document = ping(
             version,
             Some(json!([{
@@ -367,7 +335,7 @@ async fn variables_take_a_supplied_value_else_their_default() {
                 "https://eu.example.test/v1/ping",
             ),
         ] {
-            let context = variables.map(|v| configured(point, json!({"variables": v})));
+            let context = variables.map(|v| served(json!({"variables": v})));
             assert_eq!(
                 targets(&src, "/ping", "get", context.as_ref())
                     .await
@@ -377,8 +345,7 @@ async fn variables_take_a_supplied_value_else_their_default() {
             );
         }
         // `url` is optional with one server, and names it exactly when given.
-        let named = configured(
-            point,
+        let named = served(
             json!({"url": "https://{region}.example.test/{version}", "variables": {"region": "us"}}),
         );
         assert_eq!(
@@ -399,7 +366,7 @@ async fn variables_take_a_supplied_value_else_their_default() {
                     &src,
                     "/ping",
                     "get",
-                    Some(&configured(point, json!({"variables": variables})))
+                    Some(&served(json!({"variables": variables})))
                 )
                 .await
                 .unwrap_err()
@@ -412,8 +379,8 @@ async fn variables_take_a_supplied_value_else_their_default() {
 }
 
 #[tokio::test]
-async fn a_templated_destination_is_the_origin_its_credentials_are_granted_for() {
-    for (kind, version, point, security) in KINDS {
+async fn a_templated_destination_is_the_origin_its_credentials_are_keyed_by() {
+    for (kind, version) in KINDS {
         let mut document = ping(
             version,
             Some(json!([{
@@ -425,13 +392,10 @@ async fn a_templated_destination_is_the_origin_its_credentials_are_granted_for()
             json!({"securitySchemes": {"Token": {"type": "http", "scheme": "bearer"}}});
         document["security"] = json!([{"Token": []}]);
         let src = source(kind, &document, None);
-        let context = |region: Option<&str>, grant: &str| {
-            let mut context = json!({
-                "credentials": {"Token": "fixture-token"},
-                "configuration": {security: {"origins": {"Token": [grant]}}}
-            });
+        let context = |region: Option<&str>, origin: &str| {
+            let mut context = json!({"credentials": {origin: {"Token": "fixture-token"}}});
             if let Some(region) = region {
-                context["configuration"][point] = json!({"variables": {"region": region}});
+                context["server"] = json!({"variables": {"region": region}});
             }
             context
         };
@@ -457,47 +421,65 @@ async fn a_templated_destination_is_the_origin_its_credentials_are_granted_for()
             .unwrap(),
             "https://eu.example.test/ping"
         );
-        // A grant for another destination never covers this one.
-        for (region, grant) in [
-            (None, "https://us.example.test"),
-            (Some("us"), "https://eu.example.test"),
+        // A credential for another destination is never read for this one: the
+        // destination's own credentials are asked for, under its canonical origin.
+        for (region, origin, asked) in [
+            (None, "https://us.example.test", "https://eu.example.test"),
+            (
+                Some("us"),
+                "https://eu.example.test",
+                "https://us.example.test",
+            ),
         ] {
+            let error = targets(&src, "/ping", "get", Some(&context(region, origin)))
+                .await
+                .unwrap_err();
+            let challenge = challenge(&error);
             assert_eq!(
-                targets(&src, "/ping", "get", Some(&context(region, grant)))
-                    .await
-                    .unwrap_err()
-                    .code(),
-                "ERR_REFUSED",
-                "{version} {region:?} {grant}"
+                sdk::credential_origin(&challenge["schema"]).as_deref(),
+                Some(asked),
+                "{version} {region:?} {origin}"
             );
+            assert!(!challenge.to_string().contains("fixture-token"));
         }
-        // A missing grant is challenged for the chosen destination.
-        let mut missing = context(Some("us"), "https://us.example.test");
-        missing["configuration"][security] = json!({});
-        let error = targets(&src, "/ping", "get", Some(&missing))
+    }
+}
+
+#[tokio::test]
+async fn a_variable_the_url_does_not_use_never_reappears_in_a_challenge() {
+    for (kind, version) in KINDS {
+        let mut document = ping(
+            version,
+            Some(json!([{
+                "url": "https://{region}.example.test",
+                "variables": {
+                    "region": {"default": "eu", "enum": ["eu", "us"]},
+                    "tenant": {"default": "shared"}
+                }
+            }])),
+        );
+        document["components"] =
+            json!({"securitySchemes": {"Token": {"type": "http", "scheme": "bearer"}}});
+        document["security"] = json!([{"Token": []}]);
+        let src = source(kind, &document, None);
+        // `tenant` decides nothing, so the security challenge carries only what decided the
+        // destination, and never the supplied value.
+        let context = served(json!({"variables": {"region": "us", "tenant": "confidential-0123"}}));
+        let error = targets(&src, "/ping", "get", Some(&context))
             .await
             .unwrap_err();
         let challenge = challenge(&error);
-        assert!(
-            challenge["target"]
-                .as_str()
-                .unwrap()
-                .contains("https://us.example.test:443")
-        );
         assert_eq!(
-            challenge["alternatives"][0]["requirements"][0]["examples"],
-            Value::Null
+            challenge["schema"]["properties"]["server"],
+            json!({"const": {"variables": {"region": "us"}}})
         );
-        assert_eq!(
-            challenge["alternatives"][0]["requirements"][0]["schema"]["examples"],
-            json!([["https://us.example.test:443"]])
-        );
+        assert!(!challenge.to_string().contains("confidential-0123"));
     }
 }
 
 #[tokio::test]
 async fn several_servers_are_chosen_by_url_at_the_server_point() {
-    for (kind, version, point, _) in KINDS {
+    for (kind, version) in KINDS {
         let document = ping(
             version,
             Some(json!([
@@ -510,24 +492,35 @@ async fn several_servers_are_chosen_by_url_at_the_server_point() {
         for context in [
             None,
             Some(json!({})),
-            Some(configured(point, json!({}))),
-            Some(configured(point, json!({"variables": {}}))),
+            Some(served(json!({}))),
+            Some(served(json!({"variables": {}}))),
         ] {
             let error = targets(&src, "/ping", "get", context.as_ref())
                 .await
                 .unwrap_err();
             let challenge = challenge(&error);
+            let schema = &challenge["schema"];
+            assert_eq!(schema["type"], "object");
+            assert_eq!(schema["required"], json!(["server"]));
+            // A declared server, or a base URL of the caller's own.
             assert_eq!(
-                challenge["alternatives"],
-                json!([{"requirements": [{
-                    "type": "config.value",
-                    "point": point,
-                    "path": "/url",
-                    "schema": {"type": "string", "enum": ["https://a.example.test/v1", "https://b.example.test"]}
-                }]}]),
+                schema["properties"]["server"]["oneOf"][0],
+                json!({
+                    "title": "A declared server",
+                    "type": "object",
+                    "properties": {"url": {"type": "string", "enum": ["https://a.example.test/v1", "https://b.example.test"]}},
+                    "required": ["url"]
+                }),
                 "{version} {context:?}"
             );
-            assert!(challenge["target"].as_str().unwrap().contains(kind));
+            assert_eq!(
+                schema["properties"]["server"]["oneOf"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
+            assert!(sdk::base_url_offered(&challenge));
         }
         for (url, target) in [
             (
@@ -537,38 +530,41 @@ async fn several_servers_are_chosen_by_url_at_the_server_point() {
             ("https://b.example.test", "https://b.example.test/ping"),
         ] {
             assert_eq!(
-                targets(
-                    &src,
-                    "/ping",
-                    "get",
-                    Some(&configured(point, json!({"url": url})))
-                )
-                .await
-                .unwrap(),
+                targets(&src, "/ping", "get", Some(&served(json!({"url": url}))))
+                    .await
+                    .unwrap(),
                 target
             );
         }
         for choice in [
             json!("https://a.example.test/v1"),
-            json!({"url": "https://a.example.test/v1/"}),
-            json!({"url": "HTTPS://A.EXAMPLE.TEST/v1"}),
-            json!({"url": "https://c.example.test"}),
             json!({"url": null}),
             json!({"url": "https://a.example.test/v1", "variables": {"x": "y"}}),
             json!({"url": "https://a.example.test/v1", "other": 1}),
         ] {
             assert_eq!(
-                targets(
-                    &src,
-                    "/ping",
-                    "get",
-                    Some(&configured(point, choice.clone()))
-                )
-                .await
-                .unwrap_err()
-                .code(),
+                targets(&src, "/ping", "get", Some(&served(choice.clone())))
+                    .await
+                    .unwrap_err()
+                    .code(),
                 "ERR_REFUSED",
                 "{version} {choice}"
+            );
+        }
+        // A `url` naming no effective server, as written, is asked for again among the
+        // declared ones: the document may no longer declare the server it named.
+        for url in [
+            "https://a.example.test/v1/",
+            "HTTPS://A.EXAMPLE.TEST/v1",
+            "https://c.example.test",
+        ] {
+            let error = targets(&src, "/ping", "get", Some(&served(json!({"url": url}))))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                sdk::server_choices(&challenge(&error)),
+                ["https://a.example.test/v1", "https://b.example.test"],
+                "{version} {url}"
             );
         }
         // Identical declarations are one server, so no choice is needed.
@@ -584,12 +580,13 @@ async fn several_servers_are_chosen_by_url_at_the_server_point() {
                 .unwrap(),
             "https://same.example.test/ping"
         );
-        // One URL declared with different variables cannot be told apart by a choice.
+        // One URL declared with different variables is told apart by the variables it
+        // needs; whose declarations' own variables cannot be read, it is unusable.
         let document = ping(
             version,
             Some(json!([
                 {"url": "https://{host}.example.test", "variables": {"host": {"default": "one"}}},
-                {"url": "https://{host}.example.test", "variables": {"host": {"default": "two"}}}
+                {"url": "https://{host}.example.test", "variables": {"host": {"enum": []}}}
             ])),
         );
         unsupported(
@@ -601,57 +598,71 @@ async fn several_servers_are_chosen_by_url_at_the_server_point() {
 }
 
 #[tokio::test]
-async fn a_base_url_of_the_callers_own_is_refused_by_this_implementation() {
-    for (kind, version, point, _) in KINDS {
+async fn a_base_url_of_the_callers_own_replaces_the_effective_servers() {
+    for (kind, version) in KINDS {
         for servers in [
-            json!([{"url": "https://only.example.test"}]),
-            json!([{"url": "https://a.example.test"}, {"url": "https://b.example.test"}]),
+            Some(json!([{"url": "https://only.example.test"}])),
+            Some(json!([{"url": "https://a.example.test"}, {"url": "https://b.example.test"}])),
+            // An implied `/` that has no `location` to resolve against.
+            None,
         ] {
-            let src = source(kind, &ping(version, Some(servers)), None);
-            for choice in [
-                json!({"baseUrl": "https://mine.example.test"}),
-                json!({"baseUrl": "https://mine.example.test", "url": "https://a.example.test"}),
-                json!({"baseUrl": 7}),
+            let src = source(kind, &ping(version, servers.clone()), None);
+            // The URL Standard's serialization of the base URL, less one trailing `/`, is
+            // where the path is appended.
+            for (base, target) in [
+                (
+                    "https://mine.example.test",
+                    "https://mine.example.test/ping",
+                ),
+                (
+                    "HTTPS://Mine.Example.TEST:443/v1/",
+                    "https://mine.example.test/v1/ping",
+                ),
+                ("http://127.1:8080/v1", "http://127.0.0.1:8080/v1/ping"),
             ] {
                 assert_eq!(
-                    targets(&src, "/ping", "get", Some(&configured(point, choice)))
+                    targets(
+                        &src,
+                        "/ping",
+                        "get",
+                        Some(&served(json!({"baseUrl": base})))
+                    )
+                    .await
+                    .unwrap(),
+                    target,
+                    "{version} {servers:?} {base}"
+                );
+            }
+            // Nothing may elect a server beside it, and it is a URL the kinds can send to.
+            for choice in [
+                json!({"baseUrl": "https://mine.example.test", "url": "https://a.example.test"}),
+                json!({"baseUrl": "https://mine.example.test", "variables": {}}),
+                json!({"baseUrl": 7}),
+                json!({"baseUrl": "mine.example.test"}),
+                json!({"baseUrl": "https://mine.example.test/?a=1"}),
+            ] {
+                assert_eq!(
+                    targets(&src, "/ping", "get", Some(&served(choice.clone())))
                         .await
                         .unwrap_err()
                         .code(),
-                    "ERR_REFUSED"
+                    "ERR_REFUSED",
+                    "{version} {servers:?} {choice}"
                 );
             }
         }
-        // Not even for an implied `/` that has no `location` to resolve against.
-        let src = source(kind, &ping(version, None), None);
-        assert_eq!(
-            targets(
-                &src,
-                "/ping",
-                "get",
-                Some(&configured(
-                    point,
-                    json!({"baseUrl": "https://mine.example.test"})
-                ))
-            )
-            .await
-            .unwrap_err()
-            .code(),
-            "ERR_REFUSED"
-        );
     }
 }
 
 #[tokio::test]
 async fn server_declarations_this_implementation_cannot_send_to_are_refused() {
-    for (kind, version, point, _) in KINDS {
+    for (kind, version) in KINDS {
         for servers in [
             json!([{"url": "https://query.example.test/?tenant=a"}]),
             json!([{"url": "https://fragment.example.test/#top"}]),
-            json!([{"url": "ftp://files.example.test"}]),
             json!([{"url": "https://{host}.example.test"}]),
             json!([{"url": "https://{host}.example.test", "variables": {"host": {}}}]),
-            json!([{"url": "https://{host}.example.test", "variables": {"host": {"default": "a", "enum": ["b"]}}}]),
+            json!([{"url": "https://{host}.example.test", "variables": {"host": {"default": "a", "enum": [1]}}}]),
             json!([{"url": "https://{host.example.test", "variables": {"host": {"default": "a"}}}]),
         ] {
             let src = source(kind, &ping(version, Some(servers.clone())), Some(LOCATION));
@@ -667,16 +678,15 @@ async fn server_declarations_this_implementation_cannot_send_to_are_refused() {
         let src = source(kind, &document, None);
         let error = targets(&src, "/ping", "get", None).await.unwrap_err();
         assert_eq!(
-            challenge(&error)["alternatives"][0]["requirements"][0]["schema"]["enum"],
-            json!(["https://plain.example.test"])
+            sdk::server_choices(&challenge(&error)),
+            ["https://plain.example.test"]
         );
         assert_eq!(
             targets(
                 &src,
                 "/ping",
                 "get",
-                Some(&configured(
-                    point,
+                Some(&served(
                     json!({"url": "https://query.example.test/?tenant=a"})
                 ))
             )
@@ -685,5 +695,798 @@ async fn server_declarations_this_implementation_cannot_send_to_are_refused() {
             .code(),
             "ERR_REFUSED"
         );
+    }
+}
+
+#[tokio::test]
+async fn a_target_whose_every_server_is_another_protocols_needs_a_callers_base_url() {
+    // OA31-132 excludes servers whose scheme is not `http` or `https`, applied by OA31-093,
+    // but context `server.baseUrl` replaces the effective servers (OA31-088). So a target
+    // with no other effective server is offered and called at a base URL of the caller's
+    // own. Without one it cannot be sent (OA31-093, the corpus's Q096), and no case of
+    // OA31-130 asks for one, so the call refuses. Only a host that refuses a caller's base
+    // URL leaves such a target outside the kind, which a pull reports as an exclusion under
+    // OA31-093.
+    let mut options = openbindings_openapi::Options::default();
+    options.caller_base_url = false;
+    let strict = OpenApi::new(options).unwrap();
+    let base = served(json!({"baseUrl": "https://mine.example.test/base/"}));
+    for (kind, version) in KINDS {
+        for servers in [
+            json!([{"url": "ftp://files.example.test"}]),
+            json!([{"url": "wss://a.example.test"}, {"url": "ftp://b.example.test"}]),
+        ] {
+            let src = source(kind, &ping(version, Some(servers.clone())), Some(LOCATION));
+            let result = sdk::pulled(&OpenApi::default(), &src.kind, &src.data).await;
+            assert!(
+                sdk::omissions(&result).is_empty(),
+                "{version} {servers}: {:?}",
+                sdk::omissions(&result)
+            );
+            assert!(
+                sdk::binding_for(&result, "/ping", "get").is_some(),
+                "{version} {servers}"
+            );
+            assert_eq!(
+                targets(&src, "/ping", "get", Some(&base)).await.unwrap(),
+                "https://mine.example.test/base/ping",
+                "{version} {servers}"
+            );
+            // Without a base URL, or naming one of them, the call refuses before any request.
+            let named = served(json!({"url": servers[0]["url"]}));
+            for context in [None, Some(&named)] {
+                assert_eq!(
+                    targets(&src, "/ping", "get", context)
+                        .await
+                        .unwrap_err()
+                        .code(),
+                    "ERR_REFUSED",
+                    "{version} {servers} {context:?}"
+                );
+                let request = sdk::request(
+                    kind,
+                    &src.data,
+                    &json!({"path": "/ping", "method": "get"}),
+                    context,
+                );
+                assert!(
+                    matches!(
+                        OpenApi::default().pre_request(&request, None),
+                        Ok(openbindings_openapi::PreRequest::Refused(
+                            "server-scheme-excluded"
+                        ))
+                    ),
+                    "{version} {servers} {context:?}"
+                );
+            }
+            // A host refusing a caller's base URL leaves the target excluded.
+            let result = sdk::pulled(&strict, &src.kind, &src.data).await;
+            let entry = sdk::result_json(&result)["report"]["omitted"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["details"]["target"] == "/paths/~1ping/get")
+                .cloned()
+                .unwrap();
+            assert_eq!(entry["status"], "excluded", "{version} {servers}");
+            assert_eq!(
+                entry["reasonCode"], "openbindings.openapi.server-scheme-excluded",
+                "{version} {servers}"
+            );
+            assert_eq!(entry["rule"], "OA31-093", "{version} {servers}");
+            let request = sdk::request(
+                kind,
+                &src.data,
+                &json!({"path": "/ping", "method": "get"}),
+                None,
+            );
+            assert!(
+                matches!(
+                    strict.pre_request(&request, None),
+                    Ok(openbindings_openapi::PreRequest::Refused(
+                        "server-scheme-excluded"
+                    ))
+                ),
+                "{version} {servers}"
+            );
+        }
+        // Beside an unusable `https` server, the exclusion no longer accounts for the
+        // target alone.
+        let servers =
+            json!([{"url": "ftp://files.example.test"}, {"url": "https://q.example.test/?a=1"}]);
+        let src = source(kind, &ping(version, Some(servers)), Some(LOCATION));
+        unsupported(&src, "server-profile-unimplemented").await;
+        // Beside a usable one, such a server is no choice.
+        let servers =
+            json!([{"url": "ftp://files.example.test"}, {"url": "https://plain.example.test"}]);
+        let src = source(kind, &ping(version, Some(servers)), None);
+        let error = targets(&src, "/ping", "get", None).await.unwrap_err();
+        assert_eq!(
+            sdk::server_choices(&challenge(&error)),
+            ["https://plain.example.test"],
+            "{version}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_enum_limits_supplied_values_in_30_and_holds_the_default_in_31() {
+    // OA31-089: in 3.1 an `enum` is nonempty and holds the default, or its server is
+    // unusable. OA30-021: in 3.0 it limits only supplied values, so an empty `enum`, or a
+    // default outside it, is no defect, the default is inserted when nothing is supplied,
+    // and a supplied value is accepted when the `enum` lists it or it equals the default.
+    for variable in [
+        json!({"default": "beta", "enum": ["v1", "v2"]}),
+        json!({"default": "beta", "enum": []}),
+    ] {
+        let servers =
+            json!([{"url": "https://api.example.test/{v}", "variables": {"v": variable}}]);
+        let src = source(KIND_31, &ping("3.1.2", Some(servers.clone())), None);
+        unsupported(&src, "server-profile-unimplemented").await;
+        let src = source(KIND_30, &ping("3.0.4", Some(servers)), None);
+        let supplied = |value: &str| served(json!({"variables": {"v": value}}));
+        assert_eq!(
+            targets(&src, "/ping", "get", None).await.unwrap(),
+            "https://api.example.test/beta/ping",
+            "{variable}"
+        );
+        assert_eq!(
+            targets(&src, "/ping", "get", Some(&supplied("beta")))
+                .await
+                .unwrap(),
+            "https://api.example.test/beta/ping",
+            "{variable}"
+        );
+        let listed = variable["enum"].as_array().unwrap().first().cloned();
+        if let Some(listed) = listed {
+            let listed = listed.as_str().unwrap();
+            assert_eq!(
+                targets(&src, "/ping", "get", Some(&supplied(listed)))
+                    .await
+                    .unwrap(),
+                format!("https://api.example.test/{listed}/ping"),
+                "{variable}"
+            );
+        }
+        assert_eq!(
+            targets(&src, "/ping", "get", Some(&supplied("v3")))
+                .await
+                .unwrap_err()
+                .code(),
+            "ERR_REFUSED",
+            "{variable}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn declarations_of_one_url_with_equal_variables_count_once_however_written() {
+    for (kind, version) in KINDS {
+        // The same variables, written with another member order, spacing and escape.
+        let text = format!(
+            r#"{{"openapi":"{version}","info":{{"title":"Equal","version":"1"}},
+            "servers":[
+              {{"url":"https://{{region}}.example.test","variables":{{"region":{{"default":"eu","enum":["eu","us"]}}}}}},
+              {{"url":"https://{{region}}.example.test","variables":{{ "region" : {{ "enum" : [ "eu" , "us" ], "default" : "eu" }} }}}}
+            ],
+            "paths":{{"/ping":{{"get":{{"responses":{{"204":{{"description":"empty"}}}}}}}}}}}}"#
+        );
+        let src = Source {
+            kind: kind.into(),
+            data: json!({"document": text}).to_string(),
+        };
+        assert_eq!(
+            targets(&src, "/ping", "get", None).await.unwrap(),
+            "https://eu.example.test/ping",
+            "{version}"
+        );
+        let us = served(json!({"variables": {"region": "us"}}));
+        assert_eq!(
+            targets(&src, "/ping", "get", Some(&us)).await.unwrap(),
+            "https://us.example.test/ping",
+            "{version}"
+        );
+        // With different variables the URL elects a server only when the supplied values
+        // make both declarations expand alike; otherwise the variable is asked for.
+        let differing = text.replacen(r#""default" : "eu""#, r#""default" : "us""#, 1);
+        assert_ne!(differing, text);
+        let src = Source {
+            kind: kind.into(),
+            data: json!({"document": differing}).to_string(),
+        };
+        let error = targets(&src, "/ping", "get", None).await.unwrap_err();
+        let schema = &challenge(&error)["schema"]["properties"]["server"]["oneOf"][0];
+        assert_eq!(
+            schema["properties"]["url"]["enum"],
+            json!(["https://{region}.example.test"]),
+            "{version}"
+        );
+        assert_eq!(
+            schema["properties"]["variables"]["required"],
+            json!(["region"]),
+            "{version}"
+        );
+        assert_eq!(
+            targets(&src, "/ping", "get", Some(&us)).await.unwrap(),
+            "https://us.example.test/ping",
+            "{version}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_relative_value_for_an_absolute_default_resolves_against_the_location() {
+    for (kind, version) in KINDS {
+        let servers = json!([{
+            "url": "{endpoint}",
+            "variables": {"endpoint": {"default": "https://api.example.test"}}
+        }]);
+        let mut document = ping(version, Some(servers));
+        let anonymous = source(kind, &document, Some(LOCATION));
+        let staging = served(json!({"variables": {"endpoint": "/staging"}}));
+        // The client resolves the chosen relative URL against the declaring location.
+        assert_eq!(
+            targets(&anonymous, "/ping", "get", Some(&staging))
+                .await
+                .unwrap(),
+            "https://descriptions.example.test/staging/ping",
+            "{version}"
+        );
+        // So does the destination whose canonical origin keys the credentials.
+        document["components"] =
+            json!({"securitySchemes": {"Token": {"type": "http", "scheme": "bearer"}}});
+        document["security"] = json!([{"Token": []}]);
+        let secured = source(kind, &document, Some(LOCATION));
+        let mut context = staging.clone();
+        context["credentials"] =
+            json!({"https://descriptions.example.test": {"Token": "fixture-token"}});
+        assert_eq!(
+            targets(&secured, "/ping", "get", Some(&context))
+                .await
+                .unwrap(),
+            "https://descriptions.example.test/staging/ping",
+            "{version}"
+        );
+        // A credential for the default's origin is not the chosen destination's.
+        context["credentials"] = json!({"https://api.example.test": {"Token": "fixture-token"}});
+        let error = targets(&secured, "/ping", "get", Some(&context))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            sdk::credential_origin(&challenge(&error)["schema"]).as_deref(),
+            Some("https://descriptions.example.test"),
+            "{version}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn credentials_are_keyed_by_the_destinations_canonical_origin() {
+    for (kind, version) in KINDS {
+        for (url, origin) in [
+            (
+                "https://api.example.test:8443/v1/",
+                "https://api.example.test:8443",
+            ),
+            ("http://127.0.0.1/v1", "http://127.0.0.1"),
+            ("http://[::1]:8080", "http://[::1]:8080"),
+        ] {
+            let mut document = ping(version, Some(json!([{"url": url}])));
+            document["components"] =
+                json!({"securitySchemes": {"Token": {"type": "http", "scheme": "bearer"}}});
+            document["security"] = json!([{"Token": []}]);
+            let src = source(kind, &document, None);
+            // A credential under the canonical origin is the destination's.
+            let seen = Seen::default();
+            let provider = OpenApi::default().with_transport(host(seen.clone()));
+            let context = json!({"credentials": {origin: {"Token": "fixture-token"}}});
+            call(&provider, &src, "/ping", "get", &["{}"], Some(&context))
+                .await
+                .unwrap();
+            assert_eq!(
+                seen.borrow()[0].header("authorization"),
+                Some("Bearer fixture-token"),
+                "{version} {url}"
+            );
+            // Unanswered, the challenge names that canonical origin.
+            let error = targets(&src, "/ping", "get", None).await.unwrap_err();
+            assert_eq!(
+                sdk::credential_origin(&challenge(&error)["schema"]).as_deref(),
+                Some(origin),
+                "{version} {url}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_server_url_is_sent_as_the_url_standard_serializes_it() {
+    // The target starts with the URL Standard's serialization of the server URL: lowercase
+    // scheme and host, IDNA A-labels, the default port dropped, IPv4 and IPv6 in their one
+    // spelling. Only those change; a server URL whose path the parser would change cannot
+    // be sent.
+    for (kind, version) in KINDS {
+        for (url, target) in [
+            (
+                "HTTPS://API.Example.TEST/v1",
+                "https://api.example.test/v1/ping",
+            ),
+            (
+                "https://api.example.test:443/v1",
+                "https://api.example.test/v1/ping",
+            ),
+            ("http://127.0.0.1:80/v1", "http://127.0.0.1/v1/ping"),
+            ("http://127.1/v1", "http://127.0.0.1/v1/ping"),
+            ("http://[0:0:0:0:0:0:0:1]:8080", "http://[::1]:8080/ping"),
+            (
+                "https://b\u{fc}cher.example.test",
+                "https://xn--bcher-kva.example.test/ping",
+            ),
+        ] {
+            let src = source(kind, &ping(version, Some(json!([{"url": url}]))), None);
+            assert_eq!(
+                targets(&src, "/ping", "get", None).await.unwrap(),
+                target,
+                "{version} {url}"
+            );
+        }
+        for url in [
+            "https://api.example.test/v 1",
+            "https://api.example.test/v1/../v2",
+        ] {
+            let src = source(kind, &ping(version, Some(json!([{"url": url}]))), None);
+            unsupported(&src, "server-profile-unimplemented").await;
+        }
+        // A template's chosen value is substituted before the URL is read.
+        let document = ping(
+            version,
+            Some(
+                json!([{"url": "https://{host}.example.test", "variables": {"host": {"default": "api"}}}]),
+            ),
+        );
+        let src = source(kind, &document, None);
+        let context = served(json!({"variables": {"host": "API"}}));
+        assert_eq!(
+            targets(&src, "/ping", "get", Some(&context)).await.unwrap(),
+            "https://api.example.test/ping",
+            "{version}"
+        );
+        // A value that makes a dot segment changes the path, which cannot be sent.
+        let document = ping(
+            version,
+            Some(
+                json!([{"url": "https://api.example.test/{v}", "variables": {"v": {"default": "v1"}}}]),
+            ),
+        );
+        let src = source(kind, &document, None);
+        let context = served(json!({"variables": {"v": ".."}}));
+        assert_eq!(
+            targets(&src, "/ping", "get", Some(&context))
+                .await
+                .unwrap_err()
+                .code(),
+            "ERR_REFUSED",
+            "{version}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_server_from_a_referenced_resource_is_live_input() {
+    use dynamic_openapi_client::{graph::ReferenceKind, inspect::Edition};
+    use openbindings_openapi::{Options, ResourceInput, ResourceLayout};
+    const PIECES: &str = "https://pieces.example.test/shared/routes.json";
+    let get = || json!({"get": {"responses": empty()}});
+    for (kind, version) in KINDS {
+        let edition = if version.starts_with("3.0") {
+            Edition::OpenApi30
+        } else {
+            Edition::OpenApi31
+        };
+        let item = |servers: Value| {
+            let mut item = get();
+            item["servers"] = servers;
+            item
+        };
+        // Path Items in another document, each declaring its own servers.
+        let pieces = json!({
+            "Other": item(json!([{"url": "https://other.example.test/v1"}])),
+            "Home": item(json!([{"url": "https://descriptions.example.test/v2"}])),
+            "Relative": item(json!([{"url": "/v3"}])),
+            "Tenant": item(json!([{
+                "url": "https://{tenant}.example.test",
+                "variables": {"tenant": {"default": "acme"}}
+            }]))
+        });
+        let mut layout = ResourceLayout::new();
+        for name in ["/Other", "/Home", "/Relative", "/Tenant"] {
+            layout = layout.protocol(name, ReferenceKind::PathItem, edition);
+        }
+        let mut options = Options::default();
+        options.resources = vec![
+            ResourceInput::at(PIECES, pieces.to_string().into_bytes())
+                .unwrap()
+                .layout(layout),
+        ];
+        let document = json!({
+            "openapi": version,
+            "info": {"title": "Live servers", "version": "1"},
+            "servers": [{"url": "https://descriptions.example.test"}],
+            "paths": {
+                "/other": {"$ref": format!("{PIECES}#/Other")},
+                "/home": {"$ref": format!("{PIECES}#/Home")},
+                "/relative": {"$ref": format!("{PIECES}#/Relative")},
+                "/tenant": {"$ref": format!("{PIECES}#/Tenant")}
+            }
+        });
+        let src = source(kind, &document, Some(LOCATION));
+        let attempt = |path: &'static str, context: Option<Value>| {
+            let (options, src) = (options.clone(), &src);
+            async move {
+                let seen = Seen::default();
+                let provider = OpenApi::new(options)
+                    .unwrap()
+                    .with_transport(host(seen.clone()));
+                let result = call(&provider, src, path, "get", &["{}"], context.as_ref()).await;
+                let seen = seen.borrow();
+                result.map(|()| seen[0].target.clone())
+            }
+        };
+        // At the origin of `location` as written, the referenced server applies.
+        assert_eq!(
+            attempt("/home", None).await.unwrap(),
+            "https://descriptions.example.test/v2/home",
+            "{version}"
+        );
+        // Elsewhere, context must name it, and then it is the destination.
+        let error = attempt("/other", None).await.unwrap_err();
+        assert_eq!(
+            sdk::server_choices(&challenge(&error)),
+            ["https://other.example.test/v1"],
+            "{version}"
+        );
+        let named = served(json!({"url": "https://other.example.test/v1"}));
+        assert_eq!(
+            attempt("/other", Some(named)).await.unwrap(),
+            "https://other.example.test/v1/other",
+            "{version}"
+        );
+        // An origin written by a variable is named only with the variable supplied.
+        let error = attempt(
+            "/tenant",
+            Some(served(json!({"url": "https://{tenant}.example.test"}))),
+        )
+        .await
+        .unwrap_err();
+        let schema = &challenge(&error)["schema"]["properties"]["server"]["oneOf"][0];
+        assert_eq!(
+            schema["properties"]["variables"]["required"],
+            json!(["tenant"]),
+            "{version}"
+        );
+        let named = served(
+            json!({"url": "https://{tenant}.example.test", "variables": {"tenant": "beta"}}),
+        );
+        assert_eq!(
+            attempt("/tenant", Some(named)).await.unwrap(),
+            "https://beta.example.test/tenant",
+            "{version}"
+        );
+        // An origin that comes from the resource's own location, not the caller, needs a
+        // base URL of the caller's own, and one sends the request there.
+        let challenge = challenge(&attempt("/relative", None).await.unwrap_err());
+        assert!(sdk::base_url_offered(&challenge), "{version}");
+        assert!(sdk::server_choices(&challenge).is_empty(), "{version}");
+        let base = served(json!({"baseUrl": "https://mine.example.test"}));
+        assert_eq!(
+            attempt("/relative", Some(base)).await.unwrap(),
+            "https://mine.example.test/relative",
+            "{version}"
+        );
+    }
+}
+
+/// The `server` a caller answering a server challenge strictly supplies: the first URL it
+/// offers, and its variables exactly as the schema has them, each `const` kept and each
+/// other required variable given by `choose`.
+fn strict_answer(challenge: &Value, choose: impl Fn(&str) -> &'static str) -> Value {
+    let branch = &challenge["schema"]["properties"]["server"]["oneOf"][0];
+    let url = branch["properties"]["url"]["enum"][0].clone();
+    let declared = &branch["properties"]["variables"];
+    let variables = match declared.get("const") {
+        Some(kept) => kept.clone(),
+        None => {
+            let mut variables = serde_json_compat::Map::new();
+            for name in declared["required"].as_array().into_iter().flatten() {
+                let name = name.as_str().unwrap();
+                let value = declared["properties"][name]
+                    .get("const")
+                    .cloned()
+                    .unwrap_or_else(|| json!(choose(name)));
+                variables.insert(name.to_owned(), value);
+            }
+            Value::Object(variables)
+        }
+    };
+    let mut server = json!({"url": url});
+    if variables.as_object().is_some_and(|v| !v.is_empty()) {
+        server["variables"] = variables;
+    }
+    served(server)
+}
+
+#[tokio::test]
+async fn a_server_challenge_keeps_the_variables_already_chosen() {
+    // OA31-131: a context that proceeds keeps the choices already made. One URL declared
+    // twice with differing defaults asks for the variable still undecided and requires the
+    // supplied one again, so a strict answer goes where the caller chose.
+    for (kind, version) in KINDS {
+        let template = "https://{region}.example.test/{stage}";
+        let declaration = |stage: &str| json!({"url": template, "variables": {"region": {"default": "prod"}, "stage": {"default": stage}}});
+        let src = source(
+            kind,
+            &ping(version, Some(json!([declaration("v1"), declaration("v2")]))),
+            None,
+        );
+        let chosen = served(json!({"url": template, "variables": {"region": "staging"}}));
+        let error = targets(&src, "/ping", "get", Some(&chosen))
+            .await
+            .unwrap_err();
+        let challenge = challenge(&error);
+        let variables =
+            &challenge["schema"]["properties"]["server"]["oneOf"][0]["properties"]["variables"];
+        assert_eq!(
+            variables["properties"]["region"],
+            json!({"const": "staging"}),
+            "{version} {challenge}"
+        );
+        let mut required: Vec<_> = variables["required"].as_array().unwrap().clone();
+        required.sort_by_key(|n| n.as_str().unwrap().to_owned());
+        assert_eq!(required, [json!("region"), json!("stage")], "{version}");
+        let answer = strict_answer(&challenge, |_| "v1");
+        assert_eq!(
+            targets(&src, "/ping", "get", Some(&answer)).await.unwrap(),
+            "https://staging.example.test/v1/ping",
+            "{version}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_live_server_challenge_keeps_the_variables_already_chosen() {
+    use dynamic_openapi_client::{graph::ReferenceKind, inspect::Edition};
+    use openbindings_openapi::{Options, ResourceInput, ResourceLayout};
+    const PIECES: &str = "https://pieces.example.test/shared/routes.json";
+    for (kind, version) in KINDS {
+        let edition = if version.starts_with("3.0") {
+            Edition::OpenApi30
+        } else {
+            Edition::OpenApi31
+        };
+        let template = "https://{tenant}.example.test/{version}";
+        let pieces = json!({"Tenant": {
+            "servers": [{"url": template, "variables": {"tenant": {"default": "acme"}, "version": {"default": "v1"}}}],
+            "get": {"responses": empty()}
+        }});
+        let mut options = Options::default();
+        options.resources = vec![
+            ResourceInput::at(PIECES, pieces.to_string().into_bytes())
+                .unwrap()
+                .layout(ResourceLayout::new().protocol(
+                    "/Tenant",
+                    ReferenceKind::PathItem,
+                    edition,
+                )),
+        ];
+        let document = json!({
+            "openapi": version,
+            "info": {"title": "Live servers", "version": "1"},
+            "paths": {"/tenant": {"$ref": format!("{PIECES}#/Tenant")}}
+        });
+        let src = source(kind, &document, Some(LOCATION));
+        let attempt = |context: Value| {
+            let (options, src) = (options.clone(), &src);
+            async move {
+                let seen = Seen::default();
+                let provider = OpenApi::new(options)
+                    .unwrap()
+                    .with_transport(host(seen.clone()));
+                let result = call(&provider, src, "/tenant", "get", &["{}"], Some(&context)).await;
+                let seen = seen.borrow();
+                result.map(|()| seen[0].target.clone())
+            }
+        };
+        // The path variable is chosen; the origin's variable is asked for, and the path
+        // variable required again unchanged.
+        let error = attempt(served(
+            json!({"url": template, "variables": {"version": "v2"}}),
+        ))
+        .await
+        .unwrap_err();
+        let challenge = challenge(&error);
+        let variables =
+            &challenge["schema"]["properties"]["server"]["oneOf"][0]["properties"]["variables"];
+        assert_eq!(
+            variables["properties"]["version"],
+            json!({"const": "v2"}),
+            "{version} {challenge}"
+        );
+        let answer = strict_answer(&challenge, |_| "beta");
+        assert_eq!(
+            attempt(answer).await.unwrap(),
+            "https://beta.example.test/v2/tenant",
+            "{version}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_supplied_value_must_be_allowed_by_every_declaration_of_its_url() {
+    // OA31-089: a supplied value outside a declared `enum` cannot be sent. Each declaration of
+    // a duplicated URL checks it, whichever comes first.
+    for (kind, version) in KINDS {
+        let first = json!({"url": "https://{r}.example.test", "variables": {"r": {"default": "a", "enum": ["a", "stage"]}}});
+        let second = json!({"url": "https://{r}.example.test", "variables": {"r": {"default": "b", "enum": ["b"]}}});
+        for servers in [json!([first, second]), json!([second, first])] {
+            let src = source(kind, &ping(version, Some(servers.clone())), None);
+            let stage =
+                served(json!({"url": "https://{r}.example.test", "variables": {"r": "stage"}}));
+            assert_eq!(
+                targets(&src, "/ping", "get", Some(&stage))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED",
+                "{version} {servers}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_host_can_refuse_a_callers_base_url_and_never_offer_one() {
+    // With `Options.caller_base_url` false, a context naming a base URL of the caller's own
+    // refuses, no server challenge offers one, and a server that only one could stand for
+    // refuses instead of asking for it. The default allows them.
+    let mut options = openbindings_openapi::Options::default();
+    options.caller_base_url = false;
+    let strict = || OpenApi::new(options.clone()).unwrap();
+    for (kind, version) in KINDS {
+        let several = source(
+            kind,
+            &ping(
+                version,
+                Some(
+                    json!([{"url": "https://one.example.test"}, {"url": "https://two.example.test"}]),
+                ),
+            ),
+            None,
+        );
+        let relative = source(kind, &ping(version, Some(json!([{"url": "/v1"}]))), None);
+        let call_with = |provider: OpenApi, src: &Source, context: Option<Value>| {
+            let src = Source {
+                kind: src.kind.clone(),
+                data: src.data.clone(),
+            };
+            async move {
+                let seen = Seen::default();
+                let provider = provider.with_transport(host(seen.clone()));
+                let result = call(&provider, &src, "/ping", "get", &["{}"], context.as_ref()).await;
+                assert!(seen.borrow().is_empty() || result.is_ok());
+                result.map(|()| seen.borrow()[0].target.clone())
+            }
+        };
+        let base = served(json!({"baseUrl": "https://mine.example.test/"}));
+        // Allowed by default.
+        assert_eq!(
+            call_with(OpenApi::default(), &several, Some(base.clone()))
+                .await
+                .unwrap(),
+            "https://mine.example.test/ping",
+            "{version}"
+        );
+        // Refused, with its reason, when the host refuses it.
+        assert_eq!(
+            call_with(strict(), &several, Some(base.clone()))
+                .await
+                .unwrap_err()
+                .code(),
+            "ERR_REFUSED",
+            "{version}"
+        );
+        let request = sdk::request(
+            kind,
+            &several.data,
+            &json!({"path": "/ping", "method": "get"}),
+            Some(&base),
+        );
+        assert!(
+            matches!(
+                strict().pre_request(&request, None),
+                Ok(openbindings_openapi::PreRequest::Refused(
+                    "caller-base-url-refused"
+                ))
+            ),
+            "{version}"
+        );
+        // A server choice offers the declared servers alone.
+        let error = call_with(strict(), &several, None).await.unwrap_err();
+        let asked = challenge(&error);
+        assert!(!sdk::base_url_offered(&asked), "{version} {asked}");
+        assert_eq!(
+            sdk::server_choices(&asked),
+            ["https://one.example.test", "https://two.example.test"],
+            "{version}"
+        );
+        // A relative server with no base needs a base URL, which no challenge may ask for.
+        assert_eq!(
+            call_with(strict(), &relative, None)
+                .await
+                .unwrap_err()
+                .code(),
+            "ERR_REFUSED",
+            "{version}"
+        );
+        let request = sdk::request(
+            kind,
+            &relative.data,
+            &json!({"path": "/ping", "method": "get"}),
+            None,
+        );
+        assert!(
+            matches!(
+                strict().pre_request(&request, None),
+                Ok(openbindings_openapi::PreRequest::Refused(
+                    "server-needs-base-url"
+                ))
+            ),
+            "{version}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_target_only_a_callers_base_url_reaches_says_so_in_the_pull_report() {
+    // A target whose every effective server names a scheme the kinds exclude is offered
+    // because a caller's base URL can reach it, and a call without one refuses rather than
+    // asks. A pull says so in the offered binding's lossy notes; a target with a usable
+    // server carries no such note.
+    let lossy = |result: &openbindings_source_pull::PullResult| -> Vec<(String, String)> {
+        sdk::added(result)[0]["lossy"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|l| {
+                (
+                    l["reasonCode"].as_str().unwrap().to_owned(),
+                    l["message"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    for (kind, version) in KINDS {
+        for (servers, noted) in [
+            (json!([{"url": "ftp://files.example.test"}]), true),
+            (
+                json!([{"url": "wss://a.example.test"}, {"url": "ftp://b.example.test"}]),
+                true,
+            ),
+            (
+                json!([{"url": "ftp://files.example.test"}, {"url": "https://plain.example.test"}]),
+                false,
+            ),
+        ] {
+            let src = source(kind, &ping(version, Some(servers.clone())), Some(LOCATION));
+            let result = sdk::pulled(&OpenApi::default(), &src.kind, &src.data).await;
+            let notes = lossy(&result);
+            let note = notes
+                .iter()
+                .find(|(code, _)| code == "openbindings.openapi.server-base-url-required");
+            assert_eq!(note.is_some(), noted, "{version} {servers}: {notes:?}");
+            if let Some((_, message)) = note {
+                assert!(message.contains("server.baseUrl"), "{message}");
+                assert!(message.contains("OA31-093"), "{message}");
+            }
+        }
     }
 }

@@ -1,6 +1,8 @@
 //! A recording host that answers every request with an empty 204, and a call helper
-//! that drives one binding invocation to its terminal outcome.
+//! that drives one binding invocation to its terminal outcome. Needs the `sdk` support
+//! module beside it at the crate root.
 #![allow(dead_code)]
+use crate::sdk;
 use dynamic_openapi_client::{
     Cancellation, Outcome,
     transport::{
@@ -8,10 +10,12 @@ use dynamic_openapi_client::{
         TransportResult, UploadState,
     },
 };
-use openbindings::{JsonValue, Source};
-use openbindings_invocation::{BindingRequest, BindingValue, InvocationError, binding};
+use openbindings_invocation::{BindingInvoker, InvocationError};
 use serde_json_compat::{Value, json};
 use std::{cell::RefCell, pin::Pin, rc::Rc, sync::Arc};
+
+#[allow(unused_imports)]
+pub use sdk::{challenge, value};
 
 /// What reached the wire for one request.
 #[derive(Clone, Debug, PartialEq)]
@@ -78,26 +82,22 @@ pub fn host(
     }
 }
 
-pub fn value(v: &Value) -> JsonValue {
-    JsonValue::parse(v.to_string()).unwrap()
+/// A source of `kind` embedding `document`, at `location` when one is given.
+pub struct Source {
+    pub kind: String,
+    /// The source data's JSON text.
+    pub data: String,
 }
-
-/// A source embedding `document`, at `location` when one is given.
 pub fn source(kind: &str, document: &Value, location: Option<&str>) -> Source {
-    let mut content = json!({"document": document});
-    if let Some(location) = location {
-        content["location"] = json!(location);
-    }
     Source {
         kind: kind.into(),
-        content: Some(value(&content)),
-        ..Default::default()
+        data: sdk::source_data(document, location),
     }
 }
 
 /// Invoke one binding with the given input values, then close input. Every response
 /// here is an empty 204, so a successful call emits no value.
-pub async fn call<P: binding::BindingInvoker>(
+pub async fn call<P: BindingInvoker>(
     provider: &P,
     source: &Source,
     path: &str,
@@ -105,30 +105,19 @@ pub async fn call<P: binding::BindingInvoker>(
     inputs: &[&str],
     context: Option<&Value>,
 ) -> Result<(), InvocationError> {
-    let binding = BindingValue {
-        content: Some(value(&json!({"path": path, "method": method}))),
-        ..Default::default()
-    };
-    let context = context.map(value);
-    let invoker = binding::Invoker::new(provider);
-    let mut job = invoker.invoke(BindingRequest {
-        source,
-        binding: &binding,
-        context: context.as_ref(),
-    });
-    for input in inputs {
-        let _ = job.write(JsonValue::parse(input).unwrap()).await;
-    }
-    job.close();
-    if let Some(output) = job.next().await {
-        output?;
-        panic!("an empty response emits no value");
-    }
-    job.outcome().expect("terminal")
+    let binding = json!({"path": path, "method": method});
+    call_bound(provider, source, &binding, inputs, context).await
 }
-
-/// The challenge carried by a `CONTEXT_REQUIRED` error, as plain JSON.
-pub fn challenge(error: &InvocationError) -> Value {
-    assert_eq!(error.code(), "CONTEXT_REQUIRED");
-    serde_json_compat::from_str(error.data().expect("challenge data").text()).unwrap()
+/// [`call`] with the whole binding data given.
+pub async fn call_bound<P: BindingInvoker>(
+    provider: &P,
+    source: &Source,
+    binding: &Value,
+    inputs: &[&str],
+    context: Option<&Value>,
+) -> Result<(), InvocationError> {
+    let request = sdk::request(&source.kind, &source.data, binding, context);
+    let values = sdk::values(provider, request, inputs).await?;
+    assert!(values.is_empty(), "an empty response emits no value");
+    Ok(())
 }

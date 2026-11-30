@@ -1,14 +1,11 @@
 //! Generated operation keys and carried Operation Object metadata.
 //!
-//! Every case runs on both editions. Synthesis and inspection must agree: each
-//! synthesized operation's key is inspection's `operationKey` suggestion for the
-//! same target, and its operation is inspection's operation framing.
-use openbindings::{JsonValue, Source};
-use openbindings_interface_synthesis::{
-    CoverageStatus, SynthesisRequest, SynthesisSource, Synthesizer,
-};
+//! Every case runs on both editions. A pull names every target alike: each added binding's
+//! key is its operation's key and the source's, `<operationKey>.<sourceKey>`, and an
+//! omitted target carries the key it would have as its `item`.
+#[path = "support/sdk.rs"]
+mod sdk;
 use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
-use openbindings_source_inspection::Inspector;
 use serde_json_compat::{Value, json};
 use std::collections::BTreeMap;
 
@@ -47,11 +44,11 @@ fn target_name(source_ref: &str) -> String {
 }
 
 struct Generated {
-    /// Synthesized operation key and operation by `"{method} {path}"`.
+    /// Added operation key and operation by `"{method} {path}"`.
     operations: BTreeMap<String, (String, Value)>,
-    /// Inspection's key suggestion for every target by `"{method} {path}"`.
+    /// The key every target is offered under by `"{method} {path}"`, if it has one.
     suggestions: BTreeMap<String, Option<String>>,
-    /// Coverage reason code of each implementation-unsupported target.
+    /// Reason code of each implementation-unsupported target.
     unsupported: BTreeMap<String, String>,
 }
 impl Generated {
@@ -67,7 +64,7 @@ impl Generated {
             .map(|(name, key)| (name.as_str(), key.as_deref()))
             .collect()
     }
-    /// The synthesized operation's members other than its generated input contract.
+    /// The added operation's members other than its generated input contract.
     fn metadata(&self, name: &str) -> Value {
         let mut operation = self.operations[name].1.clone();
         assert!(operation.as_object_mut().unwrap().remove("input").is_some());
@@ -76,82 +73,58 @@ impl Generated {
 }
 
 async fn generate(kind: &str, text: &str) -> Generated {
-    let source = Source {
-        kind: kind.into(),
-        content: Some(JsonValue::parse(json!({ "document": text }).to_string()).unwrap()),
-        ..Default::default()
-    };
-    let provider = OpenApi::default();
-    let inspection = Inspector::new(&provider).inspect(&source).await.unwrap();
-    let wire: Value = serde_json_compat::from_str(inspection.to_json().unwrap().text()).unwrap();
-    let mut suggestions = BTreeMap::new();
-    let mut framings = BTreeMap::new();
-    for target in wire["targets"].as_array().unwrap() {
-        let name = target_name(target["sourceRef"].as_str().unwrap());
-        let content = &target["binding"]["content"];
-        assert_eq!(
-            name,
-            format!(
-                "{} {}",
-                content["method"].as_str().unwrap(),
-                content["path"].as_str().unwrap()
-            )
-        );
-        suggestions.insert(
-            name.clone(),
-            target
-                .get("operationKey")
-                .map(|key| key.as_str().unwrap().to_owned()),
-        );
-        framings.insert(name, target.get("operation").cloned());
-    }
-    let sources = [SynthesisSource {
-        name: None,
-        source: &source,
-    }];
-    let result = Synthesizer::new(&provider)
-        .synthesize_with_coverage(&SynthesisRequest {
-            sources: &sources,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    let draft = result.document();
-    let declared: BTreeMap<_, _> = draft
-        .operations()
-        .iter()
-        .map(|o| {
-            let value: Value = serde_json_compat::from_str(o.value().text()).unwrap();
-            (o.key().to_owned(), value)
-        })
-        .collect();
-    let bindings = draft.bindings().unwrap_or_default();
+    let data = json!({ "document": text }).to_string();
+    let result = sdk::pulled(&OpenApi::default(), kind, &data).await;
+    let wire = sdk::result_json(&result);
+    let declared = wire["additions"]["operations"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let bindings = wire["additions"]["bindings"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
     assert_eq!(bindings.len(), declared.len());
+    let added = sdk::added(&result);
+    assert_eq!(added.len(), bindings.len());
     let mut operations = BTreeMap::new();
-    for binding in &bindings {
-        // The binding key equals the operation key, and binding content is unchanged.
-        assert_eq!(binding.operation(), binding.key());
-        let content: Value =
-            serde_json_compat::from_str(binding.content().unwrap().text()).unwrap();
-        assert_eq!(content.as_object().unwrap().len(), 2);
+    let mut suggestions = BTreeMap::new();
+    for (binding_key, binding) in &bindings {
+        // The binding key is the operation key and the source key, and binding data is
+        // the target and its member map.
+        let key = binding["operation"].as_str().unwrap().to_owned();
+        assert_eq!(binding_key, &format!("{key}.{}", sdk::SOURCE));
+        assert_eq!(binding["source"], sdk::SOURCE);
+        let data = &binding["data"];
+        assert_eq!(data.as_object().unwrap().len(), 3);
+        assert!(data["input"].is_object());
         let name = format!(
             "{} {}",
-            content["method"].as_str().unwrap(),
-            content["path"].as_str().unwrap()
+            data["method"].as_str().unwrap(),
+            data["path"].as_str().unwrap()
         );
-        let operation = declared[binding.key()].clone();
-        assert_eq!(suggestions[&name].as_deref(), Some(binding.key()), "{name}");
-        assert_eq!(framings[&name].as_ref(), Some(&operation), "{name}");
-        operations.insert(name, (binding.key().to_owned(), operation));
+        assert!(
+            added
+                .iter()
+                .any(|a| a["binding"] == json!(binding_key) && a["operation"] == json!(key)),
+            "{name}"
+        );
+        suggestions.insert(name.clone(), Some(key.clone()));
+        operations.insert(name, (key.clone(), declared[&key].clone()));
     }
     let mut unsupported = BTreeMap::new();
-    for entry in result.coverage().entries() {
-        if entry.status == CoverageStatus::ImplementationUnsupported {
-            assert!(entry.operation_key.is_none());
-            unsupported.insert(
-                target_name(&entry.source_ref),
-                entry.reason_code.clone().unwrap(),
-            );
+    for entry in wire["report"]["omitted"].as_array().into_iter().flatten() {
+        let name = target_name(entry["details"]["target"].as_str().unwrap());
+        let item = entry.get("item").map(|item| {
+            item.as_str()
+                .unwrap()
+                .strip_prefix("operations/")
+                .unwrap()
+                .to_owned()
+        });
+        suggestions.insert(name.clone(), item);
+        if entry["status"] == "implementation-unsupported" {
+            unsupported.insert(name, entry["reasonCode"].as_str().unwrap().to_owned());
         }
     }
     Generated {
@@ -479,21 +452,23 @@ async fn adding_an_unrelated_earlier_path_moves_no_existing_key() {
 #[tokio::test]
 async fn implementation_unsupported_operations_take_part_in_uniqueness_and_collisions() {
     for (kind, version) in EDITIONS {
-        let header = json!({"parameters": [
-            {"name": "X-Trace", "in": "header", "schema": {"type": "string"}}
+        let reserved = json!({"parameters": [
+            {"name": "q", "in": "query", "content": {"text/csv": {}}}
         ]});
         let text = document(
             version,
             &[
                 ("/a/b", json!({"get": op(json!({}))})),
                 // Unsupported here; it still collides with the supported `/a/b`.
-                ("/a_b", json!({"get": op(header)})),
+                ("/a_b", json!({"get": op(reserved)})),
                 (
                     "/items",
                     json!({
                         "get": op(json!({"operationId": "listItems"})),
                         // Outside the invocation profile; its identifier still counts.
-                        "head": op(json!({"operationId": "listItems"}))
+                        "trace": op(json!({"operationId": "listItems", "parameters":[
+                            {"in":"header","name":"X-Note","required":true,"schema":{"type":"string"}}
+                        ]}))
                     }),
                 ),
             ],
@@ -513,7 +488,7 @@ async fn implementation_unsupported_operations_take_part_in_uniqueness_and_colli
                 ("get /a/b", Some("get_a_b_18cf5906")),
                 ("get /a_b", Some("get_a_b_17523906")),
                 ("get /items", Some("get_items")),
-                ("head /items", Some("head_items")),
+                ("trace /items", Some("trace_items")),
             ])
         );
         assert_eq!(
@@ -521,11 +496,11 @@ async fn implementation_unsupported_operations_take_part_in_uniqueness_and_colli
             BTreeMap::from([
                 (
                     "get /a_b".to_owned(),
-                    "openbindings.openapi.parameter-location-unimplemented".to_owned()
+                    "openbindings.openapi.parameter-representation-unimplemented".to_owned()
                 ),
                 (
-                    "head /items".to_owned(),
-                    "openbindings.openapi.unqualified-method".to_owned()
+                    "trace /items".to_owned(),
+                    "openbindings.openapi.trace-unsendable".to_owned()
                 ),
             ])
         );

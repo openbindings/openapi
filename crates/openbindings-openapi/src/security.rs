@@ -1,465 +1,589 @@
-//! Security policy for the private kinds. Source interpretation and HTTP encoding stay in the client.
-use crate::{Kind, Options, analysis::Profile};
+//! Security selection and credentials. Source interpretation and HTTP encoding stay in the
+//! client.
+//!
+//! A credential is read only from context `credentials[<destination origin>][<scheme>]`,
+//! the entry for the canonical origin of the request's actual destination, and it is
+//! placed only on requests to that origin: the client releases it to that origin alone and
+//! removes it on a redirect to another. An alternative needing a bearer token is usable
+//! only at an `https` or loopback destination. The alternative is chosen in this order: a
+//! supplied `security` set naming a usable alternative; else the one usable alternative
+//! whose every scheme has a credential for the destination; else the anonymous
+//! alternative when nothing is satisfied; else the caller chooses.
+use crate::{
+    Options,
+    analysis::Profile,
+    challenge::{Challenge, Credentials, Secret, offered},
+    context::{Destination, Supplied},
+    request::Totals,
+    stop::{Stop, refused as refuse},
+};
 use dynamic_openapi_client::{Credential, RequestBuilder};
-use openbindings::{JsonRef, JsonValue, WorkControl};
-use openbindings_invocation::{ContextChallenge, InvocationError};
-use serde_json_compat::{Value, json as j};
+use openbindings::{JsonRef, WorkControl};
+use openbindings_invocation::InvocationError;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Family {
     Bearer,
-    Key,
+    /// HTTP Basic: `{username, password}`.
+    Basic,
+    /// An API key, in the location the scheme declares: `header`, `query` or `cookie`.
+    Key(&'static str),
+    /// An `http` scheme other than `basic` and `bearer`, which the kinds exclude
+    /// (OA31-098): its alternative is unusable, so no credential is read or sent for it.
+    Excluded,
 }
 impl Family {
-    fn requirement(self) -> &'static str {
+    /// What a challenge says the credential is.
+    fn description(self) -> &'static str {
         match self {
-            Self::Bearer => "auth.bearer",
-            Self::Key => "auth.apiKey",
+            Self::Bearer => "A bearer token, sent in the Authorization header.",
+            Self::Basic => {
+                "A user name and password, sent in the Authorization header as HTTP Basic."
+            }
+            Self::Key("query") => "An API key, sent in the query parameter the scheme declares.",
+            Self::Key("cookie") => "An API key, sent in the cookie the scheme declares.",
+            Self::Key(_) => "An API key, sent in the header the scheme declares.",
+            Self::Excluded => "A credential for an HTTP authentication scheme the kind excludes.",
         }
     }
-    /// The interface's flat convenience for this family.
-    fn flat_name(self) -> &'static str {
+    /// Whether a credential value can be sent in this family's place: a bearer token is a
+    /// `b64token` (RFC 6750 section 2.1); an API key in a header is a field value (RFC 9110
+    /// section 5.5) and in a cookie is cookie-octets (RFC 6265 section 4.1.1), each sent
+    /// unchanged; one in the query is encoded as query values are.
+    fn sendable(self, value: &str) -> bool {
         match self {
-            Self::Bearer => "bearerToken",
-            Self::Key => "apiKey",
+            Self::Basic | Self::Excluded => false,
+            Self::Bearer => {
+                let token = value.trim_end_matches('=');
+                !token.is_empty()
+                    && token
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
+            }
+            Self::Key("header") => crate::analysis::field_value(value),
+            // The client also takes a cookie-value in double quotes, which is not
+            // cookie-octets.
+            Self::Key("cookie") => crate::analysis::cookie_octets(value),
+            Self::Key(_) => true,
         }
     }
-}
-pub(crate) type Alternative = BTreeMap<String, Family>;
-
-pub(crate) fn details(profile: &Profile) -> Value {
-    j!({"alternatives":profile.security.iter().map(|a|a.iter().map(|(n,f)|j!({"type":f.requirement(),"name":n})).collect::<Vec<_>>()).collect::<Vec<_>>()})
-}
-
-/// The operation and destination credentials are selected for. Unsecured operations read
-/// no credentials.
-pub(crate) struct Target<'a> {
-    pub kind: Kind,
-    pub path: &'a str,
-    pub method: &'a str,
-    /// The origin of the chosen destination, which credential grants must name.
-    pub origin: &'a str,
-}
-
-/// The credential material a context supplies, as the interface defines it: named
-/// `credentials`, and the `apiKeys`, `bearerToken` and `apiKey` conveniences.
-struct Supplied<'a> {
-    root: Option<JsonRef<'a>>,
-    credentials: Option<JsonRef<'a>>,
-    keys: Option<JsonRef<'a>>,
-}
-impl Supplied<'_> {
-    /// Whether the context has a credential for one scheme of an alternative. A flat
-    /// convenience counts only for an alternative with exactly one scheme of its family.
-    fn has(&self, alternative: &Alternative, name: &str, family: Family) -> bool {
-        self.credentials.and_then(|c| c.get(name)).is_some()
-            || (family == Family::Key && self.keys.and_then(|k| k.get(name)).is_some())
-            || (self.root.and_then(|r| r.get(family.flat_name())).is_some()
-                && alternative.values().filter(|f| **f == family).count() == 1)
+    /// Whether a supplied credential is in this family's form: `{username, password}`, two
+    /// strings, for HTTP Basic, and a string otherwise. A string holding an unpaired
+    /// surrogate does not decode, so it is in no form.
+    fn in_form(self, value: JsonRef<'_>) -> bool {
+        match self {
+            Self::Basic => value.members().is_some_and(|members| {
+                let mut names = BTreeSet::new();
+                members.into_iter().all(|m| {
+                    matches!(m.name.as_str(), Some("username" | "password"))
+                        && m.value.as_str().is_some()
+                        && names.insert(m.name.text())
+                }) && names.len() == 2
+            }),
+            // Never read, so in no form it could fail.
+            Self::Excluded => true,
+            _ => value.as_str().is_some(),
+        }
     }
-    fn satisfies(&self, alternative: &Alternative) -> bool {
-        alternative
+    /// The octets the client counts of a supplied value in this family's form, as it is
+    /// given the value ([`Self::credential`]): HTTP Basic's user name and password, each in
+    /// Unicode Normalization Form C, and otherwise the string.
+    fn counted(self, value: JsonRef<'_>) -> usize {
+        match self {
+            Self::Basic => {
+                let nfc = icu_normalizer::ComposingNormalizerBorrowed::new_nfc();
+                ["username", "password"]
+                    .into_iter()
+                    .filter_map(|member| value.get(member)?.as_str())
+                    .fold(0usize, |n, text| {
+                        n.saturating_add(nfc.normalize(text).len())
+                    })
+            }
+            Self::Excluded => 0,
+            _ => value.as_str().map_or(0, str::len),
+        }
+    }
+    /// The client credential for a supplied value in this family's form, released to
+    /// `origins` alone, or `None` when it cannot be sent. HTTP Basic normalizes each of its
+    /// strings to Unicode Normalization Form C before the client joins them, encodes them as
+    /// UTF-8 and Base64 (RFC 7617 section 2); a user name holding `:`, or either holding a
+    /// control character, cannot be sent.
+    fn credential(self, value: JsonRef<'_>, origins: Vec<String>) -> Option<Credential> {
+        if self == Self::Basic {
+            let nfc = icu_normalizer::ComposingNormalizerBorrowed::new_nfc();
+            let username = nfc.normalize(value.get("username")?.as_str()?);
+            let password = nfc.normalize(value.get("password")?.as_str()?);
+            if username.contains(':')
+                || username
+                    .chars()
+                    .chain(password.chars())
+                    .any(char::is_control)
+            {
+                return None;
+            }
+            return Some(Credential::basic(username, password, origins));
+        }
+        let value = value.as_str().filter(|v| self.sendable(v))?;
+        Some(match self {
+            Self::Key(_) => Credential::api_key(value, origins),
+            Self::Excluded => return None,
+            _ => Credential::bearer(value, origins),
+        })
+    }
+}
+/// One security alternative: each scheme name with its credential's family, and whether a
+/// kind rule makes the alternative unusable (an API key at a header name that cannot be
+/// sent or that the kinds own, or two credentials in one header). A defect disables only
+/// the alternative that has it.
+#[derive(Default)]
+pub(crate) struct Alternative {
+    pub schemes: BTreeMap<String, Family>,
+    /// Where its credentials go: each location and the name compared there (a header name
+    /// in lowercase).
+    pub fields: BTreeSet<(&'static str, String)>,
+    /// Each OAuth 2.0 or OpenID Connect scheme's `oauth2` annotation, as JSON text.
+    pub oauth2: BTreeMap<String, String>,
+    pub defective: bool,
+    /// Whether it names a scheme the kinds exclude, which makes it unusable (OA31-098).
+    pub excluded: bool,
+}
+
+/// What security is selected for: the target, the checked context, where the request goes,
+/// the server fields this attempt applied, which a challenge asks for again, the query
+/// names only the input's values emit, empty when there is no input, and what the client
+/// counts of the call's values so far, the base URL included ([`Totals`]).
+pub(crate) struct Selection<'a> {
+    pub profile: &'a Profile,
+    pub supplied: &'a Supplied<'a>,
+    pub destination: &'a Destination,
+    pub server: Option<&'a str>,
+    pub emitted: &'a BTreeSet<&'a str>,
+    pub totals: Totals,
+}
+
+/// The target's alternatives, ordered by their scheme names: each distinct scheme set
+/// once, at its first index, and the anonymous alternative when the target declares no
+/// security. `None` as the index means no alternative is elected in the client. The
+/// distinct sets were found once when the source was analyzed, so a call reads each once.
+fn alternatives(profile: &Profile) -> Vec<(Vec<&str>, Option<usize>)> {
+    if profile.security.is_empty() {
+        return vec![(vec![], None)];
+    }
+    profile
+        .distinct
+        .iter()
+        .map(|&index| {
+            #[cfg(test)]
+            EXAMINED.with(|e| e.set(e.get() + 1));
+            let names = profile.security[index]
+                .schemes
+                .keys()
+                .map(String::as_str)
+                .collect();
+            (names, Some(index))
+        })
+        .collect()
+}
+/// Each distinct scheme set's first alternative, ordered by the set's scheme names
+/// (OA31-097: alternatives with the same set of names are one).
+pub(crate) fn distinct(security: &[Alternative]) -> Vec<usize> {
+    let mut first = BTreeMap::new();
+    for (index, alternative) in security.iter().enumerate() {
+        let names: Vec<&str> = alternative.schemes.keys().map(String::as_str).collect();
+        first.entry(names).or_insert(index);
+    }
+    first.into_values().collect()
+}
+/// Whether an alternative's credentials would share a name only the input's values emit:
+/// a query API key named like an exploded object's member. Such a request cannot be sent
+/// (OA31-099); the name comes from the document and the members from the input, so no
+/// credential is needed to know it.
+fn collides(profile: &Profile, index: usize, emitted: &BTreeSet<&str>) -> bool {
+    !emitted.is_empty()
+        && profile.security[index]
+            .fields
             .iter()
-            .all(|(name, family)| self.has(alternative, name, *family))
-    }
+            .any(|(location, name)| *location == "query" && emitted.contains(name.as_str()))
 }
 
-pub(crate) fn apply(
+/// Whether the alternative a context's `security` names, by its exact scheme set, would
+/// share a name only the input's values emit. Election never depends on the input, so this
+/// is decided before the server is elected or any credential asked for: every destination
+/// at which that alternative is elected refuses the request (OA31-099), and a refusal may
+/// come at any point before sending (OA31-006). An alternative a kind rule disables is not
+/// elected, and the call goes on to ask for another.
+pub(crate) fn named_collides(
     profile: &Profile,
-    context: Option<&JsonValue>,
-    target: Target<'_>,
+    supplied: &Supplied<'_>,
+    emitted: &BTreeSet<&str>,
+) -> bool {
+    let Some(set) = &supplied.security else {
+        return false;
+    };
+    !emitted.is_empty()
+        && alternatives(profile).iter().any(|(names, index)| {
+            index.is_some_and(|i| {
+                !profile.security[i].defective
+                    && names.len() == set.len()
+                    && names.iter().eq(set.iter())
+                    && collides(profile, i, emitted)
+            })
+        })
+}
+
+/// Whether an alternative can be used at the destination: one no kind rule disables, and
+/// one needing a bearer token only at an `https` or loopback origin.
+fn usable(profile: &Profile, index: Option<usize>, destination: &Destination) -> bool {
+    index.is_none_or(|i| {
+        let alternative = &profile.security[i];
+        !alternative.defective
+            && (destination.secure
+                || alternative
+                    .schemes
+                    .values()
+                    .all(|family| *family != Family::Bearer))
+    })
+}
+
+const UNMATCHED: &str =
+    "The supplied security set names none of the operation's usable security alternatives for ";
+const MISSING: &str = "Supply the credentials of one of the operation's security alternatives for ";
+const SELECT: &str = "Credentials for this destination satisfy several of the operation's security alternatives; choose one for ";
+const CHOSEN: &str = "Supply the credentials of the chosen security alternative for ";
+const REJECTED: &str = "The request was not authorized; supply the credentials of one of the operation's security alternatives for ";
+
+/// The alternative a request is sent under: its index in the client, `None` when no
+/// alternative is elected there, and each credential it supplies, released to the
+/// destination origin alone.
+pub(crate) struct Selected<'p> {
+    index: Option<usize>,
+    credentials: Vec<(&'p str, Credential)>,
+}
+
+/// Elect an alternative and supply its credentials, or the challenge or refusal the kinds
+/// give instead.
+pub(crate) fn apply(
+    selection: Selection<'_>,
     options: &Options,
     work: &dyn WorkControl,
     mut input: RequestBuilder,
-) -> Result<RequestBuilder, InvocationError> {
-    let fail = InvocationError::refused;
-    let kind = target.kind;
-    if !profile.security.iter().any(|a| !a.is_empty()) {
-        if !profile.security.is_empty() {
-            input = input.security(0);
-        }
-        return Ok(input);
+) -> Result<RequestBuilder, Stop> {
+    let selected = select(selection, options, work)?;
+    if let Some(index) = selected.index {
+        input = input.security(index);
     }
-    // The invocation admitted the whole context before reading it; credentials need it
-    // to be an object as well.
-    if context.is_some_and(|c| c.view().members().is_none()) {
-        return Err(fail());
-    }
-    let root = context.map(JsonValue::view);
-    let configuration = member_object(root, "configuration")?;
-    let point = member_object(configuration, kind.security_point())?;
-    if let Some(p) = point {
-        crate::analysis::object(p, &["schemes", "origins"]).map_err(|_| fail())?;
-    }
-    let origin = target.origin;
-    let supplied = Supplied {
-        root,
-        credentials: member_object(root, "credentials")?,
-        keys: member_object(root, "apiKeys")?,
-    };
-    let origins = member_object(point, "origins")?;
-    // Only challenges need the sorted, deduplicated public choice inventory.
-    // Successful attempts compare borrowed source keys without rebuilding it.
-    let choice_inventory = std::cell::OnceCell::new();
-    let choices = || {
-        choice_inventory.get_or_init(|| {
-            profile
-                .security
-                .iter()
-                .enumerate()
-                .rev()
-                .map(|(i, a)| (a.keys().map(String::as_str).collect(), i))
-                .collect::<BTreeMap<Vec<&str>, usize>>()
-        })
-    };
-    let challenge = || {
-        let mut identity = Bounded::new(options.result_bytes);
-        identity.value(&j!([
-            kind.label(),
-            target.path,
-            target.method,
-            origin,
-            choices().keys().collect::<Vec<_>>()
-        ]))?;
-        Challenge::new(&identity.text()?, options.result_bytes)
-    };
-    // A grant releases a credential only to caller-approved origins. Every supplied grant
-    // is validated; one that does not name the destination refuses rather than prompting.
-    let grant = |name: &str| {
-        origins
-            .and_then(|o| o.get(name))
-            .map(|v| {
-                let mut result = vec![];
-                let mut matches_target = false;
-                for v in v.elements().ok_or_else(fail)? {
-                    if work.is_cancelled() {
-                        return Err(InvocationError::cancelled());
-                    }
-                    let raw = v.as_str().ok_or_else(fail)?;
-                    // Validate all supplied grants; the client performs the final target check.
-                    matches_target |=
-                        dynamic_openapi_client::uri::origin(raw).map_err(|_| fail())? == origin;
-                    result.push(raw.to_owned());
-                }
-                if !matches_target {
-                    return Err(fail());
-                }
-                Ok(result)
-            })
-            .transpose()
-    };
-    let selected = if let Some(s) = point.and_then(|p| p.get("schemes")) {
-        // A supplied choice wins: an exact set of scheme names, `[]` for anonymous.
-        let mut names = BTreeSet::new();
-        for v in s.elements().ok_or_else(fail)? {
-            if work.is_cancelled() {
-                return Err(InvocationError::cancelled());
-            }
-            if !names.insert(v.as_str().ok_or_else(fail)?) {
-                return Err(fail());
-            }
-        }
-        profile
-            .security
-            .iter()
-            .position(|a| {
-                a.len() == names.len() && a.keys().map(String::as_str).eq(names.iter().copied())
-            })
-            .ok_or_else(fail)?
-    } else {
-        // Otherwise the alternatives whose every scheme has a credential decide: exactly
-        // one that needs credentials is used; with none, the anonymous alternative.
-        let mut satisfied: Option<usize> = None;
-        let mut several = false;
-        for (i, a) in profile.security.iter().enumerate() {
-            if work.is_cancelled() {
-                return Err(InvocationError::cancelled());
-            }
-            if a.is_empty() || !supplied.satisfies(a) {
-                continue;
-            }
-            match satisfied {
-                None => satisfied = Some(i),
-                Some(first) if !profile.security[first].keys().eq(a.keys()) => {
-                    several = true;
-                    break;
-                }
-                Some(_) => {}
-            }
-        }
-        if several {
-            // The caller's own credentials leave the choice open: the caller chooses.
-            let mut challenge = challenge()?;
-            for names in choices().keys() {
-                if work.is_cancelled() {
-                    return Err(InvocationError::cancelled());
-                }
-                challenge.begin_alternative()?;
-                challenge.selector(kind.security_point(), names)?;
-                challenge.end_alternative()?;
-            }
-            return Err(challenge.finish()?);
-        }
-        match satisfied.or_else(|| profile.security.iter().position(Alternative::is_empty)) {
-            Some(index) => index,
-            None => {
-                // Nothing is satisfied and nothing is anonymous: ask for the missing
-                // credentials of each alternative, any one of which would do.
-                let mut challenge = challenge()?;
-                for &index in choices().values() {
-                    let alternative = &profile.security[index];
-                    challenge.begin_alternative()?;
-                    for (name, family) in alternative {
-                        if work.is_cancelled() {
-                            return Err(InvocationError::cancelled());
-                        }
-                        if !supplied.has(alternative, name, *family) {
-                            challenge.auth(family.requirement(), name)?;
-                        }
-                        if grant(name)?.is_none() {
-                            challenge.grant(kind.security_point(), name, origin)?;
-                        }
-                    }
-                    challenge.end_alternative()?;
-                }
-                return Err(challenge.finish()?);
-            }
-        }
-    };
-    input = input.security(selected);
-    let selected = &profile.security[selected];
-    if selected.is_empty() {
-        return Ok(input);
-    }
-    let mut missing = None;
-    let bearer_count = selected.values().filter(|f| **f == Family::Bearer).count();
-    let key_count = selected.len() - bearer_count;
-    for (name, family) in selected {
-        if work.is_cancelled() {
-            return Err(InvocationError::cancelled());
-        }
-        let flat = root.and_then(|r| r.get(family.flat_name()));
-        if flat.is_some()
-            && (if *family == Family::Bearer {
-                bearer_count
-            } else {
-                key_count
-            }) != 1
-        {
-            return Err(fail());
-        }
-        let material = consistent([
-            supplied.credentials.and_then(|c| c.get(name)),
-            if *family == Family::Key {
-                supplied.keys.and_then(|k| k.get(name))
-            } else {
-                None
-            },
-            flat,
-        ])?;
-        let grant = grant(name)?;
-        if material.is_none() || grant.is_none() {
-            if missing.is_none() {
-                let mut c = challenge()?;
-                c.begin_alternative()?;
-                missing = Some(c);
-            }
-            let c = missing.as_mut().expect("initialized");
-            if material.is_none() {
-                c.auth(family.requirement(), name)?;
-            }
-            if grant.is_none() {
-                c.grant(kind.security_point(), name, origin)?;
-            }
-        }
-        if let (Some(value), Some(origins)) = (material, grant) {
-            let value = match family {
-                Family::Bearer => Credential::bearer(value, origins),
-                Family::Key => Credential::api_key(value, origins),
-            };
-            input = input.credential(name, value);
-        }
-    }
-    if let Some(mut challenge) = missing {
-        challenge.end_alternative()?;
-        return Err(challenge.finish()?);
+    for (name, credential) in selected.credentials {
+        input = input.credential(name, credential);
     }
     Ok(input)
 }
-fn member_object<'a>(
-    parent: Option<JsonRef<'a>>,
-    name: &str,
-) -> Result<Option<JsonRef<'a>>, InvocationError> {
-    let v = parent.and_then(|p| p.get(name));
-    if v.is_some_and(|v| v.members().is_none()) {
-        return Err(InvocationError::refused());
-    }
-    Ok(v)
-}
-fn consistent<'a>(values: [Option<JsonRef<'a>>; 3]) -> Result<Option<&'a str>, InvocationError> {
-    let mut found = None;
-    for v in values.into_iter().flatten() {
-        let v = v.as_str().ok_or_else(InvocationError::refused)?;
-        if found.is_some_and(|old| old != v) {
-            return Err(InvocationError::refused());
-        }
-        found = Some(v);
-    }
-    Ok(found)
-}
-// Serialize incrementally through a bounded writer. No repeated-origin Value tree
-// is built first, and no truncated challenge is returned as a usable alternative.
-struct Bounded {
-    bytes: Vec<u8>,
-    limit: usize,
-}
-impl std::io::Write for Bounded {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if buf.len() > self.limit.saturating_sub(self.bytes.len()) {
-            return Err(std::io::Error::other("challenge limit"));
-        }
-        self.bytes.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-impl Bounded {
-    fn new(limit: usize) -> Self {
-        Self {
-            bytes: vec![],
-            limit,
-        }
-    }
-    fn raw(&mut self, s: &str) -> Result<(), InvocationError> {
-        std::io::Write::write_all(self, s.as_bytes()).map_err(|_| InvocationError::refused())
-    }
-    fn string(&mut self, s: &str) -> Result<(), InvocationError> {
-        serde_json_compat::to_writer(self, s).map_err(|_| InvocationError::refused())
-    }
-    fn value(&mut self, v: &Value) -> Result<(), InvocationError> {
-        serde_json_compat::to_writer(self, v).map_err(|_| InvocationError::refused())
-    }
-    fn text(self) -> Result<String, InvocationError> {
-        String::from_utf8(self.bytes).map_err(|_| InvocationError::refused())
-    }
-}
-struct Challenge {
-    writer: Bounded,
-    alternatives: usize,
-    requirements: usize,
-}
-impl Challenge {
-    fn new(target: &str, limit: usize) -> Result<Self, InvocationError> {
-        let mut writer = Bounded::new(limit);
-        writer.raw("{\"target\":")?;
-        writer.string(target)?;
-        writer.raw(",\"alternatives\":[")?;
-        Ok(Self {
-            writer,
-            alternatives: 0,
-            requirements: 0,
+
+/// Elect an alternative and read its credentials, or the challenge or refusal the kinds give
+/// instead, without a request: what a call applies, and what a preflight predicts.
+pub(crate) fn select<'p>(
+    selection: Selection<'p>,
+    options: &Options,
+    work: &dyn WorkControl,
+) -> Result<Selected<'p>, Stop> {
+    let Selection {
+        profile,
+        supplied,
+        destination,
+        server,
+        emitted,
+        totals,
+    } = selection;
+    let entry = supplied.credentials_for(&destination.canonical);
+    let credential = |name: &str| entry.and_then(|e| e.get(name));
+    let alternatives = alternatives(profile);
+    // The client counts each credential's scheme name, its value and the origin it is
+    // released to with the call's other values against `document_bytes`. The names and the
+    // origin are known before any credential is asked for, and so is each value context
+    // already holds for the destination, so a challenge every answer to which the client
+    // would refuse is a refusal instead: what the one alternative asked for adds, or the
+    // least any of several offered adds. Only a value the answer supplies is unknown until
+    // the answer.
+    let adds = |index: Option<usize>| {
+        index.map_or(0, |i| {
+            profile.security[i]
+                .schemes
+                .iter()
+                .fold(0usize, |n, (name, family)| {
+                    n.saturating_add(name.len())
+                        .saturating_add(destination.client.len())
+                        .saturating_add(credential(name).map_or(0, |v| family.counted(v)))
+                })
         })
-    }
-    fn begin_alternative(&mut self) -> Result<(), InvocationError> {
-        if self.alternatives > 0 {
-            self.writer.raw(",")?;
-        }
-        self.alternatives += 1;
-        self.requirements = 0;
-        self.writer.raw("{\"requirements\":[")
-    }
-    fn begin_requirement(&mut self, family: &str) -> Result<(), InvocationError> {
-        if self.requirements > 0 {
-            self.writer.raw(",")?;
-        }
-        self.requirements += 1;
-        self.writer.raw("{\"type\":")?;
-        self.writer.string(family)
-    }
-    fn auth(&mut self, family: &str, name: &str) -> Result<(), InvocationError> {
-        self.begin_requirement(family)?;
-        self.writer.raw(",\"name\":")?;
-        self.writer.string(name)?;
-        self.writer.raw("}")
-    }
-    fn config(&mut self, point: &str, path: &str) -> Result<(), InvocationError> {
-        self.begin_requirement("config.value")?;
-        self.writer.raw(",\"point\":")?;
-        self.writer.string(point)?;
-        self.writer.raw(",\"path\":")?;
-        self.writer.string(path)?;
-        self.writer.raw(",\"schema\":")
-    }
-    fn selector(&mut self, point: &str, names: &[&str]) -> Result<(), InvocationError> {
-        self.config(point, "/schemes")?;
-        if names.is_empty() {
-            self.writer.raw("{\"const\":[]}")?;
-        } else {
-            self.writer
-                .raw("{\"type\":\"array\",\"uniqueItems\":true,\"minItems\":")?;
-            self.writer.raw(&names.len().to_string())?;
-            self.writer.raw(",\"maxItems\":")?;
-            self.writer.raw(&names.len().to_string())?;
-            self.writer.raw(",\"items\":{\"enum\":[")?;
-            for (i, n) in names.iter().enumerate() {
-                if i > 0 {
-                    self.writer.raw(",")?;
+    };
+    let fits = |added: usize| {
+        let mut totals = totals;
+        totals.text(added);
+        totals.within(&options.limits)
+    };
+    // A credential for the destination that is not in its scheme's form refuses, rather
+    // than counting as absent and letting another alternative run.
+    if let Some(entry) = entry {
+        for alternative in &profile.security {
+            for (name, family) in &alternative.schemes {
+                if work.is_cancelled() {
+                    return Err(InvocationError::cancelled().into());
                 }
-                self.writer.string(n)?;
+                if entry.get(name).is_some_and(|v| !family.in_form(v)) {
+                    return Err(refuse("credential-form-invalid"));
+                }
             }
-            self.writer.raw("]}}")?;
         }
-        self.writer.raw("}")
     }
-    fn grant(&mut self, point: &str, name: &str, origin: &str) -> Result<(), InvocationError> {
-        self.config(
-            point,
-            &format!("/origins/{}", name.replace('~', "~0").replace('/', "~1")),
-        )?;
-        self.writer.raw("{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"string\"},\"description\":\"Caller-approved credential origins; target identifies the destination\",\"examples\":[[")?;
-        self.writer.string(origin)?;
-        self.writer.raw("]]}}")
+    let offer = |message: &str| {
+        let usable: Vec<_> = alternatives
+            .iter()
+            .filter(|(_, index)| usable(profile, *index, destination))
+            .collect();
+        if usable.is_empty() {
+            return refuse("security-unusable");
+        }
+        if !fits(
+            usable
+                .iter()
+                .map(|(_, index)| adds(*index))
+                .min()
+                .unwrap_or(0),
+        ) {
+            return refuse("input-limit");
+        }
+        offered(challenge(
+            message,
+            &usable,
+            profile,
+            destination,
+            server,
+            options,
+            work,
+        ))
+    };
+    let chosen = match &supplied.security {
+        // A supplied set wins when it names a usable alternative.
+        Some(set) => alternatives
+            .iter()
+            .find(|(names, index)| {
+                names.len() == set.len()
+                    && names.iter().eq(set.iter())
+                    && usable(profile, *index, destination)
+            })
+            .ok_or_else(|| offer(UNMATCHED))?,
+        None => {
+            let mut satisfied = alternatives.iter().filter(|(names, index)| {
+                !names.is_empty()
+                    && usable(profile, *index, destination)
+                    && names.iter().all(|name| credential(name).is_some())
+            });
+            match (satisfied.next(), satisfied.next()) {
+                (Some(_), Some(_)) => return Err(offer(SELECT)),
+                (Some(one), None) => one,
+                (None, _) => alternatives
+                    .iter()
+                    .find(|(names, _)| names.is_empty())
+                    .ok_or_else(|| offer(MISSING))?,
+            }
+        }
+    };
+    let (names, index) = chosen;
+    let mut selected = Selected {
+        index: *index,
+        credentials: Vec::new(),
+    };
+    let Some(index) = index.filter(|_| !names.is_empty()) else {
+        return Ok(selected);
+    };
+    // Preserve election: a chosen credentialed alternative cannot be sent on TRACE.
+    if profile.trace {
+        return Err(refuse(crate::analysis::TRACE_UNSENDABLE));
     }
-    fn end_alternative(&mut self) -> Result<(), InvocationError> {
-        self.writer.raw("]}")
+    let alternative = &profile.security[index].schemes;
+    // The elected alternative's credentials sharing a name only the input emits make the
+    // request one that cannot be sent, before any credential is asked for.
+    if collides(profile, index, emitted) {
+        return Err(refuse("credential-collision"));
     }
-    fn finish(mut self) -> Result<InvocationError, InvocationError> {
-        self.writer.raw("]}")?;
-        let v = JsonValue::parse(self.writer.text()?).map_err(|_| InvocationError::refused())?;
-        ContextChallenge::new(v)
-            .map(InvocationError::challenge)
-            .map_err(|_| InvocationError::refused())
+    if !names.iter().all(|name| credential(name).is_some()) {
+        if !fits(adds(Some(index))) {
+            return Err(refuse("input-limit"));
+        }
+        let one = [chosen];
+        return Err(offered(challenge(
+            CHOSEN,
+            &one,
+            profile,
+            destination,
+            server,
+            options,
+            work,
+        )));
     }
+    // Every value is in context, so the totals are known before the client is given them,
+    // and a preflight predicts the refusal every call meets.
+    if !fits(adds(Some(index))) {
+        return Err(refuse("input-limit"));
+    }
+    for (name, family) in alternative {
+        let value = credential(name).ok_or_else(|| refuse("credential-absent"))?;
+        // The client releases the credential to the destination origin alone, and checks
+        // the actual request target against it.
+        let origins = vec![destination.client.clone()];
+        let value = family
+            .credential(value, origins)
+            .ok_or_else(|| refuse("credential-unsendable"))?;
+        selected.credentials.push((name.as_str(), value));
+    }
+    Ok(selected)
 }
+
+/// Whether a final 401 to the first request asks for credentials: the target has a usable
+/// alternative that needs credentials at the destination.
+pub(crate) fn reauthenticates(profile: &Profile, destination: &Destination) -> bool {
+    alternatives(profile)
+        .iter()
+        .any(|(names, index)| !names.is_empty() && usable(profile, *index, destination))
+}
+
+/// The challenge a first-request 401 completes with: the usable alternatives that need
+/// credentials, each with its credentials for the destination origin. It carries nothing
+/// from the response.
+pub(crate) fn rejected(
+    profile: &Profile,
+    destination: &Destination,
+    server: Option<&str>,
+    options: &Options,
+    work: &dyn WorkControl,
+) -> InvocationError {
+    let alternatives = alternatives(profile);
+    let offered: Vec<_> = alternatives
+        .iter()
+        .filter(|(names, index)| !names.is_empty() && usable(profile, *index, destination))
+        .collect();
+    challenge(
+        REJECTED,
+        &offered,
+        profile,
+        destination,
+        server,
+        options,
+        work,
+    )
+    .unwrap_or_else(|refusal| refusal)
+}
+
+/// A challenge offering `alternatives`, each with everything the next attempt needs to use
+/// it: its exact `security` set and every credential it names under the destination
+/// origin. The server fields applied are required beside them.
+fn challenge(
+    message: &str,
+    alternatives: &[&(Vec<&str>, Option<usize>)],
+    profile: &Profile,
+    destination: &Destination,
+    server: Option<&str>,
+    options: &Options,
+    work: &dyn WorkControl,
+) -> Result<InvocationError, InvocationError> {
+    let message = format!("{message}{}.", destination.canonical);
+    let mut challenge = Challenge::new(&message, server, alternatives.len(), options.result_bytes)?;
+    for (names, index) in alternatives {
+        if work.is_cancelled() {
+            return Err(InvocationError::cancelled());
+        }
+        let schemes: Vec<_> = index
+            .map(|i| {
+                profile.security[i]
+                    .schemes
+                    .iter()
+                    .map(|(name, family)| {
+                        let secret = Secret {
+                            description: family.description(),
+                            basic: *family == Family::Basic,
+                            oauth2: profile.security[i].oauth2.get(name).map(String::as_str),
+                        };
+                        (name.as_str(), secret)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let title = if names.is_empty() {
+            "No credentials".to_owned()
+        } else {
+            names.join(" and ")
+        };
+        challenge.branch(
+            &title,
+            names,
+            Some(Credentials {
+                origin: &destination.canonical,
+                schemes: &schemes,
+            }),
+        )?;
+    }
+    challenge.finish()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Scheme sets a call examines to list the alternatives.
+    static EXAMINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn challenge(limit: usize) -> Result<InvocationError, InvocationError> {
-        let mut c = Challenge::new("target", limit)?;
-        c.begin_alternative()?;
-        c.auth("auth.bearer", "Token")?;
-        c.end_alternative()?;
-        c.finish()
-    }
+    use crate::{Kind, analysis};
+    use openbindings::JsonValue;
+
     #[test]
-    fn exact_challenge_budget_and_one_over() {
-        let e = challenge(4096).unwrap();
-        let full = e.to_json().unwrap();
-        let n = full.get("data").expect("challenge data").text().len();
-        assert!(challenge(n).is_ok());
-        assert_eq!(challenge(n - 1).unwrap_err().code(), "ERR_REFUSED");
-    }
-    #[test]
-    fn repeated_origins_stop_at_the_incremental_limit() {
-        let origin = format!("https://{}.test", "a".repeat(32000));
-        let mut c = Challenge::new("target", 65536).unwrap();
-        c.begin_alternative().unwrap();
-        c.grant("point", "One", &origin).unwrap();
-        c.grant("point", "Two", &origin).unwrap();
-        assert!(c.grant("point", "Three", &origin).is_err());
-        assert!(c.writer.bytes.len() <= 65536);
+    fn a_call_lists_the_alternatives_in_linear_work() {
+        const N: usize = 2000;
+        let schemes: serde_json_compat::Map<_, _> = (0..N)
+            .map(|i| {
+                (
+                    format!("s{i}"),
+                    serde_json_compat::json!({"type": "http", "scheme": "bearer"}),
+                )
+            })
+            .collect();
+        let security: Vec<_> = (0..N)
+            .map(|i| serde_json_compat::json!({format!("s{i}"): []}))
+            .collect();
+        let document = serde_json_compat::json!({
+            "openapi": "3.1.2",
+            "info": {"title": "Alternatives", "version": "1"},
+            "servers": [{"url": "https://a.test"}],
+            "components": {"securitySchemes": schemes},
+            "security": security,
+            "paths": {"/x": {"get": {"responses": {"204": {"description": "empty"}}}}}
+        });
+        let data =
+            JsonValue::parse(serde_json_compat::json!({"document": document}).to_string()).unwrap();
+        let control = std::sync::atomic::AtomicBool::new(false);
+        let prepared = analysis::prepare(
+            Kind::OpenApi31,
+            &data,
+            &crate::Options::default(),
+            &control,
+            &dynamic_openapi_client::Cancellation::default(),
+        )
+        .unwrap();
+        let profile = prepared
+            .unit("/x", "get")
+            .unwrap()
+            .1
+            .profile
+            .as_ref()
+            .unwrap();
+        EXAMINED.with(|e| e.set(0));
+        let listed = alternatives(profile);
+        assert_eq!(listed.len(), N);
+        let examined = EXAMINED.with(std::cell::Cell::get);
+        assert!(
+            examined <= N,
+            "{examined} scheme sets examined for {N} alternatives"
+        );
     }
 }

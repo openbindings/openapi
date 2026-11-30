@@ -7,6 +7,13 @@ the readable source of the description `v30/manual.obi.json` embeds as text. The
 `auth/` files are identical copies of the JSON-path consumer's authentication fixtures,
 which that consumer reads from its own directory.
 
+The descriptions under `pull/` are shaped like real ones, for the pull projection's tests
+(`tests/pull_projection.rs`): `storage-3.1.json` a resource-manager API with a constant
+`api-version` and server-set properties, `issues-3.1.json` an issue tracker mixing path,
+query and header parameters, `regional-3.1.json` server variables, security alternatives,
+several media, callbacks and a webhook, and `inventory-3.0.json` OpenAPI 3.0 schema forms.
+They name no real service.
+
 The eleven `*-31`, contrast and supplied-resource files are the unchanged,
 project-authored 2026-10-12 readiness seeds. `readiness-cases.json` keeps their original
 expected results, provenance and SHA-256 digests as a historical record; its wording is

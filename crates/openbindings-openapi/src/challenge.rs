@@ -1,0 +1,495 @@
+//! Context challenges: the `{message, schema}` carrier of the pinned context interface.
+//!
+//! A challenge's schema describes the whole context object the next attempt supplies, since
+//! nothing outside it should be supplied. The kinds read three context members: `server`,
+//! `security` (an exact set of scheme names) and `credentials` (keyed by canonical origin,
+//! then by scheme name). Alternatives are titled `oneOf` branches told apart by their exact
+//! `security` set, so no answer satisfies two; a single alternative is the schema itself.
+//! The server fields this attempt applied, only the recognized non-secret ones that decided
+//! the destination, are required once as a `const`, beside the branches. Credentials are
+//! `writeOnly` strings. Messages and titles are fixed text whose only variable parts are
+//! canonical origins and scheme names; nothing from a response appears.
+//!
+//! Every challenge is written incrementally through a writer bounded by
+//! `Options.result_bytes`, and none is ever returned truncated.
+use crate::stop::{Stop, refused as refuse};
+use openbindings::JsonValue;
+use openbindings_invocation::{ContextChallenge, InvocationError};
+
+/// The challenge `built` holds, or the refusal of one that would not fit within its budget
+/// or could not be written, or the cancellation that stopped it.
+pub(crate) fn offered(built: Result<InvocationError, InvocationError>) -> Stop {
+    match built {
+        Ok(challenge) => Stop::Ended(challenge),
+        Err(error) if error.code() == "ERR_REFUSED" => refuse("challenge-limit"),
+        Err(error) => Stop::Ended(error),
+    }
+}
+
+/// The credentials one alternative needs: the destination's canonical origin, and each
+/// scheme name with what its credential is.
+pub(crate) struct Credentials<'a> {
+    pub origin: &'a str,
+    pub schemes: &'a [(&'a str, Secret<'a>)],
+}
+/// What one credential is: a secret string, or a user name and password for HTTP Basic.
+#[derive(Clone, Copy)]
+pub(crate) struct Secret<'a> {
+    pub description: &'a str,
+    /// Whether the credential is `{username, password}` rather than a string.
+    pub basic: bool,
+    /// The context interface's `oauth2` annotation, as JSON text, for an access token.
+    pub oauth2: Option<&'a str>,
+}
+
+/// A challenge under construction: one titled branch per security alternative.
+pub(crate) struct Challenge<'u> {
+    writer: Bounded,
+    /// The server fields this attempt applied, as JSON text, asked for again unchanged.
+    server: Option<&'u str>,
+    branches: usize,
+    written: usize,
+}
+impl<'u> Challenge<'u> {
+    /// Begin a challenge with `branches` alternatives within `limit` bytes. With several,
+    /// the applied `server` is required once, beside the `oneOf`; a single alternative is
+    /// the whole schema and requires it itself.
+    pub fn new(
+        message: &str,
+        server: Option<&'u str>,
+        branches: usize,
+        limit: usize,
+    ) -> Result<Self, InvocationError> {
+        let mut writer = Bounded::new(limit);
+        writer.raw("{\"message\":")?;
+        writer.string(message)?;
+        writer.raw(",\"schema\":{")?;
+        if branches > 1 {
+            if let Some(server) = server {
+                writer.raw("\"type\":\"object\",\"properties\":{\"server\":{\"const\":")?;
+                writer.raw(server)?;
+                writer.raw("}},\"required\":[\"server\"],")?;
+            }
+            writer.raw("\"oneOf\":[")?;
+        }
+        Ok(Self {
+            writer,
+            server,
+            branches,
+            written: 0,
+        })
+    }
+    /// One security alternative: its exact scheme set, empty for the anonymous one, and the
+    /// credentials it needs, all required.
+    pub fn branch(
+        &mut self,
+        title: &str,
+        schemes: &[&str],
+        credentials: Option<Credentials<'_>>,
+    ) -> Result<(), InvocationError> {
+        if self.written > 0 {
+            self.writer.raw(",")?;
+        }
+        self.written += 1;
+        let server = if self.branches == 1 {
+            self.server
+        } else {
+            None
+        };
+        let w = &mut self.writer;
+        if self.branches > 1 {
+            w.raw("{")?;
+        }
+        w.raw("\"title\":")?;
+        w.string(title)?;
+        w.raw(",\"type\":\"object\",\"properties\":{")?;
+        let mut required = Vec::with_capacity(3);
+        if let Some(server) = server {
+            w.raw("\"server\":{\"const\":")?;
+            w.raw(server)?;
+            w.raw("},")?;
+            required.push("server");
+        }
+        w.raw("\"security\":")?;
+        w.schemes(schemes)?;
+        required.push("security");
+        if let Some(credentials) = credentials.filter(|c| !c.schemes.is_empty()) {
+            w.raw(",")?;
+            w.credentials(&credentials)?;
+            required.push("credentials");
+        }
+        w.raw("},\"required\":")?;
+        w.list(required)?;
+        w.raw("}")
+    }
+    /// The finished challenge, or a refusal when it would not fit or was left incomplete.
+    pub fn finish(mut self) -> Result<InvocationError, InvocationError> {
+        if self.written != self.branches {
+            return Err(InvocationError::refused());
+        }
+        if self.branches > 1 {
+            self.writer.raw("]}")?;
+        }
+        self.writer.raw("}")?;
+        finish(self.writer)
+    }
+}
+
+/// The `server` branch of a base URL of the caller's own, which replaces the effective
+/// servers.
+const BASE_URL: &str = "{\"title\":\"A base URL of the caller's own\",\"type\":\"object\",\"properties\":{\"baseUrl\":{\"type\":\"string\",\"format\":\"uri\",\"description\":\"An absolute http or https URL with no userinfo, query or fragment; it replaces the operation's servers.\"}},\"required\":[\"baseUrl\"]}";
+
+/// A challenge asking for `server.url`, one of `urls`, with the variables already chosen,
+/// `kept` (each name and value as JSON text), required again unchanged and the variables
+/// `named`, each a string, required beside them; or, when `base_url` allows it, for a base
+/// URL of the caller's own instead. With nothing named, the kept variables are the whole
+/// `variables` value. The two are titled `oneOf` branches, and a `server` holding both
+/// satisfies neither alone, so an answer keeps every choice already made (OA31-131).
+/// Without a base URL the declared server is the whole `server` schema.
+pub(crate) fn server(
+    message: &str,
+    urls: &[&str],
+    kept: &[(&str, &str)],
+    named: &[&str],
+    base_url: bool,
+    limit: usize,
+) -> Stop {
+    let built = (|| {
+        let mut w = Bounded::new(limit);
+        w.raw("{\"message\":")?;
+        w.string(message)?;
+        w.raw(",\"schema\":{\"type\":\"object\",\"properties\":{\"server\":")?;
+        if base_url {
+            w.raw("{\"oneOf\":[")?;
+        }
+        w.raw("{\"title\":\"A declared server\",\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"enum\":")?;
+        w.list(urls.iter().copied())?;
+        w.raw("}")?;
+        if named.is_empty() && !kept.is_empty() {
+            w.raw(",\"variables\":{\"const\":{")?;
+            for (i, (name, value)) in kept.iter().enumerate() {
+                if i > 0 {
+                    w.raw(",")?;
+                }
+                w.raw(name)?;
+                w.raw(":")?;
+                w.raw(value)?;
+            }
+            w.raw("}}},\"required\":[\"url\",\"variables\"]}")?;
+        } else if !named.is_empty() {
+            w.raw(",\"variables\":{\"type\":\"object\",\"properties\":{")?;
+            for (i, (name, value)) in kept.iter().enumerate() {
+                if i > 0 {
+                    w.raw(",")?;
+                }
+                w.raw(name)?;
+                w.raw(":{\"const\":")?;
+                w.raw(value)?;
+                w.raw("}")?;
+            }
+            for (i, name) in named.iter().enumerate() {
+                if i > 0 || !kept.is_empty() {
+                    w.raw(",")?;
+                }
+                w.string(name)?;
+                w.raw(":{\"type\":\"string\"}")?;
+            }
+            w.raw("},\"required\":[")?;
+            for (i, (name, _)) in kept.iter().enumerate() {
+                if i > 0 {
+                    w.raw(",")?;
+                }
+                w.raw(name)?;
+            }
+            for (i, name) in named.iter().enumerate() {
+                if i > 0 || !kept.is_empty() {
+                    w.raw(",")?;
+                }
+                w.string(name)?;
+            }
+            w.raw("]}},\"required\":[\"url\",\"variables\"]}")?;
+        } else {
+            w.raw("},\"required\":[\"url\"]}")?;
+        }
+        if base_url {
+            w.raw(",")?;
+            w.raw(BASE_URL)?;
+            w.raw("]}")?;
+        }
+        w.raw("},\"required\":[\"server\"]}}")?;
+        finish(w)
+    })();
+    offered(built)
+}
+
+/// A challenge asking for a base URL of the caller's own, the only server that can stand
+/// for a relative server URL with no base an HTTP request can be sent from.
+pub(crate) fn base_url(message: &str, limit: usize) -> Stop {
+    let built = (|| {
+        let mut w = Bounded::new(limit);
+        w.raw("{\"message\":")?;
+        w.string(message)?;
+        w.raw(",\"schema\":{\"type\":\"object\",\"properties\":{\"server\":")?;
+        w.raw(BASE_URL)?;
+        w.raw("},\"required\":[\"server\"]}}")?;
+        finish(w)
+    })();
+    offered(built)
+}
+
+fn finish(writer: Bounded) -> Result<InvocationError, InvocationError> {
+    let v = JsonValue::parse(writer.text()?).map_err(|_| InvocationError::refused())?;
+    ContextChallenge::try_from(v)
+        .map(InvocationError::challenge)
+        .map_err(|_| InvocationError::refused())
+}
+
+/// Serialize incrementally through a bounded writer.
+struct Bounded {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+impl std::io::Write for Bounded {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > self.limit.saturating_sub(self.bytes.len()) {
+            return Err(std::io::Error::other("challenge limit"));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl Bounded {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: vec![],
+            limit,
+        }
+    }
+    fn raw(&mut self, s: &str) -> Result<(), InvocationError> {
+        std::io::Write::write_all(self, s.as_bytes()).map_err(|_| InvocationError::refused())
+    }
+    fn string(&mut self, s: &str) -> Result<(), InvocationError> {
+        serde_json_compat::to_writer(self, s).map_err(|_| InvocationError::refused())
+    }
+    fn list<'a>(
+        &mut self,
+        items: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), InvocationError> {
+        self.raw("[")?;
+        for (i, item) in items.into_iter().enumerate() {
+            if i > 0 {
+                self.raw(",")?;
+            }
+            self.string(item)?;
+        }
+        self.raw("]")
+    }
+    fn text(self) -> Result<String, InvocationError> {
+        String::from_utf8(self.bytes).map_err(|_| InvocationError::refused())
+    }
+    /// The schema of an exact set of scheme names; empty is the anonymous alternative.
+    fn schemes(&mut self, names: &[&str]) -> Result<(), InvocationError> {
+        if names.is_empty() {
+            return self.raw("{\"const\":[]}");
+        }
+        let count = names.len().to_string();
+        self.raw("{\"type\":\"array\",\"uniqueItems\":true,\"minItems\":")?;
+        self.raw(&count)?;
+        self.raw(",\"maxItems\":")?;
+        self.raw(&count)?;
+        self.raw(",\"items\":{\"enum\":")?;
+        self.list(names.iter().copied())?;
+        self.raw("}}")
+    }
+    /// `"credentials"`: under the destination origin, each named secret string, all required.
+    fn credentials(&mut self, credentials: &Credentials<'_>) -> Result<(), InvocationError> {
+        self.raw("\"credentials\":{\"type\":\"object\",\"properties\":{")?;
+        self.string(credentials.origin)?;
+        self.raw(":{\"type\":\"object\",\"properties\":{")?;
+        for (i, (name, secret)) in credentials.schemes.iter().enumerate() {
+            if i > 0 {
+                self.raw(",")?;
+            }
+            self.string(name)?;
+            if secret.basic {
+                self.raw(":{\"type\":\"object\",\"properties\":{\"username\":{\"type\":\"string\",\"writeOnly\":true},\"password\":{\"type\":\"string\",\"writeOnly\":true}},\"required\":[\"username\",\"password\"],\"additionalProperties\":false,\"description\":")?;
+            } else {
+                self.raw(":{\"type\":\"string\",\"writeOnly\":true,\"description\":")?;
+            }
+            self.string(secret.description)?;
+            if let Some(annotation) = secret.oauth2 {
+                self.raw(",\"oauth2\":")?;
+                self.raw(annotation)?;
+            }
+            self.raw("}")?;
+        }
+        self.raw("},\"required\":")?;
+        self.list(credentials.schemes.iter().map(|(name, _)| *name))?;
+        self.raw("}},\"required\":")?;
+        self.list([credentials.origin])?;
+        self.raw("}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json_compat::{Value, json};
+    fn schema(error: InvocationError) -> Value {
+        let data = error.context_required().unwrap();
+        serde_json_compat::from_str(data.value().value().get("schema").unwrap().text()).unwrap()
+    }
+    fn secret(description: &str) -> Secret<'_> {
+        Secret {
+            description,
+            basic: false,
+            oauth2: None,
+        }
+    }
+    fn challenge(limit: usize) -> Result<InvocationError, InvocationError> {
+        let mut c = Challenge::new("Supply a token.", None, 1, limit)?;
+        let schemes = [("Token", secret("A bearer token."))];
+        c.branch(
+            "Token",
+            &["Token"],
+            Some(Credentials {
+                origin: "https://a.test",
+                schemes: &schemes,
+            }),
+        )?;
+        c.finish()
+    }
+    #[test]
+    fn exact_challenge_budget_and_one_over() {
+        let e = challenge(4096).unwrap();
+        let full = e.to_json().unwrap();
+        let n = full.get("data").expect("challenge data").text().len();
+        assert!(challenge(n).is_ok());
+        assert_eq!(challenge(n - 1).unwrap_err().code(), "ERR_REFUSED");
+    }
+    #[test]
+    fn a_single_alternative_is_the_schema_itself() {
+        let schema = schema(challenge(4096).unwrap());
+        assert_eq!(
+            schema,
+            json!({
+                "title": "Token",
+                "type": "object",
+                "properties": {
+                    "security": {"type": "array", "uniqueItems": true, "minItems": 1, "maxItems": 1, "items": {"enum": ["Token"]}},
+                    "credentials": {
+                        "type": "object",
+                        "properties": {"https://a.test": {
+                            "type": "object",
+                            "properties": {"Token": {"type": "string", "writeOnly": true, "description": "A bearer token."}},
+                            "required": ["Token"]
+                        }},
+                        "required": ["https://a.test"]
+                    }
+                },
+                "required": ["security", "credentials"]
+            })
+        );
+    }
+    #[test]
+    fn server_challenges_are_bounded_and_carry_supplied_variables() {
+        let server = |message, urls, kept, named, limit| {
+            InvocationError::from(server(message, urls, kept, named, true, limit))
+        };
+        let base_url = |message, limit| InvocationError::from(base_url(message, limit));
+        let urls = ["https://one.test", "https://two.test"];
+        assert_eq!(
+            server("Choose.", &urls, &[], &[], 4096).code(),
+            "CONTEXT_REQUIRED"
+        );
+        assert_eq!(server("Choose.", &urls, &[], &[], 64).code(), "ERR_REFUSED");
+        let with = schema(server(
+            "Choose.",
+            &urls,
+            &[(r#""region""#, r#""eu""#)],
+            &[],
+            4096,
+        ));
+        assert_eq!(
+            with["properties"]["server"]["oneOf"][0],
+            json!({
+                "title": "A declared server",
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "enum": urls},
+                    "variables": {"const": {"region": "eu"}}
+                },
+                "required": ["url", "variables"]
+            })
+        );
+        // A base URL of the caller's own is the other branch, and the only one when the
+        // server needs it.
+        let base = serde_json_compat::from_str::<Value>(BASE_URL).unwrap();
+        assert_eq!(with["properties"]["server"]["oneOf"][1], base);
+        assert_eq!(
+            with["properties"]["server"]["oneOf"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let only = schema(base_url("Supply a base URL.", 4096));
+        assert_eq!(only["properties"]["server"], base);
+        assert_eq!(only["required"], json!(["server"]));
+        assert_eq!(base["required"], json!(["baseUrl"]));
+        assert_eq!(base_url("Supply a base URL.", 64).code(), "ERR_REFUSED");
+    }
+    #[test]
+    fn branches_require_their_exact_scheme_sets_after_the_server_applied() {
+        let server = r#"{"url":"https://two.test"}"#;
+        let mut c = Challenge::new("Choose.", Some(server), 2, 4096).unwrap();
+        let schemes = [("A", secret("A key."))];
+        c.branch(
+            "A",
+            &["A"],
+            Some(Credentials {
+                origin: "https://two.test",
+                schemes: &schemes,
+            }),
+        )
+        .unwrap();
+        c.branch("No credentials", &[], None).unwrap();
+        let schema = schema(c.finish().unwrap());
+        // The server applied is required once, beside the branches.
+        assert_eq!(schema["required"], json!(["server"]));
+        assert_eq!(
+            schema["properties"]["server"],
+            json!({"const": {"url": "https://two.test"}})
+        );
+        assert_eq!(
+            schema["oneOf"][0]["required"],
+            json!(["security", "credentials"])
+        );
+        assert_eq!(
+            schema["oneOf"][0]["properties"]["security"]["items"]["enum"],
+            json!(["A"])
+        );
+        assert_eq!(
+            schema["oneOf"][1],
+            json!({"title": "No credentials", "type": "object", "properties": {"security": {"const": []}}, "required": ["security"]})
+        );
+        // A challenge whose branches were not all written is never offered.
+        let mut short = Challenge::new("Choose.", None, 2, 4096).unwrap();
+        short.branch("A", &["A"], None).unwrap();
+        assert!(short.finish().is_err());
+    }
+    #[test]
+    fn a_large_server_applied_is_written_once() {
+        let large = format!(r#"{{"variables":{{"host":"{}"}}}}"#, "h".repeat(20000));
+        let mut c = Challenge::new("Choose.", Some(&large), 3, 1 << 20).unwrap();
+        for names in [&["A"][..], &["B"], &[]] {
+            c.branch("title", names, None).unwrap();
+        }
+        let text = c.finish().unwrap().to_json().unwrap().text().to_owned();
+        assert_eq!(text.matches(&"h".repeat(20000)).count(), 1);
+        assert!(text.len() < 20000 + 4096, "{}", text.len());
+    }
+}

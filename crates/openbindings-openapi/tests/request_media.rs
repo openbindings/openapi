@@ -1,25 +1,19 @@
 //! Request media: a supplied body is sent as the operation's one declared media type, or
-//! the one JSON type among several, counting concrete JSON keys only; a declared range
-//! resolves to `application/json` only as the one declared key or when the caller chooses
-//! it; otherwise the caller names a declared key at `<kind>.requestMedia`. In the 3.0 kind
-//! a GET, HEAD or DELETE request body has no meaning; in the 3.1 kind it is sent when
-//! declared.
+//! the one concrete JSON type among several (every `+json` type counts); a single declared
+//! `*/*` or `application/*` resolves to `application/json`. Otherwise the binding names
+//! the media in `media`, a concrete type matched to the most specific declared key, and
+//! without it no body is sent. Two keys with one type and subtype make the body unusable.
+//! In the 3.0 kind a GET, HEAD or DELETE request body has no meaning; in the 3.1 kind it is
+//! sent when declared.
+#[path = "support/sdk.rs"]
+mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
-use openbindings::Document;
-use openbindings_interface_synthesis::{
-    CoverageStatus, SynthesisRequest, SynthesisSource, Synthesizer,
-};
-use openbindings_openapi::{
-    KIND_30, KIND_31, OpenApi, REQUEST_MEDIA_POINT_30, REQUEST_MEDIA_POINT_31,
-};
+use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
 use serde_json_compat::{Value, json};
-use wire::{Seen, Wire, call, challenge, host, source};
+use wire::{Seen, Source, Wire, call_bound, host, source};
 
-const KINDS: [(&str, &str, &str); 2] = [
-    (KIND_31, "3.1.2", REQUEST_MEDIA_POINT_31),
-    (KIND_30, "3.0.4", REQUEST_MEDIA_POINT_30),
-];
+const KINDS: [(&str, &str); 2] = [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")];
 
 fn document(version: &str) -> Value {
     let post = |keys: &[&str]| {
@@ -44,6 +38,11 @@ fn document(version: &str) -> Value {
             "/json-and-range": post(&["application/json", "*/*"]),
             "/vendor-and-range": post(&["application/vnd.acme+json", "*/*"]),
             "/json-spellings": post(&["application/json", "Application/JSON", "text/plain"]),
+            "/profiles": post(&[
+                "application/ld+json; profile=\"https://p.example/A\"",
+                "application/ld+json; profile=\"https://p.example/a\""
+            ]),
+            "/json-and-gltf": post(&["application/json", "model/gltf+json"]),
             "/text-and-range": post(&["text/plain", "*/*"]),
             "/xml-and-range": post(&["application/xml", "application/*"]),
             "/two-ranges": post(&["*/*", "application/*"]),
@@ -53,24 +52,25 @@ fn document(version: &str) -> Value {
         }
     })
 }
-fn choose(point: &str, key: Value) -> Value {
-    json!({"configuration": {point: key}})
-}
 async fn send(
-    src: &openbindings::Source,
+    src: &Source,
     path: &str,
     method: &str,
+    media: Option<&str>,
     input: &str,
-    context: Option<&Value>,
 ) -> Result<Wire, openbindings_invocation::InvocationError> {
+    let mut binding = json!({"path": path, "method": method});
+    if let Some(media) = media {
+        binding["media"] = json!(media);
+    }
     let seen = Seen::default();
     let provider = OpenApi::default().with_transport(host(seen.clone()));
-    let result = call(&provider, src, path, method, &[input], context).await;
+    let result = call_bound(&provider, src, &binding, &[input], None).await;
     let seen = seen.borrow();
     match result {
         Ok(()) => Ok(seen[0].clone()),
         Err(error) => {
-            assert!(seen.is_empty(), "a refusal or challenge precedes the host");
+            assert!(seen.is_empty(), "a refusal precedes the host");
             Err(error)
         }
     }
@@ -78,7 +78,7 @@ async fn send(
 
 #[tokio::test]
 async fn the_declared_media_decide_when_they_can() {
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, &document(version), None);
         for (path, media) in [
             ("/json", "application/json"),
@@ -91,7 +91,7 @@ async fn the_declared_media_decide_when_they_can() {
             // Only concrete JSON keys count.
             ("/vendor-and-range", "application/vnd.acme+json"),
         ] {
-            let wire = send(&src, path, "post", r#"{"body":{"n":1.50}}"#, None)
+            let wire = send(&src, path, "post", None, r#"{"body":{"n":1.50}}"#)
                 .await
                 .unwrap();
             assert_eq!(wire.header("content-type"), Some(media), "{version} {path}");
@@ -101,222 +101,241 @@ async fn the_declared_media_decide_when_they_can() {
 }
 
 #[tokio::test]
-async fn otherwise_the_caller_names_a_declared_key() {
-    for (kind, version, point) in KINDS {
+async fn without_media_a_body_the_declarations_do_not_place_is_refused() {
+    for (kind, version) in KINDS {
         let src = source(kind, &document(version), None);
-        for context in [None, Some(json!({"configuration": {}}))] {
-            let error = send(
-                &src,
-                "/two-json",
-                "post",
-                r#"{"body":{}}"#,
-                context.as_ref(),
-            )
-            .await
-            .unwrap_err();
-            let challenge = challenge(&error);
-            assert_eq!(
-                challenge["alternatives"],
-                json!([{"requirements": [{
-                    "type": "config.value",
-                    "point": point,
-                    "path": "",
-                    "schema": {"type": "string", "enum": ["application/json", "application/merge-patch+json"]}
-                }]}]),
-                "{version}"
-            );
-            assert!(challenge["target"].as_str().unwrap().contains("/two-json"));
+        for path in [
+            "/two-json",
+            // Every `+json` type counts as a concrete JSON type, whatever its top-level type.
+            "/json-and-gltf",
+            // A range beside other keys is never sent unasked.
+            "/text-and-range",
+            "/xml-and-range",
+            "/two-ranges",
+        ] {
+            let error = send(&src, path, "post", None, r#"{"body":{}}"#)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), "ERR_REFUSED", "{version} {path}");
+            // Without a body there is no media to choose.
+            let wire = send(&src, path, "post", None, "{}").await.unwrap();
+            assert_eq!(wire.header("content-type"), None);
+            assert_eq!(wire.body, None);
         }
-        for key in ["application/merge-patch+json", "application/json"] {
-            let wire = send(
-                &src,
-                "/two-json",
-                "post",
-                r#"{"body":{}}"#,
-                Some(&choose(point, json!(key))),
-            )
-            .await
-            .unwrap();
-            assert_eq!(wire.header("content-type"), Some(key));
+        // Context no longer names request media: an earlier point there means nothing.
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        let earlier = json!({"configuration": {
+            format!("{}.requestMedia", kind.replace(".r3", ".r2")): "application/json"
+        }});
+        let error = call_bound(
+            &provider,
+            &src,
+            &json!({"path": "/two-json", "method": "post"}),
+            &[r#"{"body":{}}"#],
+            Some(&earlier),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "ERR_REFUSED");
+        assert!(seen.borrow().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn media_applies_the_most_specific_declared_key() {
+    for (kind, version) in KINDS {
+        let src = source(kind, &document(version), None);
+        for (path, media) in [
+            ("/two-json", "application/merge-patch+json"),
+            ("/two-json", "application/json"),
+            ("/json-and-gltf", "application/json"),
+            // A `+json` subtype is JSON under any top-level type.
+            ("/json-and-gltf", "model/gltf+json"),
+            // A range applies to a concrete JSON type it matches, sent as written.
+            ("/text-and-range", "application/json"),
+            ("/xml-and-range", "application/vnd.acme+json"),
+            ("/two-ranges", "application/json"),
+            // Types and subtypes compare ignoring case; `Content-Type` is `media` as written.
+            ("/json", "Application/JSON"),
+            // A `media` that agrees with the declarations changes nothing.
+            ("/among-others", "application/json"),
+        ] {
+            let wire = send(&src, path, "post", Some(media), r#"{"body":{"n":1}}"#)
+                .await
+                .unwrap();
+            assert_eq!(wire.header("content-type"), Some(media), "{version} {path}");
+            assert_eq!(wire.body.as_deref(), Some(r#"{"n":1}"#));
         }
-        // A choice names a declared key exactly; a declared non-JSON key is not sent.
-        for (path, key) in [
-            ("/two-json", json!("text/plain")),
-            ("/two-json", json!("application/problem+json")),
-            ("/two-json", json!("APPLICATION/JSON")),
-            ("/two-json", json!(["application/json"])),
-            ("/two-json", json!({"key": "application/json"})),
-            ("/among-others", json!("text/plain")),
-            ("/json", json!("application/xml")),
+        // An unmatched concrete media type matters only when sending content (OA31-033).
+        // A malformed binding media is refused even without content (OA31-024).
+        for (path, media) in [
+            ("/json", "application/xml"),
+            ("/two-json", "application/problem+json"),
+            ("/two-json", "*/*"),
+            ("/json", "application/*"),
+            ("/json", "json"),
         ] {
             assert_eq!(
-                send(
-                    &src,
-                    path,
-                    "post",
-                    r#"{"body":{}}"#,
-                    Some(&choose(point, key.clone()))
-                )
+                send(&src, path, "post", Some(media), r#"{"body":{}}"#)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED"
+            );
+            assert_eq!(
+                send(&src, path, "post", Some(media), "{}").await.is_ok(),
+                matches!(media, "application/xml" | "application/problem+json"),
+                "{version} {path} {media}"
+            );
+        }
+        // Any media type goes by the content table's row: text is a string's UTF-8 octets,
+        // and another type the octets a canonical Base64 string encodes.
+        for (path, media, input) in [
+            ("/text-and-range", "text/plain", r#"{"body":"x"}"#),
+            ("/xml-and-range", "application/xml", r#"{"body":"eA=="}"#),
+            ("/two-json", "text/plain", r#"{"body":"x"}"#),
+        ] {
+            let wire = send(&src, path, "post", Some(media), input).await.unwrap();
+            assert_eq!(wire.header("content-type"), Some(media), "{version} {path}");
+            assert_eq!(wire.body.as_deref(), Some("x"), "{version} {path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn one_media_type_declared_twice_makes_the_body_unusable() {
+    for (kind, version) in KINDS {
+        let src = source(kind, &document(version), None);
+        // `application/json` and `Application/JSON` are one media type, so neither key
+        // applies more than the other, and no body is sent with or without `media`.
+        for media in [None, Some("application/json")] {
+            assert_eq!(
+                send(&src, "/json-spellings", "post", media, r#"{"body":{}}"#)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED",
+                "{version} {media:?}"
+            );
+            // A call without content does not depend on the request body.
+            assert!(
+                send(&src, "/json-spellings", "post", media, "{}")
+                    .await
+                    .is_ok()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn declared_media_parameters_take_part_in_matching() {
+    for (kind, version) in KINDS {
+        let src = source(kind, &document(version), None);
+        // Two keys that differ in a parameter are two media types. Without `media` neither
+        // is the one concrete JSON type, so no body is sent.
+        assert_eq!(
+            send(&src, "/profiles", "post", None, r#"{"body":{}}"#)
                 .await
                 .unwrap_err()
                 .code(),
+            "ERR_REFUSED",
+            "{version}"
+        );
+        // `media` carrying one key's parameter applies that key, and is sent as written.
+        let media = "application/ld+json; profile=\"https://p.example/a\"";
+        let wire = send(&src, "/profiles", "post", Some(media), r#"{"body":{}}"#)
+            .await
+            .unwrap();
+        assert_eq!(wire.header("content-type"), Some(media), "{version}");
+        // With neither parameter, content cannot be sent. Omission remains possible.
+        assert_eq!(
+            send(
+                &src,
+                "/profiles",
+                "post",
+                Some("application/ld+json"),
+                r#"{"body":{}}"#
+            )
+            .await
+            .unwrap_err()
+            .code(),
+            "ERR_REFUSED"
+        );
+        assert!(
+            send(&src, "/profiles", "post", Some("application/ld+json"), "{}")
+                .await
+                .unwrap()
+                .body
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn text_and_binary_bodies_follow_the_content_table() {
+    for (kind, version) in KINDS {
+        let src = source(kind, &document(version), None);
+        let result = sdk::pulled(&OpenApi::default(), kind, &src.data).await;
+        for path in ["/text-range", "/text"] {
+            assert!(
+                sdk::binding_for(&result, path, "post").is_some(),
+                "{version} {path}"
+            );
+            // Without `media` neither declaration decides a media type.
+            assert_eq!(
+                send(&src, path, "post", None, r#"{"body":"x"}"#)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED"
+            );
+            let wire = send(&src, path, "post", Some("text/plain"), r#"{"body":"x"}"#)
+                .await
+                .unwrap();
+            assert_eq!(wire.body.as_deref(), Some("x"), "{version} {path}");
+        }
+        for (media, input) in [
+            // Text is a string; a non-ASCII one needs `charset=utf-8`, and no other
+            // charset than UTF-8 or US-ASCII is sent.
+            ("text/plain", r#"{"body":1}"#),
+            ("text/plain", r#"{"body":"caf\u00e9"}"#),
+            ("text/plain; charset=iso-8859-1", r#"{"body":"x"}"#),
+            // Other media take canonical Base64 only.
+            ("application/xml", r#"{"body":"eA"}"#),
+            ("application/xml", r#"{"body":"eB=="}"#),
+            ("application/xml", r#"{"body":"e A=="}"#),
+        ] {
+            let path = if media.starts_with("text") {
+                "/text-range"
+            } else {
+                "/text"
+            };
+            assert_eq!(
+                send(&src, path, "post", Some(media), input)
+                    .await
+                    .unwrap_err()
+                    .code(),
                 "ERR_REFUSED",
-                "{version} {path} {key}"
+                "{version} {media} {input}"
             );
         }
-        // A choice that agrees with the declarations changes nothing.
         let wire = send(
             &src,
-            "/among-others",
+            "/text-range",
             "post",
-            r#"{"body":{}}"#,
-            Some(&choose(point, json!("application/json"))),
+            Some("text/plain; charset=utf-8"),
+            r#"{"body":"caf\u00e9"}"#,
         )
         .await
         .unwrap();
-        assert_eq!(wire.header("content-type"), Some("application/json"));
-        // Without a body there is no media to choose.
-        let wire = send(&src, "/two-json", "post", "{}", None).await.unwrap();
-        assert_eq!(wire.header("content-type"), None);
-        assert_eq!(wire.body, None);
-    }
-}
-
-#[tokio::test]
-async fn a_range_beside_other_keys_is_sent_only_when_chosen() {
-    for (kind, version, point) in KINDS {
-        let src = source(kind, &document(version), None);
-        for (path, choices) in [
-            ("/text-and-range", &["*/*"][..]),
-            ("/xml-and-range", &["application/*"]),
-            ("/two-ranges", &["*/*", "application/*"]),
-        ] {
-            // No JSON is sent unasked: the caller chooses among the keys that can be sent.
-            let error = send(&src, path, "post", r#"{"body":{"n":1}}"#, None)
-                .await
-                .unwrap_err();
-            assert_eq!(
-                challenge(&error)["alternatives"],
-                json!([{"requirements": [{
-                    "type": "config.value",
-                    "point": point,
-                    "path": "",
-                    "schema": {"type": "string", "enum": choices}
-                }]}]),
-                "{version} {path}"
-            );
-            // Chosen, a range is sent as `application/json`.
-            for key in choices {
-                let wire = send(
-                    &src,
-                    path,
-                    "post",
-                    r#"{"body":{"n":1}}"#,
-                    Some(&choose(point, json!(key))),
-                )
-                .await
-                .unwrap();
-                assert_eq!(wire.header("content-type"), Some("application/json"));
-                assert_eq!(wire.body.as_deref(), Some(r#"{"n":1}"#));
-            }
-        }
-        // A declared key that is not JSON stays refused when chosen.
-        for (path, key) in [
-            ("/text-and-range", "text/plain"),
-            ("/xml-and-range", "application/xml"),
-        ] {
-            assert_eq!(
-                send(
-                    &src,
-                    path,
-                    "post",
-                    r#"{"body":{}}"#,
-                    Some(&choose(point, json!(key)))
-                )
-                .await
-                .unwrap_err()
-                .code(),
-                "ERR_REFUSED",
-                "{version} {path}"
-            );
-        }
-    }
-}
-
-#[tokio::test]
-async fn one_json_type_spelled_twice_counts_once() {
-    for (kind, version, point) in KINDS {
-        let src = source(kind, &document(version), None);
-        // Counted once, the two spellings ask for no choice. The client matches both
-        // declarations alike, so the request refuses before it is sent, and so does either
-        // spelling chosen.
-        for context in [
-            None,
-            Some(choose(point, json!("application/json"))),
-            Some(choose(point, json!("Application/JSON"))),
-        ] {
-            assert_eq!(
-                send(
-                    &src,
-                    "/json-spellings",
-                    "post",
-                    r#"{"body":{}}"#,
-                    context.as_ref()
-                )
-                .await
-                .unwrap_err()
-                .code(),
-                "ERR_REFUSED",
-                "{version} {context:?}"
-            );
-        }
-    }
-}
-
-#[tokio::test]
-async fn request_bodies_without_json_media_are_implementation_unsupported() {
-    for (kind, version, point) in KINDS {
-        let src = source(kind, &document(version), None);
-        let sources = [SynthesisSource {
-            name: None,
-            source: &src,
-        }];
-        let result = Synthesizer::new(OpenApi::default())
-            .synthesize_with_coverage(&SynthesisRequest {
-                sources: &sources,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        for path in ["/text-range", "/text"] {
-            let reference = format!("/paths/{}/post", path.replace('/', "~1"));
-            assert!(
-                result
-                    .coverage()
-                    .entries()
-                    .iter()
-                    .any(|e| e.source_ref == reference
-                        && e.status == CoverageStatus::ImplementationUnsupported
-                        && e.reason_code.as_deref()
-                            == Some("openbindings.openapi.request-media-unimplemented")),
-                "{version} {path}"
-            );
-            for context in [None, Some(choose(point, json!("text/plain")))] {
-                assert_eq!(
-                    send(&src, path, "post", r#"{"body":"x"}"#, context.as_ref())
-                        .await
-                        .unwrap_err()
-                        .code(),
-                    "ERR_REFUSED"
-                );
-            }
-        }
+        assert_eq!(wire.body.as_deref(), Some("café"), "{version}");
     }
 }
 
 #[tokio::test]
 async fn a_get_or_delete_request_body_has_meaning_only_in_the_31_kind() {
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         let body = json!({"content": {"application/json": {}}});
         let empty = json!({"204": {"description": "empty"}});
         let document = json!({
@@ -329,31 +348,19 @@ async fn a_get_or_delete_request_body_has_meaning_only_in_the_31_kind() {
             }}
         });
         let src = source(kind, &document, None);
-        let sources = [SynthesisSource {
-            name: Some("api"),
-            source: &src,
-        }];
-        let synthesized = Synthesizer::new(OpenApi::default())
-            .synthesize(&SynthesisRequest {
-                sources: &sources,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        let synthesized = Document::parse(synthesized.as_document().value().text()).unwrap();
+        let pulled = sdk::pulled(&OpenApi::default(), kind, &src.data).await;
         let meaningful = kind == KIND_31;
-        for operation in synthesized.operations().unwrap() {
-            let input: Value =
-                serde_json_compat::from_str(operation.input().unwrap().text()).unwrap();
+        let operations = sdk::added_operations(&pulled);
+        assert_eq!(operations.len(), 2);
+        for (key, operation) in operations {
             assert_eq!(
-                input["properties"].get("body").is_some(),
+                operation["input"]["properties"].get("body").is_some(),
                 meaningful,
-                "{version} {}",
-                operation.key()
+                "{version} {key}"
             );
         }
         for method in ["get", "delete"] {
-            let sent = send(&src, "/search", method, r#"{"body":{"q":"x"}}"#, None).await;
+            let sent = send(&src, "/search", method, None, r#"{"body":{"q":"x"}}"#).await;
             if meaningful {
                 let wire = sent.unwrap();
                 assert_eq!(wire.body.as_deref(), Some(r#"{"q":"x"}"#));
@@ -366,9 +373,1407 @@ async fn a_get_or_delete_request_body_has_meaning_only_in_the_31_kind() {
                 );
             }
             // Without a body, both kinds send none.
-            let wire = send(&src, "/search", method, "{}", None).await.unwrap();
+            let wire = send(&src, "/search", method, None, "{}").await.unwrap();
             assert_eq!(wire.body, None);
             assert_eq!(wire.header("content-type"), None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn form_bodies_are_fields_in_name_order_and_media_values_form_serialized() {
+    for (kind, version) in KINDS {
+        let form = |schema: Value, encoding: Value| {
+            json!({"post": {
+                "requestBody": {"content": {"application/x-www-form-urlencoded": {"schema": schema, "encoding": encoding}}},
+                "responses": {"204": {"description": "empty"}}
+            }})
+        };
+        let mut document = document(version);
+        let paths = document["paths"].as_object_mut().unwrap();
+        paths.insert("/form".into(), form(
+            json!({"type": "object", "properties": {
+                "n": {"type": "number"}, "o": {"type": "object"}, "b": {}, "d": {"type": "object"}
+            }}),
+            json!({"d": {"style": "deepObject", "explode": true}}),
+        ));
+        paths.insert(
+            "/contrast".into(),
+            form(
+                json!({"type": "object", "properties": {"v": {"type": "string"}, "w": {"type": "string"}, "a~ b": {"type": "string"}}}),
+                json!({"w": {"style": "form"}}),
+            ),
+        );
+        paths.insert(
+            "/reference".into(),
+            form(
+                json!({"type": "object", "properties": {"r": {"$ref": "#/components/schemas/R"}}}),
+                json!({}),
+            ),
+        );
+        paths.insert(
+            "/reserved".into(),
+            form(
+                json!({}),
+                json!({"v": {"allowReserved": true}, "w": {"explode": false, "allowReserved": true}}),
+            ),
+        );
+        paths.insert(
+            "/range".into(),
+            form(json!({}), json!({"v": {"contentType": "text/*"}})),
+        );
+        let src = source(kind, &document, None);
+        let body = r#"{"body":{"o":{"z":1,"a":"~*"},"n":1e2,"b":"AAE=","d":{"k":"v"}}}"#;
+        // Names in UTF-16 order; a number as its numeral, an object as compact JSON with
+        // sorted members, and deepObject brackets encoded. A schema without `type` is Base64
+        // octets in 3.1 (OA31-078) and follows the value in 3.0, here text (OA30-016). A
+        // media-branch value takes the URL Standard's form serializer, so `*` stays and `~`
+        // is `%7E`.
+        let wire = send(&src, "/form", "post", None, body).await.unwrap();
+        let untyped = if version.starts_with("3.0") {
+            "b=AAE%3D"
+        } else {
+            "b=%00%01"
+        };
+        assert_eq!(
+            wire.body.as_deref(),
+            Some(
+                format!("{untyped}&d%5Bk%5D=v&n=100&o=%7B%22a%22%3A%22%7E*%22%2C%22z%22%3A1%7D")
+                    .as_str()
+            ),
+            "{version}"
+        );
+        // A media-branch name and value spell a space `+`, keep `*` and encode `~`, and a
+        // line break is `%0D%0A`; a style-branch value is encoded as in a query, a space
+        // `%20`, `*` `%2A` and `~` kept.
+        let wire = send(
+            &src,
+            "/contrast",
+            "post",
+            None,
+            r#"{"body":{"v":"a b*~+\n","w":"a b*~+","a~ b":"x"}}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            wire.body.as_deref(),
+            Some("a%7E+b=x&v=a+b*%7E%2B%0D%0A&w=a%20b%2A~%2B"),
+            "{version}"
+        );
+        // Under `allowReserved` a style-branch value's reserved characters and valid triples
+        // pass, but for `#`, `&`, `+`, `=`, `[`, `]` and `'`; a `,` that passes cannot join a
+        // value that is not exploded (OA31-066, OA31-067).
+        let wire = send(
+            &src,
+            "/reserved",
+            "post",
+            None,
+            r#"{"body":{"v":"a/b'#c,d%2F%z","w":["a/b","c"]}}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            wire.body.as_deref(),
+            Some("v=a/b%27%23c,d%2F%25z&w=a/b,c"),
+            "{version}"
+        );
+        assert_eq!(
+            send(&src, "/reserved", "post", None, r#"{"body":{"w":["a,b"]}}"#)
+                .await
+                .unwrap_err()
+                .code(),
+            "ERR_REFUSED",
+            "{version}"
+        );
+        // Not implemented here, and refused before sending: a property schema reached
+        // through `$ref`, and a `contentType` range, which the kinds exclude.
+        for path in ["/reference", "/range"] {
+            assert_eq!(
+                send(&src, path, "post", None, r#"{"body":{"r":"x","v":"x"}}"#)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED",
+                "{version} {path}"
+            );
+        }
+        // A body that is not an object cannot be form content.
+        assert_eq!(
+            send(&src, "/form", "post", None, r#"{"body":"n=1"}"#)
+                .await
+                .unwrap_err()
+                .code(),
+            "ERR_REFUSED"
+        );
+    }
+}
+
+#[tokio::test]
+async fn multipart_bodies_are_parts_in_name_order_framed_by_the_client() {
+    for (kind, version) in KINDS {
+        let multipart = |schema: Value, encoding: Value| {
+            json!({"post": {
+                "requestBody": {"content": {"multipart/form-data": {"schema": schema, "encoding": encoding}}},
+                "responses": {"204": {"description": "empty"}}
+            }})
+        };
+        let mut document = document(version);
+        let paths = document["paths"].as_object_mut().unwrap();
+        paths.insert(
+            "/upload".into(),
+            multipart(
+                json!({"type": "object", "properties": {
+                    "tag": {"type": "array", "items": {"type": "string"}},
+                    "file": {},
+                    "meta": {"type": "object"},
+                    "n": {"type": "integer"},
+                    "png": {"type": "string"},
+                    "csv": {"type": "string"},
+                    "skip": {"type": "string"},
+                    "files": {"type": "array", "items": {}},
+                    "coded": {"type": "string", "contentEncoding": "base64"}
+                }}),
+                json!({"png": {"contentType": "image/png"}, "csv": {"contentType": "text/csv; charset=utf-8"}}),
+            ),
+        );
+        paths.insert(
+            "/styled".into(),
+            multipart(
+                json!({"type": "object", "properties": {"v": {"type": "string"}}}),
+                json!({"v": {"style": "form"}}),
+            ),
+        );
+        paths.insert(
+            "/required-header".into(),
+            multipart(
+                json!({"type": "object", "properties": {"f": {"type": "string"}, "g": {"type": "string"}}}),
+                json!({"f": {"headers": {"X-Part": {"required": true, "schema": {"type": "string"}}}}}),
+            ),
+        );
+        for media in ["multipart/form-data", "application/x-www-form-urlencoded"] {
+            paths.insert(
+                format!("/bad-type/{}", media.split('/').next().unwrap()),
+                json!({"post": {
+                    "requestBody": {"content": {media: {
+                        "schema": {"type": "object", "properties": {"f": {"type": "string"}, "g": {"type": "string"}}},
+                        "encoding": {"f": {"contentType": "not a media type"}}
+                    }}},
+                    "responses": {"204": {"description": "empty"}}
+                }}),
+            );
+        }
+        let src = source(kind, &document, None);
+        let body = r#"{"body":{"tag":["red",null,"blue"],"file":"AAE=","meta":{"z":1.50,"a":"x"},"n":1e2,"png":"AAE=","csv":"a,é","skip":null,"files":[]}}"#;
+        if version.starts_with("3.0") {
+            // In 3.0 a property schema without `type` follows the value (OA30-016), so
+            // `file`, a string, is a text part carrying the string itself. The other parts
+            // are 3.1's.
+            let wire = send(&src, "/upload", "post", None, body).await.unwrap();
+            let boundary = wire
+                .header("content-type")
+                .unwrap()
+                .strip_prefix("multipart/form-data; boundary=")
+                .unwrap()
+                .to_owned();
+            let part = |disposition: &str, media: &str, content: &str| {
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; {disposition}\r\nContent-Type: {media}\r\n\r\n{content}\r\n"
+                )
+            };
+            let expected = [
+                part(r#"name="csv""#, "text/csv; charset=utf-8", "a,é"),
+                part(r#"name="file""#, "text/plain", "AAE="),
+                part(r#"name="meta""#, "application/json", r#"{"a":"x","z":1.5}"#),
+                part(r#"name="n""#, "text/plain", "100"),
+                part(r#"name="png"; filename="blob""#, "image/png", "\u{0}\u{1}"),
+                part(r#"name="tag""#, "text/plain", "red"),
+                part(r#"name="tag""#, "text/plain", "blue"),
+                format!("--{boundary}--\r\n"),
+            ]
+            .concat();
+            assert_eq!(wire.body.as_deref(), Some(expected.as_str()), "{version}");
+            continue;
+        }
+        // Parts in UTF-16 order of their names, an array's items each a part, null and an
+        // empty array contributing nothing. A part carries its media type, `filename="blob"`
+        // when it is binary, and its content: text as written, JSON compact with sorted
+        // members and canonical numbers, and Base64 decoded.
+        let wire = send(&src, "/upload", "post", None, body).await.unwrap();
+        let content_type = wire.header("content-type").unwrap();
+        let boundary = content_type
+            .strip_prefix("multipart/form-data; boundary=")
+            .unwrap();
+        let part = |disposition: &str, media: &str, content: &str| {
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; {disposition}\r\nContent-Type: {media}\r\n\r\n{content}\r\n"
+            )
+        };
+        let expected = [
+            part(r#"name="csv""#, "text/csv; charset=utf-8", "a,é"),
+            part(
+                r#"name="file"; filename="blob""#,
+                "application/octet-stream",
+                "\u{0}\u{1}",
+            ),
+            part(r#"name="meta""#, "application/json", r#"{"a":"x","z":1.5}"#),
+            part(r#"name="n""#, "text/plain", "100"),
+            part(r#"name="png"; filename="blob""#, "image/png", "\u{0}\u{1}"),
+            part(r#"name="tag""#, "text/plain", "red"),
+            part(r#"name="tag""#, "text/plain", "blue"),
+            format!("--{boundary}--\r\n"),
+        ]
+        .concat();
+        assert_eq!(wire.body.as_deref(), Some(expected.as_str()), "{version}");
+        // A text part with no `charset` is sent as UTF-8 (OA31-074, ruling R3-7): RFC 7578
+        // gives a part the form's charset, UTF-8 when nothing names one.
+        let wire = send(&src, "/upload", "post", None, r#"{"body":{"n":"é"}}"#)
+            .await
+            .unwrap();
+        let boundary = wire
+            .header("content-type")
+            .unwrap()
+            .strip_prefix("multipart/form-data; boundary=")
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            wire.body.as_deref(),
+            Some(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"n\"\r\nContent-Type: text/plain\r\n\r\né\r\n--{boundary}--\r\n"
+                )
+                .as_str()
+            ),
+            "{version}"
+        );
+        // Cannot be sent: a string member with `contentEncoding`, and a part name holding `"`
+        // or a non-ASCII character.
+        for input in [
+            r#"{"body":{"coded":"AA=="}}"#,
+            r#"{"body":{"a\"b":"x"}}"#,
+            r#"{"body":{"é":"x"}}"#,
+        ] {
+            assert_eq!(
+                send(&src, "/upload", "post", None, input)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED",
+                "{version} {input}"
+            );
+        }
+        // A required Encoding header other than `Content-Type`, and a `contentType` that is
+        // not a media type, make the request body unusable, even when that member is not
+        // sent.
+        for (path, input) in [
+            ("/required-header", r#"{"body":{"g":"x"}}"#),
+            ("/bad-type/multipart", r#"{"body":{"g":"x"}}"#),
+            ("/bad-type/application", r#"{"body":{"g":"x"}}"#),
+        ] {
+            assert_eq!(
+                send(&src, path, "post", None, input)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED",
+                "{version} {path}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_style_branch_multipart_member_is_its_pairs_as_parts_without_content_type() {
+    // OA31-077 and OA31-082: a member whose Encoding Object sets `style`, `explode` or
+    // `allowReserved` is serialized as a query parameter with those fields would be, its
+    // `contentType` ignored, and each name/value pair is a part whose `Content-Disposition`
+    // carries the name and whose content is the value's UTF-8 octets, not percent-encoded,
+    // with no `Content-Type`. Object members go in name order and numbers are canonical.
+    let mut document = document("3.1.2");
+    document["paths"].as_object_mut().unwrap().insert(
+        "/styled".into(),
+        json!({"post": {
+            "requestBody": {"content": {"multipart/form-data": {
+                "schema": {"type": "object", "properties": {
+                    "v": {"type": "string"},
+                    "e": {"type": "array", "items": {"type": "string"}},
+                    "j": {"type": "array", "items": {"type": "string"}},
+                    "s": {"type": "array", "items": {"type": "string"}},
+                    "p": {"type": "array", "items": {"type": "string"}},
+                    "d": {"type": "object"},
+                    "o": {"type": "object"},
+                    "m": {"type": "object"},
+                    "r": {"type": "string"}
+                }},
+                "encoding": {
+                    "v": {"style": "form", "contentType": "application/json"},
+                    "e": {"explode": true},
+                    "j": {"style": "form", "explode": false},
+                    "s": {"style": "spaceDelimited", "explode": false},
+                    "p": {"style": "pipeDelimited", "explode": false},
+                    "d": {"style": "deepObject", "explode": true},
+                    "o": {"style": "form"},
+                    "m": {"contentType": "application/json"},
+                    "r": {"allowReserved": true}
+                }
+            }}},
+            "responses": {"204": {"description": "empty"}}
+        }}),
+    );
+    let src = source(KIND_31, &document, None);
+    let body = r#"{"body":{"v":"a b/c","e":["1","2"],"j":["a","b"],"s":["x","y"],"p":["x","y"],"d":{"b":1.50,"a":"x y"},"o":{"k":"v"},"m":{"n":1e2},"r":"a/b'#%2F"}}"#;
+    let wire = send(&src, "/styled", "post", None, body).await.unwrap();
+    let content_type = wire.header("content-type").unwrap();
+    let boundary = content_type
+        .strip_prefix("multipart/form-data; boundary=")
+        .unwrap();
+    let part = |name: &str, content: &str| {
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{content}\r\n"
+        )
+    };
+    let expected = [
+        part("d[a]", "x y"),
+        part("d[b]", "1.5"),
+        part("e", "1"),
+        part("e", "2"),
+        part("j", "a,b"),
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"m\"\r\nContent-Type: application/json\r\n\r\n{{\"n\":100}}\r\n"
+        ),
+        part("k", "v"),
+        part("p", "x|y"),
+        part("r", "a/b'#%2F"),
+        part("s", "x y"),
+        part("v", "a b/c"),
+        format!("--{boundary}--\r\n"),
+    ]
+    .concat();
+    assert_eq!(wire.body.as_deref(), Some(expected.as_str()));
+    // A part without `Content-Type` carries the form's charset (RFC 7578 sections 4.4 and
+    // 5.1.2), so non-ASCII text is sent as its UTF-8 octets (OA31-077, ruling R3-7).
+    let wire = send(&src, "/styled", "post", None, r#"{"body":{"v":"é"}}"#)
+        .await
+        .unwrap();
+    let boundary = wire
+        .header("content-type")
+        .unwrap()
+        .strip_prefix("multipart/form-data; boundary=")
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        wire.body.as_deref(),
+        Some(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"v\"\r\n\r\né\r\n--{boundary}--\r\n"
+            )
+            .as_str()
+        )
+    );
+    // Data holding its style's delimiter cannot be sent, as in a query: a space under
+    // `spaceDelimited`, `|` under `pipeDelimited`, and `[` or `]` in a `deepObject` member
+    // name; nor can an item that is not a scalar.
+    for input in [
+        r#"{"body":{"s":["x y"]}}"#,
+        r#"{"body":{"p":["x|y"]}}"#,
+        r#"{"body":{"d":{"a]":"x"}}}"#,
+        r#"{"body":{"e":[["x"]]}}"#,
+    ] {
+        assert_eq!(
+            send(&src, "/styled", "post", None, input)
+                .await
+                .unwrap_err()
+                .code(),
+            "ERR_REFUSED",
+            "{input}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_member_with_a_null_type_or_no_property_schema_takes_its_media_from_the_rest() {
+    // OA31-078 and OA31-079: a property schema's `type` is one type name or one with
+    // `"null"`, which chooses by the other name; a member without a property schema takes
+    // its media type from its value's JSON type, by the first four rows.
+    let mut document = document("3.1.2");
+    document["components"] =
+        json!({"securitySchemes": {"Token": {"type": "http", "scheme": "bearer"}}});
+    let paths = document["paths"].as_object_mut().unwrap();
+    let schema = json!({"type": "object", "properties": {
+        "t": {"type": ["string", "null"]},
+        "o": {"type": ["null", "object"]}
+    }});
+    for media in ["multipart/form-data", "application/x-www-form-urlencoded"] {
+        paths.insert(
+            format!("/nullable/{}", media.split('/').next().unwrap()),
+            json!({"post": {
+                "requestBody": {"content": {media: {"schema": schema}}},
+                "responses": {"204": {"description": "empty"}}
+            }}),
+        );
+    }
+    paths.insert(
+        "/nullable/secured".into(),
+        json!({"post": {
+            "security": [{"Token": []}],
+            "requestBody": {"content": {"multipart/form-data": {"schema": schema}}},
+            "responses": {"204": {"description": "empty"}}
+        }}),
+    );
+    let src = source(KIND_31, &document, None);
+    let wire = send(
+        &src,
+        "/nullable/multipart",
+        "post",
+        None,
+        r#"{"body":{"t":"x","o":{"b":1.50,"a":true}}}"#,
+    )
+    .await
+    .unwrap();
+    let content_type = wire.header("content-type").unwrap();
+    let boundary = content_type
+        .strip_prefix("multipart/form-data; boundary=")
+        .unwrap();
+    let part = |name: &str, media: &str, content: &str| {
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\nContent-Type: {media}\r\n\r\n{content}\r\n"
+        )
+    };
+    let expected = [
+        part("o", "application/json", r#"{"a":true,"b":1.5}"#),
+        part("t", "text/plain", "x"),
+        format!("--{boundary}--\r\n"),
+    ]
+    .concat();
+    assert_eq!(wire.body.as_deref(), Some(expected.as_str()));
+    let body = r#"{"body":{"t":"x","o":{"b":1.50,"a":true},"s":"y","n":7,"j":{"k":[1]}}}"#;
+    let wire = send(&src, "/nullable/application", "post", None, body)
+        .await
+        .unwrap();
+    assert_eq!(
+        wire.body.as_deref(),
+        Some("j=%7B%22k%22%3A%5B1%5D%7D&n=7&o=%7B%22a%22%3Atrue%2C%22b%22%3A1.5%7D&s=y&t=x")
+    );
+    // A multipart member without a property schema takes its part's media type from its
+    // value too: an object or array JSON, a string, number or boolean text, an array one
+    // part per item and a null item none.
+    let wire = send(
+        &src,
+        "/nullable/multipart",
+        "post",
+        None,
+        r#"{"body":{"j":{"k":[1.0]},"n":7,"s":"y","a":["x",{"k":1},null,[2],false]}}"#,
+    )
+    .await
+    .unwrap();
+    let content_type = wire.header("content-type").unwrap();
+    let boundary = content_type
+        .strip_prefix("multipart/form-data; boundary=")
+        .unwrap();
+    let part = |name: &str, media: &str, content: &str| {
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\nContent-Type: {media}\r\n\r\n{content}\r\n"
+        )
+    };
+    let expected = [
+        part("a", "text/plain", "x"),
+        part("a", "application/json", r#"{"k":1}"#),
+        part("a", "application/json", "[2]"),
+        part("a", "text/plain", "false"),
+        part("j", "application/json", r#"{"k":[1]}"#),
+        part("n", "text/plain", "7"),
+        part("s", "text/plain", "y"),
+        format!("--{boundary}--\r\n"),
+    ]
+    .concat();
+    assert_eq!(wire.body.as_deref(), Some(expected.as_str()));
+    // Such a body is sendable, so a secured target asks for its credential.
+    assert_eq!(
+        send(
+            &src,
+            "/nullable/secured",
+            "post",
+            None,
+            r#"{"body":{"s":"y"}}"#
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        "CONTEXT_REQUIRED"
+    );
+}
+
+#[tokio::test]
+async fn a_part_the_value_types_is_refused_before_any_challenge_where_the_client_types_it_otherwise()
+ {
+    // OA31-078 and OA30-016 let a multipart member's value choose its part's media type when
+    // no declaration does: no property schema, a `type` of several names, or one naming no
+    // row of the default table. The client chooses from the declared types whenever they
+    // agree, and from `additionalProperties` for a member `properties` does not name. Where
+    // the two differ, a value its own declared types do not admit, the part cannot be sent
+    // here, and it is refused before the credential is asked for; where they agree it is
+    // sent.
+    for (kind, version) in KINDS {
+        let mut document = document(version);
+        document["components"] =
+            json!({"securitySchemes": {"Token": {"type": "http", "scheme": "bearer"}}});
+        let properties = if version.starts_with("3.0") {
+            json!({"listed": {"type": "array"}, "any": {}})
+        } else {
+            json!({
+                "several": {"type": ["string", "integer"]},
+                "mixed": {"type": ["string", "object"]},
+                "listed": {"type": "array"},
+                "none": {"type": "null"},
+                "any": {}
+            })
+        };
+        let schema = json!({
+            "type": "object",
+            "properties": properties,
+            "additionalProperties": {"type": "integer"}
+        });
+        let paths = document["paths"].as_object_mut().unwrap();
+        paths.insert(
+            "/secured".into(),
+            json!({"post": {
+                "security": [{"Token": []}],
+                "requestBody": {"content": {"multipart/form-data": {"schema": schema}}},
+                "responses": {"204": {"description": "empty"}}
+            }}),
+        );
+        let src = source(kind, &document, None);
+        let mut sendable = vec![
+            r#"{"body":{"listed":["x",{"k":1}]}}"#,
+            r#"{"body":{"extra":3}}"#,
+            r#"{"body":{"extra":"x"}}"#,
+        ];
+        let mut refused = vec![
+            r#"{"body":{"listed":"x"}}"#,
+            r#"{"body":{"extra":{"k":1}}}"#,
+        ];
+        if version.starts_with("3.1") {
+            // An array's items take the client's media from the property's `items`, which
+            // `several` lacks, so its items go by their values in both.
+            sendable.extend([
+                r#"{"body":{"several":5}}"#,
+                r#"{"body":{"several":"x"}}"#,
+                r#"{"body":{"several":[{"k":1}]}}"#,
+                r#"{"body":{"mixed":{"k":1}}}"#,
+                r#"{"body":{"mixed":"x"}}"#,
+                r#"{"body":{"none":null}}"#,
+            ]);
+            refused.extend([
+                r#"{"body":{"several":{"k":1}}}"#,
+                r#"{"body":{"none":"x"}}"#,
+            ]);
+        } else {
+            sendable.push(r#"{"body":{"any":{"k":1}}}"#);
+        }
+        for input in sendable {
+            assert_eq!(
+                send(&src, "/secured", "post", None, input)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "CONTEXT_REQUIRED",
+                "{version} {input}"
+            );
+        }
+        for input in refused {
+            assert_eq!(
+                send(&src, "/secured", "post", None, input)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED",
+                "{version} {input}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_part_is_refused_before_any_challenge_where_the_client_reads_another_schema_for_it() {
+    // The client types an array member's parts by the property's `items`, whatever the
+    // property's own `type`, where the kinds take the property's row for each item of a
+    // property not typed `array` (OA31-078, OA31-080); and it selects no schema at all for a
+    // member of a 3.1 body schema with `patternProperties`. A part whose media type it would
+    // choose otherwise than the kinds is refused here, before the credential is asked for,
+    // and one it chooses alike is sent.
+    let mut document = document("3.1.2");
+    document["components"] =
+        json!({"securitySchemes": {"Token": {"type": "http", "scheme": "bearer"}}});
+    let paths = document["paths"].as_object_mut().unwrap();
+    let secured = |schema: Value| {
+        json!({"post": {
+            "security": [{"Token": []}],
+            "requestBody": {"content": {"multipart/form-data": {"schema": schema}}},
+            "responses": {"204": {"description": "empty"}}
+        }})
+    };
+    paths.insert(
+        "/typed".into(),
+        secured(json!({"type": "object", "properties": {
+            "text": {"type": "string"},
+            "meta": {"type": "object"},
+            "raw": {"items": {"type": "string"}}
+        }})),
+    );
+    paths.insert(
+        "/patterned".into(),
+        secured(json!({
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "patternProperties": {"^x-": {"type": "string"}}
+        })),
+    );
+    paths.insert(
+        "/open".into(),
+        json!({"post": {
+            "requestBody": {"content": {"multipart/form-data": {"schema": {"type": "object", "properties": {
+                "text": {"type": "string"}
+            }}}}},
+            "responses": {"204": {"description": "empty"}}
+        }}),
+    );
+    let src = source(KIND_31, &document, None);
+    for (path, input, code) in [
+        (
+            "/typed",
+            r#"{"body":{"text":["a",1.50]}}"#,
+            "CONTEXT_REQUIRED",
+        ),
+        (
+            "/typed",
+            r#"{"body":{"meta":[{"k":1}]}}"#,
+            "CONTEXT_REQUIRED",
+        ),
+        ("/typed", r#"{"body":{"meta":["x"]}}"#, "ERR_REFUSED"),
+        ("/typed", r#"{"body":{"raw":["AAE="]}}"#, "ERR_REFUSED"),
+        ("/typed", r#"{"body":{"raw":"AAE="}}"#, "CONTEXT_REQUIRED"),
+        ("/patterned", r#"{"body":{"text":"a"}}"#, "ERR_REFUSED"),
+    ] {
+        assert_eq!(
+            send(&src, path, "post", None, input)
+                .await
+                .unwrap_err()
+                .code(),
+            code,
+            "{path} {input}"
+        );
+    }
+    // Each item of a `string` member is a text part, numbers as their canonical numerals.
+    let wire = send(
+        &src,
+        "/open",
+        "post",
+        None,
+        r#"{"body":{"text":["a",1.50]}}"#,
+    )
+    .await
+    .unwrap();
+    let boundary = wire
+        .header("content-type")
+        .unwrap()
+        .strip_prefix("multipart/form-data; boundary=")
+        .unwrap()
+        .to_owned();
+    let part = |content: &str| {
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"text\"\r\nContent-Type: text/plain\r\n\r\n{content}\r\n"
+        )
+    };
+    assert_eq!(
+        wire.body.as_deref(),
+        Some(
+            [part("a"), part("1.5"), format!("--{boundary}--\r\n")]
+                .concat()
+                .as_str()
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_form_urlencoded_member_declaring_content_encoding_is_its_own_text() {
+    // OA31-085, as ruling R3-10 reads OA31-084: in form-urlencoded content a member or item
+    // whose schema declares `contentEncoding` is sent as its own text, a schema without
+    // `type` included, which would otherwise be Base64 octets (OA31-078).
+    let mut document = document("3.1.2");
+    document["paths"].as_object_mut().unwrap().insert(
+        "/coded".into(),
+        json!({"post": {
+            "requestBody": {"content": {"application/x-www-form-urlencoded": {"schema": {
+                "type": "object",
+                "properties": {
+                    "c": {"contentEncoding": "base64"},
+                    "cs": {"type": "array", "items": {"contentEncoding": "base64"}},
+                    "raw": {}
+                }
+            }}}},
+            "responses": {"204": {"description": "empty"}}
+        }}),
+    );
+    let src = source(KIND_31, &document, None);
+    let wire = send(
+        &src,
+        "/coded",
+        "post",
+        None,
+        r#"{"body":{"c":"AAE=","cs":["AAE=","AQ=="],"raw":"AAE="}}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        wire.body.as_deref(),
+        Some("c=AAE%3D&cs=AAE%3D&cs=AQ%3D%3D&raw=%00%01")
+    );
+}
+
+#[tokio::test]
+async fn an_openapi_30_byte_member_is_its_own_text_whatever_its_content_type() {
+    // OA30-020: in form-urlencoded content a 3.0 `string` with `format: byte` is sent as its
+    // own text, even beside a `contentType`, so a list or range there, which a member without
+    // `format: byte` cannot take (OA31-078), changes nothing.
+    let mut document = document("3.0.4");
+    let paths = document["paths"].as_object_mut().unwrap();
+    for (path, content_type) in [
+        ("/one", "image/png"),
+        ("/list", "image/png, image/jpeg"),
+        ("/range", "image/*"),
+    ] {
+        paths.insert(
+            path.into(),
+            json!({"post": {
+                "requestBody": {"content": {"application/x-www-form-urlencoded": {
+                    "schema": {"type": "object", "properties": {
+                        "icon": {"type": "string", "format": "byte"},
+                        "logo": {"type": "string"}
+                    }},
+                    "encoding": {"icon": {"contentType": content_type}, "logo": {"contentType": content_type}}
+                }}},
+                "responses": {"204": {"description": "empty"}}
+            }}),
+        );
+    }
+    let src = source(KIND_30, &document, None);
+    for path in ["/one", "/list", "/range"] {
+        let wire = send(&src, path, "post", None, r#"{"body":{"icon":"AAE+/w=="}}"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            wire.body.as_deref(),
+            Some("icon=AAE%2B%2Fw%3D%3D"),
+            "{path}"
+        );
+    }
+    // A member without `format: byte` still cannot take a list or range.
+    for path in ["/list", "/range"] {
+        assert_eq!(
+            send(&src, path, "post", None, r#"{"body":{"logo":"AAE="}}"#)
+                .await
+                .unwrap_err()
+                .code(),
+            "ERR_REFUSED",
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_coded_form_urlencoded_member_is_its_own_text_whatever_its_content_type() {
+    // Ruling R3-13: OA31-085 holds even beside a `contentType`, as OAS 3.1.2 section
+    // 4.8.15.2.2's own example sends `icon` (`contentEncoding: base64url` beside
+    // `image/png, image/jpeg`) as its Base64 text; and OA30-019 counts `format: byte`
+    // whatever `type` the schema declares, so OA30-020 sends an untyped one as its own text
+    // too. Such a member or item is never decoded, and a list or range beside it changes
+    // nothing.
+    for (version, kind, member) in [
+        (
+            "3.1.2",
+            KIND_31,
+            json!({"type": "string", "contentEncoding": "base64url"}),
+        ),
+        ("3.1.2", KIND_31, json!({"contentEncoding": "base64"})),
+        (
+            "3.1.2",
+            KIND_31,
+            json!({"type": "integer", "contentEncoding": "base64"}),
+        ),
+        ("3.0.4", KIND_30, json!({"format": "byte"})),
+        (
+            "3.0.4",
+            KIND_30,
+            json!({"type": "integer", "format": "byte"}),
+        ),
+    ] {
+        for content_type in [
+            "image/png",
+            "application/octet-stream",
+            "image/png, image/jpeg",
+            "image/*",
+        ] {
+            for (property, input, expected) in [
+                (
+                    member.clone(),
+                    r#"{"body":{"icon":"AAE+/w=="}}"#,
+                    "icon=AAE%2B%2Fw%3D%3D",
+                ),
+                // Q298's value, which is no canonical Base64 and so could not be decoded.
+                (
+                    member.clone(),
+                    r#"{"body":{"icon":"AAE-_w=="}}"#,
+                    "icon=AAE-_w%3D%3D",
+                ),
+                (
+                    json!({"type": "array", "items": member.clone()}),
+                    r#"{"body":{"icon":["AA==","AAE="]}}"#,
+                    "icon=AA%3D%3D&icon=AAE%3D",
+                ),
+                (
+                    json!({"items": member.clone()}),
+                    r#"{"body":{"icon":["AA==","AAE="]}}"#,
+                    "icon=AA%3D%3D&icon=AAE%3D",
+                ),
+            ] {
+                let mut document = document(version);
+                document["paths"].as_object_mut().unwrap().insert(
+                    "/coded".into(),
+                    json!({"post": {
+                        "requestBody": {"content": {"application/x-www-form-urlencoded": {
+                            "schema": {"type": "object", "properties": {"icon": property}},
+                            "encoding": {"icon": {"contentType": content_type}}
+                        }}},
+                        "responses": {"204": {"description": "empty"}}
+                    }}),
+                );
+                let src = source(kind, &document, None);
+                let wire = send(&src, "/coded", "post", None, input).await.unwrap();
+                assert_eq!(
+                    wire.body.as_deref(),
+                    Some(expected),
+                    "{version} {property} {content_type} {input}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn coded_items_of_an_array_value_are_their_own_text_whatever_the_property_type() {
+    // OA31-085 and OA30-020 send such a member or item as its own text, and the item of a
+    // member whose value is an array is its `items` (ruling R3-12), whatever the property's
+    // `type`: so items declaring `contentEncoding` (3.1) or `format: byte` (3.0) under a
+    // property with no `type` are their own text, never decoded, and in 3.0 even beside a
+    // `contentType`, as for an `array`-typed property.
+    for (version, kind, items, encoding) in [
+        (
+            "3.1.2",
+            KIND_31,
+            json!({"type": "string", "contentEncoding": "base64"}),
+            json!({}),
+        ),
+        (
+            "3.1.2",
+            KIND_31,
+            json!({"contentEncoding": "base64"}),
+            json!({}),
+        ),
+        (
+            "3.0.4",
+            KIND_30,
+            json!({"type": "string", "format": "byte"}),
+            json!({"p": {"contentType": "application/octet-stream"}}),
+        ),
+    ] {
+        for property in [
+            json!({"items": items}),
+            json!({"type": "array", "items": items}),
+        ] {
+            let mut document = document(version);
+            document["paths"].as_object_mut().unwrap().insert(
+                "/items".into(),
+                json!({"post": {
+                    "requestBody": {"content": {"application/x-www-form-urlencoded": {
+                        "schema": {"type": "object", "properties": {"p": property}},
+                        "encoding": encoding
+                    }}},
+                    "responses": {"204": {"description": "empty"}}
+                }}),
+            );
+            let src = source(kind, &document, None);
+            let wire = send(
+                &src,
+                "/items",
+                "post",
+                None,
+                r#"{"body":{"p":["AA==","AAE="]}}"#,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                wire.body.as_deref(),
+                Some("p=AA%3D%3D&p=AAE%3D"),
+                "{version} {property}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_array_value_takes_its_coding_from_items_alone() {
+    // OA31-084 and OA30-019 name the schema whose coding counts: the member's property
+    // schema or, for a member whose value is an array, its `items`; JSON Schema applies
+    // `contentEncoding` to a string, never to an array's items. So a property schema
+    // declaring `contentEncoding` (3.1) or `format: byte` (3.0) codes no item of an array
+    // value whose `items` declares none, whatever the property's `type` (Q299). Such items
+    // take the media type OA31-078 or OA30-016 gives the member: beside an octet
+    // `contentType`, or under the default for a coded `string` (octets) or, in 3.1, for a
+    // schema without `type` (octets), they are the octets their Base64 encodes. A value that
+    // is not an array keeps its own text (OA31-085, OA30-020).
+    let octets = json!({"icon": {"contentType": "application/octet-stream"}});
+    let none = json!({});
+    for (version, kind, property, encoding, expected) in [
+        // Q299.
+        (
+            "3.1.2",
+            KIND_31,
+            json!({"contentEncoding": "base64"}),
+            &octets,
+            "icon=%00%01%3E%FF",
+        ),
+        (
+            "3.1.2",
+            KIND_31,
+            json!({"type": "string", "contentEncoding": "base64"}),
+            &octets,
+            "icon=%00%01%3E%FF",
+        ),
+        (
+            "3.1.2",
+            KIND_31,
+            json!({"type": "array", "contentEncoding": "base64", "items": {"type": "string"}}),
+            &octets,
+            "icon=%00%01%3E%FF",
+        ),
+        (
+            "3.1.2",
+            KIND_31,
+            json!({"contentEncoding": "base64"}),
+            &none,
+            "icon=%00%01%3E%FF",
+        ),
+        (
+            "3.1.2",
+            KIND_31,
+            json!({"type": "string", "contentEncoding": "base64"}),
+            &none,
+            "icon=%00%01%3E%FF",
+        ),
+        // Under an `array` property the items' own schema gives them text.
+        (
+            "3.1.2",
+            KIND_31,
+            json!({"type": "array", "contentEncoding": "base64", "items": {"type": "string"}}),
+            &none,
+            "icon=AAE%2B%2Fw%3D%3D",
+        ),
+        (
+            "3.0.4",
+            KIND_30,
+            json!({"format": "byte"}),
+            &octets,
+            "icon=%00%01%3E%FF",
+        ),
+        (
+            "3.0.4",
+            KIND_30,
+            json!({"type": "string", "format": "byte"}),
+            &octets,
+            "icon=%00%01%3E%FF",
+        ),
+        (
+            "3.0.4",
+            KIND_30,
+            json!({"type": "array", "format": "byte", "items": {"type": "string"}}),
+            &octets,
+            "icon=%00%01%3E%FF",
+        ),
+        (
+            "3.0.4",
+            KIND_30,
+            json!({"type": "string", "format": "byte"}),
+            &none,
+            "icon=%00%01%3E%FF",
+        ),
+        // A 3.0 schema without `type` follows the value: a string item is text.
+        (
+            "3.0.4",
+            KIND_30,
+            json!({"format": "byte"}),
+            &none,
+            "icon=AAE%2B%2Fw%3D%3D",
+        ),
+    ] {
+        let mut document = document(version);
+        document["paths"].as_object_mut().unwrap().insert(
+            "/icons".into(),
+            json!({"post": {
+                "requestBody": {"content": {"application/x-www-form-urlencoded": {
+                    "schema": {"type": "object", "properties": {"icon": property}},
+                    "encoding": encoding
+                }}},
+                "responses": {"204": {"description": "empty"}}
+            }}),
+        );
+        let src = source(kind, &document, None);
+        let wire = send(
+            &src,
+            "/icons",
+            "post",
+            None,
+            r#"{"body":{"icon":["AAE+/w=="]}}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            wire.body.as_deref(),
+            Some(expected),
+            "{version} {property} {encoding}"
+        );
+        // A value that is not an array is the member itself, which the property schema's own
+        // coding makes its own text (the `array`-typed property is given only arrays here).
+        if property["type"] != "array" {
+            let wire = send(
+                &src,
+                "/icons",
+                "post",
+                None,
+                r#"{"body":{"icon":"AAE+/w=="}}"#,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                wire.body.as_deref(),
+                Some("icon=AAE%2B%2Fw%3D%3D"),
+                "{version} {property} {encoding}"
+            );
+        }
+    }
+
+    // In multipart such a property codes no part of an array value either, so OA31-084 and
+    // OA30-019 do not exclude its parts, in either branch: each is the octets its Base64
+    // encodes, or in 3.0 under an untyped schema its text, as above.
+    for (version, kind, property, encoding, binary) in [
+        (
+            "3.1.2",
+            KIND_31,
+            json!({"contentEncoding": "base64"}),
+            json!({}),
+            true,
+        ),
+        (
+            "3.1.2",
+            KIND_31,
+            json!({"type": "string", "contentEncoding": "base64"}),
+            json!({}),
+            true,
+        ),
+        (
+            "3.1.2",
+            KIND_31,
+            json!({"type": "array", "contentEncoding": "base64", "items": {"type": "string"}}),
+            json!({"icon": {"contentType": "application/octet-stream"}}),
+            true,
+        ),
+        (
+            "3.0.4",
+            KIND_30,
+            json!({"type": "string", "format": "byte"}),
+            json!({}),
+            true,
+        ),
+        (
+            "3.0.4",
+            KIND_30,
+            json!({"format": "byte"}),
+            json!({}),
+            false,
+        ),
+    ] {
+        let mut document = document(version);
+        document["paths"].as_object_mut().unwrap().insert(
+            "/upload".into(),
+            json!({"post": {
+                "requestBody": {"content": {"multipart/form-data": {
+                    "schema": {"type": "object", "properties": {"icon": property}},
+                    "encoding": encoding
+                }}},
+                "responses": {"204": {"description": "empty"}}
+            }}),
+        );
+        let src = source(kind, &document, None);
+        let wire = send(
+            &src,
+            "/upload",
+            "post",
+            None,
+            r#"{"body":{"icon":["aGk=","b2s="]}}"#,
+        )
+        .await
+        .unwrap();
+        let boundary = wire
+            .header("content-type")
+            .unwrap()
+            .strip_prefix("multipart/form-data; boundary=")
+            .unwrap()
+            .to_owned();
+        let part = |content: &str| {
+            if binary {
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"icon\"; filename=\"blob\"\r\nContent-Type: application/octet-stream\r\n\r\n{content}\r\n"
+                )
+            } else {
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"icon\"\r\nContent-Type: text/plain\r\n\r\n{content}\r\n"
+                )
+            }
+        };
+        let (first, second) = if binary {
+            ("hi", "ok")
+        } else {
+            ("aGk=", "b2s=")
+        };
+        let expected = [part(first), part(second), format!("--{boundary}--\r\n")].concat();
+        assert_eq!(
+            wire.body.as_deref(),
+            Some(expected.as_str()),
+            "{version} {property}"
+        );
+        // A value that is not an array is the coded part itself, which cannot be sent.
+        if property["type"] != "array" {
+            assert_eq!(
+                send(&src, "/upload", "post", None, r#"{"body":{"icon":"aGk="}}"#)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED",
+                "{version} {property}"
+            );
+        }
+    }
+    // A style-branch array value under such a property is its pairs, as any other.
+    let mut document = document("3.1.2");
+    document["paths"].as_object_mut().unwrap().insert(
+        "/styled".into(),
+        json!({"post": {
+            "requestBody": {"content": {"multipart/form-data": {
+                "schema": {"type": "object", "properties": {"icon": {"contentEncoding": "base64"}}},
+                "encoding": {"icon": {"style": "form", "explode": true}}
+            }}},
+            "responses": {"204": {"description": "empty"}}
+        }}),
+    );
+    let src = source(KIND_31, &document, None);
+    let wire = send(
+        &src,
+        "/styled",
+        "post",
+        None,
+        r#"{"body":{"icon":["aGk="]}}"#,
+    )
+    .await
+    .unwrap();
+    let boundary = wire
+        .header("content-type")
+        .unwrap()
+        .strip_prefix("multipart/form-data; boundary=")
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        wire.body.as_deref(),
+        Some(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"icon\"\r\n\r\naGk=\r\n--{boundary}--\r\n"
+            )
+            .as_str()
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_form_array_member_is_one_field_per_item_under_its_media_type() {
+    // OA31-080: an array member is one field per item, each with the media type OA31-078
+    // gives it, a declared `contentType` included; a null item contributes nothing. An item
+    // schema reached through `$ref` supplies the same type as an inline schema.
+    // Text in an explicit charset holds only what that charset can (OA31-074).
+    let form = |schema: Value, encoding: Value| {
+        json!({"post": {
+            "requestBody": {"content": {"application/x-www-form-urlencoded": {"schema": schema, "encoding": encoding}}},
+            "responses": {"204": {"description": "empty"}}
+        }})
+    };
+    let mut document = document("3.1.2");
+    document["components"] = json!({"schemas": {"S": {"type": "string"}}});
+    let paths = document["paths"].as_object_mut().unwrap();
+    paths.insert(
+        "/json-items".into(),
+        form(json!({}), json!({"x": {"contentType": "application/json"}})),
+    );
+    paths.insert(
+        "/object-items".into(),
+        form(
+            json!({"type": "object", "properties": {"x": {"type": "object"}}}),
+            json!({}),
+        ),
+    );
+    paths.insert(
+        "/referenced-items".into(),
+        form(
+            json!({"type": "object", "properties": {"x": {"type": "array", "items": {"$ref": "#/components/schemas/S"}}}}),
+            json!({}),
+        ),
+    );
+    paths.insert(
+        "/ascii".into(),
+        form(
+            json!({}),
+            json!({"x": {"contentType": "text/plain; charset=us-ascii"}, "y": {"contentType": "text/plain; charset=utf-8"}}),
+        ),
+    );
+    let src = source(KIND_31, &document, None);
+    let sent = |path: &'static str, input: &'static str| {
+        let src = &src;
+        async move { send(src, path, "post", None, input).await }
+    };
+    let wire = sent("/json-items", r#"{"body":{"x":[1,null,{"b":2,"a":"é"}]}}"#)
+        .await
+        .unwrap();
+    assert_eq!(
+        wire.body.as_deref(),
+        Some("x=1&x=%7B%22a%22%3A%22%C3%A9%22%2C%22b%22%3A2%7D")
+    );
+    // A property schema of type object makes each item JSON.
+    let wire = sent("/object-items", r#"{"body":{"x":["s",true]}}"#)
+        .await
+        .unwrap();
+    assert_eq!(wire.body.as_deref(), Some("x=%22s%22&x=true"));
+    // The referenced string schema gives text, so the Base64-looking value stays text.
+    let wire = sent("/referenced-items", r#"{"body":{"x":["QQ=="]}}"#)
+        .await
+        .unwrap();
+    assert_eq!(wire.body.as_deref(), Some("x=QQ%3D%3D"));
+    // US-ASCII text holds no "é"; UTF-8 text does.
+    assert_eq!(
+        sent("/ascii", r#"{"body":{"x":"é"}}"#)
+            .await
+            .unwrap_err()
+            .code(),
+        "ERR_REFUSED"
+    );
+    let wire = sent("/ascii", r#"{"body":{"x":"e","y":"é"}}"#)
+        .await
+        .unwrap();
+    assert_eq!(wire.body.as_deref(), Some("x=e&y=%C3%A9"));
+}
+
+#[tokio::test]
+async fn a_comma_inside_a_quoted_content_type_parameter_does_not_make_a_list() {
+    // An Encoding `contentType` is a list only where a comma stands outside a quoted
+    // parameter value: `text/plain; note="a,b"` is one media type, which a form member is
+    // sent under in either form media type, the client reading it in a part as well. A list
+    // whose members hold such commas is still a list, which the kinds exclude for that
+    // member alone; the body stays usable.
+    let one = r#"text/plain; note="a,b""#;
+    let list = r#"text/plain; note="a,b", text/html"#;
+    let mut document = document("3.1.2");
+    let paths = document["paths"].as_object_mut().unwrap();
+    for media in ["application/x-www-form-urlencoded", "multipart/form-data"] {
+        for (name, content_type) in [("one", one), ("list", list)] {
+            paths.insert(
+                format!("/{name}/{}", media.split('/').next().unwrap()),
+                json!({"post": {
+                    "requestBody": {"content": {media: {
+                        "schema": {"type": "object", "properties": {"p": {"type": "string"}, "w": {"type": "string"}}},
+                        "encoding": {"p": {"contentType": content_type}}
+                    }}},
+                    "responses": {"204": {"description": "empty"}}
+                }}),
+            );
+        }
+    }
+    let src = source(KIND_31, &document, None);
+    let wire = send(
+        &src,
+        "/one/application",
+        "post",
+        None,
+        r#"{"body":{"p":"x y"}}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(wire.body.as_deref(), Some("p=x+y"));
+    let wire = send(
+        &src,
+        "/one/multipart",
+        "post",
+        None,
+        r#"{"body":{"p":"x y"}}"#,
+    )
+    .await
+    .unwrap();
+    let body = wire.body.unwrap();
+    assert!(
+        body.contains(&format!("Content-Type: {one}\r\n\r\nx y\r\n")),
+        "{body}"
+    );
+    for path in ["/list/application", "/list/multipart"] {
+        let refused = send(&src, path, "post", None, r#"{"body":{"p":"x y"}}"#).await;
+        assert_eq!(refused.unwrap_err().code(), "ERR_REFUSED", "{path}");
+        assert!(
+            send(&src, path, "post", None, r#"{"body":{"w":"z"}}"#)
+                .await
+                .is_ok(),
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn empty_request_content_offers_only_a_bodyless_call_when_optional() {
+    for (kind, version) in KINDS {
+        let mut doc = document(version);
+        doc["paths"] = json!({"/ping": {"post": {
+            "operationId": "ping",
+            "requestBody": {"content": {}},
+            "responses": {"204": {"description": "empty"}}
+        }}});
+        for required in [false, true] {
+            doc["paths"]["/ping"]["post"]["requestBody"]["required"] = json!(required);
+            let src = source(kind, &doc, None);
+            let result = sdk::pulled(&OpenApi::default(), kind, &src.data).await;
+            let binding = sdk::binding_for(&result, "/ping", "post");
+            if required {
+                assert!(binding.is_none(), "{version}");
+                assert!(send(&src, "/ping", "post", None, "{}").await.is_err());
+            } else {
+                let result = sdk::result_json(&result);
+                let binding = &result["additions"]["bindings"][binding.unwrap()]["data"];
+                assert_eq!(binding["input"], json!({}));
+                assert!(binding.get("media").is_none());
+                for media in [None, Some("application/json")] {
+                    let wire = send(&src, "/ping", "post", media, "{}").await.unwrap();
+                    assert_eq!(wire.method, "POST");
+                    assert!(wire.body.is_none());
+                    assert!(wire.header("content-type").is_none());
+                }
+            }
+            for media in [None, Some("application/json")] {
+                assert!(
+                    send(&src, "/ping", "post", media, r#"{"body":null}"#)
+                        .await
+                        .is_err()
+                );
+            }
         }
     }
 }

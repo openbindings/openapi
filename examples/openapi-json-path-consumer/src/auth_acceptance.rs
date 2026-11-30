@@ -1,6 +1,8 @@
 //! Literal acceptance cases for authenticated calls: every scheme of an alternative,
-//! challenges and new attempts, server choice and credential grants, supplied resources,
-//! conveniences, synthesis coverage, incomplete delivery and the context limit.
+//! challenges and new attempts, server choice and the origin credentials are keyed by,
+//! supplied resources, context members the kinds do not define, the pull report,
+//! incomplete delivery and the context limit.
+use crate::{Source, conformant, event, pull};
 use crate::{
     auth::*,
     wire_json::{Value, json},
@@ -12,12 +14,10 @@ use dynamic_openapi_client::{
         TransportResult, UploadState,
     },
 };
-use openbindings::{Document, JsonValue, Source};
-use openbindings_interface_synthesis::{
-    CoverageScope, CoverageStatus, SynthesisRequest, SynthesisSource, Synthesizer,
-};
-use openbindings_invocation::{BindingRequest, BindingValue, binding};
+use openbindings::JsonValue;
+use openbindings_invocation::{BindingInvokerExt, CancellationToken, OutputEvent};
 use openbindings_openapi::{OpenApi, Options, ResourceInput};
+use openbindings_source_pull::PullResult;
 use std::{rc::Rc, sync::Arc};
 
 fn header(seen: &Seen, name: &str, expected: &str) {
@@ -31,32 +31,39 @@ fn header(seen: &Seen, name: &str, expected: &str) {
     assert_eq!(values.len(), 1);
     assert_eq!(values[0][1], expected);
 }
+/// The credential names an alternative asks for under `origin`.
+fn names_under(alternative: &Value, origin: &str) -> Vec<String> {
+    alternative["properties"]["credentials"]["properties"][origin]["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_str().unwrap().to_owned())
+        .collect()
+}
 fn reset(seen: &Seen) {
     seen.calls.set(0);
     seen.wires.borrow_mut().clear();
 }
-async fn authored(src: &Source) -> (String, openbindings_interface_synthesis::SynthesisCoverage) {
-    let inputs = [SynthesisSource {
-        name: Some("api"),
-        source: src,
-    }];
-    let output = Synthesizer::new(OpenApi::default())
-        .synthesize_with_coverage(&SynthesisRequest {
-            sources: &inputs,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    (
-        output.document().as_document().value().text().to_owned(),
-        output.coverage().clone(),
-    )
+/// Pull `src` into a document holding only it, as `api`.
+async fn authored(src: &Source) -> (String, PullResult) {
+    let (result, document) = pull(&OpenApi::default(), src.alone("api"), "api").await;
+    (document.value().text().to_owned(), result)
+}
+/// Whether the pull's addition for the target at `path` and `method` discloses a loss.
+fn lossy(saved: &str, result: &PullResult, path: &str, method: &str) -> bool {
+    let key = offered(&conformant(saved), path, method).expect("the target is offered");
+    result
+        .report()
+        .added()
+        .find(|added| added.binding().as_str() == Some(key.as_str()))
+        .unwrap()
+        .lossy()
+        .is_some()
 }
 pub async fn suite(v30: bool) {
     let (kind, text, _, variants) = edition(v30);
     let variants: Value = crate::wire_json::from_str(variants).unwrap();
     let src = source(kind, text);
-    let point = format!("{kind}.security");
     let seen = Rc::new(Seen::default());
     let provider = OpenApi::default().with_transport(host(seen.clone(), 200, OUTPUT));
 
@@ -85,7 +92,7 @@ pub async fn suite(v30: bool) {
                     &s,
                     path,
                     method,
-                    Some(&value(context(kind, &ordered))),
+                    Some(&value(context(&ordered))),
                     &[input]
                 )
                 .await
@@ -109,22 +116,18 @@ pub async fn suite(v30: bool) {
             );
         }
         for name in &names {
-            for omit_grant in [false, true] {
-                let mut c = context(kind, &names);
-                let map = if omit_grant {
-                    &mut c["configuration"][&point]["origins"]
-                } else {
-                    &mut c["credentials"]
-                };
-                map.as_object_mut().unwrap().remove(*name);
-                reset(&seen);
-                let e = binding_call(&provider, &s, path, method, Some(&value(c)), &[input])
-                    .await
-                    .unwrap_err();
-                assert_eq!(e.code(), "CONTEXT_REQUIRED");
-                assert_eq!(seen.calls.get(), 0);
-                assert!(seen.wires.borrow().is_empty());
-            }
+            let mut c = context(&names);
+            c["credentials"][ORIGIN]
+                .as_object_mut()
+                .unwrap()
+                .remove(*name);
+            reset(&seen);
+            let e = binding_call(&provider, &s, path, method, Some(&value(c)), &[input])
+                .await
+                .unwrap_err();
+            assert_eq!(e.code(), "CONTEXT_REQUIRED");
+            assert_eq!(seen.calls.get(), 0);
+            assert!(seen.wires.borrow().is_empty());
         }
     }
     // An alternative is chosen by its schemes, wherever the description lists it.
@@ -140,7 +143,7 @@ pub async fn suite(v30: bool) {
             s,
             path,
             "get",
-            Some(&value(context(kind, &["ServiceToken"]))),
+            Some(&value(context(&["ServiceToken"]))),
             &["{}"],
         )
         .await
@@ -149,11 +152,8 @@ pub async fn suite(v30: bool) {
         assert_eq!(seen.calls.get(), 1);
     }
     reset(&seen);
-    let mut both = context(kind, &["ServiceToken", "PartnerKey"]);
-    both["configuration"][&point]
-        .as_object_mut()
-        .unwrap()
-        .remove("schemes");
+    let mut both = context(&["ServiceToken", "PartnerKey"]);
+    both.as_object_mut().unwrap().remove("security");
     assert_eq!(
         binding_call(
             &provider,
@@ -171,32 +171,24 @@ pub async fn suite(v30: bool) {
     assert_eq!(seen.calls.get(), 0);
 
     // A challenge names what is missing; a deliberate new attempt leaves the old call terminal.
-    let b = BindingValue {
-        content: Some(value(json!({"path":"/items","method":"get"}))),
-        ..Default::default()
-    };
-    let facade = binding::Invoker::new(&provider);
-    let mut failed = facade.invoke(BindingRequest {
-        source: &src,
-        binding: &b,
-        context: None,
-    });
-    failed.write(JsonValue::parse("{}").unwrap()).await.unwrap();
-    failed.close();
-    let e = failed.next().await.unwrap().unwrap_err();
-    assert_eq!(e.code(), "CONTEXT_REQUIRED");
-    let challenge: Value = crate::wire_json::from_str(e.data().unwrap().text()).unwrap();
-    let requirements = challenge["alternatives"][0]["requirements"]
-        .as_array()
+    let failed = provider
+        .invoke(
+            request(&src, "/items", "get", None),
+            CancellationToken::new(),
+        )
         .unwrap();
-    assert!(
-        requirements
-            .iter()
-            .any(|r| r["type"] == "auth.bearer" && r["name"] == "ServiceToken")
-    );
-    assert!(requirements.iter().any(|r| r["type"] == "config.value"
-        && r["point"] == point
-        && r["path"] == "/origins/ServiceToken"));
+    let control = failed.control();
+    let (mut input, mut failed) = failed.split();
+    input.send(JsonValue::parse("{}").unwrap()).await.unwrap();
+    input.close();
+    let Some(OutputEvent::Error(e)) = event(&mut failed).await else {
+        panic!("the call is challenged");
+    };
+    let asked = alternatives(&challenge(&e));
+    assert!(asked_credentials(&asked[0]).contains(&"ServiceToken".to_owned()));
+    let secret =
+        &asked[0]["properties"]["credentials"]["properties"][ORIGIN]["properties"]["ServiceToken"];
+    assert_eq!(secret["writeOnly"], true);
     assert_eq!(seen.calls.get(), 0);
     assert!(failed.next().await.is_none());
     binding_call(
@@ -204,7 +196,7 @@ pub async fn suite(v30: bool) {
         &src,
         "/items",
         "get",
-        Some(&value(context(kind, &["ServiceToken"]))),
+        Some(&value(context(&["ServiceToken"]))),
         &["{}"],
     )
     .await
@@ -212,11 +204,11 @@ pub async fn suite(v30: bool) {
     assert_eq!(seen.calls.get(), 1);
     assert!(failed.next().await.is_none());
     assert_eq!(
-        failed.outcome().unwrap().unwrap_err().code(),
+        control.outcome().unwrap().unwrap_err().code(),
         "CONTEXT_REQUIRED"
     );
 
-    // A chosen server never inherits another server's credential grant.
+    // A chosen server's credentials are keyed by its own origin, never another server's.
     let two = source(kind, &variants["two-servers"].to_string());
     reset(&seen);
     let e = binding_call(&provider, &two, "/items", "get", None, &["{}"])
@@ -224,10 +216,10 @@ pub async fn suite(v30: bool) {
         .unwrap_err();
     assert_eq!(e.code(), "CONTEXT_REQUIRED");
     assert_eq!(seen.calls.get(), 0);
-    assert!(!e.to_json().unwrap().text().contains("auth.bearer"));
-    let mut c = context(kind, &["ServiceToken"]);
-    let server_point = format!("{kind}.server");
-    c["configuration"][&server_point] = json!({"url": "https://api.example.test"});
+    // The server is chosen first; no credential is asked for yet.
+    assert!(!e.to_json().unwrap().text().contains("\"credentials\""));
+    let mut c = context(&["ServiceToken"]);
+    c["server"] = json!({"url": "https://api.example.test"});
     binding_call(
         &provider,
         &two,
@@ -242,25 +234,23 @@ pub async fn suite(v30: bool) {
         seen.wires.borrow()[0]["target"],
         "https://api.example.test/items"
     );
-    c["configuration"][&server_point] = json!({"url": "https://second.example.test"});
+    // The credential for the first server's origin is not the second's: it is asked for.
+    c["server"] = json!({"url": "https://second.example.test"});
     reset(&seen);
-    assert_eq!(
-        binding_call(
-            &provider,
-            &two,
-            "/items",
-            "get",
-            Some(&value(c.clone())),
-            &["{}"]
-        )
-        .await
-        .unwrap_err()
-        .code(),
-        "ERR_REFUSED"
-    );
+    let e = binding_call(
+        &provider,
+        &two,
+        "/items",
+        "get",
+        Some(&value(c.clone())),
+        &["{}"],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code(), "CONTEXT_REQUIRED");
+    assert!(!e.to_json().unwrap().text().contains("fixture-bearer"));
     assert_eq!(seen.calls.get(), 0);
-    let selected_only =
-        value(json!({"configuration":{&server_point:{"url":"https://second.example.test"}}}));
+    let selected_only = value(json!({"server":{"url":"https://second.example.test"}}));
     let e = binding_call(
         &provider,
         &two,
@@ -273,8 +263,12 @@ pub async fn suite(v30: bool) {
     .unwrap_err();
     assert_eq!(e.code(), "CONTEXT_REQUIRED");
     assert_eq!(seen.calls.get(), 0);
-    assert!(e.to_json().unwrap().text().contains("auth.bearer"));
-    c["configuration"][&point]["origins"]["ServiceToken"] = json!(["https://second.example.test"]);
+    let asked = &alternatives(&challenge(&e))[0];
+    assert_eq!(
+        names_under(asked, "https://second.example.test"),
+        ["ServiceToken"]
+    );
+    c["credentials"] = json!({"https://second.example.test": {"ServiceToken": "fixture-bearer-A"}});
     binding_call(&provider, &two, "/items", "get", Some(&value(c)), &["{}"])
         .await
         .unwrap();
@@ -298,8 +292,8 @@ pub async fn suite(v30: bool) {
         let mut d: Value = crate::wire_json::from_str(t).unwrap();
         d["info"]["title"] = json!(format!("public-source-{index}"));
         let s = source(k, &d.to_string());
-        let mut c = context(k, &["ServiceToken"]);
-        c["credentials"]["ServiceToken"] = json!(token);
+        let mut c = context(&["ServiceToken"]);
+        c["credentials"][ORIGIN]["ServiceToken"] = json!(token);
         reset(&seen);
         binding_call(&provider, &s, "/items", "get", Some(&value(c)), &["{}"])
             .await
@@ -349,7 +343,7 @@ pub async fn suite(v30: bool) {
                 &source(kind, &d.to_string()),
                 "/items",
                 "get",
-                Some(&value(context(kind, &["ServiceToken"]))),
+                Some(&value(context(&["ServiceToken"]))),
                 &["{}"]
             )
             .await
@@ -360,41 +354,47 @@ pub async fn suite(v30: bool) {
         assert_eq!(seen.calls.get(), 0);
     }
 
-    // A non-empty API-key requirement array is unsupported, and a conflicting convenience
-    // value refuses.
+    // Role names in an API-key requirement never change the request in OpenAPI 3.1, so the
+    // target is offered and sends its key; OpenAPI 3.0 allows such a list only for OAuth and
+    // OpenID Connect, so there it leaves the target unsupported.
     let mut d: Value = crate::wire_json::from_str(text).unwrap();
     d["paths"]["/items/new"]["post"]["security"] = json!([{"PartnerKey":["writer"]}]);
-    let (_, requirement_coverage) = authored(&source(kind, &d.to_string())).await;
-    assert!(
-        requirement_coverage
-            .entries()
-            .iter()
-            .any(|e| e.source_ref == "/paths/~1items~1new/post"
-                && e.status == CoverageStatus::ImplementationUnsupported
-                && e.operation_key.is_none())
+    let (requirement_saved, requirement_report) = authored(&source(kind, &d.to_string())).await;
+    let unsupported = omitted(&requirement_report).contains(&(
+        "/paths/~1items~1new/post".to_owned(),
+        "implementation-unsupported".to_owned(),
+    ));
+    assert_eq!(unsupported, v30);
+    assert_eq!(
+        offered(&conformant(&requirement_saved), "/items/new", "post").is_none(),
+        v30
     );
     reset(&seen);
-    assert_eq!(
-        binding_call(
-            &provider,
-            &source(kind, &d.to_string()),
-            "/items/new",
-            "post",
-            Some(&value(context(kind, &["PartnerKey"]))),
-            &[r#"{"body":null}"#]
-        )
-        .await
-        .unwrap_err()
-        .code(),
-        "ERR_REFUSED"
-    );
-    assert_eq!(seen.calls.get(), 0);
+    let result = binding_call(
+        &provider,
+        &source(kind, &d.to_string()),
+        "/items/new",
+        "post",
+        Some(&value(context(&["PartnerKey"]))),
+        &[r#"{"body":null}"#],
+    )
+    .await;
+    if v30 {
+        assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+        assert_eq!(seen.calls.get(), 0);
+    } else {
+        assert_eq!(result.unwrap(), [OUTPUT]);
+        assert_eq!(seen.calls.get(), 1);
+        header(&seen, "x-partner-key", "fixture-key-A");
+    }
+    // A member the kinds do not define supplies no credential.
     for (alias, supplied) in [
         ("apiKey", json!("fixture-conflicting-key")),
         ("apiKeys", json!({"PartnerKey":"fixture-conflicting-key"})),
     ] {
-        let mut c = context(kind, &["PartnerKey"]);
+        let mut c = context(&["PartnerKey"]);
         c[alias] = supplied;
+        reset(&seen);
         assert_eq!(
             binding_call(
                 &provider,
@@ -405,66 +405,37 @@ pub async fn suite(v30: bool) {
                 &[r#"{"body":null}"#]
             )
             .await
-            .unwrap_err()
-            .code(),
-            "ERR_REFUSED"
+            .unwrap(),
+            [OUTPUT]
         );
-        assert_eq!(seen.calls.get(), 0);
+        assert_eq!(seen.calls.get(), 1);
+        header(&seen, "x-partner-key", "fixture-key-A");
     }
 
-    // Synthesis keeps opaque source fields and reports security prerequisites apart from
-    // schema loss.
+    // A pull adds to the document and keeps the source entry, opaque members included;
+    // the description's schemas are carried whole, and no credential appears anywhere.
     let mut preserved = src.clone();
-    preserved.additional_fields.insert(
+    preserved.extensions.insert(
         "x-authoring-style".into(),
         value(json!({"n":9007199254740993u64,"label":"雪"})),
     );
-    let (saved, coverage) = authored(&preserved).await;
-    let document = Document::parse(&saved).unwrap();
-    let draft = &document;
-    let output_source = &draft.source("api").unwrap().unwrap();
-    assert_eq!(
-        output_source.content().unwrap().text(),
-        preserved.content.as_ref().unwrap().text()
-    );
+    let (saved, report) = authored(&preserved).await;
+    let draft = conformant(&saved);
+    let output_source = draft.source("api").unwrap();
+    assert_eq!(output_source.data().unwrap().text(), preserved.data.text());
     assert_eq!(
         output_source
             .value()
             .get("x-authoring-style")
             .unwrap()
             .text(),
-        preserved.additional_fields["x-authoring-style"].text()
+        preserved.extensions["x-authoring-style"].text()
     );
-    for (reference, sizes) in [
-        ("/paths/~1combined/post", vec![2]),
-        ("/paths/~1choice/get", vec![1, 1, 0]),
-    ] {
-        let e = coverage
-            .entries()
-            .iter()
-            .find(|e| e.source_ref == reference && e.status == CoverageStatus::Represented)
-            .unwrap();
-        assert_eq!(
-            e.requirements.as_ref().unwrap().as_slice(),
-            std::slice::from_ref(&point)
-        );
-        let details: Value =
-            crate::wire_json::from_str(e.details.as_ref().unwrap()["security"].text()).unwrap();
-        assert_eq!(
-            details["alternatives"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| v.as_array().unwrap().len())
-                .collect::<Vec<_>>(),
-            sizes
-        );
-        assert!(coverage.entries().iter().any(|e| e.source_ref == reference
-            && e.scope == CoverageScope::Projection
-            && e.status == CoverageStatus::Lossy));
+    for (path, method) in [("/combined", "post"), ("/choice", "get")] {
+        assert!(!lossy(&saved, &report, path, method), "{path}");
     }
-    let coverage_text = crate::wire_json::to_string(&coverage).unwrap();
-    for output in [saved.as_str(), coverage_text.as_str()] {
+    let report_text = report.value().value().text().to_owned();
+    for output in [saved.as_str(), report_text.as_str()] {
         assert!(!output.contains("fixture-bearer-"));
         assert!(!output.contains("fixture-key-"));
     }
@@ -473,25 +444,20 @@ pub async fn suite(v30: bool) {
         .as_object_mut()
         .unwrap()
         .remove("schema");
-    let (_, no_schema_coverage) = authored(&source(kind, &no_schema.to_string())).await;
-    let target = "/paths/~1items/get";
-    let represented = no_schema_coverage
-        .entries()
-        .iter()
-        .find(|e| e.source_ref == target && e.status == CoverageStatus::Represented)
-        .unwrap();
-    assert_eq!(
-        represented.requirements.as_ref().unwrap().as_slice(),
-        std::slice::from_ref(&point)
-    );
-    assert!(
-        !no_schema_coverage
-            .entries()
-            .iter()
-            .any(|e| e.source_ref == target
-                && e.scope == CoverageScope::Projection
-                && e.status == CoverageStatus::Lossy)
-    );
+    let (no_schema_saved, no_schema_report) = authored(&source(kind, &no_schema.to_string())).await;
+    assert!(!lossy(&no_schema_saved, &no_schema_report, "/items", "get"));
+    // A schema behind a reference no supplied resource resolves is disclosed as lost.
+    let mut unresolved = no_schema;
+    unresolved["paths"]["/items"]["get"]["responses"]["200"]["content"]["application/json"]["schema"] =
+        json!({"$ref": "https://schemas.example.invalid/item.json"});
+    let (unresolved_saved, unresolved_report) =
+        authored(&source(kind, &unresolved.to_string())).await;
+    assert!(lossy(
+        &unresolved_saved,
+        &unresolved_report,
+        "/items",
+        "get"
+    ));
 
     // Valid JSON in a truncated body still completes unsuccessfully.
     let count = seen.clone();
@@ -526,7 +492,7 @@ pub async fn suite(v30: bool) {
             &src,
             "/items",
             "get",
-            Some(&value(context(kind, &["ServiceToken"]))),
+            Some(&value(context(&["ServiceToken"]))),
             &["{}"]
         )
         .await
@@ -537,11 +503,11 @@ pub async fn suite(v30: bool) {
     assert_eq!(seen.calls.get(), 1);
 
     // A large credential fits the encoded context limit exactly; one more byte refuses.
-    let mut c = context(kind, &["PartnerKey"]);
-    c["credentials"]["PartnerKey"] = json!("");
+    let mut c = context(&["PartnerKey"]);
+    c["credentials"][ORIGIN]["PartnerKey"] = json!("");
     let overhead = value(c.clone()).bytes().len();
     for extra in [0, 1] {
-        c["credentials"]["PartnerKey"] = json!("a".repeat(65536 - overhead + extra));
+        c["credentials"][ORIGIN]["PartnerKey"] = json!("a".repeat(65536 - overhead + extra));
         let c = value(c.clone());
         assert_eq!(c.bytes().len(), 65536 + extra);
         reset(&seen);

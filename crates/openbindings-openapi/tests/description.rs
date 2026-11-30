@@ -1,0 +1,330 @@
+//! Kind description and source checking: what each role discloses, data schemas that
+//! agree with what the kinds admit, and checked sources returned as they were proposed.
+#[path = "support/sdk.rs"]
+mod sdk;
+use openbindings::JsonValue;
+use openbindings_invocation::CancellationToken;
+use openbindings_kind_description::{
+    CheckFailure, CheckSourceRequest, DescribeKindRequest, KindDescription, KindDescriptorExt,
+    KindError, SourceCheckerExt,
+};
+use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
+use sdk::satisfies;
+use serde_json_compat::json;
+
+const KINDS: [(&str, &str); 2] = [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")];
+const LOCATION: &str = "https://descriptions.example.invalid/api.json";
+
+async fn describe(provider: &OpenApi, kind: &str) -> KindDescription {
+    provider
+        .describe_kind(
+            DescribeKindRequest::new(kind).unwrap(),
+            CancellationToken::new(),
+        )
+        .await
+        .ok()
+        .unwrap()
+}
+fn document(version: &str) -> String {
+    json!({
+        "openapi": version,
+        "info": {"title": "Described", "version": "1"},
+        "servers": [{"url": "https://described.example.test"}],
+        "paths": {"/ping": {"get": {"responses": {"204": {"description": "empty"}}}}}
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn descriptions_disclose_each_role_and_nothing_executes() {
+    let provider = OpenApi::default();
+    for (kind, version) in KINDS {
+        let description = describe(&provider, kind).await;
+        assert_eq!(description.kind().as_str(), Some(kind));
+        let text = description.description().as_str().unwrap().to_owned();
+        assert!(text.contains(&version[..3]), "{text}");
+        assert!(text.contains("not a published standard"), "{text}");
+        let check = description.check().unwrap();
+        let pull = description.pull().unwrap();
+        assert!(!check.executes());
+        assert!(!pull.executes());
+        assert!(
+            check
+                .description()
+                .as_str()
+                .unwrap()
+                .contains("fetches nothing")
+        );
+        assert!(description.invoke().is_none());
+        assert!(description.source_data().is_some());
+        assert!(description.binding_data().is_some());
+    }
+    // The call disclosure names a caller's base URL only where the provider accepts one, and
+    // says, either way, that a server variable without `enum` lets the caller choose the
+    // host (OA31-089).
+    let mut strict = openbindings_openapi::Options::default();
+    strict.caller_base_url = false;
+    for (provider, base_url) in [
+        (OpenApi::default(), true),
+        (OpenApi::new(strict).unwrap(), false),
+    ] {
+        let invoker = provider.with_transport(
+            |_: dynamic_openapi_client::transport::PreparedRequest, _| async {
+                unreachable!("describing performs nothing") as dynamic_openapi_client::Outcome
+            },
+        );
+        let invoke = invoker
+            .describe_kind(
+                DescribeKindRequest::new(KIND_31).unwrap(),
+                CancellationToken::new(),
+            )
+            .await
+            .ok()
+            .unwrap()
+            .invoke()
+            .unwrap();
+        assert!(!invoke.executes());
+        let text = invoke.description().as_str().unwrap().to_owned();
+        assert_eq!(text.contains("base URL"), base_url, "{text}");
+        assert!(
+            text.contains("A server variable the document declares without enum takes the value the caller's context supplies"),
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_source_data_schema_agrees_with_what_the_kinds_admit() {
+    let provider = OpenApi::default();
+    for (kind, version) in KINDS {
+        let schema = describe(&provider, kind).await.source_data().unwrap();
+        let text = document(version);
+        let object = &text;
+        let other = if version.starts_with("3.1") {
+            "3.0.4"
+        } else {
+            "3.1.2"
+        };
+        // Forms of the kind: each satisfies the schema, whether this implementation
+        // accepts it or refuses it as unimplemented.
+        for (data, accepted) in [
+            (json!({"document": text}).to_string(), true),
+            (format!(r#"{{"document":{object}}}"#), true),
+            (
+                format!(r#"{{"document":{object},"location":"{LOCATION}"}}"#),
+                true,
+            ),
+            (json!({"location": LOCATION}).to_string(), false),
+            (
+                json!({"document": format!("openapi: {version}\ninfo: {{title: Y, version: '1'}}\npaths: {{}}\n")})
+                    .to_string(),
+                false,
+            ),
+        ] {
+            assert!(satisfies(&schema, &data), "{kind} {data}");
+            if accepted {
+                let request =
+                    CheckSourceRequest::new(kind, Some(JsonValue::parse(&data).unwrap()), None)
+                        .unwrap();
+                assert!(
+                    provider
+                        .check_source(request, CancellationToken::new())
+                        .await
+                        .is_ok(),
+                    "{kind} {data}"
+                );
+            } else {
+                let code = sdk::rejection(&provider, kind, &data).await;
+                assert!(code.ends_with("-unimplemented"), "{code}");
+            }
+        }
+        // Data is closed: a member the kinds do not define makes it not valid, and both the
+        // schema and the check refuse it. A member beginning `x-` carries no meaning.
+        let undefined = json!({"document": text, "surprise": true}).to_string();
+        assert!(!satisfies(&schema, &undefined), "{kind}");
+        assert_eq!(
+            sdk::rejected(&provider, kind, &undefined).await,
+            (
+                "openbindings.openapi.undefined-member".to_owned(),
+                "The source data is not valid under this kind.".to_owned()
+            )
+        );
+        let extended = json!({"document": text, "x-origin": {"tool": "fixture"}}).to_string();
+        assert!(satisfies(&schema, &extended), "{kind}");
+        let request =
+            CheckSourceRequest::new(kind, Some(JsonValue::parse(&extended).unwrap()), None)
+                .unwrap();
+        let checked = provider
+            .check_source(request, CancellationToken::new())
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(checked.data().unwrap().text(), extended);
+        // A sample of data the schema refuses, each refused by the check as well. An object
+        // with neither `document` nor `location` is one, however else it is extended.
+        for data in [
+            "null".to_owned(),
+            "{}".to_owned(),
+            r#"{"extra":true}"#.to_owned(),
+            r#"{"x-only":true}"#.to_owned(),
+            r#"{"document":7}"#.to_owned(),
+            json!({"document": text, "location": "relative/api.json"}).to_string(),
+            json!({"document": text, "location": format!("{LOCATION}#top")}).to_string(),
+            r#"{"document":{"info":{}}}"#.to_owned(),
+            format!(r#"{{"document":{}}}"#, document(other)),
+        ] {
+            assert!(!satisfies(&schema, &data), "{kind} {data}");
+            sdk::rejection(&provider, kind, &data).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_binding_data_schema_agrees_with_what_invocation_admits() {
+    let provider = OpenApi::default();
+    let schema = describe(&provider, KIND_31).await.binding_data().unwrap();
+    let target = json!({"path": "/ping", "method": "get"});
+    assert!(satisfies(&schema, &target.to_string()));
+    let refuser = || {
+        OpenApi::default().with_transport(
+            |_: dynamic_openapi_client::transport::PreparedRequest, _| async {
+                unreachable!("refused before any request") as dynamic_openapi_client::Outcome
+            },
+        )
+    };
+    // Data of the kind, each satisfying the schema. The expression forms need an evaluator,
+    // and this implementation refuses them before any request.
+    for data in [
+        json!({"path": "/ping", "method": "get", "x-note": "ignored"}),
+        json!({"path": "/ping", "method": "get", "media": "application/json"}),
+        json!({"path": "/ping", "method": "get", "input": {"query": {"q": "term", "v": {"const": 2}}, "body": "*"}}),
+        json!({"path": "/ping", "method": "get", "failure": ["404", "5XX"]}),
+        json!({"path": "/ping", "method": "get", "input": "{'query': $}"}),
+        json!({"path": "/ping", "method": "get", "output": "$"}),
+        json!({"path": "/ping", "method": "get", "failure": "$status = 404 ? {}"}),
+    ] {
+        assert!(satisfies(&schema, &data.to_string()), "{data}");
+    }
+    for data in [
+        json!({"path": "/ping", "method": "get", "input": "{'query': $}"}),
+        json!({"path": "/ping", "method": "get", "output": "$"}),
+        json!({"path": "/ping", "method": "get", "failure": "$status = 404 ? {}"}),
+    ] {
+        let request = sdk::request(
+            KIND_31,
+            &json!({"document": document("3.1.2")}).to_string(),
+            &data,
+            None,
+        );
+        let error = sdk::values(&refuser(), request, &["{}"]).await.unwrap_err();
+        assert_eq!(error.code(), "ERR_REFUSED", "{data}");
+    }
+    // Data that is not valid under the kind: the schema and invocation both refuse it.
+    for data in [
+        json!({"path": "/ping", "method": "get", "operationId": "ping"}),
+        json!({"path": "/ping", "method": "get", "faliure": ["404"]}),
+        json!(null),
+        json!({"path": "/ping"}),
+        json!({"path": "/ping", "method": "GET"}),
+        json!({"path": "ping", "method": "get"}),
+        json!({"path": "/ping", "method": "get", "input": 7}),
+        json!({"path": "/ping", "method": "get", "input": {"query": {"q": 7}}}),
+        json!({"path": "/ping", "method": "get", "input": {"form": {}}}),
+        json!({"path": "/ping", "method": "get", "failure": ["default"]}),
+        json!({"path": "/ping", "method": "get", "failure": ["4xx"]}),
+        json!({"path": "/ping", "method": "get", "media": 1}),
+    ] {
+        assert!(!satisfies(&schema, &data.to_string()), "{data}");
+        let request = sdk::request(
+            KIND_31,
+            &json!({"document": document("3.1.2")}).to_string(),
+            &data,
+            None,
+        );
+        let error = sdk::values(&refuser(), request, &["{}"]).await.unwrap_err();
+        assert_eq!(error.code(), "ERR_REFUSED", "{data}");
+    }
+}
+
+#[tokio::test]
+async fn a_checked_source_is_the_proposed_entry_unchanged() {
+    let provider = OpenApi::default();
+    for (kind, version) in KINDS {
+        let text = document(version);
+        // Spacing and number spellings survive, and context is never copied back.
+        let data = format!(r#"{{ "location" : "{LOCATION}", "document" : {text} }}"#);
+        let context = openbindings_invocation::Context::try_from(
+            JsonValue::parse(r#"{"credentials":{"Token":"fixture-token"}}"#).unwrap(),
+        )
+        .unwrap();
+        let request =
+            CheckSourceRequest::new(kind, Some(JsonValue::parse(&data).unwrap()), Some(context))
+                .unwrap();
+        let checked = provider
+            .check_source(request, CancellationToken::new())
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(checked.data().unwrap().text(), data);
+        assert!(checked.description().is_none());
+        assert!(!checked.value().value().text().contains("fixture-token"));
+        // Absent data is not a source of either kind.
+        let absent = CheckSourceRequest::new(kind, None, None).unwrap();
+        match provider
+            .check_source(absent, CancellationToken::new())
+            .await
+        {
+            Err(KindError::Provider(CheckFailure::Rejected(rejection))) => assert_eq!(
+                rejection.code().as_str(),
+                Some("openbindings.openapi.missing-source-data")
+            ),
+            _ => panic!("absent data is accepted"),
+        }
+        // A cancelled check stands behind nothing.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let request =
+            CheckSourceRequest::new(kind, Some(JsonValue::parse(&data).unwrap()), None).unwrap();
+        assert!(provider.check_source(request, cancelled).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn documents_outside_a_kind_are_invalid_data_and_unimplemented_forms_unsupported() {
+    let provider = OpenApi::default();
+    const INVALID: &str = "The source data is not valid under this kind.";
+    const UNSUPPORTED: &str =
+        "The source is within the kind, but this implementation does not support it.";
+    for (kind, version) in KINDS {
+        let other = if version.starts_with("3.1") {
+            "3.0.4"
+        } else {
+            "3.1.2"
+        };
+        // Another OpenAPI minor version, no OpenAPI document at all, or Swagger 2.0.
+        for data in [
+            format!(r#"{{"document":{}}}"#, document(other)),
+            r#"{"document":"{}"}"#.to_owned(),
+            r#"{"document":{"swagger":"2.0","info":{"title":"S","version":"1"},"paths":{}}}"#
+                .to_owned(),
+        ] {
+            assert_eq!(
+                sdk::rejected(&provider, kind, &data).await,
+                (
+                    "openbindings.openapi.unqualified-description".to_owned(),
+                    INVALID.to_owned()
+                ),
+                "{kind} {data}"
+            );
+        }
+        // Forms within the kind that this implementation does not read.
+        for data in [
+            json!({"location": LOCATION}).to_string(),
+            json!({"document": format!("openapi: {version}\npaths: {{}}\n")}).to_string(),
+        ] {
+            let (code, message) = sdk::rejected(&provider, kind, &data).await;
+            assert!(code.ends_with("-unimplemented"), "{code}");
+            assert_eq!(message, UNSUPPORTED);
+        }
+    }
+}

@@ -3,8 +3,7 @@ use dynamic_openapi_client::{
     Cancellation, Outcome,
     transport::{HostCapabilities, PreparedRequest},
 };
-use openbindings::Document;
-use openbindings_source_inspection::CancellationToken;
+use openbindings_invocation::CancellationToken;
 use std::{cell::Cell, rc::Rc, task::Poll};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
@@ -41,10 +40,8 @@ pub async fn exact_roundtrip(
             }
         });
     let facade = invoker(&saved, provider);
-    let document = Document::parse(&saved).unwrap();
-    let draft = &document;
-    let name = draft.operations().unwrap().remove(0).key().to_owned();
-    let result = call(&facade, operation::Request::operation(&name), input)
+    let name = facade.interface.operations().remove(0).key().to_owned();
+    let result = call(&facade, facade.operation(&name), input)
         .await
         .map_err(|e| JsValue::from_str(e.code()))?;
     assert_eq!(calls.get(), 1);
@@ -93,15 +90,17 @@ pub async fn pending_cleanup(kind: &str, description: &str, abandon: bool) -> Re
         },
     );
     let facade = invoker(&saved, provider);
-    let document = Document::parse(&saved).unwrap();
-    let draft = &document;
-    let name = draft.operations().unwrap().remove(0).key().to_owned();
+    let name = facade.interface.operations().remove(0).key().to_owned();
     let control = CancellationToken::new();
-    let mut job = facade.invoke_with_control(operation::Request::operation(&name), &control);
-    job.write(JsonValue::parse(INPUT).unwrap()).await.unwrap();
-    job.close();
+    let job = facade
+        .operations
+        .invoke(facade.operation(&name), control.clone())
+        .map_err(|_| JsValue::from_str("request admission"))?;
+    let (mut input, mut output) = job.split();
+    input.send(JsonValue::parse(INPUT).unwrap()).await.unwrap();
+    input.close();
     {
-        let mut next = std::pin::pin!(job.next());
+        let mut next = std::pin::pin!(event(&mut output));
         std::future::poll_fn(|cx| {
             assert!(next.as_mut().poll(cx).is_pending());
             Poll::Ready(())
@@ -111,12 +110,14 @@ pub async fn pending_cleanup(kind: &str, description: &str, abandon: bool) -> Re
     assert_eq!(live.get(), 1);
     if !abandon {
         control.cancel();
-        assert_eq!(
-            job.next().await.unwrap().unwrap_err().code(),
-            "ERR_CANCELLED"
-        );
+        let Some(openbindings_invocation::OutputEvent::Error(error)) = event(&mut output).await
+        else {
+            panic!("cancellation ends the attempt");
+        };
+        assert_eq!(error.code(), "ERR_CANCELLED");
     }
-    drop(job);
+    drop(output);
+    drop(input);
     assert_eq!(live.get(), 0);
     Ok(())
 }
@@ -154,8 +155,12 @@ pub async fn authenticated_call(
     let (kind, text, _, _) = super::auth::edition(v30);
     let src = super::auth::source(kind, text);
     let seen = Rc::new(super::auth::Seen::default());
-    let result = match JsonValue::parse(context_text) {
-        Ok(context) => {
+    // A context the SDK cannot admit, one repeating a member name, never starts an attempt.
+    let admitted = JsonValue::parse(context_text)
+        .ok()
+        .filter(|context| openbindings_invocation::Context::try_from(context.clone()).is_ok());
+    let result = match admitted {
+        Some(context) => {
             super::auth::binding_call(
                 OpenApi::default().with_transport(super::auth::host(
                     seen.clone(),
@@ -170,7 +175,7 @@ pub async fn authenticated_call(
             )
             .await
         }
-        Err(_) => Err(InvocationError::refused()),
+        None => Err(InvocationError::refused()),
     };
     match result {Ok(output)=>serde_json::json!({"output":output,"code":null,"hostEntries":seen.calls.get(),"wires":*seen.wires.borrow()}).to_string(),Err(error)=>serde_json::json!({"output":[],"code":error.code(),"hostEntries":seen.calls.get(),"wires":*seen.wires.borrow()}).to_string()}
 }

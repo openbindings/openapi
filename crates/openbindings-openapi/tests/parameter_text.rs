@@ -1,6 +1,8 @@
 //! Parameter text: a boolean is written `true` or `false`, and a number as the plain
 //! decimal numeral of its exact value, bounded by the client's numeral limit. A JSON body
 //! keeps its JSON text exactly.
+#[path = "support/sdk.rs"]
+mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
 use openbindings_openapi::{KIND_30, KIND_31, OpenApi, Options};
@@ -66,7 +68,7 @@ async fn numbers_are_written_as_the_plain_decimal_numeral_of_their_exact_value()
 }
 
 #[tokio::test]
-async fn integers_and_booleans_keep_their_checks_and_their_text() {
+async fn each_value_is_written_by_its_own_json_type() {
     for (kind, version) in EDITIONS {
         let src = source(kind, &document(version), None);
         let seen = Seen::default();
@@ -88,27 +90,27 @@ async fn integers_and_booleans_keep_their_checks_and_their_text() {
                 "{version} {query}"
             );
         }
-        let before = seen.borrow().len();
-        for query in [
-            r#"{"i":1.5}"#,
-            r#"{"i":15e-1}"#,
-            r#"{"i":"1"}"#,
-            r#"{"b":"true"}"#,
-            r#"{"b":1}"#,
-            r#"{"n":"1e2"}"#,
-            r#"{"n":true}"#,
+        // No schema of the description is evaluated: a value that differs from the declared
+        // type is neither refused nor coerced, but written as its own JSON type.
+        for (query, text) in [
+            (r#"{"i":1.5}"#, "i=1.5"),
+            (r#"{"i":15e-1}"#, "i=1.5"),
+            (r#"{"i":"1"}"#, "i=1"),
+            (r#"{"b":"true"}"#, "b=true"),
+            (r#"{"b":1}"#, "b=1"),
+            (r#"{"n":"1e2"}"#, "n=1e2"),
+            (r#"{"n":true}"#, "n=true"),
         ] {
             let input = format!(r#"{{"path":{{"p":1}},"query":{query}}}"#);
+            call(&provider, &src, "/values/{p}", "post", &[&input], None)
+                .await
+                .unwrap();
             assert_eq!(
-                call(&provider, &src, "/values/{p}", "post", &[&input], None)
-                    .await
-                    .unwrap_err()
-                    .code(),
-                "ERR_REFUSED",
+                seen.borrow().last().unwrap().target,
+                format!("https://text.example.test/values/1?{text}"),
                 "{version} {query}"
             );
         }
-        assert_eq!(seen.borrow().len(), before);
     }
 }
 
@@ -199,6 +201,39 @@ async fn a_json_body_keeps_its_number_text_exactly() {
         assert_eq!(
             seen[0].body.as_deref(),
             Some(r#"{"n":1e2,"m":1.50,"z":-0}"#)
+        );
+    }
+}
+
+#[tokio::test]
+async fn strings_are_percent_encoded_outside_the_unreserved_set_and_tilde_stays() {
+    // Every octet outside RFC 3986's unreserved set is percent-encoded in uppercase, in
+    // the path and in query names and values; `~` is unreserved and stays as it is, and
+    // `=` in a query name or value is encoded.
+    for (kind, version) in EDITIONS {
+        let document = json!({
+            "openapi": version,
+            "info": {"title": "Parameter text", "version": "1"},
+            "servers": [{"url": "https://text.example.test"}],
+            "paths": {"/items/{p}": {"get": {
+                "parameters": [
+                    {"name": "p", "in": "path", "required": true, "schema": {"type": "string"}},
+                    {"name": "x~=y", "in": "query", "schema": {"type": "string"}}
+                ],
+                "responses": {"204": {"description": "empty"}}
+            }}}
+        });
+        let src = source(kind, &document, None);
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        let input = json!({"path": {"p": "a~b/é"}, "query": {"x~=y": "c~d=e f+"}}).to_string();
+        call(&provider, &src, "/items/{p}", "get", &[&input], None)
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.borrow()[0].target,
+            "https://text.example.test/items/a~b%2F%C3%A9?x~%3Dy=c~d%3De%20f%2B",
+            "{version}"
         );
     }
 }

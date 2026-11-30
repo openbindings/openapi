@@ -1,10 +1,13 @@
 //! Redirects. A 301, 302, 303, 307 or 308 with a usable `Location` is followed, up to 20
-//! times, each hop a separate `Transport::execute` call: 303 becomes GET without content,
-//! 301 and 302 turn POST into GET without content, and otherwise the method and content
-//! are repeated. Credentials stay on the original origin. An https to http hop is not
-//! followed, and that 3xx is the final response. More redirects than the limit, an
-//! unusable `Location`, incomplete header evidence and an opaque redirect complete
-//! unsuccessfully.
+//! times, each hop a separate `Transport::execute` call: 303 makes every method but GET and
+//! HEAD a GET without content, 301 and 302 turn POST into GET without content, and
+//! otherwise the method and content are repeated, a 3.1 GET's content on a 303 included.
+//! Credentials stay on the original origin. An https to http hop, a 3xx
+//! without `Location` and an unusable `Location` are not followed: that 3xx is the final
+//! response, a non-2xx no `failure` maps. More redirects than the limit, incomplete header
+//! evidence and an opaque redirect are exchange failures.
+#[path = "support/sdk.rs"]
+mod sdk;
 use dynamic_openapi_client::{
     Cancellation, Diagnostic, Header, Outcome,
     diagnostics::Code,
@@ -13,12 +16,11 @@ use dynamic_openapi_client::{
         TransportResult, UploadState,
     },
 };
-use openbindings::{JsonValue, Source};
-use openbindings_invocation::{BindingRequest, BindingValue, InvocationError, binding};
-use openbindings_openapi::{
-    KIND_30, KIND_31, OpenApi, Options, SECURITY_POINT_30, SECURITY_POINT_31,
+use openbindings::JsonValue;
+use openbindings_invocation::{
+    BindingInvoker, BindingInvokerExt, CancellationToken, InvocationError, OutputEvent,
 };
-use openbindings_source_inspection::CancellationToken;
+use openbindings_openapi::{CODE_STATUS, KIND_30, KIND_31, OpenApi, Options};
 use serde_json_compat::{Value, json};
 use std::{
     cell::{Cell, RefCell},
@@ -29,15 +31,17 @@ use std::{
     sync::Arc,
 };
 
-const KINDS: [(&str, &str, &str); 2] = [
-    (KIND_31, "3.1.2", SECURITY_POINT_31),
-    (KIND_30, "3.0.4", SECURITY_POINT_30),
-];
+const KINDS: [(&str, &str); 2] = [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")];
 const ORIGIN: &str = "https://api.example.test";
 const FAILED: &str = "ERR_EXECUTION_FAILED";
 const OK: &str = r#"{"ok":true}"#;
 
-fn source(kind: &str, version: &str) -> Source {
+/// A source of `kind`: its label and its data's JSON text.
+struct Source {
+    kind: &'static str,
+    data: String,
+}
+fn source(kind: &'static str, version: &str) -> Source {
     let ok = json!({"200": {"description": "ok"}});
     let body = json!({"content": {"application/json": {}}});
     let document = json!({
@@ -46,7 +50,8 @@ fn source(kind: &str, version: &str) -> Source {
         "servers": [{"url": ORIGIN}],
         "components": {"securitySchemes": {
             "Token": {"type": "http", "scheme": "bearer"},
-            "Key": {"type": "apiKey", "in": "header", "name": "X-Key"}
+            "Key": {"type": "apiKey", "in": "header", "name": "X-Key"},
+            "Query": {"type": "apiKey", "in": "query", "name": "api_key"}
         }},
         "paths": {
             "/items": {
@@ -57,15 +62,13 @@ fn source(kind: &str, version: &str) -> Source {
                 "delete": {"responses": ok}
             },
             "/token": {"get": {"security": [{"Token": []}], "responses": ok}},
-            "/key": {"get": {"security": [{"Key": []}], "responses": ok}}
+            "/key": {"get": {"security": [{"Key": []}], "responses": ok}},
+            "/query": {"get": {"security": [{"Query": []}], "responses": ok}}
         }
     });
     Source {
-        kind: kind.into(),
-        content: Some(
-            JsonValue::parse(json!({"document": document.to_string()}).to_string()).unwrap(),
-        ),
-        ..Default::default()
+        kind,
+        data: json!({"document": document.to_string()}).to_string(),
     }
 }
 
@@ -112,6 +115,9 @@ struct Reply {
     status: u16,
     headers: Vec<Header>,
     body: &'static str,
+    state: BodyState,
+    /// The host's report of a transport failure, if it had one.
+    failure: Option<&'static str>,
     delivery: HeaderDelivery,
     opaque: bool,
 }
@@ -121,6 +127,8 @@ impl Reply {
             status,
             headers: vec![],
             body: "",
+            state: BodyState::Complete,
+            failure: None,
             delivery: HeaderDelivery::Complete,
             opaque: false,
         }
@@ -146,7 +154,7 @@ impl Reply {
             self.status,
             self.headers,
             Arc::from(self.body.as_bytes()),
-            BodyState::Complete,
+            self.state,
             Provenance::Wire,
         );
         response.header_delivery = self.delivery;
@@ -154,7 +162,7 @@ impl Reply {
         TransportResult {
             upload: UploadState::Complete,
             response: Some(response),
-            error_detail: None,
+            error_detail: self.failure.map(Arc::from),
         }
     }
 }
@@ -204,7 +212,7 @@ fn host(log: &Rc<Log>, replies: Vec<Reply>) -> Host {
 }
 
 /// Invoke one binding with one input value and return its output text, if any.
-async fn call<P: binding::BindingInvoker>(
+async fn call<P: BindingInvoker>(
     provider: &P,
     source: &Source,
     path: &str,
@@ -213,32 +221,12 @@ async fn call<P: binding::BindingInvoker>(
     context: Option<&Value>,
     control: &CancellationToken,
 ) -> Result<Option<String>, InvocationError> {
-    let binding = BindingValue {
-        content: Some(
-            JsonValue::parse(json!({"path": path, "method": method}).to_string()).unwrap(),
-        ),
-        ..Default::default()
-    };
-    let context = context.map(|c| JsonValue::parse(c.to_string()).unwrap());
-    let invoker = binding::Invoker::new(provider);
-    let mut job = invoker.invoke_with_control(
-        BindingRequest {
-            source,
-            binding: &binding,
-            context: context.as_ref(),
-        },
-        control,
-    );
-    let _ = job.write(JsonValue::parse(input).unwrap()).await;
-    job.close();
-    let mut output = None;
-    while let Some(value) = job.next().await {
-        let value = value?;
-        assert!(output.is_none(), "at most one value");
-        output = Some(value.text().to_owned());
-    }
-    job.outcome().expect("terminal")?;
-    Ok(output)
+    let binding = json!({"path": path, "method": method});
+    let request = sdk::request(source.kind, &source.data, &binding, context);
+    let (values, outcome) = sdk::drive_with(provider, request, &[input], control.clone()).await;
+    assert!(values.len() <= 1, "at most one value");
+    outcome?;
+    Ok(values.into_iter().next())
 }
 
 /// Run one invocation against scripted replies, returning its result and the log.
@@ -284,10 +272,16 @@ fn failed(result: Result<Option<String>, InvocationError>) {
     assert_eq!(error.code(), FAILED);
     assert!(error.data().is_none());
 }
+/// A final 3xx that no `failure` maps completes with the kind's status code, and no data.
+fn unmapped(result: Result<Option<String>, InvocationError>) {
+    let error = result.unwrap_err();
+    assert_eq!(error.code(), CODE_STATUS);
+    assert!(error.data().is_none());
+}
 
 #[tokio::test]
 async fn each_redirect_status_applies_its_method_and_content_rule() {
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, version);
         for status in [301, 302, 303, 307, 308] {
             for method in ["get", "post", "put", "patch", "delete"] {
@@ -310,8 +304,10 @@ async fn each_redirect_status_applies_its_method_and_content_rule() {
                 let (first, next) = (&hops[0], &hops[1]);
                 assert_eq!(first.target, format!("{ORIGIN}/items"), "{case}");
                 assert_eq!(next.target, format!("{ORIGIN}/moved"), "{case}");
-                // 303 makes every method GET without content; 301 and 302 do so for POST.
-                let to_get = status == 303 || (matches!(status, 301 | 302) && method == "post");
+                // 303 makes every method but GET and HEAD a GET without content; 301 and 302
+                // do so for POST.
+                let to_get = (status == 303 && method != "get")
+                    || (matches!(status, 301 | 302) && method == "post");
                 let method = method.to_ascii_uppercase();
                 if to_get {
                     assert_eq!(next.method, "GET", "{case}");
@@ -337,7 +333,7 @@ async fn each_redirect_status_applies_its_method_and_content_rule() {
 
 #[tokio::test]
 async fn a_chain_of_hops_follows_each_location_in_turn() {
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, version);
         let (result, log) = run(
             &src,
@@ -397,7 +393,7 @@ async fn a_chain_of_hops_follows_each_location_in_turn() {
 
 #[tokio::test]
 async fn twenty_redirects_are_followed_and_a_twenty_first_fails() {
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, version);
         let chain = |redirects: usize| {
             let mut replies: Vec<_> = (0..redirects)
@@ -429,17 +425,89 @@ async fn twenty_redirects_are_followed_and_a_twenty_first_fails() {
     }
 }
 
-/// Credentials for one scheme, granted to the original origin only.
-fn credentials(point: &str, scheme: &str) -> Value {
-    json!({
-        "credentials": {scheme: "fixture-credential"},
-        "configuration": {point: {"origins": {scheme: [ORIGIN]}}}
-    })
+#[tokio::test]
+async fn a_host_limit_above_twenty_is_held_at_twenty() {
+    for (kind, version) in KINDS {
+        let src = source(kind, version);
+        let chain = |redirects: usize| {
+            let mut replies: Vec<_> = (0..redirects)
+                .map(|n| Reply::to(302, &format!("/hop/{n}")))
+                .collect();
+            replies.push(Reply::ok());
+            replies
+        };
+        // The kinds follow at most 20 redirects; a higher host setting does not raise it.
+        for limit in [21, 1000, usize::MAX] {
+            let mut options = Options::default();
+            options.limits.redirects = limit;
+            let (result, log) = run_with(
+                options.clone(),
+                &src,
+                "/items",
+                "get",
+                "{}",
+                None,
+                chain(21),
+            )
+            .await;
+            failed(result);
+            assert_eq!(log.executed(), 21, "{version} {limit}");
+            let (result, log) =
+                run_with(options, &src, "/items", "get", "{}", None, chain(20)).await;
+            assert_eq!(result.unwrap().as_deref(), Some(OK), "{version} {limit}");
+            assert_eq!(log.executed(), 21, "{version} {limit}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_redirect_received_with_a_transport_failure_or_truncation_is_not_followed() {
+    for (kind, version) in KINDS {
+        let src = source(kind, version);
+        for (method, input, status) in [
+            ("post", r#"{"body":{"n":1}}"#, 307),
+            ("post", r#"{"body":{"n":1}}"#, 308),
+            ("get", "{}", 302),
+        ] {
+            // Complete headers naming a redirect, then a body the host could not finish:
+            // the call is unsuccessful and nothing more is sent.
+            for (state, failure) in [
+                (BodyState::Failed, Some("response body delivery failed")),
+                (BodyState::Truncated, None),
+                (BodyState::Complete, Some("response body delivery failed")),
+            ] {
+                let reply = Reply {
+                    body: "moved",
+                    state,
+                    failure,
+                    ..Reply::to(status, "/moved")
+                };
+                let (result, log) = run(
+                    &src,
+                    "/items",
+                    method,
+                    input,
+                    None,
+                    vec![reply, Reply::ok()],
+                )
+                .await;
+                let case = format!("{version} {method} {status} {state:?} {failure:?}");
+                failed(result);
+                assert_eq!(log.executed(), 1, "{case}");
+                assert_eq!(log.dispatched().len(), 1, "{case}");
+            }
+        }
+    }
+}
+
+/// A credential for one scheme, for the original origin.
+fn credentials(scheme: &str) -> Value {
+    json!({"credentials": {ORIGIN: {scheme: "fixture-credential"}}})
 }
 
 #[tokio::test]
 async fn credentials_stay_on_the_same_origin_and_never_reach_another() {
-    for (kind, version, point) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, version);
         for (path, scheme, header, value) in [
             (
@@ -450,7 +518,7 @@ async fn credentials_stay_on_the_same_origin_and_never_reach_another() {
             ),
             ("/key", "Key", "x-key", "fixture-credential"),
         ] {
-            let context = credentials(point, scheme);
+            let context = credentials(scheme);
             let case = format!("{version} {scheme}");
             // The same origin keeps the credential, wherever the path goes.
             let (result, log) = run(
@@ -510,8 +578,45 @@ async fn credentials_stay_on_the_same_origin_and_never_reach_another() {
 }
 
 #[tokio::test]
+async fn a_followed_redirect_targets_its_location_and_adds_no_query_key() {
+    for (kind, version) in KINDS {
+        let src = source(kind, version);
+        let context = credentials("Query");
+        // The first request carries the key as a query pair. Each next target is the
+        // resolved Location exactly: a key the Location does not carry is not added, one it
+        // carries goes as written, and nothing is removed, on either origin.
+        let (result, log) = run(
+            &src,
+            "/query",
+            "get",
+            "{}",
+            Some(&context),
+            vec![
+                Reply::to(302, "/moved?page=2"),
+                Reply::to(307, "/again?api_key=fixture-credential&page=3"),
+                Reply::to(302, "https://other.example.test/landing?api_key=OTHER"),
+                Reply::ok(),
+            ],
+        )
+        .await;
+        assert_eq!(result.unwrap().as_deref(), Some(OK), "{version}");
+        let targets: Vec<_> = log.dispatched().into_iter().map(|h| h.target).collect();
+        assert_eq!(
+            targets,
+            [
+                format!("{ORIGIN}/query?api_key=fixture-credential"),
+                format!("{ORIGIN}/moved?page=2"),
+                format!("{ORIGIN}/again?api_key=fixture-credential&page=3"),
+                "https://other.example.test/landing?api_key=OTHER".to_owned(),
+            ],
+            "{version}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_https_to_http_redirect_is_the_final_response() {
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, version);
         for status in [301, 302, 303, 307, 308] {
             for location in ["http://api.example.test/items", "http://127.0.0.1/private"] {
@@ -524,9 +629,9 @@ async fn an_https_to_http_redirect_is_the_final_response() {
                     vec![Reply::to(status, location)],
                 )
                 .await;
-                // The 3xx is read as the final response: a non-2xx, which no adaptation
+                // The 3xx is read as the final response: a non-2xx, which no `failure`
                 // maps, completes unsuccessfully with no data.
-                failed(result);
+                unmapped(result);
                 assert_eq!(log.executed(), 1, "{version} {status} {location}");
             }
         }
@@ -534,8 +639,8 @@ async fn an_https_to_http_redirect_is_the_final_response() {
 }
 
 #[tokio::test]
-async fn an_unusable_location_completes_unsuccessfully() {
-    for (kind, version, _) in KINDS {
+async fn an_unusable_location_is_the_final_response() {
+    for (kind, version) in KINDS {
         let src = source(kind, version);
         for reply in [
             Reply::to(302, "ftp://api.example.test/items"),
@@ -547,7 +652,7 @@ async fn an_unusable_location_completes_unsuccessfully() {
             Reply::status(308).header("location", b"/caf\xE9"),
         ] {
             let (result, log) = run(&src, "/items", "get", "{}", None, vec![reply]).await;
-            failed(result);
+            unmapped(result);
             assert_eq!(log.executed(), 1, "{version}");
         }
     }
@@ -555,7 +660,7 @@ async fn an_unusable_location_completes_unsuccessfully() {
 
 #[tokio::test]
 async fn no_location_and_statuses_that_are_not_redirects_to_follow_are_final() {
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, version);
         let mut replies: Vec<_> = [301, 302, 303, 307, 308]
             .into_iter()
@@ -569,7 +674,7 @@ async fn no_location_and_statuses_that_are_not_redirects_to_follow_are_final() {
         for reply in replies {
             let status = reply.status;
             let (result, log) = run(&src, "/items", "get", "{}", None, vec![reply]).await;
-            failed(result);
+            unmapped(result);
             assert_eq!(log.executed(), 1, "{version} {status}");
         }
     }
@@ -577,7 +682,7 @@ async fn no_location_and_statuses_that_are_not_redirects_to_follow_are_final() {
 
 #[tokio::test]
 async fn incomplete_header_evidence_completes_unsuccessfully() {
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, version);
         for delivery in [HeaderDelivery::Unspecified, HeaderDelivery::Incomplete] {
             let mut reply = Reply::to(302, "/moved");
@@ -598,7 +703,7 @@ async fn incomplete_header_evidence_completes_unsuccessfully() {
 
 #[tokio::test]
 async fn an_opaque_redirect_completes_unsuccessfully() {
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, version);
         // A browser's manual redirect exposes neither its status nor its `Location`.
         let mut reply = Reply::status(0);
@@ -613,7 +718,7 @@ async fn an_opaque_redirect_completes_unsuccessfully() {
 
 #[tokio::test]
 async fn each_hop_enters_the_transport_exactly_once() {
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, version);
         let (result, log) = run(
             &src,
@@ -633,7 +738,7 @@ async fn each_hop_enters_the_transport_exactly_once() {
 
 #[tokio::test]
 async fn destination_policy_runs_at_every_hop() {
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, version);
         let log = Rc::new(Log::default());
         let inner = host(
@@ -671,7 +776,7 @@ async fn destination_policy_runs_at_every_hop() {
 
 #[tokio::test]
 async fn cancellation_between_hops_enters_no_further_hop() {
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, version);
         let log = Rc::new(Log::default());
         let inner = host(&log, vec![Reply::to(302, "/moved"), Reply::ok()]);
@@ -705,7 +810,7 @@ async fn dropping_the_invocation_cancels_a_pending_hop() {
             self.0.set(true);
         }
     }
-    for (kind, version, _) in KINDS {
+    for (kind, version) in KINDS {
         let src = source(kind, version);
         let log = Rc::new(Log::default());
         let first = host(&log, vec![Reply::to(307, "/moved")]);
@@ -728,28 +833,71 @@ async fn dropping_the_invocation_cancels_a_pending_hop() {
                 }) as Pin<Box<dyn Future<Output = Outcome>>>
             },
         );
-        let binding = BindingValue {
-            content: Some(JsonValue::parse(r#"{"path":"/items","method":"get"}"#).unwrap()),
-            ..Default::default()
+        let binding = json!({"path": "/items", "method": "get"});
+        let request = sdk::request(src.kind, &src.data, &binding, None);
+        let (mut input, mut output) = provider
+            .invoke(request, CancellationToken::new())
+            .unwrap()
+            .split();
+        input.send(JsonValue::parse("{}").unwrap()).await.unwrap();
+        input.close();
+        // Input closure is reported, but no terminal arrives while the hop is pending.
+        let terminal = async {
+            loop {
+                match output.next().await {
+                    Some(OutputEvent::InputClosed) => continue,
+                    other => break other.is_some(),
+                }
+            }
         };
-        let invoker = binding::Invoker::new(&provider);
-        let mut job = invoker.invoke(BindingRequest {
-            source: &src,
-            binding: &binding,
-            context: None,
-        });
-        job.write(JsonValue::parse("{}").unwrap()).await.unwrap();
-        job.close();
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(30), job.next())
+            tokio::time::timeout(std::time::Duration::from_millis(30), terminal)
                 .await
                 .is_err(),
             "{version}"
         );
         assert_eq!(hops.get(), 2);
         assert!(!dropped.get());
-        drop(job);
+        drop(output);
         assert!(dropped.get(), "{version}: the pending hop is dropped");
         assert!(token.borrow().as_ref().unwrap().is_cancelled());
     }
+}
+
+#[tokio::test]
+async fn a_303_keeps_a_get_and_its_content() {
+    // OA31-113 and OA31-114: a 303 after GET or HEAD keeps the method, so the content and
+    // the content fields a 3.1 GET carries are repeated, `Content-Language` included.
+    let ok = json!({"200": {"description": "ok"}});
+    let document = json!({
+        "openapi": "3.1.2",
+        "info": {"title": "Redirects", "version": "1"},
+        "servers": [{"url": ORIGIN}],
+        "paths": {"/search": {"get": {
+            "parameters": [{"name": "Content-Language", "in": "header", "schema": {"type": "string"}}],
+            "requestBody": {"content": {"application/json": {}}},
+            "responses": ok
+        }}}
+    });
+    let src = Source {
+        kind: KIND_31,
+        data: json!({"document": document.to_string()}).to_string(),
+    };
+    let (result, log) = run(
+        &src,
+        "/search",
+        "get",
+        r#"{"header":{"Content-Language":"en"},"body":{"q":1}}"#,
+        None,
+        vec![Reply::to(303, "/moved"), Reply::ok()],
+    )
+    .await;
+    assert_eq!(result.unwrap().as_deref(), Some(OK));
+    let hops = log.dispatched();
+    let (first, next) = (&hops[0], &hops[1]);
+    assert_eq!(next.method, "GET");
+    assert_eq!(next.body, first.body);
+    assert_eq!(first.body.as_deref(), Some(r#"{"q":1}"#));
+    assert_eq!(next.header("content-language"), Some("en"));
+    assert_eq!(next.header("content-type"), Some("application/json"));
 }

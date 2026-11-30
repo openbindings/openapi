@@ -1,3 +1,5 @@
+#[path = "support/sdk.rs"]
+mod sdk;
 use dynamic_openapi_client::{
     Cancellation, Header,
     transport::{
@@ -5,21 +7,23 @@ use dynamic_openapi_client::{
         TransportResult, UploadState,
     },
 };
-use openbindings::{JsonValue, Source};
-use openbindings_invocation::{BindingRequest, BindingValue, InvocationError, binding};
-use openbindings_openapi::{KIND_30, KIND_31, OpenApi, Options, SERVER_POINT_30, SERVER_POINT_31};
+use openbindings::JsonValue;
+use openbindings_invocation::{BindingInvoker, BindingRequest, Context, InvocationError};
+use openbindings_openapi::{CODE_STATUS, KIND_30, KIND_31, OpenApi, Options};
 use serde_json_compat::json;
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
-const KINDS: [(&str, &str, &str); 2] = [
-    ("3.1.2", KIND_31, SERVER_POINT_31),
-    ("3.0.4", KIND_30, SERVER_POINT_30),
-];
+const KINDS: [(&str, &str); 2] = [("3.1.2", KIND_31), ("3.0.4", KIND_30)];
 
 fn value(text: &str) -> JsonValue {
     JsonValue::parse(text).unwrap()
 }
 
+/// A source of `kind`: its label and its data's JSON text.
+struct Source {
+    kind: String,
+    data: String,
+}
 fn source(version: &str, kind: &str, servers: &[&str]) -> Source {
     let document = json!({
         "openapi": version,
@@ -32,10 +36,7 @@ fn source(version: &str, kind: &str, servers: &[&str]) -> Source {
     });
     Source {
         kind: kind.into(),
-        content: Some(value(
-            &json!({"document": document.to_string()}).to_string(),
-        )),
-        ..Default::default()
+        data: json!({"document": document.to_string()}).to_string(),
     }
 }
 
@@ -55,34 +56,26 @@ fn response(status: u16, headers: Vec<Header>) -> TransportResult {
     }
 }
 
-async fn call<P: binding::BindingInvoker>(
+async fn call<P: BindingInvoker>(
     provider: &P,
     source: &Source,
     input: &str,
     context: Option<&JsonValue>,
 ) -> Result<(), InvocationError> {
-    let binding = BindingValue {
-        content: Some(value(r#"{"path":"/request","method":"post"}"#)),
-        ..Default::default()
-    };
-    let invoker = binding::Invoker::new(provider);
-    let mut job = invoker.invoke(BindingRequest {
-        source,
-        binding: &binding,
-        context,
-    });
-    let _ = job.write(value(input)).await;
-    job.close();
-    if let Some(output) = job.next().await {
-        output?;
-        panic!("this profile produces no output");
+    let binding = r#"{"path":"/request","method":"post"}"#;
+    let document = sdk::document(&source.kind, Some(&source.data), Some(binding));
+    let mut request = BindingRequest::new(document, sdk::BINDING);
+    if let Some(context) = context {
+        request = request.with_context(Context::try_from(context.clone()).unwrap());
     }
-    job.outcome().expect("terminal")
+    let values = sdk::values(provider, request, &[input]).await?;
+    assert!(values.is_empty(), "this profile produces no output");
+    Ok(())
 }
 
 #[tokio::test]
 async fn finite_body_budget_precedes_transport_entry() {
-    for (version, kind, _) in KINDS {
+    for (version, kind) in KINDS {
         let source = source(version, kind, &["https://api.example.test"]);
         let calls = Rc::new(Cell::new(0));
         let entries = calls.clone();
@@ -119,7 +112,7 @@ async fn finite_body_budget_precedes_transport_entry() {
 // redirect is never followed, so its `Location` never reaches the host.
 #[tokio::test]
 async fn a_followed_redirect_is_a_new_transport_entry_and_a_downgrade_is_none() {
-    for (version, kind, _) in KINDS {
+    for (version, kind) in KINDS {
         for status in [301, 302, 303, 307, 308] {
             for (location, entered) in [
                 (
@@ -163,9 +156,9 @@ async fn a_followed_redirect_is_a_new_transport_entry_and_a_downgrade_is_none() 
                 );
                 let result = call(&provider, &source, "{}", None).await;
                 if entered.len() == 1 {
-                    // The 3xx is the final response, and no adaptation maps a non-2xx.
+                    // The 3xx is the final response, and no `failure` maps a non-2xx.
                     let error = result.unwrap_err();
-                    assert_eq!(error.code(), "ERR_EXECUTION_FAILED");
+                    assert_eq!(error.code(), CODE_STATUS);
                     assert!(error.data().is_none());
                 } else {
                     result.unwrap();
@@ -178,7 +171,7 @@ async fn a_followed_redirect_is_a_new_transport_entry_and_a_downgrade_is_none() 
 
 #[tokio::test]
 async fn status_and_ambiguous_transport_failures_are_never_replayed() {
-    for (version, kind, _) in KINDS {
+    for (version, kind) in KINDS {
         for failed_upload in [false, true] {
             let source = source(version, kind, &["https://api.example.test"]);
             let calls = Rc::new(Cell::new(0));
@@ -210,7 +203,13 @@ async fn status_and_ambiguous_transport_failures_are_never_replayed() {
             let error = call(&provider, &source, r#"{"body":null}"#, None)
                 .await
                 .unwrap_err();
-            assert_eq!(error.code(), "ERR_EXECUTION_FAILED");
+            // A 503 is an answer no `failure` maps; an ambiguous write is no answer at all.
+            let expected = if failed_upload {
+                "ERR_EXECUTION_FAILED"
+            } else {
+                CODE_STATUS
+            };
+            assert_eq!(error.code(), expected);
             assert!(error.data().is_none());
             assert_eq!(calls.get(), 1);
         }
@@ -219,7 +218,7 @@ async fn status_and_ambiguous_transport_failures_are_never_replayed() {
 
 #[tokio::test]
 async fn unsecured_requests_attach_no_unselected_credentials() {
-    for (version, kind, _) in KINDS {
+    for (version, kind) in KINDS {
         let source = source(version, kind, &["https://api.example.test"]);
         let calls = Rc::new(Cell::new(0));
         let entries = calls.clone();
@@ -249,7 +248,7 @@ async fn unsecured_requests_attach_no_unselected_credentials() {
             },
         );
         let context = value(
-            r#"{"bearerToken":"unused","apiKey":"unused","credentials":{"ServiceToken":"unused"},"apiKeys":{"Key":"unused"}}"#,
+            r#"{"bearerToken":"unused","apiKey":"unused","credentials":{"https://api.example.test":{"ServiceToken":"unused"}},"apiKeys":{"Key":"unused"}}"#,
         );
         for context in [Some(&context), None] {
             call(&provider, &source, "{}", context).await.unwrap();
@@ -260,7 +259,7 @@ async fn unsecured_requests_attach_no_unselected_credentials() {
 
 #[tokio::test]
 async fn server_choices_refuse_invalid_values_and_challenge_only_when_absent() {
-    for (version, kind, server_point) in KINDS {
+    for (version, kind) in KINDS {
         for servers in [
             vec!["https://api.example.test"],
             vec!["https://api.example.test", "https://other.example.test"],
@@ -288,17 +287,15 @@ async fn server_choices_refuse_invalid_values_and_challenge_only_when_absent() {
                 json!(false),
                 json!([]),
                 json!(""),
-                // A URL alone is not the point's value, which is an object.
+                // A URL alone is not a `server`, which is an object.
                 json!(servers[0]),
                 json!({"url": 17}),
-                json!({"url": ""}),
-                json!({"url": "https://undeclared.example.test"}),
                 json!({"url": servers[0], "extra": true}),
                 json!({"url": servers[0], "variables": []}),
                 json!({"url": servers[0], "variables": {"undeclared": "x"}}),
-                json!({"baseUrl": "https://mine.example.test"}),
+                json!({"baseUrl": "https://mine.example.test", "url": servers[0]}),
             ] {
-                let context = value(&json!({"configuration": {server_point: choice}}).to_string());
+                let context = value(&json!({"server": choice}).to_string());
                 let error = call(&provider, &source, "{}", Some(&context))
                     .await
                     .unwrap_err();
@@ -309,6 +306,16 @@ async fn server_choices_refuse_invalid_values_and_challenge_only_when_absent() {
                     0,
                     "invalid choices must precede transport entry"
                 );
+            }
+            // A `url` naming no declared server is asked for again among the declared ones.
+            for url in ["", "https://undeclared.example.test"] {
+                let context = value(&json!({"server": {"url": url}}).to_string());
+                let error = call(&provider, &source, "{}", Some(&context))
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code(), "CONTEXT_REQUIRED");
+                assert!(!error.data().unwrap().text().contains("undeclared"));
+                assert_eq!(calls.get(), 0);
             }
             let empty_context = value("{}");
             for context in [None, Some(&empty_context)] {
@@ -323,10 +330,7 @@ async fn server_choices_refuse_invalid_values_and_challenge_only_when_absent() {
                 }
             }
             let before = calls.get();
-            let context = value(
-                &json!({"configuration": {server_point: {"url": servers.last().unwrap()}}})
-                    .to_string(),
-            );
+            let context = value(&json!({"server": {"url": servers.last().unwrap()}}).to_string());
             call(&provider, &source, "{}", Some(&context))
                 .await
                 .unwrap();

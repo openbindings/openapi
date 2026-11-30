@@ -1,0 +1,602 @@
+//! Pull reports against documents that already account for the source: current, stale,
+//! unmatched and unassessed bindings, reuse of an existing operation, conflicts, and
+//! targets matched by their `{path, method}` data, never by position.
+#[path = "support/sdk.rs"]
+mod sdk;
+use openbindings::{ConformantDocument, Document, Edit, JsonValue};
+use openbindings_openapi::{KIND_31, OpenApi};
+use serde_json_compat::{Value, json};
+
+const PARCELS: &str = include_str!("fixtures/parcels/parcels.json");
+
+fn data(text: &str) -> String {
+    json!({"document": text}).to_string()
+}
+/// Everything a first pull of the parcels source offers, adopted.
+async fn adopted() -> ConformantDocument {
+    sdk::pull_new(&OpenApi::default(), KIND_31, &data(PARCELS))
+        .await
+        .ok()
+        .unwrap()
+        .document
+}
+fn edit(document: &ConformantDocument, edits: &[Edit]) -> ConformantDocument {
+    let text = document.value().text();
+    Document::parse(text)
+        .unwrap()
+        .edit(edits)
+        .unwrap()
+        .validate()
+        .unwrap()
+        .conformant()
+        .expect("conformant edited document")
+}
+fn value(v: &Value) -> JsonValue {
+    JsonValue::parse(v.to_string()).unwrap()
+}
+async fn report(document: ConformantDocument) -> (Value, sdk::Pulled) {
+    let pulled = sdk::pull_document(&OpenApi::default(), document, sdk::SOURCE)
+        .await
+        .ok()
+        .unwrap();
+    (sdk::result_json(&pulled.result), pulled)
+}
+/// Each existing entry's binding key with its status and reason code.
+fn existing(result: &Value) -> Vec<(String, String, Option<String>)> {
+    result["report"]["existing"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|entry| {
+            (
+                entry["binding"].as_str().unwrap().to_owned(),
+                entry["status"].as_str().unwrap().to_owned(),
+                entry["reasonCode"].as_str().map(str::to_owned),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_repeated_pull_finds_its_own_bindings_current_and_adds_nothing() {
+    let document = adopted().await;
+    let keys: Vec<_> = document
+        .bindings()
+        .unwrap()
+        .iter()
+        .map(|b| b.key().to_owned())
+        .collect();
+    assert_eq!(
+        keys,
+        ["createParcel.api", "get_parcels_parcelId.api", "health.api"]
+    );
+    let (result, pulled) = report(document).await;
+    assert!(pulled.complete());
+    assert!(result["additions"].as_object().unwrap().is_empty());
+    assert!(sdk::added(&pulled.result).is_empty());
+    assert_eq!(
+        existing(&result),
+        keys.iter()
+            .map(|key| (key.clone(), "current".to_owned(), None))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn an_offering_inserted_ahead_of_bound_ones_adds_only_itself() {
+    let document = adopted().await;
+    let mut api: Value = serde_json_compat::from_str(PARCELS).unwrap();
+    let mut paths = serde_json_compat::Map::new();
+    paths.insert(
+        "/alpha".into(),
+        json!({"get": {"responses": {"204": {"description": "empty"}}}}),
+    );
+    paths.extend(api["paths"].as_object().unwrap().clone());
+    api["paths"] = Value::Object(paths);
+    let moved = edit(
+        &document,
+        &[Edit::set(
+            &["sources", sdk::SOURCE, "data"],
+            value(&json!({"document": api.to_string()})),
+        )],
+    );
+    let (result, pulled) = report(moved).await;
+    assert!(pulled.complete());
+    let added = sdk::added(&pulled.result);
+    assert_eq!(added.len(), 1);
+    assert_eq!(added[0]["binding"], "get_alpha.api");
+    assert!(
+        existing(&result)
+            .iter()
+            .all(|(_, status, _)| status == "current")
+    );
+}
+
+#[tokio::test]
+async fn a_changed_schema_is_proposed_and_what_cannot_be_judged_is_unassessed() {
+    // A target whose body schema the projection cannot carry whole: its reference does
+    // not resolve here.
+    let mut api: Value = serde_json_compat::from_str(PARCELS).unwrap();
+    api["paths"]["/lossy"] = json!({"post": {
+        "operationId": "lossy",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/missing"}}}},
+        "responses": {"204": {"description": "empty"}}
+    }});
+    let source = data(&api.to_string());
+    let document = sdk::pull_new(&OpenApi::default(), KIND_31, &source)
+        .await
+        .ok()
+        .unwrap()
+        .document;
+    let changed = edit(
+        &document,
+        &[
+            // An input the source no longer describes, on an exact projection.
+            Edit::set(
+                &["operations", "health", "input"],
+                value(&json!({"type": "object"})),
+            ),
+            // An output the source no longer describes.
+            Edit::set(
+                &["operations", "get_parcels_parcelId", "output"],
+                value(&json!({"type": "array"})),
+            ),
+            // An author's refinement of an input whose projection leaves a schema out.
+            Edit::set(
+                &["operations", "lossy", "input"],
+                value(&json!({"type": "object", "required": ["body"]})),
+            ),
+        ],
+    );
+    let offered = |key: &str, slot: &str| -> Value {
+        let operation = document.operation(key).unwrap();
+        let schema = if slot == "input" {
+            operation.input()
+        } else {
+            operation.output()
+        };
+        serde_json_compat::from_str(schema.unwrap().json().text()).unwrap()
+    };
+    let (result, pulled) = report(changed).await;
+    assert!(!pulled.complete());
+    assert_eq!(
+        existing(&result),
+        [
+            ("createParcel.api".to_owned(), "current".to_owned(), None),
+            (
+                "get_parcels_parcelId.api".to_owned(),
+                "stale".to_owned(),
+                None
+            ),
+            ("health.api".to_owned(), "stale".to_owned(), None),
+            (
+                "lossy.api".to_owned(),
+                "unassessed".to_owned(),
+                Some("openbindings.openapi.schema-contract-not-projected".to_owned())
+            ),
+        ]
+    );
+    let entries = result["report"]["existing"].as_array().unwrap();
+    assert_eq!(entries[1]["change"], "dangerous");
+    assert_eq!(
+        entries[1]["proposal"],
+        json!({"output": offered("get_parcels_parcelId", "output")})
+    );
+    assert_eq!(entries[2]["change"], "dangerous");
+    assert_eq!(
+        entries[2]["proposal"],
+        json!({"input": offered("health", "input")})
+    );
+    // Nothing is added for a target an existing binding accounts for.
+    assert!(sdk::added(&pulled.result).is_empty());
+    // An annotation the author added changes nothing the pull would write.
+    let mut annotated = offered("health", "input");
+    annotated["description"] = json!("Checks the service.");
+    let annotated = edit(
+        &document,
+        &[Edit::set(
+            &["operations", "health", "input"],
+            value(&annotated),
+        )],
+    );
+    let (result, _) = report(annotated).await;
+    assert!(
+        existing(&result)
+            .iter()
+            .all(|(_, status, _)| status == "current")
+    );
+}
+
+#[tokio::test]
+async fn a_change_is_classified_by_its_effect_on_callers() {
+    let document = adopted().await;
+    let parcels: Value = serde_json_compat::from_str(PARCELS).unwrap();
+    let pulled_with = |parameters: Value| {
+        let mut api = parcels.clone();
+        api["paths"]["/parcels/{parcelId}"]["get"]["parameters"] = parameters;
+        edit(
+            &document,
+            &[Edit::set(
+                &["sources", sdk::SOURCE, "data"],
+                value(&json!({"document": api.to_string()})),
+            )],
+        )
+    };
+    let path =
+        json!({"name": "parcelId", "in": "path", "required": true, "schema": {"type": "string"}});
+    let query = |required: bool| json!({"name": "parcelId", "in": "query", "required": required, "schema": {"type": "string"}});
+    let fields = json!({"name": "fields", "in": "query", "schema": {"type": "string"}});
+    for (parameters, change, slots) in [
+        // A new optional parameter: a caller of the old input is unaffected.
+        (json!([path, query(false), fields]), "non-breaking", Some(2)),
+        // A parameter made required, or one removed, can fail a caller.
+        (json!([path, query(true)]), "breaking", None),
+        (json!([path]), "breaking", Some(0)),
+    ] {
+        let (result, _) = report(pulled_with(parameters.clone())).await;
+        let entry = result["report"]["existing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["binding"] == "get_parcels_parcelId.api")
+            .unwrap()
+            .clone();
+        assert_eq!(entry["status"], "stale", "{parameters}");
+        assert_eq!(entry["change"], change, "{parameters}");
+        // The member map is pull's, so a proposal carries the data pull would write now
+        // when its slots change.
+        let data = entry["proposal"].get("data");
+        assert_eq!(
+            data.map(|d| d["input"]["query"].as_object().map_or(0, |q| q.len())),
+            slots,
+            "{parameters}"
+        );
+        assert!(entry["proposal"]["input"].is_object(), "{parameters}");
+    }
+}
+
+#[tokio::test]
+async fn bindings_naming_no_target_are_unmatched_and_adapted_ones_unassessed() {
+    let document = adopted().await;
+    let binding =
+        |data: Value| value(&json!({"operation": "health", "source": sdk::SOURCE, "data": data}));
+    let changed = edit(
+        &document,
+        &[
+            Edit::set(
+                &["bindings", "gone"],
+                binding(json!({"path": "/gone", "method": "get"})),
+            ),
+            Edit::set(&["bindings", "text"], binding(json!("/health get"))),
+            Edit::set(
+                &["bindings", "shouted"],
+                binding(json!({"path": "/health", "method": "GET"})),
+            ),
+            Edit::set(
+                &["bindings", "adapted"],
+                binding(json!({"path": "/health", "method": "get", "output": "$"})),
+            ),
+            Edit::set(
+                &["bindings", "undefined"],
+                binding(json!({"path": "/health", "method": "get", "operationId": "health"})),
+            ),
+            Edit::set(
+                &["bindings", "gone-undefined"],
+                binding(json!({"path": "/gone", "method": "get", "operationId": "gone"})),
+            ),
+            Edit::set(
+                &["bindings", "mapped"],
+                value(
+                    &json!({"operation": "get_parcels_parcelId", "source": sdk::SOURCE, "data":
+                    {"path": "/parcels/{parcelId}", "method": "get", "input": {"path": {"parcelId": "id"}}}}),
+                ),
+            ),
+            Edit::set(
+                &["bindings", "native"],
+                binding(json!({"path": "/health", "method": "get"})),
+            ),
+            Edit::set(
+                &["bindings", "keyed"],
+                binding(
+                    json!({"path": "/health", "method": "get", "input": {}, "failure": ["404"], "x-note": 1}),
+                ),
+            ),
+        ],
+    );
+    let (result, pulled) = report(changed).await;
+    let entries = existing(&result);
+    let status = |key: &str| {
+        entries
+            .iter()
+            .find(|(binding, _, _)| binding == key)
+            .map(|(_, status, reason)| (status.as_str(), reason.as_deref()))
+            .unwrap()
+    };
+    assert_eq!(
+        status("gone"),
+        ("unmatched", Some("openbindings.openapi.target-absent"))
+    );
+    assert_eq!(
+        status("shouted"),
+        ("unmatched", Some("openbindings.openapi.target-absent"))
+    );
+    assert_eq!(
+        status("text"),
+        (
+            "unmatched",
+            Some("openbindings.openapi.binding-data-unrecognized")
+        )
+    );
+    assert_eq!(
+        status("adapted"),
+        (
+            "unassessed",
+            Some("openbindings.openapi.adaptation-unimplemented")
+        )
+    );
+    // A member the kinds do not define makes the data not valid under the kind: it still
+    // names its target, which cannot be judged.
+    assert_eq!(
+        status("undefined"),
+        (
+            "unassessed",
+            Some("openbindings.openapi.binding-data-invalid")
+        )
+    );
+    // A member map an author shaped is left as written: the wire requires nothing new here.
+    assert_eq!(
+        status("mapped"),
+        (
+            "unassessed",
+            Some("openbindings.openapi.input-map-not-assessed")
+        )
+    );
+    // So is an input passed as the native request.
+    assert_eq!(
+        status("native"),
+        ("unassessed", Some("openbindings.openapi.input-not-mapped"))
+    );
+    // `failure` keys and extension members leave the member map and schemas as pull
+    // writes them.
+    assert_eq!(status("keyed"), ("current", None));
+    assert_eq!(
+        status("gone-undefined"),
+        ("unmatched", Some("openbindings.openapi.target-absent"))
+    );
+    assert_eq!(status("health.api"), ("current", None));
+    assert_eq!(entries.len(), 12);
+    assert!(sdk::added(&pulled.result).is_empty());
+}
+
+#[tokio::test]
+async fn an_existing_operation_with_the_offered_schemas_is_reused() {
+    let first = adopted().await;
+    let input = first.operation("health").unwrap().input().unwrap().json();
+    // `health` is already realized through another source, with the same schemas.
+    let elsewhere = format!(
+        r#"{{"openbindings":"0.2.0","operations":{{"ping":{{"aliases":["health"],"input":{input}}}}},"sources":{{"{source}":{{"kind":"{KIND_31}","data":{data}}},"other":{{"kind":"example.other@1"}}}},"bindings":{{"ping.other":{{"operation":"ping","source":"other"}}}}}}"#,
+        input = input.text(),
+        source = sdk::SOURCE,
+        data = data(PARCELS),
+    );
+    let (result, pulled) = report(sdk::conformant(&elsewhere)).await;
+    let added = sdk::added(&pulled.result);
+    let reused: Vec<_> = added.iter().filter(|a| a.get("reused").is_some()).collect();
+    assert_eq!(reused.len(), 1);
+    assert_eq!(reused[0]["binding"], "health.api");
+    assert_eq!(reused[0]["operation"], "ping");
+    assert!(result["additions"]["operations"].get("health").is_none());
+    assert_eq!(
+        pulled
+            .document
+            .binding("health.api")
+            .unwrap()
+            .operation_key(),
+        "ping"
+    );
+    // Another source's binding is not this pull's to report.
+    assert!(existing(&result).is_empty());
+}
+
+#[tokio::test]
+async fn an_existing_operation_with_other_schemas_is_a_conflict() {
+    let document = format!(
+        r#"{{"openbindings":"0.2.0","operations":{{"health":{{"description":"Authored"}}}},"sources":{{"{source}":{{"kind":"{KIND_31}","data":{data}}}}}}}"#,
+        source = sdk::SOURCE,
+        data = data(PARCELS),
+    );
+    let (result, pulled) = report(sdk::conformant(&document)).await;
+    let conflict = result["report"]["omitted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["status"] == "conflict")
+        .unwrap();
+    assert_eq!(conflict["item"], "operations/health");
+    assert_eq!(conflict["existing"], "operations/health");
+    assert!(conflict["offered"]["input"].is_object());
+    assert!(conflict["offered"].get("output").is_none());
+    // The author's operation is untouched and nothing else is bound to it.
+    assert!(pulled.document.binding("health.api").is_none());
+    assert_eq!(
+        pulled.document.operation("health").unwrap().description(),
+        Some("Authored")
+    );
+    assert_eq!(sdk::added(&pulled.result).len(), 2);
+}
+
+#[tokio::test]
+async fn an_occupied_binding_key_is_disclosed_not_renamed() {
+    let document = format!(
+        r#"{{"openbindings":"0.2.0","operations":{{"status":{{}}}},"sources":{{"{source}":{{"kind":"{KIND_31}","data":{data}}},"other":{{"kind":"example.other@1"}}}},"bindings":{{"health.api":{{"operation":"status","source":"other"}}}}}}"#,
+        source = sdk::SOURCE,
+        data = data(PARCELS),
+    );
+    let (result, pulled) = report(sdk::conformant(&document)).await;
+    assert!(!pulled.complete());
+    let omitted = &result["report"]["omitted"][0];
+    assert_eq!(omitted["status"], "implementation-unsupported");
+    assert_eq!(
+        omitted["reasonCode"],
+        "openbindings.openapi.binding-key-occupied"
+    );
+    assert_eq!(omitted["item"], "operations/health");
+    assert!(omitted.get("existing").is_none());
+    assert_eq!(sdk::added(&pulled.result).len(), 2);
+    assert_eq!(
+        pulled.document.binding("health.api").unwrap().source_key(),
+        "other"
+    );
+}
+
+#[tokio::test]
+async fn a_parameter_schema_is_carried_whole_with_its_annotations_and_constraints() {
+    use openbindings_openapi::KIND_30;
+    for (kind, version, annotations, carried) in [
+        (
+            KIND_31,
+            "3.1.2",
+            json!({"title": "Query", "description": "Search text", "$comment": "free text",
+                   "examples": ["parcel"], "default": "a", "deprecated": false,
+                   "readOnly": false, "writeOnly": false, "example": "parcel",
+                   "externalDocs": {"url": "https://docs.example.test"}}),
+            None,
+        ),
+        // OpenAPI 3.0's `nullable: false` is its default and has no JSON Schema keyword.
+        (
+            KIND_30,
+            "3.0.4",
+            json!({"title": "Query", "description": "Search text", "example": "parcel",
+                   "default": "a", "deprecated": false, "readOnly": false,
+                   "writeOnly": false, "nullable": false,
+                   "externalDocs": {"url": "https://docs.example.test"}}),
+            Some("nullable"),
+        ),
+    ] {
+        let source = |schema: Value| {
+            data(
+                &json!({
+                    "openapi": version,
+                    "info": {"title": "Annotations", "version": "1"},
+                    "servers": [{"url": "https://api.example.test"}],
+                    "paths": {"/items": {"get": {
+                        "parameters": [{"name": "q", "in": "query", "schema": schema}],
+                        "responses": {"204": {"description": "empty"}}
+                    }}}
+                })
+                .to_string(),
+            )
+        };
+        let mut annotated = annotations.clone();
+        annotated["type"] = json!("string");
+        let mut constrained = annotated.clone();
+        constrained["maxLength"] = json!(3);
+        for schema in [annotated, constrained] {
+            let first = sdk::pull_new(&OpenApi::default(), kind, &source(schema.clone()))
+                .await
+                .ok()
+                .unwrap();
+            assert!(first.lossless(), "{version} {schema}");
+            let mut expected = schema.clone();
+            if let Some(dropped) = carried {
+                expected.as_object_mut().unwrap().remove(dropped);
+            }
+            let input: Value = serde_json_compat::from_str(
+                first
+                    .document
+                    .operation("get_items")
+                    .unwrap()
+                    .input()
+                    .unwrap()
+                    .json()
+                    .text(),
+            )
+            .unwrap();
+            assert_eq!(input["properties"]["q"], expected, "{version}");
+            // An author's input that differs from the exact projection is stale.
+            let changed = edit(
+                &first.document,
+                &[Edit::set(
+                    &["operations", "get_items", "input"],
+                    value(&json!({"type": "object"})),
+                )],
+            );
+            let (result, _) = report(changed).await;
+            let (_, status, reason) = existing(&result).remove(0);
+            assert_eq!((status.as_str(), reason), ("stale", None), "{version}");
+        }
+    }
+}
+
+/// A document whose one operation `op` declares no input, with `bindings` bindings of
+/// the source realizing it at `GET /items` through the member map pull writes, a target
+/// with `parameters` exactly projected query parameters.
+fn many_stale_bindings(parameters: usize, bindings: usize) -> ConformantDocument {
+    let parameters: Vec<Value> = (0..parameters)
+        .map(|n| json!({"name": format!("q{n}"), "in": "query", "schema": {"type": "string"}}))
+        .collect();
+    let source = data(
+        &json!({
+            "openapi": "3.1.2",
+            "info": {"title": "Wide", "version": "1"},
+            "servers": [{"url": "https://api.example.test"}],
+            "paths": {"/items": {"get": {
+                "parameters": parameters,
+                "responses": {"204": {"description": "empty"}}
+            }}}
+        })
+        .to_string(),
+    );
+    let map: serde_json_compat::Map<String, Value> = (0..parameters.len())
+        .map(|n| (format!("q{n}"), json!(format!("q{n}"))))
+        .collect();
+    let bindings: serde_json_compat::Map<String, Value> = (0..bindings)
+        .map(|n| {
+            (
+                format!("b{n}"),
+                json!({"operation": "op", "source": sdk::SOURCE,
+                       "data": {"path": "/items", "method": "get", "input": {"query": map}}}),
+            )
+        })
+        .collect();
+    sdk::conformant(
+        &json!({
+            "openbindings": "0.2.0",
+            "operations": {"op": {}},
+            "sources": {sdk::SOURCE: {"kind": KIND_31, "data": serde_json_compat::from_str::<Value>(&source).unwrap()}},
+            "bindings": bindings
+        })
+        .to_string(),
+    )
+}
+
+#[tokio::test]
+async fn a_report_beyond_the_result_budget_fails_even_with_nothing_added() {
+    // Each stale binding copies the target's proposed input, about 2.5 KiB here.
+    let mut options = openbindings_openapi::Options::default();
+    options.result_bytes = 64 << 10;
+    let provider = OpenApi::new(options).unwrap();
+    let within = sdk::pull_document(&provider, many_stale_bindings(64, 4), sdk::SOURCE)
+        .await
+        .ok()
+        .unwrap();
+    let result = sdk::result_json(&within.result);
+    assert!(result["additions"].as_object().unwrap().is_empty());
+    assert_eq!(existing(&result).len(), 4);
+    assert!(
+        existing(&result)
+            .iter()
+            .all(|(_, status, _)| status == "stale")
+    );
+    // Sixty such entries are more than the budget: the pull fails before building them
+    // all, although it adds nothing.
+    let error = sdk::pull(&provider, many_stale_bindings(64, 60), sdk::SOURCE)
+        .await
+        .err()
+        .map(sdk::operational)
+        .unwrap();
+    assert_eq!(
+        (error.kind(), error.code()),
+        (openbindings_openapi::ErrorKind::Limit, "pull-report-limit")
+    );
+}

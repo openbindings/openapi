@@ -1,8 +1,10 @@
 //! Real loopback wire evidence with manufactured credentials and a no-follow host: the
-//! adapter follows redirects itself, keeping the credential on its origin only.
+//! adapter follows redirects itself, keeping the credential on its origin only. A 401 to
+//! the first request asks for that origin's credentials again; a 403 is a status no
+//! `failure` maps.
+#[path = "support/sdk.rs"]
+mod sdk;
 use dynamic_openapi_client::{Cancellation, transport::PreparedRequest};
-use openbindings::{JsonValue, Source};
-use openbindings_invocation::{BindingRequest, BindingValue, binding};
 use openbindings_openapi::OpenApi;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -69,8 +71,8 @@ async fn authenticated_wire_and_status_effects() {
             write!(socket,"HTTP/1.1 200 Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
             6
         });
-        let src=Source{kind:kind.into(),content:Some(JsonValue::parse(serde_json_compat::json!({"document":text.replace("https://api.example.test",&origin)}).to_string()).unwrap()),..Default::default()};
-        let context=JsonValue::parse(serde_json_compat::json!({"credentials":{"ServiceToken":"wire-fixture-token"},"configuration":{format!("{kind}.security"):{"origins":{"ServiceToken":[origin]}}}}).to_string()).unwrap();
+        let data = serde_json_compat::json!({"document": text.replace("https://api.example.test", &origin)}).to_string();
+        let context = serde_json_compat::json!({"credentials":{&origin:{"ServiceToken":"wire-fixture-token"}}});
         let client = dynamic_openapi_client_reqwest::Client::new().unwrap();
         let p = OpenApi::default().with_transport(
             move |request: PreparedRequest, cancel: Cancellation| {
@@ -81,29 +83,33 @@ async fn authenticated_wire_and_status_effects() {
                 }
             },
         );
-        let invoker = binding::Invoker::new(p);
-        let b = BindingValue {
-            content: Some(JsonValue::parse(r#"{"path":"/items","method":"get"}"#).unwrap()),
-            ..Default::default()
-        };
+        let target = serde_json_compat::json!({"path": "/items", "method": "get"});
         for status in [200, 401, 403, 302] {
-            let mut call = invoker.invoke(BindingRequest {
-                source: &src,
-                binding: &b,
-                context: Some(&context),
-            });
-            call.write(JsonValue::parse("{}").unwrap()).await.unwrap();
-            call.close();
-            if status == 401 || status == 403 {
-                // No adaptation maps a non-2xx: it fails with no data.
-                let error = call.next().await.unwrap().unwrap_err();
-                assert_eq!(error.code(), "ERR_EXECUTION_FAILED");
+            let request = sdk::request(kind, &data, &target, Some(&context));
+            let (values, outcome) = sdk::drive(&p, request, &["{}"]).await;
+            if status == 401 {
+                // The credentials were rejected: the destination's are asked for again, and
+                // nothing from the response, the status line or the body, is carried.
+                assert!(values.is_empty());
+                let error = outcome.unwrap_err();
+                let challenge = sdk::challenge(&error);
+                assert_eq!(
+                    sdk::credential_origin(&challenge["schema"]).as_deref(),
+                    Some(origin.as_str())
+                );
+                let text = challenge.to_string();
+                assert!(!text.contains("Fixture") && !text.contains("9007199254740993"));
+                assert!(!text.contains("wire-fixture-token"));
+            } else if status == 403 {
+                // No `failure` maps a non-2xx: it fails with the kind's code and no data.
+                assert!(values.is_empty());
+                let error = outcome.unwrap_err();
+                assert_eq!(error.code(), openbindings_openapi::CODE_STATUS);
                 assert!(error.data().is_none());
             } else {
                 // The 302 is followed, through a 307 to another origin, to a 200.
-                assert_eq!(call.next().await.unwrap().unwrap().text(), body);
-                assert!(call.next().await.is_none());
-                call.outcome().unwrap().unwrap();
+                assert_eq!(values, [body]);
+                outcome.unwrap();
             }
         }
         assert_eq!(server.join().unwrap(), 6);

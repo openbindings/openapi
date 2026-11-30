@@ -1,4 +1,6 @@
 //! Finite success correspondence, independently specified at the public interface seam.
+#[path = "support/sdk.rs"]
+mod sdk;
 use dynamic_openapi_client::{
     Cancellation, Header,
     transport::{
@@ -6,16 +8,17 @@ use dynamic_openapi_client::{
         TransportResult, UploadState,
     },
 };
-use openbindings::{JsonValue, Source};
-use openbindings_interface_synthesis::{
-    CoverageStatus, SynthesisRequest, SynthesisSource, Synthesizer,
-};
-use openbindings_invocation::{BindingRequest, BindingValue, binding};
-use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
-use openbindings_source_inspection::CancellationToken;
+use openbindings::JsonValue;
+use openbindings_invocation::CancellationToken;
+use openbindings_openapi::{CODE_RESPONSE, CODE_STATUS, KIND_30, KIND_31, OpenApi};
 use serde_json_compat::{Value, json};
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
+/// A source of `kind`: its label and its data's JSON text.
+struct Source {
+    kind: &'static str,
+    data: String,
+}
 fn source(v30: bool, method: &str, responses: Value, body: bool) -> Source {
     let mut op = json!({"responses":responses});
     if body {
@@ -23,9 +26,8 @@ fn source(v30: bool, method: &str, responses: Value, body: bool) -> Source {
     }
     let doc = json!({"openapi":if v30 {"3.0.4"} else {"3.1.2"},"info":{"title":"CRUD boundaries","version":"1"},"servers":[{"url":"https://crud.example.test"}],"paths":{"/records":{method:op}},"components":{"responses":{"Empty":{"description":"no representation"}}}});
     Source {
-        kind: if v30 { KIND_30 } else { KIND_31 }.into(),
-        content: Some(JsonValue::parse(json!({"document":doc.to_string()}).to_string()).unwrap()),
-        ..Default::default()
+        kind: if v30 { KIND_30 } else { KIND_31 },
+        data: json!({"document":doc.to_string()}).to_string(),
     }
 }
 fn json_response() -> Value {
@@ -83,44 +85,20 @@ async fn invoke(
                     .await
             }
         });
-    let invoker = binding::Invoker::new(provider);
-    let binding = BindingValue {
-        content: Some(
-            JsonValue::parse(json!({"path":"/records","method":method}).to_string()).unwrap(),
-        ),
-        ..Default::default()
-    };
+    let binding = json!({"path":"/records","method":method});
     let control = CancellationToken::new();
     if cancelled {
         control.cancel();
     }
-    let mut call = invoker.invoke_with_control(
-        BindingRequest {
-            source: src,
-            binding: &binding,
-            context: None,
-        },
-        &control,
-    );
-    let _ = call.write(JsonValue::parse(input).unwrap()).await;
-    call.close();
-    let mut output = Vec::new();
-    while let Some(value) = call.next().await {
-        match value {
-            Ok(v) => output.push(v.text().to_owned()),
-            Err(e) => {
-                assert!(output.is_empty());
-                return (Err(e.code().into()), count.get());
-            }
+    let request = sdk::request(src.kind, &src.data, &binding, None);
+    let (output, outcome) = sdk::drive_with(&provider, request, &[input], control).await;
+    match outcome {
+        Ok(()) => (Ok(output), count.get()),
+        Err(e) => {
+            assert!(output.is_empty());
+            (Err(e.code().into()), count.get())
         }
     }
-    (
-        call.outcome()
-            .unwrap()
-            .map(|()| output)
-            .map_err(|e| e.code().into()),
-        count.get(),
-    )
 }
 async fn run(
     src: &Source,
@@ -189,84 +167,100 @@ async fn crud_methods_preserve_required_absent_and_null_bodies() {
 async fn declarations_never_change_how_a_response_is_read() {
     for v30 in [true, false] {
         for (responses, status, bytes, expected) in [
-            (json!({"202":empty_response()}), 202, "", Some(vec![])),
+            (json!({"202":empty_response()}), 202, "", Ok(vec![])),
             (
                 json!({"202":empty_response()}),
                 202,
                 "null",
-                Some(vec!["null".into()]),
+                Ok(vec!["null".into()]),
             ),
-            (json!({"200":json_response()}), 200, "", Some(vec![])),
+            (json!({"200":json_response()}), 200, "", Ok(vec![])),
             (
                 json!({"200":json_response()}),
                 200,
                 "null",
-                Some(vec!["null".into()]),
+                Ok(vec!["null".into()]),
             ),
-            (json!({"200":json_response()}), 200, "{", None),
+            (json!({"200":json_response()}), 200, "{", Err(CODE_RESPONSE)),
             (
                 json!({"201":empty_response(),"2XX":json_response(),"default":empty_response()}),
                 201,
                 "",
-                Some(vec![]),
+                Ok(vec![]),
             ),
             (
                 json!({"201":empty_response(),"2XX":json_response(),"default":empty_response()}),
                 202,
                 "",
-                Some(vec![]),
+                Ok(vec![]),
             ),
             (
                 json!({"200":json_response(),"2XX":empty_response()}),
                 200,
                 "null",
-                Some(vec!["null".into()]),
+                Ok(vec!["null".into()]),
             ),
             (
                 json!({"200":json_response(),"2XX":empty_response()}),
                 202,
                 "",
-                Some(vec![]),
+                Ok(vec![]),
             ),
-            (json!({"default":empty_response()}), 202, "", Some(vec![])),
+            (json!({"default":empty_response()}), 202, "", Ok(vec![])),
             (
                 json!({"default":empty_response()}),
                 202,
                 "null",
-                Some(vec!["null".into()]),
+                Ok(vec!["null".into()]),
             ),
             (
                 json!({"202":{"$ref":"#/components/responses/Empty"}}),
                 202,
                 "",
-                Some(vec![]),
+                Ok(vec![]),
             ),
             (
                 json!({"200":json_response()}),
                 201,
                 "null",
-                Some(vec!["null".into()]),
+                Ok(vec!["null".into()]),
             ),
-            (json!({"200":json_response()}), 201, "", Some(vec![])),
-            (json!({"204":empty_response()}), 204, "", Some(vec![])),
-            (json!({"204":empty_response()}), 204, "null", None),
-            (json!({"205":empty_response()}), 205, "", Some(vec![])),
-            (json!({"205":empty_response()}), 205, "null", None),
-            (json!({"2XX":json_response()}), 205, "null", None),
+            (json!({"200":json_response()}), 201, "", Ok(vec![])),
+            (json!({"204":empty_response()}), 204, "", Ok(vec![])),
+            // HTTP framing gives a 204 no content: delivered bytes are no complete answer.
+            (
+                json!({"204":empty_response()}),
+                204,
+                "null",
+                Err("ERR_EXECUTION_FAILED"),
+            ),
+            (json!({"205":empty_response()}), 205, "", Ok(vec![])),
+            (
+                json!({"205":empty_response()}),
+                205,
+                "null",
+                Err(CODE_RESPONSE),
+            ),
+            (
+                json!({"2XX":json_response()}),
+                205,
+                "null",
+                Err(CODE_RESPONSE),
+            ),
         ] {
             let src = source(v30, "put", responses, false);
             let (result, calls) = run(&src, "put", "{}", status, bytes).await;
             assert_eq!(calls, 1);
             assert_eq!(
                 result,
-                expected.ok_or_else(|| "ERR_EXECUTION_FAILED".into()),
+                expected.map_err(str::to_owned),
                 "v30={v30}, status={status}, bytes={bytes}"
             );
         }
         let src = source(v30, "delete", json!({"default":empty_response()}), false);
         assert_eq!(
             run(&src, "delete", "{}", 409, "").await,
-            (Err("ERR_EXECUTION_FAILED".into()), 1)
+            (Err(CODE_STATUS.into()), 1)
         );
     }
 }
@@ -319,29 +313,13 @@ async fn empty_delivery_still_requires_complete_evidence_and_obeys_cancellation(
 }
 
 #[tokio::test]
-async fn unsupported_methods_remain_explicit_and_response_media_do_not_exclude() {
+async fn bodyless_methods_are_offered_and_response_media_do_not_exclude() {
     for v30 in [true, false] {
         for method in ["head", "options", "trace"] {
             let src = source(v30, method, json!({"202":empty_response()}), false);
-            let sources = [SynthesisSource {
-                name: None,
-                source: &src,
-            }];
-            let result = Synthesizer::new(OpenApi::default())
-                .synthesize_with_coverage(&SynthesisRequest {
-                    sources: &sources,
-                    ..Default::default()
-                })
-                .await
-                .unwrap();
-            assert_eq!(
-                result.coverage().entries()[0].status,
-                CoverageStatus::ImplementationUnsupported
-            );
-            assert_eq!(
-                run(&src, method, "{}", 202, "").await,
-                (Err("ERR_REFUSED".into()), 0)
-            );
+            let result = sdk::pulled(&OpenApi::default(), src.kind, &src.data).await;
+            assert_eq!(sdk::added(&result).len(), 1, "{method}");
+            assert_eq!(run(&src, method, "{}", 202, "").await, (Ok(vec![]), 1));
         }
         // A declared non-JSON success media no longer excludes the operation: the
         // received response decides, and this one is JSON.
@@ -362,59 +340,26 @@ async fn unsupported_methods_remain_explicit_and_response_media_do_not_exclude()
 async fn usable_crud_targets_survive_unsupported_neighbors_and_analysis_limits_hold() {
     for v30 in [true, false] {
         let mut src = source(v30, "put", json!({"200":json_response()}), false);
-        let mut document: Value = serde_json_compat::from_str(
-            src.content
-                .as_ref()
-                .unwrap()
-                .get("document")
-                .unwrap()
-                .as_str()
-                .unwrap(),
-        )
-        .unwrap();
-        document["paths"]["/unimplemented"] =
-            json!({"head":{"responses":{"200":empty_response()}}});
-        src.content =
-            Some(JsonValue::parse(json!({"document":document.to_string()}).to_string()).unwrap());
-        let sources = [SynthesisSource {
-            name: None,
-            source: &src,
-        }];
-        let result = Synthesizer::new(OpenApi::default())
-            .synthesize_with_coverage(&SynthesisRequest {
-                sources: &sources,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        assert!(!result.coverage().strict_eligible());
-        assert_eq!(
-            result
-                .coverage()
-                .entries()
-                .iter()
-                .filter(|e| e.status == CoverageStatus::Represented)
-                .count(),
-            1
-        );
-        assert_eq!(
-            result
-                .coverage()
-                .entries()
-                .iter()
-                .filter(|e| e.status == CoverageStatus::ImplementationUnsupported)
-                .count(),
-            1
-        );
+        let data: Value = serde_json_compat::from_str(&src.data).unwrap();
+        let mut document: Value =
+            serde_json_compat::from_str(data["document"].as_str().unwrap()).unwrap();
+        document["paths"]["/unimplemented"] = json!({"trace":{"parameters":[{"in":"cookie","name":"sid","required":true,"schema":{"type":"string"}}],"responses":{"200":empty_response()}}});
+        src.data = json!({"document":document.to_string()}).to_string();
+        let result = sdk::pulled(&OpenApi::default(), src.kind, &src.data).await;
+        assert!(!result.report().is_complete());
+        assert_eq!(sdk::added(&result).len(), 1);
+        let omitted = sdk::omissions(&result);
+        assert_eq!(omitted.len(), 1);
+        assert_eq!(omitted[0].1, "implementation-unsupported");
         assert_eq!(
             run(&src, "put", "{}", 200, "null").await,
             (Ok(vec!["null".into()]), 1)
         );
         let mut options = openbindings_openapi::Options::default();
         options.result_bytes = 1;
+        let provider = OpenApi::new(options).unwrap();
         assert!(
-            openbindings_source_inspection::Inspector::new(OpenApi::new(options).unwrap())
-                .inspect(&src)
+            sdk::pull(&provider, sdk::empty(src.kind, &src.data), sdk::SOURCE)
                 .await
                 .is_err()
         );

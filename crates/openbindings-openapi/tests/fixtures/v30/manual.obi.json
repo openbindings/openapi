@@ -3,8 +3,8 @@
   "name": "Archive consumer",
   "sources": {
     "archive": {
-      "kind": "local.openapi-3.0.r2",
-      "content": {
+      "kind": "local.openapi-3.0.r3",
+      "data": {
         "document": "{\n  \"openapi\": \"3.0.4\",\n  \"info\": {\"title\": \"Archive desk\", \"version\": \"2026-10\"},\n  \"servers\": [{\"url\": \"https://archive.example.invalid/root\"}],\n  \"paths\": {\n    \"/records/{key}\": {\"$ref\": \"./pieces/routes.json#/Lookup\"},\n    \"/records\": {\n      \"post\": {\n        \"servers\": [{\"url\": \"https://archive.example.invalid/write\"}],\n        \"requestBody\": {\"content\": {\"application/json\": {\"schema\": {\"type\": \"object\", \"nullable\": true, \"additionalProperties\": true}}}},\n        \"responses\": {\n          \"201\": {\"description\": \"Stored\", \"content\": {\"application/json\": {\"schema\": {\"type\": \"object\", \"nullable\": true}}}},\n          \"204\": {\"description\": \"No entity\"}\n        }\n      }\n    }\n  }\n}\n",
         "location": "https://descriptions.example.invalid/archive/root.json"
       },
@@ -19,7 +19,7 @@
     "retrieveHttp": {
       "operation": "retrieve",
       "source": "archive",
-      "content": {
+      "data": {
         "path": "/records/{key}",
         "method": "get"
       }
@@ -27,7 +27,7 @@
     "storeHttp": {
       "operation": "store",
       "source": "archive",
-      "content": {
+      "data": {
         "path": "/records",
         "method": "post"
       }

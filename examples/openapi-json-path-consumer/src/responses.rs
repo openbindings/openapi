@@ -3,7 +3,7 @@
 //! declarations, and each redirect the adapter follows is a separate host call. The
 //! suite runs natively and in the Wasm build, so the adapter's response and redirect code
 //! is exercised in both.
-use crate::{call, invoker};
+use crate::{call, context, invoker};
 use dynamic_openapi_client::{
     Cancellation, Header, Outcome,
     transport::{
@@ -12,8 +12,7 @@ use dynamic_openapi_client::{
     },
 };
 use openbindings::JsonValue;
-use openbindings_invocation::operation;
-use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
+use openbindings_openapi::OpenApi;
 use std::{cell::RefCell, collections::VecDeque, future::Future, pin::Pin, rc::Rc, sync::Arc};
 
 const RECORD: &str = "https://crud.example.test/records/box-7";
@@ -107,22 +106,21 @@ fn service(replies: Vec<Reply>, sent: Rc<RefCell<Vec<Sent>>>) -> Host {
 /// Run each case through the records service and check what the call returned and every
 /// request the service received. Returns how many requests reached the service.
 pub async fn suite(v30: bool) -> usize {
-    let (kind, manual) = if v30 {
-        (KIND_30, include_str!("crud-fixtures/manual-3.0.4.obi.json"))
+    let manual = if v30 {
+        include_str!("crud-fixtures/manual-3.0.4.obi.json")
     } else {
-        (KIND_31, include_str!("crud-fixtures/manual-3.1.2.obi.json"))
+        include_str!("crud-fixtures/manual-3.1.2.obi.json")
     };
-    // The bearer token is granted to the records service's own origin only.
-    let context = JsonValue::parse(
-        serde_json::json!({
-            "credentials": {"Token": "crud-token"},
-            "configuration": {
-                format!("{kind}.security"): {"origins": {"Token": ["https://crud.example.test"]}}
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
+    // The bearer token is the records service's own origin's credential.
+    let context = context(
+        &JsonValue::parse(
+            serde_json::json!({
+                "credentials": {"https://crud.example.test": {"Token": "crud-token"}}
+            })
+            .to_string(),
+        )
+        .unwrap(),
+    );
     let read = || r#"{"path":{"id":"box-7"}}"#.to_owned();
     let record = || sent("GET", RECORD, None);
     let created = r#"{"n":9007199254740993}"#;
@@ -230,12 +228,13 @@ pub async fn suite(v30: bool) -> usize {
                 ),
             ],
         },
-        // A redirect without `Location` is the final response: unsuccessful, no data.
+        // A redirect without `Location` is the final response: a status no `failure`
+        // maps, completing with the kind's code and no data.
         Case {
             operation: "read",
             input: read(),
             replies: vec![Reply(302, &[], b"")],
-            result: Err("ERR_EXECUTION_FAILED"),
+            result: Err(openbindings_openapi::CODE_STATUS),
             sent: vec![record()],
         },
         // An https to http redirect is not followed; that 3xx is the final response.
@@ -247,7 +246,7 @@ pub async fn suite(v30: bool) -> usize {
                 &[("location", "http://crud.example.test/records/box-7")],
                 b"",
             )],
-            result: Err("ERR_EXECUTION_FAILED"),
+            result: Err(openbindings_openapi::CODE_STATUS),
             sent: vec![record()],
         },
     ];
@@ -255,12 +254,11 @@ pub async fn suite(v30: bool) -> usize {
     for case in cases {
         let received = Rc::new(RefCell::new(Vec::new()));
         let provider = OpenApi::default().with_transport(service(case.replies, received.clone()));
-        let result = call(
-            &invoker(manual, provider),
-            operation::Request::operation(case.operation).with_context(&context),
-            &case.input,
-        )
-        .await;
+        let invoker = invoker(manual, provider);
+        let request = invoker
+            .operation(case.operation)
+            .with_context(context.clone());
+        let result = call(&invoker, request, &case.input).await;
         let label = format!("{} {}", case.operation, case.input);
         assert_eq!(
             result.as_ref().map(Option::as_deref).map_err(|e| e.code()),

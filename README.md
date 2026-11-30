@@ -1,49 +1,72 @@
-The OpenBindings implementation of the source-inspection, interface-synthesis and binding-invocation interfaces for OpenAPI, built on [`openapi-client`](https://github.com/openbindings/openapi-client).
+The OpenBindings implementation of the kind-description, source-checking, source-pull and binding-invocation roles for OpenAPI, built on [`openapi-client`](https://github.com/openbindings/openapi-client).
 
 The packages are unpublished. This repository depends on the SDK at
-`3546fc29d3fb329656c6a7506f6006b9eb38375d` and the independent client at
-`c6a8236edbd02f4527d724bab60560861bf2722d`. The SDK defines the interfaces and supplies
+`0ef997233defca4ad0bfceae0e8b9ed86aab5414` and the independent client at
+`db39a2076ad474a2403a5c40c87873172e28fb67`. The SDK defines the roles and supplies
 no kind-specific instances. This project supplies the OpenAPI provider.
 
-Use `OpenApi::default()` with the SDK's checked `Inspector` or `Synthesizer`.
-Use `OpenApi::with_transport` with application-owned execution and the checked
-binding or operation invoker. The [JSON-path consumer](examples/openapi-json-path-consumer/)
-shows inspection, synthesis, save/reload and invocation with exact JSON, including
-authenticated calls, received responses and followed redirects. The independent
-[inspection consumer](examples/openapi-inspection-consumer/) covers manual authoring
-from either document carrier and supplied-resource recovery, and the
+Use `OpenApi::default()` to describe the kinds, check a proposed source and pull a
+source, through the SDK's checked `KindDescriptorExt`, `SourceCheckerExt` and
+`SourcePullerExt`. Use `OpenApi::with_transport` with application-owned execution to
+invoke, through `BindingInvokerExt` or the SDK's `DefaultOperationInvoker`. The
+[JSON-path consumer](examples/openapi-json-path-consumer/) shows pull, save/reload and
+invocation with exact JSON, including authenticated calls, received responses and
+followed redirects. The independent [authoring consumer](examples/openapi-authoring-consumer/)
+checks a source, reads what it offers through a pull and authors an OBI with its own keys
+from either document carrier, including supplied-resource recovery, and the
 [minimal consumer](examples/openapi-invocation-only/) guards dependency isolation.
 
-The adapter implements the private `local.openapi-3.1.r2` and `local.openapi-3.0.r2`
-kinds; the earlier `local.openapi-json-probe.r1` and `local.openapi30-json-probe.r1`
-labels are retired and refused. Sources carry the entry `document`, embedded as a JSON
-object or as JSON text, and an optional `location`; bindings carry `path` and lowercase
-`method`, and an operation's input is the native request. Reloaded documents
-must pass SDK validation before operation invocation or
-value-contract preparation. The current SDK pin uses one exact `Document`, `Conformant<Document>` proof with infallible typed
-views, value contracts handed out by conformant operations and companion-owned
-`CancellationToken` interface signatures. Value checks report the verdict alone unless
-the caller asks for an explanation; [migration details](PROVENANCE.md) describe the
-diagnostic and reference boundaries. It implements no
-published OpenAPI binding standard.
+The adapter implements the private `local.openapi-3.1.r3` and `local.openapi-3.0.r3`
+kinds; the earlier `local.openapi-json-probe.r1`, `local.openapi30-json-probe.r1`,
+`local.openapi-3.1.r2` and `local.openapi-3.0.r2` labels are retired and refused. Source
+data carries the entry `document`, embedded as a JSON object or as JSON text, and an
+optional `location`; binding data carries `path`, lowercase `method` and, where the
+declarations do not decide it, the request `media`. Both are closed but for `x-` members.
+An operation's input is the native request, or a member map in the binding names the
+input member that fills each slot; an output member map can likewise place a 2xx's
+content and header fields in one object. A call reads context `server` and `security`,
+and credentials at `credentials[<destination origin>][<scheme name>]`, keyed by the
+canonical origin of the request's actual destination; a missing value is asked for with a
+`{message, schema}` challenge. A final non-2xx completes with
+`openbindings.openapi.status` unless the binding's `failure` keys map it, and a response
+that cannot become a value with `openbindings.openapi.response`; a 401 answering the
+call's only transmission asks for the destination's credentials again. A pull offers each
+operation it can represent as a natural operation that runs with no evaluator: a closed
+input of the parameters' own names and `body`, a binding under `<operation>.<source>`
+whose member map places those members, an output from the success responses, and the
+schemas they refer to, relocated; it judges the source's existing bindings side by side.
+Reloaded documents must pass SDK validation before invocation. It
+implements no published OpenAPI binding standard. The kinds follow the third revision of
+the project's candidate `openbindings.openapi-3.1@1` text, and its conformance corpus runs
+as a test: of 398 vectors, 333 pass and 65 are refused before any request, which the
+candidate allows; none fails. Of the 3.0 kind's 50 delta vectors, 45 pass, 5 are refused
+and none fails.
 
-The finite profile admits GET, POST, PUT, PATCH and DELETE for OpenAPI 3.0 and 3.1,
-supplied references, declared servers with variables, scalar path/query parameters,
-finite JSON request bodies, finite responses read by their received media, followed
-redirects, and caller-supplied bearer and header API-key credentials.
-No schema-constraint translation, security acquisition, implicit fetching, automatic
-retry or full OpenAPI coverage is claimed. YAML documents and bindings carrying JSONata
-adaptation members are refused for now. HEAD/OPTIONS/TRACE, richer encodings, streaming
-delivery and literal Unicode path templates remain outside the invocation profile. See the
+The finite profile admits GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS and anonymous bodyless TRACE for OpenAPI 3.0
+and 3.1, supplied references, declared servers with variables or a caller's base URL,
+path, query, header and cookie parameters, `content` parameters, JSON, text, Base64,
+form-urlencoded and multipart form request bodies, finite responses read by their
+received media, followed redirects, and
+caller-supplied API keys, HTTP Basic credentials and bearer, OAuth 2 and OpenID Connect
+tokens. No request schema is evaluated, and no security acquisition, implicit fetching,
+automatic retry or full OpenAPI coverage is claimed. YAML documents and bindings carrying
+JSONata expressions are refused for now. Streaming delivery and literal Unicode
+path templates remain outside the invocation profile. See the
 [complete package guide](crates/openbindings-openapi/README.md) for the kind contract,
-what is refused for now, budgets, security policy and synthesis loss.
+each role, what is refused for now, budgets, security policy and pull reports; its
+[embedding](crates/openbindings-openapi/README.md#embedding) section, first, says how a
+native or Worker host binds a transport, enforces destinations, records evidence and
+answers a challenge, with an example of each host.
 
 The incremental-auth performance check remains unresolved and deferred with
 its original budgets unchanged. The stopped measurement examples are compiled and
 linted but never run by CI. This repository carries no historical loop evidence.
 The Wasm probes run in Node, not in a browser or a Worker runtime: native HTTP and
 local Node/Wasm probes do not establish browser/Worker network support or a released
-TypeScript interface API.
+TypeScript interface API. The [workerd harness](examples/openapi-workerd-harness/) runs
+the adapter in a local, offline workerd through the client's Fetch companion, with
+`python3 tools/verify-openapi-workerd.py`; it is qualification code that CI does not run,
+and its README records what it observed and the recommended deployable Wasm build.
 
 Use Rust 1.99.0 with the wasm32-unknown-unknown target, wasm-bindgen-cli 0.2.129,
 Node 22.19.0, npm and Python 3.13+. With dependency caches populated:
@@ -53,7 +76,7 @@ cargo build --locked --offline
 cargo test --locked --offline
 npm ci --offline --ignore-scripts
 python3 tools/attribution.py --check
-python3 tools/verify-openapi-inspection.py --wasm
+python3 tools/verify-openapi-authoring.py --wasm
 python3 tools/verify-openapi-json-path.py --wasm
 python3 tools/verify-openapi-invocation-only.py
 ```
@@ -70,7 +93,7 @@ Archive qualification packages only an explicitly supplied clean cached SDK sour
 
 ```sh
 python3 tools/verify-openapi-json-path.py --archives --wasm --sdk-source <cached-sdk-checkout>
-python3 tools/verify-openapi-inspection.py --archives --wasm --sdk-source <cached-sdk-checkout>
+python3 tools/verify-openapi-authoring.py --archives --wasm --sdk-source <cached-sdk-checkout>
 python3 tools/verify-openapi-invocation-only.py --archives
 ```
 

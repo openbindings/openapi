@@ -6,8 +6,8 @@
   },
   "sources": {
     "authoredApi": {
-      "kind": "local.openapi-3.1.r2",
-      "content": {
+      "kind": "local.openapi-3.1.r3",
+      "data": {
         "document": "{\n  \"openapi\": \"3.1.2\",\n  \"info\": {\n    \"title\": \"Parcel service\",\n    \"version\": \"1\"\n  },\n  \"servers\": [\n    {\n      \"url\": \"https://parcel.example.invalid/api\"\n    }\n  ],\n  \"paths\": {\n    \"/mounted/{parcelId}\": {\n      \"$ref\": \"./parts.json#/components/pathItems/Parcel\"\n    }\n  }\n}\n",
         "location": "https://descriptions.example.invalid/root.json"
       },
@@ -18,7 +18,7 @@
     "lookupBinding": {
       "operation": "lookup",
       "source": "authoredApi",
-      "content": {
+      "data": {
         "path": "/mounted/{parcelId}",
         "method": "get"
       }

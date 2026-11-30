@@ -1,0 +1,11 @@
+# The conformance corpus vectors this adapter does not pass, one per line:
+# <vector> <class> <the adapter's reason> [-- note]
+# A reason is a source check's or a pull's code for the binding, or `call` for a
+# refusal at call time, which carries no code; its note says why. `needs client
+# change:` names the change to the HTTP client a vector waits on.
+# Written by tests/conformance.rs under CONFORMANCE_BLESS=1.
+Q30-003 profile document-admission
+Q30-034 profile call -- needs client change: the client refuses a 3.0 property schema whose type is not one type name as an invalid declaration, where OA30-016 and OA30-017 let the value decide its part's media type
+Q30-040 profile operation-description-unavailable
+Q30-042 profile security-unimplemented
+S30-004 profile adaptation-unimplemented

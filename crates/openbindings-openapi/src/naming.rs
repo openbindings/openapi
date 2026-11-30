@@ -3,7 +3,7 @@
 //! Keys are computed over every enumerated operation, including those this
 //! implementation cannot represent, so a change in what it supports never moves
 //! another operation's key. No key depends on enumeration order.
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{BTreeMap, btree_map::Entry};
 
 /// One enumerated operation's naming inputs.
 pub(crate) struct Candidate<'a> {
@@ -70,7 +70,7 @@ fn key_character(c: char) -> bool {
 /// Replace characters outside the key grammar with `_`, and prefix `_` when the
 /// result starts with `.` or `-`. A key already matching the grammar is unchanged.
 /// Case is never converted.
-fn sanitized(id: &str) -> String {
+pub(crate) fn sanitized(id: &str) -> String {
     if id.chars().all(key_character) && !id.starts_with(['.', '-']) {
         return id.to_owned();
     }
@@ -108,9 +108,9 @@ fn derived_key(method: &str, path: &str) -> String {
 }
 
 /// Whether each present item equals any other item (exact comparison). Each
-/// item is hashed once; absent items are never shared.
+/// item is looked up once; absent items are never shared.
 fn shared<'a>(items: impl ExactSizeIterator<Item = Option<&'a str>>) -> Vec<bool> {
-    let mut first = HashMap::with_capacity(items.len());
+    let mut first = BTreeMap::new();
     let mut shared = vec![false; items.len()];
     for (index, item) in items.enumerate() {
         let Some(item) = item else { continue };

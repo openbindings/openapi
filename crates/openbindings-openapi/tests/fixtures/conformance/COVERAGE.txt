@@ -1,0 +1,71 @@
+# The conformance corpus vectors this adapter does not pass, one per line:
+# <vector> <class> <the adapter's reason> [-- note]
+# A reason is a source check's or a pull's code for the binding, or `call` for a
+# refusal at call time, which carries no code; its note says why. `needs client
+# change:` names the change to the HTTP client a vector waits on.
+# Written by tests/conformance.rs under CONFORMANCE_BLESS=1.
+Q042 profile adaptation-unimplemented
+Q043 profile adaptation-unimplemented
+Q044 profile adaptation-unimplemented
+Q045 profile adaptation-unimplemented
+Q052 profile document-admission
+Q097 profile document-retrieval-unimplemented
+Q098 profile document-retrieval-unimplemented
+Q099 profile document-retrieval-unimplemented
+Q100 profile target-absent
+Q120 profile security-unimplemented
+Q127 profile document-retrieval-unimplemented
+Q166 profile operation-description-unavailable
+Q168 profile adaptation-unimplemented
+Q169 profile adaptation-unimplemented
+Q170 profile document-retrieval-unimplemented
+Q177 profile operation-description-unavailable
+Q186 profile adaptation-unimplemented
+Q189 profile document-retrieval-unimplemented
+Q221 profile target-absent
+Q248 profile literal-unicode-path-unimplemented
+Q254 profile document-retrieval-unimplemented
+Q270 profile security-unimplemented
+Q275 profile adaptation-unimplemented
+S027 profile adaptation-unimplemented
+S028 profile adaptation-unimplemented
+S029 profile adaptation-unimplemented
+S030 profile adaptation-unimplemented
+S031 profile adaptation-unimplemented
+S032 profile adaptation-unimplemented
+S033 profile adaptation-unimplemented
+S034 profile adaptation-unimplemented
+S035 profile adaptation-unimplemented
+S036 profile adaptation-unimplemented
+S037 profile adaptation-unimplemented
+S038 profile adaptation-unimplemented
+S039 profile adaptation-unimplemented
+S040 profile adaptation-unimplemented
+S041 profile adaptation-unimplemented
+S042 profile adaptation-unimplemented
+S043 profile adaptation-unimplemented
+S044 profile adaptation-unimplemented
+S047 profile adaptation-unimplemented
+S048 profile adaptation-unimplemented
+S049 profile adaptation-unimplemented
+S050 profile adaptation-unimplemented
+S051 profile adaptation-unimplemented
+S052 profile adaptation-unimplemented
+S053 profile adaptation-unimplemented
+S054 profile adaptation-unimplemented
+S063 profile adaptation-unimplemented
+S064 profile adaptation-unimplemented
+S065 profile adaptation-unimplemented
+S066 profile adaptation-unimplemented
+S068 profile adaptation-unimplemented
+S069 profile adaptation-unimplemented
+S070 profile adaptation-unimplemented
+S074 profile adaptation-unimplemented
+S080 profile adaptation-unimplemented
+S081 profile adaptation-unimplemented
+S082 profile adaptation-unimplemented
+S083 profile adaptation-unimplemented
+S089 profile adaptation-unimplemented
+S095 profile adaptation-unimplemented
+S096 profile adaptation-unimplemented
+S098 profile adaptation-unimplemented

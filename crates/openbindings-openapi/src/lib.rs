@@ -1,4 +1,4 @@
-//! OpenAPI inspection, synthesis and finite invocation.
+//! OpenAPI kind description, source checking, source pull and finite invocation.
 //!
 //! This optional adapter implements two private kinds, [`KIND_31`] for OpenAPI 3.1
 //! descriptions and [`KIND_30`] for OpenAPI 3.0 descriptions. Their meaning is documented
@@ -8,56 +8,54 @@
 #![warn(missing_docs)]
 
 mod analysis;
+mod binding;
+mod challenge;
+mod content;
+mod context;
+mod description;
+mod form;
+mod form_schema;
 mod invocation;
 mod media;
 mod naming;
 mod number;
+mod projection;
+mod pull;
 mod redirect;
+mod request;
 mod response;
 mod security;
 mod server;
-mod synthesis;
+mod stop;
 
 use dynamic_openapi_client::graph::DocumentBuilder;
+/// What a host names to implement [`Transport`] and to configure a provider, from the one
+/// client revision this adapter is built with, so a host depends on this crate alone. A
+/// transport companion, such as the client's native or Fetch transport, must come from the
+/// same client revision, or its types are not these.
 pub use dynamic_openapi_client::{
-    Limits,
+    Cancellation, Diagnostic, Header, Limits, Outcome, diagnostics,
     graph::{GraphLimits, ResourceInput, ResourceLayout},
+    transport,
 };
-pub use invocation::{InvocationFuture, Transport};
-use openbindings::{JsonValue, Source, WorkControl};
-use openbindings_source_inspection::{
-    CancellationToken, InspectionError, InspectionErrorKind, SourceInspection, SourceInspector,
-    SupportedKind,
-};
-use std::{
-    future::{Ready, ready},
-    sync::{Arc, Mutex},
-};
+pub use invocation::{InvocationFuture, PreRequest, Transport};
+use openbindings::{JsonValue, WorkControl};
+use openbindings_invocation::CancellationToken;
+use std::sync::{Arc, Mutex};
 
 /// The private kind for OpenAPI 3.1 descriptions: sources whose document's `openapi`
 /// is 3.1.x. Defined by this project for its own use; not a published standard.
-pub const KIND_31: &str = "local.openapi-3.1.r2";
-/// [`KIND_31`]'s configuration point choosing one of an operation's effective servers
-/// (`url`) and supplying its variables (`variables`).
-pub const SERVER_POINT_31: &str = "local.openapi-3.1.r2.server";
-/// [`KIND_31`]'s configuration point for per-attempt security selection and
-/// caller-approved credential origins.
-pub const SECURITY_POINT_31: &str = "local.openapi-3.1.r2.security";
-/// [`KIND_31`]'s configuration point naming the declared request media key a body is
-/// sent as, when the declarations do not decide it.
-pub const REQUEST_MEDIA_POINT_31: &str = "local.openapi-3.1.r2.requestMedia";
+pub const KIND_31: &str = "local.openapi-3.1.r3";
 /// The private kind for OpenAPI 3.0 descriptions: sources whose document's `openapi`
 /// is 3.0.x. Defined by this project for its own use; not a published standard.
-pub const KIND_30: &str = "local.openapi-3.0.r2";
-/// [`KIND_30`]'s configuration point choosing one of an operation's effective servers
-/// (`url`) and supplying its variables (`variables`).
-pub const SERVER_POINT_30: &str = "local.openapi-3.0.r2.server";
-/// [`KIND_30`]'s configuration point for per-attempt security selection and
-/// caller-approved credential origins.
-pub const SECURITY_POINT_30: &str = "local.openapi-3.0.r2.security";
-/// [`KIND_30`]'s configuration point naming the declared request media key a body is
-/// sent as, when the declarations do not decide it.
-pub const REQUEST_MEDIA_POINT_30: &str = "local.openapi-3.0.r2.requestMedia";
+pub const KIND_30: &str = "local.openapi-3.0.r3";
+/// The code of a call that completes unsuccessfully because the final response is a
+/// non-2xx that the binding's `failure` does not map. It carries no data.
+pub const CODE_STATUS: &str = "openbindings.openapi.status";
+/// The code of a call that completes unsuccessfully because the final response cannot
+/// become a value: content in a media or charset the kinds cannot read, malformed JSON, or
+/// content where none may be. It carries no data.
+pub const CODE_RESPONSE: &str = "openbindings.openapi.response";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -86,24 +84,6 @@ impl Kind {
             Self::OpenApi30 => dynamic_openapi_client::inspect::Edition::OpenApi30,
         }
     }
-    fn server_point(self) -> &'static str {
-        match self {
-            Self::OpenApi31 => SERVER_POINT_31,
-            Self::OpenApi30 => SERVER_POINT_30,
-        }
-    }
-    fn security_point(self) -> &'static str {
-        match self {
-            Self::OpenApi31 => SECURITY_POINT_31,
-            Self::OpenApi30 => SECURITY_POINT_30,
-        }
-    }
-    fn request_media_point(self) -> &'static str {
-        match self {
-            Self::OpenApi31 => REQUEST_MEDIA_POINT_31,
-            Self::OpenApi30 => REQUEST_MEDIA_POINT_30,
-        }
-    }
 }
 
 /// Fixed resources and finite admission budgets. Changing these requires a new provider.
@@ -116,15 +96,33 @@ pub struct Options {
     pub graph_limits: GraphLimits,
     /// Explicit resource bytes and identities; no automatic acquisition occurs.
     pub resources: Vec<ResourceInput>,
-    /// Maximum encoded source content, including its document text.
+    /// Maximum encoded source data, including its document text.
     pub source_bytes: usize,
-    /// Maximum charged adapter inventory bytes, including retained server/parameter metadata;
-    /// a server list shared by several operations is charged once.
+    /// Maximum charged adapter inventory bytes, including retained server, parameter and
+    /// response media metadata; a server list shared by several operations is charged once.
+    /// It also bounds a pull's encoded additions, separately its encoded report, and every
+    /// context challenge this adapter builds.
     /// This is a logical work budget, not an allocator or process RSS measurement.
     pub result_bytes: usize,
     /// Maximum encoded per-attempt context, admitted whole whenever an invocation reads the
     /// context, secured or not. No retained-arena/RSS guarantee.
     pub context_bytes: usize,
+    /// Whether a caller's context may name a base URL of its own (`server.baseUrl`), which
+    /// replaces the effective servers of any binding. Allowed by default. With `false`, a
+    /// context naming one is refused (`caller-base-url-refused`), no challenge offers one,
+    /// a server that only one could stand for refuses (`server-needs-base-url`), and a
+    /// target whose every effective server names a scheme other than `http` or `https` is
+    /// excluded (`server-scheme-excluded`), where by default a call with a base URL of the
+    /// caller's own goes there.
+    ///
+    /// This switch removes the caller's base URL and nothing else: it does not confine
+    /// requests to the origins the document declares. A server variable without `enum`
+    /// still takes any value context supplies, inserted as written (OA31-089), so in
+    /// `https://{tenant}.api.example` the value `evil.test/x` names the host `evil.test`.
+    /// A host that passes on context it does not trust restricts destinations in its
+    /// transport, as the kinds' security considerations advise ("Context chooses
+    /// destinations", section 13).
+    pub caller_base_url: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -135,12 +133,39 @@ impl Default for Options {
             source_bytes: 16 << 20,
             result_bytes: 8 << 20,
             context_bytes: 64 << 10,
+            caller_base_url: true,
         }
+    }
+}
+
+/// The kind of a description, picked from its JSON text's `openapi` field: [`KIND_31`] for
+/// `3.1.x`, [`KIND_30`] for `3.0.x`. `None` for any other version, a Swagger 2.0 document,
+/// a missing or malformed `openapi` field, and text that is not one JSON object, YAML
+/// included, which this implementation does not read. A version is three dot-separated
+/// decimal numbers without leading zeros, as the client reads it.
+pub fn kind_for(document: &str) -> Option<&'static str> {
+    let document = JsonValue::parse(document).ok()?;
+    let document = document.view();
+    if document.get("swagger").is_some() {
+        return None;
+    }
+    let version = document.get("openapi")?.as_str()?;
+    let parts: Vec<&str> = version.split('.').collect();
+    let numeric = |part: &&str| {
+        !part.is_empty()
+            && part.bytes().all(|b| b.is_ascii_digit())
+            && !(part.len() > 1 && part.starts_with('0'))
+    };
+    match parts.as_slice() {
+        ["3", "1", patch] if numeric(patch) => Some(KIND_31),
+        ["3", "0", patch] if numeric(patch) => Some(KIND_30),
+        _ => None,
     }
 }
 
 /// Configuration/source admission category. Messages never include source values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ErrorKind {
     /// Invalid carrier or malformed supplied data.
     InvalidInput,
@@ -153,7 +178,8 @@ pub enum ErrorKind {
     /// Cooperative cancellation.
     Cancelled,
 }
-/// Safe adapter admission error; interface facades map it into their own error vocabulary.
+/// Safe adapter admission error, the native error of description, source checking and
+/// pull. Interface failures map it into their own vocabulary.
 #[derive(Clone, Debug)]
 pub struct Error {
     kind: ErrorKind,
@@ -171,22 +197,9 @@ impl Error {
     pub(crate) fn new(kind: ErrorKind, code: &'static str) -> Self {
         Self { kind, code }
     }
-    pub(crate) fn inspection(&self) -> InspectionError {
-        let kind = match self.kind {
-            ErrorKind::InvalidInput => InspectionErrorKind::InvalidInput,
-            ErrorKind::Unsupported if self.code == "unsupported-kind" => {
-                InspectionErrorKind::UnsupportedKind
-            }
-            ErrorKind::Unsupported => InspectionErrorKind::UnreadableSource,
-            ErrorKind::Unreadable => InspectionErrorKind::UnreadableSource,
-            ErrorKind::Limit => InspectionErrorKind::ProviderFailure,
-            ErrorKind::Cancelled => InspectionErrorKind::Cancelled,
-        };
-        InspectionError::new(
-            kind,
-            format!("openbindings.openapi.{}", self.code),
-            self.to_string(),
-        )
+    /// The namespaced code reports and rejections carry.
+    pub(crate) fn qualified(&self) -> String {
+        qualified(self.code)
     }
 }
 impl std::fmt::Display for Error {
@@ -195,29 +208,62 @@ impl std::fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+/// This implementation's namespaced form of a diagnostic code.
+fn qualified(code: &str) -> String {
+    format!("openbindings.openapi.{code}")
+}
 
-/// Reusable adapter. Inspection and synthesis need no transport; bind one once
-/// with [`Self::with_transport`] to enable the existing BindingInvoker interface.
+mod sealed {
+    /// What a provider's transport slot can do: `()` holds no transport, and every
+    /// [`crate::Transport`] can invoke.
+    pub trait Slot {
+        /// Whether the provider can invoke bindings.
+        const INVOKES: bool;
+    }
+}
+impl sealed::Slot for () {
+    const INVOKES: bool = false;
+}
+impl<T: Transport> sealed::Slot for T {
+    const INVOKES: bool = true;
+}
+
+/// Reusable adapter: one source's analysis and, once bound, one transport. Description,
+/// source checking and pull need no transport; bind one with [`Self::with_transport`] to
+/// invoke bindings, or take another provider bound to another transport with
+/// [`Self::share`], which shares this one's options and analysis.
 ///
-/// One immutable prepared source is cached. No mutex is held during source
-/// analysis or host I/O. Concurrent misses may compute duplicate results;
-/// the last completed analysis replaces the single cache entry.
-/// Supplied resources must be reconstructed for an independent cold reload.
+/// One immutable prepared source is cached, shared by every provider [`Self::share`]
+/// makes. A call, check or pull of another source replaces it, so a host serving several
+/// sources keeps one provider for each and owns that map and its eviction. No mutex is
+/// held during source analysis or host I/O. Concurrent misses may compute duplicate
+/// results; the last completed analysis replaces the single cache entry. Supplied
+/// resources must be reconstructed for an independent cold reload.
 pub struct OpenApi<T = ()> {
-    options: Options,
+    options: Arc<Options>,
     transport: T,
-    cached: Mutex<Option<Arc<analysis::Prepared>>>,
+    cached: Arc<Mutex<Option<Arc<analysis::Prepared>>>>,
     #[cfg(test)]
-    preparations: std::sync::atomic::AtomicUsize,
+    preparations: Arc<std::sync::atomic::AtomicUsize>,
+    /// Schema comparisons pulls have made.
+    #[cfg(test)]
+    comparisons: Arc<std::sync::atomic::AtomicUsize>,
+    /// Targets pulls have projected.
+    #[cfg(test)]
+    projections: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl Default for OpenApi<()> {
     fn default() -> Self {
         Self {
-            options: Options::default(),
+            options: Arc::new(Options::default()),
             transport: (),
-            cached: Mutex::new(None),
+            cached: Arc::default(),
             #[cfg(test)]
-            preparations: std::sync::atomic::AtomicUsize::new(0),
+            preparations: Arc::default(),
+            #[cfg(test)]
+            comparisons: Arc::default(),
+            #[cfg(test)]
+            projections: Arc::default(),
         }
     }
 }
@@ -232,7 +278,7 @@ impl OpenApi<()> {
                 .map_err(|_| Error::new(ErrorKind::InvalidInput, "resource-admission"))?;
         }
         Ok(Self {
-            options,
+            options: Arc::new(options),
             ..Self::default()
         })
     }
@@ -246,31 +292,60 @@ impl<T> OpenApi<T> {
             cached: self.cached,
             #[cfg(test)]
             preparations: self.preparations,
+            #[cfg(test)]
+            comparisons: self.comparisons,
+            #[cfg(test)]
+            projections: self.projections,
         }
     }
+    /// Another provider bound to `transport`, sharing this one's options and its cached
+    /// analysis: a source analyzed through either is not analyzed again through the other.
+    /// Making one costs two reference counts, so a host can bind a transport per tenant,
+    /// per deadline or per call, such as one that records what each request of one call
+    /// showed. Either provider may be dropped first.
+    pub fn share<H: Transport>(&self, transport: H) -> OpenApi<H> {
+        OpenApi {
+            options: self.options.clone(),
+            transport,
+            cached: self.cached.clone(),
+            #[cfg(test)]
+            preparations: self.preparations.clone(),
+            #[cfg(test)]
+            comparisons: self.comparisons.clone(),
+            #[cfg(test)]
+            projections: self.projections.clone(),
+        }
+    }
+    /// The analysis of one source, given its kind label and optional data.
     fn prepare(
         &self,
-        source: &Source,
-        control: &dyn WorkControl,
+        kind: &str,
+        data: Option<&JsonValue>,
+        control: &CancellationToken,
     ) -> Result<Arc<analysis::Prepared>, Error> {
-        self.prepare_with(source, control, |kind, content| {
-            analysis::prepare(kind, content, &self.options, control)
+        self.prepare_with(kind, data, control, |kind, data, cancellation| {
+            analysis::prepare(kind, data, &self.options, control, cancellation)
         })
     }
+    /// The cached analysis of a source, or a new one from `analyze`, which receives a
+    /// client cancellation that follows `control` for the client's own stages.
     fn prepare_with(
         &self,
-        source: &Source,
-        control: &dyn WorkControl,
-        analyze: impl FnOnce(Kind, &JsonValue) -> Result<analysis::Prepared, Error>,
+        kind: &str,
+        data: Option<&JsonValue>,
+        control: &CancellationToken,
+        analyze: impl FnOnce(
+            Kind,
+            &JsonValue,
+            &dynamic_openapi_client::Cancellation,
+        ) -> Result<analysis::Prepared, Error>,
     ) -> Result<Arc<analysis::Prepared>, Error> {
         check(control)?;
-        let kind = Kind::from_label(&source.kind)
+        let kind = Kind::from_label(kind)
             .ok_or_else(|| Error::new(ErrorKind::Unsupported, "unsupported-kind"))?;
-        let content = source
-            .content
-            .as_ref()
-            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "missing-source-content"))?;
-        if content.bytes().len() > self.options.source_bytes {
+        let data =
+            data.ok_or_else(|| Error::new(ErrorKind::InvalidInput, "missing-source-data"))?;
+        if data.bytes().len() > self.options.source_bytes {
             return Err(Error::new(ErrorKind::Limit, "source-limit"));
         }
         let evicted = {
@@ -281,8 +356,7 @@ impl<T> OpenApi<T> {
             check(control)?;
             if let Some(prepared) = cache.as_ref().filter(|p| {
                 p.kind == kind
-                    && (std::ptr::eq(p.content.text(), content.text())
-                        || p.content.text() == content.text())
+                    && (std::ptr::eq(p.data.text(), data.text()) || p.data.text() == data.text())
             }) {
                 return Ok(prepared.clone());
             }
@@ -290,7 +364,9 @@ impl<T> OpenApi<T> {
         };
         // Drop the old graph and analyze the new source without the cache mutex.
         drop(evicted);
-        let prepared = Arc::new(analyze(kind, content)?);
+        let (cancellation, relay) = relay(control);
+        let prepared = Arc::new(analyze(kind, data, &cancellation)?);
+        drop(relay);
         #[cfg(test)]
         self.preparations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -303,35 +379,37 @@ impl<T> OpenApi<T> {
         Ok(prepared)
     }
 }
-impl<T> SourceInspector for OpenApi<T> {
-    type Inspection<'a>
-        = Ready<Result<SourceInspection, InspectionError>>
-    where
-        Self: 'a;
-    fn supports_kind(&self, kind: &str) -> bool {
-        Kind::from_label(kind).is_some()
+/// A client cancellation that follows the caller's: cancelling `control`, from any thread,
+/// cancels it at once, so the client's own checkpoints inside parsing, graph building and
+/// operation description observe it, not only the adapter's checks between them. The link
+/// holds until the returned registration is dropped, and runs only from caller to client.
+fn relay(
+    control: &CancellationToken,
+) -> (
+    dynamic_openapi_client::Cancellation,
+    openbindings_invocation::Cancellation,
+) {
+    struct Cancel(dynamic_openapi_client::Cancellation);
+    impl std::task::Wake for Cancel {
+        fn wake(self: Arc<Self>) {
+            self.0.cancel();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.cancel();
+        }
     }
-    fn supported_kinds(&self) -> Vec<SupportedKind> {
-        Kind::ALL
-            .into_iter()
-            .map(|kind| {
-                SupportedKind::new(kind.label()).with_description(
-                    "Private kind, not a published standard; consult the adapter's capability profile",
-                )
-            })
-            .collect()
+    let client = dynamic_openapi_client::Cancellation::default();
+    let waker = std::task::Waker::from(Arc::new(Cancel(client.clone())));
+    let mut registration = control.cancelled();
+    if std::future::Future::poll(
+        std::pin::Pin::new(&mut registration),
+        &mut std::task::Context::from_waker(&waker),
+    )
+    .is_ready()
+    {
+        client.cancel();
     }
-    fn inspect<'a>(
-        &'a self,
-        source: &'a Source,
-        control: CancellationToken,
-    ) -> Self::Inspection<'a> {
-        ready(
-            self.prepare(source, &control)
-                .map(|p| p.inspection())
-                .map_err(|e| e.inspection()),
-        )
-    }
+    (client, registration)
 }
 fn check(control: &dyn WorkControl) -> Result<(), Error> {
     if control.is_cancelled() {
@@ -347,44 +425,156 @@ fn json(value: &serde_json_compat::Value) -> Result<JsonValue, Error> {
 #[cfg(test)]
 mod cache_tests {
     use super::*;
+    use openbindings_invocation::CancellationToken;
     use std::sync::atomic::Ordering;
-    fn source(uri: &str) -> Source {
-        Source {kind:KIND_31.into(),content:Some(json(&serde_json_compat::json!({"document":include_str!("../tests/fixtures/parcels/parcels.json"),"location":uri})).unwrap()),..Default::default()}
+    fn data(uri: &str) -> JsonValue {
+        json(&serde_json_compat::json!({"document":include_str!("../tests/fixtures/parcels/parcels.json"),"location":uri})).unwrap()
+    }
+    fn prepare(
+        provider: &OpenApi,
+        data: &JsonValue,
+        control: &CancellationToken,
+    ) -> Result<Arc<analysis::Prepared>, Error> {
+        provider.prepare(KIND_31, Some(data), control)
     }
     #[test]
     fn one_source_cache_checks_content_base_and_fixed_options() {
         let provider = OpenApi::default();
         let control = CancellationToken::new();
-        let a = source("https://a.invalid/doc.json");
-        let first = provider.prepare(&a, &control).unwrap();
-        let same = provider.prepare(&a.clone(), &control).unwrap();
+        let a = data("https://a.invalid/doc.json");
+        let first = prepare(&provider, &a, &control).unwrap();
+        let same = prepare(&provider, &a.clone(), &control).unwrap();
         assert!(Arc::ptr_eq(&first, &same));
-        let equivalent = source("https://a.invalid/doc.json");
+        let equivalent = data("https://a.invalid/doc.json");
         assert!(Arc::ptr_eq(
             &first,
-            &provider.prepare(&equivalent, &control).unwrap()
+            &prepare(&provider, &equivalent, &control).unwrap()
         ));
         assert_eq!(provider.preparations.load(Ordering::Relaxed), 1);
-        let b = source("https://b.invalid/doc.json");
+        let b = data("https://b.invalid/doc.json");
         assert!(!Arc::ptr_eq(
             &first,
-            &provider.prepare(&b, &control).unwrap()
+            &prepare(&provider, &b, &control).unwrap()
         ));
         assert_eq!(provider.preparations.load(Ordering::Relaxed), 2);
         drop(same);
         drop(first);
         let weak = Arc::downgrade(provider.cached.lock().unwrap().as_ref().unwrap());
-        provider.prepare(&a, &control).unwrap();
+        prepare(&provider, &a, &control).unwrap();
         assert!(weak.upgrade().is_none());
         let options = Options {
             source_bytes: 0,
             ..Default::default()
         };
+        assert!(prepare(&OpenApi::new(options).unwrap(), &a, &control).is_err());
+    }
+
+    #[test]
+    fn a_shared_provider_uses_the_analysis_of_the_one_it_shares() {
+        use dynamic_openapi_client::transport::PreparedRequest;
+        let unbound = OpenApi::default();
+        let control = CancellationToken::new();
+        let a = data("https://a.invalid/doc.json");
+        let first = prepare(&unbound, &a, &control).unwrap();
+        // Two transports over the one analysis, either way round, and neither analyzes.
+        let transport = |_: PreparedRequest, _: dynamic_openapi_client::Cancellation| async {
+            Outcome::not_dispatched(diagnostics::HostRefusal::Unavailable.into(), false, None)
+        };
+        let one = unbound.share(transport);
+        let two = one.share(transport);
+        for provider in [&one, &two] {
+            let same = provider.prepare(KIND_31, Some(&a), &control).unwrap();
+            assert!(Arc::ptr_eq(&first, &same));
+        }
+        assert_eq!(unbound.preparations.load(Ordering::Relaxed), 1);
+        // Another source through one of them replaces the entry they all share.
+        let b = data("https://b.invalid/doc.json");
+        let other = two.prepare(KIND_31, Some(&b), &control).unwrap();
+        drop(two);
+        assert!(Arc::ptr_eq(
+            &other,
+            unbound.cached.lock().unwrap().as_ref().unwrap()
+        ));
+        assert_eq!(one.preparations.load(Ordering::Relaxed), 2);
+        assert!(Arc::ptr_eq(&one.options, &unbound.options));
+    }
+
+    #[test]
+    fn a_document_names_its_kind_by_its_openapi_version() {
+        for (document, kind) in [
+            (r#"{"openapi":"3.1.2"}"#, Some(KIND_31)),
+            (r#"{"openapi":"3.1.0","info":{}}"#, Some(KIND_31)),
+            (r#"{"openapi":"3.0.4"}"#, Some(KIND_30)),
+            (r#"{"openapi":"3.0.10"}"#, Some(KIND_30)),
+            (r#"{"openapi":"3.2.0"}"#, None),
+            (r#"{"openapi":"3.1"}"#, None),
+            (r#"{"openapi":"3.01.0"}"#, None),
+            (r#"{"openapi":"3.1.02"}"#, None),
+            (r#"{"openapi":"3.1.x"}"#, None),
+            (r#"{"openapi":3.1}"#, None),
+            (r#"{"swagger":"2.0"}"#, None),
+            (r#"{"swagger":"2.0","openapi":"3.1.0"}"#, None),
+            (r#"{"info":{}}"#, None),
+            ("openapi: 3.1.0\n", None),
+            ("[]", None),
+        ] {
+            assert_eq!(kind_for(document), kind, "{document}");
+        }
+    }
+
+    #[test]
+    fn the_cache_retains_the_source_data_alone() {
+        use openbindings_kind_description::{CheckSourceRequest, Context, SourceChecker};
+        let provider = OpenApi::default();
+        let source = data("https://a.invalid/doc.json");
+        // A source check request carries its data and its context in one value.
+        let secret = "context-only-credential-0123456789";
+        let context = Context::try_from(
+            json(&serde_json_compat::json!({"credentials": {"Token": secret}})).unwrap(),
+        )
+        .unwrap();
+        let request =
+            CheckSourceRequest::new(KIND_31, Some(source.clone()), Some(context)).unwrap();
         assert!(
-            OpenApi::new(options)
-                .unwrap()
-                .prepare(&a, &control)
-                .is_err()
+            provider
+                .handle_check_source(request, CancellationToken::new())
+                .into_inner()
+                .is_ok()
+        );
+        let cached = provider.cached.lock().unwrap().clone().unwrap();
+        // Once the request is gone, the cache holds the source data's text and nothing else.
+        let retained = cached.data.original_source();
+        assert!(
+            !String::from_utf8_lossy(retained).contains(secret),
+            "the cache retains the request's context"
+        );
+        assert!(retained == source.text().as_bytes());
+        // A pull's source data is part of the whole document; that is not retained either.
+        let document = format!(
+            r#"{{"openbindings":"0.2.0","operations":{{}},"x-unrelated":"{}","sources":{{"api":{{"kind":"{KIND_31}","data":{}}}}}}}"#,
+            "u".repeat(4096),
+            data("https://b.invalid/doc.json").text()
+        );
+        let document = openbindings::Document::parse(&document)
+            .unwrap()
+            .validate()
+            .unwrap()
+            .conformant()
+            .unwrap();
+        let request = openbindings_source_pull::PullRequest::new(document, "api");
+        assert!(
+            openbindings_source_pull::SourcePuller::handle_pull_source(
+                &provider,
+                request,
+                CancellationToken::new()
+            )
+            .into_inner()
+            .is_ok()
+        );
+        let cached = provider.cached.lock().unwrap().clone().unwrap();
+        assert!(
+            cached.data.original_source() == cached.data.text().as_bytes(),
+            "the cache retains the whole document"
         );
     }
 
@@ -392,24 +582,18 @@ mod cache_tests {
     fn different_documents_analyze_concurrently_without_the_cache_lock() {
         let provider = OpenApi::default();
         let sources = [
-            source("https://a.invalid/doc.json"),
-            Source {
-                kind: KIND_31.into(),
-                content: Some(
-                    json(&serde_json_compat::json!({
-                        "document": include_str!("../tests/fixtures/parcels/destinations.json")
-                    }))
-                    .unwrap(),
-                ),
-                ..Default::default()
-            },
+            data("https://a.invalid/doc.json"),
+            json(&serde_json_compat::json!({
+                "document": include_str!("../tests/fixtures/parcels/destinations.json")
+            }))
+            .unwrap(),
         ];
         let analyzing = std::sync::Barrier::new(2);
         let (started, entered) = std::sync::mpsc::channel();
-        let analyze = |source: &Source, started: Option<std::sync::mpsc::Sender<()>>| {
+        let analyze = |data: &JsonValue, started: Option<std::sync::mpsc::Sender<()>>| {
             let control = CancellationToken::new();
             provider
-                .prepare_with(source, &control, |kind, content| {
+                .prepare_with(KIND_31, Some(data), &control, |kind, data, cancellation| {
                     // No other thread can be in cache lookup at this checkpoint.
                     // Fail before the barrier if analysis holds the mutex.
                     assert!(provider.cached.try_lock().is_ok());
@@ -418,7 +602,7 @@ mod cache_tests {
                     }
                     // Neither analysis can finish until both have entered.
                     analyzing.wait();
-                    analysis::prepare(kind, content, &provider.options, &control)
+                    analysis::prepare(kind, data, &provider.options, &control, cancellation)
                 })
                 .unwrap()
         };
@@ -432,18 +616,16 @@ mod cache_tests {
             vec![first.join().unwrap(), second.join().unwrap()]
         });
         assert_eq!(provider.preparations.load(Ordering::Relaxed), 2);
-        for (source, prepared) in sources.iter().zip(&prepared) {
+        for (data, prepared) in sources.iter().zip(&prepared) {
             let expected = analysis::prepare(
                 Kind::OpenApi31,
-                source.content.as_ref().unwrap(),
+                data,
                 &provider.options,
                 &CancellationToken::new(),
+                &dynamic_openapi_client::Cancellation::default(),
             )
             .unwrap();
-            assert_eq!(
-                prepared.inspection().to_json().unwrap().text(),
-                expected.inspection().to_json().unwrap().text()
-            );
+            assert_eq!(prepared.summary(), expected.summary());
         }
         let weak: Vec<_> = prepared.iter().map(Arc::downgrade).collect();
         drop(prepared);
@@ -452,16 +634,39 @@ mod cache_tests {
     }
 
     #[test]
+    fn cancellation_reaches_the_clients_own_analysis_stages() {
+        let provider = OpenApi::default();
+        let control = CancellationToken::new();
+        // Only the client's parse can reject this entry: a rejection would show that the
+        // parse ran after the caller had cancelled.
+        let malformed = json(&serde_json_compat::json!({"document": "{"})).unwrap();
+        let error = provider
+            .prepare_with(
+                KIND_31,
+                Some(&malformed),
+                &control,
+                |kind, data, cancellation| {
+                    // The caller cancels once the adapter's own checks have passed.
+                    control.cancel();
+                    analysis::prepare(kind, data, &provider.options, &control, cancellation)
+                },
+            )
+            .err()
+            .unwrap();
+        assert_eq!(
+            (error.kind(), error.code()),
+            (ErrorKind::Cancelled, "cancelled")
+        );
+    }
+
+    #[test]
     fn failed_analysis_evicts_previous_entry_and_preserves_result_budget() {
         let provider = OpenApi::default();
         let control = CancellationToken::new();
-        let valid = source("https://a.invalid/doc.json");
-        let weak = Arc::downgrade(&provider.prepare(&valid, &control).unwrap());
-        let malformed = Source {
-            content: Some(json(&serde_json_compat::json!({"document": "{"})).unwrap()),
-            ..valid.clone()
-        };
-        assert!(provider.prepare(&malformed, &control).is_err());
+        let valid = data("https://a.invalid/doc.json");
+        let weak = Arc::downgrade(&prepare(&provider, &valid, &control).unwrap());
+        let malformed = json(&serde_json_compat::json!({"document": "{"})).unwrap();
+        assert!(prepare(&provider, &malformed, &control).is_err());
         assert!(weak.upgrade().is_none());
         assert!(provider.cached.lock().unwrap().is_none());
 
@@ -470,7 +675,7 @@ mod cache_tests {
             ..Default::default()
         })
         .unwrap();
-        let error = bounded.prepare(&valid, &control).err().unwrap();
+        let error = prepare(&bounded, &valid, &control).err().unwrap();
         assert_eq!(error.kind(), ErrorKind::Limit);
         assert_eq!(error.code(), "result-limit");
         assert!(bounded.cached.lock().unwrap().is_none());

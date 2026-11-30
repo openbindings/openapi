@@ -5,8 +5,8 @@ const description = '{"openapi":"3.1.2","info":{"title":"Node","version":"1"},"s
 const input = '{"body":{"n":9007199254740993,"label":"雪"}}';
 const output = '{"n":9007199254740993,"label":"雪"}';
 const cases = [
-  {kind: 'local.openapi-3.1.r2', description},
-  {kind: 'local.openapi-3.0.r2', description: '{"openapi":"3.0.4","info":{"title":"Node 3.0","version":"1"},"servers":[{"url":"https://node.invalid"}],"paths":{"/echo":{"post":{"requestBody":{"content":{"application/json":{"schema":{"type":"object","nullable":true}}}},"responses":{"200":{"description":"echo","content":{"application/json":{"schema":{"type":"object","nullable":true}}}}}}}}}'},
+  {kind: 'local.openapi-3.1.r3', description},
+  {kind: 'local.openapi-3.0.r3', description: '{"openapi":"3.0.4","info":{"title":"Node 3.0","version":"1"},"servers":[{"url":"https://node.invalid"}],"paths":{"/echo":{"post":{"requestBody":{"content":{"application/json":{"schema":{"type":"object","nullable":true}}}},"responses":{"200":{"description":"echo","content":{"application/json":{"schema":{"type":"object","nullable":true}}}}}}}}}'},
 ];
 async function cycle() {
  for (const {kind, description} of cases) {
@@ -38,15 +38,17 @@ async function main() {
   if (await received_responses() !== responseHostCalls || logical_owners() !== responseOwners) throw new Error('response runs differ or retain owners');
   console.log(JSON.stringify({receivedResponseHostCallsPerRun:responseHostCalls, responseRuns:2, responseOwners}));
   for (const v30 of [false,true]) {
-    const kind=v30 ? 'local.openapi-3.0.r2' : 'local.openapi-3.1.r2';
-    for (const [name,path,method,input,header] of [['ServiceToken','/items','get','{}','authorization'],['PartnerKey','/items/new','post','{"body":{"n":9007199254740993,"label":"雪"}}','x-partner-key']]) {
-      const context=JSON.stringify({credentials:{[name]:'node-token-opaque-A'},configuration:{[kind+'.security']:{schemes:[name],origins:{[name]:['https://api.example.test']}}}});
+        for (const [name,path,method,input,header] of [['ServiceToken','/items','get','{}','authorization'],['PartnerKey','/items/new','post','{"body":{"n":9007199254740993,"label":"雪"}}','x-partner-key']]) {
+      // Credentials are keyed by the destination's canonical origin, then by scheme name.
+      const context=JSON.stringify({security:[name],credentials:{'https://api.example.test':{[name]:'node-token-opaque-A'}}});
       const receipt=JSON.parse(await authenticated_call(v30,path,method,context,input));
       if(receipt.code!==null || receipt.hostEntries!==1 || receipt.output[0]!=='{"ok":true,"n":9007199254740993,"label":"雪"}') throw new Error('JS context success contract');
       if(receipt.wires[0].body !== (method==='post'?'{"n":9007199254740993,"label":"雪"}':null)) throw new Error('JS request JSON text changed');
       const values=receipt.wires[0].headers.filter((h:string[])=>h[0]===header);
       if(values.length!==1 || values[0][1] !== (name==='ServiceToken'?'Bearer ':'')+'node-token-opaque-A') throw new Error('JS credential changed');
-      for(const [ctx,code] of [['{}','CONTEXT_REQUIRED'],[context.replace('https://api.example.test','https://wrong.test'),'ERR_REFUSED'],[context.replace('node-token-opaque-A','bad\\r\\nvalue'),'ERR_REFUSED']]){
+      // Another origin's credential is not the destination's, so it is asked for; one the
+      // scheme cannot carry refuses.
+      for(const [ctx,code] of [['{}','CONTEXT_REQUIRED'],[context.replace('https://api.example.test','https://wrong.test'),'CONTEXT_REQUIRED'],[context.replace('node-token-opaque-A','bad\\r\\nvalue'),'ERR_REFUSED']]){
         const failure=JSON.parse(await authenticated_call(v30,path,method,ctx,input));
         if(failure.code!==code || failure.hostEntries!==0 || failure.output.length!==0) throw new Error('JS context failure effects');
       }

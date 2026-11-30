@@ -11,22 +11,24 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 SDK_URL = "https://github.com/openbindings/sdk"
-SDK_REV = "3546fc29d3fb329656c6a7506f6006b9eb38375d"
+SDK_REV = "0ef997233defca4ad0bfceae0e8b9ed86aab5414"
 CLIENT_URL = "https://github.com/openbindings/openapi-client"
-CLIENT_REV = "c6a8236edbd02f4527d724bab60560861bf2722d"
+CLIENT_REV = "db39a2076ad474a2403a5c40c87873172e28fb67"
 SDK_PATHS = [
     "crates/openbindings", "crates/openbindings-internal-json",
     "crates/openbindings-internal-cancellation", "crates/openbindings-internal-schema",
-    "crates/openbindings-internal-interfaces",
-    "crates/openbindings-source-inspection", "crates/openbindings-interface-synthesis",
-    "crates/openbindings-invocation", "crates/openbindings-json-schema-evaluator",
+    "crates/openbindings-context", "crates/openbindings-invocation",
+    "crates/openbindings-kind-description", "crates/openbindings-source-pull",
+    "crates/openbindings-schema-comparison", "crates/openbindings-json-schema-evaluator",
 ]
 SDK_NAMES = {Path(p).name for p in SDK_PATHS}
-# Renamed forks earlier SDK revisions carried; the pinned SDK carries none.
+# Renamed forks and retired companions earlier SDK revisions carried; the pinned SDK
+# carries none of them.
 SDK_FORKS = {
     "openbindings-internal-serde-json", "openbindings-internal-jsonschema-value",
     "openbindings-internal-jsonschema", "openbindings-internal-referencing",
-    "openbindings-internal-regress",
+    "openbindings-internal-regress", "openbindings-internal-interfaces",
+    "openbindings-source-inspection", "openbindings-interface-synthesis",
 }
 # Libraries the SDK uses unmodified, each as one registry package.
 REGISTRY_LIBRARIES = ["serde_json", "jsonschema", "jsonschema-value", "referencing"]

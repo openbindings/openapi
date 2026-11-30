@@ -1,8 +1,12 @@
-#[path = "support/source.rs"]
-mod source_support;
+#[path = "support/sdk.rs"]
+mod sdk;
 use dynamic_openapi_client::{Cancellation, transport::PreparedRequest};
-use openbindings::{Document, JsonValue};
-use openbindings_invocation::{InvocationError, operation};
+use openbindings::{ConformantDocument, JsonValue};
+use openbindings_invocation::{
+    BindingInvoker, CancellationToken, DefaultOperationInvoker, InvocationError, InvocationSupport,
+    OperationRequest, OutputEvent,
+};
+use openbindings_json_schema_evaluator::DefaultEvaluator;
 use openbindings_openapi::OpenApi;
 use std::{
     io::{Read, Write},
@@ -62,10 +66,10 @@ async fn crud_methods_and_empty_success_over_native_http() {
             "patch":{"requestBody":body,"responses":{"202":{"description":"accepted"}}},
             "delete":{"responses":{"204":{"description":"removed"},"205":{"description":"reset"}}}
         }}});
-        let saved = json!({"openbindings":"0.2.0","operations":{"replace":{},"edit":{},"remove":{}},"sources":{"api":{"kind":kind,"content":{"document":source.to_string()}}},"bindings":{
-            "replace":{"operation":"replace","source":"api","content":{"path":"/records","method":"put"}},
-            "edit":{"operation":"edit","source":"api","content":{"path":"/records","method":"patch"}},
-            "remove":{"operation":"remove","source":"api","content":{"path":"/records","method":"delete"}}
+        let saved = json!({"openbindings":"0.2.0","operations":{"replace":{},"edit":{},"remove":{}},"sources":{"api":{"kind":kind,"data":{"document":source.to_string()}}},"bindings":{
+            "replace":{"operation":"replace","source":"api","data":{"path":"/records","method":"put"}},
+            "edit":{"operation":"edit","source":"api","data":{"path":"/records","method":"patch"}},
+            "remove":{"operation":"remove","source":"api","data":{"path":"/records","method":"delete"}}
         }}).to_string();
         let client = dynamic_openapi_client_reqwest::Client::new().unwrap();
         let provider = OpenApi::default().with_transport(
@@ -77,31 +81,35 @@ async fn crud_methods_and_empty_success_over_native_http() {
                 }
             },
         );
-        let invoker = operation::Invoker::new(
-            Document::parse(saved)
-                .unwrap()
-                .validate()
-                .unwrap()
-                .conformant()
-                .expect("conformant invocation document"),
-            provider,
-        );
+        let interface = sdk::conformant(&saved);
+        let invoker = sdk::operations(provider);
         assert_eq!(
-            call(&invoker, "replace", r#"{"body":{"n":9007199254740993}}"#)
-                .await
-                .unwrap()
-                .unwrap()
-                .text(),
+            call(
+                &invoker,
+                &interface,
+                "replace",
+                r#"{"body":{"n":9007199254740993}}"#
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .text(),
             r#"{"n":9007199254740993}"#
         );
         assert!(
-            call(&invoker, "edit", r#"{"body":null}"#)
+            call(&invoker, &interface, "edit", r#"{"body":null}"#)
                 .await
                 .unwrap()
                 .is_none()
         );
-        assert!(call(&invoker, "remove", "{}").await.unwrap().is_none());
-        assert!(call(&invoker, "remove", "{}").await.unwrap().is_none());
+        for _ in 0..2 {
+            assert!(
+                call(&invoker, &interface, "remove", "{}")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
         server.join().unwrap();
     }
 }
@@ -168,32 +176,29 @@ fn request(socket: &mut TcpStream) -> (String, Vec<u8>) {
     socket.read_exact(&mut body).unwrap();
     (head, body)
 }
-fn document(origin: &str) -> Document {
+/// The authored parcels document's text, its server at `origin`.
+fn text(origin: &str) -> String {
     // Recorded harness substitution before both authoring routes. The source text
     // remains a text value; its exact large integer never passes through a JS number.
-    Document::parse(
-        include_str!("fixtures/parcels/parcels.obi.json")
-            .replace("https://parcel.example.invalid", origin),
-    )
-    .unwrap()
+    include_str!("fixtures/parcels/parcels.obi.json")
+        .replace("https://parcel.example.invalid", origin)
 }
-async fn call<P: openbindings_invocation::binding::BindingInvoker>(
-    invoker: &operation::Invoker<P>,
+fn document(origin: &str) -> ConformantDocument {
+    sdk::conformant(&text(origin))
+}
+type Invoker<P> = DefaultOperationInvoker<P, DefaultEvaluator>;
+async fn call<P: BindingInvoker + InvocationSupport>(
+    invoker: &Invoker<P>,
+    interface: &ConformantDocument,
     name: &str,
     text: &str,
 ) -> Result<Option<JsonValue>, InvocationError> {
-    let mut call = invoker.invoke(operation::Request::operation(name));
-    // A write error means stop sending; the terminal carries the actual failure.
-    let _ = call.write(JsonValue::parse(text).unwrap()).await;
-    call.close();
-    let mut result = None;
-    while let Some(value) = call.next().await {
-        let value = value?;
-        assert!(result.is_none());
-        result = Some(value);
-    }
-    call.outcome().expect("terminal")?;
-    Ok(result)
+    let request = OperationRequest::operation(interface.clone(), name);
+    // A refused send means stop sending; the terminal carries the actual failure.
+    let (values, outcome) = sdk::operate(invoker, request, &[text]).await;
+    outcome?;
+    assert!(values.len() <= 1);
+    Ok(values.first().map(|v| JsonValue::parse(v).unwrap()))
 }
 #[tokio::test]
 async fn authored_bindings_make_real_http_calls_and_preserve_exact_values() {
@@ -244,17 +249,12 @@ async fn authored_bindings_make_real_http_calls_and_preserve_exact_values() {
             }
         },
     );
-    let invoker = operation::Invoker::new(
-        document(&origin)
-            .validate()
-            .unwrap()
-            .conformant()
-            .expect("conformant invocation document"),
-        provider,
-    );
+    let interface = document(&origin);
+    let invoker = sdk::operations(provider);
     assert_eq!(
         call(
             &invoker,
+            &interface,
             "lookup",
             r#"{"path":{"parcelId":"box-7"},"query":{"parcelId":"alias-9"}}"#
         )
@@ -269,6 +269,7 @@ async fn authored_bindings_make_real_http_calls_and_preserve_exact_values() {
     assert_eq!(
         call(
             &invoker,
+            &interface,
             "create",
             r#"{"body":{"tracking":9007199254740993,"label":"雪"}}"#
         )
@@ -280,20 +281,31 @@ async fn authored_bindings_make_real_http_calls_and_preserve_exact_values() {
         .number_text(),
         Some("9007199254740993")
     );
-    assert!(call(&invoker, "create", "{}").await.unwrap().is_none());
+    assert!(
+        call(&invoker, &interface, "create", "{}")
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
-        call(&invoker, "create", r#"{"body":null}"#)
+        call(&invoker, &interface, "create", r#"{"body":null}"#)
             .await
             .unwrap()
             .unwrap()
             .text(),
         "null"
     );
-    let error = call(&invoker, "lookup", r#"{"path":{"parcelId":"missing"}}"#)
-        .await
-        .unwrap_err();
-    // The 404 and its body never reach the caller: no adaptation maps them.
-    assert_eq!(error.code(), "ERR_EXECUTION_FAILED");
+    let error = call(
+        &invoker,
+        &interface,
+        "lookup",
+        r#"{"path":{"parcelId":"missing"}}"#,
+    )
+    .await
+    .unwrap_err();
+    // The 404 and its body never reach the caller: no `failure` maps them, so the call
+    // completes with the kind's status code.
+    assert_eq!(error.code(), openbindings_openapi::CODE_STATUS);
     assert!(error.data().is_none());
     server.join().unwrap();
 }
@@ -309,21 +321,13 @@ fn native_provider_future_retains_send() {
             None,
         ))
     });
-    let invoker = operation::Invoker::new(
-        document("http://127.0.0.1:1")
-            .validate()
-            .unwrap()
-            .conformant()
-            .expect("conformant invocation document"),
-        provider,
-    );
-    send(invoker.invoke(operation::Request::operation("health")));
+    let invoker = sdk::operations(provider);
+    let request = OperationRequest::operation(document("http://127.0.0.1:1"), "health");
+    send(invoker.invoke(request, CancellationToken::new()));
 }
 
 #[tokio::test]
-async fn synthesized_reloaded_document_repeats_the_independent_wire_call() {
-    use openbindings_interface_synthesis::{SynthesisRequest, SynthesisSource, Synthesizer};
-    use openbindings_json_schema_evaluator::DefaultEvaluator;
+async fn pulled_reloaded_document_repeats_the_independent_wire_call() {
     let (origin, server) = server(vec![
         Reply {
             method: "GET",
@@ -341,59 +345,42 @@ async fn synthesized_reloaded_document_repeats_the_independent_wire_call() {
         },
     ]);
     let saved = {
-        let draft = document(&origin);
-        let source = &source_support::source(draft.source("authoredApi").unwrap().unwrap());
+        let authored = document(&origin);
+        let entry = authored.source("authoredApi").unwrap();
         let provider = OpenApi::default();
-        let sources = [SynthesisSource {
-            name: Some("consumerOwnedSource"),
-            source,
-        }];
-        let request = SynthesisRequest {
-            sources: &sources,
-            name: Some("Saved API"),
-            ..Default::default()
-        };
-        let synth = Synthesizer::new(&provider)
-            .synthesize_with_coverage(&request)
+        let fresh = sdk::conformant(&format!(
+            r#"{{"openbindings":"0.2.0","name":"Saved API","operations":{{}},"sources":{{"consumerOwnedSource":{}}}}}"#,
+            entry.value().text()
+        ));
+        let pulled = sdk::pull_document(&provider, fresh, "consumerOwnedSource")
             .await
+            .ok()
             .unwrap();
-        assert!(synth.coverage().strict_eligible());
-        assert!(!synth.coverage().fully_represented());
-        synth.document().as_document().value().text().to_owned()
+        // Every schema the description declares is carried, so nothing is lossy.
+        assert!(pulled.complete());
+        assert!(pulled.lossless());
+        pulled.text()
     };
     // All authoring owners are gone; a new provider loads a persisted document.
-    let document = Document::parse(saved).unwrap();
-    let draft = &document;
-    let binding = draft
-        .bindings()
-        .unwrap()
-        .unwrap()
-        .into_iter()
-        .find(|b| {
-            b.content()
-                .unwrap()
-                .get("path")
-                .and_then(openbindings::JsonRef::as_str)
-                == Some("/parcels/{parcelId}")
-        })
-        .unwrap();
-    let operation = binding.operation().unwrap().to_owned();
-    let create = draft
-        .bindings()
-        .unwrap()
-        .unwrap()
-        .into_iter()
-        .find(|b| {
-            b.content()
-                .unwrap()
-                .get("path")
-                .and_then(openbindings::JsonRef::as_str)
-                == Some("/parcels")
-        })
-        .unwrap()
-        .operation()
-        .unwrap()
-        .to_owned();
+    let document = sdk::conformant(&saved);
+    let target = |path: &str| {
+        document
+            .bindings()
+            .unwrap()
+            .into_iter()
+            .find(|b| {
+                b.data()
+                    .unwrap()
+                    .get("path")
+                    .and_then(openbindings::JsonRef::as_str)
+                    == Some(path)
+            })
+            .unwrap()
+            .operation_key()
+            .to_owned()
+    };
+    let operation = target("/parcels/{parcelId}");
+    let create = target("/parcels");
     let client = dynamic_openapi_client_reqwest::Client::new().unwrap();
     let provider = OpenApi::default().with_transport(
         move |request: PreparedRequest, cancellation: Cancellation| {
@@ -404,22 +391,13 @@ async fn synthesized_reloaded_document_repeats_the_independent_wire_call() {
             }
         },
     );
-    let invoker = operation::Invoker::new(
-        document
-            .validate()
-            .unwrap()
-            .conformant()
-            .expect("conformant invocation document"),
-        provider,
-    )
-    .with_evaluator(
-        std::sync::Arc::new(DefaultEvaluator::new()),
-        openbindings::ResourceSet::default(),
-    );
+    let invoker = sdk::operations(provider);
     let output = call(
         &invoker,
+        &document,
         &operation,
-        r#"{"path":{"parcelId":"box-7"},"query":{"parcelId":"alias-9"}}"#,
+        // The path and query parameters share a name; the later location's is qualified.
+        r#"{"parcelId":"box-7","query_parcelId":"alias-9"}"#,
     )
     .await
     .unwrap()
@@ -430,6 +408,7 @@ async fn synthesized_reloaded_document_repeats_the_independent_wire_call() {
     );
     let created = call(
         &invoker,
+        &document,
         &create,
         r#"{"body":{"tracking":9007199254740993,"label":"雪"}}"#,
     )
@@ -445,8 +424,6 @@ async fn synthesized_reloaded_document_repeats_the_independent_wire_call() {
 
 #[tokio::test]
 async fn cold_reloaded_mounts_use_supplied_reference_bases_on_real_http() {
-    use openbindings_interface_synthesis::{SynthesisRequest, SynthesisSource, Synthesizer};
-    use openbindings_json_schema_evaluator::DefaultEvaluator;
     use openbindings_openapi::{KIND_31, Options, ResourceInput};
     fn options() -> Options {
         let mut o = Options::default();
@@ -483,35 +460,24 @@ async fn cold_reloaded_mounts_use_supplied_reference_bases_on_real_http() {
     let saved = {
         let text = include_str!("fixtures/parcels/nested-entry.json")
             .replace("https://parcel.example.invalid", &origin);
-        let source=openbindings::Source{kind:KIND_31.into(),content:Some(JsonValue::parse(serde_json_compat::json!({"document":text,"location":"https://descriptions.example.invalid/root.json"}).to_string()).unwrap()),..Default::default()};
+        let data = serde_json_compat::json!({"document":text,"location":"https://descriptions.example.invalid/root.json"}).to_string();
         let provider = OpenApi::new(options()).unwrap();
-        let sources = [SynthesisSource {
-            name: None,
-            source: &source,
-        }];
-        let result = Synthesizer::new(&provider)
-            .synthesize(&SynthesisRequest {
-                sources: &sources,
-                ..Default::default()
-            })
+        sdk::pull_new(&provider, KIND_31, &data)
             .await
-            .unwrap();
-        result.as_document().value().text().to_owned()
+            .ok()
+            .unwrap()
+            .text()
     };
-    let doc = Document::parse(&saved).unwrap();
-    let draft = &doc;
+    let doc = sdk::conformant(&saved);
     let keys: Vec<_> = ["/mounted/{parcelId}", "/alternate/{parcelId}"]
         .into_iter()
         .map(|path| {
-            draft
-                .bindings()
-                .unwrap()
+            doc.bindings()
                 .unwrap()
                 .into_iter()
-                .find(|b| b.content().unwrap().get("path").unwrap().as_str() == Some(path))
+                .find(|b| b.data().unwrap().get("path").unwrap().as_str() == Some(path))
                 .unwrap()
-                .operation()
-                .unwrap()
+                .operation_key()
                 .to_owned()
         })
         .collect();
@@ -524,20 +490,10 @@ async fn cold_reloaded_mounts_use_supplied_reference_bases_on_real_http() {
             }
         },
     );
-    let invoker = operation::Invoker::new(
-        doc.validate()
-            .unwrap()
-            .conformant()
-            .expect("conformant invocation document"),
-        provider,
-    )
-    .with_evaluator(
-        std::sync::Arc::new(DefaultEvaluator::new()),
-        openbindings::ResourceSet::default(),
-    );
+    let invoker = sdk::operations(provider);
     for key in &keys {
         assert_eq!(
-            call(&invoker, key, r#"{"path":{"parcelId":"box-7"}}"#)
+            call(&invoker, &doc, key, r#"{"parcelId":"box-7"}"#)
                 .await
                 .unwrap()
                 .unwrap()
@@ -559,21 +515,9 @@ async fn cold_reloaded_mounts_use_supplied_reference_bases_on_real_http() {
             None,
         ))
     });
-    let invoker = operation::Invoker::new(
-        Document::parse(saved)
-            .unwrap()
-            .validate()
-            .unwrap()
-            .conformant()
-            .expect("conformant invocation document"),
-        no_resources,
-    )
-    .with_evaluator(
-        std::sync::Arc::new(DefaultEvaluator::new()),
-        openbindings::ResourceSet::default(),
-    );
+    let invoker = sdk::operations(no_resources);
     assert_eq!(
-        call(&invoker, &keys[0], r#"{"path":{"parcelId":"box-7"}}"#)
+        call(&invoker, &doc, &keys[0], r#"{"parcelId":"box-7"}"#)
             .await
             .unwrap_err()
             .code(),
@@ -600,11 +544,10 @@ async fn manual_mount_and_renamed_unicode_target_use_literal_locations() {
             body: "null",
         },
     ]);
-    let doc = Document::parse(
-        include_str!("fixtures/parcels/mounted.obi.json")
+    let doc = sdk::conformant(
+        &include_str!("fixtures/parcels/mounted.obi.json")
             .replace("https://parcel.example.invalid", &origin),
-    )
-    .unwrap();
+    );
     let mut options = Options::default();
     options.resources = vec![
         ResourceInput::at(
@@ -621,13 +564,8 @@ async fn manual_mount_and_renamed_unicode_target_use_literal_locations() {
     let provider = OpenApi::new(options).unwrap().with_transport(host.clone());
     assert!(
         call(
-            &operation::Invoker::new(
-                doc.validate()
-                    .unwrap()
-                    .conformant()
-                    .expect("conformant invocation document"),
-                provider
-            ),
+            &sdk::operations(provider),
+            &doc,
             "lookup",
             r#"{"path":{"parcelId":"box-7"}}"#
         )
@@ -638,25 +576,17 @@ async fn manual_mount_and_renamed_unicode_target_use_literal_locations() {
             == "null"
     );
     // These names and the route are authored independently of synthesized naming.
-    let text = document(&origin)
-        .value()
-        .text()
+    let renamed = text(&origin)
         .replace("/parcels/{parcelId}", "/%E9%9B%AA~s/{parcelId}")
         .replace("lookupBinding", "chosen_binding")
         .replace("authoredApi", "chosen_source")
         .replace("lookup", "chosen_operation");
-    let invoker = operation::Invoker::new(
-        Document::parse(text)
-            .unwrap()
-            .validate()
-            .unwrap()
-            .conformant()
-            .expect("conformant invocation document"),
-        OpenApi::default().with_transport(host),
-    );
+    let renamed = sdk::conformant(&renamed);
+    let invoker = sdk::operations(OpenApi::default().with_transport(host));
     assert!(
         call(
             &invoker,
+            &renamed,
             "chosen_operation",
             r#"{"path":{"parcelId":"box-7"},"query":{"parcelId":"alias-9"}}"#
         )
@@ -667,7 +597,7 @@ async fn manual_mount_and_renamed_unicode_target_use_literal_locations() {
             == "null"
     );
     assert_eq!(
-        call(&invoker, "missing-operation", "{}")
+        call(&invoker, &renamed, "missing-operation", "{}")
             .await
             .unwrap_err()
             .code(),
@@ -715,22 +645,21 @@ async fn real_http_redirect_and_post_receipt_cancellation_have_one_effect() {
                 }
             },
         );
-        let invoker = operation::Invoker::new(
-            document(&origin)
-                .validate()
-                .unwrap()
-                .conformant()
-                .expect("conformant invocation document"),
-            provider,
-        );
-        let control = openbindings_source_inspection::CancellationToken::new();
-        let mut job =
-            invoker.invoke_with_control(operation::Request::operation("create"), &control);
-        job.write(JsonValue::parse("{}").unwrap()).await.unwrap();
-        job.close();
+        let interface = document(&origin);
+        let invoker = sdk::operations(provider);
+        let control = CancellationToken::new();
+        let (mut input, mut output) = invoker
+            .invoke(
+                OperationRequest::operation(interface, "create"),
+                control.clone(),
+            )
+            .unwrap()
+            .split();
+        input.send(JsonValue::parse("{}").unwrap()).await.unwrap();
+        input.close();
         if cancel {
             assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(30), job.next())
+                tokio::time::timeout(std::time::Duration::from_millis(30), terminal(&mut output))
                     .await
                     .is_err()
             );
@@ -738,20 +667,34 @@ async fn real_http_redirect_and_post_receipt_cancellation_have_one_effect() {
                 .recv_timeout(std::time::Duration::from_secs(1))
                 .unwrap();
             control.cancel();
-        }
-        if cancel {
-            let error = job.next().await.unwrap().unwrap_err();
+            let Some(OutputEvent::Error(error)) = terminal(&mut output).await else {
+                panic!("cancellation ends the attempt");
+            };
             assert_eq!(error.code(), "ERR_CANCELLED");
         } else {
-            assert_eq!(
-                job.next().await.unwrap().unwrap().text(),
-                r#"{"parcelId":"box-7"}"#
-            );
-            assert!(job.next().await.is_none());
-            job.outcome().unwrap().unwrap();
+            let Some(OutputEvent::Output(value)) = terminal(&mut output).await else {
+                panic!("the redirected call returns a value");
+            };
+            assert_eq!(value.text(), r#"{"parcelId":"box-7"}"#);
+            assert!(matches!(
+                terminal(&mut output).await,
+                Some(OutputEvent::Complete)
+            ));
         }
-        drop(job);
+        drop(output);
         let _ = release.send(());
         server.join().unwrap();
+    }
+}
+
+/// The next event other than the provider's input closure.
+async fn terminal<F: Future<Output = Result<(), InvocationError>>>(
+    output: &mut openbindings_invocation::InvocationOutput<F>,
+) -> Option<OutputEvent> {
+    loop {
+        match output.next().await {
+            Some(OutputEvent::InputClosed) => continue,
+            other => return other,
+        }
     }
 }
