@@ -12,10 +12,8 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 SDK_URL = "https://github.com/openbindings/sdk"
 SDK_REV = "0ef997233defca4ad0bfceae0e8b9ed86aab5414"
-# The client revision is pinned from the local repository until its branch is pushed; then
-# CLIENT_URL returns to https://github.com/openbindings/openapi-client, same revision.
-CLIENT_URL = "file:///Users/matt/Code/ob-pj/openbindings/openapi-client"
-CLIENT_REV = "90b9724613b7413a4eaad28d29bfe79c65f9d635"
+CLIENT_URL = "https://github.com/openbindings/openapi-client"
+CLIENT_REV = "db39a2076ad474a2403a5c40c87873172e28fb67"
 SDK_PATHS = [
     "crates/openbindings", "crates/openbindings-internal-json",
     "crates/openbindings-internal-cancellation", "crates/openbindings-internal-schema",
