@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SDK_URL = "https://github.com/openbindings/sdk"
 SDK_REV = "0ef997233defca4ad0bfceae0e8b9ed86aab5414"
 CLIENT_URL = "https://github.com/openbindings/openapi-client"
-CLIENT_REV = "db39a2076ad474a2403a5c40c87873172e28fb67"
+CLIENT_REV = "1f3f5541450765c51cb593a3e9069b110ae2d139"
 SDK_PATHS = [
     "crates/openbindings", "crates/openbindings-internal-json",
     "crates/openbindings-internal-cancellation", "crates/openbindings-internal-schema",

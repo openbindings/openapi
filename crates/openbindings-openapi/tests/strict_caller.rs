@@ -417,7 +417,8 @@ async fn supplied_variables_survive_a_server_choice() {
                     "url": {"type": "string", "enum": ["https://{region}.a.test", "https://{region}.b.test"]},
                     "variables": {"const": {"region": "two"}}
                 },
-                "required": ["url", "variables"]
+                "required": ["url", "variables"],
+                "additionalProperties": false
             })
         );
         assert_eq!(wire.target, "https://two.a.test/either-or-anonymous");
