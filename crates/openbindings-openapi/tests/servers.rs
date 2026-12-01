@@ -509,7 +509,8 @@ async fn several_servers_are_chosen_by_url_at_the_server_point() {
                     "title": "A declared server",
                     "type": "object",
                     "properties": {"url": {"type": "string", "enum": ["https://a.example.test/v1", "https://b.example.test"]}},
-                    "required": ["url"]
+                    "required": ["url"],
+                    "additionalProperties": false
                 }),
                 "{version} {context:?}"
             );

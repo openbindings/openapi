@@ -447,7 +447,9 @@ gives the client its URL Standard serialization as the request's base URL.
   declared server, asking for `server.url` with an `enum` of the declared URLs this
   implementation can use, or a base URL of the caller's own. Variables already supplied
   are asked for again as a constant, and only declarations that declare each of them,
-  with a value their `enum` allows, are offered; when none does, the call refuses.
+  with a value their `enum` allows, are offered; when none does, the call refuses. Each
+  branch is closed, as a `server` with another member is refused, so a caller merging an
+  answer into the context it holds replaces `server` whole.
 
 The context's `server` is an object with optional members:
 

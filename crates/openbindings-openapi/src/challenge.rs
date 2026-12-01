@@ -137,14 +137,16 @@ impl<'u> Challenge<'u> {
 
 /// The `server` branch of a base URL of the caller's own, which replaces the effective
 /// servers.
-const BASE_URL: &str = "{\"title\":\"A base URL of the caller's own\",\"type\":\"object\",\"properties\":{\"baseUrl\":{\"type\":\"string\",\"format\":\"uri\",\"description\":\"An absolute http or https URL with no userinfo, query or fragment; it replaces the operation's servers.\"}},\"required\":[\"baseUrl\"]}";
+const BASE_URL: &str = "{\"title\":\"A base URL of the caller's own\",\"type\":\"object\",\"properties\":{\"baseUrl\":{\"type\":\"string\",\"format\":\"uri\",\"description\":\"An absolute http or https URL with no userinfo, query or fragment; it replaces the operation's servers.\"}},\"required\":[\"baseUrl\"],\"additionalProperties\":false}";
 
 /// A challenge asking for `server.url`, one of `urls`, with the variables already chosen,
 /// `kept` (each name and value as JSON text), required again unchanged and the variables
 /// `named`, each a string, required beside them; or, when `base_url` allows it, for a base
 /// URL of the caller's own instead. With nothing named, the kept variables are the whole
 /// `variables` value. The two are titled `oneOf` branches, and a `server` holding both
-/// satisfies neither alone, so an answer keeps every choice already made (OA31-131).
+/// satisfies neither alone, so an answer keeps every choice already made (OA31-131). Each
+/// branch is closed, as the kinds refuse a `server` with another member, so a caller that
+/// merges an answer into what it holds replaces `server` whole.
 /// Without a base URL the declared server is the whole `server` schema.
 pub(crate) fn server(
     message: &str,
@@ -175,7 +177,7 @@ pub(crate) fn server(
                 w.raw(":")?;
                 w.raw(value)?;
             }
-            w.raw("}}},\"required\":[\"url\",\"variables\"]}")?;
+            w.raw("}}},\"required\":[\"url\",\"variables\"],\"additionalProperties\":false}")?;
         } else if !named.is_empty() {
             w.raw(",\"variables\":{\"type\":\"object\",\"properties\":{")?;
             for (i, (name, value)) in kept.iter().enumerate() {
@@ -207,9 +209,9 @@ pub(crate) fn server(
                 }
                 w.string(name)?;
             }
-            w.raw("]}},\"required\":[\"url\",\"variables\"]}")?;
+            w.raw("]}},\"required\":[\"url\",\"variables\"],\"additionalProperties\":false}")?;
         } else {
-            w.raw("},\"required\":[\"url\"]}")?;
+            w.raw("},\"required\":[\"url\"],\"additionalProperties\":false}")?;
         }
         if base_url {
             w.raw(",")?;
@@ -422,8 +424,14 @@ mod tests {
                     "url": {"type": "string", "enum": urls},
                     "variables": {"const": {"region": "eu"}}
                 },
-                "required": ["url", "variables"]
+                "required": ["url", "variables"],
+                "additionalProperties": false
             })
+        );
+        // Each branch is closed, so a `server` merged from both satisfies neither.
+        assert_eq!(
+            with["properties"]["server"]["oneOf"][1]["additionalProperties"],
+            json!(false)
         );
         // A base URL of the caller's own is the other branch, and the only one when the
         // server needs it.
