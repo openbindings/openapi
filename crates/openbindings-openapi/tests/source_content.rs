@@ -400,7 +400,7 @@ async fn data_members_and_forms_outside_the_kind_are_refused() {
             "{content}"
         );
         // Data that repeats a member name or holds an unpaired surrogate escape makes no
-        // conformant document (core OBI-01), so no binding can be invoked with it.
+        // conformant document (OpenBindings OBI-01), so no binding can be invoked with it.
         let document = format!(
             r#"{{"openbindings":"0.2.0","operations":{{"t":{{}}}},"sources":{{"api":{{"kind":"{KIND_31}","data":{content}}}}},"bindings":{{"t":{{"operation":"t","source":"api","data":{{"path":"/items/{{id}}","method":"get"}}}}}}}}"#
         );

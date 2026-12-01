@@ -21,7 +21,7 @@ async function main() {
     const result = JSON.parse(await pullSource(carrier, false)) as Pulled;
     const reported = targets(result);
     assert(result.report.exhaustive && reported.length === 1 && reported[0].target === '/paths/~1雪~0a~1b/get', 'target changed');
-    // The offered key fits the core key grammar without changing case.
+    // The offered key fits the OpenBindings key grammar without changing case.
     assert(reported[0].key === '_.query', 'operation key changed');
     // Exact values cross as text; JSON.parse is used only on representable metadata.
     const authored = await authorSource(carrier, '/paths/~1雪~0a~1b/get');

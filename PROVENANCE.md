@@ -208,7 +208,7 @@ and evaluator outcomes stayed the same. The adapter's tests and consumers valida
 synthesized and reloaded documents with `Document::validate`, and its qualification
 consumers count live SDK JSON arenas through
 `openbindings_internal_json::backend::live_arenas`; every assertion that owners return
-to their baseline still holds, natively and in the Wasm probes. Core's document checks
+to their baseline still holds, natively and in the Wasm probes. The SDK's document checks
 now name each rule by its identifier internally, and rule evidence and findings stayed
 the same. Every existing assertion kept its expected value.
 

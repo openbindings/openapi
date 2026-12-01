@@ -17,7 +17,7 @@ pub(crate) struct Candidate<'a> {
 
 /// One key per candidate, in candidate order.
 ///
-/// A unique non-empty `operationId` supplies the key, made to fit the core key
+/// A unique non-empty `operationId` supplies the key, made to fit the OpenBindings key
 /// grammar; otherwise the method and path derive it. Operations that would share
 /// a key each take their derived key with a path hash suffix: 8 hexadecimal
 /// digits, then all 16 for a suffixed key that still collides. A suffixed key
@@ -62,7 +62,7 @@ fn usable(id: Option<&str>) -> Option<&str> {
     id.filter(|id| !id.is_empty())
 }
 
-/// The core key grammar's later characters: `[A-Za-z0-9_.-]`.
+/// The OpenBindings key grammar's later characters: `[A-Za-z0-9_.-]`.
 fn key_character(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')
 }

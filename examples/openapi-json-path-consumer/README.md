@@ -68,7 +68,7 @@ without `Location` complete with `openbindings.openapi.status` and no data.
 The CRUD, response and authentication suites also run in the Node/Wasm probe, so the
 adapter's request, response and redirect code is exercised in the Wasm build.
 
-`examples/measure.rs` compares CPU work with the pinned client and core authoring,
+`examples/measure.rs` compares CPU work with the pinned client and SDK authoring,
 using equal source/result content for a checked pull. Stage rows are descriptive diagnostics;
 registered end-to-end budgets are evaluated on paired observations. No measurements
 here establish whole-network HTTP parity or production browser/Worker performance.

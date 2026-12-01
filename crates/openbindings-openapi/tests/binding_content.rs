@@ -199,7 +199,7 @@ async fn data_names_an_exact_path_and_a_lowercase_method() {
             "ERR_REFUSED"
         );
         // Binding data that repeats a member name makes no conformant document, so no
-        // request can carry it (core OBI-01).
+        // request can carry it (OpenBindings OBI-01).
         let duplicate = format!(
             r#"{{"openbindings":"0.2.0","operations":{{"t":{{}}}},"sources":{{"api":{{"kind":"{kind}","data":{src}}}}},"bindings":{{"t":{{"operation":"t","source":"api","data":{{"path":"/tasks/{{id}}","method":"get","method":"get"}}}}}}}}"#
         );

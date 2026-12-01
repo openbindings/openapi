@@ -166,7 +166,7 @@ evaluator and `ExternalSchemas`; it needs `InvocationSupport`, which this provid
 implements. Requests own a `ConformantDocument`; a document saved and reloaded must pass
 `Document::validate` again. The native error of description, checking and pull is
 `openbindings_openapi::Error`, whose `kind()` and `code()` name the refusal without
-repeating any source value. Core and the published interfaces do not depend on OpenAPI.
+repeating any source value. OpenBindings and the published interfaces do not depend on OpenAPI.
 
 Both kinds share one implementation profile. The source kind must match the
 description's edition, including when reusing a prepared source. Patch-family admission
@@ -1287,7 +1287,7 @@ Operation keys are computed over every operation the source enumerates, includin
 implementation-unsupported ones, so a change in what this implementation supports
 moves no other operation's key, and no key depends on document order. A non-empty
 string `operationId` that no other enumerated operation shares (exact comparison)
-supplies the key. It is kept exactly when it matches the core key grammar
+supplies the key. It is kept exactly when it matches the OpenBindings key grammar
 `^[A-Za-z0-9_][A-Za-z0-9_.-]*$`; otherwise every character outside `[A-Za-z0-9_.-]`
 becomes `_`, and `_` is prefixed when the result starts with `.` or `-`. Case never
 changes. Without a usable `operationId`, the key is derived: the lowercase method,
