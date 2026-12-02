@@ -343,14 +343,22 @@ async fn bindings_naming_no_target_are_unmatched_and_adapted_ones_unassessed() {
             Some("openbindings.openapi.binding-data-invalid")
         )
     );
-    // A member map an author shaped is left as written: the wire requires nothing new here.
+    // A member map an author shaped is left as written, since the wire requires nothing new
+    // here, and judged through itself: it gives the operation an input of `id` alone,
+    // which the operation's input, written for pull's own map, is not.
+    assert_eq!(status("mapped"), ("stale", None));
+    let mapped = result["report"]["existing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["binding"] == "mapped")
+        .unwrap();
     assert_eq!(
-        status("mapped"),
-        (
-            "unassessed",
-            Some("openbindings.openapi.input-map-not-assessed")
-        )
+        mapped["proposal"],
+        json!({"input": {"type": "object", "properties": {"id": {"type": "string"}},
+            "required": ["id"], "additionalProperties": false}})
     );
+    assert_eq!(mapped["change"], "breaking");
     // So is an input passed as the native request.
     assert_eq!(
         status("native"),

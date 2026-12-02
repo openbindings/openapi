@@ -5,8 +5,11 @@
 //! [`crate::projection`]), a binding under `<operationKey>.<sourceKey>` whose member map
 //! runs it with no evaluator, and the schemas they refer to. Existing bindings of the source
 //! are matched to targets by their `{path, method}` data, never by position, and judged side
-//! by side: a side pull would write is current or stale; a side an author shaped is left as
-//! written, and pull proposes for it only what the wire now requires.
+//! by side: a side pull would write is current or stale. An author's member map is judged
+//! through itself ([`through`]): pull proposes for it what the wire now requires, and the
+//! operation input that map gives the target now.
+mod through;
+
 use crate::{
     Error, ErrorKind, OpenApi, analysis,
     binding::{BindingData, Unacted},
@@ -157,6 +160,9 @@ const SCHEMA_CONFLICT: &str =
     "The operation needs a schema the document already holds under this key with another shape.";
 const SCHEMA_STALE: &str = "The source now describes this schema differently.";
 const STALE: &str = "The binding or its operation differs from what the source now describes.";
+/// What a report says of an author's member map naming a slot pull does not project.
+const NOT_ASSESSED: &str = "The binding's member map names a slot this implementation does not project, so it does not judge the operation's input.";
+const INPUT_NOT_PROJECTED: &str = "The operation's input differs from what this implementation projects, which does not carry every source constraint.";
 const INVENTORY: &str = "The supplied resources and implemented interaction profile do not establish every source unit; no empty/full inventory claim is made";
 const WEBHOOK: &str =
     "A webhook describes requests the API makes, which are not targets of the kind.";
@@ -339,13 +345,20 @@ struct Pull<'a> {
     /// each copy one proposal cannot build more than the budget; the whole encoded report
     /// is held to the budget once it is built.
     report: usize,
+    /// What remains of the budget, `Options.result_bytes` again, for the schemas pull
+    /// copies into the sides it writes through authored member maps ([`through`]).
+    sides: usize,
     /// How an existing operation's slot compares with a target's offer, by the operation's
     /// key, the target and the slot, so bindings sharing all three are compared once, with
     /// the relocated keys the comparison kept as leaves ([`Pull::compare`]).
     judged: RefCell<BTreeMap<(String, usize, bool), Judged>>,
-    /// The change a target's offered input makes for an existing operation's callers, by
-    /// the operation's key and the target, so bindings sharing both classify it once.
-    classified: RefCell<BTreeMap<(String, usize), Change>>,
+    /// How an existing operation's slot compares with what a member map gives a target, by
+    /// the operation's key, the slot and that schema's text, so bindings sharing all three
+    /// are compared once.
+    mapped: RefCell<BTreeMap<(String, bool, String), Judged>>,
+    /// The change a new input makes for an existing operation's callers, by the operation's
+    /// key and the new input's text, so bindings sharing both classify it once.
+    classified: RefCell<BTreeMap<(String, String), Change>>,
     /// How each existing `schemas` entry compares with the schema relocated under its key,
     /// with the relocated keys the comparison kept as leaves.
     schema_verdicts: RefCell<BTreeMap<String, Judged>>,
@@ -417,7 +430,9 @@ impl<'a> Pull<'a> {
             existing: Vec::new(),
             omitted: Vec::new(),
             report,
+            sides: report,
             judged: RefCell::default(),
+            mapped: RefCell::default(),
             classified: RefCell::default(),
             schema_verdicts: RefCell::default(),
             reached: BTreeSet::new(),
@@ -518,6 +533,27 @@ impl<'a> Pull<'a> {
             self.existing_slot(operation, output).as_ref(),
         );
         self.judged.borrow_mut().insert(pair, judged.clone());
+        judged
+    }
+    /// How an existing operation's slot compares with `side`, what a member map gives the
+    /// target, once per operation, slot and schema, with the relocated keys the comparison
+    /// relies on.
+    fn judge_mapped(
+        &self,
+        operation: &openbindings::Operation,
+        side: &through::Side,
+        output: bool,
+    ) -> Judged {
+        let key = (operation.key().to_owned(), output, side.text.clone());
+        if let Some(judged) = self.mapped.borrow().get(&key) {
+            return judged.clone();
+        }
+        let offered = self.offered_context.schema(side.value.clone());
+        let judged = self.compare(
+            Some(&offered),
+            self.existing_slot(operation, output).as_ref(),
+        );
+        self.mapped.borrow_mut().insert(key, judged.clone());
         judged
     }
     /// How the document's own `schemas` entry under `key` compares with the schema
@@ -683,12 +719,16 @@ impl<'a> Pull<'a> {
             match verdict {
                 Verdict::Same => {}
                 Verdict::Unassessed => proposal.unassessed("comparison-unavailable", COMPARISON),
-                Verdict::Different if current && projection.input_lossy => proposal.unassessed(
-                    "schema-contract-not-projected",
-                    "The operation's input differs from what this implementation projects, which does not carry every source constraint.",
-                ),
+                Verdict::Different if current && projection.input_lossy => {
+                    proposal.unassessed("schema-contract-not-projected", INPUT_NOT_PROJECTED)
+                }
                 Verdict::Different => {
-                    let change = self.classify(&operation, index);
+                    let change = self
+                        .offered
+                        .at(&format!("/operations/u{index}/input"))
+                        .map_or(Change::Dangerous, |new| {
+                            self.classify(&operation, new, &projection.input)
+                        });
                     proposal.input = Some(projection.input.clone());
                     proposal.change(change);
                 }
@@ -706,28 +746,64 @@ impl<'a> Pull<'a> {
                 self.reached.extend(leaves);
             }
         } else {
-            match wire(raw.view(), &data, profile, projection).map(|fixed| fixed.text()) {
+            // The author's map, repaired where the wire now requires it, is judged through
+            // itself: the input it gives the target now is the input pull would write.
+            let repaired = match wire(raw.view(), &data, profile, projection).map(|f| f.text()) {
                 // A repair is proposed only when a call would admit the binding it leaves.
-                Some(fixed) if !usable(&fixed, profile) => proposal.unassessed(
-                    "binding-repair-unavailable",
-                    "The binding no longer fits the target, and this implementation has no repair of its authored member map that a call would admit.",
-                ),
-                Some(fixed) => {
-                    proposal.data = Some(fixed);
-                    proposal.change(Change::Breaking);
+                Some(fixed) if !usable(&fixed, profile) => {
+                    proposal.unassessed(
+                        "binding-repair-unavailable",
+                        "The binding no longer fits the target, and this implementation has no repair of its authored member map that a call would admit.",
+                    );
+                    None
                 }
-                None if data.input.is_none() => proposal.unassessed(
-                    "input-not-mapped",
-                    "The binding passes its input value as the native request; this implementation writes a member map, so it does not judge the operation's input.",
-                ),
-                None if written.is_some() => proposal.unassessed(
-                    "input-map-not-assessed",
-                    "The binding's media applies a declared key other than the one this implementation projects the body under, so it does not judge the operation's input.",
-                ),
-                None => proposal.unassessed(
-                    "input-map-not-assessed",
-                    "The binding's member map is not one this implementation writes, so it does not judge the operation's input.",
-                ),
+                Some(fixed) => {
+                    proposal.change(Change::Breaking);
+                    let value = JsonValue::parse(fixed.as_bytes())
+                        .map_err(|_| Error::new(ErrorKind::Limit, "result-limit"))?;
+                    proposal.data = Some(fixed);
+                    Some(Some(value))
+                }
+                None => Some(None),
+            };
+            if let Some(repaired) = repaired {
+                let map = match &repaired {
+                    Some(fixed) => fixed.get("input").filter(|m| m.kind() == JsonKind::Object),
+                    None => data.input,
+                };
+                match map {
+                    // A repair of a binding passing its input as the native request leaves it
+                    // so; the repair is the proposal.
+                    None if repaired.is_some() => {}
+                    None => proposal.unassessed(
+                        "input-not-mapped",
+                        "The binding passes its input value as the native request; this implementation writes a member map, so it does not judge the operation's input.",
+                    ),
+                    Some(map) => {
+                        let side = through::input(
+                            map,
+                            projection,
+                            profile,
+                            &self.offered,
+                            index,
+                            other_key,
+                            &mut self.sides,
+                        )?;
+                        match side {
+                            Ok(side) => {
+                                let (reached, needed) =
+                                    self.judge_input(&operation, &side, &mut proposal);
+                                if needed {
+                                    self.needed.extend(reached.iter().cloned());
+                                }
+                                self.reached.extend(reached);
+                            }
+                            Err(message) => {
+                                proposal.unassessed("input-map-not-assessed", message)
+                            }
+                        }
+                    }
+                }
             }
         }
         // The output side is pull's when the binding adapts no response.
@@ -808,25 +884,59 @@ impl<'a> Pull<'a> {
         ]))
     }
 
+    /// Judge the operation's input against `side`, the input an author's member map gives
+    /// the target now, as a pull-written input is judged against the projection: equal, it
+    /// is current; otherwise pull proposes `side`, unless the projection leaves part of a
+    /// source schema out, when the difference may be what it left out.
+    ///
+    /// With the relocated keys the report relies on, and whether a proposal needs them too.
+    fn judge_input(
+        &self,
+        operation: &openbindings::Operation,
+        side: &through::Side,
+        proposal: &mut Proposal,
+    ) -> (BTreeSet<String>, bool) {
+        let (verdict, leaves) = self.judge_mapped(operation, side, false);
+        match verdict {
+            Verdict::Same => {}
+            Verdict::Unassessed => proposal.unassessed("comparison-unavailable", COMPARISON),
+            Verdict::Different if proposal.data.is_none() && side.lossy => {
+                proposal.unassessed("schema-contract-not-projected", INPUT_NOT_PROJECTED)
+            }
+            Verdict::Different => {
+                let change = self.classify(operation, side.value.view(), &side.text);
+                proposal.input = Some(side.text.clone());
+                proposal.change(change);
+                // A proposed input relies on every schema it reaches.
+                let refs = through::refs(side.value.view(), &self.relocated);
+                return (projection::closure(refs, &self.relocated), true);
+            }
+        }
+        (leaves, false)
+    }
+
     /// The change a new input schema makes for callers of the old one, as the source-puller
     /// interface defines `change`: adding optional members only is non-breaking; leaving
     /// out a member, or requiring a new one at any depth, is breaking, since a caller that
-    /// satisfied the old input may fail; anything else is dangerous. Once per operation
-    /// and target.
-    fn classify(&self, operation: &openbindings::Operation, index: usize) -> Change {
-        let pair = (operation.key().to_owned(), index);
+    /// satisfied the old input may fail; anything else is dangerous. `new` is the input
+    /// pull would write, as JSON text `text`, whose references resolve in the offered
+    /// document. Once per operation and new input.
+    fn classify(
+        &self,
+        operation: &openbindings::Operation,
+        new: JsonRef<'_>,
+        text: &str,
+    ) -> Change {
+        let pair = (operation.key().to_owned(), text.to_owned());
         if let Some(change) = self.classified.borrow().get(&pair) {
             return *change;
         }
-        let change = self.classify_input(operation, index);
+        let change = self.classify_input(operation, new);
         self.classified.borrow_mut().insert(pair, change);
         change
     }
-    fn classify_input(&self, operation: &openbindings::Operation, index: usize) -> Change {
+    fn classify_input(&self, operation: &openbindings::Operation, new: JsonRef<'_>) -> Change {
         let Some(old) = operation.input().map(|s| s.json()) else {
-            return Change::Dangerous;
-        };
-        let Some(new) = self.offered.at(&format!("/operations/u{index}/input")) else {
             return Change::Dangerous;
         };
         let closed = |schema: JsonRef<'_>| {
@@ -2143,6 +2253,66 @@ mod tests {
                 .map(str::len)
                 == Some(48 << 10)
         }));
+    }
+
+    #[test]
+    fn what_authored_maps_copy_is_charged_for_every_binding_that_copies_it() {
+        // One parameter whose schema lists a 48 KiB value, named by the authored member
+        // maps of many bindings of one operation, each judged current: every map copies the
+        // schema into the input it gives, which the budget for sides counts.
+        const BINDINGS: usize = 200;
+        let tag = serde_json_compat::json!({"type": "string", "enum": ["t".repeat(48 << 10)]});
+        let description = serde_json_compat::json!({
+            "openapi": "3.1.2",
+            "info": {"title": "Tags", "version": "1"},
+            "servers": [{"url": "https://api.example.test"}],
+            "paths": {"/items": {"get": {
+                "parameters": [{"name": "tag", "in": "query", "schema": tag}],
+                "responses": {"204": {"description": "empty"}}
+            }}}
+        });
+        let request = |bindings: usize| {
+            let bindings: serde_json_compat::Map<_, _> = (0..bindings)
+                .map(|n| {
+                    (
+                        format!("b{n}"),
+                        serde_json_compat::json!({"operation": "op", "source": "api",
+                            "data": {"path": "/items", "method": "get", "input": {"query": {"tag": "label"}}}}),
+                    )
+                })
+                .collect();
+            let operations = serde_json_compat::json!({"op": {"input": {"type": "object",
+                "properties": {"label": tag}, "additionalProperties": false}}});
+            PullRequest::new(
+                document(
+                    &description,
+                    operations,
+                    serde_json_compat::Value::Object(bindings),
+                ),
+                "api",
+            )
+        };
+        let error = OpenApi::default()
+            .pull(&request(BINDINGS), &CancellationToken::new())
+            .err()
+            .unwrap();
+        assert_eq!(
+            (error.kind(), error.code()),
+            (ErrorKind::Limit, "pull-result-limit")
+        );
+        // Half as many fit, each binding current.
+        let provider = OpenApi::default();
+        let result = provider
+            .pull(&request(BINDINGS / 2), &CancellationToken::new())
+            .unwrap();
+        let report =
+            serde_json_compat::from_str::<serde_json_compat::Value>(result.value().value().text())
+                .unwrap();
+        let existing = report["report"]["existing"].as_array().unwrap();
+        assert_eq!(existing.len(), BINDINGS / 2);
+        assert!(existing.iter().all(|e| e["status"] == "current"));
+        // Bindings giving the operation the same input are compared once.
+        assert_eq!(provider.comparisons.load(Ordering::Relaxed), 1);
     }
 
     #[test]

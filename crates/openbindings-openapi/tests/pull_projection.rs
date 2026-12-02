@@ -1325,7 +1325,7 @@ async fn a_changed_schema_is_reported_once_at_its_entry_and_a_new_operation_need
 }
 
 #[tokio::test]
-async fn a_generated_side_is_proposed_whole_and_an_authored_one_only_what_the_wire_requires() {
+async fn a_generated_side_is_proposed_whole_and_an_authored_one_through_its_own_map() {
     let document = adopted(KIND_31, ISSUES).await;
     let path = "/repos/{owner}/{repo}/issues";
     // The API now requires `state`, drops `milestone` and returns another output.
@@ -1357,9 +1357,10 @@ async fn a_generated_side_is_proposed_whole_and_an_authored_one_only_what_the_wi
         json!({"type": "array", "items": {"type": "string"}})
     );
 
-    // An author renamed the members and shaped the operation; pull keeps that, and asks
-    // only for what a request now needs: no slot for `milestone`, a slot for `state`. The
-    // output side is still pull's.
+    // An author renamed the members. Pull keeps the map, repaired where a request now
+    // needs it: no slot for `milestone`, a slot for `state`. It proposes the input that
+    // map gives the target now, whose members are the author's names. The output side is
+    // still pull's.
     let authored = edit(
         &generated,
         &[
@@ -1379,8 +1380,10 @@ async fn a_generated_side_is_proposed_whole_and_an_authored_one_only_what_the_wi
     let list = entry(&result, "issues_list-for-repo.api");
     assert_eq!(list["status"], "stale");
     assert_eq!(list["change"], "breaking");
+    let mut proposal = list["proposal"].clone();
+    let input = proposal.as_object_mut().unwrap().remove("input").unwrap();
     assert_eq!(
-        list["proposal"],
+        proposal,
         json!({"data": {
             "path": path,
             "method": "get",
@@ -1388,20 +1391,58 @@ async fn a_generated_side_is_proposed_whole_and_an_authored_one_only_what_the_wi
             "x-note": "authored"
         }, "output": {"type": "array", "items": {"type": "string"}}})
     );
-    // With nothing the wire requires, an authored side is left unjudged.
+    let members: Vec<_> = input["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(members, ["account", "repository", "state", "tags"]);
+    assert_eq!(input["required"], json!(["account", "repository", "state"]));
+    assert_eq!(input["additionalProperties"], json!(false));
+
+    // With nothing the wire requires, an authored map is judged through itself alone. The
+    // operation's input was written for pull's map, so the input this map gives differs.
+    let binding = "issues_list-for-repo.api";
     let settled = edit(
         &document,
         &[Edit::set(
-            &["bindings", "issues_list-for-repo.api", "data", "input"],
+            &["bindings", binding, "data", "input"],
             value(&json!({"path": {"owner": "account", "repo": "repository"}})),
         )],
     );
-    let (result, pulled) = report(settled).await;
+    let (result, _) = report(settled.clone()).await;
+    let list = entry(&result, binding);
+    assert_eq!(list["status"], "stale", "{result}");
+    assert_eq!(list["change"], "breaking");
     assert_eq!(
-        entry(&result, "issues_list-for-repo.api")["reasonCode"],
-        "openbindings.openapi.input-map-not-assessed"
+        list["proposal"],
+        json!({"input": {"type": "object", "properties": {
+            "account": {"type": "string", "description": "The account owner."},
+            "repository": {"type": "string"}
+        }, "required": ["account", "repository"], "additionalProperties": false}})
     );
-    assert!(!pulled.complete());
+    // Once the author takes that input, the binding is current, and the pull complete.
+    let taken = edit(
+        &settled,
+        &[Edit::set(
+            &["operations", "issues_list-for-repo", "input"],
+            value(&list["proposal"]["input"]),
+        )],
+    );
+    let (result, pulled) = report(taken.clone()).await;
+    assert_eq!(entry(&result, binding)["status"], "current", "{result}");
+    assert!(pulled.complete());
+    // A change of the description is then what makes it stale.
+    let mut moved = parse(ISSUES);
+    moved["components"]["parameters"]["repo"]["schema"]["maxLength"] = json!(100);
+    let (result, _) = report(described(&taken, &moved)).await;
+    let list = entry(&result, binding);
+    assert_eq!(list["status"], "stale", "{result}");
+    assert_eq!(
+        list["proposal"]["input"]["properties"]["repository"],
+        json!({"type": "string", "maxLength": 100})
+    );
 }
 
 #[tokio::test]
@@ -1437,14 +1478,154 @@ async fn a_constant_pull_would_not_write_is_kept_as_the_authors() {
         })
         .to_string(),
     );
-    let (result, _) = report(document).await;
+    let (result, _) = report(document.clone()).await;
+    // The constant gives the operation no member, so the map gives it the input it has.
+    assert_eq!(entry(&result, "list.api")["status"], "current", "{result}");
+    // When the description moves, pull proposes the input the map now gives, and keeps the
+    // constant: the binding's data is not proposed.
+    let mut moved = api.clone();
+    moved["paths"]["/items"]["get"]["parameters"][0]["schema"]["maxLength"] = json!(64);
+    let (result, _) = report(described(&document, &moved)).await;
     let list = entry(&result, "list.api");
-    assert_eq!(list["status"], "unassessed", "{result}");
+    assert_eq!(list["status"], "stale", "{result}");
+    assert_eq!(list["change"], "dangerous");
     assert_eq!(
-        list["reasonCode"],
-        "openbindings.openapi.input-map-not-assessed"
+        list["proposal"],
+        json!({"input": {"type": "object", "properties": {"q": {"type": "string", "maxLength": 64}},
+            "additionalProperties": false}})
     );
-    assert!(list.get("proposal").is_none());
+}
+
+#[tokio::test]
+async fn an_authored_map_gives_each_member_the_schemas_of_its_slots() {
+    let api = json!({
+        "openapi": "3.1.2",
+        "info": {"title": "Items", "version": "1"},
+        "servers": [{"url": "https://api.example.test"}],
+        "paths": {
+            "/items/{id}": {"put": {
+                "parameters": [
+                    {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}},
+                    {"name": "tag", "in": "query", "schema": {"type": "string"}},
+                    {"name": "api-version", "in": "query", "required": true, "schema": {"const": "2"}}
+                ],
+                "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Item"}}}},
+                "responses": {"204": {"description": "ok"}}
+            }},
+            "/items": {"post": {
+                "parameters": [{"name": "dry", "in": "query", "schema": {"type": "boolean"}}],
+                "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Draft"}}}},
+                "responses": {"204": {"description": "ok"}}
+            }}
+        },
+        "components": {"schemas": {
+            "Item": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
+            "Draft": {"type": "object", "properties": {"name": {"type": "string"}}, "additionalProperties": false}
+        }}
+    });
+    let maps = [
+        // One member fills two slots; a member fills the slot pull fills with the one value
+        // the parameter admits; the constant slot is the binding's own.
+        (
+            "named",
+            "/items/{id}",
+            "put",
+            json!({"path": {"id": "key"}, "query": {"tag": "key", "api-version": "v"}, "body": "item"}),
+        ),
+        // The body gathers every other member, beside a member another slot names.
+        (
+            "gathered",
+            "/items/{id}",
+            "put",
+            json!({"path": {"id": "id"}, "query": {"api-version": {"const": "2"}}, "body": "*"}),
+        ),
+        // A member the body's schema declares cannot be named by another slot as well.
+        (
+            "shadowed",
+            "/items/{id}",
+            "put",
+            json!({"path": {"id": "name"}, "query": {"api-version": {"const": "2"}}, "body": "*"}),
+        ),
+        // Gathered alone, the input is the body.
+        ("alone", "/items", "post", json!({"body": "*"})),
+        // A closed body admits no member beside its own.
+        (
+            "closed",
+            "/items",
+            "post",
+            json!({"query": {"dry": "dry"}, "body": "*"}),
+        ),
+    ];
+    let mut operations = serde_json_compat::Map::new();
+    let mut bindings = serde_json_compat::Map::new();
+    for (key, path, method, input) in &maps {
+        operations.insert((*key).to_owned(), json!({}));
+        bindings.insert(
+            format!("{key}.api"),
+            json!({"operation": key, "source": "api", "data": {"path": path, "method": method, "input": input}}),
+        );
+    }
+    let document = sdk::conformant(
+        &json!({
+            "openbindings": "0.2.0",
+            "operations": operations,
+            "sources": {"api": {"kind": KIND_31, "data": {"document": api.to_string()}}},
+            "bindings": bindings
+        })
+        .to_string(),
+    );
+    let (result, _) = report(document.clone()).await;
+    let input = |key: &str| {
+        let entry = entry(&result, &format!("{key}.api"));
+        assert_eq!(entry["status"], "stale", "{key}: {result}");
+        entry["proposal"]["input"].clone()
+    };
+    assert_eq!(
+        input("named"),
+        json!({"type": "object", "properties": {
+            "key": {"allOf": [{"type": "string", "minLength": 1}, {"type": "string"}]},
+            "v": {"const": "2"},
+            "item": {"$ref": "#/schemas/Item"}
+        }, "required": ["item", "key", "v"], "additionalProperties": false})
+    );
+    assert_eq!(
+        input("gathered"),
+        json!({"allOf": [{"$ref": "#/schemas/Item"}, {"type": "object",
+            "properties": {"id": {"type": "string", "minLength": 1}}, "required": ["id"]}]})
+    );
+    assert_eq!(input("alone"), json!({"$ref": "#/schemas/Draft"}));
+    // The schemas the proposals refer to are added with them.
+    let schemas = result["additions"]["schemas"].as_object().unwrap();
+    assert!(schemas.contains_key("Item") && schemas.contains_key("Draft"));
+    // Taken, with those schemas, each input is current.
+    let mut edits: Vec<_> = ["named", "gathered", "alone"]
+        .into_iter()
+        .map(|key| Edit::set(&["operations", key, "input"], value(&input(key))))
+        .collect();
+    edits.push(Edit::set(
+        &["schemas"],
+        value(&result["additions"]["schemas"]),
+    ));
+    let (taken, _) = report(edit(&document, &edits)).await;
+    for key in ["named", "gathered", "alone"] {
+        assert_eq!(
+            entry(&taken, &format!("{key}.api"))["status"],
+            "current",
+            "{key}: {taken}"
+        );
+    }
+    for key in ["shadowed", "closed"] {
+        let entry = entry(&result, &format!("{key}.api"));
+        assert_eq!(entry["status"], "unassessed", "{key}");
+        assert_eq!(
+            entry["reasonCode"],
+            "openbindings.openapi.input-map-not-assessed"
+        );
+        assert!(
+            entry["message"].as_str().unwrap().contains("\"*\""),
+            "{entry}"
+        );
+    }
 }
 
 #[tokio::test]

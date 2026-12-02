@@ -137,7 +137,7 @@ not offered, with `openbindings.openapi.*` codes.
 | `limits.operations` | 20,000 | Operations in one document | the source is refused |
 | `limits.depth` | 128 | Nesting of a document, of JSON response content, and of JSON written into form content | the source is refused; a response fails as `ERR_EXECUTION_FAILED`; a call is refused |
 | `limits.nodes` | 500,000 | JSON values in a document, in JSON response content, and in a call's values together, as the client takes them | the source is refused; a response fails as `ERR_EXECUTION_FAILED`; a call is refused (`input-limit`) |
-| `result_bytes` | 8 MiB | Retained analysis, a pull's additions, separately its report, and each challenge | `result-limit`, `pull-result-limit`, `pull-report-limit`; a challenge that does not fit refuses the call, or fails it after a 401 |
+| `result_bytes` | 8 MiB | Retained analysis, a pull's additions, separately its report, separately what authored member maps copy, and each challenge | `result-limit`, `pull-result-limit`, `pull-report-limit`; a challenge that does not fit refuses the call, or fails it after a 401 |
 | `context_bytes` | 64 KiB | One attempt's encoded context | the call is refused |
 | `limits.target_bytes` | 64 KiB | One request target, each path or query parameter's text, and the expansions of one server URL declared several times | the call is refused |
 | `limits.headers` | 256 | Request and retained response header lines, and separately a multipart body's part header lines: two for each media-branch part, one for each style-branch part | the call is refused or fails |
@@ -1577,13 +1577,30 @@ then the author's. The
 output side is pull's when the binding has no `output` or `failure`. A side an author
 shaped is kept as written, and pull proposes for it only what the wire now requires.
 
+An author's member map is also judged through itself: the input it gives the target now is
+the input pull would write for that binding, compared with the operation's input as a
+pull-written input is. Each member a slot names takes the schema pull projects for that
+slot, or `{"const": <value>}` where pull fills the slot with the one value the parameter's
+schema admits; a member several slots name takes their schemas under `allOf`, and is
+required when any of its slots is. A constant slot is the binding's own and gives no member,
+and so does a slot for an optional parameter no value of which can be sent, which pull's
+own projection leaves out. The input is a closed object of these members. With the rest
+slot `"*"` the input is the body's schema, alone when it admits only objects, otherwise
+under `allOf` with an object of the other members; beside other members, the body's schema
+must provably admit them and declare none of them. So a map renaming a member, or fixing
+an optional parameter with a constant, is `current` until the description changes what it
+gives.
+
 | Existing binding | Status |
 | --- | --- |
 | Member map, data and schemas as pull would write them now, `x-` members, the author's response adaptation and an author's `media` for pull's key aside | `current` |
 | A side pull writes that differs | `stale`, proposing that side's binding data and schemas whole |
-| An author's member map whose slots name a parameter the target no longer declares, or lack a newly required parameter or body, or whose `media` the declarations now reject or need | `stale`, proposing only that change to the data, `change: breaking`; a `media` goes with the request body |
+| An author's member map whose slots name a parameter the target no longer declares, or lack a newly required parameter or body, or whose `media` the declarations now reject or need | `stale`, proposing that change to the data, `change: breaking`, and the input the repaired map gives where the operation's differs; a `media` goes with the request body |
 | An author's member map that such a change would still leave unusable, as a call admits a binding | `unassessed`, `binding-repair-unavailable` |
-| An author's member map, or input passed as the native request, needing nothing | `unassessed`, `input-map-not-assessed` or `input-not-mapped` |
+| An author's member map giving the operation's input | `current` |
+| An author's member map giving another input | `stale`, proposing that input |
+| An author's member map with a body slot under a `media` applying another declared key than the one pull projects, a body slot for an optional body pull cannot send, or `"*"` beside members the body's schema may not admit | `unassessed`, `input-map-not-assessed`, saying which |
+| Input passed as the native request | `unassessed`, `input-not-mapped` |
 | Responses the binding adapts, with an operation output that differs from the projection | `unassessed`, `output-adapted` |
 | A pull-written side whose schema differs where the projection leaves part of a source schema out | `unassessed`, `schema-contract-not-projected` |
 | A target this implementation cannot represent | `unassessed`, with its reason |
@@ -1642,8 +1659,11 @@ data's exact text, never the document or request the data came in, so a check
 request's context or the rest of a pulled document is not kept alive with it.
 `result_bytes` also bounds a pull's encoded additions (`pull-result-limit`), separately
 its whole encoded report (`pull-report-limit`), keys and separators included, whose
-entries are charged as they are written so building stops early, and every challenge. Existing bindings that realize one operation at one target share
-one schema comparison and one classification of the change a proposal makes. Alternating sources on one provider re-analyzes each source. A cache miss evicts the previous
+entries are charged as they are written so building stops early, separately the schemas
+it copies into the inputs authored member maps give (`pull-result-limit`), charged as each
+binding copies them, and every challenge. Existing bindings that realize one operation at
+one target share one schema comparison and one classification of the change a proposal
+makes, and so do bindings whose authored maps give the operation the same input. Alternating sources on one provider re-analyzes each source. A cache miss evicts the previous
 entry, then analysis runs outside the cache lock before inserting its bounded result.
 Concurrent misses may compute identical results more than once; the last completed
 analysis replaces the single entry. A failed analysis retains no new entry.
