@@ -14,7 +14,7 @@ A host names this crate alone. It re-exports what a transport and the options ne
 the one client revision it is built with: `Cancellation`, `Diagnostic`, `Header`,
 `Outcome`, `Limits`, `GraphLimits`, `ResourceInput`, and the client's `transport` and
 `diagnostics` modules. A transport companion, the client's reqwest companion on a native
-host or its Fetch companion in a Worker, must come from that same revision (`1f3f554`
+host or its Fetch companion in a Worker, must come from that same revision (`0931cd2`
 today), or its types are not these.
 
 **One source, one transport.** An `OpenApi` provider holds one source's analysis and, once
