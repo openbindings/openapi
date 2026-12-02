@@ -768,6 +768,7 @@ impl<'a> Pull<'a> {
         }
         let data = projection.data.text().to_owned();
         let losses = projection.losses.clone();
+        let schema_needs = projection.needs.clone();
         let reached = self.reach(index, true, true);
         let (realized, reused) = match self.interface.resolve_operation(key) {
             None => {
@@ -829,9 +830,26 @@ impl<'a> Pull<'a> {
             let losses = losses
                 .iter()
                 .map(|code| {
+                    // A schema left out, or an optional body none can be sent under, names
+                    // what the references it depends on need.
+                    let needs = match *code {
+                        projection::SCHEMA_LOSS => Some(schema_needs.clone()),
+                        projection::BODY_LOSS => Some(crate::needs::of_body(
+                            &self.prepared.document,
+                            &unit.operation,
+                            self.prepared.kind,
+                            self.control,
+                        )?),
+                        _ => None,
+                    };
+                    let mut message = projection::loss_message(code).to_owned();
+                    if let Some(sentence) = needs.as_ref().and_then(|n| n.sentence()) {
+                        message.push(' ');
+                        message.push_str(&sentence);
+                    }
                     object(BTreeMap::from([
                         ("reasonCode", text(&crate::qualified(code))?),
-                        ("message", text(projection::loss_message(code))?),
+                        ("message", text(&message)?),
                     ]))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -911,15 +929,22 @@ impl<'a> Pull<'a> {
     }
     /// What a report says of a target this implementation has no profile or projection
     /// for: the reason's message ([`profile_message`]), followed by what the target's
-    /// declarations show of it, the parameter a list holds twice.
+    /// declarations show of it: the parameter a list holds twice, and what the
+    /// declarations it depends on need that this implementation was not given.
     fn explained(&self, unit: &analysis::Unit, reason: &str) -> Result<String, Error> {
+        let document = &self.prepared.document;
         let mut message = profile_message(reason).to_owned();
         if reason == analysis::PARAMETER_REPEATED
-            && let Some(repeated) =
-                analysis::repeated(&self.prepared.document, &unit.operation, self.control)?
+            && let Some(repeated) = analysis::repeated(document, &unit.operation, self.control)?
         {
             message.push(' ');
             message.push_str(&repeated.sentence());
+        }
+        let needs =
+            crate::needs::of_target(document, &unit.operation, self.prepared.kind, self.control)?;
+        if let Some(sentence) = needs.sentence() {
+            message.push(' ');
+            message.push_str(&sentence);
         }
         Ok(message)
     }
@@ -1132,7 +1157,7 @@ fn profile_message(reason: &str) -> &'static str {
 
 /// The reasons a kind rule gives for leaving a target out, short of an exclusion, with what
 /// the report says of each; and the reasons a kind rule or this implementation may give.
-const KIND_RULES: [(&str, &str); 17] = [
+const KIND_RULES: [(&str, &str); 18] = [
     (
         crate::analysis::PARAMETER_REPEATED,
         "A parameters list holds one parameter twice, by name and in, which makes the list unusable and the target with it (OA31-029).",
@@ -1188,6 +1213,10 @@ const KIND_RULES: [(&str, &str); 17] = [
     (
         MEDIA_UNUSABLE,
         "A key of the required request body is not a media type, carries boundary, holds CR or LF, or equals another, which makes the body unusable (OA31-035).",
+    ),
+    (
+        "operation-description-unavailable",
+        "The operation cannot be described here: a declaration it depends on is malformed, or holds a reference that does not resolve here, which may make it unusable (OA31-023), or is one this implementation does not read.",
     ),
     (
         "server-profile-unimplemented",

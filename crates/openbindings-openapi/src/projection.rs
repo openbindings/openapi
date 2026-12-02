@@ -27,6 +27,7 @@ use crate::{
     analysis::{self, Profile, Unit},
     check,
     media::{Media, Row},
+    needs::Needs,
 };
 use dynamic_openapi_client::{
     Cancellation, Document, ParameterLocation,
@@ -226,6 +227,8 @@ pub(crate) struct Relocated {
     pub refs: BTreeSet<String>,
     /// Whether part of the source schema is left out of it.
     pub lossy: bool,
+    /// What the references it leaves out because they do not resolve here need.
+    pub needs: Needs,
 }
 
 /// What a pull offers for one target.
@@ -244,6 +247,9 @@ pub(crate) struct Projection {
     pub output_lossy: bool,
     /// Each loss disclosed, once, by reason code.
     pub losses: Vec<&'static str>,
+    /// What the references the input, the output and the schemas they reach leave out
+    /// because they do not resolve here need.
+    pub needs: Needs,
 }
 
 /// A schema's identity in the resource graph: its resource's position and its pointer.
@@ -262,6 +268,8 @@ struct Facts {
 struct Emit {
     refs: BTreeSet<String>,
     lossy: bool,
+    /// What the references left out because they do not resolve here need.
+    needs: Needs,
 }
 
 const SCHEMA_KEYWORDS: [&str; 11] = [
@@ -529,6 +537,15 @@ impl<'a> Projector<'a> {
     /// The schema a `$ref` (or a static `$dynamicRef`) of the schema at `handle` reaches.
     /// `Ok(None)` when it cannot be resolved here, which the caller discloses.
     fn target(&self, handle: &SchemaHandle) -> Result<Option<SchemaHandle>, Error> {
+        self.resolve(handle, None)
+    }
+    /// [`Self::target`], noting in `needs` what a reference that does not resolve here
+    /// needs.
+    fn resolve(
+        &self,
+        handle: &SchemaHandle,
+        mut needs: Option<&mut Needs>,
+    ) -> Result<Option<SchemaHandle>, Error> {
         check(self.control)?;
         let Ok(edges) = handle.references() else {
             return Ok(None);
@@ -548,6 +565,9 @@ impl<'a> Projector<'a> {
                 Err(diagnostic) => {
                     if let Some(error) = analysis::stopped(&diagnostic, "description-limit") {
                         return Err(error);
+                    }
+                    if let Some(needs) = needs.as_deref_mut() {
+                        needs.note(&diagnostic, edge.authored().as_str());
                     }
                     None
                 }
@@ -667,32 +687,7 @@ impl<'a> Projector<'a> {
     }
     /// Each subschema of a schema object, under the keyword that holds it.
     fn subschemas(&self, value: &Value) -> Vec<(String, Value)> {
-        let mut out = Vec::new();
-        for (name, member) in value.members().into_iter().flatten() {
-            if self.kind == Kind::OpenApi30 && !OAS30.contains(&name) {
-                continue;
-            }
-            if SCHEMA_KEYWORDS.contains(&name) {
-                out.push((name.to_owned(), member));
-            } else if SCHEMA_MAPS.contains(&name) {
-                out.extend(
-                    member
-                        .members()
-                        .into_iter()
-                        .flatten()
-                        .map(|(_, v)| (name.to_owned(), v)),
-                );
-            } else if SCHEMA_ARRAYS.contains(&name) {
-                out.extend(
-                    member
-                        .elements()
-                        .into_iter()
-                        .flatten()
-                        .map(|v| (name.to_owned(), v)),
-                );
-            }
-        }
-        out
+        subschemas(value, self.kind)
     }
 
     /// Whether a relocated schema's `side` differs from it: it, or a schema it reaches,
@@ -791,6 +786,7 @@ impl<'a> Projector<'a> {
                     schema: String::new(),
                     refs: BTreeSet::new(),
                     lossy: false,
+                    needs: Needs::default(),
                 },
             );
             self.pending.push((key.clone(), identity, side));
@@ -849,6 +845,7 @@ impl<'a> Projector<'a> {
                     schema: text,
                     refs: emit.refs,
                     lossy: emit.lossy,
+                    needs: emit.needs,
                 },
             );
         }
@@ -940,7 +937,7 @@ impl<'a> Projector<'a> {
         emit.lossy |= value.get("$ref").is_some() && value.get("$dynamicRef").is_some();
         let written = if reference && write_reference {
             let target = match self.handle_at(resource, value) {
-                Some(handle) => self.target(&handle)?,
+                Some(handle) => self.resolve(&handle, Some(&mut emit.needs))?,
                 None => None,
             };
             match target {
@@ -1308,6 +1305,17 @@ impl<'a> Projector<'a> {
         if input_lossy || output_lossy {
             losses.insert(SCHEMA_LOSS);
         }
+        // What the references each side leaves out need, its own and those of the schemas
+        // it reaches.
+        let mut needs = Needs::default();
+        for emit in [&input_emit, &output_emit] {
+            needs.extend(&emit.needs);
+            for key in closure(emit.refs.iter().cloned(), &self.relocated) {
+                if let Some(relocated) = self.relocated.get(&key) {
+                    needs.extend(&relocated.needs);
+                }
+            }
+        }
         let input = input.text();
         let output = output.map(|o| o.text());
         self.charge(
@@ -1324,6 +1332,7 @@ impl<'a> Projector<'a> {
             input_lossy,
             output_lossy,
             losses: losses.into_iter().collect(),
+            needs,
         }))
     }
 
@@ -1538,6 +1547,44 @@ impl<'a> Projector<'a> {
         let text = parsed.kind() == "text" || parsed.parameter("charset").is_some();
         Ok(J::string(!text))
     }
+}
+
+/// Each subschema of a schema object, under the keyword that holds it. Under the 3.0 kind,
+/// keywords OAS 3.0.4's Schema Object does not define hold none.
+fn subschemas(value: &Value, kind: Kind) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    for (name, member) in value.members().into_iter().flatten() {
+        if kind == Kind::OpenApi30 && !OAS30.contains(&name) {
+            continue;
+        }
+        if SCHEMA_KEYWORDS.contains(&name) {
+            out.push((name.to_owned(), member));
+        } else if SCHEMA_MAPS.contains(&name) {
+            out.extend(
+                member
+                    .members()
+                    .into_iter()
+                    .flatten()
+                    .map(|(_, v)| (name.to_owned(), v)),
+            );
+        } else if SCHEMA_ARRAYS.contains(&name) {
+            out.extend(
+                member
+                    .elements()
+                    .into_iter()
+                    .flatten()
+                    .map(|v| (name.to_owned(), v)),
+            );
+        }
+    }
+    out
+}
+/// The subschemas of a schema object ([`subschemas`]), without their keywords.
+pub(crate) fn subschema_values(value: &Value, kind: Kind) -> Vec<Value> {
+    subschemas(value, kind)
+        .into_iter()
+        .map(|(_, v)| v)
+        .collect()
 }
 
 /// Every key a set of keys reaches through the relocated schemas, the keys included.

@@ -1414,7 +1414,10 @@ gains a meaning it did not have. What cannot be carried is left out and the addi
 discloses it as `openbindings.openapi.schema-not-projected`: a reference that does not
 resolve here, a dynamic reference that needs runtime scope, a schema in a dialect other
 than OAS 3.1's or JSON Schema 2020-12 (written as `{}`), or a keyword value JSON Schema
-2020-12's meta-schemas reject.
+2020-12's meta-schemas reject. A schema whose only content is such a reference is written
+as `{}`, which every value satisfies, so the projection claims nothing the source does not:
+the kinds read the request by each value's own JSON type and a response by its media
+(OA31-121), and a response schema is not among a target's dependencies (OA31-023).
 
 Other disclosures, each once per addition: `response-headers-not-projected` when the
 success responses declare headers, which no output carries; `response-schema-not-projected`
@@ -1462,9 +1465,22 @@ implementation-unsupported omission whose reason is a kind rule short of an excl
 "cannot be sent" pin or an unusable declaration such as `path-key-unusable` (OA31-091),
 `parameter-list-unusable` (OA31-029, naming the parameter by `name` and `in`) or
 `request-body-dialect-unusable` (OA31-079), names that rule in its message; one whose reason may be a kind rule's or this
-implementation's (`server-profile-unimplemented`, `form-body-unimplemented`) says so; and
+implementation's (`server-profile-unimplemented`, `form-body-unimplemented`,
+`operation-description-unavailable`) says so; and
 only a reason of this implementation's alone says that no kind rule declares the target
-invalid or excludes it. A report is exhaustive when the
+invalid or excludes it.
+
+The adapter fetches nothing, so a reference to a resource the host did not supply
+(`Options::resources`, OA31-016) does not resolve here, and a relative one in a source with
+no `location` has no base and cannot be resolved at all (OA31-020). An omission names what
+the declarations its target depends on need: its parameters at both levels and their
+schemas, its request body and its media's schemas, its Response Objects and the security
+schemes its requirements name. A `schema-not-projected` disclosure names what the schemas
+it left out need, and a `request-body-not-sendable` one what the request body needs. Each
+resource is named by its absolute URI, resolved against the base of the document or
+schema holding the reference (OA31-019), without its fragment or any userinfo; each
+reference with no base is named as written. The classification and code stay what they
+were: the target is still omitted, or the schema still left out. A report is exhaustive when the
 supplied resources establish every interaction; otherwise its limitation is
 `openbindings.openapi.inventory-incomplete`, with the resources that would establish
 more.

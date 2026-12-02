@@ -1,0 +1,270 @@
+//! What a target's declarations need that this implementation was not given.
+//!
+//! The adapter fetches nothing: an external reference resolves only to a representation the
+//! host supplied for its URI (OA31-016), and one to any other resource does not resolve
+//! here, though dereferencing its URI might obtain it (OA31-020). A reference that needs a
+//! base the document lacks, a relative one in a document embedded without `location`,
+//! cannot be resolved at all (OA31-020). A pull's report names both where they leave a
+//! target out or a schema unprojected: each resource by its absolute URI without its
+//! fragment, resolved against the base OA31-019 gives the reference and without any
+//! userinfo, and each base-less reference as written. These are the document's own words.
+use crate::{Error, Kind, analysis, check};
+use dynamic_openapi_client::{
+    Diagnostic, Document, Operation,
+    diagnostics::Code,
+    exact::{Value, ValueKind},
+    graph::{ReferenceKind, ResourceNeedKind},
+};
+use openbindings::WorkControl;
+use std::collections::BTreeSet;
+
+/// The resources and base-less references a set of declarations needs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Needs {
+    /// Absolute URIs, without fragment or userinfo, of resources not supplied.
+    uris: BTreeSet<String>,
+    /// References that need a base the document lacks, as written.
+    unbased: BTreeSet<String>,
+}
+impl Needs {
+    /// Record what a failed resolution names: the resource whose representation was not
+    /// supplied, or, when the reference needs a base the document lacks, the reference as
+    /// written (`reference`, when the caller holds it). Any other failure names nothing.
+    pub fn note(&mut self, diagnostic: &Diagnostic, reference: Option<&str>) {
+        if let Some(need) = diagnostic.resource_need() {
+            if need.kind() == ResourceNeedKind::Bytes
+                && let Some(uri) = need.requested_uri()
+            {
+                self.uris.insert(without_userinfo(uri));
+            }
+        } else if diagnostic.code() == Code::MissingResourceBase
+            && let Some(reference) = reference
+        {
+            self.unbased.insert(reference.to_owned());
+        }
+    }
+    pub fn extend(&mut self, other: &Self) {
+        self.uris.extend(other.uris.iter().cloned());
+        self.unbased.extend(other.unbased.iter().cloned());
+    }
+    /// What a report says of them, `None` when there is nothing to say: the resources in
+    /// ascending order, then the base-less references, each quoted as a JSON string.
+    pub fn sentence(&self) -> Option<String> {
+        let mut sentences = Vec::new();
+        if !self.uris.is_empty() {
+            sentences.push(format!(
+                "Its references name resources this implementation was not given, and it fetches none (OA31-016, OA31-020): {}.",
+                self.uris.iter().cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if !self.unbased.is_empty() {
+            let quoted: Vec<_> = self
+                .unbased
+                .iter()
+                .map(|r| serde_json_compat::to_string(r).unwrap_or_default())
+                .collect();
+            sentences.push(format!(
+                "Its relative references need a base the source does not give without a location, so they cannot be resolved (OA31-020): {}.",
+                quoted.join(", ")
+            ));
+        }
+        (!sentences.is_empty()).then(|| sentences.join(" "))
+    }
+}
+
+/// A URI without its userinfo, which may hold a credential and which a reference that
+/// resolves never carries (OA31-020).
+fn without_userinfo(uri: &str) -> String {
+    let Some((scheme, rest)) = uri.split_once("://") else {
+        return uri.to_owned();
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    match rest[..end].rfind('@') {
+        Some(at) => format!("{scheme}://{}", &rest[at + 1..]),
+        None => uri.to_owned(),
+    }
+}
+
+/// What the declarations a target depends on (OA31-023) need: its parameters at both
+/// levels and their schemas, its request body and its media's schemas, its Response
+/// Objects, and the security schemes its requirements name. Each declaration and schema is
+/// visited once, so the work is linear in the declarations the target reaches.
+pub(crate) fn of_target(
+    document: &Document,
+    operation: &Operation,
+    kind: Kind,
+    control: &dyn WorkControl,
+) -> Result<Needs, Error> {
+    let mut walk = Walk::new(document, kind, control);
+    let declared = operation.inspect();
+    for list in [&declared.path_parameters, &declared.parameters]
+        .into_iter()
+        .flatten()
+    {
+        for entry in list.elements().into_iter().flatten() {
+            if let Some(parameter) = walk.protocol(&entry, ReferenceKind::Parameter)? {
+                if let Some(schema) = parameter.get("schema") {
+                    walk.schema(&schema)?;
+                }
+                walk.content(&parameter)?;
+            }
+        }
+    }
+    if let Some(body) = &declared.request_body {
+        walk.body(body)?;
+    }
+    if let Some(responses) = &declared.responses {
+        for (_, response) in responses.members().into_iter().flatten() {
+            walk.protocol(&response, ReferenceKind::Response)?;
+        }
+    }
+    // Scheme names resolve against the entry document's Components Object (OA31-022).
+    let schemes = document
+        .root()
+        .get("components")
+        .and_then(|c| c.get("securitySchemes"));
+    for alternative in declared
+        .security
+        .iter()
+        .flat_map(|s| s.elements().into_iter().flatten())
+    {
+        for (name, _) in alternative.members().into_iter().flatten() {
+            if let Some(scheme) = schemes.as_ref().and_then(|s| s.get(name)) {
+                walk.protocol(&scheme, ReferenceKind::SecurityScheme)?;
+            }
+        }
+    }
+    Ok(walk.needs)
+}
+
+/// What a target's request body needs: the Request Body Object and its media's schemas.
+pub(crate) fn of_body(
+    document: &Document,
+    operation: &Operation,
+    kind: Kind,
+    control: &dyn WorkControl,
+) -> Result<Needs, Error> {
+    let mut walk = Walk::new(document, kind, control);
+    if let Some(body) = &operation.inspect().request_body {
+        walk.body(body)?;
+    }
+    Ok(walk.needs)
+}
+
+/// One walk over declarations, collecting what they need.
+struct Walk<'a> {
+    document: &'a Document,
+    kind: Kind,
+    control: &'a dyn WorkControl,
+    needs: Needs,
+    /// Each schema visited, by its source and pointer.
+    seen: BTreeSet<(usize, String)>,
+}
+impl<'a> Walk<'a> {
+    fn new(document: &'a Document, kind: Kind, control: &'a dyn WorkControl) -> Self {
+        Self {
+            document,
+            kind,
+            control,
+            needs: Needs::default(),
+            seen: BTreeSet::new(),
+        }
+    }
+    /// The declaration at a protocol position of `kind`, through its reference, or `None`
+    /// when the reference does not resolve, noting what it needs.
+    fn protocol(&mut self, value: &Value, kind: ReferenceKind) -> Result<Option<Value>, Error> {
+        check(self.control)?;
+        if value.kind() != ValueKind::Object {
+            return Ok(None);
+        }
+        match analysis::resolved(self.document, value, kind) {
+            Ok(target) => Ok(Some(target)),
+            Err(diagnostic) => {
+                let reference = value.get("$ref");
+                self.needs
+                    .note(&diagnostic, reference.as_ref().and_then(Value::as_str));
+                Ok(None)
+            }
+        }
+    }
+    fn body(&mut self, body: &Value) -> Result<(), Error> {
+        if let Some(body) = self.protocol(body, ReferenceKind::RequestBody)? {
+            self.content(&body)?;
+        }
+        Ok(())
+    }
+    /// The schemas of a declaration's `content` media.
+    fn content(&mut self, declaration: &Value) -> Result<(), Error> {
+        let content = declaration.get("content");
+        for (_, media) in content
+            .iter()
+            .flat_map(|c| c.members().into_iter().flatten())
+        {
+            if let Some(schema) = media.get("schema") {
+                self.schema(&schema)?;
+            }
+        }
+        Ok(())
+    }
+    /// A schema and every schema it holds or its references reach, resolved through the
+    /// client as a schema's references are: the nearest enclosing `$id`, then the
+    /// document's base (OA31-019). An OpenAPI 3.0 Reference Object's siblings are ignored.
+    fn schema(&mut self, schema: &Value) -> Result<(), Error> {
+        let mut work = vec![schema.clone()];
+        while let Some(value) = work.pop() {
+            check(self.control)?;
+            if value.kind() != ValueKind::Object
+                || !self
+                    .seen
+                    .insert((value.source_context().id, value.location().pointer))
+            {
+                continue;
+            }
+            let reference = value.get("$ref").is_some();
+            if (reference || value.get("$dynamicRef").is_some())
+                && let Some(edges) = self.handle(&value).and_then(|h| h.references().ok())
+            {
+                for edge in edges {
+                    match edge.resolve_static() {
+                        Ok(resolved) => work.push(resolved.target().authored()),
+                        Err(diagnostic) => {
+                            let written = edge.authored();
+                            self.needs.note(&diagnostic, written.as_str());
+                        }
+                    }
+                }
+            }
+            if self.kind == Kind::OpenApi30 && reference {
+                continue;
+            }
+            work.extend(crate::projection::subschema_values(&value, self.kind));
+        }
+        Ok(())
+    }
+    /// The client's handle of a schema the description holds.
+    fn handle(&self, value: &Value) -> Option<dynamic_openapi_client::schema::SchemaHandle> {
+        let id = value.source_context().id;
+        self.document
+            .resources()
+            .find(|r| r.root().source_context().id == id)?
+            .schema_at(&value.location().pointer)
+            .ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn userinfo_is_never_named() {
+        assert_eq!(
+            without_userinfo("https://user:secret@example.test/a.json"),
+            "https://example.test/a.json"
+        );
+        assert_eq!(
+            without_userinfo("https://example.test/a@b.json"),
+            "https://example.test/a@b.json"
+        );
+        assert_eq!(without_userinfo("urn:example:a"), "urn:example:a");
+    }
+}
