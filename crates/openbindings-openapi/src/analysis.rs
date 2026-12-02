@@ -864,16 +864,10 @@ fn profile(
         // otherwise a value supplied for it cannot be sent.
         let name = if location == "header" {
             let lower = param.name().to_ascii_lowercase();
-            if matches!(
-                lower.as_str(),
-                "accept-encoding" | "content-encoding" | "content-length"
-            ) {
+            if header_rule(&lower, param.required()).is_some() {
                 return Err("header-parameter-unusable".into());
             }
             if unsendable_header(&lower) || !token(&lower) {
-                if param.required() {
-                    return Err("header-parameter-unusable".into());
-                }
                 unsendable.insert(("header", lower.clone()));
             }
             lower
@@ -895,14 +889,14 @@ fn profile(
         }
         if let Some(declared) = raw.get("content") {
             match representation(&declared)? {
-                Some(representation) => {
+                Ok(representation) => {
                     content.insert((location, name.clone()), representation);
                 }
                 // A form media type, or text in a charset other than UTF-8 or US-ASCII,
                 // cannot be sent: a required parameter makes the target unusable, and a
                 // value for an optional one refuses.
-                None if param.required() => return Err("content-parameter-unusable".into()),
-                None => {
+                Err(_) if param.required() => return Err("content-parameter-unusable".into()),
+                Err(_) => {
                     unsendable.insert((location, name.clone()));
                 }
             }
@@ -1056,15 +1050,16 @@ fn profile(
         query_styles,
     })
 }
-/// How a `content` parameter's one media type represents its value, `Ok(None)` when the
-/// kinds say it cannot be sent: a form media type, whose representation holds its own
-/// encoding, or text in a charset other than UTF-8 or US-ASCII. The client represents JSON,
+/// How a `content` parameter's one media type represents its value, `Ok(Err(rule))` when
+/// the kinds say it cannot be sent, with the rule that says so: a form media type, whose
+/// representation holds its own encoding (OA31-063), or text in a charset other than UTF-8
+/// or US-ASCII (OA31-074). The client represents JSON,
 /// and `text/plain` without a charset or in UTF-8; another media type is this
 /// implementation's to refuse. In a query the client form-serializes the name with the
 /// value, one pair in one spelling, as the kinds do (R3-6).
 fn representation(
     declared: &dynamic_openapi_client::exact::Value,
-) -> Result<Option<Representation>, NoProfile> {
+) -> Result<Result<Representation, &'static str>, NoProfile> {
     const UNIMPLEMENTED: &str = "parameter-representation-unimplemented";
     let mut keys = declared.members().ok_or(UNIMPLEMENTED)?;
     let (Some((key, _)), None) = (keys.next(), keys.next()) else {
@@ -1075,23 +1070,90 @@ fn representation(
         .ok_or(UNIMPLEMENTED)?;
     let charset = media.parameter("charset");
     Ok(match media.row() {
-        crate::media::Row::Json if charset.is_none_or(|c| c == "utf-8") => {
-            Some(Representation::Json)
-        }
-        crate::media::Row::Form | crate::media::Row::Multipart => None,
+        crate::media::Row::Json if charset.is_none_or(|c| c == "utf-8") => Ok(Representation::Json),
+        crate::media::Row::Form | crate::media::Row::Multipart => Err("OA31-063"),
         crate::media::Row::Text if charset.is_some_and(|c| !matches!(c, "utf-8" | "us-ascii")) => {
-            None
+            Err("OA31-074")
         }
         crate::media::Row::Text if media.is("text", "plain") && charset != Some("us-ascii") => {
-            Some(Representation::Text {
+            Ok(Representation::Text {
                 utf8: charset == Some("utf-8"),
             })
         }
         _ => return Err(UNIMPLEMENTED.into()),
     })
 }
-/// Header names an API key cannot be sent at: connection-specific fields, framing and
-/// protocol negotiation, `Host`, `Cookie`, and every `Proxy-` field.
+/// The rule that makes a header parameter of this name, in lowercase, make its target
+/// unusable, when one does: a field the kinds own about content, always (OA31-104); and
+/// for a required parameter, a field a header parameter cannot be sent as (OA31-108), or a
+/// name that is not a token (OA31-071).
+fn header_rule(lower: &str, required: bool) -> Option<&'static str> {
+    if matches!(
+        lower,
+        "accept-encoding" | "content-encoding" | "content-length"
+    ) {
+        Some("OA31-104")
+    } else if required && unsendable_header(lower) {
+        Some("OA31-108")
+    } else if required && !token(lower) {
+        Some("OA31-071")
+    } else {
+        None
+    }
+}
+
+/// The rule that makes a target unusable for `reason`, `header-parameter-unusable` or
+/// `content-parameter-unusable`, and what a report says of it: the first effective
+/// parameter, in the order analysis reads them, that makes the target unusable for that
+/// reason, named by `in` and name. `None` for another reason, or when the operation cannot
+/// be described again.
+pub(crate) fn unusable_parameter(
+    operation: &Operation,
+    reason: &str,
+    control: &dyn WorkControl,
+) -> Result<Option<(&'static str, String)>, Error> {
+    use crate::stop::quoted;
+    if !matches!(
+        reason,
+        "header-parameter-unusable" | "content-parameter-unusable"
+    ) {
+        return Ok(None);
+    }
+    let Ok(d) = operation.describe() else {
+        return Ok(None);
+    };
+    for param in &d.parameters {
+        check(control)?;
+        let location = match param.location() {
+            ParameterLocation::Path => "path",
+            ParameterLocation::Query => "query",
+            ParameterLocation::Header => "header",
+            ParameterLocation::Cookie => "cookie",
+        };
+        let rule = if reason == "header-parameter-unusable" {
+            if location != "header" {
+                continue;
+            }
+            header_rule(&param.name().to_ascii_lowercase(), param.required())
+        } else {
+            match param.resolved().target.get("content") {
+                Some(declared) if param.required() => {
+                    representation(&declared).ok().and_then(Result::err)
+                }
+                _ => None,
+            }
+        };
+        if let Some(rule) = rule {
+            let said = format!(
+                "The {location} parameter {} makes it unusable ({rule}).",
+                quoted(param.name())
+            );
+            return Ok(Some((rule, said)));
+        }
+    }
+    Ok(None)
+}
+
 /// What makes a security alternative unusable (OA31-098), as a report names it: the scheme,
 /// or the field a credential goes in, each as the document declares it.
 pub(crate) enum Defect {
@@ -1346,6 +1408,8 @@ pub(crate) fn unusable_security(
     Ok(Some(format!("{}.", said.join("; "))))
 }
 
+/// Header names an API key cannot be sent at: connection-specific fields, framing and
+/// protocol negotiation, `Host`, `Cookie`, and every `Proxy-` field.
 fn unsendable_header(name: &str) -> bool {
     const NAMES: [&str; 11] = [
         "connection",

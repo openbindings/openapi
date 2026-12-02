@@ -622,6 +622,23 @@ fn elect(
     Ok((base, destination, choice.applied(server)))
 }
 
+/// The refusal of a target this implementation has no profile for, by its reason. A target
+/// whose every security alternative a kind rule makes unusable says why each is, as a
+/// pull's report does, naming only what the document declares.
+fn unprofiled(
+    p: &analysis::Prepared,
+    unit: &analysis::Unit,
+    code: &'static str,
+    control: &CancellationToken,
+) -> Stop {
+    if code == "security-header-unusable"
+        && let Ok(Some(said)) = analysis::unusable_security(&p.document, &unit.operation, control)
+    {
+        return refused_because(code, format!("{} {said}", crate::pull::SECURITY_UNUSABLE));
+    }
+    refuse(code)
+}
+
 /// The data of the binding a request names; binding data must be present.
 fn binding_data(request: &BindingRequest) -> Result<JsonValue, Stop> {
     request
@@ -670,7 +687,10 @@ fn bound<'d, T>(
             ),
         )
     })?;
-    let profile = unit.profile.as_ref().map_err(|code| refuse(code))?;
+    let profile = unit
+        .profile
+        .as_ref()
+        .map_err(|code| unprofiled(&p, unit, code, control))?;
     // Check the static slots and any media match already required by the declaration.
     if let Some(reason) = data.unusable(profile) {
         return Err(refuse(reason));

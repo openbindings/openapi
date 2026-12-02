@@ -116,8 +116,10 @@ complete with. A `Refusal`'s `code()` is a static reason such as
   binding members that are JSONata expressions.
 - `credential-unsendable` and `credential-form-invalid` name the security scheme and what
   its credential must be (OA31-101, OA31-127); `credentials-origin-invalid` says what a
-  canonical origin is (OA31-129), without the key; and `security-unusable` says why no
-  alternative is usable at the destination (OA31-098, OA31-102).
+  canonical origin is (OA31-129), without the key; `security-unusable` says why no
+  alternative is usable at the destination (OA31-098, OA31-102); and
+  `security-header-unusable` names each alternative by its schemes, with the scheme,
+  header or field that makes it unusable (OA31-098), as a pull does.
 
 A message names only what the document or binding declares, bounds and counts, and JSON
 Pointers into the input value: never a value the caller supplied as input, context or
@@ -403,7 +405,7 @@ What the request carries:
   required such parameter makes the target unusable, and a value for an optional one
   refuses. The `n/a` combinations are an exclusion of the kinds (OA31-132), so a pull
   reports such a target `excluded` under `OA31-059` (`parameter-style-unusable`); the
-  bracketed name, which OA31-067 says cannot be sent, is implementation-unsupported
+  bracketed name, which OA31-067 says cannot be sent, is `excluded` under `OA31-067`
   (`parameter-name-unusable`).
 - `allowReserved` applies to query parameters only; elsewhere it changes nothing. Under
   it, a query value's reserved characters and valid percent-encoded triples pass
@@ -557,8 +559,8 @@ whose `$ref` chain holds a field that changes a request (a method, `parameters` 
 one repeated (`ambiguous-path-item-merge`). A Path Item's or an Operation's `parameters`
 holding one parameter twice, by `name` and `in`, a header's name compared ignoring ASCII
 case, is unusable, and so is every target whose effective parameters it gives (OA31-029,
-`parameter-list-unusable`): a pull omits the target, naming the list and the parameter, and
-a call refuses. An Operation parameter replacing a Path Item one is no repetition.
+`parameter-list-unusable`): a pull reports the target `excluded` under `OA31-029`, naming
+the list and the parameter, and a call refuses. An Operation parameter replacing a Path Item one is no repetition.
 
 A server declared in a resource obtained by reference, such as a Path Item another
 document holds, is live input, whether the entry document is embedded or retrieved. It is
@@ -1515,20 +1517,29 @@ alternative naming an http scheme other than basic or bearer under `OA31-098`
 (`security-scheme-excluded`), every effective server of another scheme than `http` or
 `https`, when the host accepts no base URL of the caller's own in their place, under
 `OA31-093` (`server-scheme-excluded`), and a required parameter whose style
-combination OAS marks `n/a` under `OA31-059` (`parameter-style-unusable`). A target
-OA31-098 leaves no usable security alternative, for the other defects it names, is left
-out by that rule too, and reported `excluded` under `OA31-098`
-(`security-header-unusable`), naming each alternative's schemes and the scheme, header
-or field at fault: the source-puller interface keeps `implementation-unsupported` for
-what the kind admits and this implementation did not represent. A TRACE target requiring content, a credential, a cookie or a header parameter is omitted
-with `trace-unsendable` (OA31-109). An
-implementation-unsupported omission whose reason is a kind rule short of an exclusion, a
-"cannot be sent" pin or an unusable declaration such as `path-key-unusable` (OA31-091),
-`parameter-list-unusable` (OA31-029, naming the parameter by `name` and `in`) or
-`request-body-dialect-unusable` (OA31-079), names that rule in its message; one whose reason may be a kind rule's or this
-implementation's (`server-profile-unimplemented`, `form-body-unimplemented`,
-`operation-description-unavailable`) says so; and
-only a reason of this implementation's alone says that no kind rule declares the target
+combination OAS marks `n/a` under `OA31-059` (`parameter-style-unusable`). Every other
+target a kind rule makes unusable, by a "cannot be sent" pin or an unusable declaration,
+is left out by that rule too, and reported `excluded` under it, since the source-puller
+interface keeps `implementation-unsupported` for what the kind admits and this
+implementation did not represent: `parameter-list-unusable` (`OA31-029`, naming the
+parameter by `name` and `in`), `trace-unsendable` for a TRACE target requiring content,
+a credential, a cookie or a header parameter (`OA31-109`), `path-key-unusable`
+(`OA31-091`), `path-dot-segment-unusable` and `path-template-ambiguous` (`OA31-027`),
+`ambiguous-path-item-merge` (`OA31-028`), `parameter-name-unusable` (`OA31-067`),
+`cookie-parameter-unusable` (`OA31-072`), `response-media-key-unusable` (`OA31-105`),
+`request-media-unusable` (`OA31-035`), `request-body-dialect-unusable` (`OA31-079`),
+`operation-responses-absent` under the 3.0 kind (`OA30-009`), and
+`security-header-unusable` (`OA31-098`), naming each alternative's schemes and the
+scheme, header or field at fault. A reason several rules decide names the rule that
+applies to the target and the parameter that makes it unusable:
+`header-parameter-unusable` under `OA31-104` for a field the kinds own, `OA31-108` for a
+required field a header parameter cannot be sent as, or `OA31-071` for a required name
+that is not a token; and `content-parameter-unusable` under `OA31-063` for a form media
+type or `OA31-074` for a charset other than UTF-8 or US-ASCII. Excluded targets do not
+keep a pull from being complete. An implementation-unsupported omission whose reason may
+be a kind rule's or this implementation's (`server-profile-unimplemented`,
+`form-body-unimplemented`, `operation-description-unavailable`) says so; and only a
+reason of this implementation's alone says that no kind rule declares the target
 invalid or excludes it.
 
 The adapter fetches nothing, so a reference to a resource the host did not supply

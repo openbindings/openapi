@@ -87,7 +87,7 @@ async fn a_response_media_key_that_is_not_a_media_range_makes_the_target_unusabl
         let result = sdk::pulled(&OpenApi::default(), kind, &src.data).await;
         assert!(sdk::omissions(&result).contains(&(
             "/paths/~1malformed/get".to_owned(),
-            "implementation-unsupported".to_owned(),
+            "excluded".to_owned(),
             "openbindings.openapi.response-media-key-unusable".to_owned()
         )));
     }

@@ -50,6 +50,8 @@ struct Generated {
     suggestions: BTreeMap<String, Option<String>>,
     /// Reason code of each implementation-unsupported target.
     unsupported: BTreeMap<String, String>,
+    /// Reason code of each target a kind rule leaves out.
+    excluded: BTreeMap<String, String>,
 }
 impl Generated {
     fn keys(&self) -> BTreeMap<&str, &str> {
@@ -113,6 +115,7 @@ async fn generate(kind: &str, text: &str) -> Generated {
         operations.insert(name, (key.clone(), declared[&key].clone()));
     }
     let mut unsupported = BTreeMap::new();
+    let mut excluded = BTreeMap::new();
     for entry in wire["report"]["omitted"].as_array().into_iter().flatten() {
         let name = target_name(entry["details"]["target"].as_str().unwrap());
         let item = entry.get("item").map(|item| {
@@ -123,14 +126,18 @@ async fn generate(kind: &str, text: &str) -> Generated {
                 .to_owned()
         });
         suggestions.insert(name.clone(), item);
+        let reason = entry["reasonCode"].as_str().unwrap().to_owned();
         if entry["status"] == "implementation-unsupported" {
-            unsupported.insert(name, entry["reasonCode"].as_str().unwrap().to_owned());
+            unsupported.insert(name, reason);
+        } else if entry["status"] == "excluded" {
+            excluded.insert(name, reason);
         }
     }
     Generated {
         operations,
         suggestions,
         unsupported,
+        excluded,
     }
 }
 
@@ -493,16 +500,19 @@ async fn implementation_unsupported_operations_take_part_in_uniqueness_and_colli
         );
         assert_eq!(
             generated.unsupported,
-            BTreeMap::from([
-                (
-                    "get /a_b".to_owned(),
-                    "openbindings.openapi.parameter-representation-unimplemented".to_owned()
-                ),
-                (
-                    "trace /items".to_owned(),
-                    "openbindings.openapi.trace-unsendable".to_owned()
-                ),
-            ])
+            BTreeMap::from([(
+                "get /a_b".to_owned(),
+                "openbindings.openapi.parameter-representation-unimplemented".to_owned()
+            ),])
+        );
+        // A TRACE target requiring a header parameter cannot be sent (OA31-109), so a kind
+        // rule leaves it out; its identifier still counts.
+        assert_eq!(
+            generated.excluded,
+            BTreeMap::from([(
+                "trace /items".to_owned(),
+                "openbindings.openapi.trace-unsendable".to_owned()
+            )])
         );
     }
 }

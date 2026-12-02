@@ -277,11 +277,8 @@ async fn response_profiles_and_ambiguous_mounts_have_truthful_reports() {
     let mut ambiguous = base.clone();
     ambiguous["components"] = json!({"pathItems":{"Shared":base["paths"]["/x"].clone()}});
     ambiguous["paths"]["/x"]["$ref"] = json!("#/components/pathItems/Shared");
-    assert!(
-        statuses(ambiguous)
-            .await
-            .contains(&"implementation-unsupported".to_owned())
-    );
+    // OA31-028 makes such a Path Item unusable: a kind rule leaves its targets out.
+    assert!(statuses(ambiguous).await.contains(&"excluded".to_owned()));
     let mut unicode = base;
     let route = unicode["paths"]
         .as_object_mut()
@@ -453,11 +450,7 @@ async fn a_path_with_a_literal_dot_segment_is_left_out_and_its_binding_refused()
             "/paths/~1items~1../get",
             "/paths/~1{id}~1..~1c/get",
         ]
-        .map(|target| (
-            target.to_owned(),
-            "implementation-unsupported".to_owned(),
-            reason.clone()
-        ))
+        .map(|target| (target.to_owned(), "excluded".to_owned(), reason.clone()))
     );
     assert!(sdk::binding_for(&result.result, "/ok", "get").is_some());
     assert!(sdk::binding_for(&result.result, "/v1.2/..x/.{id}", "get").is_some());
@@ -523,11 +516,12 @@ async fn a_body_only_multipart_types_the_kinds_exclude_can_carry_is_an_exclusion
             .iter()
             .find(|e| e["details"]["target"] == "/paths/~1bundle/trace")
             .unwrap();
-        assert_eq!(trace["status"], "implementation-unsupported", "{version}");
+        assert_eq!(trace["status"], "excluded", "{version}");
         assert_eq!(
             trace["reasonCode"], "openbindings.openapi.trace-unsendable",
             "{version}"
         );
+        assert_eq!(trace["rule"], "OA31-109", "{version}");
         // A call refuses before any request, for the same reason.
         let request = sdk::request(
             kind,
@@ -589,15 +583,12 @@ async fn only_a_required_body_of_excluded_multipart_types_excludes_its_target() 
             .iter()
             .find(|e| e["details"]["target"] == "/paths/~1unparsed/post")
             .unwrap();
-        assert_eq!(
-            unparsed["status"], "implementation-unsupported",
-            "{version}"
-        );
+        assert_eq!(unparsed["status"], "excluded", "{version}");
         assert_eq!(
             unparsed["reasonCode"], "openbindings.openapi.request-media-unusable",
             "{version}"
         );
-        assert!(unparsed.get("rule").is_none(), "{version}");
+        assert_eq!(unparsed["rule"], "OA31-035", "{version}");
         // The optional target is called without content, and refuses a body.
         let request = || {
             sdk::request(
@@ -678,14 +669,12 @@ async fn a_body_whose_every_key_is_not_a_media_type_is_unusable() {
         assert_eq!(omitted.len(), 1, "{version}: {omitted:?}");
         let required = &omitted[0];
         assert_eq!(required["details"]["target"], "/paths/~1required/post");
-        assert_eq!(
-            required["status"], "implementation-unsupported",
-            "{version}"
-        );
+        assert_eq!(required["status"], "excluded", "{version}");
         assert_eq!(
             required["reasonCode"], "openbindings.openapi.request-media-unusable",
             "{version}"
         );
+        assert_eq!(required["rule"], "OA31-035", "{version}");
         assert!(
             required["message"].as_str().unwrap().contains("OA31-035"),
             "{version}: {required}"
@@ -790,11 +779,12 @@ async fn a_parameter_list_holding_one_parameter_twice_is_unusable_and_named() {
             r#"The Operation Object's parameters list holds the parameter with name "slug" and in "path" twice."#,
             r#"The Path Item's parameters list holds the parameter with name "X-Note" and in "header" twice."#,
         ]) {
-            assert_eq!(entry["status"], "implementation-unsupported", "{version}");
+            assert_eq!(entry["status"], "excluded", "{version}");
             assert_eq!(
                 entry["reasonCode"], "openbindings.openapi.parameter-list-unusable",
                 "{version}"
             );
+            assert_eq!(entry["rule"], "OA31-029", "{version}");
             let message = entry["message"].as_str().unwrap();
             assert!(message.contains("(OA31-029)"), "{version}: {message}");
             assert!(message.ends_with(named), "{version}: {message}");
@@ -1065,4 +1055,84 @@ async fn a_relative_id_without_a_base_is_named_not_the_reference_that_reaches_it
         .find(|a| a["binding"] == "getPet.api")
         .unwrap();
     assert!(getpet.get("lossy").is_none(), "{getpet}");
+}
+
+#[tokio::test]
+async fn a_target_a_kind_rule_makes_unusable_is_excluded_under_the_rule_that_applies() {
+    // The source-puller interface keeps `implementation-unsupported` for what the kind
+    // admits and this implementation did not represent; a target a kind rule makes
+    // unusable is left out by that rule. A reason several rules decide names the one that
+    // applies to the target, and the parameter that makes it unusable.
+    let get = |parameter: Value| json!({"get": {"parameters": [parameter], "responses": {"204": {"description": "empty"}}}});
+    let document = json!({
+        "openapi": "3.1.2",
+        "info": {"title": "Ruled", "version": "1"},
+        "servers": [{"url": "https://api.example.test"}],
+        "paths": {
+            "/owned": get(json!({"name": "Content-Length", "in": "header", "schema": {"type": "integer"}})),
+            "/host": get(json!({"name": "Host", "in": "header", "required": true, "schema": {"type": "string"}})),
+            "/spaced": get(json!({"name": "X Note", "in": "header", "required": true, "schema": {"type": "string"}})),
+            "/form": get(json!({"name": "f", "in": "query", "required": true,
+                "content": {"application/x-www-form-urlencoded": {}}})),
+            "/latin": get(json!({"name": "l", "in": "query", "required": true,
+                "content": {"text/plain; charset=iso-8859-1": {}}})),
+            "/ok": get(json!({"name": "q", "in": "query", "schema": {"type": "string"}}))
+        }
+    })
+    .to_string();
+    let result = pulled(&OpenApi::default(), &document).await;
+    let json = sdk::result_json(&result.result);
+    let omitted = json["report"]["omitted"].as_array().unwrap();
+    for (path, reason, rule, named) in [
+        (
+            "owned",
+            "header-parameter-unusable",
+            "OA31-104",
+            r#"header parameter "Content-Length""#,
+        ),
+        (
+            "host",
+            "header-parameter-unusable",
+            "OA31-108",
+            r#"header parameter "Host""#,
+        ),
+        (
+            "spaced",
+            "header-parameter-unusable",
+            "OA31-071",
+            r#"header parameter "X Note""#,
+        ),
+        (
+            "form",
+            "content-parameter-unusable",
+            "OA31-063",
+            r#"query parameter "f""#,
+        ),
+        (
+            "latin",
+            "content-parameter-unusable",
+            "OA31-074",
+            r#"query parameter "l""#,
+        ),
+    ] {
+        let entry = omitted
+            .iter()
+            .find(|e| e["details"]["target"] == format!("/paths/~1{path}/get"))
+            .unwrap_or_else(|| panic!("{path}: {omitted:?}"));
+        assert_eq!(entry["status"], "excluded", "{path}");
+        assert_eq!(
+            entry["reasonCode"],
+            format!("openbindings.openapi.{reason}"),
+            "{path}"
+        );
+        assert_eq!(entry["rule"], rule, "{path}");
+        let message = entry["message"].as_str().unwrap();
+        assert!(
+            message.ends_with(&format!("The {named} makes it unusable ({rule}).")),
+            "{path}: {message}"
+        );
+    }
+    assert!(sdk::binding_for(&result.result, "/ok", "get").is_some());
+    // Excluded targets do not keep the pull from being complete.
+    assert!(result.complete());
 }

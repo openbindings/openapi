@@ -28,8 +28,8 @@ impl Refusal {
     /// `server-variables-unadmitted`, `body-unsendable`, `parameter-limit`,
     /// `parameter-value-unsendable`, `parameter-required-absent`, `path-segment-empty`,
     /// `path-concrete-collision`, `target-absent`, `adaptation-unimplemented`,
-    /// `credential-unsendable`, `credential-form-invalid`, `credentials-origin-invalid` and
-    /// `security-unusable`.
+    /// `credential-unsendable`, `credential-form-invalid`, `credentials-origin-invalid`,
+    /// `security-unusable` and `security-header-unusable`.
     pub fn message(&self) -> Option<&str> {
         self.message.as_deref()
     }

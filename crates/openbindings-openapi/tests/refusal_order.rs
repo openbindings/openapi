@@ -282,7 +282,8 @@ async fn a_query_style_combination_oas_marks_not_applicable_is_refused_before_an
         })
         .await;
         let entry = omission(&bracketed, "/paths/~1items/get").await;
-        assert_eq!(entry["status"], "implementation-unsupported", "{ask:?}");
+        assert_eq!(entry["status"], "excluded", "{ask:?}");
+        assert_eq!(entry["rule"], "OA31-067", "{ask:?}");
         assert_eq!(
             entry["reasonCode"], "openbindings.openapi.parameter-name-unusable",
             "{ask:?}"
@@ -1908,7 +1909,14 @@ async fn a_property_schema_of_another_dialect_makes_a_form_body_unusable() {
                 assert!(offered_without_body(&target).await, "{name}");
                 target["paths"]["/upload"]["post"]["requestBody"]["required"] = json!(true);
                 let entry = omission(&target, "/paths/~1upload/post").await;
-                assert_eq!(entry["status"], "implementation-unsupported", "{name}");
+                // OA31-079 leaves the target out; a form this implementation offers no
+                // body under is its own limit.
+                let status = if reason == "request-body-dialect-unusable" {
+                    "excluded"
+                } else {
+                    "implementation-unsupported"
+                };
+                assert_eq!(entry["status"], status, "{name}");
                 assert_eq!(
                     entry["reasonCode"],
                     format!("openbindings.openapi.{reason}"),
@@ -2109,7 +2117,12 @@ async fn a_body_whose_every_form_key_oa31_079_makes_unusable_names_the_rule_in_p
             target["components"]["schemas"] = json!({"S": string});
             let name = format!("{ask:?} {form} {parts}");
             let entry = omission(&target, "/paths/~1upload/post").await;
-            assert_eq!(entry["status"], "implementation-unsupported", "{name}");
+            let status = if reason == "request-body-dialect-unusable" {
+                "excluded"
+            } else {
+                "implementation-unsupported"
+            };
+            assert_eq!(entry["status"], status, "{name}");
             assert_eq!(
                 entry["reasonCode"],
                 format!("openbindings.openapi.{reason}"),

@@ -676,3 +676,39 @@ fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
         assert!(!message.contains(supplied), "{code}: {message}");
     }
 }
+
+#[test]
+fn a_call_of_a_target_with_no_usable_security_alternative_says_why_each_is_unusable() {
+    // OA31-098: two credentials in one header, and a header API key at a field OA31-108
+    // forbids. The refusal names each alternative and the field, as a pull does.
+    let document = json!({
+        "openapi": "3.1.2",
+        "info": {"title": "Unusable", "version": "1"},
+        "servers": [{"url": ORIGIN}],
+        "components": {"securitySchemes": {
+            "Token": {"type": "http", "scheme": "bearer"},
+            "Login": {"type": "http", "scheme": "basic"},
+            "CookieKey": {"type": "apiKey", "in": "header", "name": "Cookie"}
+        }},
+        "paths": {"/two": {"get": {
+            "security": [{"Token": [], "Login": []}, {"CookieKey": []}],
+            "responses": {"204": {"description": "empty"}}
+        }}}
+    });
+    let data = sdk::source_data(&document, None);
+    let request = sdk::request(
+        KIND_31,
+        &data,
+        &json!({"path": "/two", "method": "get"}),
+        Some(&json!({"credentials": {ORIGIN: {"Token": "secret-token"}}})),
+    );
+    let message = refusal_message(
+        OpenApi::default().pre_request(&request, Some(&input("{}"))),
+        "security-header-unusable",
+    );
+    assert_eq!(
+        message,
+        r#"Every security alternative is unusable under OA31-098, so no call can elect one. "Login" and "Token": two of its credentials go in the header "authorization"; "CookieKey": the API key "CookieKey" goes in the header "Cookie", which an API key cannot use (OA31-104, OA31-108, OA31-114)."#
+    );
+    assert!(!message.contains("secret-token"));
+}

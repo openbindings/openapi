@@ -41,21 +41,21 @@ pub(crate) const MEDIA_UNUSABLE: &str = "request-media-unusable";
 pub(crate) const BODY_DIALECT: &str = "request-body-dialect-unusable";
 const MEDIA_EXCLUDED_MESSAGE: &str = "The request body is required and declares only multipart media other than multipart/form-data, which the kind excludes.";
 /// The reasons a kind rule leaves a target out, by reason, reported `excluded` with the rule
-/// (the source-puller interface): the exclusions of the kinds' table (OA31-132) a target can
-/// meet, each under the rule that applies it, and a security list OA31-098 leaves no usable
-/// alternative in; the 3.0 kind incorporates each rule. With what the report says.
-const EXCLUSIONS: [(&str, &str, &str); 5] = [
+/// (the source-puller interface keeps `implementation-unsupported` for what the kind admits
+/// and this implementation did not represent): the exclusions of the kinds' table
+/// (OA31-132) a target can meet, each under the rule that applies it, and every other
+/// reason a kind rule decides, a "cannot be sent" pin or an unusable declaration. The 3.0
+/// kind incorporates each rule but OA30-009, its own. A reason several rules decide names
+/// the one that applies to the target ([`analysis::unusable_parameter`]); the rule here is
+/// the first of them. With what the report says.
+const EXCLUSIONS: [(&str, &str, &str); 19] = [
     (MEDIA_EXCLUDED, "OA31-073", MEDIA_EXCLUDED_MESSAGE),
     (
         "security-scheme-excluded",
         "OA31-098",
         "Every security alternative names an http scheme other than basic or bearer, which the kind excludes.",
     ),
-    (
-        "security-header-unusable",
-        "OA31-098",
-        "Every security alternative is unusable under OA31-098, so no call can elect one.",
-    ),
+    ("security-header-unusable", "OA31-098", SECURITY_UNUSABLE),
     (
         "server-scheme-excluded",
         "OA31-093",
@@ -66,8 +66,82 @@ const EXCLUSIONS: [(&str, &str, &str); 5] = [
         "OA31-059",
         "A required parameter's style and explode form a combination OAS marks n/a, which the kind excludes.",
     ),
+    (
+        crate::analysis::PARAMETER_REPEATED,
+        "OA31-029",
+        "A parameters list holds one parameter twice, by name and in, which makes the list unusable and the target with it (OA31-029).",
+    ),
+    (
+        crate::analysis::TRACE_UNSENDABLE,
+        "OA31-109",
+        "The TRACE request requires content, a credential, a cookie or a header parameter, so it cannot be sent (OA31-109).",
+    ),
+    (
+        "path-key-unusable",
+        "OA31-091",
+        "The Paths key holds text the URL parser would change or reject, so no target URL built from it can be sent (OA31-091, OA31-093).",
+    ),
+    (
+        "path-dot-segment-unusable",
+        "OA31-027",
+        "The Paths key holds a dot segment or a backslash, which the URL parser would change, so its targets are unusable (OA31-027).",
+    ),
+    (
+        "path-template-ambiguous",
+        "OA31-027",
+        "Another Paths key equals this one once template names are disregarded, so both are unusable (OA31-027).",
+    ),
+    (
+        "ambiguous-path-item-merge",
+        "OA31-028",
+        "A field that changes a request is present in two Path Items of its reference chain, so the Path Item is unusable (OA31-028).",
+    ),
+    (
+        "parameter-name-unusable",
+        "OA31-067",
+        "A required deepObject parameter's name holds a bracket, its delimiter's written form, so it cannot be sent (OA31-067).",
+    ),
+    (
+        "header-parameter-unusable",
+        "OA31-104",
+        "A header parameter names a field the kind owns, or a required one names a field a header parameter cannot be sent as, or is not a token, so the target is unusable (OA31-071, OA31-104, OA31-108).",
+    ),
+    (
+        "cookie-parameter-unusable",
+        "OA31-072",
+        "A required cookie parameter's name is not a token, so it cannot be sent (OA31-072).",
+    ),
+    (
+        "content-parameter-unusable",
+        "OA31-063",
+        "A required content parameter's media type is a form, or text in a charset other than UTF-8 or US-ASCII, which cannot be sent (OA31-063, OA31-074).",
+    ),
+    (
+        "response-media-key-unusable",
+        "OA31-105",
+        "A response media key is not a media range, or carries q, so the target is unusable (OA31-105).",
+    ),
+    (
+        "operation-responses-absent",
+        "OA30-009",
+        "The operation lacks its required responses field, so its target is unusable (OA30-009).",
+    ),
+    (
+        MEDIA_UNUSABLE,
+        "OA31-035",
+        "A key of the required request body is not a media type, carries boundary, holds CR or LF, or equals another, which makes the body unusable (OA31-035).",
+    ),
+    (
+        BODY_DIALECT,
+        "OA31-079",
+        "A member of the required request body's form has a property schema of a dialect other than OAS's own or JSON Schema 2020-12, which makes the body unusable (OA31-079).",
+    ),
 ];
-/// The rule and message of the kinds' exclusion `reason` names, if it names one.
+/// What a report and a refusal say of a target whose every security alternative a kind
+/// rule makes unusable, before naming each.
+pub(crate) const SECURITY_UNUSABLE: &str =
+    "Every security alternative is unusable under OA31-098, so no call can elect one.";
+/// The rule and message of a reason a kind rule decides ([`EXCLUSIONS`]), if it is one.
 fn exclusion(reason: &str) -> Option<(&'static str, &'static str)> {
     EXCLUSIONS
         .iter()
@@ -1103,6 +1177,12 @@ impl<'a> Pull<'a> {
             message.push(' ');
             message.push_str(&said);
         }
+        if let Some((_, said)) =
+            analysis::unusable_parameter(&unit.operation, reason, self.control)?
+        {
+            message.push(' ');
+            message.push_str(&said);
+        }
         let needs =
             crate::needs::of_target(document, &unit.operation, self.prepared.kind, self.control)?;
         if let Some(sentence) = needs.sentence() {
@@ -1132,7 +1212,14 @@ impl<'a> Pull<'a> {
         unit: &analysis::Unit,
         holder: Option<&str>,
     ) -> Result<(), Error> {
-        let excluded = exclusion(reason);
+        // A reason several rules decide names the one that applies to this target.
+        let excluded = match exclusion(reason) {
+            Some((rule, _)) => Some(
+                analysis::unusable_parameter(&unit.operation, reason, self.control)?
+                    .map_or(rule, |(rule, _)| rule),
+            ),
+            None => None,
+        };
         let mut details = BTreeMap::from([("target", text(&unit.source_ref)?)]);
         if let Some(holder) = holder {
             details.insert("binding", text(&format!("bindings/{holder}"))?);
@@ -1150,7 +1237,7 @@ impl<'a> Pull<'a> {
             ("message", text(message)?),
             ("details", object(details)?),
         ]);
-        if let Some((rule, _)) = excluded {
+        if let Some(rule) = excluded {
             entry.insert("rule", text(rule)?);
         }
         if let Some(key) = key {
@@ -1316,10 +1403,9 @@ impl<'a> Pull<'a> {
 const WEBHOOK_RULE: &str = "OA31-025";
 
 /// What a report says of a target this implementation has no profile or projection for, by
-/// its reason: a kind's exclusion names its rule ([`exclusion`]); a reason a kind rule gives,
-/// a "cannot be sent" pin or an unusable declaration, names that rule; a reason that may come
-/// from a kind rule or from this implementation says so; and any other reason is this
-/// implementation's alone.
+/// its reason: a reason a kind rule decides names that rule ([`exclusion`]); a reason that
+/// may come from a kind rule or from this implementation says so; and any other reason is
+/// this implementation's alone.
 fn profile_message(reason: &str) -> &'static str {
     if let Some((_, message)) = exclusion(reason) {
         return message;
@@ -1330,61 +1416,9 @@ fn profile_message(reason: &str) -> &'static str {
         .map_or(PROFILE_UNSUPPORTED, |(_, message)| message)
 }
 
-/// The reasons a kind rule gives for leaving a target out, short of an exclusion, with what
-/// the report says of each; and the reasons a kind rule or this implementation may give.
-const KIND_RULES: [(&str, &str); 17] = [
-    (
-        crate::analysis::PARAMETER_REPEATED,
-        "A parameters list holds one parameter twice, by name and in, which makes the list unusable and the target with it (OA31-029).",
-    ),
-    (
-        crate::analysis::TRACE_UNSENDABLE,
-        "The TRACE request requires content, a credential, a cookie or a header parameter, so it cannot be sent (OA31-109).",
-    ),
-    (
-        "path-key-unusable",
-        "The Paths key holds text the URL parser would change or reject, so no target URL built from it can be sent (OA31-091, OA31-093).",
-    ),
-    (
-        "path-dot-segment-unusable",
-        "The Paths key holds a dot segment or a backslash, which the URL parser would change, so its targets are unusable (OA31-027).",
-    ),
-    (
-        "path-template-ambiguous",
-        "Another Paths key equals this one once template names are disregarded, so both are unusable (OA31-027).",
-    ),
-    (
-        "ambiguous-path-item-merge",
-        "A field that changes a request is present in two Path Items of its reference chain, so the Path Item is unusable (OA31-028).",
-    ),
-    (
-        "parameter-name-unusable",
-        "A required deepObject parameter's name holds a bracket, its delimiter's written form, so it cannot be sent (OA31-067).",
-    ),
-    (
-        "header-parameter-unusable",
-        "A header parameter names a field the kind owns, or a required one names a field a header parameter cannot be sent as, or is not a token, so the target is unusable (OA31-071, OA31-104, OA31-108).",
-    ),
-    (
-        "cookie-parameter-unusable",
-        "A required cookie parameter's name is not a token, so it cannot be sent (OA31-072).",
-    ),
-    (
-        "content-parameter-unusable",
-        "A required content parameter's media type is a form, or text in a charset other than UTF-8 or US-ASCII, which cannot be sent (OA31-063, OA31-074).",
-    ),
-    (
-        "response-media-key-unusable",
-        "A response media key is not a media range, or carries q, so the target is unusable (OA31-105).",
-    ),
-    (
-        "operation-responses-absent",
-        "The operation lacks its required responses field, so its target is unusable (OA30-009).",
-    ),
-    (
-        MEDIA_UNUSABLE,
-        "A key of the required request body is not a media type, carries boundary, holds CR or LF, or equals another, which makes the body unusable (OA31-035).",
-    ),
+/// The reasons a kind rule or this implementation may give for leaving a target out, with
+/// what the report says of each.
+const KIND_RULES: [(&str, &str); 3] = [
     (
         "operation-description-unavailable",
         "The operation cannot be described here: a declaration it depends on is malformed, or holds a reference that does not resolve here, which may make it unusable (OA31-023), or is one this implementation does not read.",
@@ -1392,10 +1426,6 @@ const KIND_RULES: [(&str, &str); 17] = [
     (
         "server-profile-unimplemented",
         "No effective server can be used: each is one this implementation cannot send to, or one a kind rule makes unusable.",
-    ),
-    (
-        BODY_DIALECT,
-        "A member of the required request body's form has a property schema of a dialect other than OAS's own or JSON Schema 2020-12, which makes the body unusable (OA31-079).",
     ),
     (
         crate::projection::FORM_UNIMPLEMENTED,
