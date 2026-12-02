@@ -308,9 +308,11 @@ impl<'a> MediaType<'a> {
             charsets,
         })
     }
-    /// `application/json`, or any type with the `+json` structured syntax suffix.
+    /// `application/json`, `text/json`, or any type with the `+json` structured syntax
+    /// suffix (OA31-121). `text/json` is JSON though its top-level type is `text`.
     fn is_json(&self) -> bool {
-        (self.kind.eq_ignore_ascii_case(b"application")
+        ((self.kind.eq_ignore_ascii_case(b"application")
+            || self.kind.eq_ignore_ascii_case(b"text"))
             && self.subtype.eq_ignore_ascii_case(b"json"))
             || (self.subtype.len() >= 5
                 && self.subtype[self.subtype.len() - 5..].eq_ignore_ascii_case(b"+json"))

@@ -197,6 +197,9 @@ async fn json_media_become_the_exact_json_value() {
         "application/problem+json",
         "application/vnd.acme.parcel+json; version=2",
         "text/vnd.acme+JSON",
+        // `text/json` is JSON media though its top-level type is `text` (OA31-121).
+        "text/json",
+        "Text/JSON; charset=utf-8",
     ]
     .into_iter()
     .map(|media| (Reply::typed(200, media, body), Some(body)))
@@ -226,7 +229,6 @@ async fn text_media_become_a_string() {
         "TEXT/PLAIN",
         "text/html; charset=utf-8",
         "text/csv;charset=\"UTF-8\"",
-        "text/json",
         // Any other type with a charset parameter is text too.
         "application/xml; charset=utf-8",
         "application/octet-stream; charset=Utf-8",

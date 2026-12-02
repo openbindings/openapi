@@ -3,7 +3,7 @@
 //!
 //! | Media type | Body value | Content |
 //! | --- | --- | --- |
-//! | JSON: `application/json`, or a `+json` subtype | Any JSON value | Its JSON text, numbers exact |
+//! | JSON: `application/json`, `text/json`, or a `+json` subtype | Any JSON value | Its JSON text, numbers exact |
 //! | `application/x-www-form-urlencoded` | An object | Form fields |
 //! | `multipart/form-data` | An object | Form parts, framed by the client |
 //! | Text: `text/*`, or any type with a `charset` parameter | A string | Its UTF-8 octets |
@@ -21,9 +21,9 @@ use openbindings::{JsonKind, JsonRef};
 
 /// The content of a request.
 pub(crate) enum Content {
-    /// JSON text, sent with its numbers exact.
+    /// JSON text, which the client sends with its numbers exact.
     Json,
-    /// The octets sent.
+    /// The octets sent, a `text/json` body's JSON text among them.
     Octets(Vec<u8>),
     /// `multipart/form-data` fields, which the client frames.
     Multipart(Vec<crate::form::Field>),
@@ -109,7 +109,8 @@ fn row(media: &Media) -> Row {
 /// cannot be sent here. `form` is the chosen Media Type Object's `schema` and `encoding`,
 /// which a form body reads within the client's request `limits`. JSON content is the
 /// body's own text, which the caller sends with its numbers exact, and which is held to
-/// `limits.body_bytes` as every other content is.
+/// `limits.body_bytes` as every other content is. Under `text/json`, which the client does
+/// not send as JSON, that text goes as its UTF-8 octets.
 pub(crate) fn content(
     sent: &str,
     body: JsonRef<'_>,
@@ -121,8 +122,9 @@ pub(crate) fn content(
     let limit = limits.body_bytes;
     let whole = |reason: String| Unsendable::body(reason);
     match row(&media) {
-        Row::Json if body.text().len() <= limit => Ok(Content::Json),
-        Row::Json => Err(whole(past("limits.body_bytes", limit))),
+        Row::Json if body.text().len() > limit => Err(whole(past("limits.body_bytes", limit))),
+        Row::Json if media.client_json() => Ok(Content::Json),
+        Row::Json => Ok(Content::Octets(body.text().as_bytes().to_vec())),
         Row::Text => text(&media, body, limit)
             .map(Content::Octets)
             .map_err(whole),

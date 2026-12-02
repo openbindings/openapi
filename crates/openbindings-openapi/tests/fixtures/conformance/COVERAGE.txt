@@ -22,9 +22,11 @@ Q170 profile document-retrieval-unimplemented
 Q186 profile adaptation-unimplemented
 Q189 profile document-retrieval-unimplemented
 Q221 profile target-absent
+Q233 profile call -- a non-ASCII string under text/plain with no charset is still refused, as before spec#195 (OA31-074)
 Q248 profile literal-unicode-path-unimplemented
 Q254 profile document-retrieval-unimplemented
 Q275 profile adaptation-unimplemented
+Q305 profile call -- a non-ASCII string under text/plain with no charset is still refused, as before spec#195 (OA31-074)
 S027 profile adaptation-unimplemented
 S028 profile adaptation-unimplemented
 S029 profile adaptation-unimplemented
