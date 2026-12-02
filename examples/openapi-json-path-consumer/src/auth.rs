@@ -366,10 +366,17 @@ pub async fn suite(v30: bool) {
     // A scheme this implementation does not implement, or a sole mutualTLS alternative, for
     // which it holds no client certificate, is this implementation's limit; two credentials
     // in one header leave no alternative OA31-098 allows, so a kind rule excludes the target.
+    // OpenAPI 3.0 defines no mutualTLS scheme, so there one is malformed and a kind rule
+    // excludes the target its sole alternative names (OA30-024).
     let roles_in_30 = v30.then_some(("roles", "implementation-unsupported"));
+    let mtls = if v30 {
+        "excluded"
+    } else {
+        "implementation-unsupported"
+    };
     for (n, status) in [
         ("unknown", "implementation-unsupported"),
-        ("mtls", "implementation-unsupported"),
+        ("mtls", mtls),
         ("collision", "excluded"),
         ("key-collision", "excluded"),
     ]

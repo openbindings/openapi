@@ -194,7 +194,7 @@ async fn a_changed_schema_is_proposed_and_what_cannot_be_judged_is_unassessed() 
     );
     assert_eq!(
         entries[3]["message"],
-        "The binding or its operation differs from what the source now describes. This implementation does not carry every source constraint of the operation's input member body, so it leaves it unjudged."
+        "The operation's input adds the member \"body\". This implementation does not carry every source constraint of the operation's input member body, so it leaves it unjudged."
     );
     // Nothing is added for a target an existing binding accounts for.
     assert!(sdk::added(&pulled.result).is_empty());

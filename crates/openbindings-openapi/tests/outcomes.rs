@@ -795,3 +795,124 @@ async fn no_other_ending_gives_diagnostics() {
         }
     }
 }
+
+/// A host that keeps the reason each diagnostic gives, its replies coming from `host`.
+struct Reasoned<H> {
+    replies: H,
+    reasons: Rc<RefCell<Vec<Option<String>>>>,
+}
+impl<H: Transport> Transport for Reasoned<H> {
+    type Execution<'a>
+        = H::Execution<'a>
+    where
+        Self: 'a;
+    fn execute(&self, request: PreparedRequest, cancellation: Cancellation) -> Self::Execution<'_> {
+        self.replies.execute(request, cancellation)
+    }
+    fn diagnose(&self, response: &ResponseDiagnostics<'_>) {
+        self.reasons
+            .borrow_mut()
+            .push(response.reason().map(str::to_owned));
+    }
+}
+
+#[tokio::test]
+async fn diagnostics_say_why_a_response_could_not_become_a_value() {
+    // The outcome stays the bare code; the host's diagnostics carry the specific cause, with
+    // the response's own media type and codings, never its content.
+    let json = |body: &'static str, headers: Vec<(&'static str, String)>| Reply {
+        status: 200,
+        headers,
+        body,
+    };
+    let cases: Vec<(&str, Reply, &str)> = vec![
+        (
+            "gzip",
+            json(
+                "\u{1f}\u{8b}",
+                vec![
+                    ("content-type", "application/json".to_owned()),
+                    ("content-encoding", "gzip".to_owned()),
+                ],
+            ),
+            r#"the content is in the coding "gzip" its Content-Encoding names, which the host did not remove, so it cannot be read (OA31-120)"#,
+        ),
+        (
+            "broken JSON",
+            json(
+                r#"{"secret": "#,
+                vec![("content-type", "application/json".to_owned())],
+            ),
+            r#"the content under its Content-Type "application/json" is not well-formed JSON"#,
+        ),
+        (
+            "Latin-1 text",
+            json(
+                "caf\u{e9}",
+                vec![("content-type", "text/plain; charset=iso-8859-1".to_owned())],
+            ),
+            "its charset is neither utf-8 nor us-ascii (OA31-074)",
+        ),
+        (
+            "two media types",
+            json(
+                "{}",
+                vec![
+                    ("content-type", "application/json".to_owned()),
+                    ("content-type", "text/plain".to_owned()),
+                ],
+            ),
+            "more than one Content-Type field",
+        ),
+    ];
+    for (kind, version) in KINDS {
+        for (case, reply, expected) in &cases {
+            let reasons = Rc::default();
+            let provider = OpenApi::default().with_transport(Reasoned {
+                replies: host(vec![reply.clone()], Seen::default()),
+                reasons: Rc::clone(&reasons),
+            });
+            let data = json!({"document": document(version)}).to_string();
+            let request = sdk::request(
+                kind,
+                &data,
+                &json!({"path": "/open", "method": "get"}),
+                None,
+            );
+            let result = sdk::values(&provider, request, &["{}"]).await;
+            let error = result.unwrap_err();
+            assert_eq!(error.code(), CODE_RESPONSE, "{case}");
+            assert!(error.data().is_none(), "{case}");
+            let reasons = reasons.borrow();
+            let reason = reasons[0].as_deref().unwrap_or_else(|| panic!("{case}"));
+            assert!(reason.contains(expected), "{case}: {reason}");
+            assert!(!reason.contains("secret"), "{case}: {reason}");
+        }
+        // An unmapped status says so.
+        let reasons = Rc::default();
+        let provider = OpenApi::default().with_transport(Reasoned {
+            replies: host(vec![reply(503, "")], Seen::default()),
+            reasons: Rc::clone(&reasons),
+        });
+        let data = json!({"document": document(version)}).to_string();
+        let request = sdk::request(
+            kind,
+            &data,
+            &json!({"path": "/open", "method": "get"}),
+            None,
+        );
+        assert_eq!(
+            sdk::values(&provider, request, &["{}"])
+                .await
+                .unwrap_err()
+                .code(),
+            CODE_STATUS
+        );
+        assert_eq!(
+            reasons.borrow()[0].as_deref(),
+            Some(
+                "the final status 503 is not a 2xx, and the binding's failure lists no key for it (OA31-117)"
+            )
+        );
+    }
+}

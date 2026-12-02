@@ -171,7 +171,7 @@ async fn the_source_data_schema_agrees_with_what_the_kinds_admit() {
             sdk::rejected(&provider, kind, &undefined).await,
             (
                 "openbindings.openapi.undefined-member".to_owned(),
-                "The source data is not valid under this kind.".to_owned()
+                "The source data holds a member other than document, location and members beginning x-, so it is not valid under the kind (OA31-010).".to_owned()
             )
         );
         let extended = json!({"document": text, "x-origin": {"tool": "fixture"}}).to_string();
@@ -317,9 +317,10 @@ async fn a_checked_source_is_the_proposed_entry_unchanged() {
 #[tokio::test]
 async fn documents_outside_a_kind_are_invalid_data_and_unimplemented_forms_unsupported() {
     let provider = OpenApi::default();
-    const INVALID: &str = "The source data is not valid under this kind.";
-    const UNSUPPORTED: &str =
-        "The source is within the kind, but this implementation does not support it.";
+    // Each rejection says what is wrong and what to do: another minor version takes the
+    // other kind, and a form this implementation does not read is named as one the kind
+    // admits.
+    const INVALID: &str = "The entry document is not an OpenAPI description of this kind's minor version: its openapi member names another version, or it has none. A 3.0 description takes local.openapi-3.0.r3, and a 3.1 description local.openapi-3.1.r3.";
     for (kind, version) in KINDS {
         let other = if version.starts_with("3.1") {
             "3.0.4"
@@ -349,7 +350,10 @@ async fn documents_outside_a_kind_are_invalid_data_and_unimplemented_forms_unsup
         ] {
             let (code, message) = sdk::rejected(&provider, kind, &data).await;
             assert!(code.ends_with("-unimplemented"), "{code}");
-            assert_eq!(message, UNSUPPORTED);
+            assert!(
+                message.contains("which the kind admits and this implementation"),
+                "{message}"
+            );
         }
     }
 }

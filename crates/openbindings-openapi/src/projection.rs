@@ -174,7 +174,13 @@ pub(crate) const HEADERS_LOSS: &str = "response-headers-not-projected";
 pub(crate) const MEDIA_LOSS: &str = "response-schema-not-projected";
 pub(crate) const CALLBACKS_LOSS: &str = "callbacks-not-represented";
 pub(crate) const PARAMETER_LOSS: &str = "parameter-not-sendable";
+/// A required parameter whose schema admits one value that a call could not send: the
+/// input keeps it as a member, and a call giving it that value is refused.
+pub(crate) const CONSTANT_LOSS: &str = "parameter-constant-unsendable";
 pub(crate) const BODY_LOSS: &str = "request-body-not-sendable";
+/// A form member whose property schema has no `type`, so its value is a Base64 string whose
+/// octets are sent (OA31-078), disclosed once for each such member.
+pub(crate) const OCTETS_LOSS: &str = "form-member-octets";
 /// A target offered only because a caller's base URL can reach it: every effective server
 /// names a scheme the kinds exclude, and without a base URL a call refuses.
 pub(crate) const SERVER_LOSS: &str = "server-base-url-required";
@@ -201,8 +207,41 @@ pub(crate) fn loss_message(code: &str) -> &'static str {
         SERVER_LOSS => {
             "Every effective server's scheme is neither http nor https, which the kind excludes (OA31-093): only a base URL of the caller's own in context (server.baseUrl) reaches this target, and a call without one is refused."
         }
+        CONSTANT_LOSS => {
+            "A required parameter's schema admits one value, which a call could not send, so the operation's input keeps the parameter as a member rather than a constant of the binding."
+        }
         _ => {
             "An optional parameter cannot be sent under the kind, so the operation's input leaves it out."
+        }
+    }
+}
+
+/// A parameter a projection leaves out of the operation's input, or keeps as a member in
+/// place of the constant its schema admits: its location, its declared name, and why.
+#[derive(Clone, Debug)]
+pub(crate) struct Dropped {
+    pub location: &'static str,
+    pub name: String,
+    /// The rule that makes it unsendable, when one does.
+    pub rule: Option<&'static str>,
+    /// Why: for a parameter left out, a clause such as "its name is not a token
+    /// (OA31-071)"; for a constant, the sentence a call refusing it says.
+    pub why: String,
+}
+impl Dropped {
+    /// What a report says of it: the parameter, then why.
+    pub fn sentence(&self, constant: bool) -> String {
+        let quoted = crate::stop::quoted(&self.name);
+        if constant {
+            format!(
+                "The required {} parameter {quoted} admits one value, which the binding does not carry as a constant because a call giving it is refused. {} The operation's input keeps it as a member.",
+                self.location, self.why
+            )
+        } else {
+            format!(
+                "The optional {} parameter {quoted} cannot be sent: {}. The operation's input leaves it out.",
+                self.location, self.why
+            )
         }
     }
 }
@@ -247,8 +286,16 @@ pub(crate) struct Projection {
     /// The input members whose schema, or a schema it reaches, leaves part of a source
     /// schema out.
     pub lossy_members: BTreeSet<String>,
-    /// Each loss disclosed, once, by reason code.
+    /// Each loss disclosed, once, by reason code. [`PARAMETER_LOSS`] and [`CONSTANT_LOSS`]
+    /// are disclosed once for each parameter in `dropped` and `unsent_constants` instead.
     pub losses: Vec<&'static str>,
+    /// The optional parameters the input leaves out, since a value for one cannot be sent.
+    pub dropped: Vec<Dropped>,
+    /// The required parameters whose one admitted value a call could not send.
+    pub unsent_constants: Vec<Dropped>,
+    /// The body's form members sent as the octets of a Base64 string because their
+    /// property schema has no `type`.
+    pub octets: Vec<String>,
     /// Whether every documented success response the output is read from declares content,
     /// so that an output member map's body member is always present.
     pub content: bool,
@@ -433,14 +480,18 @@ impl<'a> Projector<'a> {
             #[cfg(test)]
             steps: 0,
         };
-        // The entry document's components claim their own names first, in document order,
-        // so a key never depends on which operations reach which schema first.
+        // The entry document's components claim their own names first, so a key never
+        // depends on which operations reach which schema first: each name that already fits
+        // the key grammar is its own key, and then the others, made to fit, claim theirs in
+        // the order of their pointers, so neither depends on document order.
         let root = document.entry_resource().root();
         let components = root.get("components").and_then(|c| c.get("schemas"));
-        for (name, _) in components
+        let mut names: Vec<&str> = components
             .iter()
-            .flat_map(|c| c.members().into_iter().flatten())
-        {
+            .flat_map(|c| c.members().into_iter().flatten().map(|(name, _)| name))
+            .collect();
+        names.sort_by_key(|name| (base_name(name) != *name, escape(name)));
+        for name in names {
             let identity = (entry, format!("/components/schemas/{}", escape(name)));
             let key = projector.claim(&base_name(name), (identity.clone(), None));
             projector.bases.insert(identity, key);
@@ -1106,6 +1157,11 @@ impl<'a> Projector<'a> {
             return Ok(None);
         };
         for _ in 0..32 {
+            // A schema of a dialect this implementation does not read is written as `{}`,
+            // and its keywords are not read for a constant either.
+            if !handle.keywords_supported() {
+                return Ok(None);
+            }
             let value = handle.authored();
             if value.kind() != ValueKind::Object {
                 return Ok(None);
@@ -1134,6 +1190,23 @@ impl<'a> Projector<'a> {
             }
         }
         Ok(None)
+    }
+    /// What a call says when it refuses the constant `value` for the parameter `name` in
+    /// `location`, checked as a call checks a member map's constants: `None` when a call
+    /// would send it.
+    fn refused_constant(
+        &self,
+        location: &'static str,
+        name: &str,
+        value: &J,
+        profile: &Profile,
+    ) -> Option<String> {
+        let value = JsonValue::parse_with_limits(value.text(), unbounded()).ok()?;
+        let native = crate::request::Native::one(location, name, value.view());
+        match crate::request::constants(&native, profile, &self.limits, self.control) {
+            Err(crate::stop::Stop::Refused(refusal)) => Some(refusal.sentence()),
+            _ => None,
+        }
     }
     /// A constant of the schema at `schema`, written once: every slot carrying the same
     /// value shares its text, which is charged when it is first written.
@@ -1193,6 +1266,7 @@ impl<'a> Projector<'a> {
         let mut member_emits: Vec<(String, (bool, BTreeSet<String>))> = Vec::new();
         let mut body = None;
         let mut media = None;
+        let mut body_octets = Vec::new();
         if let (Some(declared), Some(requested)) = (&d.request_body, &profile.body) {
             // No media can be chosen for a body: a required one leaves the target nothing
             // this implementation can call, and an optional one is left out of the input and
@@ -1207,6 +1281,8 @@ impl<'a> Projector<'a> {
             if chosen.is_none() && declared.required {
                 return Ok(Err(if requested.unusable() {
                     crate::pull::MEDIA_UNUSABLE
+                } else if requested.charsets_unsendable() {
+                    crate::pull::CHARSET_UNSENDABLE
                 } else if requested.unreadable() {
                     "request-media-unimplemented"
                 } else if requested.forms_dialect() {
@@ -1228,13 +1304,29 @@ impl<'a> Projector<'a> {
                 let dialect = chosen.as_ref().is_some_and(|(_, index, row)| {
                     matches!(row, Row::Form | Row::Multipart) && requested.dialect(*index)
                 });
+                // A form a kind rule makes unusable names that rule.
+                let written = chosen.as_ref().and_then(|(written, ..)| written.as_deref());
                 return Ok(Err(if dialect {
                     crate::pull::BODY_DIALECT
                 } else {
-                    FORM_UNIMPLEMENTED
+                    match requested.form_defect(written) {
+                        Some(defect) if defect.body_unusable => {
+                            crate::pull::form_reason(defect.rule)
+                        }
+                        _ => FORM_UNIMPLEMENTED,
+                    }
                 }));
             }
             let (written, index, row) = chosen.unwrap_or((None, usize::MAX, Row::Other));
+            let octets = if projected.is_some() && matches!(row, Row::Form | Row::Multipart) {
+                requested.untyped_octets(written.as_deref())
+            } else {
+                Vec::new()
+            };
+            if !octets.is_empty() {
+                losses.insert(OCTETS_LOSS);
+            }
+            body_octets = octets;
             // The chosen key's schema, from the client's description of the keys it reads.
             let schema = requested
                 .described(index)
@@ -1257,7 +1349,14 @@ impl<'a> Projector<'a> {
                     (Row::Form | Row::Multipart, None, _) => {
                         Some(J::obj(vec![("type", J::str("object"))]))
                     }
-                    (Row::Text, _, _) => Some(J::string(false)),
+                    // Text is sent as a string, whatever its schema says: a schema constraining
+                    // more than that is left out, and disclosed.
+                    (Row::Text, schema, _) => {
+                        if let Some(schema) = schema {
+                            own.lossy |= !self.string_only(&schema.value)?;
+                        }
+                        Some(J::string(false))
+                    }
                     _ => Some(J::string(true)),
                 };
             let own = input_emit.fold(own);
@@ -1267,8 +1366,21 @@ impl<'a> Projector<'a> {
                 member_emits.push(("body".to_owned(), own));
             }
         }
-        let (members, slots) =
-            self.parameters(&d, profile, body.is_some(), &mut input_emit, &mut losses)?;
+        let mut dropped = Vec::new();
+        let mut unsent_constants = Vec::new();
+        let (members, slots) = self.parameters(
+            &d,
+            profile,
+            body.is_some(),
+            &mut input_emit,
+            (&mut dropped, &mut unsent_constants),
+        )?;
+        if !dropped.is_empty() {
+            losses.insert(PARAMETER_LOSS);
+        }
+        if !unsent_constants.is_empty() {
+            losses.insert(CONSTANT_LOSS);
+        }
         // The input schema: the members, then `body`.
         let mut properties = Vec::new();
         let mut required = Vec::new();
@@ -1321,6 +1433,11 @@ impl<'a> Projector<'a> {
             .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))?;
         let mut output_emit = Emit::default();
         let output = if method == "head" {
+            // A HEAD response carries no content, so there is no output; the headers its
+            // success responses declare are discarded as any other operation's are.
+            if successes(&d).iter().any(|r| declares_headers(r)) {
+                losses.insert(HEADERS_LOSS);
+            }
             None
         } else {
             self.output(&d, &mut output_emit, &mut losses)?
@@ -1369,10 +1486,71 @@ impl<'a> Projector<'a> {
             output_lossy,
             lossy_members,
             losses: losses.into_iter().collect(),
+            dropped,
+            unsent_constants,
+            octets: body_octets,
             needs,
             content,
             headers,
         }))
+    }
+
+    /// Whether a schema says no more of a value than that it is a string: through the
+    /// references it starts with, no keyword but `type` naming `string` alone and
+    /// annotations. A schema of a dialect this implementation does not read says more, as
+    /// far as it can tell.
+    fn string_only(&self, value: &Value) -> Result<bool, Error> {
+        const ANNOTATIONS: [&str; 13] = [
+            "title",
+            "description",
+            "$comment",
+            "deprecated",
+            "readOnly",
+            "writeOnly",
+            "example",
+            "examples",
+            "default",
+            "format",
+            "contentMediaType",
+            "contentEncoding",
+            "$schema",
+        ];
+        let Some(mut handle) = self.handle(value) else {
+            return Ok(value.kind() == ValueKind::Boolean && value.as_bool() == Some(true));
+        };
+        for _ in 0..32 {
+            if !handle.keywords_supported() {
+                return Ok(false);
+            }
+            let value = handle.authored();
+            match value.kind() {
+                ValueKind::Boolean => return Ok(value.as_bool() == Some(true)),
+                ValueKind::Object => {}
+                _ => return Ok(false),
+            }
+            let reference = value.get("$ref").is_some();
+            let thirty_reference = self.kind == Kind::OpenApi30 && reference;
+            for (name, member) in value.members().into_iter().flatten() {
+                let said = match name {
+                    "$ref" => false,
+                    _ if thirty_reference => false,
+                    "type" => member.as_str() != Some("string"),
+                    "nullable" if self.kind == Kind::OpenApi30 => member.as_bool() != Some(false),
+                    _ => !ANNOTATIONS.contains(&name) && !name.starts_with("x-"),
+                };
+                if said {
+                    return Ok(false);
+                }
+            }
+            if !reference {
+                return Ok(true);
+            }
+            match self.target(&handle)? {
+                Some(target) => handle = target,
+                None => return Ok(false),
+            }
+        }
+        Ok(false)
     }
 
     /// The input members of a target's effective parameters, and the member map's slots in
@@ -1385,7 +1563,7 @@ impl<'a> Projector<'a> {
         profile: &Profile,
         body: bool,
         emit: &mut Emit,
-        losses: &mut BTreeSet<&'static str>,
+        (dropped, unsent_constants): (&mut Vec<Dropped>, &mut Vec<Dropped>),
     ) -> Result<
         (
             Vec<(String, J, bool, (bool, BTreeSet<String>))>,
@@ -1416,14 +1594,38 @@ impl<'a> Projector<'a> {
             } else {
                 param.name().to_owned()
             };
-            if profile.unsendable.contains(&(location, compared)) {
-                losses.insert(PARAMETER_LOSS);
+            if let Some(unsent) = profile.unsendable.get(&(location, compared)) {
+                dropped.push(Dropped {
+                    location,
+                    name: param.name().to_owned(),
+                    rule: Some(unsent.rule),
+                    why: unsent.why.to_owned(),
+                });
                 continue;
             }
             let description = param.schema_description();
             let constant = match (&description, param.required()) {
                 (Some(description), true) => self.single_value(description)?,
                 _ => None,
+            };
+            // A constant is written only when a call could send it: tested as a call tests
+            // a member map's constants, a constant it would refuse stays the caller's member.
+            let constant = match constant {
+                Some(constant) => {
+                    match self.refused_constant(location, param.name(), &constant, profile) {
+                        Some(refused) => {
+                            unsent_constants.push(Dropped {
+                                location,
+                                name: param.name().to_owned(),
+                                rule: None,
+                                why: refused,
+                            });
+                            None
+                        }
+                        None => Some(constant),
+                    }
+                }
+                None => None,
             };
             let mut own = Emit::default();
             let schema = match constant {
@@ -1561,12 +1763,7 @@ impl<'a> Projector<'a> {
         let mut schemas: Vec<J> = Vec::new();
         let mut distinct = BTreeSet::new();
         for response in chosen {
-            if response
-                .declaration
-                .target
-                .get("headers")
-                .is_some_and(|h| h.members().is_none_or(|mut m| m.next().is_some()))
-            {
+            if declares_headers(response) {
                 losses.insert(HEADERS_LOSS);
             }
             // A 204 or 205 carries no content that is read.
@@ -1610,19 +1807,25 @@ impl<'a> Projector<'a> {
                 None => J::any(),
             });
         }
+        // The content reaches the caller as a string, so a schema saying more than that is
+        // not carried.
         if let Some(schema) = &media.schema
-            && schema
-                .value
-                .get("type")
-                .and_then(|t| t.as_str().map(str::to_owned))
-                .as_deref()
-                != Some("string")
+            && !self.string_only(&schema.value)?
         {
             losses.insert(MEDIA_LOSS);
         }
         let text = parsed.kind() == "text" || parsed.parameter("charset").is_some();
         Ok(J::string(!text))
     }
+}
+
+/// Whether a response declares headers, which the operation's output does not carry.
+fn declares_headers(response: &ResponseDescription) -> bool {
+    response
+        .declaration
+        .target
+        .get("headers")
+        .is_some_and(|h| h.members().is_none_or(|mut m| m.next().is_some()))
 }
 
 /// The documented success responses the output is read from: by exact code, then `2XX`,

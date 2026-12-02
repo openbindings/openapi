@@ -50,6 +50,9 @@ pub(crate) struct Unit {
     /// Generated operation and binding key. `None` only for a suffixed key that
     /// still collides; see [`crate::naming::operation_keys`].
     pub key: Option<String>,
+    /// Why the key is not the Operation Object's `operationId` as written, when it has one,
+    /// as a pull's report says it.
+    pub key_note: Option<String>,
     /// Operation Object documentation, read only for a supported profile.
     pub metadata: Metadata,
 }
@@ -156,6 +159,239 @@ pub(crate) const TRACE_UNSENDABLE: &str = "trace-unsendable";
 /// The reason a target is unusable when the Path Item's or the Operation's `parameters`
 /// hold one parameter twice, which makes that list unusable (OA31-029).
 pub(crate) const PARAMETER_REPEATED: &str = "parameter-list-unusable";
+/// The reason a target is unusable when a template expression of its path corresponds to
+/// no path parameter, or a path parameter to no template expression (OA31-031).
+pub(crate) const TEMPLATE_UNMATCHED: &str = "path-template-unmatched";
+/// The reason a target is unusable when an effective parameter's declaration is malformed,
+/// lacks a field, or holds a reference that does not resolve in the supplied documents
+/// (OA31-023).
+pub(crate) const DECLARATION_UNUSABLE: &str = "parameter-declaration-unusable";
+
+/// Why an optional parameter declared on a target cannot be sent, so a value for it refuses
+/// and a pull leaves it out of the operation's input: the rule, and what a report says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Unsent {
+    pub rule: &'static str,
+    /// Why, as a clause naming the rule, such as "its name is not a token (OA31-071)".
+    pub why: &'static str,
+}
+const UNSENT_HEADER_FIELD: Unsent = Unsent {
+    rule: "OA31-108",
+    why: "it names a field a header parameter cannot be sent as (OA31-108)",
+};
+const UNSENT_HEADER_TOKEN: Unsent = Unsent {
+    rule: "OA31-071",
+    why: "its name is not a token, which a field name must be (OA31-071)",
+};
+const UNSENT_COOKIE_TOKEN: Unsent = Unsent {
+    rule: "OA31-072",
+    why: "its name is not a token, which a cookie pair's name must be (OA31-072)",
+};
+const UNSENT_TRACE: Unsent = Unsent {
+    rule: "OA31-109",
+    why: "a TRACE request carries no header parameter or cookie (OA31-109)",
+};
+const UNSENT_FORM_CONTENT: Unsent = Unsent {
+    rule: "OA31-063",
+    why: "its content media type is a form, whose representation holds its own encoding (OA31-063)",
+};
+const UNSENT_CHARSET: Unsent = Unsent {
+    rule: "OA31-074",
+    why: "its content media type is text in a charset other than UTF-8 or US-ASCII (OA31-074)",
+};
+const UNSENT_COMBINATION: Unsent = Unsent {
+    rule: "OA31-059",
+    why: "its style and explode form a combination OAS marks n/a, which serializes no value (OA31-059)",
+};
+const UNSENT_BRACKET: Unsent = Unsent {
+    rule: "OA31-067",
+    why: "it is a deepObject parameter whose name holds a bracket, its delimiter's written form (OA31-067)",
+};
+
+/// The template expressions of a Paths key, in order: the text between each `{` and the
+/// next `}`.
+pub(crate) fn template_names(path: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut rest = path;
+    while let Some(open) = rest.find('{') {
+        let Some(close) = rest[open..].find('}') else {
+            break;
+        };
+        names.push(&rest[open + 1..open + close]);
+        rest = &rest[open + close + 1..];
+    }
+    names
+}
+
+/// What makes one effective parameter's declaration unusable, a target with it unusable: a
+/// reference that does not resolve in the supplied documents, a missing or malformed field
+/// (OA31-023), or a path parameter in no template expression of the path (OA31-031).
+pub(crate) struct DeclarationDefect {
+    pub rule: &'static str,
+    /// What a report says, naming the declaration by its JSON Pointer and the field.
+    pub sentence: String,
+}
+
+/// The first effective parameter declaration of a target that a kind rule makes unusable, in
+/// the order analysis reads them (the Path Item's list, then the Operation's), when the
+/// client cannot describe the target: a reference into a supplied document with no target
+/// or of another kind, a reference cycle, a declaration that is not an object, a `name` or
+/// `in` that is not a string, an `in` naming no location, a path parameter whose `required`
+/// is not `true` (OA31-023), or a path parameter no template expression of the path names
+/// (OA31-031). A reference into a document that was not supplied is no defect of the
+/// declaration but a resource this implementation was not given, and a Path Item parameter
+/// the Operation overrides is not effective. `None` when no such defect is found.
+pub(crate) fn declaration_defect(
+    document: &Document,
+    operation: &Operation,
+    control: &dyn WorkControl,
+) -> Result<Option<DeclarationDefect>, Error> {
+    use crate::stop::quoted;
+    let lists = operation.inspect();
+    let templates = template_names(operation.path());
+    let field =
+        |value: &Value, name: &str| value.get(name).and_then(|v| v.as_str().map(str::to_owned));
+    // The identities the Operation's list declares, which replace the Path Item's.
+    let mut overridden = BTreeSet::new();
+    for entry in lists
+        .parameters
+        .iter()
+        .flat_map(|l| l.elements().into_iter().flatten())
+    {
+        check(control)?;
+        if let Ok(parameter) = resolved(document, &entry, ReferenceKind::Parameter)
+            && let (Some(location), Some(name)) =
+                (field(&parameter, "in"), field(&parameter, "name"))
+        {
+            let name = if location == "header" {
+                name.to_ascii_lowercase()
+            } else {
+                name
+            };
+            overridden.insert((location, name));
+        }
+    }
+    let defect = |rule, sentence| Ok(Some(DeclarationDefect { rule, sentence }));
+    for (list, of_operation) in [(lists.path_parameters, false), (lists.parameters, true)] {
+        for entry in list.iter().flat_map(|l| l.elements().into_iter().flatten()) {
+            check(control)?;
+            let at = quoted(&entry.location().pointer);
+            let parameter = match resolved(document, &entry, ReferenceKind::Parameter) {
+                Ok(parameter) => parameter,
+                Err(diagnostic) => match diagnostic.code() {
+                    Code::MissingReference
+                    | Code::InvalidReference
+                    | Code::InvalidPointer
+                    | Code::WrongReferenceKind
+                    | Code::ReferenceCycle => {
+                        return defect(
+                            "OA31-023",
+                            format!(
+                                "The parameter at {at} holds a reference that does not resolve to a Parameter Object in the supplied documents, so the declaration is unusable and the target with it (OA31-023)."
+                            ),
+                        );
+                    }
+                    _ => continue,
+                },
+            };
+            let at = quoted(&parameter.location().pointer);
+            if parameter.kind() != ValueKind::Object {
+                return defect(
+                    "OA31-023",
+                    format!(
+                        "The parameter at {at} is not an object, so the declaration is unusable and the target with it (OA31-023)."
+                    ),
+                );
+            }
+            let (Some(location), Some(name)) = (field(&parameter, "in"), field(&parameter, "name"))
+            else {
+                return defect(
+                    "OA31-023",
+                    format!(
+                        "The parameter at {at} lacks a string name or in, so the declaration is unusable and the target with it (OA31-023)."
+                    ),
+                );
+            };
+            if !matches!(location.as_str(), "path" | "query" | "header" | "cookie") {
+                return defect(
+                    "OA31-023",
+                    format!(
+                        "The parameter at {at} has in {}, which names no parameter location, so the declaration is unusable and the target with it (OA31-023).",
+                        quoted(&location)
+                    ),
+                );
+            }
+            let compared = if location == "header" {
+                name.to_ascii_lowercase()
+            } else {
+                name.clone()
+            };
+            if !of_operation && overridden.contains(&(location.clone(), compared)) {
+                continue;
+            }
+            if location != "path" {
+                continue;
+            }
+            if parameter.get("required").and_then(|r| r.as_bool()) != Some(true) {
+                return defect(
+                    "OA31-023",
+                    format!(
+                        "The path parameter {} at {at} does not declare required: true, which OAS requires of every path parameter, so the declaration is malformed and the target unusable (OA31-023).",
+                        quoted(&name)
+                    ),
+                );
+            }
+            if !templates.contains(&name.as_str()) {
+                return defect(
+                    "OA31-031",
+                    format!(
+                        "The path parameter {} at {at} appears in no template expression of the path {}, so the target is unusable (OA31-031).",
+                        quoted(&name),
+                        quoted(operation.path())
+                    ),
+                );
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The first template expression of a described target's path that names no path
+/// parameter (OA31-031), with what a report says of it.
+pub(crate) fn unmatched_template(
+    path: &str,
+    parameters: &[dynamic_openapi_client::inspect::Parameter],
+) -> Option<String> {
+    use crate::stop::quoted;
+    template_names(path)
+        .into_iter()
+        .find(|name| {
+            !parameters
+                .iter()
+                .any(|p| p.location() == ParameterLocation::Path && p.name() == *name)
+        })
+        .map(|name| {
+            format!(
+                "The template expression {} of the path {} corresponds to no path parameter the target declares, so the target is unusable (OA31-031).",
+                quoted(&format!("{{{name}}}")),
+                quoted(path)
+            )
+        })
+}
+
+/// What a report says of a target the client cannot describe for no reason a kind rule
+/// decides: the client's own diagnostic and the JSON Pointer of the declaration it names,
+/// when it names one. `None` when the target can be described.
+pub(crate) fn description_failure(operation: &Operation) -> Option<String> {
+    let diagnostic = operation.describe().err()?;
+    Some(match diagnostic.location() {
+        Some(location) => format!(
+            "The client reports \"{diagnostic}\" at {}.",
+            crate::stop::quoted(&location.pointer)
+        ),
+        None => format!("The client reports \"{diagnostic}\"."),
+    })
+}
 
 /// A parameter one list of a target holds twice (OA31-029).
 pub(crate) struct Repeated {
@@ -255,8 +491,8 @@ pub(crate) struct Profile {
     /// names are kept in lowercase, as they compare ignoring ASCII case.
     pub parameters: BTreeMap<&'static str, BTreeMap<String, bool>>,
     /// The optional parameters, by location and compared name, a value for which cannot be
-    /// sent.
-    pub unsendable: BTreeSet<(&'static str, String)>,
+    /// sent, with why.
+    pub unsendable: BTreeMap<(&'static str, String), Unsent>,
     /// The parameters with `content`, by location and compared name, with how their one
     /// media type represents a value.
     pub content: BTreeMap<(&'static str, String), Representation>,
@@ -391,15 +627,19 @@ pub(crate) fn prepare(
     cancellation: &Cancellation,
 ) -> Result<Prepared, Error> {
     source_members(data.view())?;
-    // The kinds say `location` is an absolute URI: a scheme and no fragment (RFC 3986
-    // section 4.3). Anything else is invalid source data, not merely unsupported.
+    // The kinds say `location` is an absolute URI: a scheme, no fragment (RFC 3986 section
+    // 4.3) and no userinfo (section 3.2.1). Anything else is invalid source data, not merely
+    // unsupported (OA31-010).
     let location = data
         .get("location")
         .map(|v| {
             v.as_str()
                 .filter(|uri| {
-                    fluent_uri::UriRef::parse(*uri)
-                        .is_ok_and(|u| u.scheme().is_some() && u.fragment().is_none())
+                    fluent_uri::UriRef::parse(*uri).is_ok_and(|u| {
+                        u.scheme().is_some()
+                            && u.fragment().is_none()
+                            && u.authority().is_none_or(|a| a.userinfo().is_none())
+                    })
                 })
                 .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "location-invalid"))
         })
@@ -575,6 +815,7 @@ pub(crate) fn prepare(
             binding,
             profile,
             key: None,
+            key_note: None,
             metadata,
         });
     }
@@ -591,11 +832,16 @@ pub(crate) fn prepare(
             .collect();
         crate::naming::operation_keys(&candidates)
     };
-    for (unit, key) in units.iter_mut().zip(keys) {
+    for ((unit, (key, unused)), (_, id)) in units.iter_mut().zip(keys).zip(&names) {
+        let note = unused
+            .zip(id.as_ref().and_then(Value::as_str))
+            .map(|(unused, id)| unused.sentence(id, key.as_deref()));
         remaining = remaining
             .checked_sub(key.as_ref().map_or(0, String::len))
+            .and_then(|n| n.checked_sub(note.as_ref().map_or(0, String::len)))
             .ok_or_else(|| Error::new(ErrorKind::Limit, "result-limit"))?;
         unit.key = key;
+        unit.key_note = note;
     }
     // Two Paths keys with the same template hierarchy are the same path to a server, so
     // neither can be told apart from the other; their targets are unusable.
@@ -798,17 +1044,32 @@ fn profile(
             if let Some(error) = stopped(&diagnostic, "description-limit") {
                 return Err(NoProfile::Stopped(error));
             }
-            // A list holding one parameter twice is unusable (OA31-029), which the client
-            // refuses to describe; any other description it refuses is this
+            // A list holding one parameter twice is unusable (OA31-029), and so is a
+            // parameter declaration a kind rule makes unusable (OA31-023, OA31-031), which
+            // the client refuses to describe; any other description it refuses is this
             // implementation's to report.
+            if repeated(document, operation, stop.control)
+                .map_err(NoProfile::Stopped)?
+                .is_some()
+            {
+                return Err(PARAMETER_REPEATED.into());
+            }
             return Err(
-                match repeated(document, operation, stop.control).map_err(NoProfile::Stopped)? {
-                    Some(_) => PARAMETER_REPEATED.into(),
+                match declaration_defect(document, operation, stop.control)
+                    .map_err(NoProfile::Stopped)?
+                {
+                    Some(defect) if defect.rule == "OA31-031" => TEMPLATE_UNMATCHED.into(),
+                    Some(_) => DECLARATION_UNUSABLE.into(),
                     None => "operation-description-unavailable".into(),
                 },
             );
         }
     };
+    // A template expression no path parameter corresponds to makes the target unusable
+    // (OA31-031); the client describes such a target, and refuses every request built for it.
+    if unmatched_template(operation.path(), &d.parameters).is_some() {
+        return Err(TEMPLATE_UNMATCHED.into());
+    }
     let entry = document.root().source_context().id;
     let security = alternatives(&d, entry)?;
     let servers = servers
@@ -823,7 +1084,10 @@ fn profile(
         .map_err(NoProfile::Stopped)??;
     let mut parameters: BTreeMap<&'static str, BTreeMap<String, bool>> = BTreeMap::new();
     let trace = operation.method() == Method::Trace;
-    let mut unsendable = BTreeSet::new();
+    let mut unsendable = BTreeMap::new();
+    let mut unsent = |at: (&'static str, String), why: Unsent| {
+        unsendable.entry(at).or_insert(why);
+    };
     let mut content = BTreeMap::new();
     let mut path_styles = BTreeMap::new();
     let mut query_styles = BTreeMap::new();
@@ -867,8 +1131,10 @@ fn profile(
             if header_rule(&lower, param.required()).is_some() {
                 return Err("header-parameter-unusable".into());
             }
-            if unsendable_header(&lower) || !token(&lower) {
-                unsendable.insert(("header", lower.clone()));
+            if unsendable_header(&lower) {
+                unsent(("header", lower.clone()), UNSENT_HEADER_FIELD);
+            } else if !token(&lower) {
+                unsent(("header", lower.clone()), UNSENT_HEADER_TOKEN);
             }
             lower
         } else {
@@ -877,7 +1143,7 @@ fn profile(
                 if param.required() {
                     return Err("cookie-parameter-unusable".into());
                 }
-                unsendable.insert(("cookie", param.name().to_owned()));
+                unsent(("cookie", param.name().to_owned()), UNSENT_COOKIE_TOKEN);
             }
             param.name().to_owned()
         };
@@ -885,7 +1151,7 @@ fn profile(
             if param.required() {
                 return Err(TRACE_UNSENDABLE.into());
             }
-            unsendable.insert((location, name.clone()));
+            unsent((location, name.clone()), UNSENT_TRACE);
         }
         if let Some(declared) = raw.get("content") {
             match representation(&declared)? {
@@ -896,9 +1162,14 @@ fn profile(
                 // cannot be sent: a required parameter makes the target unusable, and a
                 // value for an optional one refuses.
                 Err(_) if param.required() => return Err("content-parameter-unusable".into()),
-                Err(_) => {
-                    unsendable.insert((location, name.clone()));
-                }
+                Err(rule) => unsent(
+                    (location, name.clone()),
+                    if rule == "OA31-063" {
+                        UNSENT_FORM_CONTENT
+                    } else {
+                        UNSENT_CHARSET
+                    },
+                ),
             }
         } else if !styled {
             return Err("parameter-representation-unimplemented".into());
@@ -936,7 +1207,14 @@ fn profile(
                         "parameter-name-unusable".into()
                     });
                 }
-                unsendable.insert(("query", name.clone()));
+                unsent(
+                    ("query", name.clone()),
+                    if combination {
+                        UNSENT_COMBINATION
+                    } else {
+                        UNSENT_BRACKET
+                    },
+                );
             }
             query_styles.insert(
                 name.clone(),
@@ -1164,6 +1442,9 @@ pub(crate) enum Defect {
     Excluded(String),
     /// A `mutualTLS` scheme, for which this implementation holds no client certificate.
     Certificate(String),
+    /// A `mutualTLS` scheme under OpenAPI 3.0, which OAS 3.0.4 does not define, so it is
+    /// malformed (OA30-024, OA31-023).
+    Undefined30(String),
     /// A name no security scheme of the entry document answers to.
     Undefined(String),
     /// An API key whose name is not a token.
@@ -1186,6 +1467,10 @@ impl Defect {
             ),
             Self::Certificate(scheme) => format!(
                 "{} is a mutualTLS scheme, and this implementation holds no client certificate",
+                quoted(scheme)
+            ),
+            Self::Undefined30(scheme) => format!(
+                "{} is a mutualTLS scheme, which OpenAPI 3.0 does not define, so it is malformed (OA30-024, OA31-023)",
                 quoted(scheme)
             ),
             Self::Undefined(name) => format!(
@@ -1283,6 +1568,23 @@ fn alternatives(
                     defects.push(Defect::Excluded(r.name.clone()));
                     continue;
                 }
+                // OAS 3.0.4 defines no `mutualTLS` scheme, so under the 3.0 kind one is
+                // malformed, which makes only the alternatives naming it unusable (OA30-024,
+                // OA31-023, OA31-098). The client passes it through as a type it does not
+                // know; under 3.1 it describes such a scheme as `MutualTls`.
+                SecurityScheme::Unsupported { .. }
+                    if r.declaration
+                        .target
+                        .get("type")
+                        .is_some_and(|t| t.as_str() == Some("mutualTLS")) =>
+                {
+                    alternative.defective = true;
+                    alternative
+                        .schemes
+                        .insert(r.name.clone(), Family::Undefined);
+                    defects.push(Defect::Undefined30(r.name.clone()));
+                    continue;
+                }
                 // A `mutualTLS` scheme needs a client certificate the host presents, and
                 // this implementation holds none, which makes its alternative unusable
                 // (OA31-098).
@@ -1361,13 +1663,13 @@ fn unusable(security: &[(crate::security::Alternative, Vec<Defect>)]) -> Option<
     })
 }
 
-/// What a report says of a target whose security alternatives a kind rule makes each
-/// unusable (`security-header-unusable`): each distinct alternative by its scheme names,
-/// and what makes it unusable. `None` when the operation cannot be described again or has
-/// a usable alternative.
+/// What a report says of a target no security alternative of which can be used, for
+/// `reason` ([`unusable`]): each distinct alternative by its scheme names, and what makes it
+/// unusable. `None` when the operation cannot be described again or has no such reason.
 pub(crate) fn unusable_security(
     document: &Document,
     operation: &Operation,
+    reason: &str,
     control: &dyn WorkControl,
 ) -> Result<Option<String>, Error> {
     use crate::stop::quoted;
@@ -1392,7 +1694,7 @@ pub(crate) fn unusable_security(
     collide(&mut security, |location, name| {
         declared.contains(&(location, name.to_owned()))
     });
-    if unusable(&security) != Some("security-header-unusable") {
+    if unusable(&security) != Some(reason) {
         return Ok(None);
     }
     let mut seen = BTreeSet::new();

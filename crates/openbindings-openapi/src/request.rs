@@ -10,7 +10,7 @@
 use crate::{
     analysis::{PathStyle, Profile, QueryKind, QueryStyle, Representation, Style},
     binding::{NATIVE, Slot},
-    stop::{Stop, quoted, refused as refuse, refused_because},
+    stop::{Stop, quoted, refused_because},
 };
 use dynamic_openapi_client::{Limits, ParameterLocation, RequestBuilder, exact::Value};
 use openbindings::{JsonKind, JsonRef, JsonValue, WorkControl};
@@ -99,6 +99,59 @@ fn json_nodes(text: &str) -> usize {
     nodes
 }
 
+/// Why a native request that is not the kinds' shape cannot be sent (OA31-053).
+const NOT_NATIVE: &str = "a native request is an object whose members are among path, query, header, cookie and body, the first four objects of parameters by name (OA31-053)";
+/// Why a string holding an unpaired surrogate cannot be sent (OA31-053).
+pub(crate) const SURROGATE: &str =
+    "it holds a string or member name with an unpaired surrogate, which cannot be sent (OA31-053)";
+
+/// Whether every string `value` holds decodes, member names included, at any depth: one
+/// holding an unpaired surrogate does not. The walk keeps its own stack, so depth costs no
+/// recursion, and visits each value once.
+pub(crate) fn decodes(value: JsonRef<'_>) -> bool {
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value.kind() {
+            JsonKind::String if value.as_str().is_none() => return false,
+            JsonKind::Array => pending.extend(value.elements().into_iter().flatten()),
+            JsonKind::Object => {
+                for member in value.members().into_iter().flatten() {
+                    if member.name.as_str().is_none() {
+                        return false;
+                    }
+                    pending.push(member.value);
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// The refusal of input that is not a native request: `what` names the part, by its JSON
+/// Pointer into the input value.
+fn not_native(what: &str) -> Stop {
+    refused_because(
+        "input-not-native",
+        format!("{what} cannot be sent: {NOT_NATIVE}."),
+    )
+}
+/// The refusal of an input value holding an object with a repeated member name.
+fn duplicate_name() -> Stop {
+    refused_because(
+        "input-duplicate-name",
+        "The input value holds an object with a repeated member name, which this implementation refuses rather than choose one of the values; send each member once.".to_owned(),
+    )
+}
+/// The refusal of a member map this implementation cannot read, which the binding data's
+/// reading admitted.
+fn map_invalid() -> Stop {
+    refused_because(
+        "binding-data-invalid",
+        "The binding's member map is not the native request's shape with a member name or a {\"const\": value} literal in each slot (OA31-024, OA31-053).".to_owned(),
+    )
+}
+
 /// One native request: its parameters in the order it presents them, and its body.
 pub(crate) struct Native<'a> {
     parameters: Vec<(&'static str, &'a str, JsonRef<'a>)>,
@@ -109,12 +162,21 @@ pub(crate) struct Native<'a> {
     /// binding.
     pub body_at: Option<String>,
 }
+impl<'a> Native<'a> {
+    /// A native request of one parameter and no body.
+    pub fn one(location: &'static str, name: &'a str, value: JsonRef<'a>) -> Self {
+        Self {
+            parameters: vec![(location, name, value)],
+            body: None,
+            body_at: None,
+        }
+    }
+}
 
 /// The input value as the native request. No value is the native request with nothing in
 /// it. Any member outside the native request refuses, and so does a repeated member name
 /// anywhere in the value, which the kinds allow.
 pub(crate) fn identity(value: Option<&JsonValue>) -> Result<Native<'_>, Stop> {
-    let refused = || refuse("input-not-native");
     let mut native = Native {
         parameters: Vec::new(),
         body: None,
@@ -124,22 +186,40 @@ pub(crate) fn identity(value: Option<&JsonValue>) -> Result<Native<'_>, Stop> {
         return Ok(native);
     };
     if value.has_duplicate_names() {
-        return Err(refuse("input-duplicate-name"));
+        return Err(duplicate_name());
     }
-    for member in value.view().members().ok_or_else(refused)? {
-        let name = member.name.as_str().ok_or_else(refused)?;
-        let location = NATIVE
-            .iter()
-            .find(|n| **n == name)
-            .copied()
-            .ok_or_else(refused)?;
+    let members = value
+        .view()
+        .members()
+        .ok_or_else(|| not_native("The input value, which is not an object,"))?;
+    for member in members {
+        let Some(name) = member.name.as_str() else {
+            return Err(not_native(
+                "An input member whose name holds an unpaired surrogate",
+            ));
+        };
+        let Some(location) = NATIVE.iter().find(|n| **n == name).copied() else {
+            return Err(not_native(&format!(
+                "The input member at /{}",
+                pointer_token(name)
+            )));
+        };
         if location == "body" {
             native.body = Some(Body::Value(member.value));
             native.body_at = Some("/body".into());
             continue;
         }
-        for parameter in member.value.members().ok_or_else(refused)? {
-            let parameter_name = parameter.name.as_str().ok_or_else(refused)?;
+        let parameters = member.value.members().ok_or_else(|| {
+            not_native(&format!(
+                "The input member at /{location}, which is not an object,"
+            ))
+        })?;
+        for parameter in parameters {
+            let Some(parameter_name) = parameter.name.as_str() else {
+                return Err(not_native(&format!(
+                    "A member of /{location} whose name holds an unpaired surrogate"
+                )));
+            };
             native
                 .parameters
                 .push((location, parameter_name, parameter.value));
@@ -162,9 +242,9 @@ pub(crate) fn mapped<'a>(
 ) -> Result<Native<'a>, Stop> {
     // The map was read as binding data before the input; a shape it cannot have is data the
     // kind does not admit.
-    let refused = || refuse("binding-data-invalid");
+    let refused = map_invalid;
     if value.is_some_and(JsonValue::has_duplicate_names) {
-        return Err(refuse("input-duplicate-name"));
+        return Err(duplicate_name());
     }
     let input = value.and_then(|v| v.view().members().map(|_| v.view()));
     let member = |name: &str| input.and_then(|i| i.get(name));
@@ -214,7 +294,9 @@ pub(crate) fn mapped<'a>(
         }
     }
     if rest && let Some(input) = input {
-        let not_native = || refuse("input-not-native");
+        let not_native = || {
+            not_native("An input member the body takes, whose name holds an unpaired surrogate,")
+        };
         let mut text = String::from("{");
         for member in input.members().ok_or_else(not_native)? {
             let name = member.name.as_str().ok_or_else(not_native)?;
@@ -236,14 +318,19 @@ pub(crate) fn mapped<'a>(
     Ok(native)
 }
 
-/// Whether a member map can be used with the target: each parameter slot names a
-/// parameter the target declares in that location, a `body` slot needs a declared request
-/// body, and the map can fill every value the target requires, with a slot for each
-/// required parameter and, for a required request body, a `body` slot. Without one, no
-/// input could make a call of the binding sendable.
-pub(crate) fn usable(map: JsonRef<'_>, profile: &Profile) -> bool {
+/// Why a member map cannot be used with the target, as a refusal says it, naming the first
+/// slot at fault by its location and parameter name, or the slot it lacks; `None` when it
+/// can be. It can be used when each parameter slot names a parameter the target declares in
+/// that location, a `body` slot has a declared request body, and the map can fill every
+/// value the target requires, with a slot for each required parameter and, for a required
+/// request body, a `body` slot. Without one, no input could make a call of the binding
+/// sendable.
+pub(crate) fn unusable(map: JsonRef<'_>, profile: &Profile) -> Option<String> {
+    let shape = || {
+        Some("The binding's member map is not the native request's shape (OA31-024).".to_owned())
+    };
     let Some(locations) = map.members() else {
-        return false;
+        return shape();
     };
     // Each slot by its location and the name it compares by, a header's in lowercase.
     let mut slots = BTreeSet::new();
@@ -251,16 +338,24 @@ pub(crate) fn usable(map: JsonRef<'_>, profile: &Profile) -> bool {
     for location in locations {
         match location.name.as_str() {
             Some("body") if profile.body.is_some() => body = true,
+            Some("body") => {
+                return Some(
+                    "The binding's member map has a body slot, and the operation declares no request body (OA31-054).".to_owned(),
+                );
+            }
             Some(name @ ("path" | "query" | "header" | "cookie")) => {
                 let Some(members) = location.value.members() else {
-                    return false;
+                    return shape();
                 };
                 for slot in members {
                     let Some(parameter) = slot.name.as_str() else {
-                        return false;
+                        return shape();
                     };
                     if !profile.declares(name, parameter) {
-                        return false;
+                        return Some(format!(
+                            "The binding's member map has a slot for the {name} parameter {}, which the operation does not declare in {name} (OA31-054); remove the slot or name a declared parameter.",
+                            quoted(parameter)
+                        ));
                     }
                     slots.insert(if name == "header" {
                         (name, Cow::Owned(parameter.to_ascii_lowercase()))
@@ -269,13 +364,23 @@ pub(crate) fn usable(map: JsonRef<'_>, profile: &Profile) -> bool {
                     });
                 }
             }
-            _ => return false,
+            _ => return shape(),
         }
     }
-    (body || !profile.body_required)
-        && profile
-            .required()
-            .all(|(location, name)| slots.contains(&(location, Cow::Borrowed(name))))
+    if !body && profile.body_required {
+        return Some(
+            "The operation's request body is required, and the binding's member map has no body slot, so no call could send one (OA31-055); add a body slot.".to_owned(),
+        );
+    }
+    profile
+        .required()
+        .find(|(location, name)| !slots.contains(&(*location, Cow::Borrowed(*name))))
+        .map(|(location, name)| {
+            format!(
+                "The {location} parameter {} is required, and the binding's member map has no slot for it, so no call could send it (OA31-055); add a slot.",
+                quoted(name)
+            )
+        })
 }
 
 /// The query names only the input's values emit that a credential could share: the member
@@ -332,11 +437,37 @@ pub(crate) fn parameters(
         }
     }
     match (&native.body, &profile.body, input) {
-        (Some(_), None, _) => Err(refuse("body-undeclared")),
-        (None, Some(_), _) if profile.body_required => Err(refuse("body-required-absent")),
+        (Some(_), None, _) => Err(body_undeclared("The request gives a body")),
+        (None, Some(_), _) if profile.body_required => Err(refused_because(
+            "body-required-absent",
+            "The operation's request body is required, and the request gives no body (OA31-055)."
+                .to_owned(),
+        )),
         (_, _, Some(input)) => Ok((input, totals)),
-        (_, _, None) => Err(refuse("request-unbuildable")),
+        (_, _, None) => unreachable!("the builder is taken back after every parameter"),
     }
+}
+
+/// The refusal of a call whose values, with context's, pass what the client takes in one
+/// request ([`Totals`]).
+pub(crate) fn input_limit(limits: &Limits) -> Stop {
+    refused_because(
+        "input-limit",
+        format!(
+            "The request's values, with the context's, pass what the client takes in one request: limits.document_bytes, {}, of text and limits.nodes, {}, of JSON values.",
+            limits.document_bytes, limits.nodes
+        ),
+    )
+}
+
+/// The refusal of content for a target without a Request Body Object, which `what` gives.
+pub(crate) fn body_undeclared(what: &str) -> Stop {
+    refused_because(
+        "body-undeclared",
+        format!(
+            "{what}, and the operation declares no request body, so it cannot be sent (OA31-055)."
+        ),
+    )
 }
 
 /// The checks [`parameters`] makes of a member map's constants, which every call of its
@@ -374,7 +505,9 @@ pub(crate) fn constants(
         }
     }
     match (&constants.body, &profile.body) {
-        (Some(_), None) => Err(refuse("body-undeclared")),
+        (Some(_), None) => Err(body_undeclared(
+            "The binding's member map gives a constant body",
+        )),
         _ => Ok(totals),
     }
 }
@@ -427,10 +560,23 @@ fn checked<'n>(
             return Err(InvocationError::cancelled().into());
         }
         if !profile.declares(location, name) {
-            return Err(refuse("parameter-undeclared"));
+            return Err(refused_because(
+                "parameter-undeclared",
+                format!(
+                    "The request gives the {location} parameter {}, which the operation does not declare in {location}{}, so it cannot be sent (OA31-053).",
+                    quoted(name),
+                    declared_names(profile, location)
+                ),
+            ));
         }
         if *location == "header" && !headers.insert(name.to_ascii_lowercase()) {
-            return Err(refuse("header-parameter-repeated"));
+            return Err(refused_because(
+                "header-parameter-repeated",
+                format!(
+                    "The request gives the header parameter {} twice, under names equal ignoring case, so it cannot be sent (OA31-053).",
+                    quoted(&name.to_ascii_lowercase())
+                ),
+            ));
         }
         if undefined(*value) {
             continue;
@@ -447,14 +593,27 @@ fn checked<'n>(
             .content
             .get(&(*location, compared.to_string()))
             .copied();
-        if profile
-            .unsendable
-            .contains(&(*location, compared.to_string()))
-            || (content.is_none()
-                && *location == "cookie"
-                && matches!(value.kind(), JsonKind::Array | JsonKind::Object))
+        if let Some(unsent) = profile.unsendable.get(&(*location, compared.to_string())) {
+            return Err(refused_because(
+                "parameter-unsendable",
+                format!(
+                    "The {location} parameter {} is declared, but a value for it cannot be sent: {}. Leave it out of the request.",
+                    quoted(&compared),
+                    unsent.why
+                ),
+            ));
+        }
+        if content.is_none()
+            && *location == "cookie"
+            && matches!(value.kind(), JsonKind::Array | JsonKind::Object)
         {
-            return Err(refuse("parameter-unsendable"));
+            return Err(refused_because(
+                "parameter-unsendable",
+                format!(
+                    "The cookie parameter {} is given an array or object, and a cookie parameter is one name=value pair, which carries one scalar (OA31-072).",
+                    quoted(name)
+                ),
+            ));
         }
         defined.insert((*location, compared));
         let parameter_location = match *location {
@@ -477,10 +636,18 @@ fn checked<'n>(
             };
             value_unsendable(location, &shown, why)
         };
+        if !decodes(*value) {
+            return Err(unsendable(SURROGATE));
+        }
+        let limit = if matches!(*location, "path" | "query") {
+            ("limits.target_bytes", limits.target_bytes)
+        } else {
+            ("limits.document_bytes", limits.document_bytes)
+        };
         if let Some(content) = content {
-            let represented = represented(*value, content, location, limits, budget)
-                .and_then(|text| Value::parse(text.as_bytes(), limits.clone()).ok());
-            let value = represented.ok_or_else(|| unsendable(&content_why(location)))?;
+            let represented = represented(*value, content, location, limits, budget, limit)
+                .and_then(|text| client_value(&text, limits));
+            let value = represented.map_err(|why| unsendable(&why))?;
             totals.text(name.len());
             totals.value(&value);
             place(parameter_location, name, &value);
@@ -516,14 +683,44 @@ fn checked<'n>(
             return Err(unsendable(query_why(query)));
         }
         let reserved = query.is_some_and(|query| query.reserved);
-        let value = canonical(*value, *location == "header", reserved, limits, budget)
-            .and_then(|text| Value::parse(text.as_bytes(), limits.clone()).ok())
-            .ok_or_else(|| unsendable(&styled_why(location)))?;
+        let value = canonical(
+            *value,
+            *location == "header",
+            reserved,
+            limits,
+            budget,
+            limit,
+        )
+        .and_then(|text| client_value(&text, limits))
+        .map_err(|why| unsendable(&why))?;
         totals.text(name.len());
         totals.value(&value);
         place(parameter_location, name, &value);
     }
     Ok((defined, totals))
+}
+
+/// The parameters the target declares in `location`, as a refusal of an undeclared one
+/// lists them after a `;`: at most eight, in order, and how many more.
+fn declared_names(profile: &Profile, location: &str) -> String {
+    const SHOWN: usize = 8;
+    let declared: Vec<&String> = profile
+        .parameters
+        .get(location)
+        .map(|names| names.keys().collect())
+        .unwrap_or_default();
+    match declared.len() {
+        0 => format!("; it declares no {location} parameter"),
+        n => {
+            let shown: Vec<String> = declared.iter().take(SHOWN).map(|n| quoted(n)).collect();
+            let more = if n > SHOWN {
+                format!(" and {} more", n - SHOWN)
+            } else {
+                String::new()
+            };
+            format!("; it declares {}{more}", shown.join(", "))
+        }
+    }
 }
 
 /// A `parameter-value-unsendable` refusal for the parameter `name` in `location`, saying
@@ -541,27 +738,33 @@ pub(crate) fn value_unsendable(location: &str, name: &str, why: &str) -> Stop {
 /// Why an exploded `label` path value cannot be sent.
 const LABEL_DOT: &str =
     "under the exploded label style, an item or member holding . reads as its delimiter (OA31-067)";
-/// Why a `content` parameter's value in `location` may have no representation it can send.
-fn content_why(location: &str) -> String {
-    let (rules, limit) = match location {
-        "path" => (
-            "under its content media type, an array or object under text has no representation (OA31-063), and an empty, . or .. representation is no path segment (OA31-068)",
-            "limits.target_bytes",
-        ),
-        "query" => (
-            "under its content media type, an array or object under text has no representation (OA31-063)",
-            "limits.target_bytes",
-        ),
-        "header" => (
-            "under its content media type, an array or object under text has no representation (OA31-063), a header carries only a field value (OA31-071), and non-ASCII text needs charset=utf-8 (OA31-074)",
-            "limits.document_bytes",
-        ),
-        _ => (
-            "under its content media type, an array or object under text has no representation (OA31-063), a cookie carries only cookie-octets (OA31-072), and non-ASCII text needs charset=utf-8 (OA31-074)",
-            "limits.document_bytes",
-        ),
-    };
-    format!("{rules}; nor can a representation past {limit} or JSON deeper than limits.depth")
+/// Why an item or member value under a style cannot be sent.
+const NESTED: &str = "an array item or object member that is itself an array, an object or null has no serialization under a style (OA31-059)";
+/// Why a header item or member holding a delimiter cannot be sent.
+const HEADER_DELIMITER: &str =
+    "an item or member holding , or = reads as a delimiter of the header's value (OA31-067)";
+/// Why a header value that is not a field value cannot be sent.
+const FIELD_VALUE: &str = "a header carries only a field value: visible US-ASCII characters, space and tab, not beginning or ending with space or tab (OA31-071)";
+/// Why a number whose numeral is too long cannot be sent.
+fn numeral(limits: &Limits) -> String {
+    format!(
+        "a number's numeral is longer than limits.number_conversion_chars, {}",
+        limits.number_conversion_chars
+    )
+}
+/// Why a value past `limit` cannot be sent.
+fn past((setting, bound): (&str, usize)) -> String {
+    format!("it passes the client's {setting}, {bound}")
+}
+/// The exact value the client takes for a parameter's JSON text, or why it does not take
+/// it: JSON deeper or larger than its limits.
+fn client_value(text: &str, limits: &Limits) -> Result<Value, String> {
+    Value::parse(text.as_bytes(), limits.clone()).map_err(|_| {
+        format!(
+            "the client takes JSON only within limits.depth, {}, and limits.nodes, {}",
+            limits.depth, limits.nodes
+        )
+    })
 }
 /// Why a query value may be one its style cannot carry ([`query_sendable`]).
 fn query_why(query: QueryStyle) -> &'static str {
@@ -579,26 +782,6 @@ fn query_why(query: QueryStyle) -> &'static str {
             "under allowReserved, an item or member of a form value that is not exploded holding , reads as its delimiter (OA31-067)"
         }
     }
-}
-/// Why a value with a style in `location` may be one that cannot be sent ([`canonical`]).
-fn styled_why(location: &str) -> String {
-    let (rules, limit) = match location {
-        "header" => (
-            "an array item or object member that is itself an array, an object or null has no serialization (OA31-059), an item or member holding , or = reads as a delimiter (OA31-067), and a header carries only a field value (OA31-071)",
-            "limits.document_bytes",
-        ),
-        "cookie" => (
-            "an array item or object member that is itself an array, an object or null has no serialization (OA31-059)",
-            "limits.document_bytes",
-        ),
-        _ => (
-            "an array item or object member that is itself an array, an object or null has no serialization (OA31-059)",
-            "limits.target_bytes",
-        ),
-    };
-    format!(
-        "{rules}; nor can a value past {limit}, or a number whose numeral is longer than limits.number_conversion_chars"
-    )
 }
 
 /// The path a templated Paths key expands to with the native request's path values, each
@@ -645,12 +828,13 @@ pub(crate) fn expanded_path(
                 "path",
                 limits,
                 &mut limits.target_bytes.clone(),
+                ("limits.target_bytes", limits.target_bytes),
             ) {
-                Some((text, _)) => {
+                Ok((text, _)) => {
                     out.encoded(&text)?;
                     true
                 }
-                None => false,
+                Err(_) => false,
             },
             None => match profile.path_styles.get(name) {
                 Some(style) => out.styled(name, value, *style, limits.number_conversion_chars)?,
@@ -670,7 +854,13 @@ pub(crate) fn expanded_path(
         .split('/')
         .any(|segment| matches!(segment, "." | ".."))
     {
-        return Err(refuse("path-dot-segment"));
+        return Err(refused_because(
+            "path-dot-segment",
+            format!(
+                "The path {} expands, with the values given, to a path with a . or .. segment, which would be removed, so it cannot be sent (OA31-068).",
+                quoted(template)
+            ),
+        ));
     }
     Ok(Some(out.text))
 }
@@ -688,7 +878,13 @@ impl PathWriter {
             .checked_add(bytes)
             .is_none_or(|n| n > self.limit)
         {
-            return Err(refuse("target-limit"));
+            return Err(refused_because(
+                "target-limit",
+                format!(
+                    "The path the values given expand to passes the client's limits.target_bytes, {}, so it cannot be sent.",
+                    self.limit
+                ),
+            ));
         }
         Ok(())
     }
@@ -969,38 +1165,44 @@ fn reserved_escaped(text: &str) -> Option<String> {
 /// scalars, or an object of scalars with its members in ascending order of their names'
 /// UTF-16 code units. A number is the canonical decimal numeral of its exact value, within
 /// the client's numeral limit. With `reserved`, each string item, member value or scalar is
-/// first escaped as [`reserved_escaped`] says; member names never are. `None` when the value
-/// cannot be sent: an item or member value that is an array, an object or null, which OAS
-/// leaves undefined; in a header, an item or member holding `,` or `=`, which the recipient
-/// could not tell from the delimiters, or a field value the header could not carry
-/// (OA31-071). Each scalar's characters are charged against `budget` before the text grows:
-/// `None` past it.
+/// first escaped as [`reserved_escaped`] says; member names never are. `Err` with why the
+/// value cannot be sent: an item or member value that is an array, an object or null, which
+/// OAS leaves undefined (OA31-059); in a header, an item or member holding `,` or `=`, which
+/// the recipient could not tell from the delimiters (OA31-067), or a field value the header
+/// could not carry (OA31-071); a numeral past the client's limit. Each scalar's characters
+/// are charged against `budget` before the text grows: past it, the value passes `limit`,
+/// the setting and bound the budget stands for.
 fn canonical<'v>(
     value: JsonRef<'v>,
     header: bool,
     reserved: bool,
     limits: &Limits,
     budget: &mut usize,
-) -> Option<String> {
+    limit: (&str, usize),
+) -> Result<String, String> {
     let chars = limits.number_conversion_chars;
     let delimited = |text: &str| header && text.contains([',', '=']);
-    let mut charge = |text: &str| -> Option<()> {
-        *budget = budget.checked_sub(text.len())?;
-        Some(())
+    let mut charge = |text: &str| -> Result<(), String> {
+        *budget = budget.checked_sub(text.len()).ok_or_else(|| past(limit))?;
+        Ok(())
     };
     // A scalar's text, escaped under `allowReserved` when it is a string that holds a kept
     // character, and the JSON text the client reads for it: a string's own token unless
     // escaping changed it, then the escaped string's.
-    let scalar_of = |value: JsonRef<'v>| -> Option<(Cow<'v, str>, Option<String>)> {
-        let scalar = self::text(value, chars)?;
+    let scalar_of = |value: JsonRef<'v>| -> Result<(Cow<'v, str>, Option<String>), String> {
+        let scalar = self::text(value, chars).ok_or_else(|| match value.kind() {
+            JsonKind::Number => numeral(limits),
+            JsonKind::String => SURROGATE.to_owned(),
+            _ => NESTED.to_owned(),
+        })?;
         if reserved
             && value.kind() == JsonKind::String
             && let Some(escaped) = reserved_escaped(&scalar)
         {
-            let json = serde_json_compat::to_string(&escaped).ok()?;
-            return Some((Cow::Owned(escaped), Some(json)));
+            let json = serde_json_compat::to_string(&escaped).map_err(|_| SURROGATE.to_owned())?;
+            return Ok((Cow::Owned(escaped), Some(json)));
         }
-        Some((scalar, None))
+        Ok((scalar, None))
     };
     let push =
         |text: &mut String, value: JsonRef<'_>, scalar: &str, json: Option<String>| match json {
@@ -1013,12 +1215,12 @@ fn canonical<'v>(
     let text = match value.kind() {
         JsonKind::Array => {
             let mut text = String::from("[");
-            for (i, item) in value.elements()?.enumerate() {
+            for (i, item) in value.elements().into_iter().flatten().enumerate() {
                 if i > 0 {
                     text.push(',');
                 }
                 if item.as_str().is_some_and(delimited) {
-                    return None;
+                    return Err(HEADER_DELIMITER.to_owned());
                 }
                 let (scalar, json) = scalar_of(item)?;
                 charge(&scalar)?;
@@ -1031,12 +1233,11 @@ fn canonical<'v>(
             text
         }
         JsonKind::Object => {
-            let mut members: Vec<_> = value.members()?.collect();
+            let mut members: Vec<_> = value.members().into_iter().flatten().collect();
             for member in &members {
-                if member.name.as_str().is_none_or(delimited)
-                    || member.value.as_str().is_some_and(delimited)
-                {
-                    return None;
+                let name = member.name.as_str().ok_or_else(|| SURROGATE.to_owned())?;
+                if delimited(name) || member.value.as_str().is_some_and(delimited) {
+                    return Err(HEADER_DELIMITER.to_owned());
                 }
             }
             members.sort_by(|a, b| {
@@ -1052,11 +1253,12 @@ fn canonical<'v>(
                 text.push_str(member.name.text());
                 text.push(':');
                 let (scalar, json) = scalar_of(member.value)?;
-                charge(member.name.as_str()?)?;
+                let name = member.name.as_str().unwrap_or_default();
+                charge(name)?;
                 charge(&scalar)?;
                 push(&mut text, member.value, &scalar, json);
                 if header {
-                    pieces.push(Cow::Borrowed(member.name.as_str()?));
+                    pieces.push(Cow::Borrowed(name));
                     pieces.push(scalar);
                 }
             }
@@ -1074,7 +1276,10 @@ fn canonical<'v>(
             text
         }
     };
-    (!header || field_pieces(&pieces)).then_some(text)
+    if header && !field_pieces(&pieces) {
+        return Err(FIELD_VALUE.to_owned());
+    }
+    Ok(text)
 }
 
 /// Whether the pieces of a `simple` header value, joined by its delimiters `,` and `=`, make
@@ -1105,48 +1310,65 @@ pub(crate) fn ascii_field_value(value: &[u8]) -> bool {
 /// JSON, its compact JSON text, which the client writes as it is; under text, a JSON string
 /// of a string's characters or a number's or boolean's text. The client percent-encodes
 /// the representation once in a path, form-serializes it in a query and sends it as it is
-/// in a header or cookie. `None` when it cannot be sent: see [`representation`].
+/// in a header or cookie. `Err` with why it cannot be sent: see [`representation`].
 fn represented(
     value: JsonRef<'_>,
     content: Representation,
     location: &str,
     limits: &Limits,
     budget: &mut usize,
-) -> Option<String> {
-    let (representation, json) = representation(value, content, location, limits, budget)?;
-    Some(if json {
+    limit: (&str, usize),
+) -> Result<String, String> {
+    let (representation, json) = representation(value, content, location, limits, budget, limit)?;
+    Ok(if json {
         representation.into_owned()
     } else {
-        serde_json_compat::to_string(representation.as_ref()).ok()?
+        serde_json_compat::to_string(representation.as_ref()).map_err(|_| SURROGATE.to_owned())?
     })
 }
 
-/// A `content` parameter's representation, and whether it is JSON text. `None` when it
-/// cannot be sent: an array or object under text, a non-ASCII string under text without
-/// `charset=utf-8` in a header or cookie (OA31-074; in a path or query, text with no
+/// A `content` parameter's representation, and whether it is JSON text. `Err` with why it
+/// cannot be sent: an array or object under text (OA31-063), a non-ASCII string under text
+/// without `charset=utf-8` in a header or cookie (OA31-074; in a path or query, text with no
 /// `charset` is sent as UTF-8, which the URL carries percent-encoded, ruling R3-7), a path
-/// representation that is empty, `.` or `..`, a header representation that is not a field
-/// value a header parameter can carry, or a cookie representation that is not
-/// cookie-octets. In a query, a line break in text is first made CR LF, as a media-branch
-/// form value's is (OA31-081). The representation is charged against `budget`, and JSON text
-/// is never written past it nor past the client's depth.
+/// representation that is empty, `.` or `..` (OA31-068), a header representation that is not
+/// a field value a header parameter can carry (OA31-071), or a cookie representation that is
+/// not cookie-octets (OA31-072). In a query, a line break in text is first made CR LF, as a
+/// media-branch form value's is (OA31-081). The representation is charged against `budget`,
+/// standing for `limit`, and JSON text is never written past it nor past the client's depth.
 fn representation<'v>(
     value: JsonRef<'v>,
     content: Representation,
     location: &str,
     limits: &Limits,
     budget: &mut usize,
-) -> Option<(Cow<'v, str>, bool)> {
+    limit: (&str, usize),
+) -> Result<(Cow<'v, str>, bool), String> {
     let chars = limits.number_conversion_chars;
     let (representation, json) = match content {
         Representation::Json => {
-            let text = crate::form::compact(value, chars, limits.depth, *budget)?;
+            let text =
+                crate::form::compact(value, chars, limits.depth, *budget).map_err(|stopped| {
+                    match stopped {
+                        crate::form::Unwritten::Depth => format!(
+                            "its JSON representation is deeper than limits.depth, {}",
+                            limits.depth
+                        ),
+                        crate::form::Unwritten::Length => past(limit),
+                        crate::form::Unwritten::Numeral => numeral(limits),
+                        crate::form::Unwritten::Undecoded => SURROGATE.to_owned(),
+                    }
+                })?;
             (Cow::Owned(text), true)
         }
         Representation::Text { utf8 } => {
-            let text = text(value, chars)?;
+            let text = text(value, chars).ok_or_else(|| match value.kind() {
+                JsonKind::Number => numeral(limits),
+                JsonKind::String => SURROGATE.to_owned(),
+                _ => "its content media type is text, which represents a string, a number or a boolean, and the value is an array or object (OA31-063)".to_owned(),
+            })?;
             if !utf8 && !text.is_ascii() && matches!(location, "header" | "cookie") {
-                return None;
+                return Err("it holds non-ASCII text, which a header or cookie carries only under a content media type with charset=utf-8 (OA31-074)".to_owned());
             }
             let text = if location == "query" && text.contains(['\r', '\n']) {
                 Cow::Owned(
@@ -1160,14 +1382,19 @@ fn representation<'v>(
             (text, false)
         }
     };
-    *budget = budget.checked_sub(representation.len())?;
+    *budget = budget
+        .checked_sub(representation.len())
+        .ok_or_else(|| past(limit))?;
     match location {
-        "path" if matches!(representation.as_ref(), "" | "." | "..") => return None,
-        "header" if !ascii_field_value(representation.as_bytes()) => return None,
-        "cookie" if !crate::analysis::cookie_octets(&representation) => return None,
-        _ => {}
+        "path" if matches!(representation.as_ref(), "" | "." | "..") => Err(
+            "its representation is empty, . or .., which is no path segment (OA31-068)".to_owned(),
+        ),
+        "header" if !ascii_field_value(representation.as_bytes()) => Err(FIELD_VALUE.to_owned()),
+        "cookie" if !crate::analysis::cookie_octets(&representation) => Err(
+            "a cookie carries only cookie-octets: US-ASCII characters other than controls, whitespace, the double quote, comma, semicolon and backslash (OA31-072)".to_owned(),
+        ),
+        _ => Ok((representation, json)),
     }
-    Some((representation, json))
 }
 
 /// Whether a parameter value is undefined in RFC 6570's sense: `null`, `[]` or `{}`.
@@ -1522,10 +1749,17 @@ mod tests {
         let value = JsonValue::parse(format!("[{}]", vec!["1e200"; 100].join(","))).unwrap();
         let limits = Limits::default();
         let mut budget = 100 * 201;
-        assert!(canonical(value.view(), false, false, &limits, &mut budget).is_some());
+        let limit = ("limits.target_bytes", limits.target_bytes);
+        assert!(canonical(value.view(), false, false, &limits, &mut budget, limit).is_ok());
         assert_eq!(budget, 0);
         let mut short = 100 * 201 - 1;
-        assert!(canonical(value.view(), false, false, &limits, &mut short).is_none());
+        assert_eq!(
+            canonical(value.view(), false, false, &limits, &mut short, limit),
+            Err(format!(
+                "it passes the client's limits.target_bytes, {}",
+                limits.target_bytes
+            ))
+        );
     }
 
     #[test]

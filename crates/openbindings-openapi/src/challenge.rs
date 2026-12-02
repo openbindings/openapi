@@ -14,7 +14,7 @@
 //!
 //! Every challenge is written incrementally through a writer bounded by
 //! `Options.result_bytes`, and none is ever returned truncated.
-use crate::stop::{Stop, refused as refuse};
+use crate::stop::{Stop, refused_because};
 use openbindings::JsonValue;
 use openbindings_invocation::{ContextChallenge, InvocationError};
 
@@ -23,7 +23,10 @@ use openbindings_invocation::{ContextChallenge, InvocationError};
 pub(crate) fn offered(built: Result<InvocationError, InvocationError>) -> Stop {
     match built {
         Ok(challenge) => Stop::Ended(challenge),
-        Err(error) if error.code() == "ERR_REFUSED" => refuse("challenge-limit"),
+        Err(error) if error.code() == "ERR_REFUSED" => refused_because(
+            "challenge-limit",
+            "The context challenge this call needs does not fit within this host's Options.result_bytes, and a challenge is never sent truncated; supply the server and credentials it would ask for in context.".to_owned(),
+        ),
         Err(error) => Stop::Ended(error),
     }
 }

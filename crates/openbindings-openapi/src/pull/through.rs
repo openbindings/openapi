@@ -260,7 +260,7 @@ pub(super) fn input(
             };
             if profile
                 .unsendable
-                .iter()
+                .keys()
                 .any(|(l, n)| *l == location && *n == compared)
             {
                 continue;

@@ -88,6 +88,13 @@ type. `ResponseDiagnostics` gives:
 - `content()`: the whole content the host delivered, its codings removed, which the host
   cuts to a bound of its own choosing (OA31-112). It is `None` for a 204, a 304, a
   response to HEAD, and content still in a coding the host did not remove.
+- `reason()`: why the call ended with this response, as this implementation says it: for
+  `openbindings.openapi.response`, why the response could not become a value, such as
+  content in a coding the host did not remove (OA31-120), content that is not well-formed
+  JSON under a JSON media type, with the line and byte column where it fails, text in a
+  charset the kind does not read (OA31-074), or more than one `Content-Type`; for
+  `openbindings.openapi.status`, that the status is not a 2xx the binding's `failure`
+  maps. It names the response's own media type and codings, never its content.
 
 Diagnostics are the host's alone: they enter no value and no outcome, never change how the
 call ends, and the error carries none of them. They hold the responder's words, which can
@@ -113,40 +120,63 @@ portable record (K5). The reason stays outside that record: `OpenApi::pre_reques
 input)` runs every step a call takes before its first request, in the call's order, sends
 nothing and enters no transport, and returns `PreRequest::Ready`,
 `PreRequest::Refused(refusal)`, or `PreRequest::Challenge` with the challenge the call would
-complete with. A `Refusal`'s `code()` is a static reason such as
-`parameter-required-absent`, `body-unsendable`, `credentials-origin-invalid`,
-`credential-unsendable` or a source check code such as `source-limit`; for these codes its
-`message()` names what failed, and its `Display` is the code, then `: ` and the message:
+complete with. A `Refusal`'s `code()` is a static reason, and every refusal's `message()`
+names what was refused (the parameter, member, slot, media key, scheme or JSON Pointer),
+the rule and what to change; its `Display` is the code, then `: ` and the message. A target
+this implementation has no profile for refuses with the reason a pull gives for leaving it
+out, and says what the pull's report says ([reports](#reports)); a source the adapter cannot
+prepare refuses with its source check code, such as `source-limit`, and the check's message.
+The test `tests/readme_codes.rs` keeps this table listing every code the source refuses
+with:
 
-- `server-variables-unadmitted` names the server URL as declared and the variable whose
-  value an `enum` excludes, with the values the `enum` allows, or, for a name the server
-  does not declare, the variables it declares; with several servers, each one's reason.
-- `body-unsendable` names where the body is in the input value (`/body`, the member a
-  member map names, or the input members no other slot names), or the member of a form
-  body that caused it, the media type, and why: a JSON type the content table's row does
-  not admit (OA31-073), non-ASCII text that a `text` subtype other than `text/plain`
-  cannot carry without `charset=utf-8` (OA31-074), a `charset` other than UTF-8 or
-  US-ASCII, a string that is
-  not canonical Base64, or the client limit passed with its bound.
-- `parameter-limit` names how many parameters the request names and the bound,
-  `limits.reference_steps`.
-- `parameter-value-unsendable` names the parameter, by `in` and name (a header's in
-  lowercase), and what its style or `content` media type cannot carry there, with the rules
-  (OA31-059, OA31-063, OA31-067, OA31-068, OA31-071, OA31-072, OA31-074) and the limits
-  that apply.
-- `parameter-required-absent` names the required parameter the request gives no value
-  (OA31-055, OA31-061), and `path-segment-empty` the path parameter whose expansion is an
-  empty segment (OA31-068).
-- `path-concrete-collision` names the binding's path and the Paths key without templates
-  its expansion reaches (OA31-092).
-- `target-absent` names the binding's path and method, and `adaptation-unimplemented` the
-  binding members that are JSONata expressions.
-- `credential-unsendable` and `credential-form-invalid` name the security scheme and what
-  its credential must be (OA31-101, OA31-127); `credentials-origin-invalid` says what a
-  canonical origin is (OA31-129), without the key; `security-unusable` says why no
-  alternative is usable at the destination (OA31-098, OA31-102); and
-  `security-header-unusable` names each alternative by its schemes, with the scheme,
-  header or field that makes it unusable (OA31-098), as a pull does.
+| Code | What the message names |
+| --- | --- |
+| `adaptation-unimplemented` | The binding members that are JSONata expressions |
+| `base-url-invalid` | That context `server.baseUrl` is not an absolute `http` or `https` URL without userinfo, query or fragment (OA31-088) |
+| `binding-data-invalid` | The binding data's member at fault and what the kind admits there (OA31-024), or a member map this implementation cannot read |
+| `body-required-absent` | That the required request body is not given (OA31-055) |
+| `body-undeclared` | That a body, or a member map's constant body, is given for an operation declaring none (OA31-055) |
+| `body-unsendable` | Where the body or the form member at fault is in the input value, the media type, and the one cause: a JSON type the row does not admit (OA31-073), text the charset cannot carry (OA31-074), a string that is not canonical Base64, a string with an unpaired surrogate (OA31-053), a form member's schema or Encoding Object the client refuses, or a client limit and its bound |
+| `caller-base-url-refused` | That this host accepts no base URL of the caller's own |
+| `challenge-limit` | That the challenge the call needs does not fit within `Options.result_bytes` |
+| `context-credentials-invalid` | What context `credentials` must be (OA31-126, OA31-127) |
+| `context-limit` | The host's `Options.context_bytes` |
+| `context-security-invalid` | What context `security` must be (OA31-126, OA31-127) |
+| `context-server-invalid` | What context `server` must be (OA31-126, OA31-127) |
+| `credential-absent` | The security scheme context holds no credential for |
+| `credential-collision` | The query name a credential shares with an exploded form member (OA31-099) |
+| `credential-form-invalid` | The security scheme and what its credential must be (OA31-101, OA31-127) |
+| `credential-unsendable` | The security scheme and why its credential cannot be sent (OA31-101) |
+| `credentials-origin-invalid` | What a canonical origin is (OA31-129), without the key |
+| `header-parameter-repeated` | The header parameter given twice under names equal ignoring case (OA31-053) |
+| `input-duplicate-name` | That an object of the input repeats a member name |
+| `input-limit` | The client's `limits.document_bytes` and `limits.nodes` |
+| `input-not-native` | The input member, by JSON Pointer, that is not the native request's shape (OA31-053) |
+| `media-unmatched` | The binding's `media` and the declared keys it matches none of (OA31-033), or that no request body is declared |
+| `member-map-unusable` | The member map slot naming an undeclared parameter, a `body` slot without a request body (OA31-054), or the required parameter or body it has no slot for (OA31-055) |
+| `parameter-limit` | How many parameters the request names, and `limits.reference_steps` |
+| `parameter-required-absent` | The required parameter given no value (OA31-055, OA31-061) |
+| `parameter-undeclared` | The parameter the operation does not declare in that location, and the ones it declares (OA31-053) |
+| `parameter-unsendable` | The optional parameter a value for which cannot be sent, and the rule (OA31-059, OA31-063, OA31-067, OA31-071, OA31-072, OA31-074, OA31-108, OA31-109) |
+| `parameter-value-unsendable` | The parameter, by `in` and name (a header's in lowercase), and the one cause its value cannot be sent: the rule or the limit and its bound |
+| `path-concrete-collision` | The binding's path and the Paths key without templates its expansion reaches (OA31-092) |
+| `path-dot-segment` | The path whose expansion holds a `.` or `..` segment (OA31-068) |
+| `path-segment-empty` | The path parameter whose expansion is an empty segment (OA31-068) |
+| `request-body-dialect-unusable` | The media type whose form has a property schema of another dialect (OA31-079) |
+| `request-media-unchosen` | The binding's `media` or the declarations, and the declared keys (OA31-033, OA31-035) |
+| `request-media-unimplemented` | The media type the client cannot read |
+| `request-unbuildable` | What the client reports, and the setting that would admit the request |
+| `security-unusable` | Why no alternative is usable at the destination (OA31-098, OA31-102) |
+| `server-needs-base-url` | That the server has no base a request can be sent from, and this host accepts no base URL (OA31-130) |
+| `server-scheme-excluded` | That every effective server's scheme is neither `http` nor `https` (OA31-093) |
+| `server-unusable` | The server context names and why it cannot be used |
+| `server-url-unsendable` | The server whose URL with the chosen variables cannot be sent (OA31-091, OA31-093) |
+| `server-variables-unadmitted` | The server URL as declared and the variable whose value its `enum` excludes, with the values it allows, or the variables a server declares; with several servers, each one's reason (OA31-089) |
+| `target-absent` | The binding's path and method |
+| `target-limit` | The client's `limits.target_bytes` |
+| `target-unserialized` | That the target the client built is one the URL parser would change (OA31-091) |
+| `trace-unsendable` | That a TRACE request carries no content or credential, with the alternative elected (OA31-109) |
+| `unsupported-kind` | The binding's source kind and the kinds this provider implements |
 
 A message names only what the document or binding declares, bounds and counts, and JSON
 Pointers into the input value: never a value the caller supplied as input, context or
@@ -250,10 +280,11 @@ before the first request. Some rules need client changes to apply in full; see
 [what waits on the client](#what-waits-on-the-client).
 
 The candidate's conformance corpus runs as a test, `tests/conformance.rs`, through the
-SDK's binding invoker with a scripted transport. Of its 405 vectors, 342 pass and 63 are
-refused before any request where the kinds send one or reach another outcome; none fails.
-The 3.0 kind's delta corpus runs beside it: of its 50 vectors, 45 pass and 5 are refused,
-and none fails. Every vector that does not pass is listed with its reason in
+SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus runs beside
+it. A refusal is one before any request where the kinds send one or reach another outcome,
+and none fails; the test keeps these totals current:
+the 3.1 corpus's 405 vectors give 342 passes and 63 refusals,
+and the 3.0 delta corpus's 50 vectors give 46 passes and 4 refusals. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` or `tests/fixtures/conformance-30/COVERAGE.txt`.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
 the challenge's schema requires, proceeds: it is not refused, and its request goes to the
@@ -281,9 +312,9 @@ which carry no meaning.
   JSON text. An embedded object reaches the client as that member's own exact JSON text,
   never a re-serialization, so its numbers keep their exact values, including integers
   beyond JavaScript's exact range. A string is read as its decoded text.
-- `location` is an absolute URI: the entry document's retrieval URI and the base for its
-  relative references and relative server URLs. Beside a document it is never
-  dereferenced.
+- `location` is an absolute URI with no fragment and no userinfo: the entry document's
+  retrieval URI and the base for its relative references and relative server URLs. Beside
+  a document it is never dereferenced.
 
 Refused for now, as unsupported and before any request:
 
@@ -304,12 +335,15 @@ retrieval, redirects included. Embedded documents use their servers as written.
 
 A member the kinds do not define (`openbindings.openapi.undefined-member`), a `document`
 that is neither an object nor a string, or a `location` that is not an absolute URI (a
-scheme and no fragment, RFC 3986 section 4.3) is invalid source data, and so is an object
-with neither `document` nor `location`. Absent data is not a source of either kind. A
-conformant document never carries data that repeats a member name or holds an unpaired
-surrogate escape; a source check refuses such proposed data as invalid. An absolute URI
-the client cannot use as a document identity, such as one with user information, is
-refused as unsupported.
+scheme and no fragment, RFC 3986 section 4.3) or that holds userinfo (section 3.2.1) is
+invalid source data (OA31-010), and so is an object with neither `document` nor
+`location`. Absent data is not a source of either kind. A conformant document never
+carries data that repeats a member name or holds an unpaired surrogate escape; a source
+check refuses such proposed data as invalid. Another absolute URI the client cannot use as
+a document identity is refused as unsupported. Each rejection's message says what is
+wrong and what to change, such as the kind to use for a description of another OpenAPI
+line. The kind descriptor's source data schema is the kind's, and its titles and
+descriptions mark the forms this implementation refuses: YAML text, and `location` alone.
 
 Put additional `ResourceInput` values in `Options.resources`; a resource supplied for a
 URI counts as a reading of it. Saving an OBI preserves its source; independent cold reload
@@ -402,6 +436,9 @@ What the request carries:
 - `path`, `query`, `header` and `cookie` name declared parameters; `header` names compare
   ignoring ASCII case, the others exactly. An undeclared name or a parameter in another
   location refuses before any request, and so do two `header` members equal ignoring case.
+- A string or member name holding an unpaired surrogate cannot be sent anywhere in the
+  native request (OA31-053): a parameter value holding one refuses, and so does a body
+  under any media type, `text/json`, whose content is the body's own JSON text, included.
 - No schema of the description is evaluated: a value is neither validated against its
   parameter's declared type nor coerced, and a `default` supplies nothing, so a
   parameter's schema, typed or not, in any dialect, never decides whether a call can be
@@ -1276,9 +1313,10 @@ challenge describes.
 
 Some rules of the kinds cannot be applied in full until the pinned client changes. Where
 the adapter could send a request the kinds would not, it refuses instead, which the kinds
-allow; none of these leaves a request unrefused that the kinds would refuse. The redirect
-item is the exception: a followed redirect's next request is the client's to derive, and
-the adapter cannot refuse it without refusing a redirect the kinds follow.
+allow; none of these leaves a request unrefused that the kinds would refuse. A followed
+redirect's next target is no longer among them: the pinned client resolves `Location`
+against the target URL with the URL Standard's parser (`url::Url::join`) and sends its
+serialization, without the fragment, as the kinds do (OA31-114).
 
 - **Multipart parts.** Under OAS's default the client chooses a part's media type from the
   schema it selects for the part, and by the value's JSON type only where that schema's
@@ -1324,9 +1362,10 @@ the adapter cannot refuse it without refusing a redirect the kinds follow.
   challenge as well. One refusal here goes beyond the client's, which the kinds allow: a
   3.0 part schema with a `nullable` that is not a boolean and no `type`.
 - **A `*` inside a media type token.** The client's media parser refuses a type or subtype
-  holding `*` other than a range's own, which RFC 9110 admits. A binding `media`, a
-  declared request key or a part `contentType` such as `application/x*y` is refused here
-  before any challenge, and a pull does not write one.
+  holding `*` other than a range's own, which RFC 9110 admits. A declared request key or a
+  part `contentType` such as `application/x*y` is refused here before any challenge, and a
+  pull does not write one. A binding's `media` holds no `*` at all (OA31-024), so one that
+  does is binding data the kind does not admit (`binding-data-invalid`).
 - **Schema fact work in a 3.0 multipart body.** The client plans a multipart body's parts
   within one `limits.schema_fact_work` budget, and under the 3.0 kind each fact it reads of
   a part's schema charges the length of that schema's `format`. The adapter does not model
@@ -1334,14 +1373,6 @@ the adapter cannot refuse it without refusing a redirect the kinds follow.
   values thousands of characters long, over many parts, can meet a challenge and then be
   refused (`request-unbuildable`). Only that document's callers meet it, and nothing is
   sent.
-- **A redirect's next target.** The client resolves `Location` as RFC 3986 does and writes
-  the result in the normal form of an http URI: scheme and host in lowercase, a default or
-  empty port left out, an empty path as `/`, path and query as written. The kinds send its
-  URL Standard serialization, which differs for a `'` in the query, a percent-encoded dot
-  segment, an IPv4 shorthand, an uncompressed IPv6 address or a percent-encoded host.
-  Native and Fetch hosts refuse a target their URL parser would change, so there such a
-  redirect fails as an exchange failure where the kinds follow it; a custom host sending
-  the prepared target verbatim sends it as the client wrote it.
 
 ## Description and source checking
 
@@ -1399,12 +1430,17 @@ then each non-empty segment of the exact Paths key, joined by `_`. Each segment 
 template braces, replaces characters outside `[A-Za-z0-9_.-]` with `_`, collapses runs
 of `_` and trims them from both ends; a segment left empty contributes nothing.
 `GET /tasks/{id}/comments` gives `get_tasks_id_comments` and `GET /` gives `get`.
-Operations that would share a key each take their derived key, `_`, and the first 8
-lowercase hexadecimal digits of the 64-bit FNV-1a hash of the UTF-8 string
+A unique `operationId` kept exactly is the key whatever else claims it: another
+operation whose key, sanitized or derived, would equal it takes the suffix instead.
+Operations that would share any other key each take their derived key, `_`, and the first
+8 lowercase hexadecimal digits of the 64-bit FNV-1a hash of the UTF-8 string
 `"{lowercase method} {exact Paths key}"`. A suffixed key that still collides uses all
 16 digits. One that collides even then has no key: the pull omits it as
 implementation-unsupported with `openbindings.openapi.operation-key-unresolved` and no
-`item`. No aliases are generated. The binding key is the operation key, `.` and the
+`item`. An added operation whose key is not its `operationId` as written says why, as a
+loss its entry discloses, `openbindings.openapi.operation-id-not-used`: the identifier
+does not fit the key grammar, another operation declares it too, or its key is another
+operation's too. No aliases are generated. The binding key is the operation key, `.` and the
 source key, `getTask.tasks`, so a second source can bind the same operation. Generated
 keys are author-owned and may be renamed consistently.
 
@@ -1426,9 +1462,12 @@ never renamed because of another's qualified name. A declared request body is th
 `body`, required when the Request Body Object is, and a parameter named `body` is
 qualified beside it. A required parameter whose schema admits exactly one value, a
 `const` (3.1) or an `enum` of one item, is no member: its slot is that constant, as an
-`api-version` usually is. An optional parameter whose value could not be sent under the
-kinds, such as a header named `Host` or a query parameter whose style combination OAS
-marks `n/a`, is left out and disclosed. OpenAPI's
+`api-version` usually is, when a call would send it: one a call would refuse, such as
+`null` for a required parameter or an empty string for a path parameter, stays a member,
+and so does every constant of a schema in a dialect this implementation does not read.
+An optional parameter whose value could not be sent under the kinds, such as a header
+named `Host` or a query parameter whose style combination OAS marks `n/a`, is left out and
+disclosed. OpenAPI's
 own `Accept`, `Content-Type` and `Authorization` header parameters are not effective and
 never appear.
 
@@ -1437,7 +1476,8 @@ each member: `{"path": {"id": "id"}, "query": {"id": "query_id"}, "body": "body"
 `{"const": ...}` for a constant slot and `{}` when the target takes nothing. `media` is
 written only when the kinds' media rules would not choose a request media type: then the
 first concrete declared key that can be sent, a JSON type before a form-urlencoded,
-multipart, text or any other type, passing over a form no body is offered under; and then
+multipart, text or any other type, passing over a form no body is offered under and text
+in a charset other than UTF-8 or US-ASCII, which cannot be sent (OA31-074); and then
 a range, `*/*` or `application/*` as `application/json` and `text/*` as `text/plain`. A
 form-urlencoded body is offered unless this implementation sends nothing under it, whatever
 its members, for example when the Media Type schema reference cannot be resolved, or
@@ -1467,7 +1507,9 @@ out of the input and the binding and disclosed as `request-body-not-sendable`. W
 kinds' own choice is a form
 no body is offered under, the only key declared, a required body omits the target as
 `form-body-unimplemented`, or as `request-body-dialect-unusable`, naming OA31-079, when a
-property schema of another dialect makes the body unusable, and an optional one is left
+property schema of another dialect makes the body unusable, or under the form rule that
+makes the body unusable (`form-content-type-unusable`, `form-header-unusable`,
+`form-part-unsendable`), and an optional one is left
 out of the input and the binding and disclosed as `request-body-not-sendable`. The pull's choice and its projection ask the
 one test the content writer answers, and a call and a pull's repair proposals check a
 binding's member map and `media` through one test too. The body member's schema follows
@@ -1499,7 +1541,9 @@ Every schema a reference reaches is relocated under the document's `schemas` and
 reference rewritten to `#/schemas/<key>`: a component under its own name, made to fit the
 key grammar; a whole resource under its file name; anything else under the last name in
 its pointer, `_2` and so on resolving a clash. The entry document's components claim their
-names first, in document order. `readOnly` properties are left out of request-side
+names first: each name already in the key grammar is its own key, then the others, made to
+fit, claim theirs in the order of their pointers, so neither depends on document order.
+Other schemas claim theirs as projection reaches them, which follows document order. `readOnly` properties are left out of request-side
 schemas and `writeOnly` properties out of response-side ones, with their entries in
 `required`; a schema whose request or response side differs from it, itself or through a
 schema it reaches, is relocated again under `<key>-Input` or `<key>-Output`, so
@@ -1519,12 +1563,18 @@ as `{}`, which every value satisfies, so the projection claims nothing the sourc
 the kinds read the request by each value's own JSON type and a response by its media
 (OA31-121), and a response schema is not among a target's dependencies (OA31-023).
 
-Other disclosures, each once per addition: `response-headers-not-projected` when the
+Other disclosures, each once per addition unless it says otherwise: `response-headers-not-projected` when the
 success responses declare headers, which no output carries; `response-schema-not-projected`
 when a success response declares a schema for content that reaches the caller as a string,
 or under a media range;
-`callbacks-not-represented` for an operation's callbacks; `parameter-not-sendable` for a
-parameter left out because its value could not be sent; `request-body-not-sendable` for an
+`callbacks-not-represented` for an operation's callbacks; `parameter-not-sendable` for each
+parameter left out because its value could not be sent, naming it, with `details` holding
+its `in`, `name` and rule; `parameter-constant-unsendable` for each required parameter whose
+one admitted value a call would refuse, such as `null` or an empty path segment, kept as a
+member rather than a constant; `form-member-octets` for each form member whose property
+schema has no `type`, which OAS's default sends as `application/octet-stream` (OA31-078), so
+its value is a Base64 string whose decoded octets are sent; `schema-not-projected` also for
+a text request body whose schema says more than that it is a string; `request-body-not-sendable` for an
 optional request body left out because no body could be sent under its form, or under any
 media it declares; and `server-base-url-required` for a target whose every effective server
 names a scheme the kinds exclude (OA31-093), offered because a base URL of the caller's own
@@ -1572,19 +1622,35 @@ a credential, a cookie or a header parameter (`OA31-109`), `path-key-unusable`
 `ambiguous-path-item-merge` (`OA31-028`), `parameter-name-unusable` (`OA31-067`),
 `cookie-parameter-unusable` (`OA31-072`), `response-media-key-unusable` (`OA31-105`),
 `request-media-unusable` (`OA31-035`), `request-body-dialect-unusable` (`OA31-079`),
-`operation-responses-absent` under the 3.0 kind (`OA30-009`), and
-`security-header-unusable` (`OA31-098`), naming each alternative's schemes and the
-scheme, header or field at fault. A reason several rules decide names the rule that
+`operation-responses-absent` under the 3.0 kind (`OA30-009`), `path-template-unmatched`
+(`OA31-031`), naming the template expression no path parameter corresponds to or the path
+parameter in no template expression, `parameter-declaration-unusable` (`OA31-023`),
+naming by its JSON Pointer the effective parameter whose reference does not resolve in the
+supplied documents, that lacks a string `name` or `in`, or, as a path parameter, does not
+declare `required: true`, `request-charset-unsendable` (`OA31-074`) for a required body
+every key of which is text in another charset than UTF-8 or US-ASCII, the form rules
+naming the member or Encoding Object at fault, `form-content-type-unusable` (`OA31-078`),
+`form-header-unusable` (`OA31-083`) and `form-part-unsendable` for a member the body
+requires whose part declares a content coding (`OA31-084`, or `OA30-019` under the 3.0
+kind), and `security-header-unusable` (`OA31-098`), naming each alternative's schemes and
+the scheme, header or field at fault. Under the 3.0 kind a `mutualTLS` scheme is
+malformed (`OA30-024`) and disables only the alternatives naming it. A reason several rules decide names the rule that
 applies to the target and the parameter that makes it unusable:
 `header-parameter-unusable` under `OA31-104` for a field the kinds own, `OA31-108` for a
 required field a header parameter cannot be sent as, or `OA31-071` for a required name
 that is not a token; and `content-parameter-unusable` under `OA31-063` for a form media
 type or `OA31-074` for a charset other than UTF-8 or US-ASCII. Excluded targets do not
-keep a pull from being complete. An implementation-unsupported omission whose reason may
-be a kind rule's or this implementation's (`server-profile-unimplemented`,
-`form-body-unimplemented`, `operation-description-unavailable`) says so; and only a
-reason of this implementation's alone says that no kind rule declares the target
-invalid or excludes it.
+keep a pull from being complete. An implementation-unsupported omission says what this
+implementation could not represent: `operation-description-unavailable` carries the
+client's own diagnostic and the JSON Pointer of the declaration it names,
+`form-body-unimplemented` the form member at fault and why, or the kind rule that keeps
+one member from being sent when the body does not require it, and
+`security-unimplemented` each alternative and what it needs.
+
+A pull also reports, on every pull and check, each optional parameter of a target it can
+offer that a kind rule makes unsendable, which the operation's input leaves out: an
+`excluded` omission with no `item`, `reasonCode` `openbindings.openapi.parameter-not-sendable`,
+the rule, and `details` holding the target's pointer, the parameter's `in` and `name`.
 
 The adapter fetches nothing, so a reference to a resource the host did not supply
 (`Options::resources`, OA31-016) does not resolve here, and a relative one in a source with
@@ -1672,6 +1738,7 @@ entry's message names every part left unjudged, of either side.
 | An author's output member map with `"*"` where not every success response declares content, or beside header members the content's schema may not admit; or `failure`, with an operation output other than the 2xx's | `unassessed`, `output-adapted`, saying which |
 | A side differing only in members pull cannot judge | `unassessed`, `schema-contract-not-projected` for a schema the projection does not carry whole, `input-map-not-assessed` for a body it has no schema for, naming each member |
 | A side differing in other parts too | `stale`, proposing the side with the operation's own schema for each such member; the message names them |
+| Any stale binding | Its message names what differs: the binding data's members and member map slots, the members the operation's input or output gains, loses or changes, and what it now requires or no longer requires |
 | A pull-written output that differs where the projection leaves part of a source schema out, or a side that differs where no member can be told apart | `unassessed`, `schema-contract-not-projected` |
 | A target this implementation cannot represent | `unassessed`, with its reason |
 | Data carrying a JSONata expression | `unassessed`, `adaptation-unimplemented` |

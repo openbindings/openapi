@@ -15,7 +15,7 @@ use crate::{
     challenge::{Challenge, Credentials, Secret, offered},
     context::{Destination, Supplied},
     request::Totals,
-    stop::{Stop, quoted, refused as refuse, refused_because},
+    stop::{Stop, quoted, refused_because},
 };
 use dynamic_openapi_client::{Credential, RequestBuilder};
 use openbindings::{JsonRef, WorkControl};
@@ -238,16 +238,30 @@ pub(crate) fn distinct(security: &[Alternative]) -> Vec<usize> {
     }
     first.into_values().collect()
 }
-/// Whether an alternative's credentials would share a name only the input's values emit:
-/// a query API key named like an exploded object's member. Such a request cannot be sent
-/// (OA31-099); the name comes from the document and the members from the input, so no
-/// credential is needed to know it.
-fn collides(profile: &Profile, index: usize, emitted: &BTreeSet<&str>) -> bool {
-    !emitted.is_empty()
-        && profile.security[index]
-            .fields
-            .iter()
-            .any(|(location, name)| *location == "query" && emitted.contains(name.as_str()))
+/// The query name a credential of the alternative at `index` would share with a name only
+/// the input's values emit, when one would: a query API key named like an exploded object's
+/// member. Such a request cannot be sent (OA31-099); the name comes from the document and
+/// the members from the input, so no credential is needed to know it.
+fn collision<'p>(profile: &'p Profile, index: usize, emitted: &BTreeSet<&str>) -> Option<&'p str> {
+    if emitted.is_empty() {
+        return None;
+    }
+    profile.security[index]
+        .fields
+        .iter()
+        .find(|(location, name)| *location == "query" && emitted.contains(name.as_str()))
+        .map(|(_, name)| name.as_str())
+}
+/// The refusal of a request whose elected alternative's credential goes in the query
+/// `name`, which the input's values also emit (OA31-099).
+pub(crate) fn credential_collision(name: &str) -> Stop {
+    refused_because(
+        "credential-collision",
+        format!(
+            "A credential of the elected security alternative goes in the query {}, which a member of an exploded form parameter in the request also names, so the request cannot be sent (OA31-099); rename that member, or elect another alternative with context security.",
+            quoted(name)
+        ),
+    )
 }
 
 /// Whether the alternative a context's `security` names, by its exact scheme set, would
@@ -260,19 +274,24 @@ pub(crate) fn named_collides(
     profile: &Profile,
     supplied: &Supplied<'_>,
     emitted: &BTreeSet<&str>,
-) -> bool {
+) -> Result<(), Stop> {
     let Some(set) = &supplied.security else {
-        return false;
+        return Ok(());
     };
-    !emitted.is_empty()
-        && alternatives(profile).iter().any(|(names, index)| {
-            index.is_some_and(|i| {
-                !profile.security[i].defective
-                    && names.len() == set.len()
-                    && names.iter().eq(set.iter())
-                    && collides(profile, i, emitted)
-            })
-        })
+    if emitted.is_empty() {
+        return Ok(());
+    }
+    for (names, index) in alternatives(profile) {
+        if let Some(i) = index
+            && !profile.security[i].defective
+            && names.len() == set.len()
+            && names.iter().eq(set.iter())
+            && let Some(name) = collision(profile, i, emitted)
+        {
+            return Err(credential_collision(name));
+        }
+    }
+    Ok(())
 }
 
 /// Whether an alternative can be used at the destination: one no kind rule disables, and
@@ -404,7 +423,7 @@ pub(crate) fn select<'p>(
                 .min()
                 .unwrap_or(0),
         ) {
-            return refuse("input-limit");
+            return crate::request::input_limit(&options.limits);
         }
         offered(challenge(
             message,
@@ -452,17 +471,27 @@ pub(crate) fn select<'p>(
     };
     // Preserve election: a chosen credentialed alternative cannot be sent on TRACE.
     if profile.trace {
-        return Err(refuse(crate::analysis::TRACE_UNSENDABLE));
+        return Err(refused_because(
+            crate::analysis::TRACE_UNSENDABLE,
+            format!(
+                "The security alternative elected, {}, needs a credential, and a TRACE request carries none (OA31-109); elect the anonymous alternative with context security [] where the operation declares one.",
+                names
+                    .iter()
+                    .map(|n| quoted(n))
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            ),
+        ));
     }
     let alternative = &profile.security[index].schemes;
     // The elected alternative's credentials sharing a name only the input emits make the
     // request one that cannot be sent, before any credential is asked for.
-    if collides(profile, index, emitted) {
-        return Err(refuse("credential-collision"));
+    if let Some(name) = collision(profile, index, emitted) {
+        return Err(credential_collision(name));
     }
     if !names.iter().all(|name| credential(name).is_some()) {
         if !fits(adds(Some(index))) {
-            return Err(refuse("input-limit"));
+            return Err(crate::request::input_limit(&options.limits));
         }
         let one = [chosen];
         return Err(offered(challenge(
@@ -478,10 +507,18 @@ pub(crate) fn select<'p>(
     // Every value is in context, so the totals are known before the client is given them,
     // and a preflight predicts the refusal every call meets.
     if !fits(adds(Some(index))) {
-        return Err(refuse("input-limit"));
+        return Err(crate::request::input_limit(&options.limits));
     }
     for (name, family) in alternative {
-        let value = credential(name).ok_or_else(|| refuse("credential-absent"))?;
+        let value = credential(name).ok_or_else(|| {
+            refused_because(
+                "credential-absent",
+                format!(
+                    "Context holds no credential for the security scheme {} at the destination.",
+                    quoted(name)
+                ),
+            )
+        })?;
         // The client releases the credential to the destination origin alone, and checks
         // the actual request target against it.
         let origins = vec![destination.client.clone()];

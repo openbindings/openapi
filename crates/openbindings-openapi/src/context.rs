@@ -7,11 +7,22 @@
 //! of an origin as the URL Standard's parser and serializer give it: lowercase scheme and
 //! host, IDNA A-labels, a bracketed IPv6 address, and no port when it is the scheme's
 //! default. A key in any other form refuses, so a misspelled origin never counts as absent.
-use crate::stop::{Stop, refused as refuse, refused_because};
+use crate::{
+    request::decodes,
+    stop::{Stop, refused_because},
+};
 
 /// Why a key of context `credentials` is refused. It never repeats the key, which the caller
 /// supplied.
 const ORIGIN_INVALID: &str = "A key of context credentials is not a canonical origin: the ASCII serialization of an origin, with its scheme and host in lowercase, IDNA A-labels, a bracketed IPv6 address, no port when it is the scheme's default and no path, such as https://api.example.com (OA31-129).";
+/// What a refusal of context `security` says.
+const SECURITY_INVALID: &str = "Context security is not an array of distinct scheme names, each a string with no unpaired surrogate (OA31-126, OA31-127); give the scheme names of one security alternative, or [] for the anonymous one.";
+/// What a refusal of context `credentials` says.
+const CREDENTIALS_INVALID: &str = "Context credentials is not an object holding, under each canonical origin, an object of credentials by scheme name, with no string holding an unpaired surrogate (OA31-126, OA31-127).";
+/// What a refusal of context `server` says.
+const SERVER_INVALID: &str = "Context server is not an object holding url, a string naming a declared server, and variables, an object of strings by name, or holding baseUrl alone, with no string holding an unpaired surrogate (OA31-126, OA31-127).";
+/// What a refusal of context `server.baseUrl` says. It never repeats the URL.
+pub(crate) const BASE_URL_INVALID: &str = "Context server.baseUrl is not an absolute http or https URL with no userinfo, query or fragment whose path the URL parser reads unchanged, so it cannot replace the servers (OA31-088).";
 use openbindings::{JsonKind, JsonRef, JsonValue};
 use std::{collections::BTreeSet, net::Ipv6Addr};
 
@@ -45,7 +56,12 @@ impl<'c> Supplied<'c> {
             });
         };
         if context.bytes().len() > context_bytes {
-            return Err(refuse("context-limit"));
+            return Err(refused_because(
+                "context-limit",
+                format!(
+                    "The context passes this host's Options.context_bytes, {context_bytes}, so it is not read."
+                ),
+            ));
         }
         let root = context.view();
         let mut server = root.get("server");
@@ -56,7 +72,8 @@ impl<'c> Supplied<'c> {
         let security = root
             .get("security")
             .map(|names| {
-                let refused = || refuse("context-security-invalid");
+                let refused =
+                    || refused_because("context-security-invalid", SECURITY_INVALID.to_owned());
                 let mut set = BTreeSet::new();
                 for name in names.elements().ok_or_else(refused)? {
                     if !set.insert(name.as_str().ok_or_else(refused)?) {
@@ -68,7 +85,12 @@ impl<'c> Supplied<'c> {
             .transpose()?;
         let credentials = root.get("credentials");
         if let Some(credentials) = credentials {
-            let refused = || refuse("context-credentials-invalid");
+            let refused = || {
+                refused_because(
+                    "context-credentials-invalid",
+                    CREDENTIALS_INVALID.to_owned(),
+                )
+            };
             for entry in credentials.members().ok_or_else(refused)? {
                 let origin = entry.name.as_str().ok_or_else(refused)?;
                 if !is_canonical_origin(origin) {
@@ -95,36 +117,13 @@ impl<'c> Supplied<'c> {
     }
 }
 
-/// Whether every string `value` holds decodes, member names included, at any depth: one
-/// holding an unpaired surrogate does not. The value was admitted within `context_bytes`, so
-/// the walk is bounded by it; it keeps its own stack, so depth costs no recursion.
-fn decodes(value: JsonRef<'_>) -> bool {
-    let mut pending = vec![value];
-    while let Some(value) = pending.pop() {
-        match value.kind() {
-            JsonKind::String if value.as_str().is_none() => return false,
-            JsonKind::Array => pending.extend(value.elements().into_iter().flatten()),
-            JsonKind::Object => {
-                for member in value.members().into_iter().flatten() {
-                    if member.name.as_str().is_none() {
-                        return false;
-                    }
-                    pending.push(member.value);
-                }
-            }
-            _ => {}
-        }
-    }
-    true
-}
-
 /// A `server` the kinds define: `url`, `variables` or both, or `baseUrl` alone;
 /// `variables` maps distinct names to strings. Every string decodes: one holding an unpaired
 /// surrogate refuses, and is never read as absent. A `baseUrl` is an absolute `http` or `https`
 /// URL with no userinfo, query or fragment, whose path the URL Standard's parser reads
 /// unchanged; it is returned serialized, with its JSON text as supplied.
 fn check_server(server: JsonRef<'_>) -> Result<Option<(String, &str)>, Stop> {
-    let refused = || refuse("context-server-invalid");
+    let refused = || refused_because("context-server-invalid", SERVER_INVALID.to_owned());
     let mut names = BTreeSet::new();
     let mut base_url = None;
     for member in server.members().ok_or_else(refused)? {
@@ -138,8 +137,9 @@ fn check_server(server: JsonRef<'_>) -> Result<Option<(String, &str)>, Stop> {
             "url" if member.value.as_str().is_some() => {}
             "baseUrl" => {
                 let written = member.value.as_str().ok_or_else(refused)?;
-                let serialized =
-                    crate::server::normalized(written).ok_or_else(|| refuse("base-url-invalid"))?;
+                let serialized = crate::server::normalized(written).ok_or_else(|| {
+                    refused_because("base-url-invalid", BASE_URL_INVALID.to_owned())
+                })?;
                 base_url = Some((serialized, member.value.text()));
             }
             "variables" => {

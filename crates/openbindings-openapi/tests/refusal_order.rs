@@ -1110,11 +1110,12 @@ async fn a_media_type_with_a_control_character_in_a_parameter_value_is_none() {
                 every_input: false,
             })
             .await;
+            // A kind rule leaves the target out, and the pull names it.
             assert_eq!(
                 omitted(&target).await,
                 [(
                     "/paths/~1upload/post".to_owned(),
-                    "openbindings.openapi.form-body-unimplemented".to_owned()
+                    "openbindings.openapi.form-content-type-unusable".to_owned()
                 )],
                 "{content_type:?}"
             );
@@ -1546,9 +1547,11 @@ async fn an_array_value_reads_its_items_coding_whatever_the_property_type() {
 #[tokio::test]
 async fn a_media_type_with_a_star_inside_a_token_is_an_implementation_limit() {
     // RFC 9110 admits `*` inside a type or subtype token, so `application/x*y` is a media
-    // type, which the kinds send; the client's parser refuses one. A binding `media` or a
+    // type, which the kinds send under a declared key; the client's parser refuses one. A
     // declared key holding one is refused before any challenge as this implementation's
-    // limit, never as a body OA31-035 makes unusable, and a pull does not offer it.
+    // limit, never as a body OA31-035 makes unusable, and a pull does not offer it. A binding
+    // `media` holds no `*` at all (OA31-024), so one holding it is binding data the kind does
+    // not admit.
     let body = |required: bool, keys: &[&str]| {
         let content: serde_json_compat::Map<String, Value> =
             keys.iter().map(|k| ((*k).to_owned(), json!({}))).collect();
@@ -1558,8 +1561,8 @@ async fn a_media_type_with_a_star_inside_a_token_is_an_implementation_limit() {
         })
     };
     for ask in ASKS {
-        // A binding `media` under a range key, with an optional body: a call with a body
-        // refuses, and one without meets the challenge.
+        // A binding `media` holding `*` under a range key: every call refuses, whatever its
+        // input (OA31-024).
         for (key, media) in [("application/*", "application/x*y"), ("*/*", "ap*p/json")] {
             check(Case {
                 name: &format!("{ask:?} {key} {media}"),
@@ -1567,9 +1570,9 @@ async fn a_media_type_with_a_star_inside_a_token_is_an_implementation_limit() {
                 binding: json!({"path": "/upload", "method": "post", "media": media}),
                 context: None,
                 refused: Some(r#"{"body":"AAE="}"#),
-                challenged: Some("{}"),
-                reason: "request-media-unimplemented",
-                every_input: false,
+                challenged: None,
+                reason: "binding-data-invalid",
+                every_input: true,
             })
             .await;
         }

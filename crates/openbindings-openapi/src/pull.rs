@@ -30,7 +30,8 @@ use std::{
     future::{Ready, ready},
 };
 
-const PROFILE_UNSUPPORTED: &str = "This implementation cannot faithfully represent the declared operation profile; the target is not declared invalid or excluded by a kind rule";
+const PROFILE_UNSUPPORTED: &str =
+    "This implementation cannot faithfully represent the declared operation profile.";
 /// The reason a target is excluded when its request body declares only `multipart/*` types
 /// other than `multipart/form-data`, which the kinds exclude (OA31-132).
 pub(crate) const MEDIA_EXCLUDED: &str = "request-media-excluded";
@@ -42,6 +43,24 @@ pub(crate) const MEDIA_UNUSABLE: &str = "request-media-unusable";
 /// member has a property schema of another dialect than OAS's own or JSON Schema 2020-12,
 /// which makes the body unusable (OA31-079).
 pub(crate) const BODY_DIALECT: &str = "request-body-dialect-unusable";
+/// The reason a target is not offered when every key of its required request body is text
+/// in a charset other than UTF-8 or US-ASCII, which cannot be sent (OA31-074).
+pub(crate) const CHARSET_UNSENDABLE: &str = "request-charset-unsendable";
+/// The reasons a target is not offered when its required form body is one a kind rule
+/// makes unusable: an Encoding Object's `contentType` (OA31-078), a required multipart
+/// Encoding header (OA31-083), or a required member whose part declares a content coding
+/// (OA31-084, OA30-019 under the 3.0 kind).
+pub(crate) const FORM_CONTENT_TYPE: &str = "form-content-type-unusable";
+pub(crate) const FORM_HEADER: &str = "form-header-unusable";
+pub(crate) const FORM_PART: &str = "form-part-unsendable";
+/// The reason of a form body a kind rule makes unusable, by the rule ([`crate::form::defect`]).
+pub(crate) fn form_reason(rule: &str) -> &'static str {
+    match rule {
+        "OA31-078" => FORM_CONTENT_TYPE,
+        "OA31-083" => FORM_HEADER,
+        _ => FORM_PART,
+    }
+}
 const MEDIA_EXCLUDED_MESSAGE: &str = "The request body is required and declares only multipart media other than multipart/form-data, which the kind excludes.";
 /// The reasons a kind rule leaves a target out, by reason, reported `excluded` with the rule
 /// (the source-puller interface keeps `implementation-unsupported` for what the kind admits
@@ -51,7 +70,7 @@ const MEDIA_EXCLUDED_MESSAGE: &str = "The request body is required and declares 
 /// kind incorporates each rule but OA30-009, its own. A reason several rules decide names
 /// the one that applies to the target ([`analysis::unusable_parameter`]); the rule here is
 /// the first of them. With what the report says.
-const EXCLUSIONS: [(&str, &str, &str); 19] = [
+const EXCLUSIONS: [(&str, &str, &str); 25] = [
     (MEDIA_EXCLUDED, "OA31-073", MEDIA_EXCLUDED_MESSAGE),
     (
         "security-scheme-excluded",
@@ -138,6 +157,36 @@ const EXCLUSIONS: [(&str, &str, &str); 19] = [
         BODY_DIALECT,
         "OA31-079",
         "A member of the required request body's form has a property schema of a dialect other than OAS's own or JSON Schema 2020-12, which makes the body unusable (OA31-079).",
+    ),
+    (
+        CHARSET_UNSENDABLE,
+        "OA31-074",
+        "Every key of the required request body is text in a charset other than UTF-8 or US-ASCII, which cannot be sent (OA31-074).",
+    ),
+    (
+        analysis::TEMPLATE_UNMATCHED,
+        "OA31-031",
+        "A template expression of the path corresponds to no path parameter, or a path parameter to no template expression, which makes the target unusable (OA31-031).",
+    ),
+    (
+        analysis::DECLARATION_UNUSABLE,
+        "OA31-023",
+        "An effective parameter's declaration is malformed, lacks a field, or holds a reference that does not resolve, which makes the target unusable (OA31-023).",
+    ),
+    (
+        FORM_CONTENT_TYPE,
+        "OA31-078",
+        "An Encoding Object of the required request body's form gives a contentType the kind does not admit, which makes the body unusable (OA31-078).",
+    ),
+    (
+        FORM_HEADER,
+        "OA31-083",
+        "An Encoding Object of the required multipart body requires a part header other than Content-Type, which nothing supplies, so the body is unusable (OA31-083).",
+    ),
+    (
+        FORM_PART,
+        "OA31-084",
+        "A member the required multipart body requires declares a content coding, so its part, and the body, cannot be sent (OA31-084).",
     ),
 ];
 /// What a report and a refusal say of a target whose every security alternative a kind
@@ -241,6 +290,7 @@ impl<T> OpenApi<T> {
             if !bound.contains(&index) {
                 pull.offer(index)?;
             }
+            pull.unsent_parameters(index)?;
         }
         #[cfg(test)]
         self.comparisons
@@ -733,7 +783,7 @@ impl<'a> Pull<'a> {
             return Bound::Absent;
         };
         match BindingData::read(data.view()) {
-            Err(Unacted::Invalid) => Bound::Invalid(index),
+            Err(Unacted::Invalid(_)) => Bound::Invalid(index),
             Err(Unacted::Expression) => Bound::Adapted(index),
             Ok(_) => Bound::Target(index),
         }
@@ -965,7 +1015,7 @@ impl<'a> Pull<'a> {
                 None => Ok(BTreeMap::from([("status", text("current")?)])),
             };
         };
-        let message = proposal.said(STALE);
+        let message = proposal.said(&stale_said(raw.view(), &operation, &proposal));
         let mut fields = BTreeMap::new();
         if let Some(data) = proposal.data {
             self.room(data.len())?;
@@ -1338,6 +1388,9 @@ impl<'a> Pull<'a> {
         }
         let data = projection.data.text().to_owned();
         let losses = projection.losses.clone();
+        let dropped = projection.dropped.clone();
+        let unsent_constants = projection.unsent_constants.clone();
+        let octets = projection.octets.clone();
         let schema_needs = projection.needs.clone();
         let reached = self.reach(index, true, true);
         let (realized, reused) = match self.interface.resolve_operation(key) {
@@ -1403,34 +1456,79 @@ impl<'a> Pull<'a> {
         if reused {
             entry.insert("reused", Json::boolean(true));
         }
-        if !losses.is_empty() {
-            let losses = losses
-                .iter()
-                .map(|code| {
-                    // A schema left out, or an optional body none can be sent under, names
-                    // what the references it depends on need.
-                    let needs = match *code {
-                        projection::SCHEMA_LOSS => Some(schema_needs.clone()),
-                        projection::BODY_LOSS => Some(crate::needs::of_body(
-                            &self.prepared.document,
-                            &unit.operation,
-                            self.prepared.kind,
-                            self.control,
-                        )?),
-                        _ => None,
-                    };
-                    let mut message = projection::loss_message(code).to_owned();
-                    if let Some(sentence) = needs.as_ref().and_then(|n| n.sentence()) {
-                        message.push(' ');
-                        message.push_str(&sentence);
+        if !losses.is_empty() || unit.key_note.is_some() {
+            let mut entries = Vec::new();
+            // An `operationId` the key is not, and why.
+            if let Some(note) = &unit.key_note {
+                entries.push(object(BTreeMap::from([
+                    (
+                        "reasonCode",
+                        text(&crate::qualified("operation-id-not-used"))?,
+                    ),
+                    ("message", text(note)?),
+                ]))?);
+            }
+            for code in &losses {
+                // Each parameter left out, or kept as a member in place of a constant, is
+                // disclosed by itself, naming the parameter and its location.
+                let parameters = match *code {
+                    projection::PARAMETER_LOSS => Some((&dropped, false)),
+                    projection::CONSTANT_LOSS => Some((&unsent_constants, true)),
+                    _ => None,
+                };
+                if *code == projection::OCTETS_LOSS {
+                    for name in &octets {
+                        entries.push(object(BTreeMap::from([
+                            ("reasonCode", text(&crate::qualified(code))?),
+                            ("message", text(&format!(
+                                "The form member {} has no type in its property schema, so OAS's default sends it as application/octet-stream (OA31-078): its value is a Base64 string whose decoded octets are sent, and its schema's other constraints are not carried. A text value is given in Base64.",
+                                crate::stop::quoted(name)
+                            ))?),
+                            ("details", object(BTreeMap::from([("name", text(name)?)]))?),
+                        ]))?);
                     }
-                    object(BTreeMap::from([
-                        ("reasonCode", text(&crate::qualified(code))?),
-                        ("message", text(&message)?),
-                    ]))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            entry.insert("lossy", array(losses)?);
+                    continue;
+                }
+                if let Some((parameters, constant)) = parameters {
+                    for parameter in parameters {
+                        let mut details = BTreeMap::from([
+                            ("in", text(parameter.location)?),
+                            ("name", text(&parameter.name)?),
+                        ]);
+                        if let Some(rule) = parameter.rule {
+                            details.insert("rule", text(rule)?);
+                        }
+                        entries.push(object(BTreeMap::from([
+                            ("reasonCode", text(&crate::qualified(code))?),
+                            ("message", text(&parameter.sentence(constant))?),
+                            ("details", object(details)?),
+                        ]))?);
+                    }
+                    continue;
+                }
+                // A schema left out, or an optional body none can be sent under, names
+                // what the references it depends on need.
+                let needs = match *code {
+                    projection::SCHEMA_LOSS => Some(schema_needs.clone()),
+                    projection::BODY_LOSS => Some(crate::needs::of_body(
+                        &self.prepared.document,
+                        &unit.operation,
+                        self.prepared.kind,
+                        self.control,
+                    )?),
+                    _ => None,
+                };
+                let mut message = projection::loss_message(code).to_owned();
+                if let Some(sentence) = needs.as_ref().and_then(|n| n.sentence()) {
+                    message.push(' ');
+                    message.push_str(&sentence);
+                }
+                entries.push(object(BTreeMap::from([
+                    ("reasonCode", text(&crate::qualified(code))?),
+                    ("message", text(&message)?),
+                ]))?);
+            }
+            entry.insert("lossy", array(entries)?);
         }
         let entry = object(entry)?;
         self.charge(&entry)?;
@@ -1514,34 +1612,7 @@ impl<'a> Pull<'a> {
     /// alternative unusable, and what the declarations it depends on need that this
     /// implementation was not given.
     fn explained(&self, unit: &analysis::Unit, reason: &str) -> Result<String, Error> {
-        let document = &self.prepared.document;
-        let mut message = profile_message(reason).to_owned();
-        if reason == analysis::PARAMETER_REPEATED
-            && let Some(repeated) = analysis::repeated(document, &unit.operation, self.control)?
-        {
-            message.push(' ');
-            message.push_str(&repeated.sentence());
-        }
-        if reason == "security-header-unusable"
-            && let Some(said) =
-                analysis::unusable_security(document, &unit.operation, self.control)?
-        {
-            message.push(' ');
-            message.push_str(&said);
-        }
-        if let Some((_, said)) =
-            analysis::unusable_parameter(&unit.operation, reason, self.control)?
-        {
-            message.push(' ');
-            message.push_str(&said);
-        }
-        let needs =
-            crate::needs::of_target(document, &unit.operation, self.prepared.kind, self.control)?;
-        if let Some(sentence) = needs.sentence() {
-            message.push(' ');
-            message.push_str(&sentence);
-        }
-        Ok(message)
+        explained(self.prepared, unit, reason, self.control)
     }
     /// An implementation-unsupported omission of one target, or an exclusion when a kind
     /// rule leaves it out ([`EXCLUSIONS`]), which names that rule.
@@ -1566,10 +1637,7 @@ impl<'a> Pull<'a> {
     ) -> Result<(), Error> {
         // A reason several rules decide names the one that applies to this target.
         let excluded = match exclusion(reason) {
-            Some((rule, _)) => Some(
-                analysis::unusable_parameter(&unit.operation, reason, self.control)?
-                    .map_or(rule, |(rule, _)| rule),
-            ),
+            Some((rule, _)) => Some(self.rule(unit, reason, rule)?),
             None => None,
         };
         let mut details = BTreeMap::from([("target", text(&unit.source_ref)?)]);
@@ -1601,6 +1669,69 @@ impl<'a> Pull<'a> {
         let entry = object(entry)?;
         self.charge(&entry)?;
         self.omitted.push(entry);
+        Ok(())
+    }
+    /// The rule that leaves `unit` out for `reason`, whose first rule is `first`: of the
+    /// rules a reason may come from, the one that applies to the target.
+    fn rule(
+        &self,
+        unit: &analysis::Unit,
+        reason: &str,
+        first: &'static str,
+    ) -> Result<&'static str, Error> {
+        if let Some((rule, _)) =
+            analysis::unusable_parameter(&unit.operation, reason, self.control)?
+        {
+            return Ok(rule);
+        }
+        Ok(match reason {
+            // The 3.0 kind's own rule replaces OA31-084 (OA30-019).
+            FORM_PART if self.prepared.kind == crate::Kind::OpenApi30 => "OA30-019",
+            analysis::TEMPLATE_UNMATCHED | analysis::DECLARATION_UNUSABLE => {
+                match analysis::declaration_defect(
+                    &self.prepared.document,
+                    &unit.operation,
+                    self.control,
+                )? {
+                    Some(defect) => defect.rule,
+                    None => first,
+                }
+            }
+            _ => first,
+        })
+    }
+    /// An `excluded` omission of each optional parameter of a target pull can offer that a
+    /// kind rule makes unsendable, so it is left out of the operation's input: reported on
+    /// every pull, whether the target is added, judged or already bound, naming the
+    /// parameter, its location and the rule.
+    fn unsent_parameters(&mut self, index: usize) -> Result<(), Error> {
+        let unit = &self.prepared.units[index];
+        let Some(Ok(projection)) = &self.projections[index] else {
+            return Ok(());
+        };
+        let mut entries = Vec::new();
+        for dropped in &projection.dropped {
+            let mut details = BTreeMap::from([("target", text(&unit.source_ref)?)]);
+            details.insert("in", text(dropped.location)?);
+            details.insert("name", text(&dropped.name)?);
+            let mut entry = BTreeMap::from([
+                ("status", text("excluded")?),
+                (
+                    "reasonCode",
+                    text(&crate::qualified(projection::PARAMETER_LOSS))?,
+                ),
+                ("message", text(&dropped.sentence(false))?),
+                ("details", object(details)?),
+            ]);
+            if let Some(rule) = dropped.rule {
+                entry.insert("rule", text(rule)?);
+            }
+            entries.push(object(entry)?);
+        }
+        for entry in entries {
+            self.charge(&entry)?;
+            self.omitted.push(entry);
+        }
         Ok(())
     }
     /// The operation a pull adds for target `index`: the Operation Object's documentation,
@@ -1750,6 +1881,93 @@ impl<'a> Pull<'a> {
     }
 }
 
+/// What a report, and a call's refusal, says of a target this implementation has no profile
+/// or projection for: the reason's message ([`profile_message`]), followed by what the
+/// target's declarations show of it: the parameter a list holds twice, the declaration a
+/// kind rule makes unusable, what makes each security alternative unusable, the request
+/// media or form at fault, the client's own diagnostic for a target it cannot describe, and
+/// what the declarations it depends on need that this implementation was not given.
+pub(crate) fn explained(
+    prepared: &analysis::Prepared,
+    unit: &analysis::Unit,
+    reason: &str,
+    control: &dyn WorkControl,
+) -> Result<String, Error> {
+    let document = &prepared.document;
+    let operation = &unit.operation;
+    let mut message = profile_message(reason).to_owned();
+    let mut add = |said: &str| {
+        message.push(' ');
+        message.push_str(said);
+    };
+    match reason {
+        analysis::PARAMETER_REPEATED => {
+            if let Some(repeated) = analysis::repeated(document, operation, control)? {
+                add(&repeated.sentence());
+            }
+        }
+        analysis::TEMPLATE_UNMATCHED | analysis::DECLARATION_UNUSABLE => {
+            if let Some(defect) = analysis::declaration_defect(document, operation, control)? {
+                add(&defect.sentence);
+            } else if let Ok(d) = operation.describe()
+                && let Some(said) = analysis::unmatched_template(operation.path(), &d.parameters)
+            {
+                add(&said);
+            }
+        }
+        "operation-description-unavailable" => {
+            if let Some(said) = analysis::description_failure(operation) {
+                add(&said);
+            }
+        }
+        "security-header-unusable" | "security-scheme-excluded" | "security-unimplemented" => {
+            if let Some(said) = analysis::unusable_security(document, operation, reason, control)? {
+                add(&said);
+            }
+        }
+        _ => {}
+    }
+    if let Some((_, said)) = analysis::unusable_parameter(operation, reason, control)? {
+        add(&said);
+    }
+    // The request media or form at fault, by the target's profile.
+    if let Ok(profile) = &unit.profile
+        && let Some(body) = &profile.body
+    {
+        match reason {
+            FORM_CONTENT_TYPE | FORM_HEADER | FORM_PART | projection::FORM_UNIMPLEMENTED => {
+                match body.form_defect(None) {
+                    Some(defect) => add(&defect.sentence),
+                    None => {
+                        if let Some(said) = body.form_unprojected(None) {
+                            add(&said);
+                        }
+                    }
+                }
+            }
+            CHARSET_UNSENDABLE => {
+                if let Some(key) = body.unsendable_charset() {
+                    add(&format!(
+                        "The first such key is {}.",
+                        crate::stop::quoted(key)
+                    ));
+                }
+            }
+            "request-media-unchosen" | MEDIA_UNUSABLE => add(&body.unchosen(None)),
+            "request-media-unimplemented" => add(&format!(
+                "The client cannot read one of its keys as a media type, such as one holding * in a token; the keys are {}.",
+                body.keys()
+            )),
+            _ => {}
+        }
+    }
+    let needs = crate::needs::of_target(document, operation, prepared.kind, control)?;
+    if let Some(sentence) = needs.sentence() {
+        add(&sentence);
+    }
+    Ok(message)
+}
+
 /// The rule of the kinds that leaves webhooks out of the targets; the 3.0 kind
 /// incorporates it.
 const WEBHOOK_RULE: &str = "OA31-025";
@@ -1758,7 +1976,7 @@ const WEBHOOK_RULE: &str = "OA31-025";
 /// its reason: a reason a kind rule decides names that rule ([`exclusion`]); a reason that
 /// may come from a kind rule or from this implementation says so; and any other reason is
 /// this implementation's alone.
-fn profile_message(reason: &str) -> &'static str {
+pub(crate) fn profile_message(reason: &str) -> &'static str {
     if let Some((_, message)) = exclusion(reason) {
         return message;
     }
@@ -1770,7 +1988,7 @@ fn profile_message(reason: &str) -> &'static str {
 
 /// The reasons a kind rule or this implementation may give for leaving a target out, with
 /// what the report says of each.
-const KIND_RULES: [(&str, &str); 3] = [
+const KIND_RULES: [(&str, &str); 4] = [
     (
         "operation-description-unavailable",
         "The operation cannot be described here: a declaration it depends on is malformed, or holds a reference that does not resolve here, which may make it unusable (OA31-023), or is one this implementation does not read.",
@@ -1781,9 +1999,229 @@ const KIND_RULES: [(&str, &str); 3] = [
     ),
     (
         crate::projection::FORM_UNIMPLEMENTED,
-        "No body is offered under the required request body's form media: a member a part cannot carry, a schema this implementation does not read, or a member the client refuses.",
+        "No body is offered under the required request body's form media: this implementation offers a form only when it can send every member its schema declares.",
+    ),
+    (
+        "security-unimplemented",
+        "No security alternative is one this implementation can use: each needs a client certificate it does not hold, or a scheme it does not implement.",
     ),
 ];
+
+/// What a stale binding's entry says changed, naming each part the proposal carries: the
+/// binding data's members and member map slots, the members the operation's input or output
+/// gains, loses or changes and what it now requires, and an output removed. [`STALE`] when
+/// nothing more specific can be said.
+fn stale_said(
+    raw: JsonRef<'_>,
+    operation: &openbindings::Operation,
+    proposal: &Proposal,
+) -> String {
+    let mut said = Vec::new();
+    if let Some(data) = &proposal.data
+        && let Ok(new) = JsonValue::parse(data.as_bytes())
+    {
+        said.push(data_changes(raw, new.view()));
+    }
+    for (side, schema, existing) in [
+        ("input", &proposal.input, operation.input()),
+        ("output", &proposal.output, operation.output()),
+    ] {
+        if let Some(schema) = schema
+            && let Ok(new) = JsonValue::parse(schema.as_bytes())
+        {
+            said.push(schema_changes(
+                side,
+                existing.map(|s| s.json()).as_ref().map(JsonValue::view),
+                new.view(),
+            ));
+        }
+    }
+    if proposal.remove_output {
+        said.push(
+            "The source now gives no value from the operation's success responses, so its output would be removed."
+                .to_owned(),
+        );
+    }
+    if said.is_empty() {
+        STALE.to_owned()
+    } else {
+        said.join(" ")
+    }
+}
+
+/// Names quoted and joined for a report: at most six, then how many more.
+fn listed(names: &[String]) -> String {
+    const SHOWN: usize = 6;
+    let shown: Vec<String> = names
+        .iter()
+        .take(SHOWN)
+        .map(|n| crate::stop::quoted(n))
+        .collect();
+    let mut out = match shown.as_slice() {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    };
+    if names.len() > SHOWN {
+        out.push_str(&format!(" and {} more", names.len() - SHOWN));
+    }
+    out
+}
+
+/// What changes between a binding's data and the data a pull proposes: its members, and its
+/// member map's slots by location and parameter name.
+fn data_changes(old: JsonRef<'_>, new: JsonRef<'_>) -> String {
+    let same = |a: Option<JsonRef<'_>>, b: Option<JsonRef<'_>>| match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.to_owned().semantic_eq(&b.to_owned()) == Some(true),
+        _ => false,
+    };
+    let mut parts = Vec::new();
+    let members: Vec<String> = ["path", "method", "media"]
+        .into_iter()
+        .filter(|m| !same(old.get(m), new.get(m)))
+        .map(str::to_owned)
+        .collect();
+    if !members.is_empty() {
+        parts.push(format!("its {}", listed(&members).replace('"', "")));
+    }
+    let (old_map, new_map) = (old.get("input"), new.get("input"));
+    let mut added = Vec::new();
+    let mut dropped = Vec::new();
+    let mut changed = Vec::new();
+    for location in ["path", "query", "header", "cookie"] {
+        let slots = |map: Option<JsonRef<'_>>| -> Vec<(String, JsonValue)> {
+            map.and_then(|m| m.get(location))
+                .and_then(|l| l.members())
+                .into_iter()
+                .flatten()
+                .filter_map(|slot| Some((slot.name.as_str()?.to_owned(), slot.value.to_owned())))
+                .collect()
+        };
+        let (before, after) = (slots(old_map), slots(new_map));
+        for (name, value) in &after {
+            match before.iter().find(|(n, _)| n == name) {
+                None => added.push(format!("{location} {name}")),
+                Some((_, was)) if was.semantic_eq(value) != Some(true) => {
+                    changed.push(format!("{location} {name}"));
+                }
+                Some(_) => {}
+            }
+        }
+        for (name, _) in &before {
+            if !after.iter().any(|(n, _)| n == name) {
+                dropped.push(format!("{location} {name}"));
+            }
+        }
+    }
+    match (
+        old_map.and_then(|m| m.get("body")),
+        new_map.and_then(|m| m.get("body")),
+    ) {
+        (None, Some(_)) => added.push("body".to_owned()),
+        (Some(_), None) => dropped.push("body".to_owned()),
+        (Some(a), Some(b)) if !same(Some(a), Some(b)) => changed.push("body".to_owned()),
+        _ => {}
+    }
+    for (verb, slots) in [("adds", &added), ("drops", &dropped), ("changes", &changed)] {
+        if !slots.is_empty() {
+            parts.push(format!(
+                "{verb} the member map slot{} {}",
+                if slots.len() == 1 { "" } else { "s" },
+                listed(slots)
+            ));
+        }
+    }
+    if parts.is_empty() {
+        return "The binding's data differs from what pull now writes.".to_owned();
+    }
+    let first = parts.remove(0);
+    let lead = if first.starts_with("its ") {
+        format!("The binding's data changes {first}")
+    } else {
+        format!("The binding's data {first}")
+    };
+    if parts.is_empty() {
+        format!("{lead}.")
+    } else {
+        format!("{lead}, and {}.", parts.join(", and "))
+    }
+}
+
+/// What changes between an operation's input or output (`side`) and the schema a pull
+/// proposes: the members its object schema gains, loses or changes, and the members it now
+/// requires or no longer requires. A difference elsewhere is said without names.
+fn schema_changes(side: &str, old: Option<JsonRef<'_>>, new: JsonRef<'_>) -> String {
+    let Some(old) = old else {
+        return format!("The operation gains an {side}.");
+    };
+    // An object schema's members by name; one with no `properties` names none.
+    let properties = |schema: JsonRef<'_>| -> Option<Vec<(String, JsonValue)>> {
+        if schema.kind() != JsonKind::Object {
+            return None;
+        }
+        Some(match schema.get("properties") {
+            None => Vec::new(),
+            Some(properties) => properties
+                .members()?
+                .filter_map(|m| Some((m.name.as_str()?.to_owned(), m.value.to_owned())))
+                .collect(),
+        })
+    };
+    let required = |schema: JsonRef<'_>| -> BTreeSet<String> {
+        schema
+            .get("required")
+            .and_then(|r| r.elements())
+            .into_iter()
+            .flatten()
+            .filter_map(|n| n.as_str().map(str::to_owned))
+            .collect()
+    };
+    let unnamed = format!(
+        "The operation's {side} schema differs from the one the source now gives, beyond the names of its members."
+    );
+    let (Some(before), Some(after)) = (properties(old), properties(new)) else {
+        return unnamed;
+    };
+    let mut added = Vec::new();
+    let mut changed = Vec::new();
+    for (name, value) in &after {
+        match before.iter().find(|(n, _)| n == name) {
+            None => added.push(name.clone()),
+            Some((_, was)) if was.semantic_eq(value) != Some(true) => changed.push(name.clone()),
+            Some(_) => {}
+        }
+    }
+    let dropped: Vec<String> = before
+        .iter()
+        .filter(|(name, _)| !after.iter().any(|(n, _)| n == name))
+        .map(|(name, _)| name.clone())
+        .collect();
+    let (was, now) = (required(old), required(new));
+    let requires: Vec<String> = now.difference(&was).cloned().collect();
+    let releases: Vec<String> = was.difference(&now).cloned().collect();
+    let mut parts = Vec::new();
+    for (verb, names) in [
+        ("adds the member", &added),
+        ("drops the member", &dropped),
+        ("changes the member", &changed),
+        ("now requires", &requires),
+        ("no longer requires", &releases),
+    ] {
+        if !names.is_empty() {
+            let verb = if names.len() > 1 {
+                verb.replace("the member", "the members")
+            } else {
+                verb.to_owned()
+            };
+            parts.push(format!("{verb} {}", listed(names)));
+        }
+    }
+    if parts.is_empty() {
+        return unnamed;
+    }
+    format!("The operation's {side} {}.", parts.join(", "))
+}
 
 /// The `$ref` a schema holds, as written.
 fn reference(schema: JsonRef<'_>) -> Option<&str> {
@@ -2354,7 +2792,10 @@ mod tests {
                     "requestBody": {"content": {"application/json": {}}},
                     "responses": {"204": {"description": "empty"}}
                 },
-                "delete": {"responses": {"204": {"description": "empty"}}}
+                "delete": {
+                    "parameters": [{"name": "petId", "in": "path", "required": true, "schema": {"type": "string"}}],
+                    "responses": {"204": {"description": "empty"}}
+                }
             }}
         });
         let data =
@@ -2406,7 +2847,7 @@ mod tests {
             ),
             (
                 "delete",
-                r#"{"path":"/pets/{petId}","method":"delete","input":{"body":"body"}}"#,
+                r#"{"path":"/pets/{petId}","method":"delete","input":{"path":{"petId":"id"},"body":"body"}}"#,
                 false,
             ),
             (
@@ -2416,8 +2857,14 @@ mod tests {
             ),
             (
                 "delete",
-                r#"{"path":"/pets/{petId}","method":"delete","input":{}}"#,
+                r#"{"path":"/pets/{petId}","method":"delete","input":{"path":{"petId":"id"}}}"#,
                 true,
+            ),
+            // A map with no slot for a required parameter could fill no call.
+            (
+                "delete",
+                r#"{"path":"/pets/{petId}","method":"delete","input":{}}"#,
+                false,
             ),
         ] {
             assert_eq!(usable(data, profile(method)), admitted, "{data}");

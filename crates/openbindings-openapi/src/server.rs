@@ -13,7 +13,7 @@
 //! declarations of a URL that elect as the first does collapse into it, and a call builds
 //! the expansions of the rest within one `target_bytes` budget, so its work does not grow
 //! with how often the document repeats a URL.
-use crate::stop::{Stop, quoted, refused as refuse, refused_because};
+use crate::stop::{Stop, quoted, refused_because};
 use crate::{Error, ErrorKind, check, context::Destination};
 use dynamic_openapi_client::{Cancellation, Document, Operation, exact::Value, uri};
 use openbindings::{JsonRef, JsonValue, WorkControl};
@@ -40,6 +40,8 @@ pub(crate) struct Server {
     target: Option<(String, Destination)>,
     /// Whether this implementation can send to this declaration at all.
     usable: bool,
+    /// Why it cannot, as a refusal says it, when it cannot.
+    unusable: &'static str,
     /// Whether the URL is relative with no base, or resolves against its base to a URL
     /// that is not `http` or `https`: only a base URL of the caller's own can stand for it.
     needs_base: bool,
@@ -153,7 +155,17 @@ impl Server {
         }
         self.url(choice, target_bytes)
             .and_then(|url| Destination::of(&url).map(|d| (url, d)))
-            .ok_or_else(|| refuse("server-url-unsendable"))
+            .ok_or_else(|| self.unsendable(target_bytes))
+    }
+    /// The refusal of a choice of this server whose URL cannot be sent.
+    fn unsendable(&self, target_bytes: usize) -> Stop {
+        refused_because(
+            "server-url-unsendable",
+            format!(
+                "The server {} with the variables chosen does not resolve to an http or https URL with no userinfo, query or fragment, within limits.target_bytes, {target_bytes}, so no request can be sent to it (OA31-091, OA31-093); choose other values or another server.",
+                quoted(&self.url)
+            ),
+        )
     }
     /// The server URL this choice elects, after substitution and resolution, as the URL
     /// Standard serializes it, or `None` when it cannot be sent.
@@ -183,7 +195,7 @@ impl Server {
         if self.duplicates.is_empty() {
             return Ok(Vec::new());
         }
-        let pieces = pieces(&self.url).ok_or_else(|| refuse("server-url-unsendable"))?;
+        let pieces = pieces(&self.url).ok_or_else(|| self.unsendable(target_bytes))?;
         let mut remaining = target_bytes;
         let mut expand = |declared: &BTreeMap<String, Variable>| {
             let value = |name: &str| {
@@ -197,7 +209,13 @@ impl Server {
                     Ok(Some(url))
                 }
                 Err(Unjoined::Unusable) => Ok(None),
-                Err(Unjoined::TooLong) => Err(refuse("target-limit")),
+                Err(Unjoined::TooLong) => Err(refused_because(
+                    "target-limit",
+                    format!(
+                        "The expansions of the server {} declared more than once pass the client's limits.target_bytes, {target_bytes}.",
+                        quoted(&self.url)
+                    ),
+                )),
             }
         };
         let first = expand(&self.variables)?;
@@ -580,7 +598,10 @@ impl Lists {
                     differing.retain(|later| !equivalent(&server.variables, later));
                     server.duplicates = differing;
                 }
-                Some(None) => server.usable = false,
+                Some(None) => {
+                    server.usable = false;
+                    server.unusable = "a later declaration of the same URL has variables that are not Server Variable Objects (OA31-023)";
+                }
             }
             server.live = live;
             charge(budget, server.retained_bytes())?;
@@ -707,6 +728,7 @@ fn declare(
         base: None,
         target: None,
         usable: false,
+        unusable: "",
         needs_base: false,
         excluded: false,
         live: false,
@@ -719,11 +741,17 @@ fn declare(
                 .any(|s| scheme.eq_ignore_ascii_case(s))
         });
     let Some(mut declared) = declared_variables(variables, openapi30, control)? else {
+        server.unusable = if openapi30 {
+            "its variables are not an object of Server Variable Objects, each with a string default and an enum, when it has one, of strings (OA31-023)"
+        } else {
+            "its variables are not an object of Server Variable Objects, each with a string default and an enum, when it has one, of strings that holds the default (OA31-023, OA31-089)"
+        };
         return Ok(server);
     };
     let resolved = with_defaults(&server.url, &mut declared, target_bytes);
     server.variables = declared;
     let Some((resolved, templated)) = resolved? else {
+        server.unusable = "its URL is not a template whose every expression names a declared variable (OA31-023, OA31-089)";
         return Ok(server);
     };
     // A relative URL needs its base, and so does a template: a supplied value can make the
@@ -745,6 +773,11 @@ fn declare(
             && absolute.as_deref().is_none_or(|url| {
                 url::Url::parse(url).is_ok_and(|u| !matches!(u.scheme(), "http" | "https"))
             });
+        server.unusable = if server.excluded {
+            "its scheme is neither http nor https, which the kind excludes (OA31-093)"
+        } else {
+            "its URL with its defaults does not resolve to an http or https URL with no userinfo, query or fragment that the URL parser leaves unchanged (OA31-091, OA31-093)"
+        };
         return Ok(server);
     };
     server.base = base;
@@ -1051,7 +1084,10 @@ pub(crate) fn choose<'s, 'c>(
     point: Option<JsonRef<'c>>,
 ) -> Result<Chosen<'s, 'c>, Stop> {
     if !servers.is_empty() && servers.iter().all(|s| s.excluded) {
-        return Err(refuse("server-scheme-excluded"));
+        return Err(refused_because(
+            "server-scheme-excluded",
+            "Every effective server's scheme is neither http nor https, which the kind excludes (OA31-093); only a base URL of the caller's own in context server.baseUrl, where this host accepts one, can stand for them.".to_owned(),
+        ));
     }
     let url = point.and_then(|p| p.get("url")).and_then(|u| u.as_str());
     let variables = point.and_then(|p| p.get("variables"));
@@ -1114,16 +1150,32 @@ pub(crate) fn choose<'s, 'c>(
         }
     };
     if !server.admits(variables) {
-        return Err(match server.unadmitted(variables) {
-            Some(reason) => refused_because("server-variables-unadmitted", reason),
-            None => refuse("server-variables-unadmitted"),
-        });
+        return Err(refused_because(
+            "server-variables-unadmitted",
+            server.unadmitted(variables).unwrap_or_else(|| {
+                format!(
+                    "Context gives the server {} variables it does not admit (OA31-089).",
+                    quoted(&server.url)
+                )
+            }),
+        ));
     }
     if server.needs_base {
         return Ok(Chosen::BaseUrl);
     }
     if !server.usable {
-        return Err(refuse("server-unusable"));
+        return Err(refused_because(
+            "server-unusable",
+            format!(
+                "The server {} cannot be used: {}; name another effective server with server.url.",
+                quoted(&server.url),
+                if server.unusable.is_empty() {
+                    "this implementation cannot send to it"
+                } else {
+                    server.unusable
+                }
+            ),
+        ));
     }
     Ok(Chosen::Server(server, Choice { url, variables }))
 }
