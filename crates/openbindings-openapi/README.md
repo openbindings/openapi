@@ -1602,6 +1602,17 @@ declare content and the content's schema to provably admit those members and dec
 of them. `failure` maps other responses to values pull does not project, so beside it an
 output is judged only when it equals what the 2xx gives.
 
+A side is judged around each member pull cannot judge: one whose projected schema, or a
+schema it reaches, leaves part of a source schema out, and a body member pull has no schema
+for, because the binding's `media` applies another declared key than the one pull projects,
+or the optional body is one it cannot send. Pull compares the side with each such member's
+schema set to `{}` on both, where the operation's schema is an object holding no reference
+or applicator that could also describe it. When only those members differ, the binding is
+`unassessed`, its message naming each; when another part differs, the binding is `stale`,
+and its proposal keeps the operation's own schema for each such member it declares, so
+applying it never replaces an author's schema with less than the source says. A stale
+entry's message names every part left unjudged, of either side.
+
 | Existing binding | Status |
 | --- | --- |
 | Member map, data and schemas as pull would write them now, `x-` members, the author's response adaptation and an author's `media` for pull's key aside | `current` |
@@ -1610,12 +1621,14 @@ output is judged only when it equals what the 2xx gives.
 | An author's member map that such a change would still leave unusable, as a call admits a binding | `unassessed`, `binding-repair-unavailable` |
 | An author's member map giving the operation's input | `current` |
 | An author's member map giving another input | `stale`, proposing that input |
-| An author's member map with a body slot under a `media` applying another declared key than the one pull projects, a body slot for an optional body pull cannot send, or `"*"` beside members the body's schema may not admit | `unassessed`, `input-map-not-assessed`, saying which |
+| An author's member map with `"*"` beside members the body's schema may not admit, or gathering a body pull has no schema for | `unassessed`, `input-map-not-assessed`, saying which |
 | Input passed as the native request | `unassessed`, `input-not-mapped` |
 | An author's output member map giving the operation's output | `current` |
 | An author's output member map giving another output | `stale`, proposing that output; `non-breaking` where the operation declares none, `dangerous` otherwise |
 | An author's output member map with `"*"` where not every success response declares content, or beside header members the content's schema may not admit; or `failure`, with an operation output other than the 2xx's | `unassessed`, `output-adapted`, saying which |
-| A pull-written side whose schema differs where the projection leaves part of a source schema out | `unassessed`, `schema-contract-not-projected` |
+| A side differing only in members pull cannot judge | `unassessed`, `schema-contract-not-projected` for a schema the projection does not carry whole, `input-map-not-assessed` for a body it has no schema for, naming each member |
+| A side differing in other parts too | `stale`, proposing the side with the operation's own schema for each such member; the message names them |
+| A pull-written output that differs where the projection leaves part of a source schema out, or a side that differs where no member can be told apart | `unassessed`, `schema-contract-not-projected` |
 | A target this implementation cannot represent | `unassessed`, with its reason |
 | Data carrying a JSONata expression | `unassessed`, `adaptation-unimplemented` |
 | Data naming a target that is not valid under the kind, such as one with a member the kinds do not define | `unassessed`, `binding-data-invalid` |

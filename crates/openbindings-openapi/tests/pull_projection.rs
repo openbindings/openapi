@@ -1629,6 +1629,80 @@ async fn an_authored_map_gives_each_member_the_schemas_of_its_slots() {
 }
 
 #[tokio::test]
+async fn authored_maps_are_judged_around_what_pull_cannot_carry() {
+    // An optional body this implementation cannot send, so it projects none, and a
+    // response schema whose reference does not resolve here.
+    let mut api = json!({
+        "openapi": "3.1.2",
+        "info": {"title": "Uploads", "version": "1"},
+        "servers": [{"url": "https://api.example.test"}],
+        "paths": {"/uploads": {"post": {
+            "parameters": [{"name": "name", "in": "query", "required": true, "schema": {"type": "string"}}],
+            "requestBody": {"content": {"multipart/mixed": {"schema": {"type": "string"}}}},
+            "responses": {"200": {
+                "description": "Stored",
+                "content": {"application/json": {"schema": {"$ref": "#/missing"}}}
+            }}
+        }}}
+    });
+    let document = |api: &Value| {
+        sdk::conformant(
+            &json!({
+                "openbindings": "0.2.0",
+                "operations": {"upload": {
+                    "input": {"type": "object", "properties": {
+                        "title": {"type": "string"}, "payload": {"type": "string"}
+                    }, "required": ["title"], "additionalProperties": false},
+                    "output": {"type": "object", "properties": {
+                        "result": {"type": "object", "properties": {"id": {"type": "string"}}},
+                        "id": {"type": "string"}
+                    }, "required": ["result"], "additionalProperties": false}
+                }},
+                "sources": {"api": {"kind": KIND_31, "data": {"document": api.to_string()}}},
+                "bindings": {"upload.api": {"operation": "upload", "source": "api", "data": {
+                    "path": "/uploads", "method": "post",
+                    "input": {"query": {"name": "title"}, "body": "payload"},
+                    "output": {"body": "result", "header": {"X-Id": "id"}}
+                }}}
+            })
+            .to_string(),
+        )
+    };
+    let unsent = "This implementation does not project the optional request body, which it cannot send under its declared media, so it leaves the operation's input member payload unjudged.";
+    let lossy = "This implementation does not carry every source constraint of the operation's output member result, so it leaves it unjudged.";
+    // Only the members pull cannot judge differ: unassessed, naming each.
+    let (result, pulled) = report(document(&api)).await;
+    let upload = entry(&result, "upload.api");
+    assert_eq!(upload["status"], "unassessed", "{result}");
+    assert_eq!(
+        upload["reasonCode"],
+        "openbindings.openapi.input-map-not-assessed"
+    );
+    assert_eq!(upload["message"], format!("{unsent} {lossy}"));
+    assert!(!pulled.complete());
+    // A change to what it can judge is proposed, keeping the operation's own schema for
+    // each member it cannot, and the entry still names them.
+    api["paths"]["/uploads"]["post"]["parameters"][0]["schema"]["maxLength"] = json!(64);
+    let (result, pulled) = report(document(&api)).await;
+    let upload = entry(&result, "upload.api");
+    assert_eq!(upload["status"], "stale", "{result}");
+    assert_eq!(upload["change"], "dangerous");
+    assert_eq!(
+        upload["proposal"],
+        json!({"input": {"type": "object", "properties": {
+            "title": {"type": "string", "maxLength": 64}, "payload": {"type": "string"}
+        }, "required": ["title"], "additionalProperties": false}})
+    );
+    assert_eq!(
+        upload["message"],
+        format!(
+            "The binding or its operation differs from what the source now describes. {unsent} {lossy}"
+        )
+    );
+    assert!(pulled.complete());
+}
+
+#[tokio::test]
 async fn an_output_map_gives_an_object_of_the_content_and_header_fields() {
     let mut api = json!({
         "openapi": "3.1.2",
