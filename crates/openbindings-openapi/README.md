@@ -610,8 +610,9 @@ cannot be sent or that names a field the kinds own
 location, a credential sharing a declared parameter's name in its location, or a
 `mutualTLS` scheme, for which this implementation holds no client certificate. When no
 alternative is usable at the destination, the
-call cannot be sent and refuses; a target whose every alternative has a defect is not
-offered by a pull (`security-header-unusable`). A credential of the elected alternative
+call cannot be sent and refuses; a target whose every alternative has a defect a kind
+rule names is not offered by a pull, which reports it `excluded` under `OA31-098`
+(`security-header-unusable`). A credential of the elected alternative
 sharing a name only the input emits, a query API key named like a member of an exploded
 `form` object, cannot be sent (`credential-collision`). Election never depends on the
 input, so when context `security` names that alternative, the call refuses before any
@@ -1213,7 +1214,10 @@ defect a kind rule names disables only its alternative: two credentials at one n
 location (header names compared ignoring case), an API key whose name is not a token, a
 header API key an API key cannot use ([fields the kinds set](#fields-the-kinds-set)), or
 a credential sharing a declared parameter's name. An operation whose every alternative
-has such a defect is not offered. Other supported operations survive.
+has such a defect is not offered: OA31-098 leaves it out, so a pull reports it `excluded`
+under `OA31-098` (`openbindings.openapi.security-header-unusable`), its message naming each
+alternative by its schemes, in document order, with the scheme, header or field at fault.
+Other supported operations survive.
 Missing runtime credentials are not schema loss or a reason to exclude an otherwise
 supported operation; a pull reports no runtime prerequisites, which the call's
 challenge describes.
@@ -1504,7 +1508,12 @@ alternative naming an http scheme other than basic or bearer under `OA31-098`
 (`security-scheme-excluded`), every effective server of another scheme than `http` or
 `https`, when the host accepts no base URL of the caller's own in their place, under
 `OA31-093` (`server-scheme-excluded`), and a required parameter whose style
-combination OAS marks `n/a` under `OA31-059` (`parameter-style-unusable`). A TRACE target requiring content, a credential, a cookie or a header parameter is omitted
+combination OAS marks `n/a` under `OA31-059` (`parameter-style-unusable`). A target
+OA31-098 leaves no usable security alternative, for the other defects it names, is left
+out by that rule too, and reported `excluded` under `OA31-098`
+(`security-header-unusable`), naming each alternative's schemes and the scheme, header
+or field at fault: the source-puller interface keeps `implementation-unsupported` for
+what the kind admits and this implementation did not represent. A TRACE target requiring content, a credential, a cookie or a header parameter is omitted
 with `trace-unsendable` (OA31-109). An
 implementation-unsupported omission whose reason is a kind rule short of an exclusion, a
 "cannot be sent" pin or an unusable declaration such as `path-key-unusable` (OA31-091),

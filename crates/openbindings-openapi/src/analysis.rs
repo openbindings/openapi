@@ -810,95 +810,7 @@ fn profile(
         }
     };
     let entry = document.root().source_context().id;
-    let security = d
-        .security
-        .iter()
-        .map(|a| {
-            use crate::security::{Alternative, Family};
-            use dynamic_openapi_client::inspect::SecurityScheme;
-            let mut alternative = Alternative::default();
-            for r in &a.requirements {
-                // A requirement's scope or role names never change the request; an OAuth
-                // or OpenID Connect scheme's facts go to the challenge's `oauth2` annotation,
-                // unless the scheme was declared in a resource obtained by reference: its
-                // URLs would choose where an application sends the user to sign in, and such
-                // a resource is live input.
-                let declared_here = r.declaration.target.source_context().id == entry;
-                let (family, location, name) = match &r.scheme {
-                    SecurityScheme::Bearer { .. } => (Family::Bearer, "header", "authorization"),
-                    SecurityScheme::OAuth2 { flows } => {
-                        if declared_here {
-                            alternative
-                                .oauth2
-                                .insert(r.name.clone(), oauth2(flows, None, &r.scopes));
-                        }
-                        (Family::Bearer, "header", "authorization")
-                    }
-                    SecurityScheme::OpenIdConnect { url } => {
-                        if declared_here {
-                            alternative
-                                .oauth2
-                                .insert(r.name.clone(), oauth2(&[], Some(url), &r.scopes));
-                        }
-                        (Family::Bearer, "header", "authorization")
-                    }
-                    SecurityScheme::Basic => (Family::Basic, "header", "authorization"),
-                    SecurityScheme::ApiKey { name, location } => {
-                        let location = match location {
-                            ParameterLocation::Header => "header",
-                            ParameterLocation::Query => "query",
-                            ParameterLocation::Cookie => "cookie",
-                            _ => return Err("security-unimplemented"),
-                        };
-                        (Family::Key(location), location, name.as_str())
-                    }
-                    // An `http` scheme other than `basic` and `bearer` makes its alternative
-                    // unusable (OA31-098), a scheme the kinds exclude (OA31-132); other
-                    // alternatives stay usable. The scheme's own `type` decides: the client
-                    // labels such a scheme `http:<scheme>` but passes any other `type` it
-                    // does not know through as written, which may read the same.
-                    SecurityScheme::Unsupported { .. }
-                        if r.declaration
-                            .target
-                            .get("type")
-                            .is_some_and(|t| t.as_str() == Some("http")) =>
-                    {
-                        alternative.defective = true;
-                        alternative.excluded = true;
-                        alternative.schemes.insert(r.name.clone(), Family::Excluded);
-                        continue;
-                    }
-                    // A `mutualTLS` scheme needs a client certificate the host presents,
-                    // and this implementation holds none, which makes its alternative
-                    // unusable (OA31-098); other alternatives stay usable.
-                    SecurityScheme::MutualTls => {
-                        alternative.certificate = true;
-                        alternative
-                            .schemes
-                            .insert(r.name.clone(), Family::Certificate);
-                        continue;
-                    }
-                    _ => return Err("security-unimplemented"),
-                };
-                // An API key whose name is not a token, a header API key at a field that
-                // cannot be sent or that the kinds own, and two credentials at one name of a
-                // location, make the alternative unusable; other alternatives stay usable.
-                // Header names compare ignoring case; query and cookie names exactly.
-                let compared = if location == "header" {
-                    name.to_ascii_lowercase()
-                } else {
-                    name.to_owned()
-                };
-                alternative.defective |= (matches!(family, Family::Key(_))
-                    && (!token(name)
-                        || (location == "header"
-                            && (unsendable_header(name) || owned_header(name)))))
-                    || !alternative.fields.insert((location, compared));
-                alternative.schemes.insert(r.name.clone(), family);
-            }
-            Ok(alternative)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let security = alternatives(&d, entry)?;
     let servers = servers
         .effective(
             document,
@@ -1058,29 +970,21 @@ fn profile(
     // A credential sharing a name with a declared parameter of its location makes its
     // alternative unusable; with every alternative unusable, no call can be made.
     let mut security = security;
-    for alternative in &mut security {
-        alternative.defective |= alternative.fields.iter().any(|(location, name)| {
-            parameters
-                .get(location)
-                .is_some_and(|p| p.contains_key(name))
-        });
+    collide(&mut security, |location, name| {
+        parameters
+            .get(location)
+            .is_some_and(|p| p.contains_key(name))
+    });
+    if let Some(reason) = unusable(&security) {
+        return Err(reason.into());
     }
-    // With every alternative needing a scheme the kinds exclude, the target is excluded under
-    // OA31-098, which applies that exclusion. When one is unusable only for the client
-    // certificate this implementation does not hold, an implementation holding one could
-    // call the target, so the limit is this implementation's.
-    if !security.is_empty() && security.iter().all(|a| a.defective || a.certificate) {
-        return Err(if security.iter().all(|a| a.excluded) {
-            "security-scheme-excluded".into()
-        } else if security.iter().any(|a| !a.defective) {
-            "security-unimplemented".into()
-        } else {
-            "security-header-unusable".into()
-        });
-    }
-    for alternative in &mut security {
-        alternative.defective |= alternative.certificate;
-    }
+    let security: Vec<_> = security
+        .into_iter()
+        .map(|(mut alternative, _)| {
+            alternative.defective |= alternative.certificate;
+            alternative
+        })
+        .collect();
     // OAS 3.0.4 makes consumers ignore the request body where HTTP leaves request content
     // vague, and RFC 9110 gives OPTIONS and TRACE content no use (OA30-013): such a target
     // has no Request Body Object, whatever its Operation Object declares.
@@ -1188,6 +1092,247 @@ fn representation(
 }
 /// Header names an API key cannot be sent at: connection-specific fields, framing and
 /// protocol negotiation, `Host`, `Cookie`, and every `Proxy-` field.
+/// What makes a security alternative unusable (OA31-098), as a report names it: the scheme,
+/// or the field a credential goes in, each as the document declares it.
+pub(crate) enum Defect {
+    /// An `http` scheme other than `basic` and `bearer`, which the kinds exclude
+    /// (OA31-132).
+    Excluded(String),
+    /// A `mutualTLS` scheme, for which this implementation holds no client certificate.
+    Certificate(String),
+    /// An API key whose name is not a token.
+    KeyName(String),
+    /// A header API key at a field an API key cannot use: the scheme and the field.
+    KeyHeader(String, String),
+    /// Two credentials at one name of a location: the location and the name.
+    Shared(&'static str, String),
+    /// A credential at the name of a declared parameter of its location.
+    Parameter(&'static str, String),
+}
+impl Defect {
+    /// What a report says of it.
+    fn phrase(&self) -> String {
+        use crate::stop::quoted;
+        match self {
+            Self::Excluded(scheme) => format!(
+                "{} is an http scheme other than basic or bearer, which the kind excludes (OA31-132)",
+                quoted(scheme)
+            ),
+            Self::Certificate(scheme) => format!(
+                "{} is a mutualTLS scheme, and this implementation holds no client certificate",
+                quoted(scheme)
+            ),
+            Self::KeyName(scheme) => {
+                format!("the API key {} is named by no token", quoted(scheme))
+            }
+            Self::KeyHeader(scheme, field) => format!(
+                "the API key {} goes in the header {}, which an API key cannot use (OA31-104, OA31-108, OA31-114)",
+                quoted(scheme),
+                quoted(field)
+            ),
+            Self::Shared(location, name) => format!(
+                "two of its credentials go in the {location} {}",
+                quoted(name)
+            ),
+            Self::Parameter(location, name) => format!(
+                "a credential goes in the {location} {}, which a declared parameter names",
+                quoted(name)
+            ),
+        }
+    }
+}
+
+/// Each effective security alternative of the described operation `d`, with what makes it
+/// unusable, empty when nothing does. A requirement's scope or role names never change the
+/// request; an OAuth or OpenID Connect scheme's facts go to the challenge's `oauth2`
+/// annotation, unless the scheme was declared outside the entry document, `entry`: its URLs
+/// would choose where an application sends the user to sign in, and such a resource is
+/// live input. `Err` for a scheme this implementation does not implement. A defect
+/// disables only the alternative that has it.
+fn alternatives(
+    d: &dynamic_openapi_client::inspect::EffectiveOperationDescription,
+    entry: usize,
+) -> Result<Vec<(crate::security::Alternative, Vec<Defect>)>, &'static str> {
+    use crate::security::{Alternative, Family};
+    use dynamic_openapi_client::inspect::SecurityScheme;
+    let mut security = Vec::with_capacity(d.security.len());
+    for a in &d.security {
+        let mut alternative = Alternative::default();
+        let mut defects = Vec::new();
+        for r in &a.requirements {
+            let declared_here = r.declaration.target.source_context().id == entry;
+            let (family, location, name) = match &r.scheme {
+                SecurityScheme::Bearer { .. } => (Family::Bearer, "header", "authorization"),
+                SecurityScheme::OAuth2 { flows } => {
+                    if declared_here {
+                        alternative
+                            .oauth2
+                            .insert(r.name.clone(), oauth2(flows, None, &r.scopes));
+                    }
+                    (Family::Bearer, "header", "authorization")
+                }
+                SecurityScheme::OpenIdConnect { url } => {
+                    if declared_here {
+                        alternative
+                            .oauth2
+                            .insert(r.name.clone(), oauth2(&[], Some(url), &r.scopes));
+                    }
+                    (Family::Bearer, "header", "authorization")
+                }
+                SecurityScheme::Basic => (Family::Basic, "header", "authorization"),
+                SecurityScheme::ApiKey { name, location } => {
+                    let location = match location {
+                        ParameterLocation::Header => "header",
+                        ParameterLocation::Query => "query",
+                        ParameterLocation::Cookie => "cookie",
+                        _ => return Err("security-unimplemented"),
+                    };
+                    (Family::Key(location), location, name.as_str())
+                }
+                // An `http` scheme other than `basic` and `bearer` makes its alternative
+                // unusable (OA31-098), a scheme the kinds exclude (OA31-132). The scheme's
+                // own `type` decides: the client labels such a scheme `http:<scheme>` but
+                // passes any other `type` it does not know through as written, which may
+                // read the same.
+                SecurityScheme::Unsupported { .. }
+                    if r.declaration
+                        .target
+                        .get("type")
+                        .is_some_and(|t| t.as_str() == Some("http")) =>
+                {
+                    alternative.defective = true;
+                    alternative.excluded = true;
+                    alternative.schemes.insert(r.name.clone(), Family::Excluded);
+                    defects.push(Defect::Excluded(r.name.clone()));
+                    continue;
+                }
+                // A `mutualTLS` scheme needs a client certificate the host presents, and
+                // this implementation holds none, which makes its alternative unusable
+                // (OA31-098).
+                SecurityScheme::MutualTls => {
+                    alternative.certificate = true;
+                    alternative
+                        .schemes
+                        .insert(r.name.clone(), Family::Certificate);
+                    defects.push(Defect::Certificate(r.name.clone()));
+                    continue;
+                }
+                _ => return Err("security-unimplemented"),
+            };
+            // An API key whose name is not a token, a header API key at a field that cannot
+            // be sent or that the kinds own, and two credentials at one name of a location,
+            // make the alternative unusable. Header names compare ignoring case; query and
+            // cookie names exactly.
+            let compared = if location == "header" {
+                name.to_ascii_lowercase()
+            } else {
+                name.to_owned()
+            };
+            if matches!(family, Family::Key(_)) {
+                if !token(name) {
+                    defects.push(Defect::KeyName(r.name.clone()));
+                } else if location == "header" && (unsendable_header(name) || owned_header(name)) {
+                    defects.push(Defect::KeyHeader(r.name.clone(), name.to_owned()));
+                }
+            }
+            if !alternative.fields.insert((location, compared.clone())) {
+                defects.push(Defect::Shared(location, compared));
+            }
+            alternative.schemes.insert(r.name.clone(), family);
+        }
+        // A `mutualTLS` scheme alone leaves `certificate` to say so.
+        alternative.defective |= defects
+            .iter()
+            .any(|defect| !matches!(defect, Defect::Certificate(_)));
+        security.push((alternative, defects));
+    }
+    Ok(security)
+}
+
+/// Make each alternative with a credential at the name of a declared parameter of its
+/// location unusable (OA31-098); `declared` says whether a parameter of that location and
+/// name, a header's in lowercase, is declared.
+fn collide(
+    security: &mut [(crate::security::Alternative, Vec<Defect>)],
+    declared: impl Fn(&str, &str) -> bool,
+) {
+    for (alternative, defects) in security {
+        for (location, name) in &alternative.fields {
+            if declared(location, name) {
+                alternative.defective = true;
+                defects.push(Defect::Parameter(location, name.clone()));
+            }
+        }
+    }
+}
+
+/// Why no alternative of `security` is usable, `None` when one is or none is declared: every
+/// one names a scheme the kinds exclude (`security-scheme-excluded`); one is unusable only
+/// for the client certificate this implementation does not hold, so an implementation
+/// holding one could call the target (`security-unimplemented`); or a kind rule makes each
+/// one unusable (`security-header-unusable`).
+fn unusable(security: &[(crate::security::Alternative, Vec<Defect>)]) -> Option<&'static str> {
+    if security.is_empty() || security.iter().any(|(_, defects)| defects.is_empty()) {
+        return None;
+    }
+    Some(if security.iter().all(|(a, _)| a.excluded) {
+        "security-scheme-excluded"
+    } else if security.iter().any(|(a, _)| !a.defective) {
+        "security-unimplemented"
+    } else {
+        "security-header-unusable"
+    })
+}
+
+/// What a report says of a target whose security alternatives a kind rule makes each
+/// unusable (`security-header-unusable`): each distinct alternative by its scheme names,
+/// and what makes it unusable. `None` when the operation cannot be described again or has
+/// a usable alternative.
+pub(crate) fn unusable_security(
+    document: &Document,
+    operation: &Operation,
+    control: &dyn WorkControl,
+) -> Result<Option<String>, Error> {
+    use crate::stop::quoted;
+    check(control)?;
+    let Ok(d) = operation.describe() else {
+        return Ok(None);
+    };
+    let entry = document.root().source_context().id;
+    let Ok(mut security) = alternatives(&d, entry) else {
+        return Ok(None);
+    };
+    let declared: BTreeSet<(&str, String)> = d
+        .parameters
+        .iter()
+        .map(|p| match p.location() {
+            ParameterLocation::Path => ("path", p.name().to_owned()),
+            ParameterLocation::Query => ("query", p.name().to_owned()),
+            ParameterLocation::Header => ("header", p.name().to_ascii_lowercase()),
+            ParameterLocation::Cookie => ("cookie", p.name().to_owned()),
+        })
+        .collect();
+    collide(&mut security, |location, name| {
+        declared.contains(&(location, name.to_owned()))
+    });
+    if unusable(&security) != Some("security-header-unusable") {
+        return Ok(None);
+    }
+    let mut seen = BTreeSet::new();
+    let mut said = Vec::new();
+    for (alternative, defects) in &security {
+        check(control)?;
+        let names: Vec<String> = alternative.schemes.keys().map(|n| quoted(n)).collect();
+        let names = names.join(" and ");
+        if !seen.insert(names.clone()) {
+            continue;
+        }
+        let phrases: Vec<String> = defects.iter().map(Defect::phrase).collect();
+        said.push(format!("{names}: {}", phrases.join(", and ")));
+    }
+    Ok(Some(format!("{}.", said.join("; "))))
+}
+
 fn unsendable_header(name: &str) -> bool {
     const NAMES: [&str; 11] = [
         "connection",

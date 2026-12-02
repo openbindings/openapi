@@ -133,14 +133,29 @@ async fn an_operation_whose_only_alternative_has_an_unsendable_api_key_is_unusab
             });
             let src = source(kind, &document, None);
             let result = sdk::pulled(&OpenApi::default(), kind, &src.data).await;
+            // OA31-098 leaves the target no usable alternative: a kind rule leaves it out,
+            // so it is excluded under that rule, naming the scheme and the header.
             assert!(
                 sdk::omissions(&result).contains(&(
                     "/paths/~1keyed/get".to_owned(),
-                    "implementation-unsupported".to_owned(),
+                    "excluded".to_owned(),
                     "openbindings.openapi.security-header-unusable".to_owned()
                 )),
                 "{version} {name}"
             );
+            let report = sdk::result_json(&result)["report"].clone();
+            let entry = report["omitted"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["details"]["target"] == "/paths/~1keyed/get")
+                .unwrap()
+                .clone();
+            assert_eq!(entry["rule"], "OA31-098", "{version} {name}");
+            let expected = format!(
+                "Every security alternative is unusable under OA31-098, so no call can elect one. \"Key\": the API key \"Key\" goes in the header \"{name}\", which an API key cannot use (OA31-104, OA31-108, OA31-114)."
+            );
+            assert_eq!(entry["message"], expected, "{version} {name}");
             let seen = Seen::default();
             let provider = OpenApi::default().with_transport(host(seen.clone()));
             let context = json!({"credentials": {ORIGIN: {"Key": "fixture-key"}}});

@@ -932,3 +932,71 @@ async fn a_security_scheme_typed_like_the_clients_http_label_is_not_an_http_sche
         assert!(entry.get("rule").is_none(), "{version}");
     }
 }
+
+#[tokio::test]
+async fn a_target_oa31_098_leaves_no_usable_alternative_is_excluded_naming_each_defect() {
+    // OA31-098 makes an alternative unusable when two of its credentials go in one header, a
+    // header API key names a field an API key cannot use (OA31-108), or a credential shares a
+    // declared parameter's name. A target with no usable alternative is left out by that
+    // rule, so a pull reports it excluded under it, naming each alternative's schemes and
+    // the field at fault, in document order; a call refuses.
+    for (kind, version) in KINDS {
+        let mut document = document(version);
+        let schemes = &mut document["components"]["securitySchemes"];
+        schemes["Login"] = json!({"type": "http", "scheme": "basic"});
+        schemes["CookieKey"] = json!({"type": "apiKey", "in": "header", "name": "Cookie"});
+        schemes["Digest"] = json!({"type": "http", "scheme": "digest"});
+        let paths = document["paths"].as_object_mut().unwrap();
+        let get = |security: Value| json!({"get": {"security": security, "responses": {"204": {"description": "empty"}}}});
+        paths.insert("/two".into(), get(json!([{"Login": [], "Token": []}])));
+        paths.insert("/cookie".into(), get(json!([{"CookieKey": []}])));
+        let mut collide = get(json!([{"Key": []}, {"Digest": []}]));
+        collide["get"]["parameters"] =
+            json!([{"name": "x-key", "in": "header", "schema": {"type": "string"}}]);
+        paths.insert("/collide".into(), collide);
+        let src = source(kind, &document, None);
+        let result = sdk::pulled(&OpenApi::default(), &src.kind, &src.data).await;
+        let report = sdk::result_json(&result)["report"].clone();
+        let omitted = report["omitted"].as_array().unwrap();
+        let base =
+            "Every security alternative is unusable under OA31-098, so no call can elect one.";
+        for (path, said) in [
+            (
+                "two",
+                r#""Login" and "Token": two of its credentials go in the header "authorization"."#,
+            ),
+            (
+                "cookie",
+                r#""CookieKey": the API key "CookieKey" goes in the header "Cookie", which an API key cannot use (OA31-104, OA31-108, OA31-114)."#,
+            ),
+            (
+                "collide",
+                r#""Key": a credential goes in the header "x-key", which a declared parameter names; "Digest": "Digest" is an http scheme other than basic or bearer, which the kind excludes (OA31-132)."#,
+            ),
+        ] {
+            let entry = omitted
+                .iter()
+                .find(|e| e["details"]["target"] == format!("/paths/~1{path}/get"))
+                .unwrap_or_else(|| panic!("{version} {path}: {omitted:?}"));
+            assert_eq!(entry["status"], "excluded", "{version} {path}");
+            assert_eq!(
+                entry["reasonCode"], "openbindings.openapi.security-header-unusable",
+                "{version} {path}"
+            );
+            assert_eq!(entry["rule"], "OA31-098", "{version} {path}");
+            assert_eq!(
+                entry["message"],
+                format!("{base} {said}"),
+                "{version} {path}"
+            );
+            assert_eq!(
+                send(&src, &format!("/{path}"), Some(&context(&["Token", "Key"])))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED",
+                "{version} {path}"
+            );
+        }
+    }
+}

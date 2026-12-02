@@ -363,10 +363,18 @@ pub async fn suite(v30: bool) {
             "{n}"
         );
     }
-    let roles_in_30 = v30.then_some("roles");
-    for n in ["unknown", "mtls", "collision", "key-collision"]
-        .into_iter()
-        .chain(roles_in_30)
+    // A scheme this implementation does not implement, or a sole mutualTLS alternative, for
+    // which it holds no client certificate, is this implementation's limit; two credentials
+    // in one header leave no alternative OA31-098 allows, so a kind rule excludes the target.
+    let roles_in_30 = v30.then_some(("roles", "implementation-unsupported"));
+    for (n, status) in [
+        ("unknown", "implementation-unsupported"),
+        ("mtls", "implementation-unsupported"),
+        ("collision", "excluded"),
+        ("key-collision", "excluded"),
+    ]
+    .into_iter()
+    .chain(roles_in_30)
     {
         let s = source(kind, &variants[n].to_string());
         let seen = Rc::new(Seen::default());
@@ -388,10 +396,10 @@ pub async fn suite(v30: bool) {
         );
         assert_eq!(seen.calls.get(), 0);
         let (result, pulled) = pull(&OpenApi::default(), s.alone("api"), "api").await;
-        assert!(omitted(&result).contains(&(
-            "/paths/~1items/get".to_owned(),
-            "implementation-unsupported".to_owned()
-        )));
+        assert!(
+            omitted(&result).contains(&("/paths/~1items/get".to_owned(), status.to_owned())),
+            "{n}"
+        );
         assert!(!pulled.operations().is_empty());
     }
     // An http scheme other than basic or bearer disables only its own alternative
@@ -1021,20 +1029,18 @@ pub async fn additional_admission(v30: bool) {
         doc["components"]["securitySchemes"]["PartnerKey"]["name"] = json!(header);
         let src = source(kind, &doc.to_string());
         let (result, _) = pull(&OpenApi::default(), src.alone("api"), "api").await;
-        assert!(omitted(&result).contains(&(
-            "/paths/~1items~1new/post".to_owned(),
-            "implementation-unsupported".to_owned()
-        )));
+        // OA31-098 leaves the target no usable alternative, so a kind rule excludes it.
+        assert!(
+            omitted(&result)
+                .contains(&("/paths/~1items~1new/post".to_owned(), "excluded".to_owned()))
+        );
     }
     base["components"]["securitySchemes"]["SecondToken"] = json!({"type":"http","scheme":"bearer"});
     base["paths"]["/items"]["get"]["security"] = json!([{"ServiceToken":[],"SecondToken":[]}]);
     let src = source(kind, &base.to_string());
     let (result, pulled) = pull(&OpenApi::default(), src.alone("api"), "api").await;
     assert!(offered(&pulled, "/items", "get").is_none());
-    assert!(omitted(&result).contains(&(
-        "/paths/~1items/get".to_owned(),
-        "implementation-unsupported".to_owned()
-    )));
+    assert!(omitted(&result).contains(&("/paths/~1items/get".to_owned(), "excluded".to_owned())));
     let src = source(kind, text);
     for token in ["", " ", "bad\r\nheader"] {
         let mut c = context(&["PartnerKey"]);

@@ -40,14 +40,21 @@ pub(crate) const MEDIA_UNUSABLE: &str = "request-media-unusable";
 /// which makes the body unusable (OA31-079).
 pub(crate) const BODY_DIALECT: &str = "request-body-dialect-unusable";
 const MEDIA_EXCLUDED_MESSAGE: &str = "The request body is required and declares only multipart media other than multipart/form-data, which the kind excludes.";
-/// The exclusions of the kinds' table (OA31-132) a target can meet, by reason: the rule that
-/// applies each, which the 3.0 kind incorporates, and what the report says.
-const EXCLUSIONS: [(&str, &str, &str); 4] = [
+/// The reasons a kind rule leaves a target out, by reason, reported `excluded` with the rule
+/// (the source-puller interface): the exclusions of the kinds' table (OA31-132) a target can
+/// meet, each under the rule that applies it, and a security list OA31-098 leaves no usable
+/// alternative in; the 3.0 kind incorporates each rule. With what the report says.
+const EXCLUSIONS: [(&str, &str, &str); 5] = [
     (MEDIA_EXCLUDED, "OA31-073", MEDIA_EXCLUDED_MESSAGE),
     (
         "security-scheme-excluded",
         "OA31-098",
         "Every security alternative names an http scheme other than basic or bearer, which the kind excludes.",
+    ),
+    (
+        "security-header-unusable",
+        "OA31-098",
+        "Every security alternative is unusable under OA31-098, so no call can elect one.",
     ),
     (
         "server-scheme-excluded",
@@ -1001,8 +1008,9 @@ impl<'a> Pull<'a> {
     }
     /// What a report says of a target this implementation has no profile or projection
     /// for: the reason's message ([`profile_message`]), followed by what the target's
-    /// declarations show of it: the parameter a list holds twice, and what the
-    /// declarations it depends on need that this implementation was not given.
+    /// declarations show of it: the parameter a list holds twice, what makes each security
+    /// alternative unusable, and what the declarations it depends on need that this
+    /// implementation was not given.
     fn explained(&self, unit: &analysis::Unit, reason: &str) -> Result<String, Error> {
         let document = &self.prepared.document;
         let mut message = profile_message(reason).to_owned();
@@ -1012,6 +1020,13 @@ impl<'a> Pull<'a> {
             message.push(' ');
             message.push_str(&repeated.sentence());
         }
+        if reason == "security-header-unusable"
+            && let Some(said) =
+                analysis::unusable_security(document, &unit.operation, self.control)?
+        {
+            message.push(' ');
+            message.push_str(&said);
+        }
         let needs =
             crate::needs::of_target(document, &unit.operation, self.prepared.kind, self.control)?;
         if let Some(sentence) = needs.sentence() {
@@ -1020,8 +1035,8 @@ impl<'a> Pull<'a> {
         }
         Ok(message)
     }
-    /// An implementation-unsupported omission of one target, or an exclusion when the
-    /// reason is a kind's exclusion (OA31-132), which names the rule applying it.
+    /// An implementation-unsupported omission of one target, or an exclusion when a kind
+    /// rule leaves it out ([`EXCLUSIONS`]), which names that rule.
     fn omit(
         &mut self,
         key: Option<&str>,
@@ -1056,10 +1071,7 @@ impl<'a> Pull<'a> {
                 })?,
             ),
             ("reasonCode", text(&crate::qualified(reason))?),
-            (
-                "message",
-                text(excluded.map_or(message, |(_, message)| message))?,
-            ),
+            ("message", text(message)?),
             ("details", object(details)?),
         ]);
         if let Some((rule, _)) = excluded {
@@ -1244,7 +1256,7 @@ fn profile_message(reason: &str) -> &'static str {
 
 /// The reasons a kind rule gives for leaving a target out, short of an exclusion, with what
 /// the report says of each; and the reasons a kind rule or this implementation may give.
-const KIND_RULES: [(&str, &str); 18] = [
+const KIND_RULES: [(&str, &str); 17] = [
     (
         crate::analysis::PARAMETER_REPEATED,
         "A parameters list holds one parameter twice, by name and in, which makes the list unusable and the target with it (OA31-029).",
@@ -1284,10 +1296,6 @@ const KIND_RULES: [(&str, &str); 18] = [
     (
         "content-parameter-unusable",
         "A required content parameter's media type is a form, or text in a charset other than UTF-8 or US-ASCII, which cannot be sent (OA31-063, OA31-074).",
-    ),
-    (
-        "security-header-unusable",
-        "Every security alternative is unusable, so no call can elect one (OA31-098, OA31-100).",
     ),
     (
         "response-media-key-unusable",
