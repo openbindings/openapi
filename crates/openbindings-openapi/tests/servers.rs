@@ -478,6 +478,58 @@ async fn a_variable_the_url_does_not_use_never_reappears_in_a_challenge() {
 }
 
 #[tokio::test]
+async fn a_server_choice_offers_each_declared_server_in_document_order_with_its_description() {
+    // The document lists its servers in the order it prefers them, and describes them in
+    // its own words: the challenge keeps both, one titled branch per server.
+    for (kind, version) in KINDS {
+        let document = ping(
+            version,
+            Some(json!([
+                {"url": "https://zulu.example.test", "description": "Production"},
+                {"url": "https://alpha.example.test"},
+                {"url": "https://beta.example.test", "description": "Sandbox, reset nightly"}
+            ])),
+        );
+        let src = source(kind, &document, None);
+        let error = targets(&src, "/ping", "get", None).await.unwrap_err();
+        let challenge = challenge(&error);
+        assert_eq!(
+            sdk::server_choices(&challenge),
+            [
+                "https://zulu.example.test",
+                "https://alpha.example.test",
+                "https://beta.example.test"
+            ],
+            "{version}"
+        );
+        let branches = sdk::server_branches(&challenge);
+        let titled: Vec<_> = branches
+            .iter()
+            .map(|b| (b["title"].clone(), b.get("description").cloned()))
+            .collect();
+        assert_eq!(
+            titled[..3],
+            [
+                (
+                    json!("https://zulu.example.test"),
+                    Some(json!("Production"))
+                ),
+                (json!("https://alpha.example.test"), None),
+                (
+                    json!("https://beta.example.test"),
+                    Some(json!("Sandbox, reset nightly"))
+                ),
+            ],
+            "{version}"
+        );
+        assert_eq!(
+            branches[3]["title"], "A base URL of the caller's own",
+            "{version}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn several_servers_are_chosen_by_url_at_the_server_point() {
     for (kind, version) in KINDS {
         let document = ping(
@@ -502,16 +554,22 @@ async fn several_servers_are_chosen_by_url_at_the_server_point() {
             let schema = &challenge["schema"];
             assert_eq!(schema["type"], "object");
             assert_eq!(schema["required"], json!(["server"]));
-            // A declared server, or a base URL of the caller's own.
+            // Each declared server once, in document order, titled by its URL, or a base
+            // URL of the caller's own.
             assert_eq!(
                 schema["properties"]["server"]["oneOf"][0],
                 json!({
-                    "title": "A declared server",
+                    "title": "https://b.example.test",
                     "type": "object",
-                    "properties": {"url": {"type": "string", "enum": ["https://a.example.test/v1", "https://b.example.test"]}},
+                    "properties": {"url": {"type": "string", "enum": ["https://b.example.test"]}},
                     "required": ["url"],
                     "additionalProperties": false
                 }),
+                "{version} {context:?}"
+            );
+            assert_eq!(
+                sdk::server_choices(&challenge),
+                ["https://b.example.test", "https://a.example.test/v1"],
                 "{version} {context:?}"
             );
             assert_eq!(
@@ -519,7 +577,7 @@ async fn several_servers_are_chosen_by_url_at_the_server_point() {
                     .as_array()
                     .unwrap()
                     .len(),
-                2
+                3
             );
             assert!(sdk::base_url_offered(&challenge));
         }
@@ -564,7 +622,7 @@ async fn several_servers_are_chosen_by_url_at_the_server_point() {
                 .unwrap_err();
             assert_eq!(
                 sdk::server_choices(&challenge(&error)),
-                ["https://a.example.test/v1", "https://b.example.test"],
+                ["https://b.example.test", "https://a.example.test/v1"],
                 "{version} {url}"
             );
         }

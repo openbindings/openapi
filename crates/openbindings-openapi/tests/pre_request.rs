@@ -300,9 +300,10 @@ async fn preflight_asks_for_a_server_among_several() {
     let challenge = json!({"schema": serde_json_compat::from_str::<Value>(
         challenge.value().value().get("schema").unwrap().text()
     ).unwrap()});
+    // The declared servers, in document order.
     assert_eq!(
         sdk::server_choices(&challenge),
-        ["https://other.example.test", ORIGIN]
+        [ORIGIN, "https://other.example.test"]
     );
 }
 

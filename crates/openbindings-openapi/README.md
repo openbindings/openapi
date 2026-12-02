@@ -461,9 +461,10 @@ gives the client its URL Standard serialization as the request's base URL.
   and the values its `enum` allows, or the variables the server declares. A declared
   variable the URL does not use changes nothing.
 - With several effective servers, the caller chooses one at context `server`. Without a
-  choice the result is a challenge whose `server` is two titled `oneOf` branches: a
-  declared server, asking for `server.url` with an `enum` of the declared URLs this
-  implementation can use, or a base URL of the caller's own. Variables already supplied
+  choice the result is a challenge whose `server` is titled `oneOf` branches: one for
+  each declared server this implementation can use, in document order, titled by its URL
+  as written, with the Server Object's `description` when it gives one, asking for that
+  `server.url`; and a base URL of the caller's own. Variables already supplied
   are asked for again as a constant, and only declarations that declare each of them,
   with a value their `enum` allows, are offered; when none does, the call refuses. Each
   branch is closed, as a `server` with another member is refused, so a caller merging an
@@ -1008,8 +1009,9 @@ are titled `oneOf` branches, told apart by their sets, so an answer to one never
 another; the server fields are required once, beside the `oneOf`, so a caller answers with
 them and one branch. A single alternative is the schema itself. Credentials are
 `writeOnly` strings whose `description` says whether a bearer token or an API key is
-meant. Messages and titles are fixed text whose only variable parts are canonical origins
-and scheme names; no response text and no secret appears. Every challenge is written
+meant. A declared server's branch is titled by its URL and carries the document's own
+`description` of it. Messages and other titles are fixed text whose only variable parts
+are canonical origins and scheme names; no response text and no secret appears. Every challenge is written
 incrementally within `Options.result_bytes`; one that would not fit refuses with
 `ERR_REFUSED` and is never offered truncated.
 

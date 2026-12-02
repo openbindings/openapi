@@ -529,10 +529,11 @@ fn elect(
     };
     let (server, choice) = match server::choose(&profile.servers, supplied.server)? {
         server::Chosen::Server(server, choice) => (server, choice),
-        server::Chosen::Ask(urls, kept) => {
+        server::Chosen::Ask(offered, kept) => {
+            let declared: Vec<_> = offered.iter().map(|s| s.declared()).collect();
             return Err(challenge::server(
                 SERVER,
-                &urls,
+                &declared,
                 &kept,
                 &[],
                 base_url,
@@ -548,7 +549,7 @@ fn elect(
     if !undecided.is_empty() {
         return Err(challenge::server(
             SERVER,
-            &[server.url.as_str()],
+            &[server.declared()],
             &choice.kept(server),
             &undecided,
             base_url,
@@ -582,7 +583,7 @@ fn elect(
             .collect();
         return Err(challenge::server(
             LIVE,
-            &[server.url.as_str()],
+            &[server.declared()],
             &choice.kept(server),
             &missing,
             base_url,

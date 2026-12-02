@@ -27,6 +27,9 @@ use std::{
 pub(crate) struct Server {
     /// The URL exactly as written, which a caller names to choose it.
     pub url: String,
+    /// The Server Object's `description`, when it gives one, which a challenge offering
+    /// the server carries.
+    pub description: Option<String>,
     /// The declared variables by name.
     variables: BTreeMap<String, Variable>,
     /// The base a relative URL resolves against: the location of the document declaring
@@ -80,12 +83,20 @@ impl Server {
             variables(declared, n.saturating_add(64))
         });
         let own = self.url.len()
+            + self.description.as_ref().map_or(0, String::len)
             + self
                 .target
                 .as_ref()
                 .map_or(0, |(url, d)| url.len() + d.canonical.len() + d.client.len())
             + 64;
         variables(&self.variables, duplicates.saturating_add(own))
+    }
+    /// The server as a challenge offers it.
+    pub fn declared(&self) -> crate::challenge::Declared<'_> {
+        crate::challenge::Declared {
+            url: &self.url,
+            description: self.description.as_deref(),
+        }
     }
     fn variable(&self, name: &str) -> Option<&Variable> {
         self.variables.get(name)
@@ -372,6 +383,7 @@ impl Lists {
             None => Ok(vec![Declaration {
                 url: "/".to_owned(),
                 variables: None,
+                description: None,
             }]),
             // The list the client elects for this operation, which it describes.
             Some(_)
@@ -389,6 +401,7 @@ impl Lists {
                         Ok(described
                             .into_iter()
                             .map(|d| Declaration {
+                                description: d.authored.first().and_then(description),
                                 url: d.url,
                                 variables: d.variables,
                             })
@@ -505,20 +518,21 @@ impl Lists {
                     )?);
             }
         }
-        for ((index, description), consistent) in described.into_iter().enumerate().zip(consistent)
+        for ((index, declaration), consistent) in described.into_iter().enumerate().zip(consistent)
         {
             if consistent.is_none() {
                 continue;
             }
             check(control)?;
             let mut server = declare(
-                description.url,
-                description.variables.as_ref(),
+                declaration.url,
+                declaration.variables.as_ref(),
                 &mut lookup,
                 self.target_bytes,
                 self.openapi30,
                 control,
             )?;
+            server.description = declaration.description;
             // A later declaration whose variables cannot be read leaves the URL unusable; one
             // that elects as the first does is the same server, so the common case compares
             // nothing on a call.
@@ -568,10 +582,18 @@ fn equivalent(first: &BTreeMap<String, Variable>, later: &BTreeMap<String, Varia
             name == other && a.allowed == b.allowed && (!a.used || a.default == b.default)
         })
 }
-/// One Server Object of an effective list: its URL as written and its `variables`.
+/// One Server Object of an effective list: its URL as written, its `variables` and its
+/// `description`.
 struct Declaration {
     url: String,
     variables: Option<Value>,
+    description: Option<String>,
+}
+/// A Server Object's `description`, when it is a string.
+fn description(server: &Value) -> Option<String> {
+    server
+        .get("description")
+        .and_then(|d| d.as_str().map(str::to_owned))
 }
 /// The Server Objects of a list, as the client describes them: each needs a string `url`.
 fn declared(list: &Value) -> Result<Vec<Declaration>, &'static str> {
@@ -585,6 +607,7 @@ fn declared(list: &Value) -> Result<Vec<Declaration>, &'static str> {
                     .and_then(|url| url.as_str().map(str::to_owned))
                     .ok_or(unavailable)?,
                 variables: server.get("variables"),
+                description: description(&server),
             })
         })
         .collect()
@@ -638,6 +661,7 @@ fn declare(
 ) -> Result<Server, Error> {
     let mut server = Server {
         url,
+        description: None,
         variables: BTreeMap::new(),
         base: None,
         target: None,
@@ -957,10 +981,11 @@ pub(crate) enum Chosen<'s, 'c> {
     /// One effective server, with the caller's values for it.
     Server(&'s Server, Choice<'c>),
     /// Several servers are effective and `server.url` names none, or it names no effective
-    /// server: the caller chooses among these declared URLs, each of which admits the
-    /// variables already supplied, which are asked for again (each name and value as JSON
-    /// text) when some offered URL substitutes them, or supplies a base URL of its own.
-    Ask(Vec<&'s str>, Vec<(&'c str, &'c str)>),
+    /// server: the caller chooses among these declared servers, in document order, each of
+    /// which admits the variables already supplied, which are asked for again (each name
+    /// and value as JSON text) when some offered URL substitutes them, or supplies a base
+    /// URL of its own.
+    Ask(Vec<&'s Server>, Vec<(&'c str, &'c str)>),
     /// The server elected, or the only kind offered, needs a base URL of the caller's own.
     BaseUrl,
 }
@@ -1033,13 +1058,7 @@ pub(crate) fn choose<'s, 'c>(
                 .into_iter()
                 .map(|m| (m.name.text(), m.value.text()))
                 .collect();
-            let urls = offered
-                .iter()
-                .map(|s| s.url.as_str())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            return Ok(Chosen::Ask(urls, kept));
+            return Ok(Chosen::Ask(offered, kept));
         }
     };
     if !server.admits(variables) {
