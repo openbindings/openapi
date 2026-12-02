@@ -68,7 +68,6 @@ fn exclusion(reason: &str) -> Option<(&'static str, &'static str)> {
         .map(|(_, rule, message)| (*rule, *message))
 }
 const KEY_UNRESOLVED: &str = "No generated operation key is unique for this target; the target is not declared invalid or excluded by a kind rule";
-const KEY_OCCUPIED: &str = "The document already has a binding under this target's generated key.";
 const COMPARISON: &str =
     "The operation's schemas could not be compared with what the source offers.";
 const CONFLICT: &str =
@@ -789,8 +788,20 @@ impl<'a> Pull<'a> {
             return self.omit(None, "operation-key-unresolved", KEY_UNRESOLVED, unit);
         };
         let binding_key = format!("{key}.{}", self.source);
-        if self.interface.binding(&binding_key).is_some() {
-            return self.omit(Some(key), "binding-key-occupied", KEY_OCCUPIED, unit);
+        // The key is never changed to avoid a binding that holds it; the report names that
+        // binding and its source, which may be this one's own unmatched binding.
+        if let Some(holder) = self.interface.binding(&binding_key) {
+            let message = format!(
+                "The document already has binding {binding_key}, bound to source {}, under this target's generated key.",
+                holder.source_key()
+            );
+            return self.omit_holding(
+                Some(key),
+                "binding-key-occupied",
+                &message,
+                unit,
+                Some(&binding_key),
+            );
         }
         let data = projection.data.text().to_owned();
         let losses = projection.losses.clone();
@@ -994,7 +1005,23 @@ impl<'a> Pull<'a> {
         message: &str,
         unit: &analysis::Unit,
     ) -> Result<(), Error> {
+        self.omit_holding(key, reason, message, unit, None)
+    }
+    /// [`Self::omit`], with `details.binding` labelling the binding that holds the target's
+    /// binding key, when one does.
+    fn omit_holding(
+        &mut self,
+        key: Option<&str>,
+        reason: &str,
+        message: &str,
+        unit: &analysis::Unit,
+        holder: Option<&str>,
+    ) -> Result<(), Error> {
         let excluded = exclusion(reason);
+        let mut details = BTreeMap::from([("target", text(&unit.source_ref)?)]);
+        if let Some(holder) = holder {
+            details.insert("binding", text(&format!("bindings/{holder}"))?);
+        }
         let mut entry = BTreeMap::from([
             (
                 "status",
@@ -1009,10 +1036,7 @@ impl<'a> Pull<'a> {
                 "message",
                 text(excluded.map_or(message, |(_, message)| message))?,
             ),
-            (
-                "details",
-                object(BTreeMap::from([("target", text(&unit.source_ref)?)]))?,
-            ),
+            ("details", object(details)?),
         ]);
         if let Some((rule, _)) = excluded {
             entry.insert("rule", text(rule)?);

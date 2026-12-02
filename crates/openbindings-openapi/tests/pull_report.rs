@@ -442,10 +442,56 @@ async fn an_occupied_binding_key_is_disclosed_not_renamed() {
     );
     assert_eq!(omitted["item"], "operations/health");
     assert!(omitted.get("existing").is_none());
+    // The report names the binding that holds the key, and its source.
+    assert_eq!(
+        omitted["message"],
+        "The document already has binding health.api, bound to source other, under this target's generated key."
+    );
+    assert_eq!(omitted["details"]["binding"], "bindings/health.api");
     assert_eq!(sdk::added(&pulled.result).len(), 2);
     assert_eq!(
         pulled.document.binding("health.api").unwrap().source_key(),
         "other"
+    );
+}
+
+#[tokio::test]
+async fn a_replaced_source_s_own_unmatched_binding_holding_the_key_is_named() {
+    // After a source is replaced, its binding of a path the new description no longer has
+    // is unmatched, and still holds the key the moved target generates. The key is never
+    // changed; the omission names the binding that holds it.
+    let document = adopted().await;
+    let mut api: Value = serde_json_compat::from_str(PARCELS).unwrap();
+    let health = api["paths"]["/health"].take();
+    api["paths"].as_object_mut().unwrap().remove("/health");
+    api["paths"]["/status"] = health;
+    let replaced = edit(
+        &document,
+        &[Edit::set(
+            &["sources", sdk::SOURCE, "data"],
+            value(&json!({"document": api.to_string()})),
+        )],
+    );
+    let (result, pulled) = report(replaced).await;
+    assert!(!pulled.complete());
+    assert!(existing(&result).contains(&(
+        "health.api".to_owned(),
+        "unmatched".to_owned(),
+        Some("openbindings.openapi.target-absent".to_owned())
+    )));
+    let omitted = &result["report"]["omitted"][0];
+    assert_eq!(
+        omitted["reasonCode"],
+        "openbindings.openapi.binding-key-occupied"
+    );
+    assert_eq!(omitted["details"]["target"], "/paths/~1status/get");
+    assert_eq!(omitted["details"]["binding"], "bindings/health.api");
+    assert_eq!(
+        omitted["message"],
+        format!(
+            "The document already has binding health.api, bound to source {}, under this target's generated key.",
+            sdk::SOURCE
+        )
     );
 }
 

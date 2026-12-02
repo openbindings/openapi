@@ -1467,7 +1467,9 @@ schema it needs is held in the document under the same key with another shape, i
 omitted as a `conflict` (`schema-conflict`) naming that entry. When the document already
 has a binding under the target's binding key, the target is omitted as
 implementation-unsupported with `openbindings.openapi.binding-key-occupied`; the key is
-never changed to avoid it. Implementation-unsupported omissions carry the target's
+never changed to avoid it. Its message names that binding and the source it binds, which
+may be the pulled source's own binding left unmatched after the source was replaced, and
+`details.binding` labels it, `bindings/<key>`. Implementation-unsupported omissions carry the target's
 operation pointer as `details.target` and, when it has one, its key as `item`. Each
 webhook is reported as `excluded` under rule `OA31-025`. So is a target that needs
 something else the kinds' exclusions table lists (OA31-132), under the rule that applies
