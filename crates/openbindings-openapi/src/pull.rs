@@ -734,9 +734,11 @@ impl<'a> Pull<'a> {
         ]))
     }
 
-    /// The change a new input schema makes for callers of the old one: adding optional
-    /// members only is non-breaking; leaving out a member, or requiring a new one, is
-    /// breaking; anything else is dangerous. Once per operation and target.
+    /// The change a new input schema makes for callers of the old one, as the source-puller
+    /// interface defines `change`: adding optional members only is non-breaking; leaving
+    /// out a member, or requiring a new one at any depth, is breaking, since a caller that
+    /// satisfied the old input may fail; anything else is dangerous. Once per operation
+    /// and target.
     fn classify(&self, operation: &openbindings::Operation, index: usize) -> Change {
         let pair = (operation.key().to_owned(), index);
         if let Some(change) = self.classified.borrow().get(&pair) {
@@ -791,10 +793,84 @@ impl<'a> Pull<'a> {
             self.compare(offered.as_ref(), existing.as_ref()).0 == Verdict::Same
         });
         if same {
-            Change::NonBreaking
+            return Change::NonBreaking;
+        }
+        let deeper = old_members.iter().any(|member| {
+            matches!(
+                (property(old.view(), member), property(new, member)),
+                (Some(old), Some(new)) if self.newly_required(old, new)
+            )
+        });
+        if deeper {
+            Change::Breaking
         } else {
             Change::Dangerous
         }
+    }
+    /// Whether the new schema requires a member the old one did not, somewhere a value
+    /// both describe reaches: in an object schema's `required`, through `properties` and an
+    /// array's `items`. A reference spelled alike on both sides is a leaf, judged at the
+    /// schema's own entry, as the comparison judges it; one spelled differently is followed
+    /// into its side's `schemas`, each pair of spellings once, so a cycle ends. A
+    /// reference's sibling keywords, and every other keyword, prove nothing either way.
+    fn newly_required<'v>(&'v self, old: JsonRef<'v>, new: JsonRef<'v>) -> bool {
+        let original = self.interface.document().value();
+        let names = |schema: JsonRef<'_>| -> BTreeSet<String> {
+            schema
+                .get("required")
+                .and_then(|r| r.elements())
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.as_str().map(str::to_owned))
+                .collect()
+        };
+        let mut followed = BTreeSet::new();
+        let mut pending = vec![(old, new)];
+        while let Some((old, new)) = pending.pop() {
+            if check(self.control).is_err() {
+                return false;
+            }
+            match (reference(old), reference(new)) {
+                (Some(a), Some(b)) if a == b => {}
+                (None, None) => {
+                    if !names(new).is_subset(&names(old)) {
+                        return true;
+                    }
+                    for member in new
+                        .get("properties")
+                        .and_then(|p| p.members())
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(name) = member.name.as_str()
+                            && let Some(old) = property(old, name)
+                        {
+                            pending.push((old, member.value));
+                        }
+                    }
+                    if let (Some(old), Some(new)) = (old.get("items"), new.get("items")) {
+                        pending.push((old, new));
+                    }
+                }
+                (a, b) => {
+                    if !followed.insert((a.map(str::to_owned), b.map(str::to_owned))) {
+                        continue;
+                    }
+                    let old = match a {
+                        Some(a) => resolved(original, a),
+                        None => Some(old),
+                    };
+                    let new = match b {
+                        Some(b) => resolved(&self.offered, b),
+                        None => Some(new),
+                    };
+                    if let (Some(old), Some(new)) = (old, new) {
+                        pending.push((old, new));
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Offer one target no existing binding of the source binds.
@@ -1327,6 +1403,17 @@ const KIND_RULES: [(&str, &str); 17] = [
     ),
 ];
 
+/// The `$ref` a schema holds, as written.
+fn reference(schema: JsonRef<'_>) -> Option<&str> {
+    schema.get("$ref").and_then(|r| r.as_str())
+}
+/// The `schemas` entry a reference `#/schemas/<key>` names in `document`.
+fn resolved<'d>(document: &'d JsonValue, spelled: &str) -> Option<JsonRef<'d>> {
+    spelled
+        .strip_prefix('#')
+        .filter(|at| at.starts_with("/schemas/"))
+        .and_then(|at| document.at(at))
+}
 /// A closed object schema's property schema.
 fn property<'v>(schema: JsonRef<'v>, member: &str) -> Option<JsonRef<'v>> {
     schema.get("properties").and_then(|p| p.get(member))

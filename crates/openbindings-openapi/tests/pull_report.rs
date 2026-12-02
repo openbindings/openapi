@@ -855,3 +855,85 @@ async fn an_author_s_media_for_the_key_pull_projects_is_kept() {
     assert_eq!(put["status"], "stale");
     assert!(put["proposal"]["data"].get("media").is_none());
 }
+
+#[tokio::test]
+async fn a_member_newly_required_at_any_depth_is_breaking() {
+    // The source-puller interface's `breaking`: a caller that satisfied the old input may
+    // fail. A member the body newly requires, however deep, is such a change; another
+    // change inside the body, such as a member's type, cannot be classified, so it is
+    // dangerous.
+    let tasks = |task: Value| {
+        json!({
+            "openapi": "3.1.0",
+            "info": {"title": "Tasks", "version": "1"},
+            "servers": [{"url": "https://tasks.example"}],
+            "paths": {"/tasks": {"post": {
+                "operationId": "createTask",
+                "requestBody": {"required": true, "content": {"application/json": {"schema": task}}},
+                "responses": {"204": {"description": "ok"}}
+            }}}
+        })
+    };
+    let task = |required: Value, note: Value, due: &str| {
+        json!({
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "due": {"type": due},
+                "notes": {"type": "array", "items": {
+                    "type": "object",
+                    "properties": {"text": {"type": "string"}, "author": {"type": "string"}},
+                    "required": note
+                }}
+            },
+            "required": required
+        })
+    };
+    let before = task(json!(["title"]), json!(["text"]), "string");
+    let document = sdk::pull_new(
+        &OpenApi::default(),
+        KIND_31,
+        &data(&tasks(before).to_string()),
+    )
+    .await
+    .ok()
+    .unwrap()
+    .document;
+    for (after, change) in [
+        // `due` newly required in the body.
+        (
+            task(json!(["title", "due"]), json!(["text"]), "string"),
+            "breaking",
+        ),
+        // `author` newly required in each note.
+        (
+            task(json!(["title"]), json!(["text", "author"]), "string"),
+            "breaking",
+        ),
+        // A member's type changes, and nothing newly required.
+        (
+            task(json!(["title"]), json!(["text"]), "integer"),
+            "dangerous",
+        ),
+        // A requirement dropped: an old caller still satisfies the new input.
+        (task(json!([]), json!(["text"]), "string"), "dangerous"),
+    ] {
+        let moved = edit(
+            &document,
+            &[Edit::set(
+                &["sources", sdk::SOURCE, "data"],
+                value(&json!({"document": tasks(after.clone()).to_string()})),
+            )],
+        );
+        let (result, _) = report(moved).await;
+        let entry = result["report"]["existing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["binding"] == "createTask.api")
+            .unwrap()
+            .clone();
+        assert_eq!(entry["status"], "stale", "{after}");
+        assert_eq!(entry["change"], change, "{after}");
+    }
+}

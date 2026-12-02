@@ -1576,8 +1576,11 @@ shaped is kept as written, and pull proposes for it only what the wire now requi
 
 A proposal's `change` is `non-breaking` when the new input only adds optional members, or
 an output appears where none was declared; `breaking` when it leaves out a member,
-requires a new one, removes the output, or changes an author's data; `dangerous`
-otherwise. A proposal that changes a constant every request carries, adding, removing or
+requires a new one at any depth (a top-level member, or a member of an object schema the
+input reaches through `properties` and `items`, where a reference spelled alike on both
+sides is judged at the schema's own entry), removes the output, or changes an author's
+data, since a caller that satisfied the old input may fail (the source-puller
+interface's `breaking`); `dangerous` otherwise. A proposal that changes a constant every request carries, adding, removing or
 changing one, is `dangerous` at least, whatever the input's change. A proposal never carries the operation's `description`, the binding's
 `preference` or `idempotent`, or the author's `x-` members, response adaptation and
 `media` for pull's key, which it keeps. Each `schemas` entry the document already holds under a key a report entry
