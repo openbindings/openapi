@@ -296,10 +296,11 @@ async fn text_and_binary_bodies_follow_the_content_table() {
             assert_eq!(wire.body.as_deref(), Some("x"), "{version} {path}");
         }
         for (media, input) in [
-            // Text is a string; a non-ASCII one needs `charset=utf-8`, and no other
-            // charset than UTF-8 or US-ASCII is sent.
+            // Text is a string; a non-ASCII one needs `charset=utf-8` but under bare
+            // `text/plain`, and no other charset than UTF-8 or US-ASCII is sent.
             ("text/plain", r#"{"body":1}"#),
-            ("text/plain", r#"{"body":"caf\u00e9"}"#),
+            ("text/csv", r#"{"body":"caf\u00e9"}"#),
+            ("text/plain; charset=us-ascii", r#"{"body":"caf\u00e9"}"#),
             ("text/plain; charset=iso-8859-1", r#"{"body":"x"}"#),
             // Other media take canonical Base64 only.
             ("application/xml", r#"{"body":"eA"}"#),
@@ -330,6 +331,32 @@ async fn text_and_binary_bodies_follow_the_content_table() {
         .await
         .unwrap();
         assert_eq!(wire.body.as_deref(), Some("café"), "{version}");
+        // Bare `text/plain` sends UTF-8: a non-ASCII string is labelled `charset=utf-8`
+        // after the media type's own parameters, and an ASCII one keeps the type as written
+        // (OA31-036, OA31-074).
+        for (media, input, sent) in [
+            (
+                "text/plain",
+                r#"{"body":"caf\u00e9"}"#,
+                "text/plain; charset=utf-8",
+            ),
+            (
+                "Text/Plain; format=flowed",
+                r#"{"body":"caf\u00e9"}"#,
+                "Text/Plain; format=flowed; charset=utf-8",
+            ),
+            ("text/plain", r#"{"body":"cafe"}"#, "text/plain"),
+        ] {
+            let wire = send(&src, "/text-range", "post", Some(media), input)
+                .await
+                .unwrap();
+            assert_eq!(wire.header("content-type"), Some(sent), "{version} {media}");
+            assert_eq!(
+                wire.body.as_deref(),
+                serde_json_compat::from_str::<Value>(input).unwrap()["body"].as_str(),
+                "{version} {media}"
+            );
+        }
     }
 }
 

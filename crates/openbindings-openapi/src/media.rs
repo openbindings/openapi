@@ -11,7 +11,8 @@
 //! `*/*`; within a rank, a key with more parameters is more specific, and a tie makes the
 //! binding unusable for content. Without `media`, a single concrete declared key is used, a
 //! single `*/*` or `application/*` resolves to `application/json`, and among several keys
-//! exactly one concrete JSON type (`application/json` or any `+json` subtype) is used.
+//! exactly one concrete JSON type (`application/json`, `text/json` or any `+json` subtype)
+//! is used, a `text/json` key not counting beside an `application/json` key (OA31-033).
 //! Otherwise a body cannot be sent. Two declared keys equal under these comparisons, and a
 //! key that is not a media type or range, carries `boundary` or holds CR or LF, make the
 //! request body unusable.
@@ -150,11 +151,21 @@ impl Media {
     pub fn is(&self, kind: &str, subtype: &str) -> bool {
         self.kind == kind && self.subtype == subtype
     }
-    /// Whether this is a JSON media type: `application/json`, or any `+json` subtype.
+    /// Whether this is a JSON media type: `application/json`, `text/json`, or any `+json`
+    /// subtype (OA31-033, OA31-073, OA31-121). `text/json` is unregistered, and the kinds read
+    /// it as JSON in requests and responses alike, as ASP.NET Core's formatters and the
+    /// WHATWG MIME Sniffing Standard do.
     pub fn json(&self) -> bool {
         self.concrete()
-            && ((self.kind == "application" && self.subtype == "json")
+            && (self.is("application", "json")
+                || self.is("text", "json")
                 || self.subtype.ends_with("+json"))
+    }
+    /// Whether the client sends and reads this media type as JSON itself: a JSON media type
+    /// other than `text/json`, which RFC 6839 does not make JSON. The client refuses JSON
+    /// content, and represents no `content` parameter, under `text/json`.
+    pub fn client_json(&self) -> bool {
+        self.json() && !self.is("text", "json")
     }
     /// The first value of the parameter `name`, which is lowercase.
     pub fn parameter(&self, name: &str) -> Option<&str> {
@@ -555,7 +566,13 @@ impl RequestMedia {
                 }
                 [_] => None,
                 keys => {
-                    let mut concrete = keys.iter().enumerate().filter(|(_, k)| k.media.json());
+                    // Beside an `application/json` key, parameters aside, a `text/json` key
+                    // names the same representation and does not count (OA31-033).
+                    let beside = keys.iter().any(|k| k.media.is("application", "json"));
+                    let mut concrete = keys
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, k)| k.media.json() && !(beside && k.media.is("text", "json")));
                     let (index, one) = concrete.next()?;
                     if concrete.next().is_some() {
                         return None;
@@ -700,7 +717,7 @@ impl RequestMedia {
 /// content becomes a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Row {
-    /// `application/json` or a `+json` subtype.
+    /// `application/json`, `text/json` or a `+json` subtype.
     Json,
     /// `application/x-www-form-urlencoded`.
     Form,
@@ -837,6 +854,19 @@ mod tests {
             (&["application/json", "application/merge-patch+json"], None),
             // Every `+json` key counts, whatever its type.
             (&["application/json", "model/gltf+json"], None),
+            // `text/json` is JSON media, but beside `application/json`, parameters aside, it
+            // names the same representation and does not count (OA31-033).
+            (&["text/json", "text/plain"], Some("text/json")),
+            (&["application/json", "text/json"], Some("application/json")),
+            (
+                &["Text/JSON", "application/json; charset=utf-8", "text/plain"],
+                Some("application/json; charset=utf-8"),
+            ),
+            (&["text/json", "application/vnd.acme+json"], None),
+            (
+                &["application/json", "application/problem+json", "text/json"],
+                None,
+            ),
             // One media type declared twice makes the body unusable.
             (&["application/json", "Application/JSON"], None),
             (
@@ -986,5 +1016,23 @@ mod tests {
         }
         // Such a media type is one the kinds read: valid binding data.
         assert!(valid("application/x*y"));
+    }
+
+    #[test]
+    fn text_json_is_json_media_the_client_does_not_send_as_json() {
+        for (text, json, client) in [
+            ("application/json", true, true),
+            ("application/problem+json; charset=utf-8", true, true),
+            ("model/gltf+json", true, true),
+            ("text/json", true, false),
+            ("Text/JSON; charset=utf-8", true, false),
+            ("text/plain", false, false),
+            ("text/*", false, false),
+        ] {
+            let media = Media::parse(text).unwrap();
+            assert_eq!(media.json(), json, "{text}");
+            assert_eq!(media.client_json(), client, "{text}");
+            assert_eq!(media.row() == super::Row::Json, json, "{text}");
+        }
     }
 }

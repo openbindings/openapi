@@ -348,6 +348,10 @@ fn three_refusals_name_what_failed_and_never_a_supplied_value() {
                 "requestBody": {"required": true, "content": {"text/plain": {}}},
                 "responses": empty
             }},
+            "/table": {"put": {
+                "requestBody": {"required": true, "content": {"text/csv": {}}},
+                "responses": empty
+            }},
             "/form": {"post": {
                 "requestBody": {"required": true, "content": {"application/x-www-form-urlencoded": {
                     "schema": {"type": "object", "properties": {"file": {"type": "string"}}},
@@ -419,11 +423,11 @@ fn three_refusals_name_what_failed_and_never_a_supplied_value() {
         message,
         r#"No effective server admits the server variables context gives. Context gives the server variable "stage" of "https://{stage}.one.example.test" a value outside its enum, which allows "preview", "stable" (OA31-089). Context gives a server variable the server "https://{region}.two.example.test" does not declare; it declares "region" (OA31-089)."#
     );
-    // Bare text/plain carries no non-ASCII text (OA31-074).
-    let note = json!({"path": "/note", "method": "put"});
+    // A text subtype other than text/plain carries no non-ASCII text without a charset;
+    // bare text/plain sends it as UTF-8, labelled (OA31-074).
     let message = refusal_message(
         call(
-            note.clone(),
+            json!({"path": "/table", "method": "put"}),
             None,
             Some(r#"{"body":"café"}"#),
             Options::default(),
@@ -432,8 +436,18 @@ fn three_refusals_name_what_failed_and_never_a_supplied_value() {
     );
     assert_eq!(
         message,
-        "The body at /body cannot be sent as text/plain: it holds non-ASCII text, which needs charset=utf-8 in the media type (OA31-074)."
+        "The body at /body cannot be sent as text/csv: it holds non-ASCII text, which needs charset=utf-8 in the media type (OA31-074)."
     );
+    let note = json!({"path": "/note", "method": "put"});
+    assert!(matches!(
+        call(
+            note.clone(),
+            None,
+            Some(r#"{"body":"café"}"#),
+            Options::default()
+        ),
+        Ok(PreRequest::Ready)
+    ));
     let message = refusal_message(
         call(note, None, Some(r#"{"body":{"a":1}}"#), Options::default()),
         "body-unsendable",

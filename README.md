@@ -1,7 +1,7 @@
 The OpenBindings implementation of the kind-description, source-checking, source-pull and binding-invocation roles for OpenAPI, built on [`openapi-client`](https://github.com/openbindings/openapi-client).
 
 The packages are unpublished. This repository depends on the SDK at
-`0ef997233defca4ad0bfceae0e8b9ed86aab5414` and the independent client at
+`614f32c52af270ece2a75e527a0af1d329ea9767` and the independent client at
 `b49a5b92c7700cca1a4a64e2fc54d33589a213f6`. The SDK defines the roles and supplies
 no kind-specific instances. This project supplies the OpenAPI provider.
 

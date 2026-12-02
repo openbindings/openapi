@@ -1,20 +1,30 @@
 //! A native host: the client's reqwest companion behind a destination check, a record of
-//! what each request of one call showed, and a call that answers the credential challenge
-//! it meets. It serves itself on a loopback port:
+//! what each request of one call showed and of the diagnostics of a response no `failure`
+//! maps, and a call that answers the credential challenge it meets. It serves itself on a
+//! loopback port:
 //! `cargo run -p openbindings-openapi --example native_host`.
 use openbindings::{ConformantDocument, Document, JsonValue};
 use openbindings_invocation::{
     BindingInvokerExt, BindingRequest, CancellationToken, Context, InvocationError, OutputEvent,
 };
 use openbindings_openapi::{
-    CODE_STATUS, Cancellation, Diagnostic, OpenApi, Outcome, Transport, diagnostics::Code,
-    kind_for, transport::PreparedRequest,
+    CODE_STATUS, Cancellation, Diagnostic, OpenApi, Outcome, ResponseDiagnostics, Transport,
+    diagnostics::Code, kind_for, transport::PreparedRequest,
 };
 use serde_json_compat::{Value, json};
 use std::{cell::RefCell, future::Future, io::prelude::*, pin::Pin, rc::Rc};
 
-/// What each request of one call showed: its target and the status that answered it.
-type Record = Rc<RefCell<Vec<(String, Option<u16>)>>>;
+/// What each request of one call showed: its target and the status that answered it; and
+/// a line of the diagnostics of the final response, when the call ended with the kind's
+/// code.
+#[derive(Debug, Default)]
+struct Calls {
+    sent: Vec<(String, Option<u16>)>,
+    diagnosed: Option<String>,
+}
+type Record = Rc<RefCell<Calls>>;
+/// The most content this host keeps from a response's diagnostics (OA31-112).
+const CONTENT_BOUND: usize = 256;
 
 /// Sends only to `origin`, through the reqwest companion, recording each request it sends.
 #[derive(Clone)]
@@ -37,9 +47,24 @@ impl Transport for Host {
             let outcome = dynamic_openapi_client_reqwest::advanced::execute(http, &request, cancel);
             let outcome = outcome.await;
             let sent = (request.target().to_owned(), outcome.status());
-            self.record.borrow_mut().push(sent);
+            self.record.borrow_mut().sent.push(sent);
             outcome
         })
+    }
+    /// The responder's own words, for this host's log alone: never a value or an outcome.
+    /// A host logging them for others redacts them first, since content can echo what the
+    /// request carried.
+    fn diagnose(&self, response: &ResponseDiagnostics<'_>) {
+        let content = response.content().unwrap_or_default();
+        let kept = String::from_utf8_lossy(&content[..content.len().min(CONTENT_BOUND)]);
+        let retry = response.retry_after().map(|r| format!(", retry after {r}"));
+        let line = format!(
+            "{} answered {}{}: {kept}",
+            response.origin(),
+            response.status(),
+            retry.unwrap_or_default()
+        );
+        self.record.borrow_mut().diagnosed = Some(line);
     }
 }
 
@@ -109,7 +134,10 @@ async fn main() {
     // Without credentials the call asks for them, and sends nothing.
     let (end, sent) = call(&shared, &host, &document, None, r#"{"id":"7"}"#).await;
     let error = end.unwrap_err();
-    assert_eq!((error.code(), sent.borrow().len()), ("CONTEXT_REQUIRED", 0));
+    assert_eq!(
+        (error.code(), sent.borrow().sent.len()),
+        ("CONTEXT_REQUIRED", 0)
+    );
     // The challenge's schema is the whole next context: the scheme set to select and the
     // credentials it needs, keyed by the destination's canonical origin.
     let challenge: Value = serde_json_compat::from_str(error.data().unwrap().text()).unwrap();
@@ -121,12 +149,21 @@ async fn main() {
     println!(
         "item 7: {} after {:?}",
         end.unwrap().unwrap(),
-        sent.borrow()
+        sent.borrow().sent
     );
-    // A status no `failure` maps ends with the kind's code alone; the record has the status.
+    // A status no `failure` maps ends with the kind's code alone. The record has the
+    // status, and the host was given the response's diagnostics.
     let (end, sent) = call(&shared, &host, &document, Some(&context), r#"{"id":"0"}"#).await;
     assert_eq!(end.unwrap_err().code(), CODE_STATUS);
-    println!("item 0: {CODE_STATUS} after {:?}", sent.borrow());
+    let diagnosed = sent
+        .borrow()
+        .diagnosed
+        .clone()
+        .expect("the 503's diagnostics");
+    println!(
+        "item 0: {CODE_STATUS} after {:?}; {diagnosed}",
+        sent.borrow().sent
+    );
     // A caller's base URL replaces the document's servers; the destination check refuses it
     // before any I/O, so the call is refused.
     let away = "http://192.0.2.1";
@@ -134,19 +171,26 @@ async fn main() {
         "credentials": {away: {scheme: "example-token"}}});
     let (end, sent) = call(&shared, &host, &document, Some(&elsewhere), r#"{"id":"7"}"#).await;
     assert_eq!(
-        (end.unwrap_err().code(), sent.borrow().len()),
+        (end.unwrap_err().code(), sent.borrow().sent.len()),
         ("ERR_REFUSED", 0)
     );
     server.join().unwrap();
 }
 
-/// A loopback origin answering two requests: the item, then a 404.
+/// A loopback origin answering two requests: the item, then a 503 asking for a retry.
 fn serve() -> (String, std::thread::JoinHandle<()>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
-    let replies = [("200 OK", r#"{"id":"7"}"#), ("404 Not Found", "")];
+    let replies = [
+        ("200 OK", "", r#"{"id":"7"}"#),
+        (
+            "503 Service Unavailable",
+            "Retry-After: 30\r\n",
+            r#"{"title":"Down for maintenance"}"#,
+        ),
+    ];
     let server = std::thread::spawn(move || {
-        for (status, body) in replies {
+        for (status, fields, body) in replies {
             let (mut socket, _) = listener.accept().unwrap();
             let (mut head, mut byte) = (Vec::new(), [0]);
             while !head.ends_with(b"\r\n\r\n") {
@@ -154,7 +198,7 @@ fn serve() -> (String, std::thread::JoinHandle<()>) {
                 head.push(byte[0]);
             }
             let length = body.len();
-            write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}").unwrap();
+            write!(socket, "HTTP/1.1 {status}\r\n{fields}Content-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}").unwrap();
         }
     });
     (origin, server)

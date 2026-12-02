@@ -15,7 +15,9 @@ use dynamic_openapi_client::{
     },
 };
 use openbindings_invocation::InvocationError;
-use openbindings_openapi::{CODE_RESPONSE, CODE_STATUS, KIND_30, KIND_31, OpenApi};
+use openbindings_openapi::{
+    CODE_RESPONSE, CODE_STATUS, KIND_30, KIND_31, OpenApi, ResponseDiagnostics, Transport,
+};
 use serde_json_compat::{Value, json};
 use std::{cell::RefCell, collections::VecDeque, pin::Pin, rc::Rc, sync::Arc};
 
@@ -604,6 +606,192 @@ async fn a_redirect_that_cannot_be_followed_is_final_whatever_the_ceiling() {
                     Some(_) => assert_eq!(result.unwrap(), Vec::<String>::new(), "{case}"),
                 }
             }
+        }
+    }
+}
+
+/// What a host was given as one invocation's diagnostics (OA31-134): the origin, status,
+/// `Retry-After` value and content.
+type Given = (String, u16, Option<String>, Option<Vec<u8>>);
+/// A host that keeps the diagnostics it is given, its replies coming from `host`.
+struct Diagnosed<H> {
+    replies: H,
+    given: Rc<RefCell<Vec<Given>>>,
+}
+impl<H: Transport> Transport for Diagnosed<H> {
+    type Execution<'a>
+        = H::Execution<'a>
+    where
+        Self: 'a;
+    fn execute(&self, request: PreparedRequest, cancellation: Cancellation) -> Self::Execution<'_> {
+        self.replies.execute(request, cancellation)
+    }
+    fn diagnose(&self, response: &ResponseDiagnostics<'_>) {
+        // `Debug` shows how much content there is, never the content.
+        let debug = format!("{response:?}");
+        assert!(
+            debug.contains("content_bytes") && !debug.contains("busy"),
+            "{debug}"
+        );
+        self.given.borrow_mut().push((
+            response.origin().to_owned(),
+            response.status(),
+            response.retry_after().map(str::to_owned),
+            response.content().map(<[u8]>::to_vec),
+        ));
+    }
+}
+/// [`run`] through a host that keeps its diagnostics: the codes or values, and what it was
+/// given.
+async fn diagnosed(
+    kind: &str,
+    version: &str,
+    path: &str,
+    failure: Option<Value>,
+    context: Option<&Value>,
+    replies: Vec<Reply>,
+) -> (Result<Vec<String>, String>, Vec<Given>) {
+    let mut binding = json!({"path": path, "method": "get"});
+    if let Some(failure) = failure {
+        binding["failure"] = failure;
+    }
+    let data = json!({"document": document(version)}).to_string();
+    let given = Rc::default();
+    let provider = OpenApi::default().with_transport(Diagnosed {
+        replies: host(replies, Seen::default()),
+        given: Rc::clone(&given),
+    });
+    let request = sdk::request(kind, &data, &binding, context);
+    let result = sdk::values(&provider, request, &["{}"]).await;
+    if let Err(error) = &result {
+        // The error never carries them.
+        assert!(error.data().is_none() || error.code() == "CONTEXT_REQUIRED");
+    }
+    let given = given.borrow().clone();
+    (result.map_err(|e| e.code().to_owned()), given)
+}
+fn with(mut reply: Reply, name: &'static str, value: &str) -> Reply {
+    reply.headers.push((name, value.to_owned()));
+    reply
+}
+
+#[tokio::test]
+async fn the_host_gets_diagnostics_of_the_response_behind_either_code() {
+    for (kind, version) in KINDS {
+        let problem = r#"{"problem":"busy"}"#;
+        // An unmapped status: its status, `Retry-After` and content, never in the error.
+        let (result, given) = diagnosed(
+            kind,
+            version,
+            "/open",
+            None,
+            None,
+            vec![with(reply(503, problem), "retry-after", "120")],
+        )
+        .await;
+        assert_eq!(result, Err(CODE_STATUS.to_owned()), "{version}");
+        let busy = Some(problem.as_bytes().to_vec());
+        assert_eq!(
+            given,
+            [(ORIGIN.to_owned(), 503, Some("120".to_owned()), busy.clone())]
+        );
+        // A 407 is the proxy's answer for the origin the request went to.
+        let (result, given) = diagnosed(
+            kind,
+            version,
+            "/open",
+            None,
+            None,
+            vec![reply(407, problem)],
+        )
+        .await;
+        assert_eq!(result, Err(CODE_STATUS.to_owned()));
+        assert_eq!(given, [(ORIGIN.to_owned(), 407, None, busy.clone())]);
+        // Content that cannot become a value, mapped or a 2xx.
+        for (failure, status) in [(Some(json!(["404"])), 404), (None, 200)] {
+            let (result, given) = diagnosed(
+                kind,
+                version,
+                "/open",
+                failure,
+                None,
+                vec![reply(status, "{")],
+            )
+            .await;
+            assert_eq!(result, Err(CODE_RESPONSE.to_owned()), "{version} {status}");
+            assert_eq!(
+                given,
+                [(ORIGIN.to_owned(), status, None, Some(b"{".to_vec()))]
+            );
+        }
+        // After a redirect to another origin, the response and its content are that origin's.
+        let elsewhere = "https://elsewhere.example.test";
+        let (result, given) = diagnosed(
+            kind,
+            version,
+            "/open",
+            None,
+            None,
+            vec![
+                redirect(307, &format!("{elsewhere}/moved")),
+                with(
+                    with(reply(429, problem), "Retry-After", "1"),
+                    "retry-after",
+                    "2",
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(result, Err(CODE_STATUS.to_owned()));
+        // Repeated lines are joined as the response view joins them.
+        assert_eq!(
+            given,
+            [(elsewhere.to_owned(), 429, Some("1, 2".to_owned()), busy)]
+        );
+        // Content still in a coding the host did not remove is not given.
+        let (_, given) = diagnosed(
+            kind,
+            version,
+            "/open",
+            None,
+            None,
+            vec![with(reply(500, problem), "content-encoding", "gzip")],
+        )
+        .await;
+        assert_eq!(given, [(ORIGIN.to_owned(), 500, None, None)]);
+    }
+}
+
+#[tokio::test]
+async fn no_other_ending_gives_diagnostics() {
+    for (kind, version) in KINDS {
+        let supplied = json!({"credentials": {ORIGIN: {"Token": "fixture-rejected"}}});
+        for (path, failure, context, replies, ending) in [
+            ("/open", None, None, vec![reply(200, "{}")], Ok(vec!["{}"])),
+            (
+                "/open",
+                Some(json!(["404"])),
+                None,
+                vec![reply(404, "{}")],
+                Ok(vec!["{}"]),
+            ),
+            // A first-request 401 asks for credentials again.
+            (
+                "/secured",
+                None,
+                Some(&supplied),
+                vec![reply(401, "{}")],
+                Err("CONTEXT_REQUIRED"),
+            ),
+            // Nothing is sent without credentials.
+            ("/secured", None, None, vec![], Err("CONTEXT_REQUIRED")),
+        ] {
+            let (result, given) = diagnosed(kind, version, path, failure, context, replies).await;
+            let ending = ending
+                .map(|values| values.into_iter().map(str::to_owned).collect::<Vec<_>>())
+                .map_err(str::to_owned);
+            assert_eq!(result, ending, "{version} {path}");
+            assert!(given.is_empty(), "{version} {path}");
         }
     }
 }

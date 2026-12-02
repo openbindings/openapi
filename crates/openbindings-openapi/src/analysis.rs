@@ -1053,9 +1053,9 @@ fn profile(
 /// How a `content` parameter's one media type represents its value, `Ok(Err(rule))` when
 /// the kinds say it cannot be sent, with the rule that says so: a form media type, whose
 /// representation holds its own encoding (OA31-063), or text in a charset other than UTF-8
-/// or US-ASCII (OA31-074). The client represents JSON,
-/// and `text/plain` without a charset or in UTF-8; another media type is this
-/// implementation's to refuse. In a query the client form-serializes the name with the
+/// or US-ASCII (OA31-074). The client represents JSON other than `text/json`,
+/// and `text/plain` without a charset or in UTF-8; another media type, `text/json`
+/// included, is this implementation's to refuse. In a query the client form-serializes the name with the
 /// value, one pair in one spelling, as the kinds do (R3-6).
 fn representation(
     declared: &dynamic_openapi_client::exact::Value,
@@ -1070,7 +1070,9 @@ fn representation(
         .ok_or(UNIMPLEMENTED)?;
     let charset = media.parameter("charset");
     Ok(match media.row() {
-        crate::media::Row::Json if charset.is_none_or(|c| c == "utf-8") => Ok(Representation::Json),
+        crate::media::Row::Json if media.client_json() && charset.is_none_or(|c| c == "utf-8") => {
+            Ok(Representation::Json)
+        }
         crate::media::Row::Form | crate::media::Row::Multipart => Err("OA31-063"),
         crate::media::Row::Text if charset.is_some_and(|c| !matches!(c, "utf-8" | "us-ascii")) => {
             Err("OA31-074")
