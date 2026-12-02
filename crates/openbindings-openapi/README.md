@@ -483,8 +483,8 @@ gives the client its URL Standard serialization as the request's base URL.
   as written, with the Server Object's `description` when it gives one, asking for that
   `server.url`; and a base URL of the caller's own. Each declared server's branch also
   offers `server.variables` (OA31-088, OA31-089): every variable its URL substitutes, a
-  string with the declared `enum` and `default`, optional, so a caller can choose a
-  value rather than have the default sent unasked. Variables already supplied
+  string with the declared `enum`, in document order, and `default`, optional, so a caller
+  can choose a value rather than have the default sent unasked. Variables already supplied
   are asked for again as a constant, and only declarations that declare each of them,
   with a value their `enum` allows, are offered; when none does, the call refuses. Each
   branch, and its `variables`, is closed, as a `server` with another member, or a

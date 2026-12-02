@@ -533,15 +533,16 @@ async fn a_server_choice_offers_each_declared_server_in_document_order_with_its_
 async fn a_server_choice_offers_the_variables_each_server_substitutes() {
     // Context `server` elects a server and its variable values (OA31-088, OA31-089), so the
     // challenge offers each declared server's variables beside its URL: optional, each a
-    // string with its declared enum and default. A value outside the enum, or a variable
-    // the server does not declare, would refuse; the schema admits neither.
+    // string with its declared enum, in document order, and default. A value outside the
+    // enum, or a variable the server does not declare, would refuse; the schema admits
+    // neither.
     for (kind, version) in KINDS {
         let document = ping(
             version,
             Some(json!([
                 {"url": "https://{account}.example.test/{stage}", "variables": {
                     "account": {"default": "apiexamples"},
-                    "stage": {"default": "v1", "enum": ["v1", "v2"]},
+                    "stage": {"default": "v1", "enum": ["v2", "v1", "v2"]},
                     "unused": {"default": "x"}
                 }},
                 {"url": "https://static.example.test"}
@@ -556,7 +557,7 @@ async fn a_server_choice_offers_the_variables_each_server_substitutes() {
                 "type": "object",
                 "properties": {
                     "account": {"type": "string", "default": "apiexamples"},
-                    "stage": {"type": "string", "enum": ["v1", "v2"], "default": "v1"}
+                    "stage": {"type": "string", "enum": ["v2", "v1"], "default": "v1"}
                 },
                 "additionalProperties": false
             }),

@@ -19,7 +19,7 @@ use dynamic_openapi_client::{Cancellation, Document, Operation, exact::Value, ur
 use openbindings::{JsonRef, JsonValue, WorkControl};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    collections::{BTreeMap, btree_map::Entry},
     sync::Arc,
 };
 
@@ -59,7 +59,9 @@ pub(crate) struct Server {
 }
 struct Variable {
     default: String,
-    allowed: Option<BTreeSet<String>>,
+    /// The values its `enum` allows, each with its position in document order, looked up
+    /// by value; `None` when it declares no `enum`.
+    allowed: Option<BTreeMap<String, usize>>,
     /// Whether the URL template substitutes it; a declared but unused variable changes nothing.
     used: bool,
 }
@@ -75,7 +77,7 @@ impl Server {
             declared.iter().fold(n, |n, (name, v)| {
                 v.allowed.iter().flatten().fold(
                     n.saturating_add(name.len() + v.default.len() + 64),
-                    |n, a| n.saturating_add(a.len() + 32),
+                    |n, (a, _)| n.saturating_add(a.len() + 40),
                 )
             })
         };
@@ -102,19 +104,16 @@ impl Server {
             .iter()
             .filter(|(_, variable)| variable.used)
             .filter_map(|(name, variable)| {
-                let mut allowed: Option<Vec<&str>> = variable
-                    .allowed
-                    .as_ref()
-                    .map(|values| values.iter().map(String::as_str).collect());
+                let mut allowed: Option<Vec<&str>> = variable.allowed.as_ref().map(listed);
                 let mut default = Some(variable.default.as_str());
                 for declared in &self.duplicates {
                     let other = declared.get(name)?;
                     if let Some(limit) = &other.allowed {
                         allowed = Some(match allowed {
-                            None => limit.iter().map(String::as_str).collect(),
+                            None => listed(limit),
                             Some(values) => values
                                 .into_iter()
-                                .filter(|value| limit.contains(*value))
+                                .filter(|value| limit.contains_key(*value))
                                 .collect(),
                         });
                     }
@@ -287,7 +286,7 @@ impl Server {
                             declared
                                 .allowed
                                 .as_ref()
-                                .is_none_or(|allowed| allowed.contains(value))
+                                .is_none_or(|allowed| allowed.contains_key(value))
                         })
                     })
             })
@@ -330,9 +329,9 @@ impl Server {
             };
             for declared in declarations() {
                 if let Some(allowed) = declared.get(name).and_then(|v| v.allowed.as_ref())
-                    && !allowed.contains(value)
+                    && !allowed.contains_key(value)
                 {
-                    let allowed: Vec<String> = allowed.iter().map(|a| quoted(a)).collect();
+                    let allowed: Vec<String> = allowed.keys().map(|a| quoted(a)).collect();
                     return Some(format!(
                         "Context gives the server variable {} of {url} a value outside its enum, which allows {} (OA31-089).",
                         quoted(name),
@@ -615,7 +614,13 @@ impl Lists {
 fn equivalent(first: &BTreeMap<String, Variable>, later: &BTreeMap<String, Variable>) -> bool {
     first.len() == later.len()
         && first.iter().zip(later).all(|((name, a), (other, b))| {
-            name == other && a.allowed == b.allowed && (!a.used || a.default == b.default)
+            // The values each allows, whatever order the document lists them in.
+            let same_values = match (&a.allowed, &b.allowed) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.keys().eq(b.keys()),
+                _ => false,
+            };
+            name == other && same_values && (!a.used || a.default == b.default)
         })
 }
 /// One Server Object of an effective list: its URL as written, its `variables` and its
@@ -815,13 +820,15 @@ fn variable(declaration: &Value, openapi30: bool) -> Option<Variable> {
     let allowed = match declaration.get("enum") {
         None => None,
         Some(list) => {
-            let mut values = list
-                .elements()?
-                .map(|v| v.as_str().map(str::to_owned))
-                .collect::<Option<BTreeSet<_>>>()?;
+            // Each value at its first position; a repeat adds nothing.
+            let mut values = BTreeMap::new();
+            for (position, value) in list.elements()?.enumerate() {
+                values.entry(value.as_str()?.to_owned()).or_insert(position);
+            }
             if openapi30 {
-                values.insert(default.clone());
-            } else if !values.contains(&default) {
+                let after = values.len();
+                values.entry(default.clone()).or_insert(after);
+            } else if !values.contains_key(&default) {
                 return None;
             }
             Some(values)
@@ -832,6 +839,15 @@ fn variable(declaration: &Value, openapi30: bool) -> Option<Variable> {
         allowed,
         used: false,
     })
+}
+/// The values an `enum` allows, in document order.
+fn listed(allowed: &BTreeMap<String, usize>) -> Vec<&str> {
+    let mut values: Vec<(&str, usize)> = allowed
+        .iter()
+        .map(|(value, position)| (value.as_str(), *position))
+        .collect();
+    values.sort_by_key(|(_, position)| *position);
+    values.into_iter().map(|(value, _)| value).collect()
 }
 enum Piece<'a> {
     Literal(&'a str),

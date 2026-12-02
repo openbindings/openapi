@@ -149,8 +149,8 @@ pub(crate) struct Declared<'a> {
     pub description: Option<&'a str>,
     pub variables: Vec<Variable<'a>>,
 }
-/// A server variable a caller may give: its name, the values its `enum` allows, `None`
-/// when none limits them, and its `default`, when it has one.
+/// A server variable a caller may give: its name, the values its `enum` allows, in document
+/// order, `None` when none limits them, and its `default`, when it has one.
 pub(crate) struct Variable<'a> {
     pub name: &'a str,
     pub allowed: Option<Vec<&'a str>>,
