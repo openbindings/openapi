@@ -32,6 +32,10 @@ pub(crate) enum Family {
     /// An `http` scheme other than `basic` and `bearer`, which the kinds exclude
     /// (OA31-098): its alternative is unusable, so no credential is read or sent for it.
     Excluded,
+    /// A `mutualTLS` scheme: a client certificate the host presents, never a value under
+    /// its name (OA31-101). This implementation holds none, so its alternative is unusable
+    /// (OA31-098) and nothing is read or sent for it.
+    Certificate,
 }
 impl Family {
     /// What a challenge says the credential is.
@@ -45,6 +49,7 @@ impl Family {
             Self::Key("cookie") => "An API key, sent in the cookie the scheme declares.",
             Self::Key(_) => "An API key, sent in the header the scheme declares.",
             Self::Excluded => "A credential for an HTTP authentication scheme the kind excludes.",
+            Self::Certificate => "A client certificate the host presents for the destination.",
         }
     }
     /// Whether a credential value can be sent in this family's place: a bearer token is a
@@ -53,7 +58,7 @@ impl Family {
     /// unchanged; one in the query is encoded as query values are.
     fn sendable(self, value: &str) -> bool {
         match self {
-            Self::Basic | Self::Excluded => false,
+            Self::Basic | Self::Excluded | Self::Certificate => false,
             Self::Bearer => {
                 let token = value.trim_end_matches('=');
                 !token.is_empty()
@@ -83,6 +88,9 @@ impl Family {
             }),
             // Never read, so in no form it could fail.
             Self::Excluded => true,
+            // A client certificate is never a value: any value under its name is in no
+            // form, and cannot be sent (OA31-101, OA31-127).
+            Self::Certificate => false,
             _ => value.as_str().is_some(),
         }
     }
@@ -100,7 +108,7 @@ impl Family {
                         n.saturating_add(nfc.normalize(text).len())
                     })
             }
-            Self::Excluded => 0,
+            Self::Excluded | Self::Certificate => 0,
             _ => value.as_str().map_or(0, str::len),
         }
     }
@@ -127,7 +135,7 @@ impl Family {
         let value = value.as_str().filter(|v| self.sendable(v))?;
         Some(match self {
             Self::Key(_) => Credential::api_key(value, origins),
-            Self::Excluded => return None,
+            Self::Excluded | Self::Certificate => return None,
             _ => Credential::bearer(value, origins),
         })
     }
@@ -147,6 +155,10 @@ pub(crate) struct Alternative {
     pub defective: bool,
     /// Whether it names a scheme the kinds exclude, which makes it unusable (OA31-098).
     pub excluded: bool,
+    /// Whether it names a `mutualTLS` scheme, which makes it unusable here, since this
+    /// implementation holds no client certificate (OA31-098). Once the source is analyzed,
+    /// such an alternative is also [`Self::defective`].
+    pub certificate: bool,
 }
 
 /// What security is selected for: the target, the checked context, where the request goes,

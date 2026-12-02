@@ -841,6 +841,66 @@ async fn an_http_scheme_other_than_basic_or_bearer_disables_its_alternative() {
 }
 
 #[tokio::test]
+async fn a_mutual_tls_scheme_disables_its_alternative_only() {
+    // OA31-098: an alternative naming `mutualTLS` is unusable when the host holds no client
+    // certificate for the destination, and this implementation holds none. Other
+    // alternatives stay usable. With none usable, a pull omits the target as this
+    // implementation's limit, since one holding a certificate could call it, never as a
+    // kind exclusion; a call refuses.
+    let mut document = document("3.1.2");
+    document["components"]["securitySchemes"]["Mtls"] = json!({"type": "mutualTLS"});
+    let paths = document["paths"].as_object_mut().unwrap();
+    let get = |security: Value| json!({"get": {"security": security, "responses": {"204": {"description": "empty"}}}});
+    paths.insert("/mtls".into(), get(json!([{"Mtls": []}])));
+    paths.insert(
+        "/mtls-or-key".into(),
+        get(json!([{"Mtls": []}, {"Key": []}])),
+    );
+    paths.insert("/mtls-or-anonymous".into(), get(json!([{"Mtls": []}, {}])));
+    let src = source(KIND_31, &document, None);
+    let wire = send(&src, "/mtls-or-key", Some(&context(&["Key"])))
+        .await
+        .unwrap();
+    assert_eq!(credentials(&wire), [("x-key", "fixture-Key")]);
+    // The disabled alternative is never offered, and naming it asks for a usable one.
+    let error = send(&src, "/mtls-or-key", None).await.unwrap_err();
+    assert_eq!(offered(&error), [vec!["Key".to_owned()]]);
+    let named = json!({"security": ["Mtls"]});
+    let error = send(&src, "/mtls-or-key", Some(&named)).await.unwrap_err();
+    assert_eq!(offered(&error), [vec!["Key".to_owned()]]);
+    // Nothing satisfied, the anonymous alternative is used.
+    let wire = send(&src, "/mtls-or-anonymous", None).await.unwrap();
+    assert!(credentials(&wire).is_empty());
+    let result = sdk::pulled(&OpenApi::default(), &src.kind, &src.data).await;
+    let report = sdk::result_json(&result)["report"].clone();
+    let omitted = report["omitted"].as_array().unwrap();
+    let entry = omitted
+        .iter()
+        .find(|e| e["details"]["target"] == "/paths/~1mtls/get")
+        .unwrap();
+    assert_eq!(entry["status"], "implementation-unsupported");
+    assert_eq!(
+        entry["reasonCode"],
+        "openbindings.openapi.security-unimplemented"
+    );
+    for path in ["mtls-or-key", "mtls-or-anonymous"] {
+        assert!(
+            !omitted
+                .iter()
+                .any(|e| e["details"]["target"] == format!("/paths/~1{path}/get")),
+            "{path}"
+        );
+    }
+    assert_eq!(
+        send(&src, "/mtls", Some(&context(&["Key"])))
+            .await
+            .unwrap_err()
+            .code(),
+        "ERR_REFUSED"
+    );
+}
+
+#[tokio::test]
 async fn a_security_scheme_typed_like_the_clients_http_label_is_not_an_http_scheme() {
     // The client labels an `http` scheme it does not implement `http:<scheme>`, and passes any
     // other `type` it does not know through as written. A scheme whose `type` is the string

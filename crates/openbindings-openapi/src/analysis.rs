@@ -868,6 +868,16 @@ fn profile(
                         alternative.schemes.insert(r.name.clone(), Family::Excluded);
                         continue;
                     }
+                    // A `mutualTLS` scheme needs a client certificate the host presents,
+                    // and this implementation holds none, which makes its alternative
+                    // unusable (OA31-098); other alternatives stay usable.
+                    SecurityScheme::MutualTls => {
+                        alternative.certificate = true;
+                        alternative
+                            .schemes
+                            .insert(r.name.clone(), Family::Certificate);
+                        continue;
+                    }
                     _ => return Err("security-unimplemented"),
                 };
                 // An API key whose name is not a token, a header API key at a field that
@@ -1056,13 +1066,20 @@ fn profile(
         });
     }
     // With every alternative needing a scheme the kinds exclude, the target is excluded under
-    // OA31-098, which applies that exclusion.
-    if !security.is_empty() && security.iter().all(|a| a.defective) {
+    // OA31-098, which applies that exclusion. When one is unusable only for the client
+    // certificate this implementation does not hold, an implementation holding one could
+    // call the target, so the limit is this implementation's.
+    if !security.is_empty() && security.iter().all(|a| a.defective || a.certificate) {
         return Err(if security.iter().all(|a| a.excluded) {
             "security-scheme-excluded".into()
+        } else if security.iter().any(|a| !a.defective) {
+            "security-unimplemented".into()
         } else {
             "security-header-unusable".into()
         });
+    }
+    for alternative in &mut security {
+        alternative.defective |= alternative.certificate;
     }
     // OAS 3.0.4 makes consumers ignore the request body where HTTP leaves request content
     // vague, and RFC 9110 gives OPTIONS and TRACE content no use (OA30-013): such a target

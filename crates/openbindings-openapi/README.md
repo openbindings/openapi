@@ -587,7 +587,8 @@ or role names they list, which never change the request. A defect disables only 
 alternative that has it: an API key whose name is not a token, a header API key that
 cannot be sent or that names a field the kinds own
 ([fields the kinds set](#fields-the-kinds-set)), two credentials at one name of a
-location, or a credential sharing a declared parameter's name in its location. When no
+location, a credential sharing a declared parameter's name in its location, or a
+`mutualTLS` scheme, for which this implementation holds no client certificate. When no
 alternative is usable at the destination, the
 call cannot be sent and refuses; a target whose every alternative has a defect is not
 offered by a pull (`security-header-unusable`). A credential of the elected alternative
@@ -1179,8 +1180,11 @@ oversized portable error becomes `ERR_EXECUTION_FAILED`, with zero host entries 
 path, under its existing behavior. No truncated challenge is offered as a usable subset.
 These are implementation policies, not requirements imposed on generic interfaces.
 
-mutualTLS remains unsupported, and an effective alternative using it excludes that
-operation as a whole in this profile. An http scheme other than basic and bearer, which
+This implementation holds no client certificate, so an alternative naming a `mutualTLS`
+scheme is unusable (OA31-098) and disables only that alternative; an operation whose
+every alternative is unusable, one of them only for that reason, is reported
+implementation-unsupported (`openbindings.openapi.security-unimplemented`), since an
+implementation holding a certificate could call it. An http scheme other than basic and bearer, which
 the kinds exclude (OA31-132), makes its alternative unusable (OA31-098) and disables only
 that alternative; an operation whose every alternative names one is reported `excluded`
 under `OA31-098` (`openbindings.openapi.security-scheme-excluded`). A
@@ -1564,7 +1568,7 @@ The supported profile uses GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS and anon
 HTTP(S) servers with variables and relative URLs or a caller's base URL, path, query,
 header and cookie parameters, finite request bodies in JSON, text, Base64,
 form-urlencoded and multipart form media, finite responses in any media, and supplied
-references. mutualTLS, security acquisition, streaming delivery, webhook services, ambiguous Path Item merges, and literal
+references. Client certificates for mutualTLS, security acquisition, streaming delivery, webhook services, ambiguous Path Item merges, and literal
 non-ASCII path templates are not implemented. An operation's callbacks do not affect its
 request. A Paths key with a `.` or `..` segment, plain or percent-encoded,
 such as `/a/../b`, or a `\`, makes its targets unusable (`path-dot-segment-unusable`), and
