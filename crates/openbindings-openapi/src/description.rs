@@ -69,7 +69,7 @@ impl Kind {
             "properties": {
                 "document": {
                     "title": "Entry document",
-                    "description": format!("The entry OpenAPI {minor} document, embedded as a JSON object, or as a string of JSON or YAML text."),
+                    "description": format!("The entry OpenAPI {minor} document, embedded as a JSON object, or as a string of its JSON text. The kind also admits YAML text, which this implementation refuses: convert it to JSON."),
                     "oneOf": [
                         {
                             "title": "JSON object",
@@ -77,12 +77,12 @@ impl Kind {
                             "properties": {"openapi": {"type": "string", "pattern": version}},
                             "required": ["openapi"]
                         },
-                        {"title": "JSON or YAML text", "type": "string"}
+                        {"title": "JSON text (YAML text is refused by this implementation)", "type": "string"}
                     ]
                 },
                 "location": {
                     "title": "Location",
-                    "description": "An absolute URI with no fragment: the entry document's retrieval URI and the base for its relative references and relative server URLs. Beside a document it is never dereferenced; alone, the entry document is the one obtained from it.",
+                    "description": "An absolute URI with no fragment and no userinfo: the entry document's retrieval URI and the base for its relative references and relative server URLs. Beside a document it is never dereferenced. The kind also admits location alone, naming the document to obtain, which this implementation refuses: it never retrieves a document, so embed it as document.",
                     "type": "string",
                     "pattern": "^[A-Za-z][A-Za-z0-9+.-]*:[^#]*$"
                 }
@@ -128,8 +128,10 @@ fn binding_data() -> Value {
             },
             "media": {
                 "title": "Request media",
-                "description": "The concrete media type the request content is sent as, with no boundary parameter, matched to the most specific declared key. Needed only when the declarations do not decide it.",
-                "type": "string"
+                "description": "The concrete media type the request content is sent as, with no *, CR, LF or boundary parameter, matched to the most specific declared key. Needed only when the declarations do not decide it.",
+                "type": "string",
+                "pattern": "^[^*\\r\\n]*$",
+                "not": {"pattern": ";[ \\t]*[Bb][Oo][Uu][Nn][Dd][Aa][Rr][Yy][ \\t]*="}
             },
             "input": {
                 "title": "Input",
@@ -298,8 +300,7 @@ fn failure(error: Error) -> CheckFailure<Error> {
     match error.kind() {
         ErrorKind::Cancelled => CheckFailure::Cancelled,
         ErrorKind::InvalidInput | ErrorKind::Unsupported => {
-            let rejection =
-                json!({"code": error.qualified(), "message": rejection_message(&error)});
+            let rejection = json!({"code": error.qualified(), "message": source_message(&error)});
             match crate::json(&rejection).map(CheckRejection::from_json) {
                 Ok(Ok(rejection)) => CheckFailure::Rejected(rejection),
                 _ => CheckFailure::Operational(error),
@@ -308,12 +309,68 @@ fn failure(error: Error) -> CheckFailure<Error> {
         ErrorKind::Unreadable | ErrorKind::Limit => CheckFailure::Operational(error),
     }
 }
-fn rejection_message(error: &Error) -> &'static str {
-    match (error.kind(), error.code()) {
-        (_, "unsupported-kind") => "This provider does not read sources of this kind.",
-        (ErrorKind::Unsupported, _) => {
-            "The source is within the kind, but this implementation does not support it."
+/// What a rejection of a source, and a call's refusal of a binding whose source cannot be
+/// prepared, says: what is wrong with the source data, the rule, and what to change; or,
+/// for a source within the kind, what this implementation does not support.
+pub(crate) fn source_message(error: &Error) -> String {
+    let said = match error.code() {
+        "unsupported-kind" => {
+            "This provider does not read sources of this kind; it reads local.openapi-3.1.r3 and local.openapi-3.0.r3."
         }
-        _ => "The source data is not valid under this kind.",
-    }
+        "expected-object" => {
+            "The source data is not an object holding document, location or both (OA31-010)."
+        }
+        "invalid-member-name" => {
+            "A member name of the source data holds an unpaired surrogate, so the data is not valid under the kind (OA31-010)."
+        }
+        "duplicate-member" => {
+            "The source data repeats a member name, so it is not valid under the kind (OA31-010)."
+        }
+        "undefined-member" => {
+            "The source data holds a member other than document, location and members beginning x-, so it is not valid under the kind (OA31-010)."
+        }
+        "document-invalid" => {
+            "The source data's document is neither an object nor a string of the entry document's text, so it is not valid under the kind (OA31-010)."
+        }
+        "document-required" => {
+            "The source data holds neither document nor location, so it is not valid under the kind (OA31-010); embed the entry document as document."
+        }
+        "location-invalid" => {
+            "The source data's location is not an absolute URI with no fragment and no userinfo, so it is not valid under the kind (OA31-010)."
+        }
+        "document-admission" => {
+            "The entry document is not one JSON or YAML text the client admits: it is malformed, repeats a member name, or holds a string with an unpaired surrogate, so it is not valid under the kind (OA31-012)."
+        }
+        "unqualified-description" => {
+            "The entry document is not an OpenAPI description of this kind's minor version: its openapi member names another version, or it has none. A 3.0 description takes local.openapi-3.0.r3, and a 3.1 description local.openapi-3.1.r3."
+        }
+        "yaml-document-unimplemented" => {
+            "The entry document is YAML, which the kind admits and this implementation does not read; convert it to JSON and embed it as document."
+        }
+        "document-retrieval-unimplemented" => {
+            "The source data gives location without document, which the kind admits and this implementation does not support: it never retrieves a document. Embed the entry document as document beside location."
+        }
+        "location-unsupported" => {
+            "The source data's location is an absolute URI the client cannot use as the entry document's identity, which the kind admits and this implementation does not support; give an http or https location, or none."
+        }
+        "missing-source-data" => {
+            "The source has no data; the kind requires an object holding document (OA31-010)."
+        }
+        "resource-admission" => {
+            "A resource the host supplied beside the source is not one the client admits."
+        }
+        "graph-admission" => {
+            "The client cannot build the document graph from the entry document and the supplied resources, within its graph limits."
+        }
+        _ => match error.kind() {
+            ErrorKind::Unsupported => {
+                "The source is within the kind, but this implementation does not support it."
+            }
+            ErrorKind::Limit => {
+                "The source passes one of this implementation's limits on what it reads; a host can raise the limit in Options."
+            }
+            _ => "The source data is not valid under this kind.",
+        },
+    };
+    said.to_owned()
 }

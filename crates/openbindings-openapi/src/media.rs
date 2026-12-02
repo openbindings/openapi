@@ -271,12 +271,13 @@ pub(crate) fn list(text: &str) -> Vec<&str> {
     members
 }
 
-/// Whether binding data's `media` is a media type the kinds can read: one concrete media
-/// type, no range, with no `boundary` parameter and no CR or LF. Whether it matches a
-/// declared key is the target's to say, and whether the client reads it ([`Media::client_reads`])
-/// a call's, when it sends a body under it.
+/// Whether binding data's `media` is a media type the kinds can read: one media type with no
+/// `*` anywhere, so no range and no structured-syntax wildcard such as `application/*+json`,
+/// with no `boundary` parameter and no CR or LF (OA31-024). Whether it matches a declared key
+/// is the target's to say, and whether the client reads it ([`Media::client_reads`]) a
+/// call's, when it sends a body under it.
 pub(crate) fn valid(media: &str) -> bool {
-    Media::parse(media).is_some_and(|m| m.concrete() && !m.defective())
+    !media.contains('*') && Media::parse(media).is_some_and(|m| m.concrete() && !m.defective())
 }
 
 /// The `Accept` field from the target's response media keys, `Ok(None)` when none are
@@ -453,6 +454,14 @@ impl RequestMedia {
     pub fn unusable(&self) -> bool {
         self.unusable
     }
+    /// The first declared key that is text in a charset other than UTF-8 or US-ASCII, which
+    /// cannot be sent (OA31-074), as written.
+    pub fn unsendable_charset(&self) -> Option<&str> {
+        self.keys
+            .iter()
+            .find(|key| key.media.charset_unsendable())
+            .map(|key| key.written.trim_matches([' ', '\t']))
+    }
     /// Whether a declared key is a media type the client cannot read, such as
     /// `application/x*y`: a call that chooses it refuses, and a pull never writes it.
     pub fn unreadable(&self) -> bool {
@@ -494,6 +503,95 @@ impl RequestMedia {
         match &self.keys.get(index)?.schema {
             Schema::Readable { roots, .. } if !roots.is_empty() => Some(roots),
             _ => None,
+        }
+    }
+    /// What a kind rule says of the form body the media `media` elects, the binding's or the
+    /// kinds' own choice, when no body is offered under it ([`crate::form::defect`]).
+    pub fn form_defect(&self, media: Option<&str>) -> Option<crate::form::Defect> {
+        let (sent, index) = self.elect_key(media)?;
+        let parsed = Media::parse(sent)?;
+        let multipart = match parsed.row() {
+            Row::Form => false,
+            Row::Multipart if parsed.is("multipart", "form-data") => true,
+            _ => return None,
+        };
+        crate::form::defect(self.form(index), multipart)
+    }
+    /// Why no body is offered under the form the media `media` elects, naming the member at
+    /// fault ([`crate::form::unprojected`]).
+    pub fn form_unprojected(&self, media: Option<&str>) -> Option<String> {
+        let (sent, index) = self.elect_key(media)?;
+        let parsed = Media::parse(sent)?;
+        let multipart = match parsed.row() {
+            Row::Form => false,
+            Row::Multipart if parsed.is("multipart", "form-data") => true,
+            _ => return None,
+        };
+        if multipart && !crate::form::client_charset(sent) {
+            return Some(format!(
+                "The media type {} names a charset other than UTF-8, and the client writes multipart content only in UTF-8.",
+                crate::stop::quoted(sent)
+            ));
+        }
+        crate::form::unprojected(self.form(index), multipart)
+    }
+    /// The members of the form the media `media` elects whose property schema has no `type`,
+    /// each sent as the octets of a Base64 string ([`crate::form::untyped_octets`]).
+    pub fn untyped_octets(&self, media: Option<&str>) -> Vec<String> {
+        let Some((sent, index)) = self.elect_key(media) else {
+            return Vec::new();
+        };
+        let Some(parsed) = Media::parse(sent) else {
+            return Vec::new();
+        };
+        match parsed.row() {
+            Row::Form => crate::form::untyped_octets(self.form(index), false),
+            Row::Multipart if parsed.is("multipart", "form-data") => {
+                crate::form::untyped_octets(self.form(index), true)
+            }
+            _ => Vec::new(),
+        }
+    }
+    /// Whether every declared key that could carry the body is text in a charset other than
+    /// UTF-8 or US-ASCII, which cannot be sent (OA31-074), and there is one: every key the
+    /// client reads, but a `multipart` type other than `multipart/form-data`, which the kinds
+    /// exclude. When no media can be chosen for the body, that rule alone is then why.
+    pub fn charsets_unsendable(&self) -> bool {
+        let mut carriers = self
+            .keys
+            .iter()
+            .filter(|key| {
+                key.media.client_reads()
+                    && !(key.media.kind == "multipart" && key.media.subtype != "form-data")
+            })
+            .peekable();
+        carriers.peek().is_some() && carriers.all(|key| key.media.charset_unsendable())
+    }
+    /// The declared keys as written, each quoted, joined by `, `, as a refusal lists them.
+    pub fn keys(&self) -> String {
+        self.keys
+            .iter()
+            .map(|key| crate::stop::quoted(key.written.trim_matches([' ', '\t'])))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+    /// Why no body can be sent with `media`, the binding's or `None` for the kinds' own
+    /// choice, as a refusal says it, when [`Self::elect`] chooses nothing.
+    pub fn unchosen(&self, media: Option<&str>) -> String {
+        let keys = self.keys();
+        if self.unusable {
+            return format!(
+                "A key of the request body's content is not a media type, carries boundary, holds CR or LF, or equals another, so no body can be sent (OA31-035); the keys are {keys}."
+            );
+        }
+        match media {
+            Some(media) => format!(
+                "The binding's media {} matches no declared request media key, or two equally specific ones (OA31-033); the keys are {keys}.",
+                crate::stop::quoted(media)
+            ),
+            None => format!(
+                "The request body's media keys do not decide the media type: none is a sole concrete key, and no one of them is a concrete JSON type (OA31-033); name one in the binding's media. The keys are {keys}."
+            ),
         }
     }
     pub fn retained_bytes(&self) -> usize {
@@ -665,14 +763,19 @@ impl RequestMedia {
             };
             let row = parsed.row();
             let excluded = row == Row::Multipart && !parsed.is("multipart", "form-data");
-            return Ok((!excluded && parsed.client_reads()).then_some((None, index, row)));
+            return Ok(
+                (!excluded && parsed.client_reads() && !parsed.charset_unsendable())
+                    .then_some((None, index, row)),
+            );
         }
         if self.unusable {
             return Ok(None);
         }
-        // A form is written only when a body is offered under it.
-        let offered = |sent: &str, index: usize, row: Row| {
-            !matches!(row, Row::Form | Row::Multipart) || self.projected_at(sent, index).is_some()
+        // A form is written only when a body is offered under it, and text only in a charset
+        // that can be sent (OA31-074).
+        let offered = |sent: &str, index: usize, row: Row| match row {
+            Row::Form | Row::Multipart => self.projected_at(sent, index).is_some(),
+            _ => Media::parse(sent).is_some_and(|m| !m.charset_unsendable()),
         };
         for row in [Row::Json, Row::Form, Row::Multipart, Row::Text, Row::Other] {
             for (index, key) in self.keys.iter().enumerate() {
@@ -729,6 +832,14 @@ pub(crate) enum Row {
     Other,
 }
 impl Media {
+    /// Whether this is text, by the content table's row, in a charset other than UTF-8 or
+    /// US-ASCII, which cannot be sent (OA31-074).
+    pub fn charset_unsendable(&self) -> bool {
+        self.row() == Row::Text
+            && self
+                .parameter("charset")
+                .is_some_and(|c| !matches!(c, "utf-8" | "us-ascii"))
+    }
     /// The content table row of a concrete media type, in the table's order.
     pub fn row(&self) -> Row {
         if self.json() {
@@ -1014,8 +1125,11 @@ mod tests {
             let media = Media::parse(text).unwrap();
             assert_eq!(media.client_reads(), read, "{text}");
         }
-        // Such a media type is one the kinds read: valid binding data.
-        assert!(valid("application/x*y"));
+        // Such a media type is one the kinds send under a declared key, but a binding's
+        // `media` holds no `*` (OA31-024).
+        assert!(!valid("application/x*y"));
+        assert!(!valid("application/*+json"));
+        assert!(valid("application/vnd.todo+json"));
     }
 
     #[test]

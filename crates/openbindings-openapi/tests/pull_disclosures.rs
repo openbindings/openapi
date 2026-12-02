@@ -1,0 +1,754 @@
+//! What a pull reports of a target a kind rule makes unusable, of what it leaves out of a
+//! target it offers, and of keys it does not take from the description: each names the rule,
+//! the declaration and what was lost.
+#[path = "support/sdk.rs"]
+mod sdk;
+use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
+use serde_json_compat::{Value, json};
+
+const EMPTY: &str = r#"{"204": {"description": "empty"}}"#;
+
+fn empty() -> Value {
+    serde_json_compat::from_str(EMPTY).unwrap()
+}
+
+/// A description of `version` with these Paths entries, and these components.
+fn description(version: &str, paths: Value, components: Value) -> Value {
+    json!({
+        "openapi": version,
+        "info": {"title": "Disclosures", "version": "1"},
+        "servers": [{"url": "https://disclosures.example.test"}],
+        "paths": paths,
+        "components": components
+    })
+}
+
+/// The pull's report as JSON.
+async fn report(kind: &str, document: &Value) -> Value {
+    let data = sdk::source_data(document, None);
+    sdk::result_json(&sdk::pulled(&OpenApi::default(), kind, &data).await)["report"].clone()
+}
+
+/// The omitted entry for the target at `pointer`.
+fn omitted(report: &Value, pointer: &str) -> Value {
+    report["omitted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["details"]["target"] == pointer && e["details"].get("name").is_none())
+        .cloned()
+        .unwrap_or_else(|| panic!("{pointer} is not omitted: {report}"))
+}
+
+/// The added entry for the binding `key`.
+fn added(report: &Value, key: &str) -> Value {
+    report["added"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["binding"] == format!("{key}.{}", sdk::SOURCE))
+        .cloned()
+        .unwrap_or_else(|| panic!("{key} is not added: {report}"))
+}
+
+#[tokio::test]
+async fn a_path_template_and_its_parameters_must_correspond() {
+    // OA31-031: a template expression with no path parameter, and a path parameter in no
+    // template expression, each make the target unusable; the report names which.
+    for (kind, version) in [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")] {
+        let document = description(
+            version,
+            json!({
+                "/users/{userId}/repos": {"get": {
+                    "parameters": [{"name": "per_page", "in": "query", "schema": {"type": "integer"}}],
+                    "responses": empty()
+                }},
+                "/files": {"get": {
+                    "parameters": [{"name": "other", "in": "path", "required": true, "schema": {"type": "string"}}],
+                    "responses": empty()
+                }}
+            }),
+            json!({}),
+        );
+        let report = report(kind, &document).await;
+        let unnamed = omitted(&report, "/paths/~1users~1{userId}~1repos/get");
+        assert_eq!(unnamed["status"], "excluded", "{version}");
+        assert_eq!(unnamed["rule"], "OA31-031");
+        assert_eq!(
+            unnamed["reasonCode"],
+            "openbindings.openapi.path-template-unmatched"
+        );
+        assert!(
+            unnamed["message"]
+                .as_str()
+                .unwrap()
+                .contains(r#"The template expression "{userId}" of the path "/users/{userId}/repos" corresponds to no path parameter"#),
+            "{unnamed}"
+        );
+        let stray = omitted(&report, "/paths/~1files/get");
+        assert_eq!(stray["status"], "excluded", "{version}");
+        assert_eq!(stray["rule"], "OA31-031");
+        assert!(
+            stray["message"]
+                .as_str()
+                .unwrap()
+                .contains(r#"The path parameter "other" at "/paths/~1files/get/parameters/0" appears in no template expression"#),
+            "{stray}"
+        );
+        // A call of either refuses before any request, saying the same.
+        let data = sdk::source_data(&document, None);
+        let request = sdk::request(
+            kind,
+            &data,
+            &json!({"path": "/users/{userId}/repos", "method": "get"}),
+            None,
+        );
+        match OpenApi::default().pre_request(&request, None) {
+            Ok(openbindings_openapi::PreRequest::Refused(refusal)) => {
+                assert_eq!(refusal.code(), "path-template-unmatched");
+                assert!(refusal.message().unwrap().contains("OA31-031"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_malformed_parameter_declaration_is_excluded_naming_it() {
+    // OA31-023: a path parameter without required true, and a reference to a missing
+    // component, make the declaration unusable and the target with it.
+    let document = description(
+        "3.1.2",
+        json!({
+            "/a/{id}": {"get": {
+                "parameters": [{"name": "id", "in": "path", "schema": {"type": "string"}}],
+                "responses": empty()
+            }},
+            "/b": {"get": {
+                "parameters": [{"$ref": "#/components/parameters/Missing"}],
+                "responses": empty()
+            }}
+        }),
+        json!({"parameters": {}}),
+    );
+    let report = report(KIND_31, &document).await;
+    let optional = omitted(&report, "/paths/~1a~1{id}/get");
+    assert_eq!(optional["status"], "excluded");
+    assert_eq!(optional["rule"], "OA31-023");
+    assert!(
+        optional["message"]
+            .as_str()
+            .unwrap()
+            .contains(r#"The path parameter "id" at "/paths/~1a~1{id}/get/parameters/0" does not declare required: true"#),
+        "{optional}"
+    );
+    let missing = omitted(&report, "/paths/~1b/get");
+    assert_eq!(missing["status"], "excluded");
+    assert_eq!(missing["rule"], "OA31-023");
+    assert!(
+        missing["message"]
+            .as_str()
+            .unwrap()
+            .contains("holds a reference that does not resolve"),
+        "{missing}"
+    );
+    // Exclusions leave a pull complete, so they never stand in the way of pruning.
+    let data = sdk::source_data(&document, None);
+    let pulled = sdk::pull_new(&OpenApi::default(), KIND_31, &data)
+        .await
+        .ok()
+        .unwrap();
+    assert!(pulled.complete());
+}
+
+#[tokio::test]
+async fn a_description_the_client_cannot_read_says_where() {
+    // A Response Object that is not an object: the client describes nothing, and the report
+    // carries its diagnostic and the declaration's pointer.
+    let document = description(
+        "3.1.2",
+        json!({"/c": {"get": {"responses": {"200": 7}}}}),
+        json!({}),
+    );
+    let report = report(KIND_31, &document).await;
+    let entry = omitted(&report, "/paths/~1c/get");
+    assert_eq!(entry["status"], "implementation-unsupported");
+    let message = entry["message"].as_str().unwrap();
+    assert!(message.contains("The client reports"), "{message}");
+    assert!(message.contains("/paths/~1c/get/responses"), "{message}");
+}
+
+#[tokio::test]
+async fn a_30_mutual_tls_scheme_is_malformed_and_disables_only_its_alternative() {
+    // OA30-024: OAS 3.0.4 defines no mutualTLS scheme, so an alternative naming one is
+    // unusable; alone it leaves the target excluded, beside an anonymous one it does not.
+    let components = json!({"securitySchemes": {"cert": {"type": "mutualTLS"}}});
+    let document = description(
+        "3.0.4",
+        json!({
+            "/only": {"get": {"security": [{"cert": []}], "responses": empty()}},
+            "/mixed": {"get": {"security": [{"cert": []}, {}], "responses": empty()}}
+        }),
+        components,
+    );
+    let report = report(KIND_30, &document).await;
+    let only = omitted(&report, "/paths/~1only/get");
+    assert_eq!(only["status"], "excluded");
+    assert_eq!(only["rule"], "OA31-098");
+    let message = only["message"].as_str().unwrap();
+    assert!(
+        message.contains(r#""cert" is a mutualTLS scheme, which OpenAPI 3.0 does not define, so it is malformed (OA30-024, OA31-023)"#),
+        "{message}"
+    );
+    assert!(!message.contains("not declared invalid"), "{message}");
+    added(&report, "get_mixed");
+}
+
+#[tokio::test]
+async fn a_form_a_kind_rule_makes_unusable_names_the_rule_and_the_member() {
+    let form = |version: &str, schema: Value, encoding: Value| {
+        description(
+            version,
+            json!({"/upload": {"post": {
+                "requestBody": {"required": true, "content": {"multipart/form-data": {
+                    "schema": schema, "encoding": encoding
+                }}},
+                "responses": empty()
+            }}}),
+            json!({}),
+        )
+    };
+    let string = json!({"type": "string"});
+    // A required Encoding header other than Content-Type makes the body unusable (OA31-083).
+    let header = form(
+        "3.1.2",
+        json!({"type": "object", "properties": {"f": string}}),
+        json!({"f": {"headers": {"X-Rate": {"required": true, "schema": string}}}}),
+    );
+    let entry = omitted(&report(KIND_31, &header).await, "/paths/~1upload/post");
+    assert_eq!(entry["status"], "excluded");
+    assert_eq!(entry["rule"], "OA31-083");
+    assert!(
+        entry["message"]
+            .as_str()
+            .unwrap()
+            .contains(r#"requires the part header "X-Rate""#),
+        "{entry}"
+    );
+    // A required 3.0 member declaring format byte cannot be sent as a part (OA30-019).
+    let byte = json!({"type": "string", "format": "byte"});
+    let required = form(
+        "3.0.4",
+        json!({"type": "object", "properties": {"f": byte}, "required": ["f"]}),
+        json!({}),
+    );
+    let entry = omitted(&report(KIND_30, &required).await, "/paths/~1upload/post");
+    assert_eq!(entry["status"], "excluded");
+    assert_eq!(entry["rule"], "OA30-019");
+    // An optional one leaves a body without it sendable: this implementation's choice not
+    // to offer the form is no exclusion, and the report names the member and the rule.
+    let optional = form(
+        "3.0.4",
+        json!({"type": "object", "properties": {"f": byte}}),
+        json!({}),
+    );
+    let entry = omitted(&report(KIND_30, &optional).await, "/paths/~1upload/post");
+    assert_eq!(entry["status"], "implementation-unsupported");
+    assert!(
+        entry["message"]
+            .as_str()
+            .unwrap()
+            .contains(r#"The multipart member "f"'s schema declares format byte, so its part cannot be sent (OA30-019)."#),
+        "{entry}"
+    );
+}
+
+#[tokio::test]
+async fn text_in_a_charset_the_kind_cannot_send_is_never_chosen() {
+    // OA31-074: beside a sendable key, an ISO-8859-1 key is passed over; alone, it leaves a
+    // required body unusable.
+    let body = |content: Value| {
+        json!({"post": {
+            "requestBody": {"required": true, "content": content},
+            "responses": empty()
+        }})
+    };
+    let document = description(
+        "3.1.2",
+        json!({
+            "/both": body(json!({"text/plain; charset=iso-8859-1": {}, "text/csv": {}})),
+            "/latin": body(json!({"text/plain; charset=iso-8859-1": {}}))
+        }),
+        json!({}),
+    );
+    let data = sdk::source_data(&document, None);
+    let result = sdk::pulled(&OpenApi::default(), KIND_31, &data).await;
+    let wire = sdk::result_json(&result);
+    let binding = &wire["additions"]["bindings"][format!("post_both.{}", sdk::SOURCE)];
+    assert_eq!(binding["data"]["media"], "text/csv", "{wire}");
+    let entry = omitted(&wire["report"], "/paths/~1latin/post");
+    assert_eq!(entry["status"], "excluded");
+    assert_eq!(entry["rule"], "OA31-074");
+    assert_eq!(
+        entry["reasonCode"],
+        "openbindings.openapi.request-charset-unsendable"
+    );
+}
+
+#[tokio::test]
+async fn a_constant_a_call_would_refuse_stays_a_member_and_is_disclosed() {
+    // A required parameter admitting only null gives no value, and an empty path value
+    // names another resource: neither is written as a constant a call would refuse.
+    let document = description(
+        "3.1.2",
+        json!({
+            "/params": {"get": {
+                "parameters": [{"name": "mode", "in": "query", "required": true, "schema": {"const": null}}],
+                "responses": empty()
+            }},
+            "/items/{id}": {"get": {
+                "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"const": ""}}],
+                "responses": empty()
+            }},
+            "/dialect": {"get": {
+                "parameters": [{"name": "colour", "in": "query", "required": true, "schema": {
+                    "$schema": "https://example.test/other-dialect", "const": "blue"
+                }}],
+                "responses": empty()
+            }}
+        }),
+        json!({}),
+    );
+    let data = sdk::source_data(&document, None);
+    let result = sdk::pulled(&OpenApi::default(), KIND_31, &data).await;
+    let wire = sdk::result_json(&result);
+    for (key, member, location) in [
+        ("get_params", "mode", "query"),
+        ("get_items_id", "id", "path"),
+    ] {
+        let binding = &wire["additions"]["bindings"][format!("{key}.{}", sdk::SOURCE)];
+        assert_eq!(binding["data"]["input"][location][member], member, "{wire}");
+        let entry = added(&wire["report"], key);
+        let loss = entry["lossy"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["reasonCode"] == "openbindings.openapi.parameter-constant-unsendable")
+            .unwrap_or_else(|| panic!("{entry}"));
+        assert_eq!(loss["details"]["in"], location);
+        assert_eq!(loss["details"]["name"], member);
+    }
+    // A schema of a dialect this implementation does not read gives no constant: the
+    // caller's member stays, and the loss is disclosed.
+    let binding = &wire["additions"]["bindings"][format!("get_dialect.{}", sdk::SOURCE)];
+    assert_eq!(binding["data"]["input"]["query"]["colour"], "colour");
+    let entry = added(&wire["report"], "get_dialect");
+    assert!(
+        entry["lossy"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["reasonCode"] == "openbindings.openapi.schema-not-projected"),
+        "{entry}"
+    );
+}
+
+#[tokio::test]
+async fn schemas_and_headers_pull_does_not_carry_are_disclosed() {
+    let document = description(
+        "3.1.2",
+        json!({
+            "/note": {"put": {
+                "requestBody": {"required": true, "content": {"text/plain": {"schema": {"type": "string", "maxLength": 100}}}},
+                "responses": empty()
+            }},
+            "/plain": {"put": {
+                "requestBody": {"required": true, "content": {"text/plain": {"schema": {"type": "string", "description": "free"}}}},
+                "responses": empty()
+            }},
+            "/head": {"head": {
+                "responses": {"200": {"description": "x", "headers": {"ETag": {"schema": {"type": "string"}}}}}
+            }},
+            "/word": {"get": {
+                "responses": {"200": {"description": "x", "content": {"text/plain": {"schema": {"type": "string", "enum": ["a", "b"]}}}}}
+            }}
+        }),
+        json!({}),
+    );
+    let report = report(KIND_31, &document).await;
+    let losses = |key: &str| -> Vec<String> {
+        added(&report, key)["lossy"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|l| l["reasonCode"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        losses("put_note"),
+        ["openbindings.openapi.schema-not-projected"]
+    );
+    // A schema saying no more than that the text is a string loses nothing.
+    assert!(losses("put_plain").is_empty());
+    assert_eq!(
+        losses("head_head"),
+        ["openbindings.openapi.response-headers-not-projected"]
+    );
+    assert_eq!(
+        losses("get_word"),
+        ["openbindings.openapi.response-schema-not-projected"]
+    );
+}
+
+#[tokio::test]
+async fn a_parameter_pull_leaves_out_is_named_on_every_pull() {
+    // An optional header parameter naming a field a header parameter cannot be sent as
+    // (OA31-108) is left out of the input: the addition names it, and every pull, the
+    // first and each later one, reports it excluded under its rule.
+    let document = description(
+        "3.1.2",
+        json!({"/items": {"get": {
+            "parameters": [
+                {"name": "Connection", "in": "header", "schema": {"type": "string"}},
+                {"name": "q", "in": "query", "schema": {"type": "string"}}
+            ],
+            "responses": empty()
+        }}}),
+        json!({}),
+    );
+    let data = sdk::source_data(&document, None);
+    let first = sdk::pull_new(&OpenApi::default(), KIND_31, &data)
+        .await
+        .ok()
+        .unwrap();
+    let wire = sdk::result_json(&first.result);
+    let entry = added(&wire["report"], "get_items");
+    let loss = &entry["lossy"][0];
+    assert_eq!(
+        loss["reasonCode"],
+        "openbindings.openapi.parameter-not-sendable"
+    );
+    assert_eq!(
+        loss["details"],
+        json!({"in": "header", "name": "Connection", "rule": "OA31-108"})
+    );
+    assert!(
+        loss["message"]
+            .as_str()
+            .unwrap()
+            .starts_with(r#"The optional header parameter "Connection" cannot be sent:"#),
+        "{loss}"
+    );
+    for report in [
+        wire["report"].clone(),
+        sdk::result_json(
+            &sdk::pull_document(&OpenApi::default(), first.document, sdk::SOURCE)
+                .await
+                .ok()
+                .unwrap()
+                .result,
+        )["report"]
+            .clone(),
+    ] {
+        let dropped: Vec<&Value> = report["omitted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["details"]["name"] == "Connection")
+            .collect();
+        assert_eq!(dropped.len(), 1, "{report}");
+        assert_eq!(dropped[0]["status"], "excluded");
+        assert_eq!(dropped[0]["rule"], "OA31-108");
+        assert_eq!(dropped[0]["details"]["in"], "header");
+        assert_eq!(dropped[0]["details"]["target"], "/paths/~1items/get");
+    }
+}
+
+#[tokio::test]
+async fn keys_do_not_depend_on_document_order_and_an_unused_operation_id_is_named() {
+    // A component name that already fits the key grammar keeps it, whatever name a
+    // sanitized one would have taken first; an exact operationId keeps its key, and one
+    // that does not fit the grammar is named with the key it gave.
+    let reference = |name: &str| json!({"$ref": format!("#/components/schemas/{name}")});
+    let operation = |id: &str, name: &str| {
+        json!({"get": {
+            "operationId": id,
+            "responses": {"200": {"description": "x", "content": {"application/json": {"schema": reference(name)}}}}
+        }})
+    };
+    let object = json!({"type": "object", "properties": {"a": {"type": "string"}}});
+    let make = |reversed: bool| {
+        let mut schemas = vec![("Foo Bar", object.clone()), ("Foo_Bar", object.clone())];
+        let mut paths = vec![
+            ("/one", operation("get pet", "Foo Bar")),
+            ("/two", operation("get_pet", "Foo_Bar")),
+        ];
+        if reversed {
+            schemas.reverse();
+            paths.reverse();
+        }
+        let text = |entries: Vec<(&str, Value)>| {
+            entries
+                .into_iter()
+                .map(|(k, v)| format!("{}:{v}", json!(k)))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        format!(
+            r#"{{"openapi":"3.1.2","info":{{"title":"Order","version":"1"}},"servers":[{{"url":"https://order.example.test"}}],"paths":{{{}}},"components":{{"schemas":{{{}}}}}}}"#,
+            text(paths),
+            text(schemas)
+        )
+    };
+    let mut seen = Vec::new();
+    for reversed in [false, true] {
+        let data = json!({"document": make(reversed)}).to_string();
+        let result = sdk::pulled(&OpenApi::default(), KIND_31, &data).await;
+        let wire = sdk::result_json(&result);
+        let additions = &wire["additions"];
+        assert_eq!(
+            additions["operations"]["get_pet"]["output"],
+            json!({"$ref": "#/schemas/Foo_Bar"}),
+            "{wire}"
+        );
+        // `get pet` gives `get_pet`, which the exact `get_pet` keeps; its operation takes a
+        // derived key, and the report says why.
+        let key = wire["report"]["added"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["operation"].as_str().unwrap().to_owned())
+            .find(|k| k.starts_with("get_one_"))
+            .unwrap_or_else(|| panic!("{wire}"));
+        let entry = added(&wire["report"], &key);
+        let note = &entry["lossy"][0];
+        assert_eq!(
+            note["reasonCode"],
+            "openbindings.openapi.operation-id-not-used"
+        );
+        assert!(
+            note["message"].as_str().unwrap().contains(r#""get pet""#),
+            "{note}"
+        );
+        seen.push(additions.clone());
+    }
+    assert_eq!(seen[0], seen[1]);
+}
+
+#[tokio::test]
+async fn the_kind_descriptor_labels_what_this_implementation_refuses() {
+    use openbindings_kind_description::{DescribeKindRequest, KindDescriptorExt};
+    let described = OpenApi::default()
+        .describe_kind(
+            DescribeKindRequest::new(KIND_31).unwrap(),
+            openbindings_kind_description::CancellationToken::new(),
+        )
+        .await
+        .ok()
+        .unwrap();
+    let schema: Value =
+        serde_json_compat::from_str(described.source_data().unwrap().text()).unwrap();
+    let document = &schema["properties"]["document"];
+    assert!(
+        document["description"]
+            .as_str()
+            .unwrap()
+            .contains("YAML text, which this implementation refuses")
+    );
+    assert_eq!(
+        document["oneOf"][1]["title"],
+        "JSON text (YAML text is refused by this implementation)"
+    );
+    assert!(
+        schema["properties"]["location"]["description"]
+            .as_str()
+            .unwrap()
+            .contains(
+                "location alone, naming the document to obtain, which this implementation refuses"
+            )
+    );
+}
+
+#[tokio::test]
+async fn a_form_member_the_client_refuses_and_an_untyped_member_are_named() {
+    // FastAPI's generated forms: a multipart body whose optional member is `anyOf [string,
+    // null]`, which the pinned client does not compose for a part's media type, and a login
+    // form whose `grant_type` has no `type`, which OAS's default sends as octets (OA31-078).
+    let nullable = json!({"anyOf": [{"type": "string"}, {"type": "null"}]});
+    let document = description(
+        "3.1.2",
+        json!({
+            "/upload": {"post": {
+                "requestBody": {"required": true, "content": {"multipart/form-data": {"schema": {
+                    "type": "object",
+                    "properties": {"file": {"type": "string", "format": "binary"}, "alt_text": nullable},
+                    "required": ["file"]
+                }}}},
+                "responses": empty()
+            }},
+            "/token": {"post": {
+                "requestBody": {"required": true, "content": {"application/x-www-form-urlencoded": {"schema": {
+                    "type": "object",
+                    "properties": {
+                        "grant_type": {"anyOf": [{"type": "string", "pattern": "^password$"}, {"type": "null"}]},
+                        "username": {"type": "string"}
+                    },
+                    "required": ["username"]
+                }}}},
+                "responses": empty()
+            }}
+        }),
+        json!({}),
+    );
+    let report = report(KIND_31, &document).await;
+    let upload = omitted(&report, "/paths/~1upload/post");
+    assert_eq!(upload["status"], "implementation-unsupported");
+    assert!(
+        upload["message"].as_str().unwrap().contains(
+            r#"The multipart member "alt_text" cannot be sent here: its property schema holds allOf, anyOf, oneOf, not, if, then or else, whose facts the client does not compose for a part's media type."#
+        ),
+        "{upload}"
+    );
+    let token = added(&report, "post_token");
+    let loss = &token["lossy"][0];
+    assert_eq!(
+        loss["reasonCode"],
+        "openbindings.openapi.form-member-octets"
+    );
+    assert_eq!(loss["details"]["name"], "grant_type");
+    assert!(
+        loss["message"]
+            .as_str()
+            .unwrap()
+            .contains("its value is a Base64 string whose decoded octets are sent"),
+        "{loss}"
+    );
+    // A call through a hand-written binding names the same member and cause.
+    let data = sdk::source_data(&document, None);
+    let request = sdk::request(
+        KIND_31,
+        &data,
+        &json!({"path": "/upload", "method": "post"}),
+        None,
+    );
+    let value =
+        openbindings::JsonValue::parse(r#"{"body":{"file":"QUJD","alt_text":"QUJD"}}"#).unwrap();
+    match OpenApi::default().pre_request(&request, Some(&value)) {
+        Ok(openbindings_openapi::PreRequest::Refused(refusal)) => {
+            assert_eq!(refusal.code(), "body-unsendable");
+            assert_eq!(
+                refusal.message(),
+                Some(
+                    "The body member at /body/alt_text cannot be sent as multipart/form-data: its property schema holds allOf, anyOf, oneOf, not, if, then or else, whose facts the client does not compose for a part's media type."
+                )
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_binding_media_holding_a_wildcard_is_not_valid() {
+    // OA31-024: `media` holds no `*`, so a structured-syntax wildcard is no media for a
+    // binding, and the published binding-data schema says so too.
+    let document = description(
+        "3.1.2",
+        json!({"/todo": {"post": {
+            "requestBody": {"required": true, "content": {"application/*+json": {}}},
+            "responses": empty()
+        }}}),
+        json!({}),
+    );
+    let data = sdk::source_data(&document, None);
+    let request = sdk::request(
+        KIND_31,
+        &data,
+        &json!({"path": "/todo", "method": "post", "media": "application/*+json"}),
+        None,
+    );
+    match OpenApi::default().pre_request(&request, None) {
+        Ok(openbindings_openapi::PreRequest::Refused(refusal)) => {
+            assert_eq!(refusal.code(), "binding-data-invalid");
+            assert!(
+                refusal
+                    .message()
+                    .unwrap()
+                    .contains("media is not a media type with no *")
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    use openbindings_kind_description::{DescribeKindRequest, KindDescriptorExt};
+    let described = OpenApi::default()
+        .describe_kind(
+            DescribeKindRequest::new(KIND_31).unwrap(),
+            openbindings_kind_description::CancellationToken::new(),
+        )
+        .await
+        .ok()
+        .unwrap();
+    let schema = described.binding_data().unwrap();
+    for (media, valid) in [
+        ("application/vnd.todo+json", true),
+        ("application/*+json", false),
+        ("multipart/form-data; Boundary=x", false),
+    ] {
+        let data = json!({"path": "/todo", "method": "post", "media": media}).to_string();
+        assert_eq!(sdk::satisfies(&schema, &data), valid, "{media}");
+    }
+}
+
+#[tokio::test]
+async fn a_stale_binding_says_what_changed() {
+    let document = |required: bool| {
+        description(
+            "3.1.2",
+            json!({"/items": {"get": {
+                "parameters": [
+                    {"name": "q", "in": "query", "required": required, "schema": {"type": "string"}},
+                    {"name": "page", "in": "query", "schema": {"type": "integer"}}
+                ],
+                "responses": empty()
+            }}}),
+            json!({}),
+        )
+    };
+    let first = sdk::pull_new(
+        &OpenApi::default(),
+        KIND_31,
+        &sdk::source_data(&document(false), None),
+    )
+    .await
+    .ok()
+    .unwrap();
+    // The source now requires q and drops page.
+    let mut changed = document(true);
+    changed["paths"]["/items"]["get"]["parameters"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    let mut obi: Value = serde_json_compat::from_str(&first.text()).unwrap();
+    obi["sources"][sdk::SOURCE]["data"] =
+        serde_json_compat::from_str(&sdk::source_data(&changed, None)).unwrap();
+    let again = sdk::pull_document(
+        &OpenApi::default(),
+        sdk::conformant(&obi.to_string()),
+        sdk::SOURCE,
+    )
+    .await
+    .ok()
+    .unwrap();
+    let report = sdk::result_json(&again.result)["report"].clone();
+    let entry = report["existing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["binding"] == format!("get_items.{}", sdk::SOURCE))
+        .cloned()
+        .unwrap();
+    assert_eq!(entry["status"], "stale", "{report}");
+    assert_eq!(
+        entry["message"],
+        r#"The binding's data drops the member map slot "query page". The operation's input drops the member "page", now requires "q"."#
+    );
+}

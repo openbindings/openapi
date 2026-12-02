@@ -1695,9 +1695,7 @@ async fn authored_maps_are_judged_around_what_pull_cannot_carry() {
     );
     assert_eq!(
         upload["message"],
-        format!(
-            "The binding or its operation differs from what the source now describes. {unsent} {lossy}"
-        )
+        format!("The operation's input changes the member \"title\". {unsent} {lossy}")
     );
     assert!(pulled.complete());
 }

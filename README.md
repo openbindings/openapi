@@ -37,10 +37,11 @@ whose member map places those members, an output from the success responses, and
 schemas they refer to, relocated; it judges the source's existing bindings side by side.
 Reloaded documents must pass SDK validation before invocation. It
 implements no published OpenAPI binding standard. The kinds follow the third revision of
-the project's candidate `openbindings.openapi-3.1@1` text, and its conformance corpus runs
-as a test: of 398 vectors, 333 pass and 65 are refused before any request, which the
-candidate allows; none fails. Of the 3.0 kind's 50 delta vectors, 45 pass, 5 are refused
-and none fails.
+the project's candidate `openbindings.openapi-3.1@1` text, and its conformance corpora run
+as tests, which keep these totals current; a refusal is one before any request, which the
+candidate allows, and none fails:
+the 3.1 corpus's 405 vectors give 342 passes and 63 refusals,
+and the 3.0 delta corpus's 50 vectors give 46 passes and 4 refusals.
 
 The finite profile admits GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS and anonymous bodyless TRACE for OpenAPI 3.0
 and 3.1, supplied references, declared servers with variables or a caller's base URL,

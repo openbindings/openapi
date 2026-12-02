@@ -21,11 +21,29 @@ fn op(fields: Value) -> Value {
     operation
 }
 
-/// Description text with Path Items in exactly the given order.
+/// Description text with Path Items in exactly the given order. A templated path's Path
+/// Item declares a path parameter for each template expression, as OA31-031 requires.
 fn document(version: &str, paths: &[(&str, Value)]) -> String {
     let paths: Vec<_> = paths
         .iter()
-        .map(|(path, item)| format!("{}:{item}", json!(path)))
+        .map(|(path, item)| {
+            let mut item = item.clone();
+            let templates: Vec<Value> = path
+                .split('{')
+                .skip(1)
+                .filter_map(|rest| rest.split_once('}'))
+                .map(|(name, _)| {
+                    json!({"name": name, "in": "path", "required": true, "schema": {"type": "string"}})
+                })
+                .collect();
+            if !templates.is_empty() {
+                item.as_object_mut()
+                    .unwrap()
+                    .entry("parameters")
+                    .or_insert(Value::Array(templates));
+            }
+            format!("{}:{item}", json!(path))
+        })
         .collect();
     format!(
         r#"{{"openapi":"{version}","info":{{"title":"Names","version":"1"}},"servers":[{{"url":"https://names.example.invalid"}}],"paths":{{{}}}}}"#,
@@ -303,7 +321,7 @@ async fn derived_keys_use_the_method_and_normalized_path_segments() {
 }
 
 // FNV-1a 64 of "get /a/b" is 18cf5906f8a263bc and of "get /a_b" is 17523906f75e284c;
-// of "get /x" b0f6c71fe22e60c2 and of "post /y" 1b9eb28c328d1d45.
+// of "get /x" b0f6c71fe22e60c2.
 #[tokio::test]
 async fn colliding_keys_take_a_method_and_path_hash_suffix() {
     for (kind, version) in EDITIONS {
@@ -315,8 +333,8 @@ async fn colliding_keys_take_a_method_and_path_hash_suffix() {
                 // `-` is a key character, so this path derives a distinct key.
                 ("/a-b", json!({"get": op(json!({}))})),
                 ("/x", json!({"get": op(json!({}))})),
-                // An identifier equal to another operation's derived key collides too;
-                // both then take their derived keys with a suffix.
+                // An identifier that fits the key grammar keeps its key: the derived key
+                // equal to it takes the suffix.
                 ("/y", json!({"post": op(json!({"operationId": "get_x"}))})),
             ],
         );
@@ -327,7 +345,7 @@ async fn colliding_keys_take_a_method_and_path_hash_suffix() {
                 ("get /a_b", "get_a_b_17523906"),
                 ("get /a-b", "get_a-b"),
                 ("get /x", "get_x_b0f6c71f"),
-                ("post /y", "post_y_1b9eb28c"),
+                ("post /y", "get_x"),
             ])
         );
     }

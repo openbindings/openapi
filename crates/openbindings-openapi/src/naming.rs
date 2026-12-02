@@ -15,26 +15,92 @@ pub(crate) struct Candidate<'a> {
     pub operation_id: Option<&'a str>,
 }
 
-/// One key per candidate, in candidate order.
+/// Why an operation's key is not its `operationId` as written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unused {
+    /// The `operationId` does not fit the key grammar, so the key is it made to fit.
+    Sanitized,
+    /// Another operation declares the same `operationId`, so the key is derived.
+    Duplicated,
+    /// The key the `operationId` gives is another operation's too, so the key is derived,
+    /// with a hash.
+    Collided,
+}
+impl Unused {
+    /// What a pull's report says, given the `operationId` and the key used.
+    pub fn sentence(self, id: &str, key: Option<&str>) -> String {
+        let id = crate::stop::quoted(id);
+        let key = key.map_or_else(|| "none".to_owned(), crate::stop::quoted);
+        match self {
+            Self::Sanitized => format!(
+                "The operationId {id} does not fit the OpenBindings key grammar, so the operation's key is {key}."
+            ),
+            Self::Duplicated => format!(
+                "Another operation declares the operationId {id} too, so the operation's key, {key}, is derived from its method and path."
+            ),
+            Self::Collided => format!(
+                "The key the operationId {id} gives is another operation's too, so the operation's key, {key}, is derived from its method and path."
+            ),
+        }
+    }
+}
+
+/// One key per candidate, in candidate order, with why it is not the candidate's
+/// `operationId` as written, when it has one.
 ///
-/// A unique non-empty `operationId` supplies the key, made to fit the OpenBindings key
-/// grammar; otherwise the method and path derive it. Operations that would share
-/// a key each take their derived key with a path hash suffix: 8 hexadecimal
-/// digits, then all 16 for a suffixed key that still collides. A suffixed key
-/// that collides even then is `None`; unsuffixed keys are already unique.
-pub(crate) fn operation_keys(candidates: &[Candidate<'_>]) -> Vec<Option<String>> {
+/// A unique non-empty `operationId` that fits the OpenBindings key grammar is the key: no
+/// other key can take it. Another unique one supplies the key made to fit the grammar;
+/// otherwise the method and path derive it. Operations that would share a key with each
+/// other or with an exact `operationId` each take their derived key with a path hash
+/// suffix: 8 hexadecimal digits, then all 16 for a suffixed key that still collides. A
+/// suffixed key that collides even then is `None`; unsuffixed keys are already unique.
+pub(crate) fn operation_keys(
+    candidates: &[Candidate<'_>],
+) -> Vec<(Option<String>, Option<Unused>)> {
     let duplicated = shared(candidates.iter().map(|c| usable(c.operation_id)));
-    let mut keys: Vec<_> = candidates
+    // Each candidate's key before suffixes, and whether it is an `operationId` as written.
+    let mut keys: Vec<(String, bool)> = candidates
         .iter()
         .zip(&duplicated)
         .map(|(c, duplicated)| match usable(c.operation_id) {
-            Some(id) if !duplicated => sanitized(id),
-            _ => derived_key(c.method, c.path),
+            Some(id) if !duplicated => (sanitized(id), sanitized(id) == id),
+            _ => (derived_key(c.method, c.path), false),
         })
         .collect();
-    let colliding = shared(keys.iter().map(|key| Some(key.as_str())));
+    let mut unused: Vec<Option<Unused>> = candidates
+        .iter()
+        .zip(&duplicated)
+        .zip(&keys)
+        .map(|((c, duplicated), (_, exact))| {
+            usable(c.operation_id).and_then(|_| {
+                if *duplicated {
+                    Some(Unused::Duplicated)
+                } else if !exact {
+                    Some(Unused::Sanitized)
+                } else {
+                    None
+                }
+            })
+        })
+        .collect();
+    // An exact `operationId` keeps its key: only the other keys sharing one are suffixed.
+    let shared_keys = shared(keys.iter().map(|(key, _)| Some(key.as_str())));
+    let colliding: Vec<bool> = shared_keys
+        .iter()
+        .zip(&keys)
+        .map(|(shared, (_, exact))| *shared && !exact)
+        .collect();
+    let mut keys: Vec<String> = keys.drain(..).map(|(key, _)| key).collect();
     if !colliding.contains(&true) {
-        return keys.into_iter().map(Some).collect();
+        return keys.into_iter().map(Some).zip(unused).collect();
+    }
+    for (index, collided) in colliding.iter().enumerate() {
+        if *collided && usable(candidates[index].operation_id).is_some() {
+            unused[index] = Some(unused[index].map_or(Unused::Collided, |u| match u {
+                Unused::Duplicated => Unused::Duplicated,
+                _ => Unused::Collided,
+            }));
+        }
     }
     let suffixed = |c: &Candidate<'_>, digits: usize| {
         let hash = format!(
@@ -54,6 +120,7 @@ pub(crate) fn operation_keys(candidates: &[Candidate<'_>]) -> Vec<Option<String>
     keys.into_iter()
         .enumerate()
         .map(|(i, key)| (!(colliding[i] && last[i])).then_some(key))
+        .zip(unused)
         .collect()
 }
 
@@ -144,6 +211,49 @@ mod tests {
         assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
         assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    #[test]
+    fn an_exact_unique_operation_id_keeps_its_key_whatever_the_order() {
+        let candidates = [
+            Candidate {
+                method: "post",
+                path: "/get/pets",
+                operation_id: Some("get_pets"),
+            },
+            Candidate {
+                method: "get",
+                path: "/pets",
+                operation_id: None,
+            },
+            Candidate {
+                method: "get",
+                path: "/a",
+                operation_id: Some("get pet"),
+            },
+            Candidate {
+                method: "get",
+                path: "/b",
+                operation_id: Some("get_pet"),
+            },
+        ];
+        let keys = operation_keys(&candidates);
+        let reversed: Vec<_> = candidates
+            .iter()
+            .rev()
+            .map(|c| Candidate { ..*c })
+            .collect();
+        let mut again = operation_keys(&reversed);
+        again.reverse();
+        assert_eq!(keys, again);
+        // The exact ids keep their keys; the derived and sanitized keys sharing them are
+        // suffixed, and the sanitized id says why its key is not the id.
+        assert_eq!(keys[0], (Some("get_pets".into()), None));
+        assert_eq!(keys[3], (Some("get_pet".into()), None));
+        assert!(keys[1].0.as_deref().unwrap().starts_with("get_pets_"));
+        assert_eq!(keys[1].1, None);
+        assert!(keys[2].0.as_deref().unwrap().starts_with("get_a_"));
+        assert_eq!(keys[2].1, Some(Unused::Collided));
     }
 
     #[test]

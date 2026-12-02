@@ -54,6 +54,7 @@ pub struct ResponseDiagnostics<'a> {
     status: u16,
     retry_after: Option<String>,
     content: Option<&'a [u8]>,
+    reason: Option<String>,
 }
 impl<'a> ResponseDiagnostics<'a> {
     /// The diagnostics of `outcome`, the complete final response to `request`, which was a
@@ -74,7 +75,23 @@ impl<'a> ResponseDiagnostics<'a> {
             status,
             retry_after: view(headers).remove("retry-after"),
             content: outcome.raw().filter(|_| framed && decoded),
+            reason: None,
         })
+    }
+    /// These diagnostics, with why the invocation ended as it did.
+    pub(crate) fn with_reason(mut self, reason: Option<String>) -> Self {
+        self.reason = reason;
+        self
+    }
+    /// Why the invocation ended with this response, as this implementation says it: for
+    /// [`CODE_RESPONSE`](crate::CODE_RESPONSE), why the response could not become a value,
+    /// such as content in a coding the host did not remove, content that is not JSON under
+    /// a JSON media type, or text that does not decode; for
+    /// [`CODE_STATUS`](crate::CODE_STATUS), that the status is not mapped. It names the
+    /// response's own media type and codings, never its content, and is the host's alone, as
+    /// every diagnostic is.
+    pub fn reason(&self) -> Option<&str> {
+        self.reason.as_deref()
     }
     /// The canonical origin (OA31-129) of the request the final response answered: after a
     /// redirect to another origin, that origin. A 407 comes from the proxy the host's
@@ -107,24 +124,40 @@ impl std::fmt::Debug for ResponseDiagnostics<'_> {
             .field("status", &self.status)
             .field("retry_after", &self.retry_after)
             .field("content_bytes", &self.content.map(<[u8]>::len))
+            .field("reason", &self.reason)
             .finish()
     }
 }
 
 /// Why content does not become a value.
-enum Unread {
-    /// The kinds cannot read it: the response cannot become a value.
-    Unreadable,
+#[derive(Debug)]
+pub(crate) enum Unread {
+    /// The kinds cannot read it: the response cannot become a value, for this reason.
+    Unreadable(String),
     /// It exceeds a bound this implementation keeps, a host policy: an exchange failure.
     Bound,
+    /// Another ending, such as evidence HTTP cannot produce.
+    Ended(InvocationError),
 }
 impl Unread {
-    fn error(self) -> InvocationError {
+    /// The invocation's ending, and why the response could not become a value when it could
+    /// not.
+    pub(crate) fn split(self) -> (InvocationError, Option<String>) {
         match self {
-            Self::Unreadable => crate::invocation::unreadable(),
-            Self::Bound => InvocationError::execution_failed(),
+            Self::Unreadable(reason) => (crate::invocation::unreadable(), Some(reason)),
+            Self::Bound => (InvocationError::execution_failed(), None),
+            Self::Ended(error) => (error, None),
         }
     }
+}
+impl From<InvocationError> for Unread {
+    fn from(error: InvocationError) -> Self {
+        Self::Ended(error)
+    }
+}
+/// Content that is not one media type's under its `Content-Type`.
+fn unreadable(reason: impl Into<String>) -> Unread {
+    Unread::Unreadable(reason.into())
 }
 
 /// The value a complete final response of `status` carries, `Ok(None)` for none. `head`
@@ -134,7 +167,7 @@ pub(crate) fn content(
     status: u16,
     head: bool,
     limits: &Limits,
-) -> Result<Option<JsonValue>, InvocationError> {
+) -> Result<Option<JsonValue>, Unread> {
     let failed = InvocationError::execution_failed;
     let headers = outcome.headers().ok_or_else(failed)?;
     let content = outcome.raw().ok_or_else(failed)?;
@@ -145,7 +178,7 @@ pub(crate) fn content(
         return if content.is_empty() {
             Ok(None)
         } else {
-            Err(failed())
+            Err(failed().into())
         };
     }
     // This implementation removes no content coding; a host that removed them says so.
@@ -154,18 +187,21 @@ pub(crate) fn content(
         Some(Provenance::Decoded | Provenance::HostDelivered)
     ) && coded(headers)
     {
-        return Err(Unread::Unreadable.error());
+        return Err(unreadable(format!(
+            "the content is in the coding {} its Content-Encoding names, which the host did not remove, so it cannot be read (OA31-120)",
+            codings(headers)
+        )));
     }
     if content.is_empty() {
         return Ok(None);
     }
     // A server must not generate content on a 205, and HTTP framing does not prevent it.
     if status == 205 {
-        return Err(Unread::Unreadable.error());
+        return Err(unreadable(
+            "a 205 response carries content, which cannot be read (OA31-119)",
+        ));
     }
-    value(headers, content, limits)
-        .map(Some)
-        .map_err(Unread::error)
+    value(headers, content, limits).map(Some)
 }
 
 /// An output member map, owned: the member holding the value content becomes, or `None`
@@ -202,25 +238,29 @@ impl Output {
     /// each omitted when the field is absent. A value that is not an object under `"*"`,
     /// or a spread member sharing a header member's name, cannot become a value. The
     /// status is never available, and nothing is evaluated.
-    pub fn shape(
-        &self,
-        headers: &[Header],
-        value: Option<JsonValue>,
-    ) -> Result<JsonValue, InvocationError> {
-        let unreadable = crate::invocation::unreadable;
+    pub fn shape(&self, headers: &[Header], value: Option<JsonValue>) -> Result<JsonValue, Unread> {
         let mut members: Vec<(String, String)> = Vec::new();
         match (&self.body, &value) {
             (Some(Some(name)), Some(value)) => {
                 members.push((json_string(name)?, value.text().to_owned()));
             }
             (Some(None), Some(value)) => {
-                let spread = value.view().members().ok_or_else(unreadable)?;
+                let spread = value.view().members().ok_or_else(|| {
+                    unreadable("the binding's output spreads the members of the content's value, which is not an object (OA31-045)")
+                })?;
                 for member in spread {
-                    let name = member.name.as_str().ok_or_else(unreadable)?;
+                    let name = member.name.as_str().ok_or_else(|| {
+                        unreadable(
+                            "a member name of the content's value holds an unpaired surrogate",
+                        )
+                    })?;
                     #[cfg(test)]
                     COMPARED.with(|c| c.set(c.get() + 1));
                     if self.held.contains(name) {
-                        return Err(unreadable());
+                        return Err(unreadable(format!(
+                            "the content's value has the member {}, which the binding's output also gives a header field (OA31-045)",
+                            crate::stop::quoted(name)
+                        )));
                     }
                     members.push((
                         member.name.text().to_owned(),
@@ -246,7 +286,7 @@ impl Output {
             text.push_str(value);
         }
         text.push('}');
-        JsonValue::parse(text).map_err(|_| InvocationError::execution_failed())
+        Ok(JsonValue::parse(text).map_err(|_| InvocationError::execution_failed())?)
     }
 }
 fn json_string(text: &str) -> Result<String, InvocationError> {
@@ -297,6 +337,19 @@ pub(crate) fn view(headers: &[Header]) -> std::collections::BTreeMap<String, Str
     view
 }
 
+/// The codings `Content-Encoding` lists, other than `identity`, quoted and joined, as a
+/// reason names them.
+fn codings(headers: &[Header]) -> String {
+    headers
+        .iter()
+        .filter(|h| h.name().eq_ignore_ascii_case("content-encoding"))
+        .flat_map(|h| h.value().split(|&b| b == b','))
+        .map(ows_trim)
+        .filter(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case(b"identity"))
+        .map(|coding| crate::stop::quoted(&String::from_utf8_lossy(coding)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 /// Whether `Content-Encoding` lists a coding other than `identity`. Its field lines form
 /// one comma-separated list of codings in the order applied (RFC 9110 section 8.4).
 fn coded(headers: &[Header]) -> bool {
@@ -318,16 +371,50 @@ fn value(headers: &[Header], content: &[u8], limits: &Limits) -> Result<JsonValu
         return base64(content);
     };
     if fields.next().is_some() {
-        return Err(Unread::Unreadable);
+        return Err(unreadable(
+            "the response has more than one Content-Type field, so its media type is unknown (OA31-121)",
+        ));
     }
-    let media = MediaType::parse(field.value()).ok_or(Unread::Unreadable)?;
+    let written = crate::stop::quoted(&String::from_utf8_lossy(field.value()));
+    let media = MediaType::parse(field.value()).ok_or_else(|| {
+        unreadable(format!(
+            "its Content-Type {written} is not one media type (OA31-121)"
+        ))
+    })?;
     if media.is_json() {
-        json(content, limits)
+        json(content, limits).map_err(|unread| match unread {
+            Unread::Unreadable(why) => unreadable(format!(
+                "the content under its Content-Type {written} {why}"
+            )),
+            other => other,
+        })
     } else if media.is_text() {
-        JsonValue::string(text(&media, content).ok_or(Unread::Unreadable)?)
-            .map_err(|_| Unread::Bound)
+        let text = text(&media, content).ok_or_else(|| {
+            unreadable(format!(
+                "the content under its Content-Type {written} is not text this implementation reads: {} (OA31-121)",
+                undecoded(&media, content)
+            ))
+        })?;
+        JsonValue::string(text).map_err(|_| Unread::Bound)
     } else {
         base64(content)
+    }
+}
+
+/// Why text content does not decode under its media type ([`text`]).
+fn undecoded(media: &MediaType<'_>, content: &[u8]) -> &'static str {
+    match media.charset.as_deref() {
+        _ if media.charsets > 1 => "its media type repeats charset",
+        Some(charset) if charset.eq_ignore_ascii_case(b"us-ascii") && !content.is_ascii() => {
+            "it holds an octet above 0x7F, which charset=us-ascii does not"
+        }
+        Some(charset)
+            if !charset.eq_ignore_ascii_case(b"utf-8")
+                && !charset.eq_ignore_ascii_case(b"us-ascii") =>
+        {
+            "its charset is neither utf-8 nor us-ascii (OA31-074)"
+        }
+        _ => "it is not well-formed UTF-8",
     }
 }
 
@@ -438,10 +525,16 @@ fn json(content: &[u8], limits: &Limits) -> Result<JsonValue, Unread> {
     };
     let value = JsonValue::parse_with_limits(content, limits).map_err(|e| match e.kind() {
         InputErrorKind::Limit => Unread::Bound,
-        _ => Unread::Unreadable,
+        _ => unreadable(format!(
+            "is not well-formed JSON: it fails at line {}, byte column {} (OA31-121)",
+            e.line(),
+            e.byte_column()
+        )),
     })?;
     if unpaired_surrogate_escape(content) {
-        return Err(Unread::Unreadable);
+        return Err(unreadable(
+            "holds a JSON escape denoting an unpaired surrogate, which cannot be read (OA31-121)",
+        ));
     }
     if !within_values(value.view(), values) {
         return Err(Unread::Bound);
@@ -846,8 +939,9 @@ mod tests {
                     },
                 )
                 .await;
-            let read = complete(&outcome)
-                .and_then(|status| content(&outcome, status, head, &Limits::default()));
+            let read = complete(&outcome).and_then(|status| {
+                content(&outcome, status, head, &Limits::default()).map_err(|u| u.split().0)
+            });
             assert_eq!(
                 read.as_ref()
                     .map(|v| v.as_ref().map(|v| v.text()))

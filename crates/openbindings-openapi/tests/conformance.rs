@@ -64,6 +64,57 @@ struct Corpus {
     responses: &'static str,
     coverage: &'static str,
     coverage_path: &'static str,
+    /// How the READMEs name this corpus where they state its totals.
+    label: &'static str,
+}
+
+/// The READMEs that state each corpus's totals, which the corpus test keeps current.
+const READMES: [&str; 2] = [
+    concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"),
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md"),
+];
+
+/// What the READMEs say of a corpus's totals: one line holding `<label> <total> vectors give
+/// <passed> passes and <profile> refusals`. Each README must say it as the run found it; under
+/// `CONFORMANCE_BLESS` the run writes it there instead.
+fn check_totals(label: &str, passed: usize, profile: usize, failed: usize) -> Vec<String> {
+    let total = passed + profile + failed;
+    let stated = format!("{label} {total} vectors give {passed} passes and {profile} refusals");
+    let bless = std::env::var_os("CONFORMANCE_BLESS").is_some();
+    let mut problems = Vec::new();
+    for path in READMES {
+        let text = std::fs::read_to_string(path).unwrap();
+        let mut found = false;
+        let mut rewritten = String::with_capacity(text.len());
+        for line in text.split_inclusive('\n') {
+            match line.find(label) {
+                Some(at) => {
+                    found = true;
+                    let end = line[at..]
+                        .find(" refusals")
+                        .map(|e| at + e + " refusals".len())
+                        .unwrap_or(line.len());
+                    if line[at..end] != stated {
+                        problems.push(format!(
+                            "{path} says `{}` where the run found `{stated}`",
+                            &line[at..end]
+                        ));
+                    }
+                    rewritten.push_str(&line[..at]);
+                    rewritten.push_str(&stated);
+                    rewritten.push_str(&line[end..]);
+                }
+                None => rewritten.push_str(line),
+            }
+        }
+        if !found {
+            problems.push(format!("{path} does not state `{stated}`"));
+        }
+        if bless && rewritten != text {
+            std::fs::write(path, rewritten).unwrap();
+        }
+    }
+    if bless { Vec::new() } else { problems }
 }
 /// The OpenAPI 3.1 kind's corpus.
 const CORPUS_31: Corpus = Corpus {
@@ -75,6 +126,7 @@ const CORPUS_31: Corpus = Corpus {
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/conformance/COVERAGE.txt"
     ),
+    label: "the 3.1 corpus's",
 };
 /// The OpenAPI 3.0 kind's delta corpus.
 const CORPUS_30: Corpus = Corpus {
@@ -86,6 +138,7 @@ const CORPUS_30: Corpus = Corpus {
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/conformance-30/COVERAGE.txt"
     ),
+    label: "the 3.0 delta corpus's",
 };
 /// Each candidate identifier, as a JSON string, with this adapter's kind for the same
 /// OpenAPI line.
@@ -1462,6 +1515,8 @@ async fn run(corpus: &Corpus) {
         "{} conformance corpus: {passed} passed, {profile} profile, {failed} failed",
         corpus.name
     );
+    // The READMEs state these totals, so they never go stale.
+    problems.extend(check_totals(corpus.label, passed, profile, failed));
     if std::env::var_os("CONFORMANCE_BLESS").is_some() {
         let mut text = String::from(
             "# The conformance corpus vectors this adapter does not pass, one per line:\n\

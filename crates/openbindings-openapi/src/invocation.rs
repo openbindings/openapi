@@ -7,7 +7,7 @@ use crate::{
     redirect, request, response,
     sealed::Slot,
     security, server,
-    stop::{Refusal, Stop, quoted, refused as refuse, refused_because},
+    stop::{Refusal, Stop, quoted, refused_because},
 };
 use dynamic_openapi_client::{
     Cancellation, Header, Outcome,
@@ -204,6 +204,9 @@ pub struct InvocationFuture<'a, T: Transport> {
     head: bool,
     /// Whether the request sent has a safe method (RFC 9110 section 9.2.1).
     safe: bool,
+    /// Why the final response could not become a value, or its status is not mapped, which
+    /// the host's diagnostics carry.
+    reason: Option<String>,
     done: bool,
 }
 impl<T: Transport> InvocationFuture<'_, T> {
@@ -230,15 +233,23 @@ impl<T: Transport> InvocationFuture<'_, T> {
     ) -> Result<Option<JsonValue>, InvocationError> {
         let plan = self.plan.as_ref().expect("a prepared request's plan");
         let options = &self.provider.options;
-        let read = || response::content(outcome, status, self.head, &options.limits);
+        let reason = &mut self.reason;
+        let mut read = |read: Result<Option<JsonValue>, response::Unread>| {
+            read.map_err(|unread| {
+                let (error, why) = unread.split();
+                *reason = why;
+                error
+            })
+        };
+        let content = || response::content(outcome, status, self.head, &options.limits);
         if (200..300).contains(&status) {
-            let value = read()?;
+            let value = read(content())?;
             return match &plan.output {
                 Some(output) => {
                     let headers = outcome
                         .headers()
                         .ok_or_else(InvocationError::execution_failed)?;
-                    output.shape(headers, value).map(Some)
+                    read(output.shape(headers, value).map(Some))
                 }
                 None => Ok(value),
             };
@@ -275,8 +286,15 @@ impl<T: Transport> InvocationFuture<'_, T> {
         }
         // A 407 comes from a proxy, not the API, and is never mapped.
         if status != 407 && plan.maps(status) {
-            return read();
+            return read(content());
         }
+        *reason = Some(if status == 407 {
+            "the final status is 407, which comes from a proxy, not the API, and is never mapped (OA31-117)".to_owned()
+        } else {
+            format!(
+                "the final status {status} is not a 2xx, and the binding's failure lists no key for it (OA31-117)"
+            )
+        });
         Err(unmapped())
     }
 }
@@ -387,7 +405,9 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                             && let Some(diagnostics) =
                                 response::ResponseDiagnostics::of(&sent, &outcome, this.head)
                         {
-                            this.provider.transport.diagnose(&diagnostics);
+                            this.provider
+                                .transport
+                                .diagnose(&diagnostics.with_reason(this.reason.take()));
                         }
                         break Poll::Ready(Err(e));
                     }
@@ -436,6 +456,7 @@ impl<T: Transport> BindingInvoker for OpenApi<T> {
             work,
             head: false,
             safe: false,
+            reason: None,
             done: false,
         }
     }
@@ -510,6 +531,8 @@ const SERVER: &str = "Choose the operation server to send the request to.";
 const BASE: &str = "The operation's server URL is relative and has no base an HTTP request can be sent from; supply a base URL of your own.";
 const LIVE_BASE: &str = "The operation's server comes from a referenced resource on another origin, which also gives its origin; supply a base URL of your own to send the request there.";
 const LIVE: &str = "The operation's server comes from a referenced resource on another origin; name it to send the request there.";
+const BASE_REFUSED: &str = "The operation's server URL is relative and has no base an HTTP request can be sent from, or resolves to a URL that is not http or https, and this host accepts no base URL of the caller's own, so the request cannot be sent (OA31-130).";
+const LIVE_BASE_REFUSED: &str = "The operation's server comes from a referenced resource on another origin, which only a base URL of the caller's own can name, and this host accepts none, so the request cannot be sent (OA31-130).";
 
 /// What can be refused before any input is read or the source is prepared: an unknown
 /// kind, retired labels included, and binding data that is not valid under the kind or
@@ -520,21 +543,39 @@ fn admit(request: &BindingRequest) -> Result<(), Stop> {
         .binding(&request.binding)
         .ok_or_else(InvocationError::binding_not_found)?;
     if Kind::from_label(binding.source().kind()).is_none() {
-        return Err(refuse("unsupported-kind"));
+        return Err(refused_because(
+            "unsupported-kind",
+            format!(
+                "The binding's source has the kind {}, which this provider does not implement; it implements {} and {}.",
+                quoted(binding.source().kind()),
+                crate::KIND_31,
+                crate::KIND_30
+            ),
+        ));
     }
-    let data = binding
-        .data()
-        .ok_or_else(|| refuse("binding-data-invalid"))?;
+    let data = binding.data().ok_or_else(data_absent)?;
     BindingData::read(data.view())
         .map(|_| ())
         .map_err(|unacted| unacted_refusal(data.view(), unacted))
 }
 
-/// The refusal of binding data a call cannot act on: data not valid under the kind, or data
-/// carrying a JSONata expression, whose message names the members that carry one.
+/// The refusal of a binding with no data, which the kinds require.
+fn data_absent() -> Stop {
+    refused_because(
+        "binding-data-invalid",
+        "The binding has no data; the kind requires an object naming the target by path and method (OA31-024).".to_owned(),
+    )
+}
+
+/// The refusal of binding data a call cannot act on: data not valid under the kind, whose
+/// message says which member is at fault, or data carrying a JSONata expression, whose
+/// message names the members that carry one.
 fn unacted_refusal(data: openbindings::JsonRef<'_>, unacted: Unacted) -> Stop {
-    if unacted != Unacted::Expression {
-        return refuse(unacted.reason());
+    if let Unacted::Invalid(why) = unacted {
+        return refused_because(
+            unacted.reason(),
+            format!("The binding data is not valid under the kind: {why} (OA31-024)."),
+        );
     }
     let members: Vec<&str> = ["input", "output", "failure"]
         .into_iter()
@@ -571,11 +612,11 @@ fn elect(
     // A host that refuses a caller's base URL has no challenge offer one, and refuses a
     // server only one could stand for.
     let base_url = options.caller_base_url;
-    let needs_base_url = |message| {
+    let needs_base_url = |message: &str, refused: &str| {
         if base_url {
             challenge::base_url(message, options.result_bytes)
         } else {
-            refuse("server-needs-base-url")
+            refused_because("server-needs-base-url", refused.to_owned())
         }
     };
     let (server, choice) = match server::choose(&profile.servers, supplied.server)? {
@@ -591,7 +632,7 @@ fn elect(
                 options.result_bytes,
             ));
         }
-        server::Chosen::BaseUrl => return Err(needs_base_url(BASE)),
+        server::Chosen::BaseUrl => return Err(needs_base_url(BASE, BASE_REFUSED)),
     };
     // One URL declared with different variables elects a server only when the supplied
     // variables make every declaration expand alike; otherwise the missing ones are asked
@@ -624,7 +665,7 @@ fn elect(
         // An origin a relative server takes from its document's base is named only by a
         // base URL of the caller's own.
         let Some(names) = server.authority_variables() else {
-            return Err(needs_base_url(LIVE_BASE));
+            return Err(needs_base_url(LIVE_BASE, LIVE_BASE_REFUSED));
         };
         // The origin's variables not yet supplied are asked for, and every variable already
         // chosen is required again unchanged.
@@ -644,21 +685,20 @@ fn elect(
     Ok((base, destination, choice.applied(server)))
 }
 
-/// The refusal of a target this implementation has no profile for, by its reason. A target
-/// whose every security alternative a kind rule makes unusable says why each is, as a
-/// pull's report does, naming only what the document declares.
+/// The refusal of a target this implementation has no profile for, by its reason, saying
+/// what a pull's report says of it: the rule or this implementation's limit, and what the
+/// target's declarations show of it, naming only what the document declares.
 fn unprofiled(
     p: &analysis::Prepared,
     unit: &analysis::Unit,
     code: &'static str,
     control: &CancellationToken,
 ) -> Stop {
-    if code == "security-header-unusable"
-        && let Ok(Some(said)) = analysis::unusable_security(&p.document, &unit.operation, control)
-    {
-        return refused_because(code, format!("{} {said}", crate::pull::SECURITY_UNUSABLE));
+    match crate::pull::explained(p, unit, code, control) {
+        Ok(message) => refused_because(code, message),
+        Err(_) if control.is_cancelled() => InvocationError::cancelled().into(),
+        Err(_) => refused_because(code, crate::pull::profile_message(code).to_owned()),
     }
-    refuse(code)
 }
 
 /// The data of the binding a request names; binding data must be present.
@@ -668,7 +708,7 @@ fn binding_data(request: &BindingRequest) -> Result<JsonValue, Stop> {
         .binding(&request.binding)
         .ok_or_else(InvocationError::binding_not_found)?
         .data()
-        .ok_or_else(|| refuse("binding-data-invalid"))
+        .ok_or_else(data_absent)
 }
 
 /// A binding's data and the prepared source and target it names, once what a call checks of
@@ -696,7 +736,7 @@ fn bound<'d, T>(
             if control.is_cancelled() {
                 Stop::from(InvocationError::cancelled())
             } else {
-                refuse(error.code())
+                refused_because(error.code(), crate::description::source_message(&error))
             }
         })?;
     let (unit_index, unit) = p.unit(data.path, data.method).ok_or_else(|| {
@@ -714,8 +754,8 @@ fn bound<'d, T>(
         .as_ref()
         .map_err(|code| unprofiled(&p, unit, code, control))?;
     // Check the static slots and any media match already required by the declaration.
-    if let Some(reason) = data.unusable(profile) {
-        return Err(refuse(reason));
+    if let Some((reason, said)) = data.unusable_because(profile) {
+        return Err(refused_because(reason, said));
     }
     Ok((data, p, unit_index))
 }
@@ -731,9 +771,17 @@ fn destination(
     options: &crate::Options,
 ) -> Result<(String, Destination, Option<String>), Stop> {
     match &supplied.base_url {
-        Some(_) if !options.caller_base_url => Err(refuse("caller-base-url-refused")),
+        Some(_) if !options.caller_base_url => Err(refused_because(
+            "caller-base-url-refused",
+            "Context gives server.baseUrl, and this host accepts no base URL of the caller's own; name a declared server with server.url instead.".to_owned(),
+        )),
         Some((base, written)) => {
-            let destination = Destination::of(base).ok_or_else(|| refuse("base-url-invalid"))?;
+            let destination = Destination::of(base).ok_or_else(|| {
+                refused_because(
+                    "base-url-invalid",
+                    crate::context::BASE_URL_INVALID.to_owned(),
+                )
+            })?;
             let applied = format!("{{\"baseUrl\":{written}}}");
             Ok((base.clone(), destination, Some(applied)))
         }
@@ -754,10 +802,11 @@ fn preflight<T>(
         admit(request)?;
         let data = binding_data(request)?;
         let (data, p, unit_index) = bound(provider, request, &data, control)?;
-        let profile = p.units[unit_index]
+        let unit = &p.units[unit_index];
+        let profile = unit
             .profile
             .as_ref()
-            .map_err(|code| refuse(code))?;
+            .map_err(|code| unprofiled(&p, unit, code, control))?;
         // A member map's constants are in every call, so one a call refuses at step 3
         // refuses them all.
         let (emitted, mut totals) = constant_defects(&data, &p, profile, options, control)?;
@@ -765,14 +814,12 @@ fn preflight<T>(
             request.context.as_ref().map(|c| c.value().value()),
             options.context_bytes,
         )?;
-        if security::named_collides(profile, &supplied, &emitted) {
-            return Err(refuse("credential-collision"));
-        }
+        security::named_collides(profile, &supplied, &emitted)?;
         let (base, destination, applied) = destination(&p, profile, &supplied, options)?;
         // Every call counts the base URL with its values, as the constants are counted.
         totals.text(base.len());
         if !totals.within(&options.limits) {
-            return Err(refuse("input-limit"));
+            return Err(request::input_limit(&options.limits));
         }
         security::select(
             security::Selection {
@@ -809,7 +856,10 @@ fn prepare_request<T>(
     let data = binding_data(request)?;
     let (data, p, unit_index) = bound(provider, request, &data, control)?;
     let unit = &p.units[unit_index];
-    let profile = unit.profile.as_ref().map_err(|code| refuse(code))?;
+    let profile = unit
+        .profile
+        .as_ref()
+        .map_err(|code| unprofiled(&p, unit, code, control))?;
     // The native request, and every check that needs no context, come before any
     // challenge: a request that can be refused is refused, never challenged first.
     let native = match data.input {
@@ -854,7 +904,7 @@ fn prepare_request<T>(
         totals.text("Accept".len().saturating_add(accept.len()));
     }
     if !totals.within(&options.limits) {
-        return Err(refuse("input-limit"));
+        return Err(request::input_limit(&options.limits));
     }
     // The context is admitted whole and checked before any member is used.
     let supplied = Supplied::read(
@@ -864,9 +914,7 @@ fn prepare_request<T>(
     // A chosen alternative whose credential would share a name only the input emits refuses
     // before its server or credential is asked for: election never depends on the input.
     let emitted = request::emitted(&native, profile);
-    if security::named_collides(profile, &supplied, &emitted) {
-        return Err(refuse("credential-collision"));
-    }
+    security::named_collides(profile, &supplied, &emitted)?;
     let (base, destination, applied) = destination(&p, profile, &supplied, options)?;
     // The base URL counts too, and is known before any credential is asked for, as are the
     // scheme names and origin each credential adds and the values context already holds,
@@ -875,7 +923,7 @@ fn prepare_request<T>(
     // supplies it.
     totals.text(base.len());
     if !totals.within(&options.limits) {
-        return Err(refuse("input-limit"));
+        return Err(request::input_limit(&options.limits));
     }
     input = input.base_url(&base);
     match body {
@@ -912,7 +960,7 @@ fn prepare_request<T>(
     // given.
     let prepared = dynamic_openapi_client::advanced::prepare(input)
         .0
-        .map_err(|_| refuse("request-unbuildable"))?;
+        .map_err(|diagnostic| unbuildable(&diagnostic))?;
     // The checks made before context was read, on what the client built.
     if templated && let Some(key) = concrete_target(prepared.target(), &base, &p.concrete) {
         return Err(collision(data.path, "the values given", key));
@@ -934,7 +982,10 @@ fn prepare_request<T>(
     // sends the same target. The server URL is already serialized, so a target the parser
     // would still change has a path or query it would change, which cannot be sent.
     if url::Url::parse(prepared.target()).map_or(true, |url| url.as_str() != prepared.target()) {
-        return Err(refuse("target-unserialized"));
+        return Err(refused_because(
+            "target-unserialized",
+            "The target URL the client built for these values is one the URL parser would still change, so hosts would not all send it alike and it cannot be sent (OA31-091).".to_owned(),
+        ));
     }
     let reauthentication =
         security::reauthenticates(profile, &destination).then(|| Reauthentication {
@@ -970,26 +1021,59 @@ fn content<'p>(
     limits: &dynamic_openapi_client::Limits,
 ) -> Result<(Cow<'p, str>, Sent, request::Totals), Stop> {
     if profile.trace {
-        return Err(refuse(analysis::TRACE_UNSENDABLE));
+        return Err(refused_because(
+            analysis::TRACE_UNSENDABLE,
+            "A TRACE request carries no content (OA31-109), and the request gives a body; leave it out.".to_owned(),
+        ));
     }
+    let what = match at {
+        Some(_) => "The request gives a body",
+        None => "The binding's member map gives a constant body",
+    };
     let declared = profile
         .body
         .as_ref()
-        .ok_or_else(|| refuse("body-undeclared"))?;
+        .ok_or_else(|| request::body_undeclared(what))?;
     let (sent, form) = declared
         .elect(media)
-        .ok_or_else(|| refuse("request-media-unchosen"))?;
+        .ok_or_else(|| refused_because("request-media-unchosen", declared.unchosen(media)))?;
     // A media type the client's parser cannot read, such as `application/x*y`, which RFC
     // 9110 admits, is this implementation's limit.
     let parsed = crate::media::Media::parse(sent)
         .filter(crate::media::Media::client_reads)
-        .ok_or_else(|| refuse("request-media-unimplemented"))?;
+        .ok_or_else(|| {
+            refused_because(
+                "request-media-unimplemented",
+                format!(
+                    "The request media {} is one the client cannot read as a media type, such as one holding * in a token, so this implementation does not send it; name another declared key in the binding's media.",
+                    quoted(sent)
+                ),
+            )
+        })?;
     // A form body whose member has a property schema of another dialect than OAS's own or
     // JSON Schema 2020-12 is unusable (OA31-079).
     if form.dialect
         && (parsed.row() == crate::media::Row::Form || parsed.is("multipart", "form-data"))
     {
-        return Err(refuse(crate::pull::BODY_DIALECT));
+        return Err(refused_because(
+            crate::pull::BODY_DIALECT,
+            format!(
+                "A member of the form under {} has a property schema of a dialect other than OAS's own or JSON Schema 2020-12, which makes the request body unusable (OA31-079).",
+                quoted(sent)
+            ),
+        ));
+    }
+    // A string or member name holding an unpaired surrogate cannot be sent under any media
+    // type (OA31-053), whatever the media's own serializer would do with it.
+    if !request::decodes(body.view()) {
+        return Err(refused_because(
+            "body-unsendable",
+            unsendable_message(
+                sent,
+                at,
+                &crate::content::Unsendable::body(request::SURROGATE),
+            ),
+        ));
     }
     let unsendable = |why: crate::content::Unsendable| {
         refused_because("body-unsendable", unsendable_message(sent, at, &why))
@@ -1003,11 +1087,17 @@ fn content<'p>(
     totals.text(sent.len());
     let content = match content {
         Content::Json => {
-            let value = Value::parse(body.text(), limits.clone()).map_err(|_| {
-                unsendable(crate::content::Unsendable::body(format!(
-                    "the client takes JSON only within limits.depth, {}, and limits.nodes, {}",
-                    limits.depth, limits.nodes
-                )))
+            let value = Value::parse(body.text(), limits.clone()).map_err(|diagnostic| {
+                unsendable(crate::content::Unsendable::body(
+                    if diagnostic.code() == dynamic_openapi_client::diagnostics::Code::Limit {
+                        format!(
+                            "the client takes JSON only within limits.depth, {}, and limits.nodes, {}",
+                            limits.depth, limits.nodes
+                        )
+                    } else {
+                        format!("the client cannot read it as JSON: {diagnostic}")
+                    },
+                ))
             })?;
             totals.value(&value);
             Sent::Json(value)
@@ -1087,9 +1177,24 @@ fn constant_defects<'d>(
         totals.text("Accept".len().saturating_add(accept.len()));
     }
     if !totals.within(&options.limits) {
-        return Err(refuse("input-limit"));
+        return Err(request::input_limit(&options.limits));
     }
     Ok((emitted, totals))
+}
+
+/// The refusal of a request the client cannot build from what it was given, saying what
+/// the client reports and the setting that would admit it, when one would. It names no value.
+fn unbuildable(diagnostic: &dynamic_openapi_client::Diagnostic) -> Stop {
+    let setting = diagnostic
+        .setting()
+        .map(|setting| format!(" The client names the setting {setting}."))
+        .unwrap_or_default();
+    refused_because(
+        "request-unbuildable",
+        format!(
+            "The client cannot build the request from the values given: it reports \"{diagnostic}\".{setting}"
+        ),
+    )
 }
 
 /// The Paths key without templates whose path, with the same base URL, is a target's path:

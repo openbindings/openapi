@@ -377,13 +377,20 @@ async fn data_members_and_forms_outside_the_kind_are_refused() {
             "invalid",
             "location-invalid",
         ),
-        // An absolute URI the client cannot use as a retrieval identity is unsupported.
+        // A location holding userinfo is not valid under the kind (OA31-010).
         (
             format!(
                 r#"{{"document":{object},"location":"https://user@descriptions.example.invalid/root.json"}}"#
             ),
-            "unsupported",
-            "location-unsupported",
+            "invalid",
+            "location-invalid",
+        ),
+        (
+            format!(
+                r#"{{"document":{object},"location":"https://user:pw@descriptions.example.invalid/root.json"}}"#
+            ),
+            "invalid",
+            "location-invalid",
         ),
         // An embedded document is read as JSON, so its duplicate members stay unusable.
         (

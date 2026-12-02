@@ -598,7 +598,7 @@ fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
             search.clone(),
             None,
             Some(r#"{"query":{"q":"x"},"header":{"x-tenant":["secret,two"]}}"#),
-            "The header parameter \"x-tenant\" holds a value that cannot be sent: an array item or object member that is itself an array, an object or null has no serialization (OA31-059), an item or member holding , or = reads as a delimiter (OA31-067), and a header carries only a field value (OA31-071); nor can a value past limits.document_bytes, or a number whose numeral is longer than limits.number_conversion_chars.",
+            "The header parameter \"x-tenant\" holds a value that cannot be sent: an item or member holding , or = reads as a delimiter of the header's value (OA31-067).",
             "secret,two",
         ),
         (

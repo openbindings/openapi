@@ -2,18 +2,19 @@
 //!
 //! A call this implementation refuses before any request completes with the portable
 //! record `ERR_REFUSED` and no data (ruling K5). Inside the adapter the refusal carries a
-//! static reason code, and for some reasons a message naming what failed, which
+//! static reason code and a message naming what failed, the rule and what to change, which
 //! [`crate::OpenApi::pre_request`] gives a host outside that record. Every other early
 //! completion, a context challenge, cancellation or an absent binding, is its portable
 //! error as it is.
 use openbindings_invocation::InvocationError;
 
 /// Why a call is refused before any request: a static reason code, such as
-/// `parameter-required-absent`, and for some reasons a message naming what failed.
+/// `parameter-required-absent`, and a message naming what failed.
 ///
-/// A message names only what the document declares (names, `in`, `enum` values, media
-/// types) and numbers (bounds, counts), and a JSON Pointer into the input value; it never
-/// repeats a value the caller supplied as input, context or credentials.
+/// A message names only what the document or binding declares (names, `in`, `enum`
+/// values, media types), the names of the native request's members, numbers (bounds,
+/// counts) and a JSON Pointer into the input value; it never repeats a value the caller
+/// supplied as input, context or credentials.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {
     code: &'static str,
@@ -24,14 +25,14 @@ impl Refusal {
     pub fn code(&self) -> &'static str {
         self.code
     }
-    /// The sentence naming what failed, for the reasons that carry one:
-    /// `server-variables-unadmitted`, `body-unsendable`, `parameter-limit`,
-    /// `parameter-value-unsendable`, `parameter-required-absent`, `path-segment-empty`,
-    /// `path-concrete-collision`, `target-absent`, `adaptation-unimplemented`,
-    /// `credential-unsendable`, `credential-form-invalid`, `credentials-origin-invalid`,
-    /// `security-unusable` and `security-header-unusable`.
+    /// The sentence naming what failed, the rule that applies and what to change. Every
+    /// refusal carries one; the `Option` keeps the signature hosts already call.
     pub fn message(&self) -> Option<&str> {
         self.message.as_deref()
+    }
+    /// The message, or the code when there is none.
+    pub(crate) fn sentence(&self) -> String {
+        self.message.clone().unwrap_or_else(|| self.code.to_owned())
     }
 }
 impl std::fmt::Display for Refusal {
@@ -52,13 +53,6 @@ pub(crate) enum Stop {
     /// Another portable completion: a context challenge, cancellation or an absent
     /// binding. Never `ERR_REFUSED`, whose reason a refusal keeps.
     Ended(InvocationError),
-}
-/// A refusal before any request, for `reason`.
-pub(crate) fn refused(reason: &'static str) -> Stop {
-    Stop::Refused(Refusal {
-        code: reason,
-        message: None,
-    })
 }
 /// A refusal before any request, for `reason`, with a message naming what failed.
 pub(crate) fn refused_because(reason: &'static str, message: String) -> Stop {

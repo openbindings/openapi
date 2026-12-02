@@ -1,0 +1,390 @@
+//! Every refusal before a request names what was refused, the rule and what to change, and
+//! never repeats a value the caller supplied. A string holding an unpaired surrogate is
+//! refused anywhere in the native request, whatever media type would carry it (OA31-053).
+#[path = "support/sdk.rs"]
+mod sdk;
+#[path = "support/wire.rs"]
+mod wire;
+use openbindings::JsonValue;
+use openbindings_openapi::{KIND_30, KIND_31, OpenApi, Options, PreRequest};
+use serde_json_compat::{Value, json};
+use wire::{Seen, host};
+
+const ORIGIN: &str = "https://reasons.example.test";
+
+fn document(version: &str) -> Value {
+    let empty = json!({"204": {"description": "empty"}});
+    let string = json!({"type": "string"});
+    json!({
+        "openapi": version,
+        "info": {"title": "Reasons", "version": "1"},
+        "servers": [{"url": ORIGIN}],
+        "components": {"securitySchemes": {
+            "Token": {"type": "http", "scheme": "bearer"},
+            "Key": {"type": "apiKey", "in": "query", "name": "api_key"}
+        }},
+        "paths": {
+            "/search": {"get": {
+                "parameters": [
+                    {"name": "q", "in": "query", "required": true, "schema": string},
+                    {"name": "X-Tenant", "in": "header", "schema": string},
+                    {"name": "Connection", "in": "header", "schema": string},
+                    {"name": "sid", "in": "cookie", "schema": string}
+                ],
+                "responses": empty
+            }},
+            "/items/{id}": {"get": {
+                "parameters": [{"name": "id", "in": "path", "required": true, "schema": string}],
+                "responses": empty
+            }},
+            "/json": {"post": {
+                "requestBody": {"content": {"application/json": {}}},
+                "responses": empty
+            }},
+            "/textjson": {"post": {
+                "requestBody": {"content": {"text/json": {}}},
+                "responses": empty
+            }},
+            "/choice": {"post": {
+                "requestBody": {"required": true, "content": {"text/csv": {}, "application/xml": {}}},
+                "responses": empty
+            }},
+            "/required": {"post": {
+                "requestBody": {"required": true, "content": {"application/json": {}}},
+                "responses": empty
+            }},
+            "/nobody": {"get": {"responses": empty}},
+            "/trace": {"trace": {"security": [{"Token": []}, {}], "responses": empty}},
+            "/keyed": {"get": {
+                "security": [{"Key": []}],
+                "parameters": [{"name": "filter", "in": "query", "style": "form", "explode": true,
+                    "schema": {"type": "object"}}],
+                "responses": empty
+            }}
+        }
+    })
+}
+
+/// A refusal's code, binding data, context, input, what its message holds, and a supplied
+/// value it never repeats.
+type Case = (
+    &'static str,
+    Value,
+    Option<Value>,
+    Option<&'static str>,
+    &'static str,
+    &'static str,
+);
+
+#[test]
+fn every_refusal_carries_a_message_naming_what_was_refused() {
+    let at = |path: &str, method: &str| json!({"path": path, "method": method});
+    let search = at("/search", "get");
+    let token = json!({"credentials": {ORIGIN: {"Token": "secret-token"}}});
+    let cases: Vec<Case> = vec![
+        (
+            "parameter-undeclared",
+            search.clone(),
+            None,
+            Some(r#"{"query":{"q":"x","nope":"secret-1"}}"#),
+            r#"The request gives the query parameter "nope", which the operation does not declare in query; it declares "q", so it cannot be sent (OA31-053)."#,
+            "secret-1",
+        ),
+        (
+            "header-parameter-repeated",
+            search.clone(),
+            None,
+            Some(r#"{"query":{"q":"x"},"header":{"X-Tenant":"secret-2","x-tenant":"b"}}"#),
+            r#"The request gives the header parameter "x-tenant" twice"#,
+            "secret-2",
+        ),
+        (
+            "parameter-unsendable",
+            search.clone(),
+            None,
+            Some(r#"{"query":{"q":"x"},"header":{"Connection":"secret-3"}}"#),
+            r#"The header parameter "connection" is declared, but a value for it cannot be sent: it names a field a header parameter cannot be sent as (OA31-108). Leave it out of the request."#,
+            "secret-3",
+        ),
+        (
+            "parameter-unsendable",
+            search.clone(),
+            None,
+            Some(r#"{"query":{"q":"x"},"cookie":{"sid":["secret-4"]}}"#),
+            r#"The cookie parameter "sid" is given an array or object"#,
+            "secret-4",
+        ),
+        (
+            "input-not-native",
+            search.clone(),
+            None,
+            Some(r#"{"querry":{"q":"secret-5"}}"#),
+            "The input member at /querry cannot be sent: a native request is an object whose members are among path, query, header, cookie and body",
+            "secret-5",
+        ),
+        (
+            "input-not-native",
+            search.clone(),
+            None,
+            Some(r#"["secret-6"]"#),
+            "The input value, which is not an object, cannot be sent",
+            "secret-6",
+        ),
+        (
+            "input-duplicate-name",
+            search.clone(),
+            None,
+            Some(r#"{"query":{"q":"secret-7","q":"y"}}"#),
+            "repeated member name",
+            "secret-7",
+        ),
+        (
+            "binding-data-invalid",
+            json!({"path": "/search", "method": "GET"}),
+            None,
+            None,
+            "The binding data is not valid under the kind: method is not one of the lowercase Path Item method keys",
+            "secret",
+        ),
+        (
+            "member-map-unusable",
+            json!({"path": "/search", "method": "get", "input": {"query": {"q": "q", "zzz": "z"}}}),
+            None,
+            None,
+            r#"The binding's member map has a slot for the query parameter "zzz", which the operation does not declare in query (OA31-054)"#,
+            "secret",
+        ),
+        (
+            "member-map-unusable",
+            json!({"path": "/search", "method": "get", "input": {}}),
+            None,
+            None,
+            r#"The query parameter "q" is required, and the binding's member map has no slot for it"#,
+            "secret",
+        ),
+        (
+            "media-unmatched",
+            json!({"path": "/nobody", "method": "get", "media": "application/json"}),
+            None,
+            None,
+            r#"The binding names the request media "application/json", and the operation declares no request body (OA31-024); remove media."#,
+            "secret",
+        ),
+        (
+            "body-undeclared",
+            at("/nobody", "get"),
+            None,
+            Some(r#"{"body":"secret-8"}"#),
+            "The request gives a body, and the operation declares no request body, so it cannot be sent (OA31-055).",
+            "secret-8",
+        ),
+        (
+            "body-required-absent",
+            at("/required", "post"),
+            None,
+            Some("{}"),
+            "The operation's request body is required, and the request gives no body (OA31-055).",
+            "secret",
+        ),
+        (
+            "request-media-unchosen",
+            at("/choice", "post"),
+            None,
+            Some(r#"{"body":"secret-9"}"#),
+            r#"name one in the binding's media. The keys are "application/xml", "text/csv"."#,
+            "secret-9",
+        ),
+        (
+            "path-dot-segment",
+            at("/items/{id}", "get"),
+            None,
+            Some(r#"{"path":{"id":".."}}"#),
+            r#"The path "/items/{id}" expands, with the values given, to a path with a . or .. segment"#,
+            "secret",
+        ),
+        (
+            "trace-unsendable",
+            at("/trace", "trace"),
+            Some(token.clone()),
+            None,
+            r#"The security alternative elected, "Token", needs a credential, and a TRACE request carries none (OA31-109); elect the anonymous alternative with context security []"#,
+            "secret-token",
+        ),
+        (
+            "credential-collision",
+            at("/keyed", "get"),
+            Some(json!({"credentials": {ORIGIN: {"Key": "secret-key"}}})),
+            Some(r#"{"query":{"filter":{"api_key":"secret-10"}}}"#),
+            r#"A credential of the elected security alternative goes in the query "api_key", which a member of an exploded form parameter in the request also names"#,
+            "secret-10",
+        ),
+        (
+            "context-server-invalid",
+            at("/nobody", "get"),
+            Some(json!({"server": {"secret": 1}})),
+            None,
+            "Context server is not an object holding url",
+            "secret\"",
+        ),
+        (
+            "context-security-invalid",
+            at("/nobody", "get"),
+            Some(json!({"security": "secret-11"})),
+            None,
+            "Context security is not an array of distinct scheme names",
+            "secret-11",
+        ),
+        (
+            "context-credentials-invalid",
+            at("/nobody", "get"),
+            Some(json!({"credentials": {ORIGIN: "secret-12"}})),
+            None,
+            "Context credentials is not an object holding, under each canonical origin, an object of credentials by scheme name",
+            "secret-12",
+        ),
+        (
+            "unsupported-kind",
+            at("/nobody", "get"),
+            None,
+            None,
+            "",
+            "secret",
+        ),
+    ];
+    for version in ["3.1.2", "3.0.4"] {
+        let kind = if version == "3.1.2" { KIND_31 } else { KIND_30 };
+        let data = sdk::source_data(&document(version), None);
+        for (code, binding, context, value, expected, supplied) in &cases {
+            let kind = if *code == "unsupported-kind" {
+                "local.openapi-3.1.r2"
+            } else {
+                kind
+            };
+            let request = sdk::request(kind, &data, binding, context.as_ref());
+            let value = value.map(|v| JsonValue::parse(v).unwrap());
+            let decided = OpenApi::default().pre_request(&request, value.as_ref());
+            let refusal = match decided {
+                Ok(PreRequest::Refused(refusal)) => refusal,
+                other => panic!("{code} {version}: {other:?}"),
+            };
+            assert_eq!(refusal.code(), *code, "{version} {refusal}");
+            let message = refusal.message().expect("every refusal has a message");
+            assert!(message.contains(expected), "{code} {version}: {message}");
+            assert!(!message.contains(supplied), "{code} {version}: {message}");
+        }
+    }
+}
+
+#[test]
+fn a_host_setting_a_refusal_follows_is_named() {
+    let data = sdk::source_data(&document("3.1.2"), None);
+    let mut options = Options::default();
+    options.caller_base_url = false;
+    let request = sdk::request(
+        KIND_31,
+        &data,
+        &json!({"path": "/nobody", "method": "get"}),
+        Some(&json!({"server": {"baseUrl": "https://secret.example.test"}})),
+    );
+    match OpenApi::new(options).unwrap().pre_request(&request, None) {
+        Ok(PreRequest::Refused(refusal)) => {
+            assert_eq!(refusal.code(), "caller-base-url-refused");
+            let message = refusal.message().unwrap();
+            assert!(
+                message.starts_with("Context gives server.baseUrl, and this host accepts no base URL of the caller's own"),
+                "{message}"
+            );
+            assert!(!message.contains("secret"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn limits_name_the_setting_and_its_bound() {
+    let data = sdk::source_data(&document("3.1.2"), None);
+    let mut options = Options::default();
+    options.context_bytes = 8;
+    let request = sdk::request(
+        KIND_31,
+        &data,
+        &json!({"path": "/nobody", "method": "get"}),
+        Some(&json!({"security": []})),
+    );
+    match OpenApi::new(options).unwrap().pre_request(&request, None) {
+        Ok(PreRequest::Refused(refusal)) => {
+            assert_eq!(refusal.code(), "context-limit");
+            assert_eq!(
+                refusal.message(),
+                Some("The context passes this host's Options.context_bytes, 8, so it is not read.")
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_unpaired_surrogate_is_refused_under_every_media_type() {
+    // OA31-053: a string holding an unpaired surrogate cannot be sent. `text/json` is sent as
+    // the body's own text, so it was the one way such a string could reach the server; it is
+    // refused there as under `application/json`, and in a parameter, before any request.
+    for (kind, version) in [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")] {
+        let source = wire::source(kind, &document(version), None);
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        for (path, input) in [
+            ("/textjson", r#"{"body":{"v":"\ud800"}}"#),
+            ("/json", r#"{"body":{"v":"\ud800"}}"#),
+            ("/json", r#"{"body":{"\udc00":1}}"#),
+        ] {
+            let error = wire::call(&provider, &source, path, "post", &[input], None)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), "ERR_REFUSED", "{version} {path} {input}");
+            let request = sdk::request(
+                kind,
+                &source.data,
+                &json!({"path": path, "method": "post"}),
+                None,
+            );
+            let value = JsonValue::parse(input).unwrap();
+            match OpenApi::default().pre_request(&request, Some(&value)) {
+                Ok(PreRequest::Refused(refusal)) => {
+                    assert_eq!(refusal.code(), "body-unsendable");
+                    assert!(
+                        refusal.message().unwrap().ends_with(
+                            "it holds a string or member name with an unpaired surrogate, which cannot be sent (OA31-053)."
+                        ),
+                        "{refusal}"
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        let error = wire::call(
+            &provider,
+            &source,
+            "/search",
+            "get",
+            &[r#"{"query":{"q":"\ud800"}}"#],
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "ERR_REFUSED");
+        assert!(seen.borrow().is_empty(), "{:?}", seen.borrow());
+        // A well-formed pair is a character and is sent.
+        wire::call(
+            &provider,
+            &source,
+            "/textjson",
+            "post",
+            &[r#"{"body":{"v":"😀"}}"#],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(seen.borrow().len(), 1);
+        seen.borrow_mut().clear();
+    }
+}
