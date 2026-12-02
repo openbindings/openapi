@@ -42,6 +42,7 @@ pub use dynamic_openapi_client::{
 pub use invocation::{InvocationFuture, PreRequest, Transport};
 use openbindings::{JsonValue, WorkControl};
 use openbindings_invocation::CancellationToken;
+pub use response::ResponseDiagnostics;
 use std::sync::{Arc, Mutex};
 pub use stop::Refusal;
 
@@ -52,11 +53,13 @@ pub const KIND_31: &str = "local.openapi-3.1.r3";
 /// is 3.0.x. Defined by this project for its own use; not a published standard.
 pub const KIND_30: &str = "local.openapi-3.0.r3";
 /// The code of a call that completes unsuccessfully because the final response is a
-/// non-2xx that the binding's `failure` does not map. It carries no data.
+/// non-2xx that the binding's `failure` does not map. It carries no data; the response's
+/// diagnostics go to the host alone, through [`Transport::diagnose`].
 pub const CODE_STATUS: &str = "openbindings.openapi.status";
 /// The code of a call that completes unsuccessfully because the final response cannot
 /// become a value: content in a media or charset the kinds cannot read, malformed JSON, or
-/// content where none may be. It carries no data.
+/// content where none may be. It carries no data; the response's diagnostics go to the
+/// host alone, through [`Transport::diagnose`].
 pub const CODE_RESPONSE: &str = "openbindings.openapi.response";
 
 #[derive(Clone, Copy, PartialEq, Eq)]

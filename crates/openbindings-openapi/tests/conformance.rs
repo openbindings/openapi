@@ -574,8 +574,10 @@ fn media(value: &[u8]) -> Option<(String, Option<String>)> {
     });
     Some((essence, boundary))
 }
+/// Whether request equality compares content of this media type by JSON value: the kinds'
+/// JSON media, `text/json` among them (OA31-073).
 fn json_media(essence: &str) -> bool {
-    essence == "application/json" || essence.ends_with("+json")
+    matches!(essence, "application/json" | "text/json") || essence.ends_with("+json")
 }
 
 /// The headers request equality compares, as a sorted multiset of lowercase name and value.

@@ -22,6 +22,7 @@ use openbindings_invocation::{
     InvocationSupport, ProviderInput, ProviderIo, ProviderOutput,
 };
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     future::{Future, Ready, ready},
     pin::Pin,
@@ -102,6 +103,17 @@ pub trait Transport {
         Self: 'a;
     /// Execute once; ownership of the plan avoids self-referential futures.
     fn execute(&self, request: PreparedRequest, cancellation: Cancellation) -> Self::Execution<'_>;
+    /// Receive the diagnostics of the final response when the invocation completes with
+    /// [`CODE_STATUS`](crate::CODE_STATUS), or with [`CODE_RESPONSE`](crate::CODE_RESPONSE)
+    /// after a final response (OA31-134): its origin, status, `Retry-After` value and
+    /// content. It is called once, just before the invocation ends with that code, and in
+    /// no other ending. What the host does with them is its own; they enter no value and no
+    /// outcome. The default ignores them. A host that wants them, to log why a call
+    /// failed for example, implements this and binds a transport per call with
+    /// [`OpenApi::share`](crate::OpenApi::share) to tell concurrent calls apart.
+    fn diagnose(&self, response: &crate::ResponseDiagnostics<'_>) {
+        let _ = response;
+    }
 }
 impl<F, Fut> Transport for F
 where
@@ -368,7 +380,17 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                             Some(emit(this.output.take().expect("one output owner"), value));
                     }
                     Ok(None) => break Poll::Ready(Ok(())),
-                    Err(e) => break Poll::Ready(Err(e)),
+                    Err(e) => {
+                        // Both codes follow a complete final response, whose diagnostics
+                        // the host may have (OA31-134); the error carries none of them.
+                        if matches!(e.code(), crate::CODE_STATUS | crate::CODE_RESPONSE)
+                            && let Some(diagnostics) =
+                                response::ResponseDiagnostics::of(&sent, &outcome, this.head)
+                        {
+                            this.provider.transport.diagnose(&diagnostics);
+                        }
+                        break Poll::Ready(Err(e));
+                    }
                 }
             }
             if let Some(emitting) = &mut this.emitting {
@@ -933,7 +955,9 @@ fn prepare_request<T>(
 
 /// A body's content under the media type chosen, by the content table's first row that
 /// matches, with the `Content-Type` it is sent with: the media `media` names, or the
-/// declarations' own choice, which must be one the client reads. With them, what the client
+/// declarations' own choice, which must be one the client reads, followed by
+/// `; charset=utf-8` for non-ASCII text under `text/plain` with no `charset` (OA31-036,
+/// OA31-074). With them, what the client
 /// counts of the media type and the body's values ([`request::Totals`]): a JSON body's
 /// text, each multipart field's name and each value it is given, and nothing of octets.
 /// `at` is where the body is in the input value, `None` for a literal of the binding, which
@@ -944,7 +968,7 @@ fn content<'p>(
     profile: &'p analysis::Profile,
     media: Option<&'p str>,
     limits: &dynamic_openapi_client::Limits,
-) -> Result<(&'p str, Sent, request::Totals), Stop> {
+) -> Result<(Cow<'p, str>, Sent, request::Totals), Stop> {
     if profile.trace {
         return Err(refuse(analysis::TRACE_UNSENDABLE));
     }
@@ -971,6 +995,10 @@ fn content<'p>(
         refused_because("body-unsendable", unsendable_message(sent, at, &why))
     };
     let content = crate::content::content(sent, body.view(), form, limits).map_err(unsendable)?;
+    let sent = match content {
+        Content::Labelled(_) => Cow::Owned(format!("{sent}; charset=utf-8")),
+        _ => Cow::Borrowed(sent),
+    };
     let mut totals = request::Totals::default();
     totals.text(sent.len());
     let content = match content {
@@ -984,7 +1012,7 @@ fn content<'p>(
             totals.value(&value);
             Sent::Json(value)
         }
-        Content::Octets(octets) => Sent::Octets(octets),
+        Content::Octets(octets) | Content::Labelled(octets) => Sent::Octets(octets),
         Content::Multipart(fields) => {
             for field in &fields {
                 totals.text(field.name.len());

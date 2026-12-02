@@ -10,7 +10,7 @@
 //! `Content-Type`, a Base64 string of the octets. Nothing from a header reaches the value.
 use dynamic_openapi_client::{
     Header, Limits, Outcome,
-    transport::{BodyState, DispatchEvidence, HeaderDelivery, Provenance},
+    transport::{BodyState, DispatchEvidence, HeaderDelivery, PreparedRequest, Provenance},
 };
 use openbindings::{InputErrorKind, JsonKind, JsonLimits, JsonMember, JsonRef, JsonValue};
 use openbindings_invocation::InvocationError;
@@ -36,6 +36,79 @@ pub(crate) fn complete(outcome: &Outcome) -> Result<u16, InvocationError> {
         return Err(failed());
     }
     Ok(status)
+}
+
+/// Diagnostics of the final response of an invocation that completed with
+/// [`CODE_STATUS`](crate::CODE_STATUS), or with [`CODE_RESPONSE`](crate::CODE_RESPONSE)
+/// after a final response, which the adapter lends its host through
+/// [`Transport::diagnose`](crate::Transport::diagnose) (OA31-134). They are the host's
+/// alone: they enter no value and no outcome, the error carries none of them, and they
+/// never change how the invocation ends.
+///
+/// They repeat what the responder chose to send. Content can echo the request, a credential
+/// or a header parameter included, or expose a server's internals, so a host redacts them
+/// before logging them or passing them on, and shows them as text, never instructions (the
+/// kinds' section 13). `Debug` shows the content's length, never its octets.
+pub struct ResponseDiagnostics<'a> {
+    origin: String,
+    status: u16,
+    retry_after: Option<String>,
+    content: Option<&'a [u8]>,
+}
+impl<'a> ResponseDiagnostics<'a> {
+    /// The diagnostics of `outcome`, the complete final response to `request`, which was a
+    /// HEAD request when `head` is set.
+    pub(crate) fn of(request: &PreparedRequest, outcome: &'a Outcome, head: bool) -> Option<Self> {
+        let status = outcome.status()?;
+        let headers = outcome.headers()?;
+        let origin = url::Url::parse(request.target()).ok()?.origin();
+        // HTTP framing gives these no content (OA31-119), and content in a coding the host
+        // did not remove is not yet content: this implementation removes none.
+        let framed = !(head || status == 204 || status == 304);
+        let decoded = matches!(
+            outcome.provenance(),
+            Some(Provenance::Decoded | Provenance::HostDelivered)
+        ) || !coded(headers);
+        Some(Self {
+            origin: origin.ascii_serialization(),
+            status,
+            retry_after: view(headers).remove("retry-after"),
+            content: outcome.raw().filter(|_| framed && decoded),
+        })
+    }
+    /// The canonical origin (OA31-129) of the request the final response answered: after a
+    /// redirect to another origin, that origin. A 407 comes from the proxy the host's
+    /// transport used to reach it, not from the origin, so its content is the proxy's.
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+    /// The final status.
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+    /// The `Retry-After` field value, when the response has one, as the response view holds
+    /// it (OA31-123): repeated field lines joined with `, `, each octet the character of the
+    /// same number. It is a request, not an obligation: a host bounds any wait it accepts.
+    pub fn retry_after(&self) -> Option<&str> {
+        self.retry_after.as_deref()
+    }
+    /// The content, whole: the octets the host delivered, once their codings are removed.
+    /// `None` for a response that carries none, a 204, a 304 or a response to HEAD, and for
+    /// content still in a coding the host did not remove. A host keeps at most the bound it
+    /// chooses (OA31-112).
+    pub fn content(&self) -> Option<&'a [u8]> {
+        self.content
+    }
+}
+impl std::fmt::Debug for ResponseDiagnostics<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResponseDiagnostics")
+            .field("origin", &self.origin)
+            .field("status", &self.status)
+            .field("retry_after", &self.retry_after)
+            .field("content_bytes", &self.content.map(<[u8]>::len))
+            .finish()
+    }
 }
 
 /// Why content does not become a value.
@@ -308,9 +381,11 @@ impl<'a> MediaType<'a> {
             charsets,
         })
     }
-    /// `application/json`, or any type with the `+json` structured syntax suffix.
+    /// `application/json`, `text/json`, or any type with the `+json` structured syntax
+    /// suffix (OA31-121). `text/json` is JSON though its top-level type is `text`.
     fn is_json(&self) -> bool {
-        (self.kind.eq_ignore_ascii_case(b"application")
+        ((self.kind.eq_ignore_ascii_case(b"application")
+            || self.kind.eq_ignore_ascii_case(b"text"))
             && self.subtype.eq_ignore_ascii_case(b"json"))
             || (self.subtype.len() >= 5
                 && self.subtype[self.subtype.len() - 5..].eq_ignore_ascii_case(b"+json"))

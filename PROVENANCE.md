@@ -13,10 +13,10 @@ dependency attribution files are new extraction plumbing. The consumer test bina
 serializes its own tests with a local lock because they count process-global owners.
 `NOTICE` describes this resolved graph. No SDK implementation is copied into this
 product repository. The current immutable Git pins are SDK
-`0ef997233defca4ad0bfceae0e8b9ed86aab5414` and client
+`614f32c52af270ece2a75e527a0af1d329ea9767` and client
 `b49a5b92c7700cca1a4a64e2fc54d33589a213f6`, both from GitHub.
 
-**Current state, 2026-11-21.** The SDK at `0ef9972` is rebuilt on OpenBindings 0.2 and
+**Current state, 2026-11-21.** The SDK at `614f32c` is rebuilt on OpenBindings 0.2 and
 defines the kind-description, source-checking, source-pull and binding-invocation roles;
 the source-inspection and interface-synthesis roles that the records below name no
 longer exist. The adapter implements the current roles for the same two kinds, whose

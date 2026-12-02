@@ -32,8 +32,8 @@ embeds it as `document`, with `location` set to where it was retrieved when its 
 URLs are relative.
 
 **Hosts.** [`examples/native_host.rs`](examples/native_host.rs) runs the reqwest companion
-behind a destination check, records each request's status, and answers the credential
-challenge its first call meets (`cargo run -p openbindings-openapi --example
+behind a destination check, records each request's status and the diagnostics of a 503
+nothing maps, and answers the credential challenge its first call meets (`cargo run -p openbindings-openapi --example
 native_host`). [`worker_host.rs`](../../examples/openapi-workerd-harness/examples/worker_host.rs)
 runs the Fetch companion on the Worker profile. Workers Fetch may resend a request on its
 own, so strict replay admission refuses every request there; a Worker host uses
@@ -68,7 +68,33 @@ hops, or whether anything was sent records them in its transport: `execute` is c
 once for the first request and once for each redirect followed, and each `Outcome` carries
 `status()`, `dispatch()` and `replay_assurance()`; the last outcome recorded is the final
 response's. To tell concurrent calls apart, bind a recording transport to each with
-`share`. A `CONTEXT_REQUIRED` after credentials were supplied means the server rejected
+`share`.
+
+**Diagnostics.** When a call ends with `openbindings.openapi.status`, or with
+`openbindings.openapi.response` after a final response, the adapter lends the host that
+response's diagnostics (OA31-134) through its transport's `Transport::diagnose`, once,
+just before the call ends, and in no other ending. Its default ignores them, so a closure
+transport never sees them; a host that wants them implements the method on its transport
+type. `ResponseDiagnostics` gives:
+
+- `origin()`: the canonical origin (OA31-129) of the request the final response
+  answered. After a redirect to another origin it is that origin, not the first
+  request's. A 407 comes from the proxy the transport used to reach that origin, so its
+  content is the proxy's; the transport knows which proxy it used.
+- `status()`: the final status.
+- `retry_after()`: the `Retry-After` field value when the response has one, as the
+  response view joins repeated lines. It is a request, not an obligation: a host bounds
+  any wait it accepts.
+- `content()`: the whole content the host delivered, its codings removed, which the host
+  cuts to a bound of its own choosing (OA31-112). It is `None` for a 204, a 304, a
+  response to HEAD, and content still in a coding the host did not remove.
+
+Diagnostics are the host's alone: they enter no value and no outcome, never change how the
+call ends, and the error carries none of them. They hold the responder's words, which can
+echo what the request carried, a credential included, so a host redacts them before
+logging them or passing them on, and shows them as text, never instructions. Their `Debug`
+shows the content's length, never its octets. The origin is never a URL, so no path or
+query carrying a key reaches them. A `CONTEXT_REQUIRED` after credentials were supplied means the server rejected
 them only when the transport was entered and the first request met a 401; with no request
 recorded, nothing was sent and the challenge comes from selection, such as two satisfied
 alternatives.
@@ -98,8 +124,9 @@ complete with. A `Refusal`'s `code()` is a static reason such as
 - `body-unsendable` names where the body is in the input value (`/body`, the member a
   member map names, or the input members no other slot names), or the member of a form
   body that caused it, the media type, and why: a JSON type the content table's row does
-  not admit (OA31-073), non-ASCII text that bare `text/plain` cannot carry without
-  `charset=utf-8` (OA31-074), a `charset` other than UTF-8 or US-ASCII, a string that is
+  not admit (OA31-073), non-ASCII text that a `text` subtype other than `text/plain`
+  cannot carry without `charset=utf-8` (OA31-074), a `charset` other than UTF-8 or
+  US-ASCII, a string that is
   not canonical Base64, or the client limit passed with its bound.
 - `parameter-limit` names how many parameters the request names and the bound,
   `limits.reference_steps`.
@@ -211,16 +238,19 @@ native hosts retain `Send` when their futures and captured state are `Send`.
 ## Kind contract
 
 This section states what the two kinds mean as this implementation applies them. Their
-meaning is the third revision of the candidate `openbindings.openapi-3.1@1` text, at
-specification commit `737dc33`, which carries rulings R3-1, R3-2 and R3-4 to R3-13 and the
-job 14 review's two readings that Q299 and Q300 pin. Where the
+meaning is the `openbindings.openapi-3.1@1` text on the specification's `release/0.2`
+branch at commit `5990f9b`, which carries the third revision's rulings R3-1, R3-2 and
+R3-4 to R3-13, the job 14 review's two readings that Q299 and Q300 pin, and spec#195:
+`text/json` is JSON media. Both kinds apply that text: at that commit the 3.0 kind's own
+document incorporates the 3.1 text as it stands at `60fa939`, rules OA31-003 to OA31-134
+(spec#196). Where the
 kinds allow something this implementation does not handle yet, it refuses before any
 request, and each part below says what it refuses for now; the kinds allow any refusal
 before the first request. Some rules need client changes to apply in full; see
 [what waits on the client](#what-waits-on-the-client).
 
 The candidate's conformance corpus runs as a test, `tests/conformance.rs`, through the
-SDK's binding invoker with a scripted transport. Of its 398 vectors, 333 pass and 65 are
+SDK's binding invoker with a scripted transport. Of its 405 vectors, 342 pass and 63 are
 refused before any request where the kinds send one or reach another outcome; none fails.
 The 3.0 kind's delta corpus runs beside it: of its 50 vectors, 45 pass and 5 are refused,
 and none fails. Every vector that does not pass is listed with its reason in
@@ -445,9 +475,9 @@ What the request carries:
   cannot be sent: a required such parameter makes the target unusable
   (`content-parameter-unusable`), and a value for an optional one refuses.
 - Refused for now, before any request: a `content` media type other than JSON and
-  `text/plain`, or `text/plain` in US-ASCII, which the client does not represent
-  (`parameter-representation-unimplemented`); and a duplicate member name anywhere in the
-  value.
+  `text/plain`, `text/json` included, or `text/plain` in US-ASCII, which the client does
+  not represent (`parameter-representation-unimplemented`); and a duplicate member name
+  anywhere in the value.
   The kinds allow these refusals.
 - Any other member refuses, including the earlier `parameters` wrapper.
 - A required parameter that is absent or undefined, or a required request body that is
@@ -628,14 +658,18 @@ server or credential is asked for.
 When a body is supplied without `media`, its media is the operation's one declared key:
 a concrete key is sent as written, and a single `*/*` or `application/*` resolves to
 `application/json`. With several keys, it is the one concrete JSON type when there is
-exactly one: `application/json` or any `+json` subtype, whatever its top-level type, so
-`model/gltf+json` counts. Otherwise no body is sent without `media`: the call refuses
+exactly one: `application/json`, `text/json`, or any `+json` subtype, whatever its
+top-level type, so `model/gltf+json` counts. A `text/json` key does not count beside an
+`application/json` key, parameters aside, since ASP.NET Core declares the two for one
+representation (OA31-033). Otherwise no body is sent without `media`: the call refuses
 before any request. So `[application/vnd.acme+json, */*]` sends
-`application/vnd.acme+json`, `[*/*]` sends `application/json`, and `[text/plain, */*]`
-and `[application/json, model/gltf+json]` need `media`.
+`application/vnd.acme+json`, `[*/*]` sends `application/json`, `[application/json,
+text/json]` sends `application/json`, `[text/json, text/plain]` sends `text/json`, and
+`[text/plain, */*]` and `[application/json, model/gltf+json]` need `media`.
 
 With `media`, a concrete media type, the applicable declared key is the most specific one
-matching it (RFC 9110 section 12.5.1), and `Content-Type` is `media` as written. A key
+matching it (RFC 9110 section 12.5.1), and `Content-Type` is `media` as written, but for
+the `charset` label bare `text/plain` takes (below). A key
 matches when its type and subtype equal `media`'s or are wildcards, and `media` carries
 each of the key's parameters with an equal value. `type/subtype` ranks before `type/*`,
 which ranks before `*/*`; within a rank, a key with more parameters is more specific, and
@@ -663,15 +697,24 @@ media type chosen:
 
 | Media type | Body value | Content |
 | --- | --- | --- |
-| JSON: `application/json`, or a `+json` subtype under any type | Any JSON value | Its JSON text, numbers exact |
+| JSON: `application/json`, `text/json`, or a `+json` subtype under any type | Any JSON value | Its JSON text, numbers exact |
 | `application/x-www-form-urlencoded` | An object | Form fields, below |
 | `multipart/form-data` | An object | Form parts, below |
-| Text: `text/*`, or any type with a `charset` | A string | Its UTF-8 octets; a charset other than UTF-8 or US-ASCII, or a non-ASCII string without `charset=utf-8`, refuses |
+| Text: `text/*`, or any type with a `charset` | A string | Its UTF-8 octets; a charset other than UTF-8 or US-ASCII, or a non-ASCII string without `charset=utf-8` but under bare `text/plain`, refuses |
 | Any other but `multipart/*` | A canonical Base64 string | The octets it encodes |
 
+Under `text/plain` with no `charset`, text is sent as UTF-8, and a string holding a
+non-ASCII character is labelled: `Content-Type` is the media type chosen followed by
+`; charset=utf-8`, so `"media": "text/plain; format=flowed"` sends
+`text/plain; format=flowed; charset=utf-8` (OA31-036, OA31-074). RFC 2046 makes US-ASCII
+that type's default, and the label states what a reader honouring it would misread. An
+all-ASCII string, the same octets under either reading, keeps the type as written. Other
+`text` subtypes with no `charset`, such as `text/csv`, still refuse a non-ASCII string.
+
 A body of another JSON type refuses before any request. JSON Patch and Merge Patch are
-`+json` media types, so a PATCH body in either is sent as its JSON text. Without a body
-no media is chosen. A request body whose only keys are `multipart/*` types other than
+`+json` media types, so a PATCH body in either is sent as its JSON text. The client sends
+JSON content only under `application/json` and `+json` types, so a `text/json` body
+reaches it as the octets of the same JSON text. Without a body no media is chosen. A request body whose only keys are `multipart/*` types other than
 `multipart/form-data`, which the kinds exclude, cannot be sent. When it is required, its
 target is not offered: a pull reports it `excluded` under rule `OA31-073`, which applies
 that exclusion of OA31-132 (`openbindings.openapi.request-media-excluded`). When it is
@@ -874,9 +917,10 @@ most one value.
   `openbindings.openapi.response` is a complete final response that cannot become a
   value: content in a media or charset the kinds cannot read, malformed JSON, a coding
   still on the body, or content on a 205. Neither carries data, so no status, header or
-  body reaches the caller. Content beyond a bound this implementation keeps, such as
-  `body_bytes`, `depth` or `nodes`, is an exchange failure, since bounds are host policy.
-  They are exported as `CODE_STATUS` and `CODE_RESPONSE`.
+  body reaches the caller; the host may have that response's status, `Retry-After` and
+  content as [diagnostics](#embedding) of its own. Content beyond a bound this
+  implementation keeps, such as `body_bytes`, `depth` or `nodes`, is an exchange failure,
+  since bounds are host policy. They are exported as `CODE_STATUS` and `CODE_RESPONSE`.
 
 How content becomes a value:
 
@@ -887,8 +931,8 @@ How content becomes a value:
   empty 205 emits no value, and a 205 with content completes with
   `openbindings.openapi.response`.
 - **Otherwise the one `Content-Type` decides the value:**
-  - JSON media, `application/json` or any `+json` type with any parameters, become the
-    JSON value;
+  - JSON media, `application/json`, `text/json` or any `+json` type with any
+    parameters, become the JSON value;
   - text media, `text/*` or any other type with a `charset` parameter, become a JSON
     string;
   - anything else becomes a Base64 string (RFC 4648 section 4, padded) of the octets;
@@ -1439,8 +1483,8 @@ array of such strings, since its value is the canonical Base64 of the octets sen
 The output comes from the documented success responses: each exact 2xx code in
 ascending order, then `2XX`, and `default` only when no 2xx is declared. Each response's
 media keys give what the kinds' response reading (OA31-121) yields for content of that
-type: a JSON type, `application/json` or any `+json` subtype, its schema (any value
-without one); `text/*`, or any other type with a `charset` parameter, a form or multipart
+type: a JSON type, `application/json`, `text/json` or any `+json` subtype, its schema
+(any value without one); `text/*`, or any other type with a `charset` parameter, a form or multipart
 type included, `{"type": "string"}`; and any other type
 `{"type": "string", "contentEncoding": "base64"}`. A media range gives any value, since
 the types it matches include a `+json` subtype and types with a `charset`, whose content
