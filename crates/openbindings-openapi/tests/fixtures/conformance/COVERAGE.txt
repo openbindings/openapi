@@ -19,7 +19,6 @@ Q166 profile operation-description-unavailable
 Q168 profile adaptation-unimplemented
 Q169 profile adaptation-unimplemented
 Q170 profile document-retrieval-unimplemented
-Q177 profile call -- the client now describes an alternative naming an undefined scheme, which this adapter, not yet reading `undefined_schemes`, takes for the anonymous one and elects
 Q186 profile adaptation-unimplemented
 Q189 profile document-retrieval-unimplemented
 Q221 profile target-absent

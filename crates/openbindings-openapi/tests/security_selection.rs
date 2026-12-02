@@ -1000,3 +1000,71 @@ async fn a_target_oa31_098_leaves_no_usable_alternative_is_excluded_naming_each_
         }
     }
 }
+
+#[tokio::test]
+async fn a_name_no_scheme_answers_to_disables_only_its_alternative() {
+    // OA31-098: an alternative naming a scheme the entry document does not declare
+    // (OA31-022) is unusable, and the defect stays with it (OA31-023): the target and its
+    // other alternatives stay usable. Such an alternative is never the anonymous one, even
+    // when it names nothing else. With none usable, a kind rule leaves the target out.
+    for (kind, version) in KINDS {
+        let mut document = document(version);
+        let paths = document["paths"].as_object_mut().unwrap();
+        let get = |security: Value| json!({"get": {"security": security, "responses": {"204": {"description": "empty"}}}});
+        paths.insert(
+            "/missing-or-key".into(),
+            get(json!([{"Missing": []}, {"Key": []}])),
+        );
+        paths.insert(
+            "/missing-or-anonymous".into(),
+            get(json!([{"Missing": []}, {}])),
+        );
+        paths.insert("/missing".into(), get(json!([{"Missing": [], "Key": []}])));
+        let src = source(kind, &document, None);
+        let wire = send(&src, "/missing-or-key", Some(&context(&["Key"])))
+            .await
+            .unwrap();
+        assert_eq!(credentials(&wire), [("x-key", "fixture-Key")], "{version}");
+        // Never offered, and naming it asks for a usable one.
+        let error = send(&src, "/missing-or-key", None).await.unwrap_err();
+        assert_eq!(offered(&error), [vec!["Key".to_owned()]], "{version}");
+        let named = json!({"security": ["Missing"]});
+        let error = send(&src, "/missing-or-key", Some(&named))
+            .await
+            .unwrap_err();
+        assert_eq!(offered(&error), [vec!["Key".to_owned()]], "{version}");
+        // The anonymous alternative is the declared `{}`, not the one naming `Missing`.
+        let wire = send(&src, "/missing-or-anonymous", None).await.unwrap();
+        assert!(credentials(&wire).is_empty(), "{version}");
+        let result = sdk::pulled(&OpenApi::default(), &src.kind, &src.data).await;
+        let report = sdk::result_json(&result)["report"].clone();
+        let omitted = report["omitted"].as_array().unwrap();
+        for path in ["missing-or-key", "missing-or-anonymous"] {
+            assert!(
+                !omitted
+                    .iter()
+                    .any(|e| e["details"]["target"] == format!("/paths/~1{path}/get")),
+                "{version} {path}: {omitted:?}"
+            );
+        }
+        let entry = omitted
+            .iter()
+            .find(|e| e["details"]["target"] == "/paths/~1missing/get")
+            .unwrap();
+        assert_eq!(entry["status"], "excluded", "{version}");
+        assert_eq!(entry["rule"], "OA31-098", "{version}");
+        assert_eq!(
+            entry["message"],
+            r#"Every security alternative is unusable under OA31-098, so no call can elect one. "Key" and "Missing": "Missing" names no security scheme the document declares (OA31-022)."#,
+            "{version}"
+        );
+        assert_eq!(
+            send(&src, "/missing", Some(&context(&["Key"])))
+                .await
+                .unwrap_err()
+                .code(),
+            "ERR_REFUSED",
+            "{version}"
+        );
+    }
+}

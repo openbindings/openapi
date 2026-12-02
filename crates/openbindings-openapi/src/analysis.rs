@@ -1100,6 +1100,8 @@ pub(crate) enum Defect {
     Excluded(String),
     /// A `mutualTLS` scheme, for which this implementation holds no client certificate.
     Certificate(String),
+    /// A name no security scheme of the entry document answers to.
+    Undefined(String),
     /// An API key whose name is not a token.
     KeyName(String),
     /// A header API key at a field an API key cannot use: the scheme and the field.
@@ -1121,6 +1123,10 @@ impl Defect {
             Self::Certificate(scheme) => format!(
                 "{} is a mutualTLS scheme, and this implementation holds no client certificate",
                 quoted(scheme)
+            ),
+            Self::Undefined(name) => format!(
+                "{} names no security scheme the document declares (OA31-022)",
+                quoted(name)
             ),
             Self::KeyName(scheme) => {
                 format!("the API key {} is named by no token", quoted(scheme))
@@ -1159,6 +1165,13 @@ fn alternatives(
     for a in &d.security {
         let mut alternative = Alternative::default();
         let mut defects = Vec::new();
+        // A name no declared scheme answers to makes only its alternative unusable
+        // (OA31-023, OA31-098). It stays among the alternative's names, so the alternative
+        // is never the anonymous one, nor the same set as another.
+        for name in &a.undefined_schemes {
+            alternative.schemes.insert(name.clone(), Family::Undefined);
+            defects.push(Defect::Undefined(name.clone()));
+        }
         for r in &a.requirements {
             let declared_here = r.declaration.target.source_context().id == entry;
             let (family, location, name) = match &r.scheme {

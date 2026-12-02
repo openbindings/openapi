@@ -607,8 +607,10 @@ or role names they list, which never change the request. A defect disables only 
 alternative that has it: an API key whose name is not a token, a header API key that
 cannot be sent or that names a field the kinds own
 ([fields the kinds set](#fields-the-kinds-set)), two credentials at one name of a
-location, a credential sharing a declared parameter's name in its location, or a
-`mutualTLS` scheme, for which this implementation holds no client certificate. When no
+location, a credential sharing a declared parameter's name in its location, a name no
+security scheme of the entry document answers to (OA31-022), or a `mutualTLS` scheme, for
+which this implementation holds no client certificate. An alternative naming an undefined
+scheme is never the anonymous one, even when it names nothing else. When no
 alternative is usable at the destination, the
 call cannot be sent and refuses; a target whose every alternative has a defect a kind
 rule names is not offered by a pull, which reports it `excluded` under `OA31-098`
@@ -1206,7 +1208,9 @@ This implementation holds no client certificate, so an alternative naming a `mut
 scheme is unusable (OA31-098) and disables only that alternative; an operation whose
 every alternative is unusable, one of them only for that reason, is reported
 implementation-unsupported (`openbindings.openapi.security-unimplemented`), since an
-implementation holding a certificate could call it. An http scheme other than basic and bearer, which
+implementation holding a certificate could call it. A name no security scheme of the entry
+document answers to (OA31-022), which the client lists as the alternative's undefined
+schemes, likewise makes only its alternative unusable (OA31-023, OA31-098). An http scheme other than basic and bearer, which
 the kinds exclude (OA31-132), makes its alternative unusable (OA31-098) and disables only
 that alternative; an operation whose every alternative names one is reported `excluded`
 under `OA31-098` (`openbindings.openapi.security-scheme-excluded`). A
