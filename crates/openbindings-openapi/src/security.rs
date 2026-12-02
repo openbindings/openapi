@@ -15,7 +15,7 @@ use crate::{
     challenge::{Challenge, Credentials, Secret, offered},
     context::{Destination, Supplied},
     request::Totals,
-    stop::{Stop, refused as refuse},
+    stop::{Stop, quoted, refused as refuse, refused_because},
 };
 use dynamic_openapi_client::{Credential, RequestBuilder};
 use openbindings::{JsonRef, WorkControl};
@@ -71,6 +71,33 @@ impl Family {
             // cookie-octets.
             Self::Key("cookie") => crate::analysis::cookie_octets(value),
             Self::Key(_) => true,
+        }
+    }
+    /// What a credential in this family's form is, as a refusal says it.
+    fn form(self) -> &'static str {
+        match self {
+            Self::Basic => "an object of two strings, username and password",
+            Self::Certificate => {
+                "no value: a mutualTLS scheme takes a client certificate the host presents"
+            }
+            _ => "a string",
+        }
+    }
+    /// Why a credential in this family's form may still be one that cannot be sent, as a
+    /// refusal says it (OA31-101).
+    fn unsendable(self) -> &'static str {
+        match self {
+            Self::Bearer => "a bearer token must be a b64token",
+            Self::Basic => {
+                "a user name cannot hold :, and neither a user name nor a password a control character"
+            }
+            Self::Key("header") => {
+                "an API key in a header must be a field value: visible US-ASCII characters, space and tab, not beginning or ending with space or tab"
+            }
+            Self::Key("cookie") => "an API key in a cookie must be cookie-octets",
+            Self::Key(_) | Self::Excluded | Self::Certificate => {
+                "it cannot be placed where its scheme declares"
+            }
         }
     }
     /// Whether a supplied credential is in this family's form: `{username, password}`, two
@@ -258,6 +285,10 @@ fn usable(profile: &Profile, index: Option<usize>, destination: &Destination) ->
     })
 }
 
+/// Why no alternative is usable at a destination, once analysis left some usable: a kind
+/// rule disables each alternative that has a defect, and each left needs a bearer token,
+/// which goes only to an `https` origin or a loopback host.
+const UNUSABLE: &str = "No security alternative of the operation is usable at the destination: each one a kind rule leaves usable needs a bearer token, which goes only to an https origin or a loopback host, and the destination is neither (OA31-098, OA31-102).";
 const UNMATCHED: &str =
     "The supplied security set names none of the operation's usable security alternatives for ";
 const MISSING: &str = "Supply the credentials of one of the operation's security alternatives for ";
@@ -342,7 +373,14 @@ pub(crate) fn select<'p>(
                     return Err(InvocationError::cancelled().into());
                 }
                 if entry.get(name).is_some_and(|v| !family.in_form(v)) {
-                    return Err(refuse("credential-form-invalid"));
+                    return Err(refused_because(
+                        "credential-form-invalid",
+                        format!(
+                            "The credential context gives for the security scheme {} at the destination is not in its scheme's form, {} (OA31-101, OA31-127).",
+                            quoted(name),
+                            family.form()
+                        ),
+                    ));
                 }
             }
         }
@@ -353,7 +391,7 @@ pub(crate) fn select<'p>(
             .filter(|(_, index)| usable(profile, *index, destination))
             .collect();
         if usable.is_empty() {
-            return refuse("security-unusable");
+            return refused_because("security-unusable", UNUSABLE.to_owned());
         }
         if !fits(
             usable
@@ -443,9 +481,16 @@ pub(crate) fn select<'p>(
         // The client releases the credential to the destination origin alone, and checks
         // the actual request target against it.
         let origins = vec![destination.client.clone()];
-        let value = family
-            .credential(value, origins)
-            .ok_or_else(|| refuse("credential-unsendable"))?;
+        let value = family.credential(value, origins).ok_or_else(|| {
+            refused_because(
+                "credential-unsendable",
+                format!(
+                    "The credential context gives for the security scheme {} cannot be sent: {} (OA31-101).",
+                    quoted(name),
+                    family.unsendable()
+                ),
+            )
+        })?;
         selected.credentials.push((name.as_str(), value));
     }
     Ok(selected)

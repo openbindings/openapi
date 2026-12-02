@@ -13,7 +13,7 @@
 //! declarations of a URL that elect as the first does collapse into it, and a call builds
 //! the expansions of the rest within one `target_bytes` budget, so its work does not grow
 //! with how often the document repeats a URL.
-use crate::stop::{Stop, refused as refuse, refused_because};
+use crate::stop::{Stop, quoted, refused as refuse, refused_because};
 use crate::{Error, ErrorKind, check, context::Destination};
 use dynamic_openapi_client::{Cancellation, Document, Operation, exact::Value, uri};
 use openbindings::{JsonRef, JsonValue, WorkControl};
@@ -343,10 +343,6 @@ impl Server {
         }
         None
     }
-}
-/// Text the document chooses, quoted as a JSON string, so any character in it is visible.
-fn quoted(text: &str) -> String {
-    serde_json_compat::to_string(text).unwrap_or_default()
 }
 
 /// One list's servers, shared by the operations whose effective list it is, or why none

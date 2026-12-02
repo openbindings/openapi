@@ -89,7 +89,7 @@ nothing and enters no transport, and returns `PreRequest::Ready`,
 `PreRequest::Refused(refusal)`, or `PreRequest::Challenge` with the challenge the call would
 complete with. A `Refusal`'s `code()` is a static reason such as
 `parameter-required-absent`, `body-unsendable`, `credentials-origin-invalid`,
-`credential-unsendable` or a source check code such as `source-limit`; for three codes its
+`credential-unsendable` or a source check code such as `source-limit`; for these codes its
 `message()` names what failed, and its `Display` is the code, then `: ` and the message:
 
 - `server-variables-unadmitted` names the server URL as declared and the variable whose
@@ -103,6 +103,21 @@ complete with. A `Refusal`'s `code()` is a static reason such as
   not canonical Base64, or the client limit passed with its bound.
 - `parameter-limit` names how many parameters the request names and the bound,
   `limits.reference_steps`.
+- `parameter-value-unsendable` names the parameter, by `in` and name (a header's in
+  lowercase), and what its style or `content` media type cannot carry there, with the rules
+  (OA31-059, OA31-063, OA31-067, OA31-068, OA31-071, OA31-072, OA31-074) and the limits
+  that apply.
+- `parameter-required-absent` names the required parameter the request gives no value
+  (OA31-055, OA31-061), and `path-segment-empty` the path parameter whose expansion is an
+  empty segment (OA31-068).
+- `path-concrete-collision` names the binding's path and the Paths key without templates
+  its expansion reaches (OA31-092).
+- `target-absent` names the binding's path and method, and `adaptation-unimplemented` the
+  binding members that are JSONata expressions.
+- `credential-unsendable` and `credential-form-invalid` name the security scheme and what
+  its credential must be (OA31-101, OA31-127); `credentials-origin-invalid` says what a
+  canonical origin is (OA31-129), without the key; and `security-unusable` says why no
+  alternative is usable at the destination (OA31-098, OA31-102).
 
 A message names only what the document or binding declares, bounds and counts, and JSON
 Pointers into the input value: never a value the caller supplied as input, context or

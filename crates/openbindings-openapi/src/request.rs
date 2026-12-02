@@ -10,7 +10,7 @@
 use crate::{
     analysis::{PathStyle, Profile, QueryKind, QueryStyle, Representation, Style},
     binding::{NATIVE, Slot},
-    stop::{Stop, refused as refuse, refused_because},
+    stop::{Stop, quoted, refused as refuse, refused_because},
 };
 use dynamic_openapi_client::{Limits, ParameterLocation, RequestBuilder, exact::Value};
 use openbindings::{JsonKind, JsonRef, JsonValue, WorkControl};
@@ -322,7 +322,13 @@ pub(crate) fn parameters(
         #[cfg(test)]
         EXAMINED.with(|e| e.set(e.get() + 1));
         if !defined.contains(&(location, Cow::Borrowed(name))) {
-            return Err(refuse("parameter-required-absent"));
+            return Err(refused_because(
+                "parameter-required-absent",
+                format!(
+                    "The {location} parameter {} is required, and the request gives it no value; null, [] and {{}} give none (OA31-055, OA31-061).",
+                    quoted(name)
+                ),
+            ));
         }
     }
     match (&native.body, &profile.body, input) {
@@ -357,8 +363,14 @@ pub(crate) fn constants(
             .and_then(|declared| declared.get(compared.as_ref()))
             .copied()
             .unwrap_or(false);
-        if required && !defined.contains(&(*location, compared)) {
-            return Err(refuse("parameter-required-absent"));
+        if required && !defined.contains(&(*location, compared.clone())) {
+            return Err(refused_because(
+                "parameter-required-absent",
+                format!(
+                    "The binding's member map gives the required {location} parameter {} a constant that gives no value: null, [] or {{}} (OA31-055, OA31-061).",
+                    quoted(&compared)
+                ),
+            ));
         }
     }
     match (&constants.body, &profile.body) {
@@ -385,7 +397,6 @@ fn checked<'n>(
     control: &dyn WorkControl,
     mut place: impl FnMut(ParameterLocation, &str, &Value),
 ) -> Result<(Defined<'n>, Totals), Stop> {
-    let unsendable = || refuse("parameter-value-unsendable");
     // This implementation's bound on the parameters one request names, which OA31-006
     // permits.
     if native.parameters.len() > limits.reference_steps {
@@ -457,10 +468,19 @@ fn checked<'n>(
         } else {
             &mut fields
         };
+        // A header is named as it compares, in lowercase.
+        let unsendable = |why: &str| {
+            let shown = if *location == "header" {
+                Cow::Owned(name.to_ascii_lowercase())
+            } else {
+                Cow::Borrowed(*name)
+            };
+            value_unsendable(location, &shown, why)
+        };
         if let Some(content) = content {
-            let text =
-                represented(*value, content, location, limits, budget).ok_or_else(unsendable)?;
-            let value = Value::parse(text.as_bytes(), limits.clone()).map_err(|_| unsendable())?;
+            let represented = represented(*value, content, location, limits, budget)
+                .and_then(|text| Value::parse(text.as_bytes(), limits.clone()).ok());
+            let value = represented.ok_or_else(|| unsendable(&content_why(location)))?;
             totals.text(name.len());
             totals.value(&value);
             place(parameter_location, name, &value);
@@ -477,7 +497,13 @@ fn checked<'n>(
                     items.next().and_then(|i| i.as_str()) == Some("") && items.next().is_none()
                 }))
         {
-            return Err(refuse("path-segment-empty"));
+            return Err(refused_because(
+                "path-segment-empty",
+                format!(
+                    "The path parameter {} expands to an empty segment, which names another resource, so it cannot be sent (OA31-068).",
+                    quoted(name)
+                ),
+            ));
         }
         // A query value holding its style's delimiter cannot be sent, and under
         // `allowReserved` its values keep the characters OA31-066 encodes encoded.
@@ -486,18 +512,93 @@ fn checked<'n>(
         } else {
             None
         };
-        if query.is_some_and(|query| !query_sendable(*value, query)) {
-            return Err(unsendable());
+        if let Some(query) = query.filter(|query| !query_sendable(*value, *query)) {
+            return Err(unsendable(query_why(query)));
         }
         let reserved = query.is_some_and(|query| query.reserved);
-        let text = canonical(*value, *location == "header", reserved, limits, budget)
-            .ok_or_else(unsendable)?;
-        let value = Value::parse(text.as_bytes(), limits.clone()).map_err(|_| unsendable())?;
+        let value = canonical(*value, *location == "header", reserved, limits, budget)
+            .and_then(|text| Value::parse(text.as_bytes(), limits.clone()).ok())
+            .ok_or_else(|| unsendable(&styled_why(location)))?;
         totals.text(name.len());
         totals.value(&value);
         place(parameter_location, name, &value);
     }
     Ok((defined, totals))
+}
+
+/// A `parameter-value-unsendable` refusal for the parameter `name` in `location`, saying
+/// `why` its value cannot be sent. It names the parameter, a header by its name in lowercase,
+/// and the rules, never the value.
+pub(crate) fn value_unsendable(location: &str, name: &str, why: &str) -> Stop {
+    refused_because(
+        "parameter-value-unsendable",
+        format!(
+            "The {location} parameter {} holds a value that cannot be sent: {why}.",
+            quoted(name)
+        ),
+    )
+}
+/// Why an exploded `label` path value cannot be sent.
+const LABEL_DOT: &str =
+    "under the exploded label style, an item or member holding . reads as its delimiter (OA31-067)";
+/// Why a `content` parameter's value in `location` may have no representation it can send.
+fn content_why(location: &str) -> String {
+    let (rules, limit) = match location {
+        "path" => (
+            "under its content media type, an array or object under text has no representation (OA31-063), and an empty, . or .. representation is no path segment (OA31-068)",
+            "limits.target_bytes",
+        ),
+        "query" => (
+            "under its content media type, an array or object under text has no representation (OA31-063)",
+            "limits.target_bytes",
+        ),
+        "header" => (
+            "under its content media type, an array or object under text has no representation (OA31-063), a header carries only a field value (OA31-071), and non-ASCII text needs charset=utf-8 (OA31-074)",
+            "limits.document_bytes",
+        ),
+        _ => (
+            "under its content media type, an array or object under text has no representation (OA31-063), a cookie carries only cookie-octets (OA31-072), and non-ASCII text needs charset=utf-8 (OA31-074)",
+            "limits.document_bytes",
+        ),
+    };
+    format!("{rules}; nor can a representation past {limit} or JSON deeper than limits.depth")
+}
+/// Why a query value may be one its style cannot carry ([`query_sendable`]).
+fn query_why(query: QueryStyle) -> &'static str {
+    match query.style {
+        QueryKind::DeepObject => {
+            "deepObject takes an object (OA31-059), and a member name holding [ or ] reads as its delimiter (OA31-067)"
+        }
+        QueryKind::SpaceDelimited => {
+            "spaceDelimited takes an array or object (OA31-059), and an item or member holding a space, or %20 under allowReserved, reads as its delimiter (OA31-067)"
+        }
+        QueryKind::PipeDelimited => {
+            "pipeDelimited takes an array or object (OA31-059), and an item or member holding |, or %7C under allowReserved, reads as its delimiter (OA31-067)"
+        }
+        QueryKind::Form => {
+            "under allowReserved, an item or member of a form value that is not exploded holding , reads as its delimiter (OA31-067)"
+        }
+    }
+}
+/// Why a value with a style in `location` may be one that cannot be sent ([`canonical`]).
+fn styled_why(location: &str) -> String {
+    let (rules, limit) = match location {
+        "header" => (
+            "an array item or object member that is itself an array, an object or null has no serialization (OA31-059), an item or member holding , or = reads as a delimiter (OA31-067), and a header carries only a field value (OA31-071)",
+            "limits.document_bytes",
+        ),
+        "cookie" => (
+            "an array item or object member that is itself an array, an object or null has no serialization (OA31-059)",
+            "limits.document_bytes",
+        ),
+        _ => (
+            "an array item or object member that is itself an array, an object or null has no serialization (OA31-059)",
+            "limits.target_bytes",
+        ),
+    };
+    format!(
+        "{rules}; nor can a value past {limit}, or a number whose numeral is longer than limits.number_conversion_chars"
+    )
 }
 
 /// The path a templated Paths key expands to with the native request's path values, each
@@ -664,7 +765,7 @@ impl PathWriter {
                     return Ok(false);
                 }
                 if items.iter().any(|item| dotted(item)) {
-                    return Err(refuse("parameter-value-unsendable"));
+                    return Err(value_unsendable("path", name, LABEL_DOT));
                 }
                 match path.style {
                     Style::Matrix if explode => {
@@ -713,7 +814,7 @@ impl PathWriter {
                     return Ok(false);
                 }
                 if members.iter().any(|(k, v)| dotted(k) || dotted(v)) {
-                    return Err(refuse("parameter-value-unsendable"));
+                    return Err(value_unsendable("path", name, LABEL_DOT));
                 }
                 members.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
                 match path.style {

@@ -7,7 +7,7 @@ use crate::{
     redirect, request, response,
     sealed::Slot,
     security, server,
-    stop::{Refusal, Stop, refused as refuse, refused_because},
+    stop::{Refusal, Stop, quoted, refused as refuse, refused_because},
 };
 use dynamic_openapi_client::{
     Cancellation, Header, Outcome,
@@ -505,7 +505,36 @@ fn admit(request: &BindingRequest) -> Result<(), Stop> {
         .ok_or_else(|| refuse("binding-data-invalid"))?;
     BindingData::read(data.view())
         .map(|_| ())
-        .map_err(|unacted: Unacted| refuse(unacted.reason()))
+        .map_err(|unacted| unacted_refusal(data.view(), unacted))
+}
+
+/// The refusal of binding data a call cannot act on: data not valid under the kind, or data
+/// carrying a JSONata expression, whose message names the members that carry one.
+fn unacted_refusal(data: openbindings::JsonRef<'_>, unacted: Unacted) -> Stop {
+    if unacted != Unacted::Expression {
+        return refuse(unacted.reason());
+    }
+    let members: Vec<&str> = ["input", "output", "failure"]
+        .into_iter()
+        .filter(|member| {
+            data.get(member)
+                .is_some_and(|v| v.kind() == openbindings::JsonKind::String)
+        })
+        .collect();
+    let (members, verb) = match members.as_slice() {
+        [one] => ((*one).to_owned(), "is a JSONata expression"),
+        [first, second] => (format!("{first} and {second}"), "are JSONata expressions"),
+        _ => (
+            "input, output and failure".to_owned(),
+            "are JSONata expressions",
+        ),
+    };
+    refused_because(
+        unacted.reason(),
+        format!(
+            "The binding's {members} {verb}, which this implementation does not evaluate, so it cannot act on the binding."
+        ),
+    )
 }
 
 /// Elect an effective server from the caller's `server`, or the challenge or refusal the
@@ -617,7 +646,8 @@ fn bound<'d, T>(
         .interface
         .binding(&request.binding)
         .ok_or_else(InvocationError::binding_not_found)?;
-    let data = BindingData::read(data.view()).map_err(|unacted| refuse(unacted.reason()))?;
+    let data =
+        BindingData::read(data.view()).map_err(|unacted| unacted_refusal(data.view(), unacted))?;
     let source = binding.source();
     // A source that cannot be prepared refuses with the source's own code, as a check
     // reports it.
@@ -630,9 +660,16 @@ fn bound<'d, T>(
                 refuse(error.code())
             }
         })?;
-    let (unit_index, unit) = p
-        .unit(data.path, data.method)
-        .ok_or_else(|| refuse("target-absent"))?;
+    let (unit_index, unit) = p.unit(data.path, data.method).ok_or_else(|| {
+        refused_because(
+            "target-absent",
+            format!(
+                "The source has no operation at the binding's path {} and method {}.",
+                quoted(data.path),
+                data.method
+            ),
+        )
+    })?;
     let profile = unit.profile.as_ref().map_err(|code| refuse(code))?;
     // Check the static slots and any media match already required by the declaration.
     if let Some(reason) = data.unusable(profile) {
@@ -746,10 +783,10 @@ fn prepare_request<T>(
     // context is read; the target the client builds is checked again below.
     let templated = data.path.contains('{');
     if templated
-        && request::expanded_path(data.path, &native, profile, &options.limits)?
-            .is_some_and(|path| p.concrete.contains(&path))
+        && let Some(key) = request::expanded_path(data.path, &native, profile, &options.limits)?
+            .and_then(|path| p.concrete.get(&path))
     {
-        return Err(refuse("path-concrete-collision"));
+        return Err(collision(data.path, "the input's values", key));
     }
     // The body becomes content under the media type chosen, by the content table's first
     // row that matches.
@@ -835,17 +872,21 @@ fn prepare_request<T>(
         .0
         .map_err(|_| refuse("request-unbuildable"))?;
     // The checks made before context was read, on what the client built.
-    if templated && concrete_target(prepared.target(), &base, &p.concrete) {
-        return Err(refuse("path-concrete-collision"));
+    if templated && let Some(key) = concrete_target(prepared.target(), &base, &p.concrete) {
+        return Err(collision(data.path, "the values given", key));
     }
     // A header parameter is one field line whose value is visible US-ASCII, space and tab,
     // not beginning or ending with space or tab.
-    if prepared
+    if let Some(header) = prepared
         .headers()
         .iter()
-        .any(|h| profile.declares("header", h.name()) && !request::ascii_field_value(h.value()))
+        .find(|h| profile.declares("header", h.name()) && !request::ascii_field_value(h.value()))
     {
-        return Err(refuse("parameter-value-unsendable"));
+        return Err(request::value_unsendable(
+            "header",
+            &header.name().to_ascii_lowercase(),
+            "a header carries only a field value: visible US-ASCII characters, space and tab, not beginning or ending with space or tab (OA31-071)",
+        ));
     }
     // The target URL is the URL Standard's serialization of the URL built, so every host
     // sends the same target. The server URL is already serialized, so a target the parser
@@ -981,10 +1022,11 @@ fn constant_defects<'d>(
             let constants = request::mapped(map, None)?;
             let mut totals = request::constants(&constants, profile, &options.limits, control)?;
             if data.path.contains('{')
-                && request::expanded_path(data.path, &constants, profile, &options.limits)?
-                    .is_some_and(|path| p.concrete.contains(&path))
+                && let Some(key) =
+                    request::expanded_path(data.path, &constants, profile, &options.limits)?
+                        .and_then(|path| p.concrete.get(&path))
             {
-                return Err(refuse("path-concrete-collision"));
+                return Err(collision(data.path, "its member map's constants", key));
             }
             if let Some(body) = &constants.body {
                 totals.add(content(body, None, profile, data.media, &options.limits)?.2);
@@ -1002,16 +1044,32 @@ fn constant_defects<'d>(
     Ok((emitted, totals))
 }
 
-/// Whether a target's path is the path a Paths key without templates gives with the same
-/// base URL: the base URL's path, less one trailing `/`, followed by one of `concrete`.
-fn concrete_target(target: &str, base: &str, concrete: &BTreeSet<String>) -> bool {
+/// The Paths key without templates whose path, with the same base URL, is a target's path:
+/// the base URL's path, less one trailing `/`, followed by one of `concrete`.
+fn concrete_target<'c>(
+    target: &str,
+    base: &str,
+    concrete: &'c BTreeSet<String>,
+) -> Option<&'c String> {
     let (Ok(target), Ok(base)) = (url::Url::parse(target), url::Url::parse(base)) else {
-        return false;
+        return None;
     };
     let base = base.path();
     let base = base.strip_suffix('/').unwrap_or(base);
-    target
-        .path()
-        .strip_prefix(base)
-        .is_some_and(|rest| concrete.contains(&analysis::uppercase_escapes(rest)))
+    let rest = target.path().strip_prefix(base)?;
+    concrete.get(&analysis::uppercase_escapes(rest))
+}
+
+/// The refusal of a templated `path` that expands, with `values`, to the path of `key`, a
+/// Paths key without templates, which OAS matches first (OA31-092). It names the two keys,
+/// both the document's, never a value.
+fn collision(path: &str, values: &str, key: &str) -> Stop {
+    refused_because(
+        "path-concrete-collision",
+        format!(
+            "The binding's path {} expands, with {values}, to the path of the Paths key {}, which has no templates and which OAS matches first, so it cannot be sent (OA31-092).",
+            quoted(path),
+            quoted(key)
+        ),
+    )
 }
