@@ -408,19 +408,30 @@ async fn supplied_variables_survive_a_server_choice() {
         let (wire, answered) =
             strictly(&src, "/either-or-anonymous", "get", "{}", Some(start), 0).await;
         assert_eq!(answered.len(), 1, "{version}");
-        assert_eq!(
-            answered[0]["schema"]["properties"]["server"]["oneOf"][0],
-            json!({
-                "title": "A declared server",
-                "type": "object",
-                "properties": {
-                    "url": {"type": "string", "enum": ["https://{region}.a.test", "https://{region}.b.test"]},
-                    "variables": {"const": {"region": "two"}}
-                },
-                "required": ["url", "variables"],
-                "additionalProperties": false
-            })
-        );
+        let branches = answered[0]["schema"]["properties"]["server"]["oneOf"].clone();
+        for (i, url) in ["https://{region}.a.test", "https://{region}.b.test"]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(
+                branches[i],
+                json!({
+                    "title": url,
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string", "enum": [url]},
+                        "variables": {
+                            "type": "object",
+                            "properties": {"region": {"const": "two"}},
+                            "required": ["region"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "required": ["url", "variables"],
+                    "additionalProperties": false
+                })
+            );
+        }
         assert_eq!(wire.target, "https://two.a.test/either-or-anonymous");
         // A value no declaration admits leaves nothing to offer, and refuses.
         let seen = Seen::default();

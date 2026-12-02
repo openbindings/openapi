@@ -15,7 +15,7 @@ use crate::{
     challenge::{Challenge, Credentials, Secret, offered},
     context::{Destination, Supplied},
     request::Totals,
-    stop::{Stop, refused as refuse},
+    stop::{Stop, quoted, refused as refuse, refused_because},
 };
 use dynamic_openapi_client::{Credential, RequestBuilder};
 use openbindings::{JsonRef, WorkControl};
@@ -32,6 +32,13 @@ pub(crate) enum Family {
     /// An `http` scheme other than `basic` and `bearer`, which the kinds exclude
     /// (OA31-098): its alternative is unusable, so no credential is read or sent for it.
     Excluded,
+    /// A `mutualTLS` scheme: a client certificate the host presents, never a value under
+    /// its name (OA31-101). This implementation holds none, so its alternative is unusable
+    /// (OA31-098) and nothing is read or sent for it.
+    Certificate,
+    /// A name no security scheme of the entry document answers to (OA31-022): its
+    /// alternative is unusable (OA31-098), so nothing is read or sent for it.
+    Undefined,
 }
 impl Family {
     /// What a challenge says the credential is.
@@ -45,6 +52,8 @@ impl Family {
             Self::Key("cookie") => "An API key, sent in the cookie the scheme declares.",
             Self::Key(_) => "An API key, sent in the header the scheme declares.",
             Self::Excluded => "A credential for an HTTP authentication scheme the kind excludes.",
+            Self::Certificate => "A client certificate the host presents for the destination.",
+            Self::Undefined => "A credential for a security scheme the document does not declare.",
         }
     }
     /// Whether a credential value can be sent in this family's place: a bearer token is a
@@ -53,7 +62,7 @@ impl Family {
     /// unchanged; one in the query is encoded as query values are.
     fn sendable(self, value: &str) -> bool {
         match self {
-            Self::Basic | Self::Excluded => false,
+            Self::Basic | Self::Excluded | Self::Certificate | Self::Undefined => false,
             Self::Bearer => {
                 let token = value.trim_end_matches('=');
                 !token.is_empty()
@@ -66,6 +75,33 @@ impl Family {
             // cookie-octets.
             Self::Key("cookie") => crate::analysis::cookie_octets(value),
             Self::Key(_) => true,
+        }
+    }
+    /// What a credential in this family's form is, as a refusal says it.
+    fn form(self) -> &'static str {
+        match self {
+            Self::Basic => "an object of two strings, username and password",
+            Self::Certificate => {
+                "no value: a mutualTLS scheme takes a client certificate the host presents"
+            }
+            _ => "a string",
+        }
+    }
+    /// Why a credential in this family's form may still be one that cannot be sent, as a
+    /// refusal says it (OA31-101).
+    fn unsendable(self) -> &'static str {
+        match self {
+            Self::Bearer => "a bearer token must be a b64token",
+            Self::Basic => {
+                "a user name cannot hold :, and neither a user name nor a password a control character"
+            }
+            Self::Key("header") => {
+                "an API key in a header must be a field value: visible US-ASCII characters, space and tab, not beginning or ending with space or tab"
+            }
+            Self::Key("cookie") => "an API key in a cookie must be cookie-octets",
+            Self::Key(_) | Self::Excluded | Self::Certificate | Self::Undefined => {
+                "it cannot be placed where its scheme declares"
+            }
         }
     }
     /// Whether a supplied credential is in this family's form: `{username, password}`, two
@@ -82,7 +118,10 @@ impl Family {
                 }) && names.len() == 2
             }),
             // Never read, so in no form it could fail.
-            Self::Excluded => true,
+            Self::Excluded | Self::Undefined => true,
+            // A client certificate is never a value: any value under its name is in no
+            // form, and cannot be sent (OA31-101, OA31-127).
+            Self::Certificate => false,
             _ => value.as_str().is_some(),
         }
     }
@@ -100,7 +139,7 @@ impl Family {
                         n.saturating_add(nfc.normalize(text).len())
                     })
             }
-            Self::Excluded => 0,
+            Self::Excluded | Self::Certificate | Self::Undefined => 0,
             _ => value.as_str().map_or(0, str::len),
         }
     }
@@ -127,7 +166,7 @@ impl Family {
         let value = value.as_str().filter(|v| self.sendable(v))?;
         Some(match self {
             Self::Key(_) => Credential::api_key(value, origins),
-            Self::Excluded => return None,
+            Self::Excluded | Self::Certificate | Self::Undefined => return None,
             _ => Credential::bearer(value, origins),
         })
     }
@@ -147,6 +186,10 @@ pub(crate) struct Alternative {
     pub defective: bool,
     /// Whether it names a scheme the kinds exclude, which makes it unusable (OA31-098).
     pub excluded: bool,
+    /// Whether it names a `mutualTLS` scheme, which makes it unusable here, since this
+    /// implementation holds no client certificate (OA31-098). Once the source is analyzed,
+    /// such an alternative is also [`Self::defective`].
+    pub certificate: bool,
 }
 
 /// What security is selected for: the target, the checked context, where the request goes,
@@ -246,6 +289,10 @@ fn usable(profile: &Profile, index: Option<usize>, destination: &Destination) ->
     })
 }
 
+/// Why no alternative is usable at a destination, once analysis left some usable: a kind
+/// rule disables each alternative that has a defect, and each left needs a bearer token,
+/// which goes only to an `https` origin or a loopback host.
+const UNUSABLE: &str = "No security alternative of the operation is usable at the destination: each one a kind rule leaves usable needs a bearer token, which goes only to an https origin or a loopback host, and the destination is neither (OA31-098, OA31-102).";
 const UNMATCHED: &str =
     "The supplied security set names none of the operation's usable security alternatives for ";
 const MISSING: &str = "Supply the credentials of one of the operation's security alternatives for ";
@@ -330,7 +377,14 @@ pub(crate) fn select<'p>(
                     return Err(InvocationError::cancelled().into());
                 }
                 if entry.get(name).is_some_and(|v| !family.in_form(v)) {
-                    return Err(refuse("credential-form-invalid"));
+                    return Err(refused_because(
+                        "credential-form-invalid",
+                        format!(
+                            "The credential context gives for the security scheme {} at the destination is not in its scheme's form, {} (OA31-101, OA31-127).",
+                            quoted(name),
+                            family.form()
+                        ),
+                    ));
                 }
             }
         }
@@ -341,7 +395,7 @@ pub(crate) fn select<'p>(
             .filter(|(_, index)| usable(profile, *index, destination))
             .collect();
         if usable.is_empty() {
-            return refuse("security-unusable");
+            return refused_because("security-unusable", UNUSABLE.to_owned());
         }
         if !fits(
             usable
@@ -431,9 +485,16 @@ pub(crate) fn select<'p>(
         // The client releases the credential to the destination origin alone, and checks
         // the actual request target against it.
         let origins = vec![destination.client.clone()];
-        let value = family
-            .credential(value, origins)
-            .ok_or_else(|| refuse("credential-unsendable"))?;
+        let value = family.credential(value, origins).ok_or_else(|| {
+            refused_because(
+                "credential-unsendable",
+                format!(
+                    "The credential context gives for the security scheme {} cannot be sent: {} (OA31-101).",
+                    quoted(name),
+                    family.unsendable()
+                ),
+            )
+        })?;
         selected.credentials.push((name.as_str(), value));
     }
     Ok(selected)

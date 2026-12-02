@@ -25,7 +25,11 @@ impl Refusal {
         self.code
     }
     /// The sentence naming what failed, for the reasons that carry one:
-    /// `server-variables-unadmitted`, `body-unsendable` and `parameter-limit`.
+    /// `server-variables-unadmitted`, `body-unsendable`, `parameter-limit`,
+    /// `parameter-value-unsendable`, `parameter-required-absent`, `path-segment-empty`,
+    /// `path-concrete-collision`, `target-absent`, `adaptation-unimplemented`,
+    /// `credential-unsendable`, `credential-form-invalid`, `credentials-origin-invalid`,
+    /// `security-unusable` and `security-header-unusable`.
     pub fn message(&self) -> Option<&str> {
         self.message.as_deref()
     }
@@ -62,6 +66,10 @@ pub(crate) fn refused_because(reason: &'static str, message: String) -> Stop {
         code: reason,
         message: Some(message),
     })
+}
+/// Text the document chooses, quoted as a JSON string, so any character in it is visible.
+pub(crate) fn quoted(text: &str) -> String {
+    serde_json_compat::to_string(text).unwrap_or_default()
 }
 impl From<InvocationError> for Stop {
     fn from(error: InvocationError) -> Self {

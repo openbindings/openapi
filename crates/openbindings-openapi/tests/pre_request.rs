@@ -300,9 +300,10 @@ async fn preflight_asks_for_a_server_among_several() {
     let challenge = json!({"schema": serde_json_compat::from_str::<Value>(
         challenge.value().value().get("schema").unwrap().text()
     ).unwrap()});
+    // The declared servers, in document order.
     assert_eq!(
         sdk::server_choices(&challenge),
-        ["https://other.example.test", ORIGIN]
+        [ORIGIN, "https://other.example.test"]
     );
 }
 
@@ -501,4 +502,213 @@ fn three_refusals_name_what_failed_and_never_a_supplied_value() {
         message,
         "The request names 3 parameters, more than the 2 this implementation takes in one request (limits.reference_steps)."
     );
+}
+
+/// A refusal's code, binding data, context and input, the message it carries, and a
+/// supplied value it must not repeat.
+type Named = (
+    &'static str,
+    Value,
+    Option<Value>,
+    Option<&'static str>,
+    &'static str,
+    &'static str,
+);
+
+#[test]
+fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
+    // Each of these reasons names the parameter, path, scheme or member at fault and the
+    // rule, as `body-unsendable` does; none repeats an input value, a context member or a
+    // credential.
+    let empty = json!({"204": {"description": "empty"}});
+    let string = json!({"type": "string"});
+    let document = json!({
+        "openapi": "3.1.2",
+        "info": {"title": "Named", "version": "1"},
+        "servers": [{"url": ORIGIN}],
+        "components": {"securitySchemes": {
+            "Token": {"type": "http", "scheme": "bearer"},
+            "Login": {"type": "http", "scheme": "basic"}
+        }},
+        "paths": {
+            "/search": {"get": {
+                "parameters": [
+                    {"name": "sort", "in": "query", "style": "spaceDelimited", "explode": false,
+                        "schema": {"type": "array", "items": string}},
+                    {"name": "q", "in": "query", "required": true, "schema": string},
+                    {"name": "X-Tenant", "in": "header", "schema": {"type": "array"}}
+                ],
+                "responses": empty
+            }},
+            "/facets/{facets}": {"get": {
+                "parameters": [{"name": "facets", "in": "path", "required": true, "schema": string}],
+                "responses": empty
+            }},
+            "/labels/{tags}": {"get": {
+                "parameters": [{"name": "tags", "in": "path", "required": true, "style": "label",
+                    "explode": true, "schema": {"type": "array"}}],
+                "responses": empty
+            }},
+            "/items/{id}": {"get": {
+                "parameters": [{"name": "id", "in": "path", "required": true, "schema": string}],
+                "responses": empty
+            }},
+            "/items/new": {"get": {"responses": empty}},
+            "/secured": {"get": {"security": [{"Token": []}, {"Login": []}], "responses": empty}},
+            "/plain": {"get": {
+                "servers": [{"url": "http://plain.example.test"}],
+                "security": [{"Token": []}],
+                "responses": empty
+            }}
+        }
+    });
+    let data = sdk::source_data(&document, None);
+    let call = |binding: Value, context: Option<Value>, value: Option<&str>| {
+        let request = sdk::request(KIND_31, &data, &binding, context.as_ref());
+        let value = value.map(input);
+        OpenApi::default().pre_request(&request, value.as_ref())
+    };
+    let at = |path: &str, method: &str| json!({"path": path, "method": method});
+    let search = at("/search", "get");
+    let cases: Vec<Named> = vec![
+        (
+            "parameter-value-unsendable",
+            search.clone(),
+            None,
+            Some(r#"{"query":{"q":"x","sort":["secret one"]}}"#),
+            "The query parameter \"sort\" holds a value that cannot be sent: spaceDelimited takes an array or object (OA31-059), and an item or member holding a space, or %20 under allowReserved, reads as its delimiter (OA31-067).",
+            "secret one",
+        ),
+        (
+            "parameter-value-unsendable",
+            search.clone(),
+            None,
+            Some(r#"{"query":{"q":"x"},"header":{"x-tenant":["secret,two"]}}"#),
+            "The header parameter \"x-tenant\" holds a value that cannot be sent: an array item or object member that is itself an array, an object or null has no serialization (OA31-059), an item or member holding , or = reads as a delimiter (OA31-067), and a header carries only a field value (OA31-071); nor can a value past limits.document_bytes, or a number whose numeral is longer than limits.number_conversion_chars.",
+            "secret,two",
+        ),
+        (
+            "parameter-value-unsendable",
+            at("/labels/{tags}", "get"),
+            None,
+            Some(r#"{"path":{"tags":["secret.three"]}}"#),
+            "The path parameter \"tags\" holds a value that cannot be sent: under the exploded label style, an item or member holding . reads as its delimiter (OA31-067).",
+            "secret.three",
+        ),
+        (
+            "parameter-required-absent",
+            search.clone(),
+            None,
+            Some(r#"{"query":{"sort":["secret-four"]}}"#),
+            "The query parameter \"q\" is required, and the request gives it no value; null, [] and {} give none (OA31-055, OA31-061).",
+            "secret-four",
+        ),
+        (
+            "path-segment-empty",
+            at("/facets/{facets}", "get"),
+            None,
+            Some(r#"{"path":{"facets":""}}"#),
+            "The path parameter \"facets\" expands to an empty segment, which names another resource, so it cannot be sent (OA31-068).",
+            "secret",
+        ),
+        (
+            "path-concrete-collision",
+            at("/items/{id}", "get"),
+            None,
+            Some(r#"{"path":{"id":"new"}}"#),
+            "The binding's path \"/items/{id}\" expands, with the input's values, to the path of the Paths key \"/items/new\", which has no templates and which OAS matches first, so it cannot be sent (OA31-092).",
+            "secret",
+        ),
+        (
+            "target-absent",
+            at("/gone", "get"),
+            None,
+            Some("{}"),
+            "The source has no operation at the binding's path \"/gone\" and method get.",
+            "secret",
+        ),
+        (
+            "adaptation-unimplemented",
+            json!({"path": "/search", "method": "get", "output": "$.secret"}),
+            None,
+            Some("{}"),
+            "The binding's output is a JSONata expression, which this implementation does not evaluate, so it cannot act on the binding.",
+            "$.secret",
+        ),
+        (
+            "credential-unsendable",
+            at("/secured", "get"),
+            Some(
+                json!({"security": ["Token"], "credentials": {ORIGIN: {"Token": "secret token!"}}}),
+            ),
+            Some("{}"),
+            "The credential context gives for the security scheme \"Token\" cannot be sent: a bearer token must be a b64token (OA31-101).",
+            "secret token!",
+        ),
+        (
+            "credential-form-invalid",
+            at("/secured", "get"),
+            Some(json!({"credentials": {ORIGIN: {"Login": "secret-login"}}})),
+            Some("{}"),
+            "The credential context gives for the security scheme \"Login\" at the destination is not in its scheme's form, an object of two strings, username and password (OA31-101, OA31-127).",
+            "secret-login",
+        ),
+        (
+            "credentials-origin-invalid",
+            at("/secured", "get"),
+            Some(json!({"credentials": {"HTTPS://Secret.Example.Test:443": {"Token": "t"}}})),
+            Some("{}"),
+            "A key of context credentials is not a canonical origin: the ASCII serialization of an origin, with its scheme and host in lowercase, IDNA A-labels, a bracketed IPv6 address, no port when it is the scheme's default and no path, such as https://api.example.com (OA31-129).",
+            "Secret",
+        ),
+        (
+            "security-unusable",
+            at("/plain", "get"),
+            Some(json!({"credentials": {"http://plain.example.test": {"Token": "secret-token"}}})),
+            Some("{}"),
+            "No security alternative of the operation is usable at the destination: each one a kind rule leaves usable needs a bearer token, which goes only to an https origin or a loopback host, and the destination is neither (OA31-098, OA31-102).",
+            "secret-token",
+        ),
+    ];
+    for (code, binding, context, value, expected, supplied) in cases {
+        let message = refusal_message(call(binding, context, value), code);
+        assert_eq!(message, expected, "{code}");
+        assert!(!message.contains(supplied), "{code}: {message}");
+    }
+}
+
+#[test]
+fn a_call_of_a_target_with_no_usable_security_alternative_says_why_each_is_unusable() {
+    // OA31-098: two credentials in one header, and a header API key at a field OA31-108
+    // forbids. The refusal names each alternative and the field, as a pull does.
+    let document = json!({
+        "openapi": "3.1.2",
+        "info": {"title": "Unusable", "version": "1"},
+        "servers": [{"url": ORIGIN}],
+        "components": {"securitySchemes": {
+            "Token": {"type": "http", "scheme": "bearer"},
+            "Login": {"type": "http", "scheme": "basic"},
+            "CookieKey": {"type": "apiKey", "in": "header", "name": "Cookie"}
+        }},
+        "paths": {"/two": {"get": {
+            "security": [{"Token": [], "Login": []}, {"CookieKey": []}],
+            "responses": {"204": {"description": "empty"}}
+        }}}
+    });
+    let data = sdk::source_data(&document, None);
+    let request = sdk::request(
+        KIND_31,
+        &data,
+        &json!({"path": "/two", "method": "get"}),
+        Some(&json!({"credentials": {ORIGIN: {"Token": "secret-token"}}})),
+    );
+    let message = refusal_message(
+        OpenApi::default().pre_request(&request, Some(&input("{}"))),
+        "security-header-unusable",
+    );
+    assert_eq!(
+        message,
+        r#"Every security alternative is unusable under OA31-098, so no call can elect one. "Login" and "Token": two of its credentials go in the header "authorization"; "CookieKey": the API key "CookieKey" goes in the header "Cookie", which an API key cannot use (OA31-104, OA31-108, OA31-114)."#
+    );
+    assert!(!message.contains("secret-token"));
 }

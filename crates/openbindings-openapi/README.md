@@ -14,7 +14,7 @@ A host names this crate alone. It re-exports what a transport and the options ne
 the one client revision it is built with: `Cancellation`, `Diagnostic`, `Header`,
 `Outcome`, `Limits`, `GraphLimits`, `ResourceInput`, and the client's `transport` and
 `diagnostics` modules. A transport companion, the client's reqwest companion on a native
-host or its Fetch companion in a Worker, must come from that same revision (`0931cd2`
+host or its Fetch companion in a Worker, must come from that same revision (`b49a5b9`
 today), or its types are not these.
 
 **One source, one transport.** An `OpenApi` provider holds one source's analysis and, once
@@ -89,7 +89,7 @@ nothing and enters no transport, and returns `PreRequest::Ready`,
 `PreRequest::Refused(refusal)`, or `PreRequest::Challenge` with the challenge the call would
 complete with. A `Refusal`'s `code()` is a static reason such as
 `parameter-required-absent`, `body-unsendable`, `credentials-origin-invalid`,
-`credential-unsendable` or a source check code such as `source-limit`; for three codes its
+`credential-unsendable` or a source check code such as `source-limit`; for these codes its
 `message()` names what failed, and its `Display` is the code, then `: ` and the message:
 
 - `server-variables-unadmitted` names the server URL as declared and the variable whose
@@ -103,6 +103,23 @@ complete with. A `Refusal`'s `code()` is a static reason such as
   not canonical Base64, or the client limit passed with its bound.
 - `parameter-limit` names how many parameters the request names and the bound,
   `limits.reference_steps`.
+- `parameter-value-unsendable` names the parameter, by `in` and name (a header's in
+  lowercase), and what its style or `content` media type cannot carry there, with the rules
+  (OA31-059, OA31-063, OA31-067, OA31-068, OA31-071, OA31-072, OA31-074) and the limits
+  that apply.
+- `parameter-required-absent` names the required parameter the request gives no value
+  (OA31-055, OA31-061), and `path-segment-empty` the path parameter whose expansion is an
+  empty segment (OA31-068).
+- `path-concrete-collision` names the binding's path and the Paths key without templates
+  its expansion reaches (OA31-092).
+- `target-absent` names the binding's path and method, and `adaptation-unimplemented` the
+  binding members that are JSONata expressions.
+- `credential-unsendable` and `credential-form-invalid` name the security scheme and what
+  its credential must be (OA31-101, OA31-127); `credentials-origin-invalid` says what a
+  canonical origin is (OA31-129), without the key; `security-unusable` says why no
+  alternative is usable at the destination (OA31-098, OA31-102); and
+  `security-header-unusable` names each alternative by its schemes, with the scheme,
+  header or field that makes it unusable (OA31-098), as a pull does.
 
 A message names only what the document or binding declares, bounds and counts, and JSON
 Pointers into the input value: never a value the caller supplied as input, context or
@@ -388,7 +405,7 @@ What the request carries:
   required such parameter makes the target unusable, and a value for an optional one
   refuses. The `n/a` combinations are an exclusion of the kinds (OA31-132), so a pull
   reports such a target `excluded` under `OA31-059` (`parameter-style-unusable`); the
-  bracketed name, which OA31-067 says cannot be sent, is implementation-unsupported
+  bracketed name, which OA31-067 says cannot be sent, is `excluded` under `OA31-067`
   (`parameter-name-unusable`).
 - `allowReserved` applies to query parameters only; elsewhere it changes nothing. Under
   it, a query value's reserved characters and valid percent-encoded triples pass
@@ -461,13 +478,18 @@ gives the client its URL Standard serialization as the request's base URL.
   and the values its `enum` allows, or the variables the server declares. A declared
   variable the URL does not use changes nothing.
 - With several effective servers, the caller chooses one at context `server`. Without a
-  choice the result is a challenge whose `server` is two titled `oneOf` branches: a
-  declared server, asking for `server.url` with an `enum` of the declared URLs this
-  implementation can use, or a base URL of the caller's own. Variables already supplied
+  choice the result is a challenge whose `server` is titled `oneOf` branches: one for
+  each declared server this implementation can use, in document order, titled by its URL
+  as written, with the Server Object's `description` when it gives one, asking for that
+  `server.url`; and a base URL of the caller's own. Each declared server's branch also
+  offers `server.variables` (OA31-088, OA31-089): every variable its URL substitutes, a
+  string with the declared `enum`, in document order, and `default`, optional, so a caller
+  can choose a value rather than have the default sent unasked. Variables already supplied
   are asked for again as a constant, and only declarations that declare each of them,
   with a value their `enum` allows, are offered; when none does, the call refuses. Each
-  branch is closed, as a `server` with another member is refused, so a caller merging an
-  answer into the context it holds replaces `server` whole.
+  branch, and its `variables`, is closed, as a `server` with another member, or a
+  variable the server does not declare, is refused, so a caller merging an answer into
+  the context it holds replaces `server` whole.
 
 The context's `server` is an object with optional members:
 
@@ -537,8 +559,8 @@ whose `$ref` chain holds a field that changes a request (a method, `parameters` 
 one repeated (`ambiguous-path-item-merge`). A Path Item's or an Operation's `parameters`
 holding one parameter twice, by `name` and `in`, a header's name compared ignoring ASCII
 case, is unusable, and so is every target whose effective parameters it gives (OA31-029,
-`parameter-list-unusable`): a pull omits the target, naming the list and the parameter, and
-a call refuses. An Operation parameter replacing a Path Item one is no repetition.
+`parameter-list-unusable`): a pull reports the target `excluded` under `OA31-029`, naming
+the list and the parameter, and a call refuses. An Operation parameter replacing a Path Item one is no repetition.
 
 A server declared in a resource obtained by reference, such as a Path Item another
 document holds, is live input, whether the entry document is embedded or retrieved. It is
@@ -587,10 +609,14 @@ or role names they list, which never change the request. A defect disables only 
 alternative that has it: an API key whose name is not a token, a header API key that
 cannot be sent or that names a field the kinds own
 ([fields the kinds set](#fields-the-kinds-set)), two credentials at one name of a
-location, or a credential sharing a declared parameter's name in its location. When no
+location, a credential sharing a declared parameter's name in its location, a name no
+security scheme of the entry document answers to (OA31-022), or a `mutualTLS` scheme, for
+which this implementation holds no client certificate. An alternative naming an undefined
+scheme is never the anonymous one, even when it names nothing else. When no
 alternative is usable at the destination, the
-call cannot be sent and refuses; a target whose every alternative has a defect is not
-offered by a pull (`security-header-unusable`). A credential of the elected alternative
+call cannot be sent and refuses; a target whose every alternative has a defect a kind
+rule names is not offered by a pull, which reports it `excluded` under `OA31-098`
+(`security-header-unusable`). A credential of the elected alternative
 sharing a name only the input emits, a query API key named like a member of an exploded
 `form` object, cannot be sent (`credential-collision`). Election never depends on the
 input, so when context `security` names that alternative, the call refuses before any
@@ -1007,8 +1033,9 @@ are titled `oneOf` branches, told apart by their sets, so an answer to one never
 another; the server fields are required once, beside the `oneOf`, so a caller answers with
 them and one branch. A single alternative is the schema itself. Credentials are
 `writeOnly` strings whose `description` says whether a bearer token or an API key is
-meant. Messages and titles are fixed text whose only variable parts are canonical origins
-and scheme names; no response text and no secret appears. Every challenge is written
+meant. A declared server's branch is titled by its URL and carries the document's own
+`description` of it. Messages and other titles are fixed text whose only variable parts
+are canonical origins and scheme names; no response text and no secret appears. Every challenge is written
 incrementally within `Options.result_bytes`; one that would not fit refuses with
 `ERR_REFUSED` and is never offered truncated.
 
@@ -1179,8 +1206,13 @@ oversized portable error becomes `ERR_EXECUTION_FAILED`, with zero host entries 
 path, under its existing behavior. No truncated challenge is offered as a usable subset.
 These are implementation policies, not requirements imposed on generic interfaces.
 
-mutualTLS remains unsupported, and an effective alternative using it excludes that
-operation as a whole in this profile. An http scheme other than basic and bearer, which
+This implementation holds no client certificate, so an alternative naming a `mutualTLS`
+scheme is unusable (OA31-098) and disables only that alternative; an operation whose
+every alternative is unusable, one of them only for that reason, is reported
+implementation-unsupported (`openbindings.openapi.security-unimplemented`), since an
+implementation holding a certificate could call it. A name no security scheme of the entry
+document answers to (OA31-022), which the client lists as the alternative's undefined
+schemes, likewise makes only its alternative unusable (OA31-023, OA31-098). An http scheme other than basic and bearer, which
 the kinds exclude (OA31-132), makes its alternative unusable (OA31-098) and disables only
 that alternative; an operation whose every alternative names one is reported `excluded`
 under `OA31-098` (`openbindings.openapi.security-scheme-excluded`). A
@@ -1188,7 +1220,10 @@ defect a kind rule names disables only its alternative: two credentials at one n
 location (header names compared ignoring case), an API key whose name is not a token, a
 header API key an API key cannot use ([fields the kinds set](#fields-the-kinds-set)), or
 a credential sharing a declared parameter's name. An operation whose every alternative
-has such a defect is not offered. Other supported operations survive.
+has such a defect is not offered: OA31-098 leaves it out, so a pull reports it `excluded`
+under `OA31-098` (`openbindings.openapi.security-header-unusable`), its message naming each
+alternative by its schemes, in document order, with the scheme, header or field at fault.
+Other supported operations survive.
 Missing runtime credentials are not schema loss or a reason to exclude an otherwise
 supported operation; a pull reports no runtime prerequisites, which the call's
 challenge describes.
@@ -1270,9 +1305,12 @@ the adapter cannot refuse it without refusing a redirect the kinds follow.
 schema of its binding data, and one disclosure each for its check, its pull and, with a
 transport, its call. All three disclosures say `executes: false`: a check and a pull read
 the embedded document and the configured resources, and a call reaches a service the
-document declares. The call's disclosure also says that a server variable the document
-declares without `enum` takes the caller's value, so the caller can choose the host
-([destinations](#embedding)). The source data schema describes `document` (a JSON object whose
+document declares. The overview names the context members a call reads and what each
+does: `server.url`, `server.variables`, `server.baseUrl` where the host accepts a caller's
+base URL (the way to a service whose sole declared server is wrong or a placeholder),
+`security` and `credentials`. The call's disclosure also says that a server variable the
+document declares without `enum` takes the caller's value at `server.variables`, so the
+caller can choose the host ([destinations](#embedding)). The source data schema describes `document` (a JSON object whose
 `openapi` names the kind's minor version, or a string of JSON or YAML text) and
 `location` (an absolute URI with no fragment), at least one of them, as an `anyOf` of
 `required` clauses. The binding data schema describes `path`, a lowercase `method`,
@@ -1479,27 +1517,46 @@ alternative naming an http scheme other than basic or bearer under `OA31-098`
 (`security-scheme-excluded`), every effective server of another scheme than `http` or
 `https`, when the host accepts no base URL of the caller's own in their place, under
 `OA31-093` (`server-scheme-excluded`), and a required parameter whose style
-combination OAS marks `n/a` under `OA31-059` (`parameter-style-unusable`). A TRACE target requiring content, a credential, a cookie or a header parameter is omitted
-with `trace-unsendable` (OA31-109). An
-implementation-unsupported omission whose reason is a kind rule short of an exclusion, a
-"cannot be sent" pin or an unusable declaration such as `path-key-unusable` (OA31-091),
-`parameter-list-unusable` (OA31-029, naming the parameter by `name` and `in`) or
-`request-body-dialect-unusable` (OA31-079), names that rule in its message; one whose reason may be a kind rule's or this
-implementation's (`server-profile-unimplemented`, `form-body-unimplemented`,
-`operation-description-unavailable`) says so; and
-only a reason of this implementation's alone says that no kind rule declares the target
+combination OAS marks `n/a` under `OA31-059` (`parameter-style-unusable`). Every other
+target a kind rule makes unusable, by a "cannot be sent" pin or an unusable declaration,
+is left out by that rule too, and reported `excluded` under it, since the source-puller
+interface keeps `implementation-unsupported` for what the kind admits and this
+implementation did not represent: `parameter-list-unusable` (`OA31-029`, naming the
+parameter by `name` and `in`), `trace-unsendable` for a TRACE target requiring content,
+a credential, a cookie or a header parameter (`OA31-109`), `path-key-unusable`
+(`OA31-091`), `path-dot-segment-unusable` and `path-template-ambiguous` (`OA31-027`),
+`ambiguous-path-item-merge` (`OA31-028`), `parameter-name-unusable` (`OA31-067`),
+`cookie-parameter-unusable` (`OA31-072`), `response-media-key-unusable` (`OA31-105`),
+`request-media-unusable` (`OA31-035`), `request-body-dialect-unusable` (`OA31-079`),
+`operation-responses-absent` under the 3.0 kind (`OA30-009`), and
+`security-header-unusable` (`OA31-098`), naming each alternative's schemes and the
+scheme, header or field at fault. A reason several rules decide names the rule that
+applies to the target and the parameter that makes it unusable:
+`header-parameter-unusable` under `OA31-104` for a field the kinds own, `OA31-108` for a
+required field a header parameter cannot be sent as, or `OA31-071` for a required name
+that is not a token; and `content-parameter-unusable` under `OA31-063` for a form media
+type or `OA31-074` for a charset other than UTF-8 or US-ASCII. Excluded targets do not
+keep a pull from being complete. An implementation-unsupported omission whose reason may
+be a kind rule's or this implementation's (`server-profile-unimplemented`,
+`form-body-unimplemented`, `operation-description-unavailable`) says so; and only a
+reason of this implementation's alone says that no kind rule declares the target
 invalid or excludes it.
 
 The adapter fetches nothing, so a reference to a resource the host did not supply
 (`Options::resources`, OA31-016) does not resolve here, and a relative one in a source with
-no `location` has no base and cannot be resolved at all (OA31-020). An omission names what
+no `location` has no base and cannot be resolved at all (OA31-020). A schema a reference
+reaches whose `$id` is relative has no base to resolve that `$id` against in such a source
+either (OA31-011), so this implementation does not resolve it, though the reference itself,
+a fragment alone for instance, would resolve; the kinds do not say whether such a schema is
+a defect. An omission names what
 the declarations its target depends on need: its parameters at both levels and their
 schemas, its request body and its media's schemas, its Response Objects and the security
 schemes its requirements name. A `schema-not-projected` disclosure names what the schemas
 it left out need, and a `request-body-not-sendable` one what the request body needs. Each
 resource is named by its absolute URI, resolved against the base of the document or
 schema holding the reference (OA31-019), without its fragment or any userinfo; each
-reference with no base is named as written. The classification and code stay what they
+reference with no base is named as written, and so is each relative `$id` with no base,
+in place of the reference that reaches its schema. The classification and code stay what they
 were: the target is still omitted, or the schema still left out. A report is exhaustive when the
 supplied resources establish every interaction; otherwise its limitation is
 `openbindings.openapi.inventory-incomplete`, with the resources that would establish
@@ -1511,13 +1568,18 @@ side is pull's when its member map is one pull writes: `body` named `body`, and 
 parameter slot its parameter's own name, qualified by location or not, or a constant where
 pull now writes a constant for that parameter, of any value, or where the target no longer
 declares it. Any other constant may be an author's restriction of the request, such as one
-fixing an optional `tenant`, so its member map is the author's and kept. The
+fixing an optional `tenant`, so its member map is the author's and kept. A `media` that
+applies the declared key pull's projection sends the body under (OA31-033), such as
+`text/plain; charset=utf-8` beside a sole `text/plain` key, is the author's spelling of
+pull's own choice: it is kept as written and never makes the binding stale. A `media`
+applying another declared key sends a body pull did not project, so the input side is
+then the author's. The
 output side is pull's when the binding has no `output` or `failure`. A side an author
 shaped is kept as written, and pull proposes for it only what the wire now requires.
 
 | Existing binding | Status |
 | --- | --- |
-| Member map, data and schemas as pull would write them now, `x-` members and the author's response adaptation aside | `current` |
+| Member map, data and schemas as pull would write them now, `x-` members, the author's response adaptation and an author's `media` for pull's key aside | `current` |
 | A side pull writes that differs | `stale`, proposing that side's binding data and schemas whole |
 | An author's member map whose slots name a parameter the target no longer declares, or lack a newly required parameter or body, or whose `media` the declarations now reject or need | `stale`, proposing only that change to the data, `change: breaking`; a `media` goes with the request body |
 | An author's member map that such a change would still leave unusable, as a call admits a binding | `unassessed`, `binding-repair-unavailable` |
@@ -1532,11 +1594,14 @@ shaped is kept as written, and pull proposes for it only what the wire now requi
 
 A proposal's `change` is `non-breaking` when the new input only adds optional members, or
 an output appears where none was declared; `breaking` when it leaves out a member,
-requires a new one, removes the output, or changes an author's data; `dangerous`
-otherwise. A proposal that changes a constant every request carries, adding, removing or
+requires a new one at any depth (a top-level member, or a member of an object schema the
+input reaches through `properties` and `items`, where a reference spelled alike on both
+sides is judged at the schema's own entry), removes the output, or changes an author's
+data, since a caller that satisfied the old input may fail (the source-puller
+interface's `breaking`); `dangerous` otherwise. A proposal that changes a constant every request carries, adding, removing or
 changing one, is `dangerous` at least, whatever the input's change. A proposal never carries the operation's `description`, the binding's
-`preference` or `idempotent`, or the author's `x-` members and response adaptation, which
-it keeps. Each `schemas` entry the document already holds under a key a report entry
+`preference` or `idempotent`, or the author's `x-` members, response adaptation and
+`media` for pull's key, which it keeps. Each `schemas` entry the document already holds under a key a report entry
 relies on is listed too: `current`, or `stale` with the schema pull would write
 (`dangerous`). Comparisons follow the comparison profile's identical mode with the source
 puller's reference rule: a reference to a relocated key, spelled the same at the same
@@ -1554,7 +1619,7 @@ The supported profile uses GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS and anon
 HTTP(S) servers with variables and relative URLs or a caller's base URL, path, query,
 header and cookie parameters, finite request bodies in JSON, text, Base64,
 form-urlencoded and multipart form media, finite responses in any media, and supplied
-references. mutualTLS, security acquisition, streaming delivery, webhook services, ambiguous Path Item merges, and literal
+references. Client certificates for mutualTLS, security acquisition, streaming delivery, webhook services, ambiguous Path Item merges, and literal
 non-ASCII path templates are not implemented. An operation's callbacks do not affect its
 request. A Paths key with a `.` or `..` segment, plain or percent-encoded,
 such as `/a/../b`, or a `\`, makes its targets unusable (`path-dot-segment-unusable`), and

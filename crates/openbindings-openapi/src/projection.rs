@@ -567,7 +567,11 @@ impl<'a> Projector<'a> {
                         return Err(error);
                     }
                     if let Some(needs) = needs.as_deref_mut() {
-                        needs.note(&diagnostic, edge.authored().as_str());
+                        needs.note(
+                            &diagnostic,
+                            edge.authored().as_str(),
+                            self.resources.iter().cloned(),
+                        );
                     }
                     None
                 }

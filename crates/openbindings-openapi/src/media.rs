@@ -520,6 +520,16 @@ impl RequestMedia {
         Media::parse(media)
             .is_some_and(|m| m.concrete() && !matches!(self.applicable(&m), Ok(None)))
     }
+    /// Whether a binding's `media` applies the declared key a body is sent under with
+    /// `chosen`, the `media` a pull writes, or `None` for the kinds' own choice: the same
+    /// key, under another spelling such as `text/plain; charset=utf-8` for `text/plain`.
+    pub fn applies_chosen(&self, media: &str, chosen: Option<&str>) -> bool {
+        self.matches(media)
+            && matches!(
+                (self.elect_key(Some(media)), self.elect_key(chosen)),
+                (Some((_, applied)), Some((_, key))) if applied == key
+            )
+    }
     /// The `Content-Type` a body is sent with, from the binding's `media` when it names
     /// one, with the applicable key's position; or `None` when no body can be sent: the
     /// declarations decide nothing, the request body is unusable, or two keys tie.

@@ -7,7 +7,11 @@
 //! of an origin as the URL Standard's parser and serializer give it: lowercase scheme and
 //! host, IDNA A-labels, a bracketed IPv6 address, and no port when it is the scheme's
 //! default. A key in any other form refuses, so a misspelled origin never counts as absent.
-use crate::stop::{Stop, refused as refuse};
+use crate::stop::{Stop, refused as refuse, refused_because};
+
+/// Why a key of context `credentials` is refused. It never repeats the key, which the caller
+/// supplied.
+const ORIGIN_INVALID: &str = "A key of context credentials is not a canonical origin: the ASCII serialization of an origin, with its scheme and host in lowercase, IDNA A-labels, a bracketed IPv6 address, no port when it is the scheme's default and no path, such as https://api.example.com (OA31-129).";
 use openbindings::{JsonKind, JsonRef, JsonValue};
 use std::{collections::BTreeSet, net::Ipv6Addr};
 
@@ -68,7 +72,10 @@ impl<'c> Supplied<'c> {
             for entry in credentials.members().ok_or_else(refused)? {
                 let origin = entry.name.as_str().ok_or_else(refused)?;
                 if !is_canonical_origin(origin) {
-                    return Err(refuse("credentials-origin-invalid"));
+                    return Err(refused_because(
+                        "credentials-origin-invalid",
+                        ORIGIN_INVALID.to_owned(),
+                    ));
                 }
                 if entry.value.kind() != JsonKind::Object || !decodes(entry.value) {
                     return Err(refused());

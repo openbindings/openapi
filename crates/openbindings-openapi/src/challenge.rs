@@ -7,8 +7,10 @@
 //! `security` set, so no answer satisfies two; a single alternative is the schema itself.
 //! The server fields this attempt applied, only the recognized non-secret ones that decided
 //! the destination, are required once as a `const`, beside the branches. Credentials are
-//! `writeOnly` strings. Messages and titles are fixed text whose only variable parts are
-//! canonical origins and scheme names; nothing from a response appears.
+//! `writeOnly` strings. A server challenge offers each declared server as a branch titled
+//! by its URL, in document order, with the server's own `description`. Messages and other
+//! titles are fixed text whose only variable parts are canonical origins and scheme names;
+//! nothing from a response appears.
 //!
 //! Every challenge is written incrementally through a writer bounded by
 //! `Options.result_bytes`, and none is ever returned truncated.
@@ -139,18 +141,38 @@ impl<'u> Challenge<'u> {
 /// servers.
 const BASE_URL: &str = "{\"title\":\"A base URL of the caller's own\",\"type\":\"object\",\"properties\":{\"baseUrl\":{\"type\":\"string\",\"format\":\"uri\",\"description\":\"An absolute http or https URL with no userinfo, query or fragment; it replaces the operation's servers.\"}},\"required\":[\"baseUrl\"],\"additionalProperties\":false}";
 
-/// A challenge asking for `server.url`, one of `urls`, with the variables already chosen,
-/// `kept` (each name and value as JSON text), required again unchanged and the variables
-/// `named`, each a string, required beside them; or, when `base_url` allows it, for a base
-/// URL of the caller's own instead. With nothing named, the kept variables are the whole
-/// `variables` value. The two are titled `oneOf` branches, and a `server` holding both
-/// satisfies neither alone, so an answer keeps every choice already made (OA31-131). Each
-/// branch is closed, as the kinds refuse a `server` with another member, so a caller that
-/// merges an answer into what it holds replaces `server` whole.
-/// Without a base URL the declared server is the whole `server` schema.
+/// One declared server a server challenge offers: its URL as written, which a caller
+/// names to choose it, its `description`, when the document gives one, and the variables
+/// a caller may give it.
+pub(crate) struct Declared<'a> {
+    pub url: &'a str,
+    pub description: Option<&'a str>,
+    pub variables: Vec<Variable<'a>>,
+}
+/// A server variable a caller may give: its name, the values its `enum` allows, in document
+/// order, `None` when none limits them, and its `default`, when it has one.
+pub(crate) struct Variable<'a> {
+    pub name: &'a str,
+    pub allowed: Option<Vec<&'a str>>,
+    pub default: Option<&'a str>,
+}
+
+/// A challenge asking for `server.url`: one branch per server `declared`, in the order
+/// given, titled by its URL and carrying its `description`; and, when `base_url` allows
+/// it, a branch for a base URL of the caller's own instead. Each declared server's branch
+/// has `variables`: those already chosen, `kept` (each name and its value as JSON text),
+/// required again unchanged as a `const`; the variables `named`, required beside them; and
+/// the other variables the server's URL substitutes, optional. Each variable a caller may
+/// give is a string, with the values its `enum` allows and its `default`. The branches are
+/// titled `oneOf` branches: each fixes its URL, and the base URL branch requires `baseUrl`
+/// alone, so a `server` satisfies one at most, and an answer keeps every choice already
+/// made (OA31-131). Each branch, and its `variables`, is closed, as the kinds refuse a
+/// `server` with another member, or a variable the server does not declare, so a caller
+/// that merges an answer into what it holds replaces `server` whole. A sole branch is the
+/// whole `server` schema.
 pub(crate) fn server(
     message: &str,
-    urls: &[&str],
+    declared: &[Declared<'_>],
     kept: &[(&str, &str)],
     named: &[&str],
     base_url: bool,
@@ -161,61 +183,23 @@ pub(crate) fn server(
         w.raw("{\"message\":")?;
         w.string(message)?;
         w.raw(",\"schema\":{\"type\":\"object\",\"properties\":{\"server\":")?;
-        if base_url {
+        let branches = declared.len() + usize::from(base_url);
+        if branches > 1 {
             w.raw("{\"oneOf\":[")?;
         }
-        w.raw("{\"title\":\"A declared server\",\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"enum\":")?;
-        w.list(urls.iter().copied())?;
-        w.raw("}")?;
-        if named.is_empty() && !kept.is_empty() {
-            w.raw(",\"variables\":{\"const\":{")?;
-            for (i, (name, value)) in kept.iter().enumerate() {
-                if i > 0 {
-                    w.raw(",")?;
-                }
-                w.raw(name)?;
-                w.raw(":")?;
-                w.raw(value)?;
+        for (i, server) in declared.iter().enumerate() {
+            if i > 0 {
+                w.raw(",")?;
             }
-            w.raw("}}},\"required\":[\"url\",\"variables\"],\"additionalProperties\":false}")?;
-        } else if !named.is_empty() {
-            w.raw(",\"variables\":{\"type\":\"object\",\"properties\":{")?;
-            for (i, (name, value)) in kept.iter().enumerate() {
-                if i > 0 {
-                    w.raw(",")?;
-                }
-                w.raw(name)?;
-                w.raw(":{\"const\":")?;
-                w.raw(value)?;
-                w.raw("}")?;
-            }
-            for (i, name) in named.iter().enumerate() {
-                if i > 0 || !kept.is_empty() {
-                    w.raw(",")?;
-                }
-                w.string(name)?;
-                w.raw(":{\"type\":\"string\"}")?;
-            }
-            w.raw("},\"required\":[")?;
-            for (i, (name, _)) in kept.iter().enumerate() {
-                if i > 0 {
-                    w.raw(",")?;
-                }
-                w.raw(name)?;
-            }
-            for (i, name) in named.iter().enumerate() {
-                if i > 0 || !kept.is_empty() {
-                    w.raw(",")?;
-                }
-                w.string(name)?;
-            }
-            w.raw("]}},\"required\":[\"url\",\"variables\"],\"additionalProperties\":false}")?;
-        } else {
-            w.raw("},\"required\":[\"url\"],\"additionalProperties\":false}")?;
+            w.declared(server, kept, named)?;
         }
         if base_url {
-            w.raw(",")?;
+            if !declared.is_empty() {
+                w.raw(",")?;
+            }
             w.raw(BASE_URL)?;
+        }
+        if branches > 1 {
             w.raw("]}")?;
         }
         w.raw("},\"required\":[\"server\"]}}")?;
@@ -291,6 +275,84 @@ impl Bounded {
     }
     fn text(self) -> Result<String, InvocationError> {
         String::from_utf8(self.bytes).map_err(|_| InvocationError::refused())
+    }
+    /// One declared server's branch of a server challenge ([`server`]).
+    fn declared(
+        &mut self,
+        server: &Declared<'_>,
+        kept: &[(&str, &str)],
+        named: &[&str],
+    ) -> Result<(), InvocationError> {
+        self.raw("{\"title\":")?;
+        self.string(server.url)?;
+        if let Some(description) = server.description {
+            self.raw(",\"description\":")?;
+            self.string(description)?;
+        }
+        self.raw(",\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"enum\":")?;
+        self.list([server.url])?;
+        self.raw("}")?;
+        let declared = |name: &str| server.variables.iter().find(|v| v.name == name);
+        let optional: Vec<&Variable<'_>> = (server.variables.iter())
+            .filter(|v| !kept.iter().any(|(name, _)| *name == v.name) && !named.contains(&v.name))
+            .collect();
+        let required = !kept.is_empty() || !named.is_empty();
+        if required || !optional.is_empty() {
+            self.raw(",\"variables\":{\"type\":\"object\",\"properties\":{")?;
+            for (i, (name, value)) in kept.iter().enumerate() {
+                if i > 0 {
+                    self.raw(",")?;
+                }
+                self.string(name)?;
+                self.raw(":{\"const\":")?;
+                self.raw(value)?;
+                self.raw("}")?;
+            }
+            let asked = named
+                .iter()
+                .map(|name| (*name, declared(name)))
+                .chain(optional.iter().map(|v| (v.name, Some(*v))));
+            for (i, (name, variable)) in asked.enumerate() {
+                if i > 0 || !kept.is_empty() {
+                    self.raw(",")?;
+                }
+                self.variable(name, variable)?;
+            }
+            self.raw("}")?;
+            if required {
+                self.raw(",\"required\":")?;
+                self.list(
+                    kept.iter()
+                        .map(|(name, _)| *name)
+                        .chain(named.iter().copied()),
+                )?;
+            }
+            self.raw(",\"additionalProperties\":false}")?;
+        }
+        if required {
+            self.raw("},\"required\":[\"url\",\"variables\"],\"additionalProperties\":false}")
+        } else {
+            self.raw("},\"required\":[\"url\"],\"additionalProperties\":false}")
+        }
+    }
+    /// One server variable a caller may give: a string, with the values its `enum` allows
+    /// and its `default`, when the server declares them.
+    fn variable(
+        &mut self,
+        name: &str,
+        declared: Option<&Variable<'_>>,
+    ) -> Result<(), InvocationError> {
+        self.string(name)?;
+        self.raw(":{\"type\":\"string\"")?;
+        if let Some(allowed) = declared.and_then(|v| v.allowed.as_ref()) {
+            self.raw(",\"enum\":")?;
+            self.list(allowed.iter().copied())?;
+        }
+        if let Some(default) = declared.and_then(|v| v.default) {
+            self.raw(",\"default\":")?;
+            self.string(default)?;
+        }
+        self.raw("}")
     }
     /// The schema of an exact set of scheme names; empty is the anonymous alternative.
     fn schemes(&mut self, names: &[&str]) -> Result<(), InvocationError> {
@@ -402,48 +464,151 @@ mod tests {
             InvocationError::from(server(message, urls, kept, named, true, limit))
         };
         let base_url = |message, limit| InvocationError::from(base_url(message, limit));
-        let urls = ["https://one.test", "https://two.test"];
+        // Two declared servers, in the order given, the second described.
+        let declared = [
+            Declared {
+                url: "https://two.test",
+                description: None,
+                variables: vec![],
+            },
+            Declared {
+                url: "https://{region}.one.test/{stage}",
+                description: Some("Production"),
+                variables: vec![
+                    Variable {
+                        name: "region",
+                        allowed: Some(vec!["eu", "us"]),
+                        default: Some("us"),
+                    },
+                    Variable {
+                        name: "stage",
+                        allowed: None,
+                        default: Some("v1"),
+                    },
+                ],
+            },
+        ];
         assert_eq!(
-            server("Choose.", &urls, &[], &[], 4096).code(),
+            server("Choose.", &declared, &[], &[], 4096).code(),
             "CONTEXT_REQUIRED"
         );
-        assert_eq!(server("Choose.", &urls, &[], &[], 64).code(), "ERR_REFUSED");
+        assert_eq!(
+            server("Choose.", &declared, &[], &[], 64).code(),
+            "ERR_REFUSED"
+        );
         let with = schema(server(
             "Choose.",
-            &urls,
-            &[(r#""region""#, r#""eu""#)],
+            &declared,
+            &[("region", r#""eu""#)],
             &[],
             4096,
         ));
+        // Each declared server is a branch titled by its URL, with its description. A
+        // variable already chosen is required again unchanged, and every other variable
+        // the server's URL substitutes may be given, with its enum and default.
+        let kept_region = json!({
+            "type": "object",
+            "properties": {"region": {"const": "eu"}},
+            "required": ["region"],
+            "additionalProperties": false
+        });
         assert_eq!(
             with["properties"]["server"]["oneOf"][0],
             json!({
-                "title": "A declared server",
+                "title": "https://two.test",
                 "type": "object",
                 "properties": {
-                    "url": {"type": "string", "enum": urls},
-                    "variables": {"const": {"region": "eu"}}
+                    "url": {"type": "string", "enum": ["https://two.test"]},
+                    "variables": kept_region
                 },
                 "required": ["url", "variables"],
                 "additionalProperties": false
             })
         );
-        // Each branch is closed, so a `server` merged from both satisfies neither.
         assert_eq!(
-            with["properties"]["server"]["oneOf"][1]["additionalProperties"],
+            with["properties"]["server"]["oneOf"][1],
+            json!({
+                "title": "https://{region}.one.test/{stage}",
+                "description": "Production",
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "enum": ["https://{region}.one.test/{stage}"]},
+                    "variables": {
+                        "type": "object",
+                        "properties": {
+                            "region": {"const": "eu"},
+                            "stage": {"type": "string", "default": "v1"}
+                        },
+                        "required": ["region"],
+                        "additionalProperties": false
+                    }
+                },
+                "required": ["url", "variables"],
+                "additionalProperties": false
+            })
+        );
+        // With nothing chosen, the variables are optional; a variable asked for is
+        // required, with its enum and default.
+        let open = schema(server("Choose.", &declared, &[], &[], 4096));
+        assert_eq!(
+            open["properties"]["server"]["oneOf"][1]["properties"]["variables"],
+            json!({
+                "type": "object",
+                "properties": {
+                    "region": {"type": "string", "enum": ["eu", "us"], "default": "us"},
+                    "stage": {"type": "string", "default": "v1"}
+                },
+                "additionalProperties": false
+            })
+        );
+        assert_eq!(
+            open["properties"]["server"]["oneOf"][1]["required"],
+            json!(["url"])
+        );
+        assert!(
+            open["properties"]["server"]["oneOf"][0]["properties"]
+                .get("variables")
+                .is_none()
+        );
+        let asked = schema(server("Choose.", &declared[1..], &[], &["region"], 4096));
+        assert_eq!(
+            asked["properties"]["server"]["oneOf"][0]["properties"]["variables"],
+            json!({
+                "type": "object",
+                "properties": {
+                    "region": {"type": "string", "enum": ["eu", "us"], "default": "us"},
+                    "stage": {"type": "string", "default": "v1"}
+                },
+                "required": ["region"],
+                "additionalProperties": false
+            })
+        );
+        // Each branch is closed, so a `server` merged from two satisfies none.
+        assert_eq!(
+            with["properties"]["server"]["oneOf"][2]["additionalProperties"],
             json!(false)
         );
-        // A base URL of the caller's own is the other branch, and the only one when the
+        // A base URL of the caller's own is the last branch, and the only one when the
         // server needs it.
         let base = serde_json_compat::from_str::<Value>(BASE_URL).unwrap();
-        assert_eq!(with["properties"]["server"]["oneOf"][1], base);
+        assert_eq!(with["properties"]["server"]["oneOf"][2], base);
         assert_eq!(
             with["properties"]["server"]["oneOf"]
                 .as_array()
                 .unwrap()
                 .len(),
-            2
+            3
         );
+        // Without a base URL, a sole declared server is the whole `server` schema.
+        let sole = schema(InvocationError::from(super::server(
+            "Choose.",
+            &declared[..1],
+            &[],
+            &[],
+            false,
+            4096,
+        )));
+        assert_eq!(sole["properties"]["server"]["title"], "https://two.test");
         let only = schema(base_url("Supply a base URL.", 4096));
         assert_eq!(only["properties"]["server"], base);
         assert_eq!(only["required"], json!(["server"]));

@@ -751,3 +751,189 @@ async fn a_schema_the_document_holds_under_another_name_is_not_judged_by_the_off
     );
     assert!(result["additions"].as_object().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn an_author_s_media_for_the_key_pull_projects_is_kept() {
+    // OA31-033: a `media` matching a declared key is valid binding data. One applying the
+    // key pull's projection sends the body under is the author's spelling of pull's own
+    // choice; one applying another key sends a body pull did not project.
+    let mut api = json!({
+        "openapi": "3.1.0",
+        "info": {"title": "Notes", "version": "1"},
+        "servers": [{"url": "https://notes.example"}],
+        "paths": {
+            "/notes/{id}/text": {"put": {
+                "operationId": "putNoteText",
+                "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                "requestBody": {"required": true, "content": {"text/plain": {"schema": {"type": "string"}}}},
+                "responses": {"204": {"description": "ok"}}
+            }},
+            "/notes": {"post": {
+                "operationId": "createNote",
+                "requestBody": {"required": true, "content": {
+                    "application/json": {"schema": {"type": "object"}},
+                    "text/plain": {"schema": {"type": "string"}}
+                }},
+                "responses": {"204": {"description": "ok"}}
+            }}
+        }
+    });
+    let document = sdk::pull_new(&OpenApi::default(), KIND_31, &data(&api.to_string()))
+        .await
+        .ok()
+        .unwrap()
+        .document;
+    let media = |binding: &str, media: &str| {
+        Edit::set(
+            &["bindings", binding, "data", "media"],
+            value(&json!(media)),
+        )
+    };
+    let entry = |result: &Value, key: &str| {
+        result["report"]["existing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["binding"] == key)
+            .unwrap()
+            .clone()
+    };
+    let authored = edit(
+        &document,
+        &[
+            media("putNoteText.api", "text/plain; charset=utf-8"),
+            media("createNote.api", "application/json; charset=utf-8"),
+        ],
+    );
+    let (result, _) = report(authored.clone()).await;
+    assert_eq!(
+        existing(&result),
+        [
+            ("createNote.api".to_owned(), "current".to_owned(), None),
+            ("putNoteText.api".to_owned(), "current".to_owned(), None),
+        ]
+    );
+    // A change pull proposes keeps the author's `media` where pull writes it.
+    api["paths"]["/notes/{id}/text"]["put"]["parameters"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "draft", "in": "query", "schema": {"type": "boolean"}}));
+    let moved = edit(
+        &authored,
+        &[Edit::set(
+            &["sources", sdk::SOURCE, "data"],
+            value(&json!({"document": api.to_string()})),
+        )],
+    );
+    let (result, _) = report(moved).await;
+    let put = entry(&result, "putNoteText.api");
+    assert_eq!(put["status"], "stale");
+    assert_eq!(put["change"], "non-breaking");
+    assert_eq!(
+        put["proposal"]["data"],
+        json!({"path": "/notes/{id}/text", "method": "put", "media": "text/plain; charset=utf-8",
+            "input": {"path": {"id": "id"}, "query": {"draft": "draft"}, "body": "body"}})
+    );
+    // A `media` applying another declared key leaves the input side to the author.
+    let other = edit(&document, &[media("createNote.api", "text/plain")]);
+    let (result, _) = report(other).await;
+    let create = entry(&result, "createNote.api");
+    assert_eq!(create["status"], "unassessed");
+    assert_eq!(
+        create["reasonCode"],
+        "openbindings.openapi.input-map-not-assessed"
+    );
+    assert_eq!(
+        create["message"],
+        "The binding's media applies a declared key other than the one this implementation projects the body under, so it does not judge the operation's input."
+    );
+    // A `media` no declared key matches makes the binding unusable, so pull's data
+    // replaces it.
+    let unmatched = edit(&document, &[media("putNoteText.api", "application/json")]);
+    let (result, _) = report(unmatched).await;
+    let put = entry(&result, "putNoteText.api");
+    assert_eq!(put["status"], "stale");
+    assert!(put["proposal"]["data"].get("media").is_none());
+}
+
+#[tokio::test]
+async fn a_member_newly_required_at_any_depth_is_breaking() {
+    // The source-puller interface's `breaking`: a caller that satisfied the old input may
+    // fail. A member the body newly requires, however deep, is such a change; another
+    // change inside the body, such as a member's type, cannot be classified, so it is
+    // dangerous.
+    let tasks = |task: Value| {
+        json!({
+            "openapi": "3.1.0",
+            "info": {"title": "Tasks", "version": "1"},
+            "servers": [{"url": "https://tasks.example"}],
+            "paths": {"/tasks": {"post": {
+                "operationId": "createTask",
+                "requestBody": {"required": true, "content": {"application/json": {"schema": task}}},
+                "responses": {"204": {"description": "ok"}}
+            }}}
+        })
+    };
+    let task = |required: Value, note: Value, due: &str| {
+        json!({
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "due": {"type": due},
+                "notes": {"type": "array", "items": {
+                    "type": "object",
+                    "properties": {"text": {"type": "string"}, "author": {"type": "string"}},
+                    "required": note
+                }}
+            },
+            "required": required
+        })
+    };
+    let before = task(json!(["title"]), json!(["text"]), "string");
+    let document = sdk::pull_new(
+        &OpenApi::default(),
+        KIND_31,
+        &data(&tasks(before).to_string()),
+    )
+    .await
+    .ok()
+    .unwrap()
+    .document;
+    for (after, change) in [
+        // `due` newly required in the body.
+        (
+            task(json!(["title", "due"]), json!(["text"]), "string"),
+            "breaking",
+        ),
+        // `author` newly required in each note.
+        (
+            task(json!(["title"]), json!(["text", "author"]), "string"),
+            "breaking",
+        ),
+        // A member's type changes, and nothing newly required.
+        (
+            task(json!(["title"]), json!(["text"]), "integer"),
+            "dangerous",
+        ),
+        // A requirement dropped: an old caller still satisfies the new input.
+        (task(json!([]), json!(["text"]), "string"), "dangerous"),
+    ] {
+        let moved = edit(
+            &document,
+            &[Edit::set(
+                &["sources", sdk::SOURCE, "data"],
+                value(&json!({"document": tasks(after.clone()).to_string()})),
+            )],
+        );
+        let (result, _) = report(moved).await;
+        let entry = result["report"]["existing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["binding"] == "createTask.api")
+            .unwrap()
+            .clone();
+        assert_eq!(entry["status"], "stale", "{after}");
+        assert_eq!(entry["change"], change, "{after}");
+    }
+}

@@ -40,15 +40,22 @@ pub(crate) const MEDIA_UNUSABLE: &str = "request-media-unusable";
 /// which makes the body unusable (OA31-079).
 pub(crate) const BODY_DIALECT: &str = "request-body-dialect-unusable";
 const MEDIA_EXCLUDED_MESSAGE: &str = "The request body is required and declares only multipart media other than multipart/form-data, which the kind excludes.";
-/// The exclusions of the kinds' table (OA31-132) a target can meet, by reason: the rule that
-/// applies each, which the 3.0 kind incorporates, and what the report says.
-const EXCLUSIONS: [(&str, &str, &str); 4] = [
+/// The reasons a kind rule leaves a target out, by reason, reported `excluded` with the rule
+/// (the source-puller interface keeps `implementation-unsupported` for what the kind admits
+/// and this implementation did not represent): the exclusions of the kinds' table
+/// (OA31-132) a target can meet, each under the rule that applies it, and every other
+/// reason a kind rule decides, a "cannot be sent" pin or an unusable declaration. The 3.0
+/// kind incorporates each rule but OA30-009, its own. A reason several rules decide names
+/// the one that applies to the target ([`analysis::unusable_parameter`]); the rule here is
+/// the first of them. With what the report says.
+const EXCLUSIONS: [(&str, &str, &str); 19] = [
     (MEDIA_EXCLUDED, "OA31-073", MEDIA_EXCLUDED_MESSAGE),
     (
         "security-scheme-excluded",
         "OA31-098",
         "Every security alternative names an http scheme other than basic or bearer, which the kind excludes.",
     ),
+    ("security-header-unusable", "OA31-098", SECURITY_UNUSABLE),
     (
         "server-scheme-excluded",
         "OA31-093",
@@ -59,8 +66,82 @@ const EXCLUSIONS: [(&str, &str, &str); 4] = [
         "OA31-059",
         "A required parameter's style and explode form a combination OAS marks n/a, which the kind excludes.",
     ),
+    (
+        crate::analysis::PARAMETER_REPEATED,
+        "OA31-029",
+        "A parameters list holds one parameter twice, by name and in, which makes the list unusable and the target with it (OA31-029).",
+    ),
+    (
+        crate::analysis::TRACE_UNSENDABLE,
+        "OA31-109",
+        "The TRACE request requires content, a credential, a cookie or a header parameter, so it cannot be sent (OA31-109).",
+    ),
+    (
+        "path-key-unusable",
+        "OA31-091",
+        "The Paths key holds text the URL parser would change or reject, so no target URL built from it can be sent (OA31-091, OA31-093).",
+    ),
+    (
+        "path-dot-segment-unusable",
+        "OA31-027",
+        "The Paths key holds a dot segment or a backslash, which the URL parser would change, so its targets are unusable (OA31-027).",
+    ),
+    (
+        "path-template-ambiguous",
+        "OA31-027",
+        "Another Paths key equals this one once template names are disregarded, so both are unusable (OA31-027).",
+    ),
+    (
+        "ambiguous-path-item-merge",
+        "OA31-028",
+        "A field that changes a request is present in two Path Items of its reference chain, so the Path Item is unusable (OA31-028).",
+    ),
+    (
+        "parameter-name-unusable",
+        "OA31-067",
+        "A required deepObject parameter's name holds a bracket, its delimiter's written form, so it cannot be sent (OA31-067).",
+    ),
+    (
+        "header-parameter-unusable",
+        "OA31-104",
+        "A header parameter names a field the kind owns, or a required one names a field a header parameter cannot be sent as, or is not a token, so the target is unusable (OA31-071, OA31-104, OA31-108).",
+    ),
+    (
+        "cookie-parameter-unusable",
+        "OA31-072",
+        "A required cookie parameter's name is not a token, so it cannot be sent (OA31-072).",
+    ),
+    (
+        "content-parameter-unusable",
+        "OA31-063",
+        "A required content parameter's media type is a form, or text in a charset other than UTF-8 or US-ASCII, which cannot be sent (OA31-063, OA31-074).",
+    ),
+    (
+        "response-media-key-unusable",
+        "OA31-105",
+        "A response media key is not a media range, or carries q, so the target is unusable (OA31-105).",
+    ),
+    (
+        "operation-responses-absent",
+        "OA30-009",
+        "The operation lacks its required responses field, so its target is unusable (OA30-009).",
+    ),
+    (
+        MEDIA_UNUSABLE,
+        "OA31-035",
+        "A key of the required request body is not a media type, carries boundary, holds CR or LF, or equals another, which makes the body unusable (OA31-035).",
+    ),
+    (
+        BODY_DIALECT,
+        "OA31-079",
+        "A member of the required request body's form has a property schema of a dialect other than OAS's own or JSON Schema 2020-12, which makes the body unusable (OA31-079).",
+    ),
 ];
-/// The rule and message of the kinds' exclusion `reason` names, if it names one.
+/// What a report and a refusal say of a target whose every security alternative a kind
+/// rule makes unusable, before naming each.
+pub(crate) const SECURITY_UNUSABLE: &str =
+    "Every security alternative is unusable under OA31-098, so no call can elect one.";
+/// The rule and message of a reason a kind rule decides ([`EXCLUSIONS`]), if it is one.
 fn exclusion(reason: &str) -> Option<(&'static str, &'static str)> {
     EXCLUSIONS
         .iter()
@@ -565,14 +646,34 @@ impl<'a> Pull<'a> {
         };
         let operation = binding.operation();
         let mut proposal = Proposal::default();
+        // A `media` applying the declared key pull's projection sends the body under is an
+        // author's spelling of pull's own choice, valid under OA31-033, and kept as written.
+        // One applying another key sends a body pull did not project, so the input side is
+        // then the author's.
+        let chosen = projection.data.get("media").and_then(|m| m.as_str());
+        let (authored_media, other_key) = match (data.media, &profile.body) {
+            (Some(media), Some(body)) if body.applies_chosen(media, chosen) => (true, false),
+            (Some(media), Some(body)) => (false, body.matches(media)),
+            _ => (false, false),
+        };
         // The input side is pull's when its member map is one pull writes.
-        let generated = data
+        let written = data
             .input
             .filter(|map| generated_map(*map, projection, profile));
+        let generated = written.filter(|_| !other_key);
         if let Some(map) = generated {
-            let current = meaningful(raw.view())?.semantic_eq(&projection.data) == Some(true);
+            let current = if authored_media {
+                meaningful(raw.view(), true)?
+                    .semantic_eq(&meaningful(projection.data.view(), true)?)
+            } else {
+                meaningful(raw.view(), false)?.semantic_eq(&projection.data)
+            } == Some(true);
             if !current {
-                proposal.data = Some(with_authored(raw.view(), projection.data.view())?);
+                proposal.data = Some(with_authored(
+                    raw.view(),
+                    projection.data.view(),
+                    authored_media,
+                )?);
                 // A changed constant changes every request, whatever the input's change.
                 if constants_changed(map, projection.data.get("input")) {
                     proposal.change(Change::Dangerous);
@@ -618,6 +719,10 @@ impl<'a> Pull<'a> {
                 None if data.input.is_none() => proposal.unassessed(
                     "input-not-mapped",
                     "The binding passes its input value as the native request; this implementation writes a member map, so it does not judge the operation's input.",
+                ),
+                None if written.is_some() => proposal.unassessed(
+                    "input-map-not-assessed",
+                    "The binding's media applies a declared key other than the one this implementation projects the body under, so it does not judge the operation's input.",
                 ),
                 None => proposal.unassessed(
                     "input-map-not-assessed",
@@ -703,9 +808,11 @@ impl<'a> Pull<'a> {
         ]))
     }
 
-    /// The change a new input schema makes for callers of the old one: adding optional
-    /// members only is non-breaking; leaving out a member, or requiring a new one, is
-    /// breaking; anything else is dangerous. Once per operation and target.
+    /// The change a new input schema makes for callers of the old one, as the source-puller
+    /// interface defines `change`: adding optional members only is non-breaking; leaving
+    /// out a member, or requiring a new one at any depth, is breaking, since a caller that
+    /// satisfied the old input may fail; anything else is dangerous. Once per operation
+    /// and target.
     fn classify(&self, operation: &openbindings::Operation, index: usize) -> Change {
         let pair = (operation.key().to_owned(), index);
         if let Some(change) = self.classified.borrow().get(&pair) {
@@ -760,10 +867,84 @@ impl<'a> Pull<'a> {
             self.compare(offered.as_ref(), existing.as_ref()).0 == Verdict::Same
         });
         if same {
-            Change::NonBreaking
+            return Change::NonBreaking;
+        }
+        let deeper = old_members.iter().any(|member| {
+            matches!(
+                (property(old.view(), member), property(new, member)),
+                (Some(old), Some(new)) if self.newly_required(old, new)
+            )
+        });
+        if deeper {
+            Change::Breaking
         } else {
             Change::Dangerous
         }
+    }
+    /// Whether the new schema requires a member the old one did not, somewhere a value
+    /// both describe reaches: in an object schema's `required`, through `properties` and an
+    /// array's `items`. A reference spelled alike on both sides is a leaf, judged at the
+    /// schema's own entry, as the comparison judges it; one spelled differently is followed
+    /// into its side's `schemas`, each pair of spellings once, so a cycle ends. A
+    /// reference's sibling keywords, and every other keyword, prove nothing either way.
+    fn newly_required<'v>(&'v self, old: JsonRef<'v>, new: JsonRef<'v>) -> bool {
+        let original = self.interface.document().value();
+        let names = |schema: JsonRef<'_>| -> BTreeSet<String> {
+            schema
+                .get("required")
+                .and_then(|r| r.elements())
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.as_str().map(str::to_owned))
+                .collect()
+        };
+        let mut followed = BTreeSet::new();
+        let mut pending = vec![(old, new)];
+        while let Some((old, new)) = pending.pop() {
+            if check(self.control).is_err() {
+                return false;
+            }
+            match (reference(old), reference(new)) {
+                (Some(a), Some(b)) if a == b => {}
+                (None, None) => {
+                    if !names(new).is_subset(&names(old)) {
+                        return true;
+                    }
+                    for member in new
+                        .get("properties")
+                        .and_then(|p| p.members())
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(name) = member.name.as_str()
+                            && let Some(old) = property(old, name)
+                        {
+                            pending.push((old, member.value));
+                        }
+                    }
+                    if let (Some(old), Some(new)) = (old.get("items"), new.get("items")) {
+                        pending.push((old, new));
+                    }
+                }
+                (a, b) => {
+                    if !followed.insert((a.map(str::to_owned), b.map(str::to_owned))) {
+                        continue;
+                    }
+                    let old = match a {
+                        Some(a) => resolved(original, a),
+                        None => Some(old),
+                    };
+                    let new = match b {
+                        Some(b) => resolved(&self.offered, b),
+                        None => Some(new),
+                    };
+                    if let (Some(old), Some(new)) = (old, new) {
+                        pending.push((old, new));
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Offer one target no existing binding of the source binds.
@@ -977,8 +1158,9 @@ impl<'a> Pull<'a> {
     }
     /// What a report says of a target this implementation has no profile or projection
     /// for: the reason's message ([`profile_message`]), followed by what the target's
-    /// declarations show of it: the parameter a list holds twice, and what the
-    /// declarations it depends on need that this implementation was not given.
+    /// declarations show of it: the parameter a list holds twice, what makes each security
+    /// alternative unusable, and what the declarations it depends on need that this
+    /// implementation was not given.
     fn explained(&self, unit: &analysis::Unit, reason: &str) -> Result<String, Error> {
         let document = &self.prepared.document;
         let mut message = profile_message(reason).to_owned();
@@ -988,6 +1170,19 @@ impl<'a> Pull<'a> {
             message.push(' ');
             message.push_str(&repeated.sentence());
         }
+        if reason == "security-header-unusable"
+            && let Some(said) =
+                analysis::unusable_security(document, &unit.operation, self.control)?
+        {
+            message.push(' ');
+            message.push_str(&said);
+        }
+        if let Some((_, said)) =
+            analysis::unusable_parameter(&unit.operation, reason, self.control)?
+        {
+            message.push(' ');
+            message.push_str(&said);
+        }
         let needs =
             crate::needs::of_target(document, &unit.operation, self.prepared.kind, self.control)?;
         if let Some(sentence) = needs.sentence() {
@@ -996,8 +1191,8 @@ impl<'a> Pull<'a> {
         }
         Ok(message)
     }
-    /// An implementation-unsupported omission of one target, or an exclusion when the
-    /// reason is a kind's exclusion (OA31-132), which names the rule applying it.
+    /// An implementation-unsupported omission of one target, or an exclusion when a kind
+    /// rule leaves it out ([`EXCLUSIONS`]), which names that rule.
     fn omit(
         &mut self,
         key: Option<&str>,
@@ -1017,7 +1212,14 @@ impl<'a> Pull<'a> {
         unit: &analysis::Unit,
         holder: Option<&str>,
     ) -> Result<(), Error> {
-        let excluded = exclusion(reason);
+        // A reason several rules decide names the one that applies to this target.
+        let excluded = match exclusion(reason) {
+            Some((rule, _)) => Some(
+                analysis::unusable_parameter(&unit.operation, reason, self.control)?
+                    .map_or(rule, |(rule, _)| rule),
+            ),
+            None => None,
+        };
         let mut details = BTreeMap::from([("target", text(&unit.source_ref)?)]);
         if let Some(holder) = holder {
             details.insert("binding", text(&format!("bindings/{holder}"))?);
@@ -1032,13 +1234,10 @@ impl<'a> Pull<'a> {
                 })?,
             ),
             ("reasonCode", text(&crate::qualified(reason))?),
-            (
-                "message",
-                text(excluded.map_or(message, |(_, message)| message))?,
-            ),
+            ("message", text(message)?),
             ("details", object(details)?),
         ]);
-        if let Some((rule, _)) = excluded {
+        if let Some(rule) = excluded {
             entry.insert("rule", text(rule)?);
         }
         if let Some(key) = key {
@@ -1204,10 +1403,9 @@ impl<'a> Pull<'a> {
 const WEBHOOK_RULE: &str = "OA31-025";
 
 /// What a report says of a target this implementation has no profile or projection for, by
-/// its reason: a kind's exclusion names its rule ([`exclusion`]); a reason a kind rule gives,
-/// a "cannot be sent" pin or an unusable declaration, names that rule; a reason that may come
-/// from a kind rule or from this implementation says so; and any other reason is this
-/// implementation's alone.
+/// its reason: a reason a kind rule decides names that rule ([`exclusion`]); a reason that
+/// may come from a kind rule or from this implementation says so; and any other reason is
+/// this implementation's alone.
 fn profile_message(reason: &str) -> &'static str {
     if let Some((_, message)) = exclusion(reason) {
         return message;
@@ -1218,65 +1416,9 @@ fn profile_message(reason: &str) -> &'static str {
         .map_or(PROFILE_UNSUPPORTED, |(_, message)| message)
 }
 
-/// The reasons a kind rule gives for leaving a target out, short of an exclusion, with what
-/// the report says of each; and the reasons a kind rule or this implementation may give.
-const KIND_RULES: [(&str, &str); 18] = [
-    (
-        crate::analysis::PARAMETER_REPEATED,
-        "A parameters list holds one parameter twice, by name and in, which makes the list unusable and the target with it (OA31-029).",
-    ),
-    (
-        crate::analysis::TRACE_UNSENDABLE,
-        "The TRACE request requires content, a credential, a cookie or a header parameter, so it cannot be sent (OA31-109).",
-    ),
-    (
-        "path-key-unusable",
-        "The Paths key holds text the URL parser would change or reject, so no target URL built from it can be sent (OA31-091, OA31-093).",
-    ),
-    (
-        "path-dot-segment-unusable",
-        "The Paths key holds a dot segment or a backslash, which the URL parser would change, so its targets are unusable (OA31-027).",
-    ),
-    (
-        "path-template-ambiguous",
-        "Another Paths key equals this one once template names are disregarded, so both are unusable (OA31-027).",
-    ),
-    (
-        "ambiguous-path-item-merge",
-        "A field that changes a request is present in two Path Items of its reference chain, so the Path Item is unusable (OA31-028).",
-    ),
-    (
-        "parameter-name-unusable",
-        "A required deepObject parameter's name holds a bracket, its delimiter's written form, so it cannot be sent (OA31-067).",
-    ),
-    (
-        "header-parameter-unusable",
-        "A header parameter names a field the kind owns, or a required one names a field a header parameter cannot be sent as, or is not a token, so the target is unusable (OA31-071, OA31-104, OA31-108).",
-    ),
-    (
-        "cookie-parameter-unusable",
-        "A required cookie parameter's name is not a token, so it cannot be sent (OA31-072).",
-    ),
-    (
-        "content-parameter-unusable",
-        "A required content parameter's media type is a form, or text in a charset other than UTF-8 or US-ASCII, which cannot be sent (OA31-063, OA31-074).",
-    ),
-    (
-        "security-header-unusable",
-        "Every security alternative is unusable, so no call can elect one (OA31-098, OA31-100).",
-    ),
-    (
-        "response-media-key-unusable",
-        "A response media key is not a media range, or carries q, so the target is unusable (OA31-105).",
-    ),
-    (
-        "operation-responses-absent",
-        "The operation lacks its required responses field, so its target is unusable (OA30-009).",
-    ),
-    (
-        MEDIA_UNUSABLE,
-        "A key of the required request body is not a media type, carries boundary, holds CR or LF, or equals another, which makes the body unusable (OA31-035).",
-    ),
+/// The reasons a kind rule or this implementation may give for leaving a target out, with
+/// what the report says of each.
+const KIND_RULES: [(&str, &str); 3] = [
     (
         "operation-description-unavailable",
         "The operation cannot be described here: a declaration it depends on is malformed, or holds a reference that does not resolve here, which may make it unusable (OA31-023), or is one this implementation does not read.",
@@ -1286,15 +1428,22 @@ const KIND_RULES: [(&str, &str); 18] = [
         "No effective server can be used: each is one this implementation cannot send to, or one a kind rule makes unusable.",
     ),
     (
-        BODY_DIALECT,
-        "A member of the required request body's form has a property schema of a dialect other than OAS's own or JSON Schema 2020-12, which makes the body unusable (OA31-079).",
-    ),
-    (
         crate::projection::FORM_UNIMPLEMENTED,
         "No body is offered under the required request body's form media: a member a part cannot carry, a schema this implementation does not read, or a member the client refuses.",
     ),
 ];
 
+/// The `$ref` a schema holds, as written.
+fn reference(schema: JsonRef<'_>) -> Option<&str> {
+    schema.get("$ref").and_then(|r| r.as_str())
+}
+/// The `schemas` entry a reference `#/schemas/<key>` names in `document`.
+fn resolved<'d>(document: &'d JsonValue, spelled: &str) -> Option<JsonRef<'d>> {
+    spelled
+        .strip_prefix('#')
+        .filter(|at| at.starts_with("/schemas/"))
+        .and_then(|at| document.at(at))
+}
 /// A closed object schema's property schema.
 fn property<'v>(schema: JsonRef<'v>, member: &str) -> Option<JsonRef<'v>> {
     schema.get("properties").and_then(|p| p.get(member))
@@ -1399,15 +1548,18 @@ fn constants_changed(map: JsonRef<'_>, projected: Option<JsonRef<'_>>) -> bool {
 }
 
 /// The binding data the kind reads, without `x-` members and without the response
-/// adaptation an author writes.
-fn meaningful(data: JsonRef<'_>) -> Result<JsonValue, Error> {
+/// adaptation an author writes; without `media` too when `media` is the author's.
+fn meaningful(data: JsonRef<'_>, media: bool) -> Result<JsonValue, Error> {
     let mut out = String::from("{");
     let mut first = true;
     for member in data.members().into_iter().flatten() {
         let Some(name) = member.name.as_str() else {
             continue;
         };
-        if name.starts_with("x-") || matches!(name, "output" | "failure") {
+        if name.starts_with("x-")
+            || matches!(name, "output" | "failure")
+            || (media && name == "media")
+        {
             continue;
         }
         if !first {
@@ -1421,23 +1573,34 @@ fn meaningful(data: JsonRef<'_>) -> Result<JsonValue, Error> {
     out.push('}');
     JsonValue::parse(out).map_err(|_| Error::new(ErrorKind::Limit, "result-limit"))
 }
-/// What pull would write, keeping the binding's response adaptation and `x-` members, as
-/// JSON text.
-fn with_authored(data: JsonRef<'_>, written: JsonRef<'_>) -> Result<String, Error> {
+/// What pull would write, keeping the binding's response adaptation and `x-` members, and
+/// its `media` in place of pull's when `media` is the author's, as JSON text.
+fn with_authored(data: JsonRef<'_>, written: JsonRef<'_>, media: bool) -> Result<String, Error> {
     let authored = data.members().into_iter().flatten().filter(|member| {
         member
             .name
             .as_str()
             .is_some_and(|name| name.starts_with("x-") || matches!(name, "output" | "failure"))
     });
-    let mut out = String::from("{");
-    for (index, member) in written
+    let own_media = data
         .members()
         .into_iter()
         .flatten()
-        .chain(authored)
-        .enumerate()
-    {
+        .find(|member| media && member.name.as_str() == Some("media"));
+    let mut members = Vec::new();
+    for member in written.members().into_iter().flatten() {
+        match member.name.as_str() {
+            Some("media") if media => {}
+            Some("method") => {
+                members.push(member);
+                members.extend(own_media);
+            }
+            _ => members.push(member),
+        }
+    }
+    members.extend(authored);
+    let mut out = String::from("{");
+    for (index, member) in members.into_iter().enumerate() {
         if index > 0 {
             out.push(',');
         }

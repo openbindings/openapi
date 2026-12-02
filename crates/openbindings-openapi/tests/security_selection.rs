@@ -841,6 +841,66 @@ async fn an_http_scheme_other_than_basic_or_bearer_disables_its_alternative() {
 }
 
 #[tokio::test]
+async fn a_mutual_tls_scheme_disables_its_alternative_only() {
+    // OA31-098: an alternative naming `mutualTLS` is unusable when the host holds no client
+    // certificate for the destination, and this implementation holds none. Other
+    // alternatives stay usable. With none usable, a pull omits the target as this
+    // implementation's limit, since one holding a certificate could call it, never as a
+    // kind exclusion; a call refuses.
+    let mut document = document("3.1.2");
+    document["components"]["securitySchemes"]["Mtls"] = json!({"type": "mutualTLS"});
+    let paths = document["paths"].as_object_mut().unwrap();
+    let get = |security: Value| json!({"get": {"security": security, "responses": {"204": {"description": "empty"}}}});
+    paths.insert("/mtls".into(), get(json!([{"Mtls": []}])));
+    paths.insert(
+        "/mtls-or-key".into(),
+        get(json!([{"Mtls": []}, {"Key": []}])),
+    );
+    paths.insert("/mtls-or-anonymous".into(), get(json!([{"Mtls": []}, {}])));
+    let src = source(KIND_31, &document, None);
+    let wire = send(&src, "/mtls-or-key", Some(&context(&["Key"])))
+        .await
+        .unwrap();
+    assert_eq!(credentials(&wire), [("x-key", "fixture-Key")]);
+    // The disabled alternative is never offered, and naming it asks for a usable one.
+    let error = send(&src, "/mtls-or-key", None).await.unwrap_err();
+    assert_eq!(offered(&error), [vec!["Key".to_owned()]]);
+    let named = json!({"security": ["Mtls"]});
+    let error = send(&src, "/mtls-or-key", Some(&named)).await.unwrap_err();
+    assert_eq!(offered(&error), [vec!["Key".to_owned()]]);
+    // Nothing satisfied, the anonymous alternative is used.
+    let wire = send(&src, "/mtls-or-anonymous", None).await.unwrap();
+    assert!(credentials(&wire).is_empty());
+    let result = sdk::pulled(&OpenApi::default(), &src.kind, &src.data).await;
+    let report = sdk::result_json(&result)["report"].clone();
+    let omitted = report["omitted"].as_array().unwrap();
+    let entry = omitted
+        .iter()
+        .find(|e| e["details"]["target"] == "/paths/~1mtls/get")
+        .unwrap();
+    assert_eq!(entry["status"], "implementation-unsupported");
+    assert_eq!(
+        entry["reasonCode"],
+        "openbindings.openapi.security-unimplemented"
+    );
+    for path in ["mtls-or-key", "mtls-or-anonymous"] {
+        assert!(
+            !omitted
+                .iter()
+                .any(|e| e["details"]["target"] == format!("/paths/~1{path}/get")),
+            "{path}"
+        );
+    }
+    assert_eq!(
+        send(&src, "/mtls", Some(&context(&["Key"])))
+            .await
+            .unwrap_err()
+            .code(),
+        "ERR_REFUSED"
+    );
+}
+
+#[tokio::test]
 async fn a_security_scheme_typed_like_the_clients_http_label_is_not_an_http_scheme() {
     // The client labels an `http` scheme it does not implement `http:<scheme>`, and passes any
     // other `type` it does not know through as written. A scheme whose `type` is the string
@@ -870,5 +930,141 @@ async fn a_security_scheme_typed_like_the_clients_http_label_is_not_an_http_sche
             "{version}"
         );
         assert!(entry.get("rule").is_none(), "{version}");
+    }
+}
+
+#[tokio::test]
+async fn a_target_oa31_098_leaves_no_usable_alternative_is_excluded_naming_each_defect() {
+    // OA31-098 makes an alternative unusable when two of its credentials go in one header, a
+    // header API key names a field an API key cannot use (OA31-108), or a credential shares a
+    // declared parameter's name. A target with no usable alternative is left out by that
+    // rule, so a pull reports it excluded under it, naming each alternative's schemes and
+    // the field at fault, in document order; a call refuses.
+    for (kind, version) in KINDS {
+        let mut document = document(version);
+        let schemes = &mut document["components"]["securitySchemes"];
+        schemes["Login"] = json!({"type": "http", "scheme": "basic"});
+        schemes["CookieKey"] = json!({"type": "apiKey", "in": "header", "name": "Cookie"});
+        schemes["Digest"] = json!({"type": "http", "scheme": "digest"});
+        let paths = document["paths"].as_object_mut().unwrap();
+        let get = |security: Value| json!({"get": {"security": security, "responses": {"204": {"description": "empty"}}}});
+        paths.insert("/two".into(), get(json!([{"Login": [], "Token": []}])));
+        paths.insert("/cookie".into(), get(json!([{"CookieKey": []}])));
+        let mut collide = get(json!([{"Key": []}, {"Digest": []}]));
+        collide["get"]["parameters"] =
+            json!([{"name": "x-key", "in": "header", "schema": {"type": "string"}}]);
+        paths.insert("/collide".into(), collide);
+        let src = source(kind, &document, None);
+        let result = sdk::pulled(&OpenApi::default(), &src.kind, &src.data).await;
+        let report = sdk::result_json(&result)["report"].clone();
+        let omitted = report["omitted"].as_array().unwrap();
+        let base =
+            "Every security alternative is unusable under OA31-098, so no call can elect one.";
+        for (path, said) in [
+            (
+                "two",
+                r#""Login" and "Token": two of its credentials go in the header "authorization"."#,
+            ),
+            (
+                "cookie",
+                r#""CookieKey": the API key "CookieKey" goes in the header "Cookie", which an API key cannot use (OA31-104, OA31-108, OA31-114)."#,
+            ),
+            (
+                "collide",
+                r#""Key": a credential goes in the header "x-key", which a declared parameter names; "Digest": "Digest" is an http scheme other than basic or bearer, which the kind excludes (OA31-132)."#,
+            ),
+        ] {
+            let entry = omitted
+                .iter()
+                .find(|e| e["details"]["target"] == format!("/paths/~1{path}/get"))
+                .unwrap_or_else(|| panic!("{version} {path}: {omitted:?}"));
+            assert_eq!(entry["status"], "excluded", "{version} {path}");
+            assert_eq!(
+                entry["reasonCode"], "openbindings.openapi.security-header-unusable",
+                "{version} {path}"
+            );
+            assert_eq!(entry["rule"], "OA31-098", "{version} {path}");
+            assert_eq!(
+                entry["message"],
+                format!("{base} {said}"),
+                "{version} {path}"
+            );
+            assert_eq!(
+                send(&src, &format!("/{path}"), Some(&context(&["Token", "Key"])))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED",
+                "{version} {path}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_name_no_scheme_answers_to_disables_only_its_alternative() {
+    // OA31-098: an alternative naming a scheme the entry document does not declare
+    // (OA31-022) is unusable, and the defect stays with it (OA31-023): the target and its
+    // other alternatives stay usable. Such an alternative is never the anonymous one, even
+    // when it names nothing else. With none usable, a kind rule leaves the target out.
+    for (kind, version) in KINDS {
+        let mut document = document(version);
+        let paths = document["paths"].as_object_mut().unwrap();
+        let get = |security: Value| json!({"get": {"security": security, "responses": {"204": {"description": "empty"}}}});
+        paths.insert(
+            "/missing-or-key".into(),
+            get(json!([{"Missing": []}, {"Key": []}])),
+        );
+        paths.insert(
+            "/missing-or-anonymous".into(),
+            get(json!([{"Missing": []}, {}])),
+        );
+        paths.insert("/missing".into(), get(json!([{"Missing": [], "Key": []}])));
+        let src = source(kind, &document, None);
+        let wire = send(&src, "/missing-or-key", Some(&context(&["Key"])))
+            .await
+            .unwrap();
+        assert_eq!(credentials(&wire), [("x-key", "fixture-Key")], "{version}");
+        // Never offered, and naming it asks for a usable one.
+        let error = send(&src, "/missing-or-key", None).await.unwrap_err();
+        assert_eq!(offered(&error), [vec!["Key".to_owned()]], "{version}");
+        let named = json!({"security": ["Missing"]});
+        let error = send(&src, "/missing-or-key", Some(&named))
+            .await
+            .unwrap_err();
+        assert_eq!(offered(&error), [vec!["Key".to_owned()]], "{version}");
+        // The anonymous alternative is the declared `{}`, not the one naming `Missing`.
+        let wire = send(&src, "/missing-or-anonymous", None).await.unwrap();
+        assert!(credentials(&wire).is_empty(), "{version}");
+        let result = sdk::pulled(&OpenApi::default(), &src.kind, &src.data).await;
+        let report = sdk::result_json(&result)["report"].clone();
+        let omitted = report["omitted"].as_array().unwrap();
+        for path in ["missing-or-key", "missing-or-anonymous"] {
+            assert!(
+                !omitted
+                    .iter()
+                    .any(|e| e["details"]["target"] == format!("/paths/~1{path}/get")),
+                "{version} {path}: {omitted:?}"
+            );
+        }
+        let entry = omitted
+            .iter()
+            .find(|e| e["details"]["target"] == "/paths/~1missing/get")
+            .unwrap();
+        assert_eq!(entry["status"], "excluded", "{version}");
+        assert_eq!(entry["rule"], "OA31-098", "{version}");
+        assert_eq!(
+            entry["message"],
+            r#"Every security alternative is unusable under OA31-098, so no call can elect one. "Key" and "Missing": "Missing" names no security scheme the document declares (OA31-022)."#,
+            "{version}"
+        );
+        assert_eq!(
+            send(&src, "/missing", Some(&context(&["Key"])))
+                .await
+                .unwrap_err()
+                .code(),
+            "ERR_REFUSED",
+            "{version}"
+        );
     }
 }

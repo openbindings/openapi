@@ -346,11 +346,13 @@ async fn usable_crud_targets_survive_unsupported_neighbors_and_analysis_limits_h
         document["paths"]["/unimplemented"] = json!({"trace":{"parameters":[{"in":"cookie","name":"sid","required":true,"schema":{"type":"string"}}],"responses":{"200":empty_response()}}});
         src.data = json!({"document":document.to_string()}).to_string();
         let result = sdk::pulled(&OpenApi::default(), src.kind, &src.data).await;
-        assert!(!result.report().is_complete());
         assert_eq!(sdk::added(&result).len(), 1);
         let omitted = sdk::omissions(&result);
         assert_eq!(omitted.len(), 1);
-        assert_eq!(omitted[0].1, "implementation-unsupported");
+        // A TRACE target requiring a cookie cannot be sent (OA31-109): a kind rule leaves
+        // it out, which does not keep the pull from being complete.
+        assert_eq!(omitted[0].1, "excluded");
+        assert!(result.report().is_complete());
         assert_eq!(
             run(&src, "put", "{}", 200, "null").await,
             (Ok(vec!["null".into()]), 1)

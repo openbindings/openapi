@@ -19,13 +19,11 @@ Q166 profile operation-description-unavailable
 Q168 profile adaptation-unimplemented
 Q169 profile adaptation-unimplemented
 Q170 profile document-retrieval-unimplemented
-Q177 profile operation-description-unavailable
 Q186 profile adaptation-unimplemented
 Q189 profile document-retrieval-unimplemented
 Q221 profile target-absent
 Q248 profile literal-unicode-path-unimplemented
 Q254 profile document-retrieval-unimplemented
-Q270 profile security-unimplemented
 Q275 profile adaptation-unimplemented
 S027 profile adaptation-unimplemented
 S028 profile adaptation-unimplemented
