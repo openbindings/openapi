@@ -161,6 +161,9 @@ impl<T> OpenApi<T> {
     }
 }
 
+/// A comparison's verdict, with the relocated keys it kept as leaves ([`Pull::compare`]).
+type Judged = (Verdict, BTreeSet<String>);
+
 /// How an offered schema compares with an existing one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Verdict {
@@ -257,13 +260,15 @@ struct Pull<'a> {
     /// is held to the budget once it is built.
     report: usize,
     /// How an existing operation's slot compares with a target's offer, by the operation's
-    /// key, the target and the slot, so bindings sharing all three are compared once.
-    judged: RefCell<BTreeMap<(String, usize, bool), Verdict>>,
+    /// key, the target and the slot, so bindings sharing all three are compared once, with
+    /// the relocated keys the comparison kept as leaves ([`Pull::compare`]).
+    judged: RefCell<BTreeMap<(String, usize, bool), Judged>>,
     /// The change a target's offered input makes for an existing operation's callers, by
     /// the operation's key and the target, so bindings sharing both classify it once.
     classified: RefCell<BTreeMap<(String, usize), Change>>,
-    /// How each existing `schemas` entry compares with the schema relocated under its key.
-    schema_verdicts: RefCell<BTreeMap<String, Verdict>>,
+    /// How each existing `schemas` entry compares with the schema relocated under its key,
+    /// with the relocated keys the comparison kept as leaves.
+    schema_verdicts: RefCell<BTreeMap<String, Judged>>,
     /// The relocated keys a report entry relies on: each is added, or listed in `existing`
     /// when the document already has an entry under it.
     reached: BTreeSet<String>,
@@ -381,21 +386,29 @@ impl<'a> Pull<'a> {
 
     /// How an offered slot compares with an existing one under the comparison profile and
     /// the source puller's reference rule: a reference to a relocated key spelled the same
-    /// at the same place on both sides is a leaf, since every such key is added or listed
-    /// in `existing`; every other reference is followed.
-    fn compare(&self, offered: Option<&SchemaInput>, existing: Option<&SchemaInput>) -> Verdict {
+    /// at the same place on both sides is a leaf, since every such key the comparison
+    /// relies on is added or listed in `existing`; every other reference is followed. With
+    /// the verdict, the relocated keys kept as leaves, which are the document's `schemas`
+    /// entries the comparison relies on: a key reached only through a reference spelled
+    /// differently on the two sides was compared where it was followed, and nothing relies
+    /// on the document's entry under it.
+    fn compare(&self, offered: Option<&SchemaInput>, existing: Option<&SchemaInput>) -> Judged {
         #[cfg(test)]
         self.compared.set(self.compared.get() + 1);
         let relocated = &self.relocated;
+        let leaves = RefCell::new(BTreeSet::new());
         let accounted = |reference: ReferenceContext<'_>| {
-            reference.base().is_none()
-                && reference
-                    .spelling()
-                    .strip_prefix("#/schemas/")
-                    .is_some_and(|key| relocated.contains_key(key))
+            let key = reference
+                .spelling()
+                .strip_prefix("#/schemas/")
+                .filter(|key| reference.base().is_none() && relocated.contains_key(*key));
+            if let Some(key) = key {
+                leaves.borrow_mut().insert(key.to_owned());
+            }
+            key.is_some()
         };
         let limits = ComparisonLimits::default();
-        match identical_with_references_and_control(
+        let verdict = match identical_with_references_and_control(
             offered,
             existing,
             &accounted,
@@ -405,43 +418,44 @@ impl<'a> Pull<'a> {
             Ok(true) => Verdict::Same,
             Ok(false) => Verdict::Different,
             Err(_) => Verdict::Unassessed,
-        }
+        };
+        (verdict, leaves.into_inner())
     }
     /// How an existing operation's slot compares with target `index`'s offer, once per
-    /// operation, target and slot.
+    /// operation, target and slot, with the relocated keys the comparison relies on.
     fn judge_slot(
         &self,
         operation: &openbindings::Operation,
         index: usize,
         output: bool,
-    ) -> Verdict {
+    ) -> Judged {
         let pair = (operation.key().to_owned(), index, output);
-        if let Some(verdict) = self.judged.borrow().get(&pair) {
-            return *verdict;
+        if let Some(judged) = self.judged.borrow().get(&pair) {
+            return judged.clone();
         }
-        let verdict = self.compare(
+        let judged = self.compare(
             self.offered_slot(index, output).as_ref(),
             self.existing_slot(operation, output).as_ref(),
         );
-        self.judged.borrow_mut().insert(pair, verdict);
-        verdict
+        self.judged.borrow_mut().insert(pair, judged.clone());
+        judged
     }
     /// How the document's own `schemas` entry under `key` compares with the schema
-    /// relocated under it.
-    fn schema_verdict(&self, key: &str) -> Verdict {
-        if let Some(verdict) = self.schema_verdicts.borrow().get(key) {
-            return *verdict;
+    /// relocated under it, with the relocated keys the comparison relies on.
+    fn schema_verdict(&self, key: &str) -> Judged {
+        if let Some(judged) = self.schema_verdicts.borrow().get(key) {
+            return judged.clone();
         }
         let existing = self
             .interface
             .schema(key)
             .map(|s| self.original.schema(s.json()));
         let offered = self.offer_at(&format!("/schemas/{key}"));
-        let verdict = self.compare(offered.as_ref(), existing.as_ref());
+        let judged = self.compare(offered.as_ref(), existing.as_ref());
         self.schema_verdicts
             .borrow_mut()
-            .insert(key.to_owned(), verdict);
-        verdict
+            .insert(key.to_owned(), judged.clone());
+        judged
     }
     fn has_schema(&self, key: &str) -> bool {
         self.interface.schema(key).is_some()
@@ -565,7 +579,8 @@ impl<'a> Pull<'a> {
                     proposal.change(Change::Dangerous);
                 }
             }
-            match self.judge_slot(&operation, index, false) {
+            let (verdict, leaves) = self.judge_slot(&operation, index, false);
+            match verdict {
                 Verdict::Same => {}
                 Verdict::Unassessed => proposal.unassessed("comparison-unavailable", COMPARISON),
                 Verdict::Different if current && projection.input_lossy => proposal.unassessed(
@@ -581,10 +596,14 @@ impl<'a> Pull<'a> {
             if proposal.data.is_some() && proposal.input.is_none() {
                 proposal.change(Change::Dangerous);
             }
-            let reached = self.reach(index, true, false);
-            self.reached.extend(reached.iter().cloned());
+            // A proposed input relies on every schema it reaches; otherwise the report relies
+            // only on the entries the comparison kept as leaves.
             if proposal.input.is_some() {
+                let reached = self.reach(index, true, false);
+                self.reached.extend(reached.iter().cloned());
                 self.needed.extend(reached);
+            } else {
+                self.reached.extend(leaves);
             }
         } else {
             match wire(raw.view(), &data, profile, projection).map(|fixed| fixed.text()) {
@@ -612,13 +631,14 @@ impl<'a> Pull<'a> {
         let offered = projection.output.is_some();
         let existing = operation.output().is_some();
         if adapted {
-            if self.judge_slot(&operation, index, true) != Verdict::Same {
+            if self.judge_slot(&operation, index, true).0 != Verdict::Same {
                 proposal.unassessed(
                     "output-adapted",
                     "The binding adapts responses, so this implementation does not judge the operation's output.",
                 );
             }
         } else {
+            let mut leaves = BTreeSet::new();
             match (existing, offered) {
                 (false, false) => {}
                 (false, true) => {
@@ -630,24 +650,30 @@ impl<'a> Pull<'a> {
                     proposal.change(Change::Breaking);
                 }
                 (true, true) => match self.judge_slot(&operation, index, true) {
-                    Verdict::Same => {}
-                    Verdict::Unassessed => {
+                    (Verdict::Same, kept) => leaves = kept,
+                    (Verdict::Unassessed, kept) => {
+                        leaves = kept;
                         proposal.unassessed("comparison-unavailable", COMPARISON);
                     }
-                    Verdict::Different if projection.output_lossy => proposal.unassessed(
-                        "schema-contract-not-projected",
-                        "The operation's output differs from what this implementation projects, which does not carry every source constraint.",
-                    ),
-                    Verdict::Different => {
+                    (Verdict::Different, kept) if projection.output_lossy => {
+                        leaves = kept;
+                        proposal.unassessed(
+                            "schema-contract-not-projected",
+                            "The operation's output differs from what this implementation projects, which does not carry every source constraint.",
+                        );
+                    }
+                    (Verdict::Different, _) => {
                         proposal.output = projection.output.clone();
                         proposal.change(Change::Dangerous);
                     }
                 },
             }
-            let reached = self.reach(index, false, true);
-            self.reached.extend(reached.iter().cloned());
             if proposal.output.is_some() {
+                let reached = self.reach(index, false, true);
+                self.reached.extend(reached.iter().cloned());
                 self.needed.extend(reached);
+            } else {
+                self.reached.extend(leaves);
             }
         }
         let Some(change) = proposal.change else {
@@ -732,7 +758,7 @@ impl<'a> Pull<'a> {
                 property(new, member).map(|node| self.offered_context.schema(node.to_owned()));
             let existing =
                 property(old.view(), member).map(|node| self.original.schema(node.to_owned()));
-            self.compare(offered.as_ref(), existing.as_ref()) == Verdict::Same
+            self.compare(offered.as_ref(), existing.as_ref()).0 == Verdict::Same
         });
         if same {
             Change::NonBreaking
@@ -780,7 +806,7 @@ impl<'a> Pull<'a> {
                     .cloned()
                     .collect::<Vec<_>>()
                 {
-                    match self.schema_verdict(&schema) {
+                    match self.schema_verdict(&schema).0 {
                         Verdict::Same => {}
                         Verdict::Different => {
                             self.reached.extend(reached.iter().cloned());
@@ -802,17 +828,24 @@ impl<'a> Pull<'a> {
                 (key.to_owned(), false)
             }
             Some(existing) => match self.reuse(&existing, index) {
-                Verdict::Same => (existing.key().to_owned(), true),
-                Verdict::Different => {
+                // The binding realizes the existing operation and carries no schema, so the
+                // report relies only on the entries the comparison kept as leaves.
+                (Verdict::Same, leaves) => {
+                    self.reached.extend(leaves);
+                    (existing.key().to_owned(), true)
+                }
+                (Verdict::Different, _) => {
                     self.reached.extend(reached.iter().cloned());
                     return self.conflict(key, &existing, index);
                 }
-                Verdict::Unassessed => {
+                (Verdict::Unassessed, _) => {
                     return self.omit(Some(key), "comparison-unavailable", COMPARISON, unit);
                 }
             },
         };
-        self.reached.extend(reached);
+        if !reused {
+            self.reached.extend(reached);
+        }
         let binding = object(BTreeMap::from([
             ("operation", text(&realized)?),
             ("source", text(self.source)?),
@@ -861,21 +894,25 @@ impl<'a> Pull<'a> {
         Ok(())
     }
     /// Whether the offered operation's input and output equal those of the existing one it
-    /// would realize.
-    fn reuse(&self, existing: &openbindings::Operation, index: usize) -> Verdict {
+    /// would realize, with the relocated keys the comparisons rely on.
+    fn reuse(&self, existing: &openbindings::Operation, index: usize) -> Judged {
+        let mut leaves = BTreeSet::new();
         let verdicts = [false, true].map(|output| {
-            self.compare(
+            let (verdict, kept) = self.compare(
                 self.offered_slot(index, output).as_ref(),
                 self.existing_slot(existing, output).as_ref(),
-            )
+            );
+            leaves.extend(kept);
+            verdict
         });
-        if verdicts.contains(&Verdict::Unassessed) {
+        let verdict = if verdicts.contains(&Verdict::Unassessed) {
             Verdict::Unassessed
         } else if verdicts.iter().all(|v| *v == Verdict::Same) {
             Verdict::Same
         } else {
             Verdict::Different
-        }
+        };
+        (verdict, leaves)
     }
     fn conflict(
         &mut self,
@@ -1021,8 +1058,8 @@ impl<'a> Pull<'a> {
 
     fn finish(mut self, limit: usize) -> Result<PullResult, Error> {
         // Each schema the document already holds under a relocated key a report entry
-        // relies on is listed; a stale one proposes what pull would write, which may need
-        // further keys in turn.
+        // relies on is listed, and so is each one its comparison relies on in turn; a stale
+        // one proposes what pull would write, which may need further keys.
         let mut work: Vec<String> = self.reached.iter().cloned().collect();
         let mut listed = BTreeSet::new();
         let mut schemas = Vec::new();
@@ -1031,7 +1068,9 @@ impl<'a> Pull<'a> {
             if !self.has_schema(&key) || !listed.insert(key.clone()) {
                 continue;
             }
-            let entry = match self.schema_verdict(&key) {
+            let (verdict, leaves) = self.schema_verdict(&key);
+            work.extend(leaves);
+            let entry = match verdict {
                 Verdict::Same => BTreeMap::from([("status", text("current")?)]),
                 Verdict::Unassessed => unassessed("comparison-unavailable", COMPARISON)?,
                 Verdict::Different => {

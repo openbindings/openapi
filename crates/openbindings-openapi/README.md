@@ -1539,7 +1539,12 @@ relies on is listed too: `current`, or `stale` with the schema pull would write
 (`dangerous`). Comparisons follow the comparison profile's identical mode with the source
 puller's reference rule: a reference to a relocated key, spelled the same at the same
 place on both sides, is a leaf, so a change behind it is reported once, at the schema's
-own entry; every other reference is followed. A comparison that cannot finish, such as one
+own entry; every other reference is followed. An addition, or a proposal carrying an input
+or output, relies on every key the schemas it carries reach. A binding judged without
+such a proposal, or one realizing an existing operation, relies only on the keys its
+comparison kept as leaves, and a listed entry's comparison may rely on further keys in
+turn. So a document holding the source's `Item` as `WarehouseItem`, beside an `Item` of
+its own, has that `Item` neither listed nor judged stale. A comparison that cannot finish, such as one
 through a reference cycle, makes the entry unassessed. Annotations an author adds never
 make an entry stale.
 
