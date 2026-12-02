@@ -33,17 +33,30 @@ impl Kind {
             Self::OpenApi30 => ("3.0", "3.0.4"),
         }
     }
-    fn description(self) -> String {
+    /// The kind's overview: what it reads, what a binding names, and the context members a
+    /// call reads, `server.baseUrl` only where the host accepts a caller's base URL.
+    fn description(self, caller_base_url: bool) -> String {
         let (minor, text) = self.versions();
+        let base_url = if caller_base_url {
+            " server.baseUrl, an absolute http or https URL with no userinfo, query or \
+             fragment, replaces the declared servers, so a call reaches the service when a sole \
+             declared server is wrong or a placeholder."
+        } else {
+            ""
+        };
         format!(
             "OpenAPI {minor} descriptions, read under OpenAPI {text}. A source embeds the entry \
              document, optionally with its location; a binding names one operation by its exact \
              Paths key and lowercase method, with the request media when the declarations do not \
              decide it. The operation's input is the native HTTP request {{path, query, header, \
              cookie, body}}, or a member map in the binding names the input member that fills \
-             each slot. Context selects the server and security and holds credentials keyed by \
-             the destination's canonical origin. A private kind of the OpenBindings OpenAPI \
-             adapter, not a published standard."
+             each slot. Context selects the server and security and holds credentials: \
+             server.url names one of the operation's declared servers by its URL as written, \
+             and server.variables gives that server's variables their values by name, in place \
+             of their defaults.{base_url} security names the security alternative by its scheme \
+             names, and credentials holds each credential under the destination's canonical \
+             origin, then its scheme name. A private kind of the OpenBindings OpenAPI adapter, \
+             not a published standard."
         )
     }
     /// The schema of this kind's source data: `document`, `location`, or both, and members
@@ -184,7 +197,7 @@ fn disclosure(text: &str) -> Value {
 fn describe<T: Slot>(kind: Kind, caller_base_url: bool) -> Result<KindDescription, Error> {
     let mut value = json!({
         "kind": kind.label(),
-        "description": kind.description(),
+        "description": kind.description(caller_base_url),
         "supports": supports::<T>(),
         "check": disclosure("Reads the embedded document and the resources this provider was configured with, and returns the source unchanged; it fetches nothing."),
         "pull": disclosure("Reads the embedded document and the configured resources, and proposes one operation and binding for each operation it can represent; it fetches nothing."),
@@ -193,9 +206,9 @@ fn describe<T: Slot>(kind: Kind, caller_base_url: bool) -> Result<KindDescriptio
     });
     if T::INVOKES {
         value["invoke"] = disclosure(if caller_base_url {
-            "Sends one HTTP request to a server the document declares, or to a base URL the caller's context supplies, through the host's transport, plus the redirects it follows, with credentials only for the destination's origin. A server variable the document declares without enum takes the value the caller's context supplies, so the caller can choose the host."
+            "Sends one HTTP request to a server the document declares, or to a base URL the caller's context supplies at server.baseUrl, through the host's transport, plus the redirects it follows, with credentials only for the destination's origin. A server variable the document declares without enum takes the value the caller's context supplies at server.variables, so the caller can choose the host."
         } else {
-            "Sends one HTTP request to a server the document declares through the host's transport, plus the redirects it follows, with credentials only for the destination's origin. A server variable the document declares without enum takes the value the caller's context supplies, so the caller can choose the host."
+            "Sends one HTTP request to a server the document declares through the host's transport, plus the redirects it follows, with credentials only for the destination's origin. A server variable the document declares without enum takes the value the caller's context supplies at server.variables, so the caller can choose the host."
         });
     }
     KindDescription::from_json(crate::json(&value)?)

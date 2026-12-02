@@ -86,9 +86,34 @@ async fn descriptions_disclose_each_role_and_nothing_executes() {
         assert!(!invoke.executes());
         let text = invoke.description().as_str().unwrap().to_owned();
         assert_eq!(text.contains("base URL"), base_url, "{text}");
+        assert_eq!(text.contains("server.baseUrl"), base_url, "{text}");
         assert!(
-            text.contains("A server variable the document declares without enum takes the value the caller's context supplies"),
+            text.contains("A server variable the document declares without enum takes the value the caller's context supplies at server.variables"),
             "{text}"
+        );
+        // The overview names the context members a call reads and what each does, so a
+        // caller whose sole declared server is wrong or a placeholder finds where to say so.
+        let overview = invoker
+            .describe_kind(
+                DescribeKindRequest::new(KIND_31).unwrap(),
+                CancellationToken::new(),
+            )
+            .await
+            .ok()
+            .unwrap()
+            .description()
+            .as_str()
+            .unwrap()
+            .to_owned();
+        for member in ["server.url", "server.variables", "security", "credentials"] {
+            assert!(overview.contains(member), "{member}: {overview}");
+        }
+        assert_eq!(
+            overview.contains(
+                "server.baseUrl, an absolute http or https URL with no userinfo, query or fragment, replaces the declared servers, so a call reaches the service when a sole declared server is wrong or a placeholder."
+            ),
+            base_url,
+            "{overview}"
         );
     }
 }
