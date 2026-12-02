@@ -1511,13 +1511,18 @@ side is pull's when its member map is one pull writes: `body` named `body`, and 
 parameter slot its parameter's own name, qualified by location or not, or a constant where
 pull now writes a constant for that parameter, of any value, or where the target no longer
 declares it. Any other constant may be an author's restriction of the request, such as one
-fixing an optional `tenant`, so its member map is the author's and kept. The
+fixing an optional `tenant`, so its member map is the author's and kept. A `media` that
+applies the declared key pull's projection sends the body under (OA31-033), such as
+`text/plain; charset=utf-8` beside a sole `text/plain` key, is the author's spelling of
+pull's own choice: it is kept as written and never makes the binding stale. A `media`
+applying another declared key sends a body pull did not project, so the input side is
+then the author's. The
 output side is pull's when the binding has no `output` or `failure`. A side an author
 shaped is kept as written, and pull proposes for it only what the wire now requires.
 
 | Existing binding | Status |
 | --- | --- |
-| Member map, data and schemas as pull would write them now, `x-` members and the author's response adaptation aside | `current` |
+| Member map, data and schemas as pull would write them now, `x-` members, the author's response adaptation and an author's `media` for pull's key aside | `current` |
 | A side pull writes that differs | `stale`, proposing that side's binding data and schemas whole |
 | An author's member map whose slots name a parameter the target no longer declares, or lack a newly required parameter or body, or whose `media` the declarations now reject or need | `stale`, proposing only that change to the data, `change: breaking`; a `media` goes with the request body |
 | An author's member map that such a change would still leave unusable, as a call admits a binding | `unassessed`, `binding-repair-unavailable` |
@@ -1535,8 +1540,8 @@ an output appears where none was declared; `breaking` when it leaves out a membe
 requires a new one, removes the output, or changes an author's data; `dangerous`
 otherwise. A proposal that changes a constant every request carries, adding, removing or
 changing one, is `dangerous` at least, whatever the input's change. A proposal never carries the operation's `description`, the binding's
-`preference` or `idempotent`, or the author's `x-` members and response adaptation, which
-it keeps. Each `schemas` entry the document already holds under a key a report entry
+`preference` or `idempotent`, or the author's `x-` members, response adaptation and
+`media` for pull's key, which it keeps. Each `schemas` entry the document already holds under a key a report entry
 relies on is listed too: `current`, or `stale` with the schema pull would write
 (`dangerous`). Comparisons follow the comparison profile's identical mode with the source
 puller's reference rule: a reference to a relocated key, spelled the same at the same

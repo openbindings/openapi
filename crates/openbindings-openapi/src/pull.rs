@@ -565,14 +565,34 @@ impl<'a> Pull<'a> {
         };
         let operation = binding.operation();
         let mut proposal = Proposal::default();
+        // A `media` applying the declared key pull's projection sends the body under is an
+        // author's spelling of pull's own choice, valid under OA31-033, and kept as written.
+        // One applying another key sends a body pull did not project, so the input side is
+        // then the author's.
+        let chosen = projection.data.get("media").and_then(|m| m.as_str());
+        let (authored_media, other_key) = match (data.media, &profile.body) {
+            (Some(media), Some(body)) if body.applies_chosen(media, chosen) => (true, false),
+            (Some(media), Some(body)) => (false, body.matches(media)),
+            _ => (false, false),
+        };
         // The input side is pull's when its member map is one pull writes.
-        let generated = data
+        let written = data
             .input
             .filter(|map| generated_map(*map, projection, profile));
+        let generated = written.filter(|_| !other_key);
         if let Some(map) = generated {
-            let current = meaningful(raw.view())?.semantic_eq(&projection.data) == Some(true);
+            let current = if authored_media {
+                meaningful(raw.view(), true)?
+                    .semantic_eq(&meaningful(projection.data.view(), true)?)
+            } else {
+                meaningful(raw.view(), false)?.semantic_eq(&projection.data)
+            } == Some(true);
             if !current {
-                proposal.data = Some(with_authored(raw.view(), projection.data.view())?);
+                proposal.data = Some(with_authored(
+                    raw.view(),
+                    projection.data.view(),
+                    authored_media,
+                )?);
                 // A changed constant changes every request, whatever the input's change.
                 if constants_changed(map, projection.data.get("input")) {
                     proposal.change(Change::Dangerous);
@@ -618,6 +638,10 @@ impl<'a> Pull<'a> {
                 None if data.input.is_none() => proposal.unassessed(
                     "input-not-mapped",
                     "The binding passes its input value as the native request; this implementation writes a member map, so it does not judge the operation's input.",
+                ),
+                None if written.is_some() => proposal.unassessed(
+                    "input-map-not-assessed",
+                    "The binding's media applies a declared key other than the one this implementation projects the body under, so it does not judge the operation's input.",
                 ),
                 None => proposal.unassessed(
                     "input-map-not-assessed",
@@ -1399,15 +1423,18 @@ fn constants_changed(map: JsonRef<'_>, projected: Option<JsonRef<'_>>) -> bool {
 }
 
 /// The binding data the kind reads, without `x-` members and without the response
-/// adaptation an author writes.
-fn meaningful(data: JsonRef<'_>) -> Result<JsonValue, Error> {
+/// adaptation an author writes; without `media` too when `media` is the author's.
+fn meaningful(data: JsonRef<'_>, media: bool) -> Result<JsonValue, Error> {
     let mut out = String::from("{");
     let mut first = true;
     for member in data.members().into_iter().flatten() {
         let Some(name) = member.name.as_str() else {
             continue;
         };
-        if name.starts_with("x-") || matches!(name, "output" | "failure") {
+        if name.starts_with("x-")
+            || matches!(name, "output" | "failure")
+            || (media && name == "media")
+        {
             continue;
         }
         if !first {
@@ -1421,23 +1448,34 @@ fn meaningful(data: JsonRef<'_>) -> Result<JsonValue, Error> {
     out.push('}');
     JsonValue::parse(out).map_err(|_| Error::new(ErrorKind::Limit, "result-limit"))
 }
-/// What pull would write, keeping the binding's response adaptation and `x-` members, as
-/// JSON text.
-fn with_authored(data: JsonRef<'_>, written: JsonRef<'_>) -> Result<String, Error> {
+/// What pull would write, keeping the binding's response adaptation and `x-` members, and
+/// its `media` in place of pull's when `media` is the author's, as JSON text.
+fn with_authored(data: JsonRef<'_>, written: JsonRef<'_>, media: bool) -> Result<String, Error> {
     let authored = data.members().into_iter().flatten().filter(|member| {
         member
             .name
             .as_str()
             .is_some_and(|name| name.starts_with("x-") || matches!(name, "output" | "failure"))
     });
-    let mut out = String::from("{");
-    for (index, member) in written
+    let own_media = data
         .members()
         .into_iter()
         .flatten()
-        .chain(authored)
-        .enumerate()
-    {
+        .find(|member| media && member.name.as_str() == Some("media"));
+    let mut members = Vec::new();
+    for member in written.members().into_iter().flatten() {
+        match member.name.as_str() {
+            Some("media") if media => {}
+            Some("method") => {
+                members.push(member);
+                members.extend(own_media);
+            }
+            _ => members.push(member),
+        }
+    }
+    members.extend(authored);
+    let mut out = String::from("{");
+    for (index, member) in members.into_iter().enumerate() {
         if index > 0 {
             out.push(',');
         }
