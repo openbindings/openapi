@@ -734,3 +734,96 @@ async fn a_body_whose_every_key_is_not_a_media_type_is_unusable() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_parameter_list_holding_one_parameter_twice_is_unusable_and_named() {
+    // OA31-029: a parameter is identified by `name` and `in`, and a list holding one
+    // parameter twice is unusable, so the target depending on it is unusable (OA31-023): a
+    // kind rule, not this implementation's limit. Header names compare ignoring ASCII case
+    // (OA31-030). The report names the list and the parameter, and a call refuses for the
+    // same reason. Each list is judged on its own: an Operation parameter overriding a Path
+    // Item one is no repetition.
+    let slug =
+        json!({"name": "slug", "in": "path", "required": true, "schema": {"type": "string"}});
+    let header = |name: &str| json!({"name": name, "in": "header", "schema": {"type": "string"}});
+    let empty = json!({"204": {"description": "empty"}});
+    for version in ["3.1.2", "3.0.4"] {
+        let kind = if version.starts_with("3.0") {
+            openbindings_openapi::KIND_30
+        } else {
+            KIND_31
+        };
+        let document = json!({
+            "openapi": version,
+            "info": {"title": "Repeated", "version": "1"},
+            "servers": [{"url": "https://api.example.test"}],
+            "components": {"parameters": {"Slug": slug}},
+            "paths": {
+                "/items/{slug}/{slug}": {
+                    "patch": {"parameters": [slug, {"$ref": "#/components/parameters/Slug"}], "responses": empty},
+                    "delete": {"parameters": [slug, slug], "responses": empty}
+                },
+                "/notes": {
+                    "parameters": [header("X-Note"), header("x-note")],
+                    "get": {"responses": empty}
+                },
+                "/kept/{slug}": {
+                    "parameters": [slug],
+                    "get": {"parameters": [slug], "responses": empty}
+                }
+            }
+        })
+        .to_string();
+        let result = sdk::pulled(&OpenApi::default(), kind, &data(&document)).await;
+        let json = sdk::result_json(&result);
+        let mut omitted = json["report"]["omitted"].as_array().unwrap().clone();
+        omitted.sort_by_key(|e| e["details"]["target"].as_str().unwrap().to_owned());
+        let targets: Vec<_> = omitted
+            .iter()
+            .map(|e| e["details"]["target"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                "/paths/~1items~1{slug}~1{slug}/delete",
+                "/paths/~1items~1{slug}~1{slug}/patch",
+                "/paths/~1notes/get"
+            ],
+            "{version}"
+        );
+        for (entry, named) in omitted.iter().zip([
+            r#"The Operation Object's parameters list holds the parameter with name "slug" and in "path" twice."#,
+            r#"The Operation Object's parameters list holds the parameter with name "slug" and in "path" twice."#,
+            r#"The Path Item's parameters list holds the parameter with name "X-Note" and in "header" twice."#,
+        ]) {
+            assert_eq!(entry["status"], "implementation-unsupported", "{version}");
+            assert_eq!(
+                entry["reasonCode"], "openbindings.openapi.parameter-list-unusable",
+                "{version}"
+            );
+            let message = entry["message"].as_str().unwrap();
+            assert!(message.contains("(OA31-029)"), "{version}: {message}");
+            assert!(message.ends_with(named), "{version}: {message}");
+            assert!(!message.contains("not declared invalid"), "{version}: {message}");
+        }
+        assert!(sdk::binding_for(&result, "/kept/{slug}", "get").is_some());
+        // A call of such a target refuses before any request, for the same reason.
+        let request = sdk::request(
+            kind,
+            &data(&document),
+            &json!({"path": "/items/{slug}/{slug}", "method": "delete"}),
+            None,
+        );
+        let value = JsonValue::parse(r#"{"path":{"slug":"a"}}"#).unwrap();
+        let decided = OpenApi::default().pre_request(&request, Some(&value));
+        assert!(
+            matches!(
+                decided,
+                Ok(openbindings_openapi::PreRequest::Refused(
+                    "parameter-list-unusable"
+                ))
+            ),
+            "{version}: {decided:?}"
+        );
+    }
+}

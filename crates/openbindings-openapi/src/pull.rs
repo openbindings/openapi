@@ -530,11 +530,11 @@ impl<'a> Pull<'a> {
         let unit = &self.prepared.units[index];
         let profile = match &unit.profile {
             Ok(profile) => profile,
-            Err(reason) => return unassessed(reason, profile_message(reason)),
+            Err(reason) => return unassessed(reason, &self.explained(unit, reason)?),
         };
         let projection = match &self.projections[index] {
             Some(Ok(projection)) => projection,
-            Some(Err(reason)) => return unassessed(reason, profile_message(reason)),
+            Some(Err(reason)) => return unassessed(reason, &self.explained(unit, reason)?),
             None => return unassessed("profile-unsupported", PROFILE_UNSUPPORTED),
         };
         // `bound` read this data as a target form this implementation acts on.
@@ -746,7 +746,8 @@ impl<'a> Pull<'a> {
         let unit = &self.prepared.units[index];
         let projection = match (&unit.profile, &self.projections[index]) {
             (Err(reason), _) | (Ok(_), Some(Err(reason))) => {
-                return self.omit(unit.key.as_deref(), reason, profile_message(reason), unit);
+                let message = self.explained(unit, reason)?;
+                return self.omit(unit.key.as_deref(), reason, &message, unit);
             }
             (Ok(_), Some(Ok(projection))) => projection,
             (Ok(_), None) => {
@@ -907,6 +908,20 @@ impl<'a> Pull<'a> {
         self.charge(&entry)?;
         self.omitted.push(entry);
         Ok(())
+    }
+    /// What a report says of a target this implementation has no profile or projection
+    /// for: the reason's message ([`profile_message`]), followed by what the target's
+    /// declarations show of it, the parameter a list holds twice.
+    fn explained(&self, unit: &analysis::Unit, reason: &str) -> Result<String, Error> {
+        let mut message = profile_message(reason).to_owned();
+        if reason == analysis::PARAMETER_REPEATED
+            && let Some(repeated) =
+                analysis::repeated(&self.prepared.document, &unit.operation, self.control)?
+        {
+            message.push(' ');
+            message.push_str(&repeated.sentence());
+        }
+        Ok(message)
     }
     /// An implementation-unsupported omission of one target, or an exclusion when the
     /// reason is a kind's exclusion (OA31-132), which names the rule applying it.
@@ -1117,7 +1132,11 @@ fn profile_message(reason: &str) -> &'static str {
 
 /// The reasons a kind rule gives for leaving a target out, short of an exclusion, with what
 /// the report says of each; and the reasons a kind rule or this implementation may give.
-const KIND_RULES: [(&str, &str); 16] = [
+const KIND_RULES: [(&str, &str); 17] = [
+    (
+        crate::analysis::PARAMETER_REPEATED,
+        "A parameters list holds one parameter twice, by name and in, which makes the list unusable and the target with it (OA31-029).",
+    ),
     (
         crate::analysis::TRACE_UNSENDABLE,
         "The TRACE request requires content, a credential, a cookie or a header parameter, so it cannot be sent (OA31-109).",

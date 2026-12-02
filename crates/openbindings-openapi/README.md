@@ -516,7 +516,11 @@ parser would change it or no RFC 3986 URI holds it (`path-key-unusable`); litera
 non-ASCII, the one change the kinds allow, is not implemented. A Path Item
 whose `$ref` chain holds a field that changes a request (a method, `parameters` or
 `servers`) in two Path Items is unusable as a whole: every method it mounts, not only the
-one repeated (`ambiguous-path-item-merge`).
+one repeated (`ambiguous-path-item-merge`). A Path Item's or an Operation's `parameters`
+holding one parameter twice, by `name` and `in`, a header's name compared ignoring ASCII
+case, is unusable, and so is every target whose effective parameters it gives (OA31-029,
+`parameter-list-unusable`): a pull omits the target, naming the list and the parameter, and
+a call refuses. An Operation parameter replacing a Path Item one is no repetition.
 
 A server declared in a resource obtained by reference, such as a Path Item another
 document holds, is live input, whether the entry document is embedded or retrieved. It is
@@ -1455,7 +1459,8 @@ alternative naming an http scheme other than basic or bearer under `OA31-098`
 combination OAS marks `n/a` under `OA31-059` (`parameter-style-unusable`). A TRACE target requiring content, a credential, a cookie or a header parameter is omitted
 with `trace-unsendable` (OA31-109). An
 implementation-unsupported omission whose reason is a kind rule short of an exclusion, a
-"cannot be sent" pin or an unusable declaration such as `path-key-unusable` (OA31-091) or
+"cannot be sent" pin or an unusable declaration such as `path-key-unusable` (OA31-091),
+`parameter-list-unusable` (OA31-029, naming the parameter by `name` and `in`) or
 `request-body-dialect-unusable` (OA31-079), names that rule in its message; one whose reason may be a kind rule's or this
 implementation's (`server-profile-unimplemented`, `form-body-unimplemented`) says so; and
 only a reason of this implementation's alone says that no kind rule declares the target

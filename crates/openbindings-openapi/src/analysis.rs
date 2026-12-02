@@ -3,7 +3,7 @@ use dynamic_openapi_client::{
     Cancellation, Diagnostic, Document, Operation, ParameterLocation,
     diagnostics::Code,
     exact::{Value, ValueKind},
-    graph::{DocumentBuilder, ResourceInput},
+    graph::{DocumentBuilder, ReferenceKind, ResourceInput},
     inspect::Method,
     source::SourceFormat,
 };
@@ -153,6 +153,97 @@ pub(crate) enum QueryKind {
     DeepObject,
 }
 pub(crate) const TRACE_UNSENDABLE: &str = "trace-unsendable";
+/// The reason a target is unusable when the Path Item's or the Operation's `parameters`
+/// hold one parameter twice, which makes that list unusable (OA31-029).
+pub(crate) const PARAMETER_REPEATED: &str = "parameter-list-unusable";
+
+/// A parameter one list of a target holds twice (OA31-029).
+pub(crate) struct Repeated {
+    /// Whether the Operation Object's list holds it, else the Path Item's.
+    pub operation: bool,
+    /// Its `in` and its `name`, as the first of the two declares them.
+    pub location: String,
+    pub name: String,
+}
+impl Repeated {
+    /// What a report says of it: the list, and the parameter by `name` and `in`, quoted as
+    /// JSON strings since the document chooses them.
+    pub fn sentence(&self) -> String {
+        let quoted = |text: &str| serde_json_compat::to_string(text).unwrap_or_default();
+        format!(
+            "The {} parameters list holds the parameter with name {} and in {} twice.",
+            if self.operation {
+                "Operation Object's"
+            } else {
+                "Path Item's"
+            },
+            quoted(&self.name),
+            quoted(&self.location),
+        )
+    }
+}
+
+/// The first parameter the Path Item's or the Operation's `parameters` hold twice, in that
+/// order, identified by `in` and `name`, a header's name compared ignoring ASCII case
+/// (OA31-029, OA31-030). An entry whose reference does not resolve, or that lacks a string
+/// `in` or `name`, identifies nothing and is passed over.
+pub(crate) fn repeated(
+    document: &Document,
+    operation: &Operation,
+    control: &dyn WorkControl,
+) -> Result<Option<Repeated>, Error> {
+    let lists = operation.inspect();
+    for (list, of_operation) in [(lists.path_parameters, false), (lists.parameters, true)] {
+        // Each identity seen, with the name as its first declaration spells it.
+        let mut seen = BTreeMap::new();
+        for entry in list.iter().flat_map(|l| l.elements().into_iter().flatten()) {
+            check(control)?;
+            let Ok(parameter) = resolved(document, &entry, ReferenceKind::Parameter) else {
+                continue;
+            };
+            let field = |name| {
+                parameter
+                    .get(name)
+                    .and_then(|v| v.as_str().map(str::to_owned))
+            };
+            let (Some(location), Some(name)) = (field("in"), field("name")) else {
+                continue;
+            };
+            let compared = if location == "header" {
+                name.to_ascii_lowercase()
+            } else {
+                name.clone()
+            };
+            if let Some(first) = seen.insert((location.clone(), compared), name) {
+                return Ok(Some(Repeated {
+                    operation: of_operation,
+                    location,
+                    name: first,
+                }));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The declaration `value` stands for at a protocol position of `kind`: the value itself,
+/// or the target its Reference Object resolves to through the client.
+pub(crate) fn resolved(
+    document: &Document,
+    value: &Value,
+    kind: ReferenceKind,
+) -> Result<Value, Diagnostic> {
+    if value.get("$ref").is_none() {
+        return Ok(value.clone());
+    }
+    let id = value.source_context().id;
+    let resource = document
+        .resources()
+        .find(|r| r.root().source_context().id == id)
+        .ok_or_else(|| Diagnostic::new(Code::ResourceUnavailable))?;
+    let site = resource.protocol_at(&value.location().pointer, kind)?;
+    document.resolve_protocol(&site).map(|r| r.target)
+}
 
 pub(crate) struct Profile {
     /// OA31-109 permits only anonymous TRACE without content, cookies or header parameters.
@@ -701,14 +792,23 @@ fn profile(
     if kind == Kind::OpenApi30 && operation.value().get("responses").is_none() {
         return Err("operation-responses-absent".into());
     }
-    let d = operation
-        .describe_with_cancellation(stop.cancellation)
-        .map_err(|diagnostic| {
-            stopped(&diagnostic, "description-limit").map_or(
-                NoProfile::Unsupported("operation-description-unavailable"),
-                NoProfile::Stopped,
-            )
-        })?;
+    let d = match operation.describe_with_cancellation(stop.cancellation) {
+        Ok(d) => d,
+        Err(diagnostic) => {
+            if let Some(error) = stopped(&diagnostic, "description-limit") {
+                return Err(NoProfile::Stopped(error));
+            }
+            // A list holding one parameter twice is unusable (OA31-029), which the client
+            // refuses to describe; any other description it refuses is this
+            // implementation's to report.
+            return Err(
+                match repeated(document, operation, stop.control).map_err(NoProfile::Stopped)? {
+                    Some(_) => PARAMETER_REPEATED.into(),
+                    None => "operation-description-unavailable".into(),
+                },
+            );
+        }
+    };
     let entry = document.root().source_context().id;
     let security = d
         .security
