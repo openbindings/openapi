@@ -114,19 +114,20 @@ dependencies = [
 [[package]]
 name = "dynamic-openapi-client"
 version = "0.0.0"
-source = "git+https://github.com/openbindings/openapi-client?rev=1f3f5541450765c51cb593a3e9069b110ae2d139#1f3f5541450765c51cb593a3e9069b110ae2d139"
+source = "git+https://github.com/openbindings/openapi-client?rev=0931cd278101d519309581634e32fb83b6004a85#0931cd278101d519309581634e32fb83b6004a85"
 dependencies = [
  "base64",
  "fluent-uri",
  "granit-parser",
  "serde",
  "serde_json",
+ "url",
 ]
 
 [[package]]
 name = "dynamic-openapi-client-fetch"
 version = "0.0.0"
-source = "git+https://github.com/openbindings/openapi-client?rev=1f3f5541450765c51cb593a3e9069b110ae2d139#1f3f5541450765c51cb593a3e9069b110ae2d139"
+source = "git+https://github.com/openbindings/openapi-client?rev=0931cd278101d519309581634e32fb83b6004a85#0931cd278101d519309581634e32fb83b6004a85"
 dependencies = [
  "dynamic-openapi-client",
  "js-sys",

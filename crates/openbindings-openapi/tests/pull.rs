@@ -538,9 +538,7 @@ async fn a_body_only_multipart_types_the_kinds_exclude_can_carry_is_an_exclusion
         let value = openbindings::JsonValue::parse(r#"{"body":"AAE="}"#).unwrap();
         assert!(matches!(
             OpenApi::default().pre_request(&request, Some(&value)),
-            Ok(openbindings_openapi::PreRequest::Refused(
-                "request-media-excluded"
-            ))
+            Ok(openbindings_openapi::PreRequest::Refused(ref refusal)) if refusal.code() == "request-media-excluded"
         ));
     }
 }
@@ -640,9 +638,7 @@ async fn only_a_required_body_of_excluded_multipart_types_excludes_its_target() 
     let value = openbindings::JsonValue::parse(r#"{"body":{"a":1}}"#).unwrap();
     assert!(matches!(
         OpenApi::default().pre_request(&request, Some(&value)),
-        Ok(openbindings_openapi::PreRequest::Refused(
-            "request-media-unchosen"
-        ))
+        Ok(openbindings_openapi::PreRequest::Refused(ref refusal)) if refusal.code() == "request-media-unchosen"
     ));
 }
 
@@ -716,14 +712,12 @@ async fn a_body_whose_every_key_is_not_a_media_type_is_unusable() {
             let provider = OpenApi::default();
             assert!(matches!(
                 provider.pre_request(&request, Some(&value)),
-                Ok(openbindings_openapi::PreRequest::Refused(
-                    "request-media-unchosen"
-                ))
+                Ok(openbindings_openapi::PreRequest::Refused(ref refusal)) if refusal.code() == "request-media-unchosen"
             ));
             let decided = provider.pre_request(&request, None);
             match without {
                 Some(reason) => assert!(
-                    matches!(decided, Ok(openbindings_openapi::PreRequest::Refused(r)) if r == reason),
+                    matches!(decided, Ok(openbindings_openapi::PreRequest::Refused(ref r)) if r.code() == reason),
                     "{version} {path}: {decided:?}"
                 ),
                 None => assert!(
@@ -732,5 +726,286 @@ async fn a_body_whose_every_key_is_not_a_media_type_is_unusable() {
                 ),
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn a_parameter_list_holding_one_parameter_twice_is_unusable_and_named() {
+    // OA31-029: a parameter is identified by `name` and `in`, and a list holding one
+    // parameter twice is unusable, so the target depending on it is unusable (OA31-023): a
+    // kind rule, not this implementation's limit. Header names compare ignoring ASCII case
+    // (OA31-030). The report names the list and the parameter, and a call refuses for the
+    // same reason. Each list is judged on its own: an Operation parameter overriding a Path
+    // Item one is no repetition.
+    let slug =
+        json!({"name": "slug", "in": "path", "required": true, "schema": {"type": "string"}});
+    let header = |name: &str| json!({"name": name, "in": "header", "schema": {"type": "string"}});
+    let empty = json!({"204": {"description": "empty"}});
+    for version in ["3.1.2", "3.0.4"] {
+        let kind = if version.starts_with("3.0") {
+            openbindings_openapi::KIND_30
+        } else {
+            KIND_31
+        };
+        let document = json!({
+            "openapi": version,
+            "info": {"title": "Repeated", "version": "1"},
+            "servers": [{"url": "https://api.example.test"}],
+            "components": {"parameters": {"Slug": slug}},
+            "paths": {
+                "/items/{slug}/{slug}": {
+                    "patch": {"parameters": [slug, {"$ref": "#/components/parameters/Slug"}], "responses": empty},
+                    "delete": {"parameters": [slug, slug], "responses": empty}
+                },
+                "/notes": {
+                    "parameters": [header("X-Note"), header("x-note")],
+                    "get": {"responses": empty}
+                },
+                "/kept/{slug}": {
+                    "parameters": [slug],
+                    "get": {"parameters": [slug], "responses": empty}
+                }
+            }
+        })
+        .to_string();
+        let result = sdk::pulled(&OpenApi::default(), kind, &data(&document)).await;
+        let json = sdk::result_json(&result);
+        let mut omitted = json["report"]["omitted"].as_array().unwrap().clone();
+        omitted.sort_by_key(|e| e["details"]["target"].as_str().unwrap().to_owned());
+        let targets: Vec<_> = omitted
+            .iter()
+            .map(|e| e["details"]["target"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                "/paths/~1items~1{slug}~1{slug}/delete",
+                "/paths/~1items~1{slug}~1{slug}/patch",
+                "/paths/~1notes/get"
+            ],
+            "{version}"
+        );
+        for (entry, named) in omitted.iter().zip([
+            r#"The Operation Object's parameters list holds the parameter with name "slug" and in "path" twice."#,
+            r#"The Operation Object's parameters list holds the parameter with name "slug" and in "path" twice."#,
+            r#"The Path Item's parameters list holds the parameter with name "X-Note" and in "header" twice."#,
+        ]) {
+            assert_eq!(entry["status"], "implementation-unsupported", "{version}");
+            assert_eq!(
+                entry["reasonCode"], "openbindings.openapi.parameter-list-unusable",
+                "{version}"
+            );
+            let message = entry["message"].as_str().unwrap();
+            assert!(message.contains("(OA31-029)"), "{version}: {message}");
+            assert!(message.ends_with(named), "{version}: {message}");
+            assert!(!message.contains("not declared invalid"), "{version}: {message}");
+        }
+        assert!(sdk::binding_for(&result, "/kept/{slug}", "get").is_some());
+        // A call of such a target refuses before any request, for the same reason.
+        let request = sdk::request(
+            kind,
+            &data(&document),
+            &json!({"path": "/items/{slug}/{slug}", "method": "delete"}),
+            None,
+        );
+        let value = JsonValue::parse(r#"{"path":{"slug":"a"}}"#).unwrap();
+        let decided = OpenApi::default().pre_request(&request, Some(&value));
+        assert!(
+            matches!(
+                decided,
+                Ok(openbindings_openapi::PreRequest::Refused(ref refusal)) if refusal.code() == "parameter-list-unusable"
+            ),
+            "{version}: {decided:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn what_an_unresolved_reference_needs_is_named_by_its_absolute_uri() {
+    // The adapter fetches nothing, so a reference to a resource the host did not supply
+    // (OA31-016) does not resolve here. A target whose declarations depend on one is still
+    // omitted as before, and a schema that needs one is still left out, but each warning
+    // names every such resource by its absolute URI, resolved against the base of the
+    // document holding the reference (OA31-019), without its fragment. A relative
+    // reference in a document with no location cannot be resolved (OA31-020) and is named
+    // as written.
+    let empty = json!({"204": {"description": "empty"}});
+    let operations = json!({
+        "/search": {"get": {
+            "operationId": "search",
+            "parameters": [
+                {"$ref": "./shared.json#/components/parameters/Min"},
+                {"$ref": "../common/limits.json#/components/parameters/Max"}
+            ],
+            "responses": empty
+        }},
+        "/upload": {"post": {
+            "operationId": "upload",
+            "requestBody": {"required": true, "content": {"multipart/form-data": {
+                "schema": {"$ref": "./components/upload.json#/components/schemas/Upload"}
+            }}},
+            "responses": empty
+        }},
+        "/attachments": {"post": {
+            "operationId": "attach",
+            "requestBody": {"required": true, "content": {"multipart/form-data": {
+                "schema": {"type": "object", "properties": {"file": {"$ref": "./file.json"}}}
+            }}},
+            "responses": empty
+        }},
+        "/drafts": {"post": {
+            "operationId": "draft",
+            "requestBody": {"content": {"multipart/form-data": {
+                "schema": {"type": "object", "properties": {"text": {"$ref": "./note.json"}}}
+            }}},
+            "responses": empty
+        }},
+        "/factions": {"get": {
+            "operationId": "factions",
+            "responses": {"200": {"description": "ok", "content": {"application/json": {
+                "schema": {"type": "object", "properties": {
+                    "data": {"$ref": "../models/Faction.json"},
+                    "meta": {"$ref": "https://models.example.test/Meta.json#/x"}
+                }}
+            }}}}
+        }}
+    });
+    let message = |entries: &[Value], pointer: &str| -> String {
+        entries
+            .iter()
+            .find(|e| e["details"]["target"] == pointer)
+            .unwrap_or_else(|| panic!("{pointer}: {entries:?}"))["message"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let lossy = |result: &openbindings_source_pull::PullResult, binding: &str, code: &str| {
+        sdk::added(result)
+            .iter()
+            .find(|a| a["binding"] == binding)
+            .and_then(|a| a["lossy"].as_array().cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .find(|l| l["reasonCode"] == format!("openbindings.openapi.{code}"))
+            .map(|l| l["message"].as_str().unwrap().to_owned())
+            .unwrap_or_else(|| panic!("{binding} {code}: {:?}", sdk::added(result)))
+    };
+    for version in ["3.1.2", "3.0.4"] {
+        let kind = if version.starts_with("3.0") {
+            openbindings_openapi::KIND_30
+        } else {
+            KIND_31
+        };
+        let document = json!({
+            "openapi": version,
+            "info": {"title": "Split", "version": "1"},
+            "servers": [{"url": "https://api.example.test"}],
+            "paths": operations
+        });
+        // At a location, each resource is named by the URI its reference resolves to.
+        let at = sdk::source_data(
+            &document,
+            Some("https://specs.example.test/api/v1/root.json"),
+        );
+        let result = sdk::pulled(&OpenApi::default(), kind, &at).await;
+        let json = sdk::result_json(&result);
+        let omitted = json["report"]["omitted"].as_array().unwrap().clone();
+        assert_eq!(omitted.len(), 3, "{version}: {omitted:?}");
+        for entry in &omitted {
+            assert_eq!(entry["status"], "implementation-unsupported", "{version}");
+            let reason = if entry["details"]["target"] == "/paths/~1attachments/post" {
+                "form-body-unimplemented"
+            } else {
+                "operation-description-unavailable"
+            };
+            assert_eq!(
+                entry["reasonCode"],
+                format!("openbindings.openapi.{reason}"),
+                "{version}"
+            );
+        }
+        let search = message(&omitted, "/paths/~1search/get");
+        assert!(
+            search.ends_with(
+                "(OA31-016, OA31-020): https://specs.example.test/api/common/limits.json, https://specs.example.test/api/v1/shared.json."
+            ),
+            "{version}: {search}"
+        );
+        assert!(
+            !search.contains("not declared invalid"),
+            "{version}: {search}"
+        );
+        let upload = message(&omitted, "/paths/~1upload/post");
+        assert!(
+            upload.ends_with(": https://specs.example.test/api/v1/components/upload.json."),
+            "{version}: {upload}"
+        );
+        let attach = message(&omitted, "/paths/~1attachments/post");
+        assert!(
+            attach.ends_with(": https://specs.example.test/api/v1/file.json."),
+            "{version}: {attach}"
+        );
+        let draft = lossy(&result, "draft.api", "request-body-not-sendable");
+        assert!(
+            draft.ends_with(": https://specs.example.test/api/v1/note.json."),
+            "{version}: {draft}"
+        );
+        let factions = lossy(&result, "factions.api", "schema-not-projected");
+        assert!(
+            factions.ends_with(
+                ": https://models.example.test/Meta.json, https://specs.example.test/api/models/Faction.json."
+            ),
+            "{version}: {factions}"
+        );
+        // Without a location, a relative reference has no base and is named as written.
+        let embedded = sdk::source_data(&document, None);
+        let result = sdk::pulled(&OpenApi::default(), kind, &embedded).await;
+        let json = sdk::result_json(&result);
+        let omitted = json["report"]["omitted"].as_array().unwrap().clone();
+        let search = message(&omitted, "/paths/~1search/get");
+        assert!(
+            search.ends_with(
+                r#"cannot be resolved (OA31-020): "../common/limits.json#/components/parameters/Max", "./shared.json#/components/parameters/Min"."#
+            ),
+            "{version}: {search}"
+        );
+        let factions = lossy(&result, "factions.api", "schema-not-projected");
+        assert!(
+            factions.contains(": https://models.example.test/Meta.json.")
+                && factions.ends_with(r#"(OA31-020): "../models/Faction.json"."#),
+            "{version}: {factions}"
+        );
+        // A resource the host supplies resolves, and nothing is named.
+        let library = |name: &str| {
+            json!({
+                "openapi": version,
+                "info": {"title": "Library", "version": "1"},
+                "paths": {},
+                "components": {"parameters": {name: {
+                    "name": name.to_lowercase(), "in": "query", "schema": {"type": "integer"}
+                }}}
+            })
+            .to_string()
+            .into_bytes()
+        };
+        let mut options = Options::default();
+        options.resources = vec![
+            ResourceInput::at(
+                "https://specs.example.test/api/v1/shared.json",
+                library("Min"),
+            )
+            .unwrap(),
+            ResourceInput::at(
+                "https://specs.example.test/api/common/limits.json",
+                library("Max"),
+            )
+            .unwrap(),
+        ];
+        let result = sdk::pulled(&OpenApi::new(options).unwrap(), kind, &at).await;
+        assert!(
+            sdk::binding_for(&result, "/search", "get").is_some(),
+            "{version}: {:?}",
+            sdk::omissions(&result)
+        );
     }
 }

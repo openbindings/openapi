@@ -151,7 +151,7 @@ async fn a_refusal_has_a_static_reason_outside_the_portable_record() {
         assert!(
             matches!(
                 OpenApi::default().pre_request(&request, value.as_ref()),
-                Ok(PreRequest::Refused(r)) if r == reason
+                Ok(PreRequest::Refused(ref r)) if r.code() == reason
             ),
             "{case}: {:?}",
             OpenApi::default().pre_request(&request, value.as_ref())
@@ -193,7 +193,7 @@ fn a_ready_call_a_challenge_and_other_endings_are_told_apart() {
     // A retired label is an unknown kind, refused before anything else.
     assert!(matches!(
         provider.pre_request(&request(items.clone(), None, "local.openapi-3.1.r2"), None),
-        Ok(PreRequest::Refused("unsupported-kind"))
+        Ok(PreRequest::Refused(ref refusal)) if refusal.code() == "unsupported-kind"
     ));
     // A source the adapter cannot prepare gives its source check code.
     let mut options = Options::default();
@@ -202,7 +202,7 @@ fn a_ready_call_a_challenge_and_other_endings_are_told_apart() {
         OpenApi::new(options)
             .unwrap()
             .pre_request(&request(items.clone(), None, KIND_31), Some(&ready)),
-        Ok(PreRequest::Refused("source-limit"))
+        Ok(PreRequest::Refused(ref refusal)) if refusal.code() == "source-limit"
     ));
     // An absent binding is its own portable error, not a refusal.
     let absent = BindingRequest::new(request(items, None, KIND_31).interface, "absent");
@@ -303,5 +303,202 @@ async fn preflight_asks_for_a_server_among_several() {
     assert_eq!(
         sdk::server_choices(&challenge),
         ["https://other.example.test", ORIGIN]
+    );
+}
+
+/// The message a refusal carries, given that it refuses for `code`.
+fn refusal_message(
+    decided: Result<PreRequest, openbindings_invocation::InvocationError>,
+    code: &str,
+) -> String {
+    match decided {
+        Ok(PreRequest::Refused(ref refusal)) if refusal.code() == code => {
+            let message = refusal.message().expect("a message").to_owned();
+            assert_eq!(refusal.to_string(), format!("{code}: {message}"));
+            message
+        }
+        other => panic!("{code}: {other:?}"),
+    }
+}
+
+#[test]
+fn three_refusals_name_what_failed_and_never_a_supplied_value() {
+    // A server variable outside its enum, an undeclared one or one that is not a string
+    // (OA31-089); a body that cannot be sent under its media type (OA31-073, OA31-074); and
+    // more parameters than this implementation takes in one request (OA31-006). Each message
+    // names what the document or binding declares and the bounds, never what the caller
+    // supplied.
+    let empty = json!({"204": {"description": "empty"}});
+    let stage = json!({"default": "stable", "enum": ["stable", "preview"]});
+    let document = json!({
+        "openapi": "3.1.2",
+        "info": {"title": "Named", "version": "1"},
+        "servers": [{"url": "https://{stage}.named.example.test", "variables": {"stage": stage}}],
+        "paths": {
+            "/plain": {"get": {"responses": empty}},
+            "/multi": {"get": {
+                "servers": [
+                    {"url": "https://{stage}.one.example.test", "variables": {"stage": stage}},
+                    {"url": "https://{region}.two.example.test", "variables": {"region": {"default": "eu", "enum": ["eu", "us"]}}}
+                ],
+                "responses": empty
+            }},
+            "/note": {"put": {
+                "requestBody": {"required": true, "content": {"text/plain": {}}},
+                "responses": empty
+            }},
+            "/form": {"post": {
+                "requestBody": {"required": true, "content": {"application/x-www-form-urlencoded": {
+                    "schema": {"type": "object", "properties": {"file": {"type": "string"}}},
+                    "encoding": {"file": {"contentType": "application/octet-stream"}}
+                }}},
+                "responses": empty
+            }},
+            "/search": {"get": {
+                "parameters": [
+                    {"name": "a", "in": "query", "schema": {"type": "string"}},
+                    {"name": "b", "in": "query", "schema": {"type": "string"}},
+                    {"name": "c", "in": "query", "schema": {"type": "string"}}
+                ],
+                "responses": empty
+            }}
+        }
+    });
+    let data = sdk::source_data(&document, None);
+    let call = |binding: Value, context: Option<Value>, value: Option<&str>, options: Options| {
+        let request = sdk::request(KIND_31, &data, &binding, context.as_ref());
+        let value = value.map(input);
+        OpenApi::new(options)
+            .unwrap()
+            .pre_request(&request, value.as_ref())
+    };
+    let plain = json!({"path": "/plain", "method": "get"});
+    let variables = |v: Value| Some(json!({"server": {"variables": v}}));
+    let unadmitted = "server-variables-unadmitted";
+    // A value outside the enum names the variable and what the enum allows.
+    let message = refusal_message(
+        call(
+            plain.clone(),
+            variables(json!({"stage": "nightly"})),
+            None,
+            Options::default(),
+        ),
+        unadmitted,
+    );
+    assert_eq!(
+        message,
+        r#"Context gives the server variable "stage" of "https://{stage}.named.example.test" a value outside its enum, which allows "preview", "stable" (OA31-089)."#
+    );
+    assert!(!message.contains("nightly"));
+    // A name the server does not declare is never repeated; the declared ones are listed.
+    let message = refusal_message(
+        call(
+            plain.clone(),
+            variables(json!({"tenant-secret": "x"})),
+            None,
+            Options::default(),
+        ),
+        unadmitted,
+    );
+    assert_eq!(
+        message,
+        r#"Context gives a server variable the server "https://{stage}.named.example.test" does not declare; it declares "stage" (OA31-089)."#
+    );
+    // Several servers, none admitting the values: each one's reason.
+    let message = refusal_message(
+        call(
+            json!({"path": "/multi", "method": "get"}),
+            variables(json!({"stage": "nightly"})),
+            None,
+            Options::default(),
+        ),
+        unadmitted,
+    );
+    assert_eq!(
+        message,
+        r#"No effective server admits the server variables context gives. Context gives the server variable "stage" of "https://{stage}.one.example.test" a value outside its enum, which allows "preview", "stable" (OA31-089). Context gives a server variable the server "https://{region}.two.example.test" does not declare; it declares "region" (OA31-089)."#
+    );
+    // Bare text/plain carries no non-ASCII text (OA31-074).
+    let note = json!({"path": "/note", "method": "put"});
+    let message = refusal_message(
+        call(
+            note.clone(),
+            None,
+            Some(r#"{"body":"café"}"#),
+            Options::default(),
+        ),
+        "body-unsendable",
+    );
+    assert_eq!(
+        message,
+        "The body at /body cannot be sent as text/plain: it holds non-ASCII text, which needs charset=utf-8 in the media type (OA31-074)."
+    );
+    let message = refusal_message(
+        call(note, None, Some(r#"{"body":{"a":1}}"#), Options::default()),
+        "body-unsendable",
+    );
+    assert!(
+        message.contains("sends a string, and the body is not one (OA31-073)"),
+        "{message}"
+    );
+    // A form body is an object (OA31-073).
+    let form = json!({"path": "/form", "method": "post"});
+    let message = refusal_message(
+        call(
+            form.clone(),
+            None,
+            Some(r#"{"body":"file=x"}"#),
+            Options::default(),
+        ),
+        "body-unsendable",
+    );
+    assert_eq!(
+        message,
+        "The body at /body cannot be sent as application/x-www-form-urlencoded: a form body is an object, and the body is not one (OA31-073)."
+    );
+    // A member names its input pointer, wherever a member map takes the body from.
+    for (binding, at) in [
+        (form.clone(), "/body/file"),
+        (
+            json!({"path": "/form", "method": "post", "input": {"body": "upload"}}),
+            "/upload/file",
+        ),
+        (
+            json!({"path": "/form", "method": "post", "input": {"body": "*"}}),
+            "/file",
+        ),
+    ] {
+        let value = match at {
+            "/body/file" => r#"{"body":{"file":"not base64!"}}"#,
+            "/upload/file" => r#"{"upload":{"file":"not base64!"}}"#,
+            _ => r#"{"file":"not base64!"}"#,
+        };
+        let message = refusal_message(
+            call(binding, None, Some(value), Options::default()),
+            "body-unsendable",
+        );
+        assert_eq!(
+            message,
+            format!(
+                "The body member at {at} cannot be sent as application/x-www-form-urlencoded: this media type sends the octets a string in canonical Base64 encodes, and the value is not one (OA31-073)."
+            )
+        );
+        assert!(!message.contains("not base64!"));
+    }
+    // The bound and the count, never the parameters.
+    let mut options = Options::default();
+    options.limits.reference_steps = 2;
+    let message = refusal_message(
+        call(
+            json!({"path": "/search", "method": "get"}),
+            None,
+            Some(r#"{"query":{"a":"1","b":"2","c":"3"}}"#),
+            options,
+        ),
+        "parameter-limit",
+    );
+    assert_eq!(
+        message,
+        "The request names 3 parameters, more than the 2 this implementation takes in one request (limits.reference_steps)."
     );
 }

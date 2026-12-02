@@ -442,10 +442,56 @@ async fn an_occupied_binding_key_is_disclosed_not_renamed() {
     );
     assert_eq!(omitted["item"], "operations/health");
     assert!(omitted.get("existing").is_none());
+    // The report names the binding that holds the key, and its source.
+    assert_eq!(
+        omitted["message"],
+        "The document already has binding health.api, bound to source other, under this target's generated key."
+    );
+    assert_eq!(omitted["details"]["binding"], "bindings/health.api");
     assert_eq!(sdk::added(&pulled.result).len(), 2);
     assert_eq!(
         pulled.document.binding("health.api").unwrap().source_key(),
         "other"
+    );
+}
+
+#[tokio::test]
+async fn a_replaced_source_s_own_unmatched_binding_holding_the_key_is_named() {
+    // After a source is replaced, its binding of a path the new description no longer has
+    // is unmatched, and still holds the key the moved target generates. The key is never
+    // changed; the omission names the binding that holds it.
+    let document = adopted().await;
+    let mut api: Value = serde_json_compat::from_str(PARCELS).unwrap();
+    let health = api["paths"]["/health"].take();
+    api["paths"].as_object_mut().unwrap().remove("/health");
+    api["paths"]["/status"] = health;
+    let replaced = edit(
+        &document,
+        &[Edit::set(
+            &["sources", sdk::SOURCE, "data"],
+            value(&json!({"document": api.to_string()})),
+        )],
+    );
+    let (result, pulled) = report(replaced).await;
+    assert!(!pulled.complete());
+    assert!(existing(&result).contains(&(
+        "health.api".to_owned(),
+        "unmatched".to_owned(),
+        Some("openbindings.openapi.target-absent".to_owned())
+    )));
+    let omitted = &result["report"]["omitted"][0];
+    assert_eq!(
+        omitted["reasonCode"],
+        "openbindings.openapi.binding-key-occupied"
+    );
+    assert_eq!(omitted["details"]["target"], "/paths/~1status/get");
+    assert_eq!(omitted["details"]["binding"], "bindings/health.api");
+    assert_eq!(
+        omitted["message"],
+        format!(
+            "The document already has binding health.api, bound to source {}, under this target's generated key.",
+            sdk::SOURCE
+        )
     );
 }
 
@@ -599,4 +645,109 @@ async fn a_report_beyond_the_result_budget_fails_even_with_nothing_added() {
         (error.kind(), error.code()),
         (openbindings_openapi::ErrorKind::Limit, "pull-report-limit")
     );
+}
+
+/// Each existing entry's binding or schema, with its status.
+fn statuses(result: &Value) -> Vec<(String, String)> {
+    result["report"]["existing"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|entry| {
+            let item = match (entry["binding"].as_str(), entry["schema"].as_str()) {
+                (Some(binding), _) => format!("bindings/{binding}"),
+                (_, Some(schema)) => format!("schemas/{schema}"),
+                _ => panic!("{entry}"),
+            };
+            (item, entry["status"].as_str().unwrap().to_owned())
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_schema_the_document_holds_under_another_name_is_not_judged_by_the_offered_key() {
+    // The Source Puller's reference rule: a reference spelled differently on the two sides
+    // is followed, and a change behind a reference is reported once, at its target's own
+    // entry. A document that holds the source's `Item` as `WarehouseItem`, beside an `Item`
+    // of its own, relies on nothing under `Item`, so that entry is not listed; the
+    // `Supplier` both spell alike is.
+    let stock = json!({
+        "openapi": "3.1.2",
+        "info": {"title": "Stock", "version": "1"},
+        "servers": [{"url": "https://stock.example.test"}],
+        "paths": {"/stock/{sku}": {"get": {
+            "operationId": "getStock",
+            "parameters": [{"name": "sku", "in": "path", "required": true, "schema": {"type": "string"}}],
+            "responses": {"200": {"description": "ok", "content": {"application/json": {
+                "schema": {"$ref": "#/components/schemas/Item"}
+            }}}}
+        }}},
+        "components": {"schemas": {
+            "Item": {"type": "object", "properties": {
+                "sku": {"type": "string"},
+                "supplier": {"$ref": "#/components/schemas/Supplier"}
+            }},
+            "Supplier": {"type": "object", "properties": {"name": {"type": "string"}}}
+        }}
+    })
+    .to_string();
+    let adopted = sdk::pull_new(&OpenApi::default(), KIND_31, &data(&stock))
+        .await
+        .ok()
+        .unwrap()
+        .document;
+    let item = adopted.schema("Item").unwrap().json().text().to_owned();
+    // Control: a reference spelled alike on both sides is a leaf, listed at the top level
+    // and nested, and a change behind the nested one is reported at its own entry.
+    let (result, pulled) = report(adopted.clone()).await;
+    assert!(pulled.complete());
+    assert_eq!(
+        statuses(&result),
+        [
+            ("bindings/getStock.api".to_owned(), "current".to_owned()),
+            ("schemas/Item".to_owned(), "current".to_owned()),
+            ("schemas/Supplier".to_owned(), "current".to_owned()),
+        ]
+    );
+    let changed = edit(
+        &adopted,
+        &[Edit::set(
+            &["schemas", "Supplier"],
+            value(&json!({"type": "object"})),
+        )],
+    );
+    let (result, _) = report(changed).await;
+    assert_eq!(
+        statuses(&result),
+        [
+            ("bindings/getStock.api".to_owned(), "current".to_owned()),
+            ("schemas/Item".to_owned(), "current".to_owned()),
+            ("schemas/Supplier".to_owned(), "stale".to_owned()),
+        ]
+    );
+    // The document holds the source's `Item` as `WarehouseItem`, and another `Item`.
+    let renamed = edit(
+        &adopted,
+        &[
+            Edit::set(
+                &["schemas", "WarehouseItem"],
+                JsonValue::parse(item).unwrap(),
+            ),
+            Edit::set(&["schemas", "Item"], value(&json!({"type": "string"}))),
+            Edit::set(
+                &["operations", "getStock", "output"],
+                value(&json!({"$ref": "#/schemas/WarehouseItem"})),
+            ),
+        ],
+    );
+    let (result, pulled) = report(renamed).await;
+    assert!(pulled.complete(), "{result}");
+    assert_eq!(
+        statuses(&result),
+        [
+            ("bindings/getStock.api".to_owned(), "current".to_owned()),
+            ("schemas/Supplier".to_owned(), "current".to_owned()),
+        ]
+    );
+    assert!(result["additions"].as_object().unwrap().is_empty());
 }

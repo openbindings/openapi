@@ -753,9 +753,7 @@ async fn a_target_whose_every_server_is_another_protocols_needs_a_callers_base_u
                 assert!(
                     matches!(
                         OpenApi::default().pre_request(&request, None),
-                        Ok(openbindings_openapi::PreRequest::Refused(
-                            "server-scheme-excluded"
-                        ))
+                        Ok(openbindings_openapi::PreRequest::Refused(ref refusal)) if refusal.code() == "server-scheme-excluded"
                     ),
                     "{version} {servers} {context:?}"
                 );
@@ -784,9 +782,7 @@ async fn a_target_whose_every_server_is_another_protocols_needs_a_callers_base_u
             assert!(
                 matches!(
                     strict.pre_request(&request, None),
-                    Ok(openbindings_openapi::PreRequest::Refused(
-                        "server-scheme-excluded"
-                    ))
+                    Ok(openbindings_openapi::PreRequest::Refused(ref refusal)) if refusal.code() == "server-scheme-excluded"
                 ),
                 "{version} {servers}"
             );
@@ -1404,9 +1400,7 @@ async fn a_host_can_refuse_a_callers_base_url_and_never_offer_one() {
         assert!(
             matches!(
                 strict().pre_request(&request, None),
-                Ok(openbindings_openapi::PreRequest::Refused(
-                    "caller-base-url-refused"
-                ))
+                Ok(openbindings_openapi::PreRequest::Refused(ref refusal)) if refusal.code() == "caller-base-url-refused"
             ),
             "{version}"
         );
@@ -1437,9 +1431,7 @@ async fn a_host_can_refuse_a_callers_base_url_and_never_offer_one() {
         assert!(
             matches!(
                 strict().pre_request(&request, None),
-                Ok(openbindings_openapi::PreRequest::Refused(
-                    "server-needs-base-url"
-                ))
+                Ok(openbindings_openapi::PreRequest::Refused(ref refusal)) if refusal.code() == "server-needs-base-url"
             ),
             "{version}"
         );

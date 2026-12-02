@@ -14,7 +14,7 @@ A host names this crate alone. It re-exports what a transport and the options ne
 the one client revision it is built with: `Cancellation`, `Diagnostic`, `Header`,
 `Outcome`, `Limits`, `GraphLimits`, `ResourceInput`, and the client's `transport` and
 `diagnostics` modules. A transport companion, the client's reqwest companion on a native
-host or its Fetch companion in a Worker, must come from that same revision (`1f3f554`
+host or its Fetch companion in a Worker, must come from that same revision (`0931cd2`
 today), or its types are not these.
 
 **One source, one transport.** An `OpenApi` provider holds one source's analysis and, once
@@ -85,12 +85,29 @@ still refuse its input before any challenge, and only the call meets a 401.
 **Refusals.** A call refused before any request ends with `ERR_REFUSED` and no data, the
 portable record (K5). The reason stays outside that record: `OpenApi::pre_request(&request,
 input)` runs every step a call takes before its first request, in the call's order, sends
-nothing and enters no transport, and returns `PreRequest::Ready`, `PreRequest::Refused(code)`
-with a static reason such as `parameter-required-absent`, `body-unsendable`,
-`credentials-origin-invalid`, `credential-unsendable` or a source check code such as
-`source-limit`, or `PreRequest::Challenge` with the challenge the call would complete with.
-A host that gets `ERR_REFUSED` asks it with the same request and input value for a message
-to show. Only the call shows a second input value or a transport's own refusal. A source
+nothing and enters no transport, and returns `PreRequest::Ready`,
+`PreRequest::Refused(refusal)`, or `PreRequest::Challenge` with the challenge the call would
+complete with. A `Refusal`'s `code()` is a static reason such as
+`parameter-required-absent`, `body-unsendable`, `credentials-origin-invalid`,
+`credential-unsendable` or a source check code such as `source-limit`; for three codes its
+`message()` names what failed, and its `Display` is the code, then `: ` and the message:
+
+- `server-variables-unadmitted` names the server URL as declared and the variable whose
+  value an `enum` excludes, with the values the `enum` allows, or, for a name the server
+  does not declare, the variables it declares; with several servers, each one's reason.
+- `body-unsendable` names where the body is in the input value (`/body`, the member a
+  member map names, or the input members no other slot names), or the member of a form
+  body that caused it, the media type, and why: a JSON type the content table's row does
+  not admit (OA31-073), non-ASCII text that bare `text/plain` cannot carry without
+  `charset=utf-8` (OA31-074), a `charset` other than UTF-8 or US-ASCII, a string that is
+  not canonical Base64, or the client limit passed with its bound.
+- `parameter-limit` names how many parameters the request names and the bound,
+  `limits.reference_steps`.
+
+A message names only what the document or binding declares, bounds and counts, and JSON
+Pointers into the input value: never a value the caller supplied as input, context or
+credentials. A host that gets `ERR_REFUSED` asks `pre_request` with the same request and
+input value for a reason to show. Only the call shows a second input value or a transport's own refusal. A source
 check (`SourceCheckerExt`) reports why a source is refused, and a pull why each target is
 not offered, with `openbindings.openapi.*` codes.
 
@@ -440,8 +457,9 @@ gives the client its URL Standard serialization as the request's base URL.
   `server.baseUrl` alone.
 - A variable takes the value supplied for it, else its `default`. A supplied value
   outside a declared `enum`, a non-string value, or a name the chosen server does not
-  declare refuses before any request. A declared variable the URL does not use changes
-  nothing.
+  declare refuses before any request (`server-variables-unadmitted`), naming the variable
+  and the values its `enum` allows, or the variables the server declares. A declared
+  variable the URL does not use changes nothing.
 - With several effective servers, the caller chooses one at context `server`. Without a
   choice the result is a challenge whose `server` is two titled `oneOf` branches: a
   declared server, asking for `server.url` with an `enum` of the declared URLs this
@@ -516,7 +534,11 @@ parser would change it or no RFC 3986 URI holds it (`path-key-unusable`); litera
 non-ASCII, the one change the kinds allow, is not implemented. A Path Item
 whose `$ref` chain holds a field that changes a request (a method, `parameters` or
 `servers`) in two Path Items is unusable as a whole: every method it mounts, not only the
-one repeated (`ambiguous-path-item-merge`).
+one repeated (`ambiguous-path-item-merge`). A Path Item's or an Operation's `parameters`
+holding one parameter twice, by `name` and `in`, a header's name compared ignoring ASCII
+case, is unusable, and so is every target whose effective parameters it gives (OA31-029,
+`parameter-list-unusable`): a pull omits the target, naming the list and the parameter, and
+a call refuses. An Operation parameter replacing a Path Item one is no repetition.
 
 A server declared in a resource obtained by reference, such as a Path Item another
 document holds, is live input, whether the entry document is embedded or retrieved. It is
@@ -1410,7 +1432,10 @@ gains a meaning it did not have. What cannot be carried is left out and the addi
 discloses it as `openbindings.openapi.schema-not-projected`: a reference that does not
 resolve here, a dynamic reference that needs runtime scope, a schema in a dialect other
 than OAS 3.1's or JSON Schema 2020-12 (written as `{}`), or a keyword value JSON Schema
-2020-12's meta-schemas reject.
+2020-12's meta-schemas reject. A schema whose only content is such a reference is written
+as `{}`, which every value satisfies, so the projection claims nothing the source does not:
+the kinds read the request by each value's own JSON type and a response by its media
+(OA31-121), and a response schema is not among a target's dependencies (OA31-023).
 
 Other disclosures, each once per addition: `response-headers-not-projected` when the
 success responses declare headers, which no output carries; `response-schema-not-projected`
@@ -1442,7 +1467,9 @@ schema it needs is held in the document under the same key with another shape, i
 omitted as a `conflict` (`schema-conflict`) naming that entry. When the document already
 has a binding under the target's binding key, the target is omitted as
 implementation-unsupported with `openbindings.openapi.binding-key-occupied`; the key is
-never changed to avoid it. Implementation-unsupported omissions carry the target's
+never changed to avoid it. Its message names that binding and the source it binds, which
+may be the pulled source's own binding left unmatched after the source was replaced, and
+`details.binding` labels it, `bindings/<key>`. Implementation-unsupported omissions carry the target's
 operation pointer as `details.target` and, when it has one, its key as `item`. Each
 webhook is reported as `excluded` under rule `OA31-025`. So is a target that needs
 something else the kinds' exclusions table lists (OA31-132), under the rule that applies
@@ -1455,11 +1482,25 @@ alternative naming an http scheme other than basic or bearer under `OA31-098`
 combination OAS marks `n/a` under `OA31-059` (`parameter-style-unusable`). A TRACE target requiring content, a credential, a cookie or a header parameter is omitted
 with `trace-unsendable` (OA31-109). An
 implementation-unsupported omission whose reason is a kind rule short of an exclusion, a
-"cannot be sent" pin or an unusable declaration such as `path-key-unusable` (OA31-091) or
+"cannot be sent" pin or an unusable declaration such as `path-key-unusable` (OA31-091),
+`parameter-list-unusable` (OA31-029, naming the parameter by `name` and `in`) or
 `request-body-dialect-unusable` (OA31-079), names that rule in its message; one whose reason may be a kind rule's or this
-implementation's (`server-profile-unimplemented`, `form-body-unimplemented`) says so; and
+implementation's (`server-profile-unimplemented`, `form-body-unimplemented`,
+`operation-description-unavailable`) says so; and
 only a reason of this implementation's alone says that no kind rule declares the target
-invalid or excludes it. A report is exhaustive when the
+invalid or excludes it.
+
+The adapter fetches nothing, so a reference to a resource the host did not supply
+(`Options::resources`, OA31-016) does not resolve here, and a relative one in a source with
+no `location` has no base and cannot be resolved at all (OA31-020). An omission names what
+the declarations its target depends on need: its parameters at both levels and their
+schemas, its request body and its media's schemas, its Response Objects and the security
+schemes its requirements name. A `schema-not-projected` disclosure names what the schemas
+it left out need, and a `request-body-not-sendable` one what the request body needs. Each
+resource is named by its absolute URI, resolved against the base of the document or
+schema holding the reference (OA31-019), without its fragment or any userinfo; each
+reference with no base is named as written. The classification and code stay what they
+were: the target is still omitted, or the schema still left out. A report is exhaustive when the
 supplied resources establish every interaction; otherwise its limitation is
 `openbindings.openapi.inventory-incomplete`, with the resources that would establish
 more.
@@ -1500,7 +1541,12 @@ relies on is listed too: `current`, or `stale` with the schema pull would write
 (`dangerous`). Comparisons follow the comparison profile's identical mode with the source
 puller's reference rule: a reference to a relocated key, spelled the same at the same
 place on both sides, is a leaf, so a change behind it is reported once, at the schema's
-own entry; every other reference is followed. A comparison that cannot finish, such as one
+own entry; every other reference is followed. An addition, or a proposal carrying an input
+or output, relies on every key the schemas it carries reach. A binding judged without
+such a proposal, or one realizing an existing operation, relies only on the keys its
+comparison kept as leaves, and a listed entry's comparison may rely on further keys in
+turn. So a document holding the source's `Item` as `WarehouseItem`, beside an `Item` of
+its own, has that `Item` neither listed nor judged stale. A comparison that cannot finish, such as one
 through a reference cycle, makes the entry unassessed. Annotations an author adds never
 make an entry stale.
 
