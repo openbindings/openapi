@@ -83,8 +83,8 @@ python3 tools/verify-openapi-invocation-only.py
 
 The verifiers generate independent consumers under `target/`, preserve selected
 lockfile versions, and check a single source identity for each SDK package and the
-exact client revision. They run each consumer's tests and lints, check that core gains
-no OpenAPI dependency and that the minimal consumer needs no evaluator, reqwest, Tokio
+exact client revision. They run each consumer's tests and lints, check that the `openbindings`
+crate gains no OpenAPI dependency and that the minimal consumer needs no evaluator, reqwest, Tokio
 or Wasm runtime, and with `--wasm` run the consumer's Node/Wasm probe. Each writes a
 receipt with the hashes of the inputs it tested, the commit checked out and its
 commands; with `--wasm` it also keeps the probe's summaries, such as the kinds the

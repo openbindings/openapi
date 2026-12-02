@@ -1665,7 +1665,7 @@ fn admitted(name: &str, value: &Value) -> bool {
         _ => true,
     }
 }
-/// A relocated name made to fit the core key grammar.
+/// A relocated name made to fit the OpenBindings key grammar.
 fn base_name(name: &str) -> String {
     if name.is_empty() {
         "Schema".into()

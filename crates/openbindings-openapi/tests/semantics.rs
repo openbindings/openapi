@@ -529,7 +529,7 @@ async fn incomplete_headers_and_pre_cancel_are_not_success() {
 // no verdict, naming the schema that holds the reference. Plain invocation checks on the
 // first value, so an input refusal precedes the provider call and an output refusal
 // follows it; either way the value is withheld as unresolved. (A same-document reference
-// that identifies no schema makes no conformant document under core OBI-12.)
+// that identifies no schema makes no conformant document under OpenBindings OBI-12.)
 #[tokio::test]
 async fn defective_author_references_withhold_values_and_preserve_unresolved_errors() {
     use openbindings::{NoVerdictReason, ValueOutcome};

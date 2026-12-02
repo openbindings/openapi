@@ -3,7 +3,7 @@
 //! This optional adapter implements two private kinds, [`KIND_31`] for OpenAPI 3.1
 //! descriptions and [`KIND_30`] for OpenAPI 3.0 descriptions. Their meaning is documented
 //! in the package README; they are not a published binding standard.
-//! Core remains unaware of OpenAPI, transport and operation effects.
+//! The `openbindings` crate remains unaware of OpenAPI, transport and operation effects.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 

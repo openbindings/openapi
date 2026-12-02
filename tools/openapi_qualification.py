@@ -239,9 +239,9 @@ def qualify(name):
         run("consumer-lint-" + example.stem, ["cargo", "clippy", "--locked", "--offline", "--example", example_name, "--", *lints], consumer)
         if example.stem == "author":
             run("consumer-author", ["cargo", "run", "--locked", "--offline", "--example", "author"], consumer)
-    tree = run("core-isolation", ["cargo", "tree", "--locked", "--offline", "-p", "openbindings", "--edges", "normal"], consumer)
+    tree = run("openbindings-isolation", ["cargo", "tree", "--locked", "--offline", "-p", "openbindings", "--edges", "normal"], consumer)
     if "dynamic-openapi-client" in tree or "openbindings-openapi" in tree:
-        raise SystemExit("OpenAPI dependency leaked into core")
+        raise SystemExit("OpenAPI dependency leaked into the openbindings crate")
     probe_report = None
     if args.wasm:
         if not args.tsc.is_file():
