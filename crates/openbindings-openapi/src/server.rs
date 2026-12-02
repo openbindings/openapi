@@ -91,11 +91,51 @@ impl Server {
             + 64;
         variables(&self.variables, duplicates.saturating_add(own))
     }
-    /// The server as a challenge offers it.
+    /// The server as a challenge offers it, with the variables a caller may give it: each
+    /// its URL substitutes, by name, with the values every declaration of the URL allows and
+    /// the default they share (OA31-088, OA31-089). A variable a later declaration of the URL
+    /// does not declare, or one no value satisfies every declaration of, cannot be given, so
+    /// it is not offered.
     pub fn declared(&self) -> crate::challenge::Declared<'_> {
+        let variables = self
+            .variables
+            .iter()
+            .filter(|(_, variable)| variable.used)
+            .filter_map(|(name, variable)| {
+                let mut allowed: Option<Vec<&str>> = variable
+                    .allowed
+                    .as_ref()
+                    .map(|values| values.iter().map(String::as_str).collect());
+                let mut default = Some(variable.default.as_str());
+                for declared in &self.duplicates {
+                    let other = declared.get(name)?;
+                    if let Some(limit) = &other.allowed {
+                        allowed = Some(match allowed {
+                            None => limit.iter().map(String::as_str).collect(),
+                            Some(values) => values
+                                .into_iter()
+                                .filter(|value| limit.contains(*value))
+                                .collect(),
+                        });
+                    }
+                    if other.default != variable.default {
+                        default = None;
+                    }
+                }
+                if allowed.as_ref().is_some_and(Vec::is_empty) {
+                    return None;
+                }
+                Some(crate::challenge::Variable {
+                    name,
+                    allowed,
+                    default,
+                })
+            })
+            .collect();
         crate::challenge::Declared {
             url: &self.url,
             description: self.description.as_deref(),
+            variables,
         }
     }
     fn variable(&self, name: &str) -> Option<&Variable> {
@@ -923,20 +963,20 @@ impl<'a> Choice<'a> {
             .and_then(|v| v.get(name))
             .and_then(JsonRef::as_str)
     }
-    /// The supplied variables the server's URL substitutes, each name and value as JSON text,
-    /// which a challenge requires again unchanged. A supplied value for a variable the URL
-    /// does not use changes nothing and is left out, so a challenge never repeats it.
+    /// The supplied variables the server's URL substitutes, each name and its value as JSON
+    /// text, which a challenge requires again unchanged. A supplied value for a variable the
+    /// URL does not use changes nothing and is left out, so a challenge never repeats it.
     pub fn kept(&self, server: &Server) -> Vec<(&'a str, &'a str)> {
         self.variables
             .into_iter()
             .flat_map(|v| v.members().into_iter().flatten())
-            .filter(|m| {
-                m.name
-                    .as_str()
-                    .and_then(|name| server.variable(name))
+            .filter_map(|m| {
+                let name = m.name.as_str()?;
+                server
+                    .variable(name)
                     .is_some_and(|v| v.used)
+                    .then(|| (name, m.value.text()))
             })
-            .map(|m| (m.name.text(), m.value.text()))
             .collect()
     }
     /// The fields of this choice that decided the destination, as JSON text: the `url`
@@ -962,14 +1002,14 @@ impl<'a> Choice<'a> {
         Some(text)
     }
 }
-/// A JSON object of members already spelled as JSON text.
+/// A JSON object of members named by `name`, with values already spelled as JSON text.
 fn object<'t>(members: impl Iterator<Item = (&'t str, &'t str)>) -> String {
     let mut text = String::from("{");
     for (i, (name, value)) in members.enumerate() {
         if i > 0 {
             text.push(',');
         }
-        text.push_str(name);
+        text.push_str(&quoted(name));
         text.push(':');
         text.push_str(value);
     }
@@ -1056,7 +1096,7 @@ pub(crate) fn choose<'s, 'c>(
                 .collect();
             let kept = kept
                 .into_iter()
-                .map(|m| (m.name.text(), m.value.text()))
+                .filter_map(|m| Some((m.name.as_str()?, m.value.text())))
                 .collect();
             return Ok(Chosen::Ask(offered, kept));
         }

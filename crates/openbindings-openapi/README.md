@@ -464,11 +464,15 @@ gives the client its URL Standard serialization as the request's base URL.
   choice the result is a challenge whose `server` is titled `oneOf` branches: one for
   each declared server this implementation can use, in document order, titled by its URL
   as written, with the Server Object's `description` when it gives one, asking for that
-  `server.url`; and a base URL of the caller's own. Variables already supplied
+  `server.url`; and a base URL of the caller's own. Each declared server's branch also
+  offers `server.variables` (OA31-088, OA31-089): every variable its URL substitutes, a
+  string with the declared `enum` and `default`, optional, so a caller can choose a
+  value rather than have the default sent unasked. Variables already supplied
   are asked for again as a constant, and only declarations that declare each of them,
   with a value their `enum` allows, are offered; when none does, the call refuses. Each
-  branch is closed, as a `server` with another member is refused, so a caller merging an
-  answer into the context it holds replaces `server` whole.
+  branch, and its `variables`, is closed, as a `server` with another member, or a
+  variable the server does not declare, is refused, so a caller merging an answer into
+  the context it holds replaces `server` whole.
 
 The context's `server` is an object with optional members:
 

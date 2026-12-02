@@ -530,6 +530,72 @@ async fn a_server_choice_offers_each_declared_server_in_document_order_with_its_
 }
 
 #[tokio::test]
+async fn a_server_choice_offers_the_variables_each_server_substitutes() {
+    // Context `server` elects a server and its variable values (OA31-088, OA31-089), so the
+    // challenge offers each declared server's variables beside its URL: optional, each a
+    // string with its declared enum and default. A value outside the enum, or a variable
+    // the server does not declare, would refuse; the schema admits neither.
+    for (kind, version) in KINDS {
+        let document = ping(
+            version,
+            Some(json!([
+                {"url": "https://{account}.example.test/{stage}", "variables": {
+                    "account": {"default": "apiexamples"},
+                    "stage": {"default": "v1", "enum": ["v1", "v2"]},
+                    "unused": {"default": "x"}
+                }},
+                {"url": "https://static.example.test"}
+            ])),
+        );
+        let src = source(kind, &document, None);
+        let error = targets(&src, "/ping", "get", None).await.unwrap_err();
+        let branches = sdk::server_branches(&challenge(&error));
+        assert_eq!(
+            branches[0]["properties"]["variables"],
+            json!({
+                "type": "object",
+                "properties": {
+                    "account": {"type": "string", "default": "apiexamples"},
+                    "stage": {"type": "string", "enum": ["v1", "v2"], "default": "v1"}
+                },
+                "additionalProperties": false
+            }),
+            "{version}"
+        );
+        assert_eq!(branches[0]["required"], json!(["url"]), "{version}");
+        assert!(
+            branches[1]["properties"].get("variables").is_none(),
+            "{version}"
+        );
+        // An answer the schema admits proceeds with the values it gives.
+        let answer = served(json!({
+            "url": "https://{account}.example.test/{stage}",
+            "variables": {"account": "storeframework", "stage": "v2"}
+        }));
+        let schema =
+            openbindings::JsonValue::parse(challenge(&error)["schema"].to_string()).unwrap();
+        assert!(sdk::satisfies(&schema, &answer.to_string()), "{version}");
+        for refused in [
+            json!({"stage": "v3"}),
+            json!({"region": "eu"}),
+            json!({"stage": 2}),
+        ] {
+            let mut refused_answer = answer.clone();
+            refused_answer["server"]["variables"] = refused.clone();
+            assert!(
+                !sdk::satisfies(&schema, &refused_answer.to_string()),
+                "{version} {refused}"
+            );
+        }
+        assert_eq!(
+            targets(&src, "/ping", "get", Some(&answer)).await.unwrap(),
+            "https://storeframework.example.test/v2/ping",
+            "{version}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn several_servers_are_chosen_by_url_at_the_server_point() {
     for (kind, version) in KINDS {
         let document = ping(

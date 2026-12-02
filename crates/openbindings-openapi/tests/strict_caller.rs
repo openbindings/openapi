@@ -420,7 +420,12 @@ async fn supplied_variables_survive_a_server_choice() {
                     "type": "object",
                     "properties": {
                         "url": {"type": "string", "enum": [url]},
-                        "variables": {"const": {"region": "two"}}
+                        "variables": {
+                            "type": "object",
+                            "properties": {"region": {"const": "two"}},
+                            "required": ["region"],
+                            "additionalProperties": false
+                        }
                     },
                     "required": ["url", "variables"],
                     "additionalProperties": false
