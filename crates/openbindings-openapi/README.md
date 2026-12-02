@@ -32,8 +32,8 @@ embeds it as `document`, with `location` set to where it was retrieved when its 
 URLs are relative.
 
 **Hosts.** [`examples/native_host.rs`](examples/native_host.rs) runs the reqwest companion
-behind a destination check, records each request's status, and answers the credential
-challenge its first call meets (`cargo run -p openbindings-openapi --example
+behind a destination check, records each request's status and the diagnostics of a 503
+nothing maps, and answers the credential challenge its first call meets (`cargo run -p openbindings-openapi --example
 native_host`). [`worker_host.rs`](../../examples/openapi-workerd-harness/examples/worker_host.rs)
 runs the Fetch companion on the Worker profile. Workers Fetch may resend a request on its
 own, so strict replay admission refuses every request there; a Worker host uses
@@ -68,7 +68,33 @@ hops, or whether anything was sent records them in its transport: `execute` is c
 once for the first request and once for each redirect followed, and each `Outcome` carries
 `status()`, `dispatch()` and `replay_assurance()`; the last outcome recorded is the final
 response's. To tell concurrent calls apart, bind a recording transport to each with
-`share`. A `CONTEXT_REQUIRED` after credentials were supplied means the server rejected
+`share`.
+
+**Diagnostics.** When a call ends with `openbindings.openapi.status`, or with
+`openbindings.openapi.response` after a final response, the adapter lends the host that
+response's diagnostics (OA31-134) through its transport's `Transport::diagnose`, once,
+just before the call ends, and in no other ending. Its default ignores them, so a closure
+transport never sees them; a host that wants them implements the method on its transport
+type. `ResponseDiagnostics` gives:
+
+- `origin()`: the canonical origin (OA31-129) of the request the final response
+  answered. After a redirect to another origin it is that origin, not the first
+  request's. A 407 comes from the proxy the transport used to reach that origin, so its
+  content is the proxy's; the transport knows which proxy it used.
+- `status()`: the final status.
+- `retry_after()`: the `Retry-After` field value when the response has one, as the
+  response view joins repeated lines. It is a request, not an obligation: a host bounds
+  any wait it accepts.
+- `content()`: the whole content the host delivered, its codings removed, which the host
+  cuts to a bound of its own choosing (OA31-112). It is `None` for a 204, a 304, a
+  response to HEAD, and content still in a coding the host did not remove.
+
+Diagnostics are the host's alone: they enter no value and no outcome, never change how the
+call ends, and the error carries none of them. They hold the responder's words, which can
+echo what the request carried, a credential included, so a host redacts them before
+logging them or passing them on, and shows them as text, never instructions. Their `Debug`
+shows the content's length, never its octets. The origin is never a URL, so no path or
+query carrying a key reaches them. A `CONTEXT_REQUIRED` after credentials were supplied means the server rejected
 them only when the transport was entered and the first request met a 401; with no request
 recorded, nothing was sent and the challenge comes from selection, such as two satisfied
 alternatives.
@@ -890,9 +916,10 @@ most one value.
   `openbindings.openapi.response` is a complete final response that cannot become a
   value: content in a media or charset the kinds cannot read, malformed JSON, a coding
   still on the body, or content on a 205. Neither carries data, so no status, header or
-  body reaches the caller. Content beyond a bound this implementation keeps, such as
-  `body_bytes`, `depth` or `nodes`, is an exchange failure, since bounds are host policy.
-  They are exported as `CODE_STATUS` and `CODE_RESPONSE`.
+  body reaches the caller; the host may have that response's status, `Retry-After` and
+  content as [diagnostics](#embedding) of its own. Content beyond a bound this
+  implementation keeps, such as `body_bytes`, `depth` or `nodes`, is an exchange failure,
+  since bounds are host policy. They are exported as `CODE_STATUS` and `CODE_RESPONSE`.
 
 How content becomes a value:
 

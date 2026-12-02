@@ -103,6 +103,17 @@ pub trait Transport {
         Self: 'a;
     /// Execute once; ownership of the plan avoids self-referential futures.
     fn execute(&self, request: PreparedRequest, cancellation: Cancellation) -> Self::Execution<'_>;
+    /// Receive the diagnostics of the final response when the invocation completes with
+    /// [`CODE_STATUS`](crate::CODE_STATUS), or with [`CODE_RESPONSE`](crate::CODE_RESPONSE)
+    /// after a final response (OA31-134): its origin, status, `Retry-After` value and
+    /// content. It is called once, just before the invocation ends with that code, and in
+    /// no other ending. What the host does with them is its own; they enter no value and no
+    /// outcome. The default ignores them. A host that wants them, to log why a call
+    /// failed for example, implements this and binds a transport per call with
+    /// [`OpenApi::share`](crate::OpenApi::share) to tell concurrent calls apart.
+    fn diagnose(&self, response: &crate::ResponseDiagnostics<'_>) {
+        let _ = response;
+    }
 }
 impl<F, Fut> Transport for F
 where
@@ -369,7 +380,17 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                             Some(emit(this.output.take().expect("one output owner"), value));
                     }
                     Ok(None) => break Poll::Ready(Ok(())),
-                    Err(e) => break Poll::Ready(Err(e)),
+                    Err(e) => {
+                        // Both codes follow a complete final response, whose diagnostics
+                        // the host may have (OA31-134); the error carries none of them.
+                        if matches!(e.code(), crate::CODE_STATUS | crate::CODE_RESPONSE)
+                            && let Some(diagnostics) =
+                                response::ResponseDiagnostics::of(&sent, &outcome, this.head)
+                        {
+                            this.provider.transport.diagnose(&diagnostics);
+                        }
+                        break Poll::Ready(Err(e));
+                    }
                 }
             }
             if let Some(emitting) = &mut this.emitting {
