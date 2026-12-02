@@ -1492,14 +1492,19 @@ invalid or excludes it.
 
 The adapter fetches nothing, so a reference to a resource the host did not supply
 (`Options::resources`, OA31-016) does not resolve here, and a relative one in a source with
-no `location` has no base and cannot be resolved at all (OA31-020). An omission names what
+no `location` has no base and cannot be resolved at all (OA31-020). A schema a reference
+reaches whose `$id` is relative has no base to resolve that `$id` against in such a source
+either (OA31-011), so this implementation does not resolve it, though the reference itself,
+a fragment alone for instance, would resolve; the kinds do not say whether such a schema is
+a defect. An omission names what
 the declarations its target depends on need: its parameters at both levels and their
 schemas, its request body and its media's schemas, its Response Objects and the security
 schemes its requirements name. A `schema-not-projected` disclosure names what the schemas
 it left out need, and a `request-body-not-sendable` one what the request body needs. Each
 resource is named by its absolute URI, resolved against the base of the document or
 schema holding the reference (OA31-019), without its fragment or any userinfo; each
-reference with no base is named as written. The classification and code stay what they
+reference with no base is named as written, and so is each relative `$id` with no base,
+in place of the reference that reaches its schema. The classification and code stay what they
 were: the target is still omitted, or the schema still left out. A report is exhaustive when the
 supplied resources establish every interaction; otherwise its limitation is
 `openbindings.openapi.inventory-incomplete`, with the resources that would establish

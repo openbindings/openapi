@@ -1009,3 +1009,60 @@ async fn what_an_unresolved_reference_needs_is_named_by_its_absolute_uri() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_relative_id_without_a_base_is_named_not_the_reference_that_reaches_it() {
+    // A same-document reference resolves without a base (OA31-020), but the schema it
+    // reaches declares a relative `$id`, which has no base in a source without a location
+    // (OA31-011). The schema is still left out; the disclosure names the `$id`, not the
+    // reference.
+    let document = json!({
+        "openapi": "3.1.0",
+        "info": {"title": "Pets", "version": "1"},
+        "servers": [{"url": "https://api.example.test"}],
+        "paths": {"/pet": {"get": {
+            "operationId": "getPet",
+            "responses": {"200": {"description": "ok", "content": {"application/json": {
+                "schema": {"$ref": "#/components/schemas/Pet"}
+            }}}}
+        }}},
+        "components": {"schemas": {
+            "Pet": {"type": "object", "properties": {
+                "category": {"$ref": "#/components/schemas/Category"}
+            }},
+            "Category": {"$id": "/schemas/category", "type": "object"}
+        }}
+    });
+    let embedded = sdk::source_data(&document, None);
+    let result = sdk::pulled(&OpenApi::default(), KIND_31, &embedded).await;
+    let added = sdk::added(&result);
+    let lossy = added
+        .iter()
+        .find(|a| a["binding"] == "getPet.api")
+        .and_then(|a| a["lossy"].as_array().cloned())
+        .unwrap_or_default();
+    let message = lossy
+        .iter()
+        .find(|l| l["reasonCode"] == "openbindings.openapi.schema-not-projected")
+        .and_then(|l| l["message"].as_str())
+        .unwrap_or_else(|| panic!("{added:?}"));
+    assert!(
+        message.ends_with(
+            r#"declare a relative $id, which has no base to resolve against in a source without a location (OA31-011), so this implementation does not resolve them: "/schemas/category"."#
+        ),
+        "{message}"
+    );
+    assert!(!message.contains("OA31-020"), "{message}");
+    assert!(
+        !message.contains("#/components/schemas/Category"),
+        "{message}"
+    );
+    // At a location the `$id` resolves against it, and the schema is carried.
+    let at = sdk::source_data(&document, Some(LOCATION));
+    let result = sdk::pulled(&OpenApi::default(), KIND_31, &at).await;
+    let getpet = sdk::added(&result)
+        .into_iter()
+        .find(|a| a["binding"] == "getPet.api")
+        .unwrap();
+    assert!(getpet.get("lossy").is_none(), "{getpet}");
+}

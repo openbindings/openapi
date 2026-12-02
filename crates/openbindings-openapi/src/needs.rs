@@ -7,13 +7,16 @@
 //! cannot be resolved at all (OA31-020). A pull's report names both where they leave a
 //! target out or a schema unprojected: each resource by its absolute URI without its
 //! fragment, resolved against the base OA31-019 gives the reference and without any
-//! userinfo, and each base-less reference as written. These are the document's own words.
+//! userinfo, and each base-less reference as written. A schema a reference reaches whose
+//! relative `$id` has no base, since a source without a location has none (OA31-011), is
+//! not resolved either; the report names that `$id` as written, not the reference, which
+//! may well resolve. These are the document's own words.
 use crate::{Error, Kind, analysis, check};
 use dynamic_openapi_client::{
     Diagnostic, Document, Operation,
     diagnostics::Code,
     exact::{Value, ValueKind},
-    graph::{ReferenceKind, ResourceNeedKind},
+    graph::{ReferenceKind, ResourceHandle, ResourceNeedKind},
 };
 use openbindings::WorkControl;
 use std::collections::BTreeSet;
@@ -25,30 +28,44 @@ pub(crate) struct Needs {
     uris: BTreeSet<String>,
     /// References that need a base the document lacks, as written.
     unbased: BTreeSet<String>,
+    /// Relative `$id` values of schemas references reach, with no base to resolve
+    /// against, as written.
+    ids: BTreeSet<String>,
 }
 impl Needs {
     /// Record what a failed resolution names: the resource whose representation was not
-    /// supplied, or, when the reference needs a base the document lacks, the reference as
-    /// written (`reference`, when the caller holds it). Any other failure names nothing.
-    pub fn note(&mut self, diagnostic: &Diagnostic, reference: Option<&str>) {
+    /// supplied; when a base the document lacks is needed for the `$id` of the schema the
+    /// reference reaches, that `$id` as written, found among `resources`; or when the
+    /// reference itself needs one, the reference as written (`reference`, when the caller
+    /// holds it). Any other failure names nothing.
+    pub fn note(
+        &mut self,
+        diagnostic: &Diagnostic,
+        reference: Option<&str>,
+        resources: impl IntoIterator<Item = ResourceHandle>,
+    ) {
         if let Some(need) = diagnostic.resource_need() {
             if need.kind() == ResourceNeedKind::Bytes
                 && let Some(uri) = need.requested_uri()
             {
                 self.uris.insert(without_userinfo(uri));
             }
-        } else if diagnostic.code() == Code::MissingResourceBase
-            && let Some(reference) = reference
-        {
-            self.unbased.insert(reference.to_owned());
+        } else if diagnostic.code() == Code::MissingResourceBase {
+            if let Some(id) = relative_id(diagnostic, resources) {
+                self.ids.insert(id);
+            } else if let Some(reference) = reference {
+                self.unbased.insert(reference.to_owned());
+            }
         }
     }
     pub fn extend(&mut self, other: &Self) {
         self.uris.extend(other.uris.iter().cloned());
         self.unbased.extend(other.unbased.iter().cloned());
+        self.ids.extend(other.ids.iter().cloned());
     }
     /// What a report says of them, `None` when there is nothing to say: the resources in
-    /// ascending order, then the base-less references, each quoted as a JSON string.
+    /// ascending order, then the base-less references, then the base-less `$id` values,
+    /// each quoted as a JSON string.
     pub fn sentence(&self) -> Option<String> {
         let mut sentences = Vec::new();
         if !self.uris.is_empty() {
@@ -68,8 +85,40 @@ impl Needs {
                 quoted.join(", ")
             ));
         }
+        if !self.ids.is_empty() {
+            let quoted: Vec<_> = self
+                .ids
+                .iter()
+                .map(|r| serde_json_compat::to_string(r).unwrap_or_default())
+                .collect();
+            sentences.push(format!(
+                "The schemas its references reach declare a relative $id, which has no base to resolve against in a source without a location (OA31-011), so this implementation does not resolve them: {}.",
+                quoted.join(", ")
+            ));
+        }
         (!sentences.is_empty()).then(|| sentences.join(" "))
     }
+}
+
+/// The `$id` a failure to find a base names, as written, when the failure is at an `$id`
+/// of one of `resources`, not at the reference.
+fn relative_id(
+    diagnostic: &Diagnostic,
+    resources: impl IntoIterator<Item = ResourceHandle>,
+) -> Option<String> {
+    let location = diagnostic.location()?;
+    if !location.pointer.ends_with("/$id") {
+        return None;
+    }
+    let source = diagnostic.source_context()?.id;
+    let root = resources
+        .into_iter()
+        .map(|resource| resource.root())
+        .find(|root| root.source_context().id == source)?;
+    root.pointer(&location.pointer)
+        .ok()?
+        .as_str()
+        .map(str::to_owned)
 }
 
 /// A URI without its userinfo, which may hold a credential and which a reference that
@@ -181,8 +230,11 @@ impl<'a> Walk<'a> {
             Ok(target) => Ok(Some(target)),
             Err(diagnostic) => {
                 let reference = value.get("$ref");
-                self.needs
-                    .note(&diagnostic, reference.as_ref().and_then(Value::as_str));
+                self.needs.note(
+                    &diagnostic,
+                    reference.as_ref().and_then(Value::as_str),
+                    self.document.resources(),
+                );
                 Ok(None)
             }
         }
@@ -229,7 +281,11 @@ impl<'a> Walk<'a> {
                         Ok(resolved) => work.push(resolved.target().authored()),
                         Err(diagnostic) => {
                             let written = edge.authored();
-                            self.needs.note(&diagnostic, written.as_str());
+                            self.needs.note(
+                                &diagnostic,
+                                written.as_str(),
+                                self.document.resources(),
+                            );
                         }
                     }
                 }
