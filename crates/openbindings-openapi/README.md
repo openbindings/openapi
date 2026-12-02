@@ -98,8 +98,9 @@ complete with. A `Refusal`'s `code()` is a static reason such as
 - `body-unsendable` names where the body is in the input value (`/body`, the member a
   member map names, or the input members no other slot names), or the member of a form
   body that caused it, the media type, and why: a JSON type the content table's row does
-  not admit (OA31-073), non-ASCII text that bare `text/plain` cannot carry without
-  `charset=utf-8` (OA31-074), a `charset` other than UTF-8 or US-ASCII, a string that is
+  not admit (OA31-073), non-ASCII text that a `text` subtype other than `text/plain`
+  cannot carry without `charset=utf-8` (OA31-074), a `charset` other than UTF-8 or
+  US-ASCII, a string that is
   not canonical Base64, or the client limit passed with its bound.
 - `parameter-limit` names how many parameters the request names and the bound,
   `limits.reference_steps`.
@@ -222,7 +223,7 @@ before the first request. Some rules need client changes to apply in full; see
 [what waits on the client](#what-waits-on-the-client).
 
 The candidate's conformance corpus runs as a test, `tests/conformance.rs`, through the
-SDK's binding invoker with a scripted transport. Of its 405 vectors, 340 pass and 65 are
+SDK's binding invoker with a scripted transport. Of its 405 vectors, 342 pass and 63 are
 refused before any request where the kinds send one or reach another outcome; none fails.
 The 3.0 kind's delta corpus runs beside it: of its 50 vectors, 45 pass and 5 are refused,
 and none fails. Every vector that does not pass is listed with its reason in
@@ -640,7 +641,8 @@ text/json]` sends `application/json`, `[text/json, text/plain]` sends `text/json
 `[text/plain, */*]` and `[application/json, model/gltf+json]` need `media`.
 
 With `media`, a concrete media type, the applicable declared key is the most specific one
-matching it (RFC 9110 section 12.5.1), and `Content-Type` is `media` as written. A key
+matching it (RFC 9110 section 12.5.1), and `Content-Type` is `media` as written, but for
+the `charset` label bare `text/plain` takes (below). A key
 matches when its type and subtype equal `media`'s or are wildcards, and `media` carries
 each of the key's parameters with an equal value. `type/subtype` ranks before `type/*`,
 which ranks before `*/*`; within a rank, a key with more parameters is more specific, and
@@ -671,8 +673,16 @@ media type chosen:
 | JSON: `application/json`, `text/json`, or a `+json` subtype under any type | Any JSON value | Its JSON text, numbers exact |
 | `application/x-www-form-urlencoded` | An object | Form fields, below |
 | `multipart/form-data` | An object | Form parts, below |
-| Text: `text/*`, or any type with a `charset` | A string | Its UTF-8 octets; a charset other than UTF-8 or US-ASCII, or a non-ASCII string without `charset=utf-8`, refuses |
+| Text: `text/*`, or any type with a `charset` | A string | Its UTF-8 octets; a charset other than UTF-8 or US-ASCII, or a non-ASCII string without `charset=utf-8` but under bare `text/plain`, refuses |
 | Any other but `multipart/*` | A canonical Base64 string | The octets it encodes |
+
+Under `text/plain` with no `charset`, text is sent as UTF-8, and a string holding a
+non-ASCII character is labelled: `Content-Type` is the media type chosen followed by
+`; charset=utf-8`, so `"media": "text/plain; format=flowed"` sends
+`text/plain; format=flowed; charset=utf-8` (OA31-036, OA31-074). RFC 2046 makes US-ASCII
+that type's default, and the label states what a reader honouring it would misread. An
+all-ASCII string, the same octets under either reading, keeps the type as written. Other
+`text` subtypes with no `charset`, such as `text/csv`, still refuse a non-ASCII string.
 
 A body of another JSON type refuses before any request. JSON Patch and Merge Patch are
 `+json` media types, so a PATCH body in either is sent as its JSON text. The client sends

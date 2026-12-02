@@ -22,6 +22,7 @@ use openbindings_invocation::{
     InvocationSupport, ProviderInput, ProviderIo, ProviderOutput,
 };
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     future::{Future, Ready, ready},
     pin::Pin,
@@ -933,7 +934,9 @@ fn prepare_request<T>(
 
 /// A body's content under the media type chosen, by the content table's first row that
 /// matches, with the `Content-Type` it is sent with: the media `media` names, or the
-/// declarations' own choice, which must be one the client reads. With them, what the client
+/// declarations' own choice, which must be one the client reads, followed by
+/// `; charset=utf-8` for non-ASCII text under `text/plain` with no `charset` (OA31-036,
+/// OA31-074). With them, what the client
 /// counts of the media type and the body's values ([`request::Totals`]): a JSON body's
 /// text, each multipart field's name and each value it is given, and nothing of octets.
 /// `at` is where the body is in the input value, `None` for a literal of the binding, which
@@ -944,7 +947,7 @@ fn content<'p>(
     profile: &'p analysis::Profile,
     media: Option<&'p str>,
     limits: &dynamic_openapi_client::Limits,
-) -> Result<(&'p str, Sent, request::Totals), Stop> {
+) -> Result<(Cow<'p, str>, Sent, request::Totals), Stop> {
     if profile.trace {
         return Err(refuse(analysis::TRACE_UNSENDABLE));
     }
@@ -971,6 +974,10 @@ fn content<'p>(
         refused_because("body-unsendable", unsendable_message(sent, at, &why))
     };
     let content = crate::content::content(sent, body.view(), form, limits).map_err(unsendable)?;
+    let sent = match content {
+        Content::Labelled(_) => Cow::Owned(format!("{sent}; charset=utf-8")),
+        _ => Cow::Borrowed(sent),
+    };
     let mut totals = request::Totals::default();
     totals.text(sent.len());
     let content = match content {
@@ -984,7 +991,7 @@ fn content<'p>(
             totals.value(&value);
             Sent::Json(value)
         }
-        Content::Octets(octets) => Sent::Octets(octets),
+        Content::Octets(octets) | Content::Labelled(octets) => Sent::Octets(octets),
         Content::Multipart(fields) => {
             for field in &fields {
                 totals.text(field.name.len());
