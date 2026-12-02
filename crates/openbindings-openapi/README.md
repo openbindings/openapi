@@ -239,10 +239,11 @@ native hosts retain `Send` when their futures and captured state are `Send`.
 
 This section states what the two kinds mean as this implementation applies them. Their
 meaning is the `openbindings.openapi-3.1@1` text on the specification's `release/0.2`
-branch at commit `60fa939`, which carries the third revision's rulings R3-1, R3-2 and
+branch at commit `5990f9b`, which carries the third revision's rulings R3-1, R3-2 and
 R3-4 to R3-13, the job 14 review's two readings that Q299 and Q300 pin, and spec#195:
-`text/json` is JSON media. Both kinds apply that text; the 3.0 kind's own document at that
-commit still incorporates the 3.1 text at `dc4c6dc`, and spec#196 moves that citation. Where the
+`text/json` is JSON media. Both kinds apply that text: at that commit the 3.0 kind's own
+document incorporates the 3.1 text as it stands at `60fa939`, rules OA31-003 to OA31-134
+(spec#196). Where the
 kinds allow something this implementation does not handle yet, it refuses before any
 request, and each part below says what it refuses for now; the kinds allow any refusal
 before the first request. Some rules need client changes to apply in full; see
