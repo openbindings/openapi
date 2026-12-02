@@ -253,23 +253,26 @@ fn json_string(text: &str) -> Result<String, InvocationError> {
     serde_json_compat::to_string(text).map_err(|_| InvocationError::execution_failed())
 }
 
+/// The header fields the response view never holds (OA31-123), since hosts differ in
+/// exposing them; so does every field `Connection` nominates.
+pub(crate) const ABSENT: [&str; 9] = [
+    "set-cookie",
+    "connection",
+    "keep-alive",
+    "transfer-encoding",
+    "te",
+    "trailer",
+    "upgrade",
+    "content-length",
+    "content-encoding",
+];
+
 /// The response view's header fields: the final response's fields keyed by lowercase name,
 /// repeated field lines joined with `, ` in the order received, each octet of a value the
 /// character of the same number. `set-cookie`, the connection and framing fields,
 /// `content-length`, `content-encoding` and every field `Connection` nominates are absent,
 /// since hosts differ in exposing them.
 pub(crate) fn view(headers: &[Header]) -> std::collections::BTreeMap<String, String> {
-    const ABSENT: [&str; 9] = [
-        "set-cookie",
-        "connection",
-        "keep-alive",
-        "transfer-encoding",
-        "te",
-        "trailer",
-        "upgrade",
-        "content-length",
-        "content-encoding",
-    ];
     let nominated: BTreeSet<String> = headers
         .iter()
         .filter(|h| h.name().eq_ignore_ascii_case("connection"))

@@ -1325,7 +1325,7 @@ async fn a_changed_schema_is_reported_once_at_its_entry_and_a_new_operation_need
 }
 
 #[tokio::test]
-async fn a_generated_side_is_proposed_whole_and_an_authored_one_only_what_the_wire_requires() {
+async fn a_generated_side_is_proposed_whole_and_an_authored_one_through_its_own_map() {
     let document = adopted(KIND_31, ISSUES).await;
     let path = "/repos/{owner}/{repo}/issues";
     // The API now requires `state`, drops `milestone` and returns another output.
@@ -1357,9 +1357,10 @@ async fn a_generated_side_is_proposed_whole_and_an_authored_one_only_what_the_wi
         json!({"type": "array", "items": {"type": "string"}})
     );
 
-    // An author renamed the members and shaped the operation; pull keeps that, and asks
-    // only for what a request now needs: no slot for `milestone`, a slot for `state`. The
-    // output side is still pull's.
+    // An author renamed the members. Pull keeps the map, repaired where a request now
+    // needs it: no slot for `milestone`, a slot for `state`. It proposes the input that
+    // map gives the target now, whose members are the author's names. The output side is
+    // still pull's.
     let authored = edit(
         &generated,
         &[
@@ -1379,8 +1380,10 @@ async fn a_generated_side_is_proposed_whole_and_an_authored_one_only_what_the_wi
     let list = entry(&result, "issues_list-for-repo.api");
     assert_eq!(list["status"], "stale");
     assert_eq!(list["change"], "breaking");
+    let mut proposal = list["proposal"].clone();
+    let input = proposal.as_object_mut().unwrap().remove("input").unwrap();
     assert_eq!(
-        list["proposal"],
+        proposal,
         json!({"data": {
             "path": path,
             "method": "get",
@@ -1388,20 +1391,58 @@ async fn a_generated_side_is_proposed_whole_and_an_authored_one_only_what_the_wi
             "x-note": "authored"
         }, "output": {"type": "array", "items": {"type": "string"}}})
     );
-    // With nothing the wire requires, an authored side is left unjudged.
+    let members: Vec<_> = input["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(members, ["account", "repository", "state", "tags"]);
+    assert_eq!(input["required"], json!(["account", "repository", "state"]));
+    assert_eq!(input["additionalProperties"], json!(false));
+
+    // With nothing the wire requires, an authored map is judged through itself alone. The
+    // operation's input was written for pull's map, so the input this map gives differs.
+    let binding = "issues_list-for-repo.api";
     let settled = edit(
         &document,
         &[Edit::set(
-            &["bindings", "issues_list-for-repo.api", "data", "input"],
+            &["bindings", binding, "data", "input"],
             value(&json!({"path": {"owner": "account", "repo": "repository"}})),
         )],
     );
-    let (result, pulled) = report(settled).await;
+    let (result, _) = report(settled.clone()).await;
+    let list = entry(&result, binding);
+    assert_eq!(list["status"], "stale", "{result}");
+    assert_eq!(list["change"], "breaking");
     assert_eq!(
-        entry(&result, "issues_list-for-repo.api")["reasonCode"],
-        "openbindings.openapi.input-map-not-assessed"
+        list["proposal"],
+        json!({"input": {"type": "object", "properties": {
+            "account": {"type": "string", "description": "The account owner."},
+            "repository": {"type": "string"}
+        }, "required": ["account", "repository"], "additionalProperties": false}})
     );
-    assert!(!pulled.complete());
+    // Once the author takes that input, the binding is current, and the pull complete.
+    let taken = edit(
+        &settled,
+        &[Edit::set(
+            &["operations", "issues_list-for-repo", "input"],
+            value(&list["proposal"]["input"]),
+        )],
+    );
+    let (result, pulled) = report(taken.clone()).await;
+    assert_eq!(entry(&result, binding)["status"], "current", "{result}");
+    assert!(pulled.complete());
+    // A change of the description is then what makes it stale.
+    let mut moved = parse(ISSUES);
+    moved["components"]["parameters"]["repo"]["schema"]["maxLength"] = json!(100);
+    let (result, _) = report(described(&taken, &moved)).await;
+    let list = entry(&result, binding);
+    assert_eq!(list["status"], "stale", "{result}");
+    assert_eq!(
+        list["proposal"]["input"]["properties"]["repository"],
+        json!({"type": "string", "maxLength": 100})
+    );
 }
 
 #[tokio::test]
@@ -1437,14 +1478,394 @@ async fn a_constant_pull_would_not_write_is_kept_as_the_authors() {
         })
         .to_string(),
     );
-    let (result, _) = report(document).await;
+    let (result, _) = report(document.clone()).await;
+    // The constant gives the operation no member, so the map gives it the input it has.
+    assert_eq!(entry(&result, "list.api")["status"], "current", "{result}");
+    // When the description moves, pull proposes the input the map now gives, and keeps the
+    // constant: the binding's data is not proposed.
+    let mut moved = api.clone();
+    moved["paths"]["/items"]["get"]["parameters"][0]["schema"]["maxLength"] = json!(64);
+    let (result, _) = report(described(&document, &moved)).await;
     let list = entry(&result, "list.api");
-    assert_eq!(list["status"], "unassessed", "{result}");
+    assert_eq!(list["status"], "stale", "{result}");
+    assert_eq!(list["change"], "dangerous");
     assert_eq!(
-        list["reasonCode"],
+        list["proposal"],
+        json!({"input": {"type": "object", "properties": {"q": {"type": "string", "maxLength": 64}},
+            "additionalProperties": false}})
+    );
+}
+
+#[tokio::test]
+async fn an_authored_map_gives_each_member_the_schemas_of_its_slots() {
+    let api = json!({
+        "openapi": "3.1.2",
+        "info": {"title": "Items", "version": "1"},
+        "servers": [{"url": "https://api.example.test"}],
+        "paths": {
+            "/items/{id}": {"put": {
+                "parameters": [
+                    {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}},
+                    {"name": "tag", "in": "query", "schema": {"type": "string"}},
+                    {"name": "api-version", "in": "query", "required": true, "schema": {"const": "2"}}
+                ],
+                "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Item"}}}},
+                "responses": {"204": {"description": "ok"}}
+            }},
+            "/items": {"post": {
+                "parameters": [{"name": "dry", "in": "query", "schema": {"type": "boolean"}}],
+                "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Draft"}}}},
+                "responses": {"204": {"description": "ok"}}
+            }}
+        },
+        "components": {"schemas": {
+            "Item": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
+            "Draft": {"type": "object", "properties": {"name": {"type": "string"}}, "additionalProperties": false}
+        }}
+    });
+    let maps = [
+        // One member fills two slots; a member fills the slot pull fills with the one value
+        // the parameter admits; the constant slot is the binding's own.
+        (
+            "named",
+            "/items/{id}",
+            "put",
+            json!({"path": {"id": "key"}, "query": {"tag": "key", "api-version": "v"}, "body": "item"}),
+        ),
+        // The body gathers every other member, beside a member another slot names.
+        (
+            "gathered",
+            "/items/{id}",
+            "put",
+            json!({"path": {"id": "id"}, "query": {"api-version": {"const": "2"}}, "body": "*"}),
+        ),
+        // A member the body's schema declares cannot be named by another slot as well.
+        (
+            "shadowed",
+            "/items/{id}",
+            "put",
+            json!({"path": {"id": "name"}, "query": {"api-version": {"const": "2"}}, "body": "*"}),
+        ),
+        // Gathered alone, the input is the body.
+        ("alone", "/items", "post", json!({"body": "*"})),
+        // A closed body admits no member beside its own.
+        (
+            "closed",
+            "/items",
+            "post",
+            json!({"query": {"dry": "dry"}, "body": "*"}),
+        ),
+    ];
+    let mut operations = serde_json_compat::Map::new();
+    let mut bindings = serde_json_compat::Map::new();
+    for (key, path, method, input) in &maps {
+        operations.insert((*key).to_owned(), json!({}));
+        bindings.insert(
+            format!("{key}.api"),
+            json!({"operation": key, "source": "api", "data": {"path": path, "method": method, "input": input}}),
+        );
+    }
+    let document = sdk::conformant(
+        &json!({
+            "openbindings": "0.2.0",
+            "operations": operations,
+            "sources": {"api": {"kind": KIND_31, "data": {"document": api.to_string()}}},
+            "bindings": bindings
+        })
+        .to_string(),
+    );
+    let (result, _) = report(document.clone()).await;
+    let input = |key: &str| {
+        let entry = entry(&result, &format!("{key}.api"));
+        assert_eq!(entry["status"], "stale", "{key}: {result}");
+        entry["proposal"]["input"].clone()
+    };
+    assert_eq!(
+        input("named"),
+        json!({"type": "object", "properties": {
+            "key": {"allOf": [{"type": "string", "minLength": 1}, {"type": "string"}]},
+            "v": {"const": "2"},
+            "item": {"$ref": "#/schemas/Item"}
+        }, "required": ["item", "key", "v"], "additionalProperties": false})
+    );
+    assert_eq!(
+        input("gathered"),
+        json!({"allOf": [{"$ref": "#/schemas/Item"}, {"type": "object",
+            "properties": {"id": {"type": "string", "minLength": 1}}, "required": ["id"]}]})
+    );
+    assert_eq!(input("alone"), json!({"$ref": "#/schemas/Draft"}));
+    // The schemas the proposals refer to are added with them.
+    let schemas = result["additions"]["schemas"].as_object().unwrap();
+    assert!(schemas.contains_key("Item") && schemas.contains_key("Draft"));
+    // Taken, with those schemas, each input is current.
+    let mut edits: Vec<_> = ["named", "gathered", "alone"]
+        .into_iter()
+        .map(|key| Edit::set(&["operations", key, "input"], value(&input(key))))
+        .collect();
+    edits.push(Edit::set(
+        &["schemas"],
+        value(&result["additions"]["schemas"]),
+    ));
+    let (taken, _) = report(edit(&document, &edits)).await;
+    for key in ["named", "gathered", "alone"] {
+        assert_eq!(
+            entry(&taken, &format!("{key}.api"))["status"],
+            "current",
+            "{key}: {taken}"
+        );
+    }
+    for key in ["shadowed", "closed"] {
+        let entry = entry(&result, &format!("{key}.api"));
+        assert_eq!(entry["status"], "unassessed", "{key}");
+        assert_eq!(
+            entry["reasonCode"],
+            "openbindings.openapi.input-map-not-assessed"
+        );
+        assert!(
+            entry["message"].as_str().unwrap().contains("\"*\""),
+            "{entry}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn authored_maps_are_judged_around_what_pull_cannot_carry() {
+    // An optional body this implementation cannot send, so it projects none, and a
+    // response schema whose reference does not resolve here.
+    let mut api = json!({
+        "openapi": "3.1.2",
+        "info": {"title": "Uploads", "version": "1"},
+        "servers": [{"url": "https://api.example.test"}],
+        "paths": {"/uploads": {"post": {
+            "parameters": [{"name": "name", "in": "query", "required": true, "schema": {"type": "string"}}],
+            "requestBody": {"content": {"multipart/mixed": {"schema": {"type": "string"}}}},
+            "responses": {"200": {
+                "description": "Stored",
+                "content": {"application/json": {"schema": {"$ref": "#/missing"}}}
+            }}
+        }}}
+    });
+    let document = |api: &Value| {
+        sdk::conformant(
+            &json!({
+                "openbindings": "0.2.0",
+                "operations": {"upload": {
+                    "input": {"type": "object", "properties": {
+                        "title": {"type": "string"}, "payload": {"type": "string"}
+                    }, "required": ["title"], "additionalProperties": false},
+                    "output": {"type": "object", "properties": {
+                        "result": {"type": "object", "properties": {"id": {"type": "string"}}},
+                        "id": {"type": "string"}
+                    }, "required": ["result"], "additionalProperties": false}
+                }},
+                "sources": {"api": {"kind": KIND_31, "data": {"document": api.to_string()}}},
+                "bindings": {"upload.api": {"operation": "upload", "source": "api", "data": {
+                    "path": "/uploads", "method": "post",
+                    "input": {"query": {"name": "title"}, "body": "payload"},
+                    "output": {"body": "result", "header": {"X-Id": "id"}}
+                }}}
+            })
+            .to_string(),
+        )
+    };
+    let unsent = "This implementation does not project the optional request body, which it cannot send under its declared media, so it leaves the operation's input member payload unjudged.";
+    let lossy = "This implementation does not carry every source constraint of the operation's output member result, so it leaves it unjudged.";
+    // Only the members pull cannot judge differ: unassessed, naming each.
+    let (result, pulled) = report(document(&api)).await;
+    let upload = entry(&result, "upload.api");
+    assert_eq!(upload["status"], "unassessed", "{result}");
+    assert_eq!(
+        upload["reasonCode"],
         "openbindings.openapi.input-map-not-assessed"
     );
-    assert!(list.get("proposal").is_none());
+    assert_eq!(upload["message"], format!("{unsent} {lossy}"));
+    assert!(!pulled.complete());
+    // A change to what it can judge is proposed, keeping the operation's own schema for
+    // each member it cannot, and the entry still names them.
+    api["paths"]["/uploads"]["post"]["parameters"][0]["schema"]["maxLength"] = json!(64);
+    let (result, pulled) = report(document(&api)).await;
+    let upload = entry(&result, "upload.api");
+    assert_eq!(upload["status"], "stale", "{result}");
+    assert_eq!(upload["change"], "dangerous");
+    assert_eq!(
+        upload["proposal"],
+        json!({"input": {"type": "object", "properties": {
+            "title": {"type": "string", "maxLength": 64}, "payload": {"type": "string"}
+        }, "required": ["title"], "additionalProperties": false}})
+    );
+    assert_eq!(
+        upload["message"],
+        format!(
+            "The binding or its operation differs from what the source now describes. {unsent} {lossy}"
+        )
+    );
+    assert!(pulled.complete());
+}
+
+#[tokio::test]
+async fn an_output_map_gives_an_object_of_the_content_and_header_fields() {
+    let mut api = json!({
+        "openapi": "3.1.2",
+        "info": {"title": "Notes", "version": "1"},
+        "servers": [{"url": "https://api.example.test"}],
+        "paths": {
+            "/notes/{id}": {"get": {
+                "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                "responses": {"200": {
+                    "description": "The note",
+                    "headers": {
+                        "ETag": {"$ref": "#/components/headers/ETag"},
+                        "X-Note": {"schema": {"type": "string"}},
+                        "Set-Cookie": {"required": true, "schema": {"type": "string"}}
+                    },
+                    "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Note"}}}
+                }}
+            }},
+            "/maybe": {"get": {"responses": {
+                "200": {"description": "A note", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Note"}}}},
+                "204": {"description": "None"}
+            }}}
+        },
+        "components": {
+            "headers": {"ETag": {"required": true, "schema": {"type": "string"}}},
+            "schemas": {"Note": {"type": "object", "properties": {"title": {"type": "string"}}}}
+        }
+    });
+    let note = |output: Value| json!({"path": "/notes/{id}", "method": "get", "input": {"path": {"id": "id"}}, "output": output});
+    let maybe =
+        |output: Value| json!({"path": "/maybe", "method": "get", "input": {}, "output": output});
+    let maps = [
+        // The content under its member, beside each header field's; the response view
+        // never holds `set-cookie`, so its member is never required.
+        (
+            "named",
+            note(
+                json!({"body": "note", "header": {"ETag": "etag", "X-Note": "remark", "Set-Cookie": "cookie"}}),
+            ),
+        ),
+        // The content's members beside a header field's.
+        (
+            "spread",
+            note(json!({"body": "*", "header": {"ETag": "etag"}})),
+        ),
+        // A header member the content's schema declares too.
+        (
+            "shadowed",
+            note(json!({"body": "*", "header": {"ETag": "title"}})),
+        ),
+        // Content not every success response declares.
+        ("optional", maybe(json!({"body": "note"}))),
+        ("uncertain", maybe(json!({"body": "*"}))),
+    ];
+    let mut operations = serde_json_compat::Map::new();
+    let mut bindings = serde_json_compat::Map::new();
+    // The input each note binding's map gives, so only outputs are proposed.
+    let id = json!({"type": "object", "properties": {"id": {"type": "string"}},
+        "required": ["id"], "additionalProperties": false});
+    for (key, data) in &maps {
+        let operation = if data["path"] == "/maybe" {
+            json!({"input": {"type": "object", "properties": {}, "additionalProperties": false}})
+        } else {
+            json!({"input": id})
+        };
+        operations.insert((*key).to_owned(), operation);
+        bindings.insert(
+            format!("{key}.api"),
+            json!({"operation": key, "source": "api", "data": data}),
+        );
+    }
+    let document = |api: &Value| {
+        sdk::conformant(
+            &json!({
+                "openbindings": "0.2.0",
+                "operations": operations,
+                "sources": {"api": {"kind": KIND_31, "data": {"document": api.to_string()}}},
+                "bindings": bindings
+            })
+            .to_string(),
+        )
+    };
+    let original = document(&api);
+    let (result, _) = report(original.clone()).await;
+    let output = |key: &str| {
+        let entry = entry(&result, &format!("{key}.api"));
+        assert_eq!(entry["status"], "stale", "{key}: {result}");
+        entry["proposal"]["output"].clone()
+    };
+    // An output where the operation declares none only adds to what callers receive.
+    for key in ["named", "spread", "optional"] {
+        assert_eq!(
+            entry(&result, &format!("{key}.api"))["change"],
+            "non-breaking"
+        );
+    }
+    let string = json!({"type": "string"});
+    assert_eq!(
+        output("named"),
+        json!({"type": "object", "properties": {
+            "note": {"$ref": "#/schemas/Note"}, "etag": string, "remark": string, "cookie": string
+        }, "required": ["note", "etag"], "additionalProperties": false})
+    );
+    assert_eq!(
+        output("spread"),
+        json!({"allOf": [{"$ref": "#/schemas/Note"}, {"type": "object",
+            "properties": {"etag": string}, "required": ["etag"]}]})
+    );
+    assert_eq!(
+        output("optional"),
+        json!({"type": "object", "properties": {"note": {"$ref": "#/schemas/Note"}},
+            "additionalProperties": false})
+    );
+    for key in ["shadowed", "uncertain"] {
+        let entry = entry(&result, &format!("{key}.api"));
+        assert_eq!(entry["status"], "unassessed", "{key}");
+        assert_eq!(entry["reasonCode"], "openbindings.openapi.output-adapted");
+        assert!(
+            entry["message"].as_str().unwrap().contains("\"*\""),
+            "{entry}"
+        );
+    }
+    // Taken, each output is current, and so is one a `failure` key leaves the 2xx's.
+    let mut edits = vec![Edit::set(
+        &["schemas"],
+        value(&result["additions"]["schemas"]),
+    )];
+    for key in ["named", "spread", "optional"] {
+        edits.push(Edit::set(
+            &["operations", key, "output"],
+            value(&output(key)),
+        ));
+    }
+    edits.push(Edit::set(
+        &["bindings", "named.api", "data", "failure"],
+        value(&json!(["404"])),
+    ));
+    let applied = edit(&original, &edits);
+    let (result, pulled) = report(applied.clone()).await;
+    for key in ["named", "spread", "optional"] {
+        assert_eq!(
+            entry(&result, &format!("{key}.api"))["status"],
+            "current",
+            "{key}: {result}"
+        );
+    }
+    assert!(!pulled.complete());
+    // When the description no longer requires ETag, its member is optional now.
+    api["components"]["headers"]["ETag"]["required"] = json!(false);
+    let (result, _) = report(described(&applied, &api)).await;
+    let spread = entry(&result, "spread.api");
+    assert_eq!(spread["status"], "stale", "{result}");
+    assert_eq!(spread["change"], "dangerous");
+    assert!(
+        spread["proposal"]["output"]["allOf"][1]
+            .get("required")
+            .is_none()
+    );
+    // Beside `failure`, a changed output is not judged.
+    assert_eq!(
+        entry(&result, "named.api")["reasonCode"],
+        "openbindings.openapi.output-adapted"
+    );
 }
 
 #[tokio::test]

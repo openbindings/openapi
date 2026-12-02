@@ -141,7 +141,8 @@ async fn a_changed_schema_is_proposed_and_what_cannot_be_judged_is_unassessed() 
                 &["operations", "get_parcels_parcelId", "output"],
                 value(&json!({"type": "array"})),
             ),
-            // An author's refinement of an input whose projection leaves a schema out.
+            // An input that differs from the projection beside the member whose schema
+            // it leaves out.
             Edit::set(
                 &["operations", "lossy", "input"],
                 value(&json!({"type": "object", "required": ["body"]})),
@@ -158,7 +159,7 @@ async fn a_changed_schema_is_proposed_and_what_cannot_be_judged_is_unassessed() 
         serde_json_compat::from_str(schema.unwrap().json().text()).unwrap()
     };
     let (result, pulled) = report(changed).await;
-    assert!(!pulled.complete());
+    assert!(pulled.complete());
     assert_eq!(
         existing(&result),
         [
@@ -169,11 +170,7 @@ async fn a_changed_schema_is_proposed_and_what_cannot_be_judged_is_unassessed() 
                 None
             ),
             ("health.api".to_owned(), "stale".to_owned(), None),
-            (
-                "lossy.api".to_owned(),
-                "unassessed".to_owned(),
-                Some("openbindings.openapi.schema-contract-not-projected".to_owned())
-            ),
+            ("lossy.api".to_owned(), "stale".to_owned(), None),
         ]
     );
     let entries = result["report"]["existing"].as_array().unwrap();
@@ -187,8 +184,69 @@ async fn a_changed_schema_is_proposed_and_what_cannot_be_judged_is_unassessed() 
         entries[2]["proposal"],
         json!({"input": offered("health", "input")})
     );
+    // The input is judged around `body`, which the projection does not carry whole: the
+    // rest differs, so pull proposes its own input, keeping the operation's own schema for
+    // `body` where it declares one, and names what it left unjudged.
+    assert_eq!(entries[3]["change"], "dangerous");
+    assert_eq!(
+        entries[3]["proposal"],
+        json!({"input": offered("lossy", "input")})
+    );
+    assert_eq!(
+        entries[3]["message"],
+        "The binding or its operation differs from what the source now describes. This implementation does not carry every source constraint of the operation's input member body, so it leaves it unjudged."
+    );
     // Nothing is added for a target an existing binding accounts for.
     assert!(sdk::added(&pulled.result).is_empty());
+    // An author's refinement of only that member is left unjudged, and said so.
+    let body = json!({"type": "object", "properties": {"id": {"type": "string"}}});
+    let mut refined = offered("lossy", "input");
+    refined["properties"]["body"] = body.clone();
+    let refined = edit(
+        &document,
+        &[Edit::set(
+            &["operations", "lossy", "input"],
+            value(&refined),
+        )],
+    );
+    let (result, pulled) = report(refined.clone()).await;
+    assert!(!pulled.complete());
+    let entries = result["report"]["existing"].as_array().unwrap();
+    assert_eq!(entries[3]["status"], "unassessed");
+    assert_eq!(
+        entries[3]["reasonCode"],
+        "openbindings.openapi.schema-contract-not-projected"
+    );
+    assert_eq!(
+        entries[3]["message"],
+        "This implementation does not carry every source constraint of the operation's input member body, so it leaves it unjudged."
+    );
+    // When the source changes a part it carries, pull proposes that change and keeps the
+    // author's member.
+    let mut moved = api.clone();
+    moved["paths"]["/lossy"]["post"]["parameters"] =
+        json!([{"name": "dry", "in": "query", "schema": {"type": "boolean"}}]);
+    let moved = edit(
+        &refined,
+        &[Edit::set(
+            &["sources", sdk::SOURCE, "data"],
+            value(&json!({"document": moved.to_string()})),
+        )],
+    );
+    let (result, _) = report(moved).await;
+    let lossy = result["report"]["existing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["binding"] == "lossy.api")
+        .unwrap();
+    assert_eq!(lossy["status"], "stale", "{result}");
+    assert_eq!(lossy["change"], "non-breaking");
+    assert_eq!(lossy["proposal"]["input"]["properties"]["body"], body);
+    assert_eq!(
+        lossy["proposal"]["input"]["properties"]["dry"],
+        json!({"type": "boolean"})
+    );
     // An annotation the author added changes nothing the pull would write.
     let mut annotated = offered("health", "input");
     annotated["description"] = json!("Checks the service.");
@@ -343,14 +401,22 @@ async fn bindings_naming_no_target_are_unmatched_and_adapted_ones_unassessed() {
             Some("openbindings.openapi.binding-data-invalid")
         )
     );
-    // A member map an author shaped is left as written: the wire requires nothing new here.
+    // A member map an author shaped is left as written, since the wire requires nothing new
+    // here, and judged through itself: it gives the operation an input of `id` alone,
+    // which the operation's input, written for pull's own map, is not.
+    assert_eq!(status("mapped"), ("stale", None));
+    let mapped = result["report"]["existing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["binding"] == "mapped")
+        .unwrap();
     assert_eq!(
-        status("mapped"),
-        (
-            "unassessed",
-            Some("openbindings.openapi.input-map-not-assessed")
-        )
+        mapped["proposal"],
+        json!({"input": {"type": "object", "properties": {"id": {"type": "string"}},
+            "required": ["id"], "additionalProperties": false}})
     );
+    assert_eq!(mapped["change"], "breaking");
     // So is an input passed as the native request.
     assert_eq!(
         status("native"),
@@ -834,9 +900,10 @@ async fn an_author_s_media_for_the_key_pull_projects_is_kept() {
         json!({"path": "/notes/{id}/text", "method": "put", "media": "text/plain; charset=utf-8",
             "input": {"path": {"id": "id"}, "query": {"draft": "draft"}, "body": "body"}})
     );
-    // A `media` applying another declared key leaves the input side to the author.
+    // A `media` applying another declared key sends a body pull has no schema for: the
+    // input is judged around the member it fills.
     let other = edit(&document, &[media("createNote.api", "text/plain")]);
-    let (result, _) = report(other).await;
+    let (result, _) = report(other.clone()).await;
     let create = entry(&result, "createNote.api");
     assert_eq!(create["status"], "unassessed");
     assert_eq!(
@@ -845,7 +912,38 @@ async fn an_author_s_media_for_the_key_pull_projects_is_kept() {
     );
     assert_eq!(
         create["message"],
-        "The binding's media applies a declared key other than the one this implementation projects the body under, so it does not judge the operation's input."
+        "The binding's media applies a declared key other than the one this implementation projects the body under, so it leaves the operation's input member body unjudged."
+    );
+    // A change beside it is proposed, keeping the operation's own schema for the body:
+    // here a newly required parameter, which the map needs a slot for.
+    api["paths"]["/notes"]["post"]["parameters"] =
+        json!([{"name": "version", "in": "query", "required": true, "schema": {"type": "string"}}]);
+    let moved = edit(
+        &other,
+        &[Edit::set(
+            &["sources", sdk::SOURCE, "data"],
+            value(&json!({"document": api.to_string()})),
+        )],
+    );
+    let (result, _) = report(moved).await;
+    let create = entry(&result, "createNote.api");
+    assert_eq!(create["status"], "stale", "{result}");
+    assert_eq!(create["change"], "breaking");
+    assert_eq!(
+        create["proposal"]["data"]["input"],
+        json!({"query": {"version": "version"}, "body": "body"})
+    );
+    assert_eq!(
+        create["proposal"]["input"],
+        json!({"type": "object", "properties": {"body": {"type": "object"}, "version": {"type": "string"}},
+            "required": ["body", "version"], "additionalProperties": false})
+    );
+    assert!(
+        create["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("so it leaves the operation's input member body unjudged."),
+        "{create}"
     );
     // A `media` no declared key matches makes the binding unusable, so pull's data
     // replaces it.
