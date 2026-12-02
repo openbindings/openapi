@@ -7,7 +7,7 @@ use crate::{
     redirect, request, response,
     sealed::Slot,
     security, server,
-    stop::{Stop, refused as refuse},
+    stop::{Refusal, Stop, refused as refuse, refused_because},
 };
 use dynamic_openapi_client::{
     Cancellation, Header, Outcome,
@@ -444,11 +444,11 @@ pub enum PreRequest {
     /// host's transport.
     Ready,
     /// A call would be refused before any request. Its portable record is `ERR_REFUSED`
-    /// with no data; this is this implementation's static reason, such as
-    /// `parameter-required-absent` or `credentials-origin-invalid`, which that record never
-    /// carries. A source the adapter cannot prepare gives its source check code, such as
-    /// `source-limit`.
-    Refused(&'static str),
+    /// with no data; this is this implementation's reason, which that record never carries:
+    /// a static code, such as `parameter-required-absent` or `credentials-origin-invalid`,
+    /// and for some codes a message naming what failed ([`Refusal`]). A source the adapter
+    /// cannot prepare gives its source check code, such as `source-limit`.
+    Refused(Refusal),
     /// A call would complete with this context challenge (`CONTEXT_REQUIRED`).
     Challenge(ContextChallenge),
 }
@@ -755,7 +755,15 @@ fn prepare_request<T>(
     let body = native
         .body
         .as_ref()
-        .map(|body| content(body, profile, data.media, &options.limits))
+        .map(|body| {
+            content(
+                body,
+                native.body_at.as_deref(),
+                profile,
+                data.media,
+                &options.limits,
+            )
+        })
         .transpose()?;
     // The client's totals over the call's values, so far as they are known before context:
     // the parameters, the body and the `Accept` line.
@@ -866,8 +874,11 @@ fn prepare_request<T>(
 /// declarations' own choice, which must be one the client reads. With them, what the client
 /// counts of the media type and the body's values ([`request::Totals`]): a JSON body's
 /// text, each multipart field's name and each value it is given, and nothing of octets.
+/// `at` is where the body is in the input value, `None` for a literal of the binding, which
+/// a refusal of content that cannot be sent names with the media type and the reason.
 fn content<'p>(
     body: &request::Body<'_>,
+    at: Option<&str>,
     profile: &'p analysis::Profile,
     media: Option<&'p str>,
     limits: &dynamic_openapi_client::Limits,
@@ -894,14 +905,20 @@ fn content<'p>(
     {
         return Err(refuse(crate::pull::BODY_DIALECT));
     }
-    let unsendable = || refuse("body-unsendable");
-    let content =
-        crate::content::content(sent, body.view(), form, limits).ok_or_else(unsendable)?;
+    let unsendable = |why: crate::content::Unsendable| {
+        refused_because("body-unsendable", unsendable_message(sent, at, &why))
+    };
+    let content = crate::content::content(sent, body.view(), form, limits).map_err(unsendable)?;
     let mut totals = request::Totals::default();
     totals.text(sent.len());
     let content = match content {
         Content::Json => {
-            let value = Value::parse(body.text(), limits.clone()).map_err(|_| unsendable())?;
+            let value = Value::parse(body.text(), limits.clone()).map_err(|_| {
+                unsendable(crate::content::Unsendable::body(format!(
+                    "the client takes JSON only within limits.depth, {}, and limits.nodes, {}",
+                    limits.depth, limits.nodes
+                )))
+            })?;
             totals.value(&value);
             Sent::Json(value)
         }
@@ -924,6 +941,26 @@ fn content<'p>(
         }
     };
     Ok((sent, content, totals))
+}
+
+/// What a `body-unsendable` refusal says: where the body, or the body member that caused it,
+/// is in the input value, or that it is the binding's literal, then the media type it cannot
+/// be sent as and why. A pointer names where a value is, never the value.
+fn unsendable_message(sent: &str, at: Option<&str>, why: &crate::content::Unsendable) -> String {
+    let member = why
+        .member
+        .as_deref()
+        .map(|name| format!("/{}", request::pointer_token(name)));
+    let what = match (at, &member) {
+        (Some(at), Some(member)) => format!("The body member at {at}{member}"),
+        (Some(""), None) => "The body, the input members no other slot names,".to_owned(),
+        (Some(at), None) => format!("The body at {at}"),
+        (None, Some(member)) => {
+            format!("The body member at {member} of the binding's literal body")
+        }
+        (None, None) => "The binding's literal body".to_owned(),
+    };
+    format!("{what} cannot be sent as {sent}: {}.", why.reason)
 }
 
 /// What every call of a binding meets at step 3, whatever its input: its member map's
@@ -949,7 +986,7 @@ fn constant_defects<'d>(
                 return Err(refuse("path-concrete-collision"));
             }
             if let Some(body) = &constants.body {
-                totals.add(content(body, profile, data.media, &options.limits)?.2);
+                totals.add(content(body, None, profile, data.media, &options.limits)?.2);
             }
             (request::emitted(&constants, profile), totals)
         }

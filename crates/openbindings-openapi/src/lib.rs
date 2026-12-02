@@ -43,6 +43,7 @@ pub use invocation::{InvocationFuture, PreRequest, Transport};
 use openbindings::{JsonValue, WorkControl};
 use openbindings_invocation::CancellationToken;
 use std::sync::{Arc, Mutex};
+pub use stop::Refusal;
 
 /// The private kind for OpenAPI 3.1 descriptions: sources whose document's `openapi`
 /// is 3.1.x. Defined by this project for its own use; not a published standard.

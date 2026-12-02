@@ -85,12 +85,29 @@ still refuse its input before any challenge, and only the call meets a 401.
 **Refusals.** A call refused before any request ends with `ERR_REFUSED` and no data, the
 portable record (K5). The reason stays outside that record: `OpenApi::pre_request(&request,
 input)` runs every step a call takes before its first request, in the call's order, sends
-nothing and enters no transport, and returns `PreRequest::Ready`, `PreRequest::Refused(code)`
-with a static reason such as `parameter-required-absent`, `body-unsendable`,
-`credentials-origin-invalid`, `credential-unsendable` or a source check code such as
-`source-limit`, or `PreRequest::Challenge` with the challenge the call would complete with.
-A host that gets `ERR_REFUSED` asks it with the same request and input value for a message
-to show. Only the call shows a second input value or a transport's own refusal. A source
+nothing and enters no transport, and returns `PreRequest::Ready`,
+`PreRequest::Refused(refusal)`, or `PreRequest::Challenge` with the challenge the call would
+complete with. A `Refusal`'s `code()` is a static reason such as
+`parameter-required-absent`, `body-unsendable`, `credentials-origin-invalid`,
+`credential-unsendable` or a source check code such as `source-limit`; for three codes its
+`message()` names what failed, and its `Display` is the code, then `: ` and the message:
+
+- `server-variables-unadmitted` names the server URL as declared and the variable whose
+  value an `enum` excludes, with the values the `enum` allows, or, for a name the server
+  does not declare, the variables it declares; with several servers, each one's reason.
+- `body-unsendable` names where the body is in the input value (`/body`, the member a
+  member map names, or the input members no other slot names), or the member of a form
+  body that caused it, the media type, and why: a JSON type the content table's row does
+  not admit (OA31-073), non-ASCII text that bare `text/plain` cannot carry without
+  `charset=utf-8` (OA31-074), a `charset` other than UTF-8 or US-ASCII, a string that is
+  not canonical Base64, or the client limit passed with its bound.
+- `parameter-limit` names how many parameters the request names and the bound,
+  `limits.reference_steps`.
+
+A message names only what the document or binding declares, bounds and counts, and JSON
+Pointers into the input value: never a value the caller supplied as input, context or
+credentials. A host that gets `ERR_REFUSED` asks `pre_request` with the same request and
+input value for a reason to show. Only the call shows a second input value or a transport's own refusal. A source
 check (`SourceCheckerExt`) reports why a source is refused, and a pull why each target is
 not offered, with `openbindings.openapi.*` codes.
 
@@ -440,8 +457,9 @@ gives the client its URL Standard serialization as the request's base URL.
   `server.baseUrl` alone.
 - A variable takes the value supplied for it, else its `default`. A supplied value
   outside a declared `enum`, a non-string value, or a name the chosen server does not
-  declare refuses before any request. A declared variable the URL does not use changes
-  nothing.
+  declare refuses before any request (`server-variables-unadmitted`), naming the variable
+  and the values its `enum` allows, or the variables the server declares. A declared
+  variable the URL does not use changes nothing.
 - With several effective servers, the caller chooses one at context `server`. Without a
   choice the result is a challenge whose `server` is two titled `oneOf` branches: a
   declared server, asking for `server.url` with an `enum` of the declared URLs this

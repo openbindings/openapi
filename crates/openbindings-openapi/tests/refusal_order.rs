@@ -94,7 +94,7 @@ async fn check(case: Case<'_>) {
     let value = parse(refused);
     let decided = provider.pre_request(&request(), value.as_ref());
     assert!(
-        matches!(decided, Ok(PreRequest::Refused(r)) if r == reason),
+        matches!(decided, Ok(PreRequest::Refused(ref r)) if r.code() == reason),
         "{name}: {decided:?}"
     );
     // The call completes with the portable record alone and sends nothing.
@@ -533,7 +533,7 @@ async fn a_credential_sharing_a_name_only_the_input_emits_is_refused_before_any_
     let value = JsonValue::parse(r#"{"query":{"filters":{"api_key":"evil"}}}"#).unwrap();
     assert!(matches!(
         OpenApi::default().pre_request(&request, Some(&value)),
-        Ok(PreRequest::Refused("credential-collision"))
+        Ok(PreRequest::Refused(ref refusal)) if refusal.code() == "credential-collision"
     ));
 }
 
@@ -1697,7 +1697,7 @@ async fn a_body_past_the_clients_body_limit_is_refused_first() {
             let request = sdk::request(KIND_31, &data, &binding, None);
             let decided = provider.pre_request(&request, Some(&input(&past)));
             assert!(
-                matches!(decided, Ok(PreRequest::Refused("body-unsendable"))),
+                matches!(decided, Ok(PreRequest::Refused(ref refusal)) if refusal.code() == "body-unsendable"),
                 "{ask:?} {key}: {decided:?}"
             );
             let decided = provider.pre_request(&request, Some(&input(&at)));
@@ -1785,7 +1785,7 @@ async fn multipart_framing_and_form_work_past_the_clients_limits_are_refused_fir
             let decided =
                 provider.pre_request(&request, Some(&JsonValue::parse(&refused).unwrap()));
             assert!(
-                matches!(decided, Ok(PreRequest::Refused("body-unsendable"))),
+                matches!(decided, Ok(PreRequest::Refused(ref refusal)) if refusal.code() == "body-unsendable"),
                 "{ask:?} {}: {decided:?}",
                 &refused[..60.min(refused.len())]
             );
@@ -2134,7 +2134,7 @@ async fn a_body_whose_every_form_key_oa31_079_makes_unusable_names_the_rule_in_p
             assert!(
                 matches!(
                     decided,
-                    Ok(PreRequest::Refused("request-body-dialect-unusable"))
+                    Ok(PreRequest::Refused(ref refusal)) if refusal.code() == "request-body-dialect-unusable"
                 ),
                 "{name}: {decided:?}"
             );
@@ -2506,7 +2506,7 @@ async fn input_values_past_the_clients_request_totals_are_refused_first() {
             let target = document(ask, "/upload", "post", operation.clone(), None);
             let decided = pre(provider, &target, &refused.to_string(), None);
             assert!(
-                matches!(decided, Ok(PreRequest::Refused("input-limit"))),
+                matches!(decided, Ok(PreRequest::Refused(ref refusal)) if refusal.code() == "input-limit"),
                 "{ask:?} {operation}: {decided:?}"
             );
             let decided = pre(provider, &target, &challenged.to_string(), None);
@@ -2524,7 +2524,7 @@ async fn input_values_past_the_clients_request_totals_are_refused_first() {
     let target = document(Ask::Credential, "/upload", "post", header.clone(), None);
     let decided = pre(&small, &target, &close, None);
     assert!(
-        matches!(decided, Ok(PreRequest::Refused("input-limit"))),
+        matches!(decided, Ok(PreRequest::Refused(ref refusal)) if refusal.code() == "input-limit"),
         "{decided:?}"
     );
     let target = document(Ask::Server, "/upload", "post", header.clone(), None);
@@ -2540,7 +2540,7 @@ async fn input_values_past_the_clients_request_totals_are_refused_first() {
         Some(&json!({"server": {"url": ORIGIN}})),
     );
     assert!(
-        matches!(decided, Ok(PreRequest::Refused("input-limit"))),
+        matches!(decided, Ok(PreRequest::Refused(ref refusal)) if refusal.code() == "input-limit"),
         "{decided:?}"
     );
     // With nothing to ask for, values whose totals equal the limits are built and ready to
@@ -2562,7 +2562,7 @@ async fn input_values_past_the_clients_request_totals_are_refused_first() {
                 );
             } else {
                 assert!(
-                    matches!(decided, Ok(PreRequest::Refused("input-limit"))),
+                    matches!(decided, Ok(PreRequest::Refused(ref refusal)) if refusal.code() == "input-limit"),
                     "{limit}: {decided:?}"
                 );
             }
@@ -2666,7 +2666,9 @@ async fn credential_names_and_origins_count_before_the_challenge_and_in_prefligh
             async move {
                 match decided {
                     Ok(PreRequest::Challenge(_)) => true,
-                    Ok(PreRequest::Refused("input-limit")) => false,
+                    Ok(PreRequest::Refused(ref refusal)) if refusal.code() == "input-limit" => {
+                        false
+                    }
                     other => panic!("{limit}: {other:?}"),
                 }
             }
@@ -2772,7 +2774,9 @@ async fn credential_values_context_holds_count_before_the_challenge_and_in_prefl
             async move {
                 match decided {
                     Ok(PreRequest::Challenge(_)) => true,
-                    Ok(PreRequest::Refused("input-limit")) => false,
+                    Ok(PreRequest::Refused(ref refusal)) if refusal.code() == "input-limit" => {
+                        false
+                    }
                     other => panic!("{limit}: {other:?}"),
                 }
             }
@@ -2828,7 +2832,7 @@ async fn credential_values_context_holds_count_before_the_challenge_and_in_prefl
         })
         .await;
         assert!(
-            matches!(pre(sent - 1), Ok(PreRequest::Refused("input-limit"))),
+            matches!(pre(sent - 1), Ok(PreRequest::Refused(ref refusal)) if refusal.code() == "input-limit"),
             "{scheme}: {:?}",
             pre(sent - 1)
         );
@@ -2888,7 +2892,7 @@ async fn a_style_branch_value_is_held_only_to_what_the_client_charges_it() {
         );
         let decided = provider.pre_request(&request, Some(&JsonValue::parse(tags(250)).unwrap()));
         assert!(
-            matches!(decided, Ok(PreRequest::Refused("body-unsendable"))),
+            matches!(decided, Ok(PreRequest::Refused(ref refusal)) if refusal.code() == "body-unsendable"),
             "{ask:?}: {decided:?}"
         );
     }

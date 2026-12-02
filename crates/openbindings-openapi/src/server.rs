@@ -13,7 +13,7 @@
 //! declarations of a URL that elect as the first does collapse into it, and a call builds
 //! the expansions of the rest within one `target_bytes` budget, so its work does not grow
 //! with how often the document repeats a URL.
-use crate::stop::{Stop, refused as refuse};
+use crate::stop::{Stop, refused as refuse, refused_because};
 use crate::{Error, ErrorKind, check, context::Destination};
 use dynamic_openapi_client::{Cancellation, Document, Operation, exact::Value, uri};
 use openbindings::{JsonRef, JsonValue, WorkControl};
@@ -241,6 +241,61 @@ impl Server {
                     })
             })
     }
+}
+
+impl Server {
+    /// Why a choice's `variables` cannot apply to this server ([`Server::admits`]), as a
+    /// refusal says it (OA31-089): for the first variable context gives, in its order, that
+    /// a declaration of the URL lacks, the variables the URL declares; for one whose value is
+    /// not a string, its name; and for one whose value an `enum` excludes, its name and the
+    /// values that `enum` allows. A name the URL does not declare comes from context alone
+    /// and is never repeated, nor is any value context gives.
+    fn unadmitted(&self, variables: Option<JsonRef<'_>>) -> Option<String> {
+        let url = quoted(&self.url);
+        let declarations = || std::iter::once(&self.variables).chain(&self.duplicates);
+        for member in variables
+            .into_iter()
+            .flat_map(|v| v.members().into_iter().flatten())
+        {
+            let name = member.name.as_str().unwrap_or_default();
+            if declarations().any(|declared| !declared.contains_key(name)) {
+                let declared: Vec<String> = self.variables.keys().map(|n| quoted(n)).collect();
+                return Some(if declared.is_empty() {
+                    format!(
+                        "Context gives a server variable the server {url} does not declare; it declares none (OA31-089)."
+                    )
+                } else {
+                    format!(
+                        "Context gives a server variable the server {url} does not declare; it declares {} (OA31-089).",
+                        declared.join(", ")
+                    )
+                });
+            }
+            let Some(value) = member.value.as_str() else {
+                return Some(format!(
+                    "Context gives the server variable {} of {url} a value that is not a string (OA31-089).",
+                    quoted(name)
+                ));
+            };
+            for declared in declarations() {
+                if let Some(allowed) = declared.get(name).and_then(|v| v.allowed.as_ref())
+                    && !allowed.contains(value)
+                {
+                    let allowed: Vec<String> = allowed.iter().map(|a| quoted(a)).collect();
+                    return Some(format!(
+                        "Context gives the server variable {} of {url} a value outside its enum, which allows {} (OA31-089).",
+                        quoted(name),
+                        allowed.join(", ")
+                    ));
+                }
+            }
+        }
+        None
+    }
+}
+/// Text the document chooses, quoted as a JSON string, so any character in it is visible.
+fn quoted(text: &str) -> String {
+    serde_json_compat::to_string(text).unwrap_or_default()
 }
 
 /// One list's servers, shared by the operations whose effective list it is, or why none
@@ -937,11 +992,31 @@ pub(crate) fn choose<'s, 'c>(
                 .filter(|s| s.usable && s.admits(variables))
                 .collect();
             if offered.is_empty() {
-                return if servers.iter().any(|s| s.needs_base && s.admits(variables)) {
-                    Ok(Chosen::BaseUrl)
-                } else {
-                    Err(refuse("server-variables-unadmitted"))
-                };
+                if servers.iter().any(|s| s.needs_base && s.admits(variables)) {
+                    return Ok(Chosen::BaseUrl);
+                }
+                // Each usable server's reason once by URL, or every server's when none is
+                // usable.
+                let usable = servers.iter().any(|s| s.usable);
+                let mut reasons = Vec::new();
+                for server in servers.iter().filter(|s| s.usable || !usable) {
+                    if let Some(reason) = server.unadmitted(variables)
+                        && !reasons.contains(&reason)
+                    {
+                        reasons.push(reason);
+                    }
+                }
+                return Err(refused_because(
+                    "server-variables-unadmitted",
+                    if reasons.len() == 1 {
+                        reasons.remove(0)
+                    } else {
+                        format!(
+                            "No effective server admits the server variables context gives. {}",
+                            reasons.join(" ")
+                        )
+                    },
+                ));
             }
             let kept: Vec<_> = variables
                 .into_iter()
@@ -968,7 +1043,10 @@ pub(crate) fn choose<'s, 'c>(
         }
     };
     if !server.admits(variables) {
-        return Err(refuse("server-variables-unadmitted"));
+        return Err(match server.unadmitted(variables) {
+            Some(reason) => refused_because("server-variables-unadmitted", reason),
+            None => refuse("server-variables-unadmitted"),
+        });
     }
     if server.needs_base {
         return Ok(Chosen::BaseUrl);
@@ -1220,7 +1298,7 @@ mod tests {
         );
         assert!(matches!(
             shared[0].undecided(&choice, 200 * 24 - 1),
-            Err(Stop::Refused("target-limit"))
+            Err(Stop::Refused(r)) if r.code() == "target-limit"
         ));
         // Without it the first two differ, and only they are built.
         let none = Choice {

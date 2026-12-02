@@ -71,7 +71,10 @@
 //! `format: byte` cannot be sent (OA30-019, OA30-020, rulings R3-12 and R3-13), an array
 //! value's items again taking their coding from `items` alone; and `contentEncoding`,
 //! `jsonSchemaDialect` and `$schema` carry no meaning.
-use crate::media::{Form, Media};
+use crate::{
+    content::{Unsendable, past},
+    media::{Form, Media},
+};
 use dynamic_openapi_client::{
     Limits,
     exact::{Value, ValueKind},
@@ -170,6 +173,8 @@ struct Budget<'l> {
     parts: usize,
     metadata: usize,
     headers: usize,
+    /// The limit a charge passed, by its setting and bound, once one has.
+    failed: Option<(&'static str, usize)>,
 }
 impl<'l> Budget<'l> {
     fn new(limits: &'l Limits) -> Self {
@@ -179,40 +184,76 @@ impl<'l> Budget<'l> {
             parts: 0,
             metadata: 0,
             headers: 0,
+            failed: None,
         }
     }
     /// The content octets still available.
     fn remaining(&self) -> usize {
         self.limits.body_bytes.saturating_sub(self.bytes)
     }
+    /// Charge `n` to `count` within `bound`, noting `setting` when it passes.
+    fn charge(
+        count: &mut usize,
+        n: usize,
+        bound: usize,
+        setting: &'static str,
+        failed: &mut Option<(&'static str, usize)>,
+    ) -> Option<()> {
+        match count.checked_add(n).filter(|c| *c <= bound) {
+            Some(charged) => {
+                *count = charged;
+                Some(())
+            }
+            None => {
+                failed.get_or_insert((setting, bound));
+                None
+            }
+        }
+    }
     fn bytes(&mut self, n: usize) -> Option<()> {
-        self.bytes = self
-            .bytes
-            .checked_add(n)
-            .filter(|b| *b <= self.limits.body_bytes)?;
-        Some(())
+        let bound = self.limits.body_bytes;
+        Self::charge(
+            &mut self.bytes,
+            n,
+            bound,
+            "limits.body_bytes",
+            &mut self.failed,
+        )
     }
     fn part(&mut self) -> Option<()> {
-        self.parts = self
-            .parts
-            .checked_add(1)
-            .filter(|p| *p <= self.limits.form_parts)?;
-        Some(())
+        let bound = self.limits.form_parts;
+        Self::charge(
+            &mut self.parts,
+            1,
+            bound,
+            "limits.form_parts",
+            &mut self.failed,
+        )
     }
     fn metadata(&mut self, n: usize) -> Option<()> {
-        self.metadata = self
-            .metadata
-            .checked_add(n)
-            .filter(|m| *m <= self.limits.form_metadata_bytes)?;
-        Some(())
+        let bound = self.limits.form_metadata_bytes;
+        Self::charge(
+            &mut self.metadata,
+            n,
+            bound,
+            "limits.form_metadata_bytes",
+            &mut self.failed,
+        )
     }
     /// One multipart part's header lines, which the client writes within `headers`.
     fn headers(&mut self, n: usize) -> Option<()> {
-        self.headers = self
-            .headers
-            .checked_add(n)
-            .filter(|h| *h <= self.limits.headers)?;
-        Some(())
+        let bound = self.limits.headers;
+        Self::charge(
+            &mut self.headers,
+            n,
+            bound,
+            "limits.headers",
+            &mut self.failed,
+        )
+    }
+    /// The reason the limit a charge passed gives, once one has.
+    fn passed(&self) -> Option<String> {
+        self.failed.map(|(setting, bound)| past(setting, bound))
     }
 }
 
@@ -305,15 +346,29 @@ impl Urlencoded<'_> {
 }
 
 /// The `application/x-www-form-urlencoded` content of `body`, within the client's request
-/// limits, or `None` when it cannot be sent here.
-pub(crate) fn urlencoded(body: JsonRef<'_>, form: Form<'_>, limits: &Limits) -> Option<String> {
+/// limits, or why it cannot be sent here.
+pub(crate) fn urlencoded(
+    body: JsonRef<'_>,
+    form: Form<'_>,
+    limits: &Limits,
+) -> Result<String, Unsendable> {
     let mut out = Urlencoded {
         text: String::new(),
         budget: Budget::new(limits),
     };
     for (name, value, plan) in plan(body, form, limits, false)? {
+        let failed = |out: &Urlencoded<'_>, reason: &str| {
+            Unsendable::member(
+                name,
+                out.budget.passed().unwrap_or_else(|| reason.to_owned()),
+            )
+        };
         match plan {
-            Plan::Styled(encoding) => styled_fields(name, value, &encoding, limits, &mut out)?,
+            Plan::Styled(encoding) => {
+                if styled_fields(name, value, &encoding, limits, &mut out).is_none() {
+                    return Err(failed(&out, STYLED));
+                }
+            }
             Plan::Media { declared, kind, .. } => {
                 for (item, kind) in items(value, kind) {
                     let piece = piece(
@@ -323,31 +378,54 @@ pub(crate) fn urlencoded(body: JsonRef<'_>, form: Form<'_>, limits: &Limits) -> 
                         limits,
                         out.budget.remaining(),
                         true,
-                    )?;
-                    if !text_sendable(&piece) {
-                        return None;
+                    )
+                    .map_err(|reason| Unsendable::member(name, reason))?;
+                    if let Some(reason) = unsendable_text(&piece) {
+                        return Err(Unsendable::member(name, reason));
                     }
-                    out.field()?;
-                    out.serialized(name.as_bytes())?;
-                    out.raw("=")?;
-                    out.serialized(&piece.octets)?;
+                    let written = out.field().and_then(|()| {
+                        out.serialized(name.as_bytes())?;
+                        out.raw("=")?;
+                        out.serialized(&piece.octets)
+                    });
+                    if written.is_none() {
+                        return Err(failed(&out, LIMITS));
+                    }
                 }
             }
         }
     }
-    Some(out.text)
+    Ok(out.text)
 }
 
+/// Why a style-branch member cannot be written, when no limit says more.
+const STYLED: &str = "it cannot be written under its Encoding Object's style: a value shape the style has no row for, data holding the style's delimiter, or a part name that is not ASCII or holds a quote, a backslash or a control character";
+
 /// The `multipart/form-data` fields of `body`, for the client to frame, within the client's
-/// request limits as it charges them ([`Charges`]), or `None` when they cannot be sent here.
-/// A member that contributes no part is left out.
-pub(crate) fn multipart(body: JsonRef<'_>, form: Form<'_>, limits: &Limits) -> Option<Vec<Field>> {
+/// request limits as it charges them ([`Charges`]), or why they cannot be sent here. A
+/// member that contributes no part is left out.
+pub(crate) fn multipart(
+    body: JsonRef<'_>,
+    form: Form<'_>,
+    limits: &Limits,
+) -> Result<Vec<Field>, Unsendable> {
     let mut budget = Budget::new(limits);
     let mut charges = Charges::default();
     let mut fields = Vec::new();
     for (name, value, plan) in plan(body, form, limits, true)? {
+        let failed = |budget: &Budget<'_>, charges: &Charges, reason: &str| {
+            Unsendable::member(
+                name,
+                budget
+                    .passed()
+                    .or_else(|| charges.exceeded(limits))
+                    .unwrap_or_else(|| reason.to_owned()),
+            )
+        };
         // Each plan of one of the member's parts reads its Encoding `headers`.
-        let (headers, resolved) = encoding_headers(form.encoding, name)?;
+        let (headers, resolved) = encoding_headers(form.encoding, name).ok_or_else(|| {
+            Unsendable::member(name, "its Encoding Object's headers is not an object")
+        })?;
         let (declared, kind, client) = match plan {
             Plan::Media {
                 declared,
@@ -356,12 +434,15 @@ pub(crate) fn multipart(body: JsonRef<'_>, form: Form<'_>, limits: &Limits) -> O
             } => (declared, kind, client),
             Plan::Styled(encoding) => {
                 let styled =
-                    styled_parts(name, value, &encoding, limits, &mut budget, &mut charges)?;
+                    styled_parts(name, value, &encoding, limits, &mut budget, &mut charges)
+                        .ok_or_else(|| failed(&budget, &charges, STYLED))?;
                 if let Some(value) = styled {
                     // The field and its one plan, which reads the headers once.
                     charges.plan = charges.plan.saturating_add(2).saturating_add(headers);
                     charges.resolutions = charges.resolutions.saturating_add(resolved);
-                    charges.field(name, limits)?;
+                    charges
+                        .field(name, limits)
+                        .ok_or_else(|| failed(&budget, &charges, STYLED))?;
                     fields.push(Field {
                         name: name.to_owned(),
                         content: FieldContent::Styled(value),
@@ -371,7 +452,7 @@ pub(crate) fn multipart(body: JsonRef<'_>, form: Form<'_>, limits: &Limits) -> O
             }
         };
         if !part_name(name) {
-            return None;
+            return Err(Unsendable::member(name, PART_NAME));
         }
         let mut parts = Vec::new();
         for (item, kind) in items(value, kind) {
@@ -382,29 +463,44 @@ pub(crate) fn multipart(body: JsonRef<'_>, form: Form<'_>, limits: &Limits) -> O
                 limits,
                 budget.remaining(),
                 false,
-            )?;
-            if !text_sendable(&piece) || !client_charset(&piece.media) {
-                return None;
+            )
+            .map_err(|reason| Unsendable::member(name, reason))?;
+            if let Some(reason) = unsendable_text(&piece) {
+                return Err(Unsendable::member(name, reason));
+            }
+            if !client_charset(&piece.media) {
+                return Err(Unsendable::member(
+                    name,
+                    "the client writes a part's text only in UTF-8, and its media type names another charset",
+                ));
             }
             let binary = piece.binary();
             let filename = if binary { BLOB.len() } else { 0 };
-            budget.part()?;
-            // `Content-Disposition` and `Content-Type`.
-            budget.headers(2)?;
-            budget.bytes(
-                PART_FRAMING
-                    .saturating_add(name.len())
-                    .saturating_add(if binary { FILENAME_FRAMING } else { 0 })
-                    .saturating_add(CONTENT_TYPE_FRAMING)
-                    .saturating_add(piece.media.len())
-                    .saturating_add(piece.octets.len()),
-            )?;
-            budget.metadata(
-                name.len()
-                    .saturating_add(filename)
-                    .saturating_add(piece.media.len()),
-            )?;
-            charges.part(filename.saturating_add(piece.media.len()), limits)?;
+            let charged = budget
+                .part()
+                // `Content-Disposition` and `Content-Type`.
+                .and_then(|()| budget.headers(2))
+                .and_then(|()| {
+                    budget.bytes(
+                        PART_FRAMING
+                            .saturating_add(name.len())
+                            .saturating_add(if binary { FILENAME_FRAMING } else { 0 })
+                            .saturating_add(CONTENT_TYPE_FRAMING)
+                            .saturating_add(piece.media.len())
+                            .saturating_add(piece.octets.len()),
+                    )
+                })
+                .and_then(|()| {
+                    budget.metadata(
+                        name.len()
+                            .saturating_add(filename)
+                            .saturating_add(piece.media.len()),
+                    )
+                })
+                .and_then(|()| charges.part(filename.saturating_add(piece.media.len()), limits));
+            if charged.is_none() {
+                return Err(failed(&budget, &charges, LIMITS));
+            }
             // Its headers' and content's writes: the disposition and its closing quote,
             // the name, `filename="blob"` in three, the `Content-Type` line in two, the blank
             // line, and the content.
@@ -417,15 +513,28 @@ pub(crate) fn multipart(body: JsonRef<'_>, form: Form<'_>, limits: &Limits) -> O
             );
             charges.collide(piece.media.as_bytes(), limits.boundary_attempts);
             charges.collide(&piece.octets, limits.boundary_attempts);
+            let taken = || {
+                Unsendable::member(
+                    name,
+                    format!(
+                        "the client takes its value only within limits.depth, {}, and limits.nodes, {}",
+                        limits.depth, limits.nodes
+                    ),
+                )
+            };
             let payload = match (&declared, piece.kind) {
                 (Some(_), _) | (None, Kind::Octets) => Payload::Octets(piece.octets),
-                (None, Kind::Json) => {
-                    Payload::Value(Value::parse(&piece.octets, limits.clone()).ok()?)
-                }
+                (None, Kind::Json) => Payload::Value(
+                    Value::parse(&piece.octets, limits.clone()).map_err(|_| taken())?,
+                ),
                 (None, _) => {
-                    let text = std::str::from_utf8(&piece.octets).ok()?;
-                    let json = serde_json_compat::to_string(text).ok()?;
-                    Payload::Value(Value::parse(json.as_bytes(), limits.clone()).ok()?)
+                    let json = std::str::from_utf8(&piece.octets)
+                        .ok()
+                        .and_then(|text| serde_json_compat::to_string(text).ok())
+                        .ok_or_else(taken)?;
+                    Payload::Value(
+                        Value::parse(json.as_bytes(), limits.clone()).map_err(|_| taken())?,
+                    )
                 }
             };
             // Under OAS's default, the client chooses the part's media type itself; where
@@ -438,7 +547,10 @@ pub(crate) fn multipart(body: JsonRef<'_>, form: Form<'_>, limits: &Limits) -> O
                 if client_media(client.as_ref(), given, form.openapi30)
                     != Some(piece.media.as_str())
                 {
-                    return None;
+                    return Err(Unsendable::member(
+                        name,
+                        "under OAS's default media type, the client would give its part another media type than the kind does",
+                    ));
                 }
             }
             parts.push(MediaPart {
@@ -458,7 +570,10 @@ pub(crate) fn multipart(body: JsonRef<'_>, form: Form<'_>, limits: &Limits) -> O
             .and_then(|e| e.get("contentType"))
             .and_then(|t| t.as_str().map(str::len));
         if declared.is_some() && written.is_some_and(|n| n > limits.form_metadata_bytes) {
-            return None;
+            return Err(Unsendable::member(
+                name,
+                past("limits.form_metadata_bytes", limits.form_metadata_bytes),
+            ));
         }
         // Every part's header holds the name.
         charges.collide(name.as_bytes(), limits.boundary_attempts);
@@ -480,16 +595,29 @@ pub(crate) fn multipart(body: JsonRef<'_>, form: Form<'_>, limits: &Limits) -> O
         charges.resolutions = charges
             .resolutions
             .saturating_add(plans.saturating_mul(resolved));
-        charges.field(name, limits)?;
+        charges
+            .field(name, limits)
+            .ok_or_else(|| failed(&budget, &charges, LIMITS))?;
         fields.push(Field {
             name: name.to_owned(),
             content: FieldContent::Parts { parts, array },
         });
     }
-    budget.bytes(CLOSE_FRAMING)?;
-    charges.finish(limits)?;
-    Some(fields)
+    if budget.bytes(CLOSE_FRAMING).is_none() || charges.finish(limits).is_none() {
+        return Err(Unsendable::body(
+            budget
+                .passed()
+                .or_else(|| charges.exceeded(limits))
+                .unwrap_or_else(|| LIMITS.to_owned()),
+        ));
+    }
+    Ok(fields)
 }
+
+/// Why a part cannot carry a member's name (OA31-084).
+const PART_NAME: &str = "its name cannot name a multipart part: it is not ASCII, or holds a quote, a backslash or a control character (OA31-084)";
+/// Why content cannot be written, when no one limit can be named.
+const LIMITS: &str = "it passes one of the client's form limits";
 
 /// The octets the client frames a multipart part with beside its name, media type,
 /// filename and content: the delimiter line, `--`, the boundary and CR LF;
@@ -628,6 +756,39 @@ impl Charges {
                 }
             }
             at = start + 1;
+        }
+    }
+    /// The reason the first of the client's limits the charges so far pass gives, if one
+    /// is passed: the names, filenames and media types taken, the form work, the Encoding
+    /// headers resolved, and the boundaries tried.
+    fn exceeded(&self, limits: &Limits) -> Option<String> {
+        let compared = self.fields.saturating_mul(self.fields.saturating_sub(1)) / 2;
+        let taken = self
+            .fields
+            .saturating_add(compared)
+            .saturating_add(self.parts);
+        let mut failed = 0usize;
+        while self.collisions.contains(&(failed as u64)) {
+            failed += 1;
+        }
+        if self.taken > limits.form_metadata_bytes {
+            Some(past(
+                "limits.form_metadata_bytes",
+                limits.form_metadata_bytes,
+            ))
+        } else if self.resolutions > limits.descriptor_work.min(limits.nodes) {
+            Some(past(
+                "limits.descriptor_work",
+                limits.descriptor_work.min(limits.nodes),
+            ))
+        } else if failed >= limits.boundary_attempts {
+            Some(past("limits.boundary_attempts", limits.boundary_attempts))
+        } else if taken > limits.form_work
+            || self.total(failed).is_none_or(|t| t > limits.form_work)
+        {
+            Some(past("limits.form_work", limits.form_work))
+        } else {
+            None
         }
     }
     /// Whether the client takes and writes the body within its limits: taking the fields,
@@ -855,62 +1016,71 @@ fn sends(value: JsonRef<'_>, styled: bool) -> bool {
     }
 }
 
-/// Whether a media-branch field or part can be sent under its media type when that type
+/// Why a media-branch field or part cannot be sent under its media type when that type
 /// falls in the content table's text row: a declared `charset` other than UTF-8 or US-ASCII
 /// cannot be, and US-ASCII text holds only ASCII (OA31-074). Without a `charset`, a form
 /// member's text is sent as UTF-8 (ruling R3-7): the URL Standard's serializer encodes UTF-8,
 /// and RFC 7578 gives a part the form's charset, UTF-8 when nothing names one, in place of
 /// RFC 2046's US-ASCII. A media type in another row can be sent; one that does not parse
 /// cannot.
-fn text_sendable(piece: &Piece) -> bool {
+fn unsendable_text(piece: &Piece) -> Option<String> {
     if piece.binary() {
-        return true;
+        return None;
     }
     let Some(media) = Media::parse(&piece.media) else {
-        return false;
+        return Some("its media type does not parse".into());
     };
     if media.row() != crate::media::Row::Text {
-        return true;
+        return None;
     }
-    match media.parameter("charset") {
-        None | Some("utf-8") => true,
-        Some("us-ascii") => piece.octets.is_ascii(),
-        Some(_) => false,
-    }
+    crate::content::charset(media.parameter("charset"), piece.octets.is_ascii(), true)
 }
 
 /// The members of a form body that send a field or part ([`sends`]), in ascending order of
-/// their names' UTF-16 code units, each with how it is written, or `None` when the body
-/// cannot be sent here: an unreadable Media Type schema, including an unresolved reference,
-/// an Encoding Object that makes the body unusable, or a member [`member`]
-/// cannot plan. More such members than the client's `form_fields`, which counts each field
-/// it takes, cannot be sent; a member that sends nothing is no field and is not planned.
+/// their names' UTF-16 code units, each with how it is written, or why the body cannot be
+/// sent here: a body that is not an object, an unreadable Media Type schema, including an
+/// unresolved reference, an Encoding Object that makes the body unusable, or a member
+/// [`member`] cannot plan. More such members than the client's `form_fields`, which counts
+/// each field it takes, cannot be sent; a member that sends nothing is no field and is not
+/// planned.
 fn plan<'a>(
     body: JsonRef<'a>,
     form: Form<'_>,
     limits: &Limits,
     multipart: bool,
-) -> Option<Vec<(&'a str, JsonRef<'a>, Plan)>> {
-    let (rules, schema, properties) = readable(form, multipart)?;
+) -> Result<Vec<(&'a str, JsonRef<'a>, Plan)>, Unsendable> {
+    let members = body.members().ok_or_else(|| {
+        Unsendable::body("a form body is an object, and the body is not one (OA31-073)")
+    })?;
+    let (rules, schema, properties) = readable(form, multipart).ok_or_else(|| {
+        Unsendable::body(
+            "its Media Type schema is one this implementation does not read, or holds a reference that does not resolve here, or an Encoding Object makes the request body unusable",
+        )
+    })?;
     // Nothing past `form_fields` members that send something is listed.
-    let mut members = Vec::new();
-    for member in body.members()? {
+    let mut sending = Vec::new();
+    for member in members {
         if member.value.kind() == JsonKind::Null {
             continue;
         }
-        let name = member.name.as_str()?;
+        let Some(name) = member.name.as_str() else {
+            continue;
+        };
         let encoding = form.encoding.and_then(|e| e.get(name));
         if !sends(member.value, rules.styled(encoding.as_ref())) {
             continue;
         }
-        if members.len() == limits.form_fields {
-            return None;
+        if sending.len() == limits.form_fields {
+            return Err(Unsendable::body(past(
+                "limits.form_fields",
+                limits.form_fields,
+            )));
         }
-        members.push((name, member.value, encoding));
+        sending.push((name, member.value, encoding));
     }
-    members.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
-    let mut out = Vec::with_capacity(members.len());
-    for (name, value, encoding) in members {
+    sending.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+    let mut out = Vec::with_capacity(sending.len());
+    for (name, value, encoding) in sending {
         let property = properties.as_ref().and_then(|p| p.get(name));
         let plan = member(
             property.as_ref(),
@@ -918,10 +1088,16 @@ fn plan<'a>(
             value.kind() == JsonKind::Array,
             rules,
             || selected(schema, property.as_ref(), rules),
-        )?;
+        )
+        .ok_or_else(|| {
+            Unsendable::member(
+                name,
+                "its property schema or Encoding Object is one it cannot be sent under here: a content coding, a contentType that is not one concrete media type, or a schema this implementation or the client does not read",
+            )
+        })?;
         out.push((name, value, plan));
     }
-    Some(out)
+    Ok(out)
 }
 
 /// The rules a form body is written under, its schema and the schema's `properties`, or
@@ -1570,7 +1746,7 @@ fn piece(
     limits: &Limits,
     remaining: usize,
     breaks: bool,
-) -> Option<Piece> {
+) -> Result<Piece, String> {
     let kind = match kind {
         Kind::ByValue => match value.kind() {
             JsonKind::Object | JsonKind::Array => Kind::Json,
@@ -1588,7 +1764,10 @@ fn piece(
         .to_owned(),
     };
     let octets = member_octets(value, kind, limits, remaining, breaks)?;
-    (octets.len() <= remaining).then_some(Piece {
+    if octets.len() > remaining {
+        return Err(past("limits.body_bytes", limits.body_bytes));
+    }
+    Ok(Piece {
         media,
         octets,
         kind,
@@ -1651,12 +1830,32 @@ fn member_octets(
     limits: &Limits,
     remaining: usize,
     breaks: bool,
-) -> Option<Vec<u8>> {
+) -> Result<Vec<u8>, String> {
     let chars = limits.number_conversion_chars;
     match kind {
-        Kind::Json => Some(compact(value, chars, limits.depth, remaining)?.into_bytes()),
+        Kind::Json => compact(value, chars, limits.depth, remaining)
+            .map(String::into_bytes)
+            .ok_or_else(|| {
+                format!(
+                    "its JSON text is nested deeper than the client's limits.depth, {}, or {}",
+                    limits.depth,
+                    past("limits.body_bytes", limits.body_bytes)
+                )
+            }),
         Kind::Text => {
-            let text = scalar(value, chars)?;
+            let text = match value.kind() {
+                JsonKind::Object | JsonKind::Array => {
+                    return Err(
+                        "as text it takes a string, a number or a boolean, and it is not one (OA31-073)"
+                            .into(),
+                    );
+                }
+                _ => scalar(value, chars).ok_or_else(|| {
+                    format!(
+                        "its number has more than the client's limits.number_conversion_chars, {chars}, characters"
+                    )
+                })?,
+            };
             let text = if breaks && text.contains(['\r', '\n']) {
                 Cow::Owned(
                     text.replace("\r\n", "\n")
@@ -1666,10 +1865,13 @@ fn member_octets(
             } else {
                 text
             };
-            (text.len() <= remaining).then(|| text.into_owned().into_bytes())
+            if text.len() > remaining {
+                return Err(past("limits.body_bytes", limits.body_bytes));
+            }
+            Ok(text.into_owned().into_bytes())
         }
-        Kind::Octets => crate::content::binary(value, remaining),
-        Kind::ByValue => None,
+        Kind::Octets => crate::content::decoded(value, remaining, limits.body_bytes),
+        Kind::ByValue => Err("this implementation does not decide how it is written".into()),
     }
 }
 
@@ -2074,10 +2276,9 @@ mod tests {
                 for multipart in [false, true] {
                     BUILT.with(|b| b.set(0));
                     let written = if multipart {
-                        super::multipart(body.view(), form(None, Some(&encoding)), &limits)
-                            .is_some()
+                        super::multipart(body.view(), form(None, Some(&encoding)), &limits).is_ok()
                     } else {
-                        urlencoded(body.view(), form(None, Some(&encoding)), &limits).is_some()
+                        urlencoded(body.view(), form(None, Some(&encoding)), &limits).is_ok()
                     };
                     assert!(!written, "{style} {multipart}");
                     let built = BUILT.with(std::cell::Cell::get);
@@ -2115,13 +2316,13 @@ mod tests {
             form_parts,
             ..Limits::default()
         };
-        assert!(urlencoded(body.view(), form(None, None), &limits(4096, 1024)).is_none());
+        assert!(urlencoded(body.view(), form(None, None), &limits(4096, 1024)).is_err());
         // The same budget for each limit: 64 fields of 1,026 bytes, with the 63 `&`.
         let fits = 64 * 1026 + 63;
         let text = urlencoded(body.view(), form(None, None), &limits(fits, 64)).unwrap();
         assert_eq!(text.len(), fits);
-        assert!(urlencoded(body.view(), form(None, None), &limits(fits - 1, 64)).is_none());
-        assert!(urlencoded(body.view(), form(None, None), &limits(fits, 63)).is_none());
+        assert!(urlencoded(body.view(), form(None, None), &limits(fits - 1, 64)).is_err());
+        assert!(urlencoded(body.view(), form(None, None), &limits(fits, 63)).is_err());
         // Each exploded style-branch pair counts too.
         let encoding = Value::parse(
             format!(r#"{{"{}":{{"style":"form"}}}}"#, "n".repeat(1024)),
@@ -2134,9 +2335,9 @@ mod tests {
                 form(None, Some(&encoding)),
                 &limits(4096, 1024)
             )
-            .is_none()
+            .is_err()
         );
-        assert!(urlencoded(body.view(), form(None, Some(&encoding)), &limits(fits, 64)).is_some());
+        assert!(urlencoded(body.view(), form(None, Some(&encoding)), &limits(fits, 64)).is_ok());
         // Multipart parts are charged alike, with the name and media type each copies: 64
         // parts of 1,024 + 10 bytes of metadata.
         let metadata = |form_parts, form_metadata_bytes| Limits {
@@ -2162,8 +2363,8 @@ mod tests {
             parts(multipart(body.view(), form(schema, None), &metadata(64, copied)).unwrap()),
             64
         );
-        assert!(multipart(body.view(), form(schema, None), &metadata(63, copied)).is_none());
-        assert!(multipart(body.view(), form(schema, None), &metadata(64, copied - 1)).is_none());
+        assert!(multipart(body.view(), form(schema, None), &metadata(63, copied)).is_err());
+        assert!(multipart(body.view(), form(schema, None), &metadata(64, copied - 1)).is_err());
         // A style-branch member's parts are charged alike, each with the name it carries.
         let styled = 64 * 1024;
         assert!(
@@ -2172,7 +2373,7 @@ mod tests {
                 form(None, Some(&encoding)),
                 &metadata(64, styled)
             )
-            .is_some_and(|fields| matches!(fields[0].content, FieldContent::Styled(_)))
+            .is_ok_and(|fields| matches!(fields[0].content, FieldContent::Styled(_)))
         );
         assert!(
             multipart(
@@ -2180,7 +2381,7 @@ mod tests {
                 form(None, Some(&encoding)),
                 &metadata(63, styled)
             )
-            .is_none()
+            .is_err()
         );
         assert!(
             multipart(
@@ -2188,7 +2389,7 @@ mod tests {
                 form(None, Some(&encoding)),
                 &metadata(64, styled - 1)
             )
-            .is_none()
+            .is_err()
         );
         // More contributing members than `form_fields` cannot be sent.
         let wide = JsonValue::parse(r#"{"a":1,"b":2,"c":null}"#).unwrap();
@@ -2196,9 +2397,11 @@ mod tests {
             form_fields,
             ..Limits::default()
         };
-        assert!(urlencoded(wide.view(), form(None, None), &fields(1)).is_none());
+        assert!(urlencoded(wide.view(), form(None, None), &fields(1)).is_err());
         assert_eq!(
-            urlencoded(wide.view(), form(None, None), &fields(2)).as_deref(),
+            urlencoded(wide.view(), form(None, None), &fields(2))
+                .as_deref()
+                .ok(),
             Some("a=1&b=2")
         );
     }
@@ -2376,7 +2579,7 @@ mod tests {
             ];
             for (name, upper, set) in settings {
                 let adapter = least(upper, |value| {
-                    multipart(body.view(), form, &limits(&|l| set(l, value))).is_some()
+                    multipart(body.view(), form, &limits(&|l| set(l, value))).is_ok()
                 });
                 let client = least(upper, |value| {
                     prepared(&document, &fields, limits(&|l| set(l, value)))
@@ -2396,7 +2599,7 @@ mod tests {
             encoding: Some(&empty),
             openapi30: false,
         };
-        assert!(multipart(body.view(), form, &Limits::default()).is_none());
+        assert!(multipart(body.view(), form, &Limits::default()).is_err());
     }
 
     #[test]
@@ -2450,12 +2653,12 @@ mod tests {
         };
         let written = multipart(body.view(), form, &Limits::default()).unwrap();
         assert_eq!(written.len(), sending);
-        let adapter = least(16, |n| multipart(body.view(), form, &fields(n)).is_some());
+        let adapter = least(16, |n| multipart(body.view(), form, &fields(n)).is_ok());
         let client = least(16, |n| prepared(&document, &written, fields(n)));
         assert_eq!(client, Some(sending));
         assert_eq!(adapter, client);
         assert_eq!(
-            least(16, |n| urlencoded(body.view(), form, &fields(n)).is_some()),
+            least(16, |n| urlencoded(body.view(), form, &fields(n)).is_ok()),
             Some(sending)
         );
         // A member that sends nothing is not planned, so a part schema no part could be sent
@@ -2480,8 +2683,8 @@ mod tests {
         ] {
             let body = JsonValue::parse(text).unwrap();
             let written = multipart(body.view(), coded, &Limits::default());
-            assert_eq!(written.is_some(), sent, "{text}");
-            if let Some(written) = written {
+            assert_eq!(written.is_ok(), sent, "{text}");
+            if let Ok(written) = written {
                 assert_eq!(written.len(), 1);
             }
         }

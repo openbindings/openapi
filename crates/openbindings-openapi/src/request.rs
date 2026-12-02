@@ -10,7 +10,7 @@
 use crate::{
     analysis::{PathStyle, Profile, QueryKind, QueryStyle, Representation, Style},
     binding::{NATIVE, Slot},
-    stop::{Stop, refused as refuse},
+    stop::{Stop, refused as refuse, refused_because},
 };
 use dynamic_openapi_client::{Limits, ParameterLocation, RequestBuilder, exact::Value};
 use openbindings::{JsonKind, JsonRef, JsonValue, WorkControl};
@@ -103,6 +103,11 @@ fn json_nodes(text: &str) -> usize {
 pub(crate) struct Native<'a> {
     parameters: Vec<(&'static str, &'a str, JsonRef<'a>)>,
     pub body: Option<Body<'a>>,
+    /// Where the body is in the input value, as a JSON Pointer: `/body` for the native
+    /// request itself, `/<member>` for the input member a member map names, and the empty
+    /// pointer for the input's members no other slot names. `None` for a literal of the
+    /// binding.
+    pub body_at: Option<String>,
 }
 
 /// The input value as the native request. No value is the native request with nothing in
@@ -113,6 +118,7 @@ pub(crate) fn identity(value: Option<&JsonValue>) -> Result<Native<'_>, Stop> {
     let mut native = Native {
         parameters: Vec::new(),
         body: None,
+        body_at: None,
     };
     let Some(value) = value else {
         return Ok(native);
@@ -129,6 +135,7 @@ pub(crate) fn identity(value: Option<&JsonValue>) -> Result<Native<'_>, Stop> {
             .ok_or_else(refused)?;
         if location == "body" {
             native.body = Some(Body::Value(member.value));
+            native.body_at = Some("/body".into());
             continue;
         }
         for parameter in member.value.members().ok_or_else(refused)? {
@@ -139,6 +146,11 @@ pub(crate) fn identity(value: Option<&JsonValue>) -> Result<Native<'_>, Stop> {
         }
     }
     Ok(native)
+}
+
+/// A name as one JSON Pointer reference token (RFC 6901): `~` written `~0`, `/` `~1`.
+pub(crate) fn pointer_token(name: &str) -> String {
+    name.replace('~', "~0").replace('/', "~1")
 }
 
 /// What a member map takes from the input value. An input that is not an object has no
@@ -159,6 +171,7 @@ pub(crate) fn mapped<'a>(
     let mut native = Native {
         parameters: Vec::new(),
         body: None,
+        body_at: None,
     };
     // Every member a parameter slot names, which a rest body leaves out.
     let mut named = BTreeSet::new();
@@ -172,10 +185,14 @@ pub(crate) fn mapped<'a>(
             .ok_or_else(refused)?;
         if location_name == "body" {
             native.body = match Slot::read(location.value, true).ok_or_else(refused)? {
-                Slot::Member(name) => member(name).map(Body::Value),
+                Slot::Member(name) => {
+                    native.body_at = Some(format!("/{}", pointer_token(name)));
+                    member(name).map(Body::Value)
+                }
                 Slot::Const(value) => Some(Body::Value(value)),
                 Slot::Rest => {
                     rest = true;
+                    native.body_at = Some(String::new());
                     None
                 }
             };
@@ -369,8 +386,17 @@ fn checked<'n>(
     mut place: impl FnMut(ParameterLocation, &str, &Value),
 ) -> Result<(Defined<'n>, Totals), Stop> {
     let unsendable = || refuse("parameter-value-unsendable");
+    // This implementation's bound on the parameters one request names, which OA31-006
+    // permits.
     if native.parameters.len() > limits.reference_steps {
-        return Err(refuse("parameter-limit"));
+        return Err(refused_because(
+            "parameter-limit",
+            format!(
+                "The request names {} parameters, more than the {} this implementation takes in one request (limits.reference_steps).",
+                native.parameters.len(),
+                limits.reference_steps
+            ),
+        ));
     }
     let mut totals = Totals::default();
     // The parameters that contribute something: a null value, an empty array and an empty
@@ -1232,7 +1258,7 @@ mod tests {
         // built, and one that fits is written in full.
         assert!(matches!(
             expanded_path(&template, &native, profile, &limits),
-            Err(Stop::Refused("target-limit"))
+            Err(Stop::Refused(r)) if r.code() == "target-limit"
         ));
         let fits = Limits {
             target_bytes: 2048 * 65,
