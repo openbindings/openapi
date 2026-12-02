@@ -1591,6 +1591,17 @@ must provably admit them and declare none of them. So a map renaming a member, o
 an optional parameter with a constant, is `current` until the description changes what it
 gives.
 
+An output member map is judged through itself the same way. It gives a closed object: its
+body member holds the value pull projects the content as, and is required when every
+documented success response declares content; each header member holds a string, the
+field's `$headers` value, and is required when every documented success response declares
+that field `required` and the response view holds it. With `"*"` the content's schema
+stands beside the header members: alone when there are none and it admits only objects,
+otherwise under `allOf` with an object of them, which needs every success response to
+declare content and the content's schema to provably admit those members and declare none
+of them. `failure` maps other responses to values pull does not project, so beside it an
+output is judged only when it equals what the 2xx gives.
+
 | Existing binding | Status |
 | --- | --- |
 | Member map, data and schemas as pull would write them now, `x-` members, the author's response adaptation and an author's `media` for pull's key aside | `current` |
@@ -1601,7 +1612,9 @@ gives.
 | An author's member map giving another input | `stale`, proposing that input |
 | An author's member map with a body slot under a `media` applying another declared key than the one pull projects, a body slot for an optional body pull cannot send, or `"*"` beside members the body's schema may not admit | `unassessed`, `input-map-not-assessed`, saying which |
 | Input passed as the native request | `unassessed`, `input-not-mapped` |
-| Responses the binding adapts, with an operation output that differs from the projection | `unassessed`, `output-adapted` |
+| An author's output member map giving the operation's output | `current` |
+| An author's output member map giving another output | `stale`, proposing that output; `non-breaking` where the operation declares none, `dangerous` otherwise |
+| An author's output member map with `"*"` where not every success response declares content, or beside header members the content's schema may not admit; or `failure`, with an operation output other than the 2xx's | `unassessed`, `output-adapted`, saying which |
 | A pull-written side whose schema differs where the projection leaves part of a source schema out | `unassessed`, `schema-contract-not-projected` |
 | A target this implementation cannot represent | `unassessed`, with its reason |
 | Data carrying a JSONata expression | `unassessed`, `adaptation-unimplemented` |

@@ -163,6 +163,8 @@ const STALE: &str = "The binding or its operation differs from what the source n
 /// What a report says of an author's member map naming a slot pull does not project.
 const NOT_ASSESSED: &str = "The binding's member map names a slot this implementation does not project, so it does not judge the operation's input.";
 const INPUT_NOT_PROJECTED: &str = "The operation's input differs from what this implementation projects, which does not carry every source constraint.";
+const OUTPUT_NOT_PROJECTED: &str = "The operation's output differs from what this implementation projects, which does not carry every source constraint.";
+const FAILURE: &str = "The binding maps other responses to values with failure, which this implementation does not project, so it does not judge the operation's output.";
 const INVENTORY: &str = "The supplied resources and implemented interaction profile do not establish every source unit; no empty/full inventory claim is made";
 const WEBHOOK: &str =
     "A webhook describes requests the API makes, which are not targets of the kind.";
@@ -806,16 +808,35 @@ impl<'a> Pull<'a> {
                 }
             }
         }
-        // The output side is pull's when the binding adapts no response.
-        let adapted = raw.get("output").is_some() || raw.get("failure").is_some();
+        // The output side is pull's when the binding adapts no response. An output member
+        // map is judged through itself, as an input map is; `failure` maps other responses
+        // to values pull does not project, so beside it only an output equal to what the
+        // 2xx gives is judged.
+        let failure = raw.get("failure").is_some();
         let offered = projection.output.is_some();
         let existing = operation.output().is_some();
-        if adapted {
+        if let Some(map) = &data.output {
+            let side = through::output(map, projection, &self.offered, index, &mut self.sides)?;
+            match side {
+                Ok(side) if failure => {
+                    let (verdict, leaves) = self.judge_mapped(&operation, &side, true);
+                    if verdict != Verdict::Same {
+                        proposal.unassessed("output-adapted", FAILURE);
+                    }
+                    self.reached.extend(leaves);
+                }
+                Ok(side) => {
+                    let (reached, needed) = self.judge_output(&operation, &side, &mut proposal);
+                    if needed {
+                        self.needed.extend(reached.iter().cloned());
+                    }
+                    self.reached.extend(reached);
+                }
+                Err(message) => proposal.unassessed("output-adapted", message),
+            }
+        } else if failure {
             if self.judge_slot(&operation, index, true).0 != Verdict::Same {
-                proposal.unassessed(
-                    "output-adapted",
-                    "The binding adapts responses, so this implementation does not judge the operation's output.",
-                );
+                proposal.unassessed("output-adapted", FAILURE);
             }
         } else {
             let mut leaves = BTreeSet::new();
@@ -837,10 +858,7 @@ impl<'a> Pull<'a> {
                     }
                     (Verdict::Different, kept) if projection.output_lossy => {
                         leaves = kept;
-                        proposal.unassessed(
-                            "schema-contract-not-projected",
-                            "The operation's output differs from what this implementation projects, which does not carry every source constraint.",
-                        );
+                        proposal.unassessed("schema-contract-not-projected", OUTPUT_NOT_PROJECTED);
                     }
                     (Verdict::Different, _) => {
                         proposal.output = projection.output.clone();
@@ -913,6 +931,38 @@ impl<'a> Pull<'a> {
             }
         }
         (leaves, false)
+    }
+
+    /// Judge the operation's output against `side`, the output an author's output member
+    /// map gives the target now, as a pull-written output is judged against the projection.
+    /// An output where the operation declares none adds to what callers receive.
+    ///
+    /// With the relocated keys the report relies on, and whether a proposal needs them too.
+    fn judge_output(
+        &self,
+        operation: &openbindings::Operation,
+        side: &through::Side,
+        proposal: &mut Proposal,
+    ) -> (BTreeSet<String>, bool) {
+        let (verdict, leaves) = self.judge_mapped(operation, side, true);
+        let change = match verdict {
+            Verdict::Same => return (leaves, false),
+            Verdict::Unassessed => {
+                proposal.unassessed("comparison-unavailable", COMPARISON);
+                return (leaves, false);
+            }
+            _ if operation.output().is_none() => Change::NonBreaking,
+            Verdict::Different if side.lossy => {
+                proposal.unassessed("schema-contract-not-projected", OUTPUT_NOT_PROJECTED);
+                return (leaves, false);
+            }
+            Verdict::Different => Change::Dangerous,
+        };
+        proposal.output = Some(side.text.clone());
+        proposal.change(change);
+        // A proposed output relies on every schema it reaches.
+        let refs = through::refs(side.value.view(), &self.relocated);
+        (projection::closure(refs, &self.relocated), true)
     }
 
     /// The change a new input schema makes for callers of the old one, as the source-puller

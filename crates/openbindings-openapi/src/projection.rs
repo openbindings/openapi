@@ -32,8 +32,8 @@ use crate::{
 use dynamic_openapi_client::{
     Cancellation, Document, ParameterLocation,
     exact::{Value, ValueKind},
-    graph::ResourceHandle,
-    inspect::{EffectiveOperationDescription, MediaDescription},
+    graph::{ReferenceKind, ResourceHandle},
+    inspect::{EffectiveOperationDescription, MediaDescription, ResponseDescription},
     schema::{SchemaDescription, SchemaHandle, SchemaReferenceKind},
 };
 use openbindings::{JsonLimits, JsonValue, WorkControl};
@@ -247,6 +247,13 @@ pub(crate) struct Projection {
     pub output_lossy: bool,
     /// Each loss disclosed, once, by reason code.
     pub losses: Vec<&'static str>,
+    /// Whether every documented success response the output is read from declares content,
+    /// so that an output member map's body member is always present.
+    pub content: bool,
+    /// The lowercase names of the header fields every documented success response declares
+    /// required and the response view exposes, so that an output member map's member for
+    /// one is always present.
+    pub headers: BTreeSet<String>,
     /// What the references the input, the output and the schemas they reach leave out
     /// because they do not resolve here need.
     pub needs: Needs,
@@ -348,6 +355,9 @@ const SIMPLE_TYPES: [&str; 7] = [
 /// target it projects.
 pub(crate) struct Projector<'a> {
     kind: Kind,
+    /// The prepared source's document, which resolves the references a response's headers
+    /// hold.
+    document: Document,
     resources: Vec<ResourceHandle>,
     control: &'a dyn WorkControl,
     cancellation: &'a Cancellation,
@@ -393,6 +403,7 @@ impl<'a> Projector<'a> {
             .unwrap_or_default();
         let mut projector = Self {
             kind: prepared.kind,
+            document: document.clone(),
             resources,
             control,
             cancellation,
@@ -1298,6 +1309,7 @@ impl<'a> Projector<'a> {
         } else {
             self.output(&d, &mut output_emit, &mut losses)?
         };
+        let (content, headers) = self.guaranteed(&d, method == "head")?;
         // Losses of the relocated schemas each side reaches count for that side.
         let reach_lossy = |refs: &BTreeSet<String>, relocated: &BTreeMap<String, Relocated>| {
             closure(refs.iter().cloned(), relocated)
@@ -1337,6 +1349,8 @@ impl<'a> Projector<'a> {
             output_lossy,
             losses: losses.into_iter().collect(),
             needs,
+            content,
+            headers,
         }))
     }
 
@@ -1459,6 +1473,49 @@ impl<'a> Projector<'a> {
         Ok((members, slots))
     }
 
+    /// What every documented success response guarantees an output member map: whether
+    /// each declares content, never under HEAD, and the lowercase names of the header fields
+    /// each declares required that the response view exposes. A Header Object reference
+    /// that does not resolve here guarantees nothing.
+    fn guaranteed(
+        &self,
+        d: &EffectiveOperationDescription,
+        head: bool,
+    ) -> Result<(bool, BTreeSet<String>), Error> {
+        let chosen = successes(d);
+        let mut content = !head && !chosen.is_empty();
+        let mut headers: Option<BTreeSet<String>> = None;
+        for response in chosen {
+            check(self.control)?;
+            if matches!(response.status.as_str(), "204" | "205") || response.media.is_empty() {
+                content = false;
+            }
+            let mut required = BTreeSet::new();
+            let declared = response.declaration.target.get("headers");
+            for (name, header) in declared
+                .iter()
+                .flat_map(|h| h.members().into_iter().flatten())
+            {
+                check(self.control)?;
+                let name = name.to_ascii_lowercase();
+                if crate::response::ABSENT.contains(&name.as_str()) {
+                    continue;
+                }
+                let header =
+                    analysis::resolved(&self.document, &header, ReferenceKind::Header).ok();
+                if header.is_some_and(|h| h.get("required").and_then(|r| r.as_bool()) == Some(true))
+                {
+                    required.insert(name);
+                }
+            }
+            headers = Some(match headers {
+                Some(earlier) => earlier.intersection(&required).cloned().collect(),
+                None => required,
+            });
+        }
+        Ok((content, headers.unwrap_or_default()))
+    }
+
     /// The output schema from the documented success responses.
     fn output(
         &mut self,
@@ -1466,25 +1523,7 @@ impl<'a> Projector<'a> {
         emit: &mut Emit,
         losses: &mut BTreeSet<&'static str>,
     ) -> Result<Option<J>, Error> {
-        let mut exact: Vec<_> = d
-            .responses
-            .iter()
-            .filter(|r| {
-                r.status.len() == 3
-                    && r.status.starts_with('2')
-                    && r.status.bytes().all(|b| b.is_ascii_digit())
-            })
-            .collect();
-        exact.sort_by(|a, b| a.status.cmp(&b.status));
-        let range: Vec<_> = d.responses.iter().filter(|r| r.status == "2XX").collect();
-        let chosen: Vec<_> = if exact.is_empty() && range.is_empty() {
-            d.responses
-                .iter()
-                .filter(|r| r.status == "default")
-                .collect()
-        } else {
-            exact.into_iter().chain(range).collect()
-        };
+        let chosen = successes(d);
         // The distinct schemas, told apart by their text.
         let mut schemas: Vec<J> = Vec::new();
         let mut distinct = BTreeSet::new();
@@ -1550,6 +1589,30 @@ impl<'a> Projector<'a> {
         }
         let text = parsed.kind() == "text" || parsed.parameter("charset").is_some();
         Ok(J::string(!text))
+    }
+}
+
+/// The documented success responses the output is read from: by exact code, then `2XX`,
+/// then `default` when no 2xx is declared.
+fn successes(d: &EffectiveOperationDescription) -> Vec<&ResponseDescription> {
+    let mut exact: Vec<_> = d
+        .responses
+        .iter()
+        .filter(|r| {
+            r.status.len() == 3
+                && r.status.starts_with('2')
+                && r.status.bytes().all(|b| b.is_ascii_digit())
+        })
+        .collect();
+    exact.sort_by(|a, b| a.status.cmp(&b.status));
+    let range: Vec<_> = d.responses.iter().filter(|r| r.status == "2XX").collect();
+    if exact.is_empty() && range.is_empty() {
+        d.responses
+            .iter()
+            .filter(|r| r.status == "default")
+            .collect()
+    } else {
+        exact.into_iter().chain(range).collect()
     }
 }
 

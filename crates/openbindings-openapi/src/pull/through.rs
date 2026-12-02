@@ -1,6 +1,6 @@
-//! A target's request projected through a binding's member map: the operation input pull
-//! would write for a binding whose member map an author wrote, so pull judges that binding
-//! as it judges one whose map it wrote itself.
+//! A target's request and response projected through a binding's member maps: the
+//! operation input and output pull would write for a binding whose maps an author wrote, so
+//! pull judges that binding as it judges one whose sides it wrote itself.
 //!
 //! A member map evaluates nothing (OA31-043), so the projection is static. Each input member
 //! a slot names takes the schema pull projects for that slot: the parameter's or the body's
@@ -10,8 +10,18 @@
 //! member, and so does a slot for an optional parameter no value of which can be sent, which
 //! pull's own projection leaves out. The input is a closed object of these members, or, with
 //! the rest slot `"*"`, the body's schema beside them.
+//!
+//! An output member map (OA31-045) gives a closed object: its body member holds the value
+//! pull projects the content as, and is required when every documented success response
+//! declares content; each header member holds a string, the field's `$headers` value
+//! (OA31-123), and is required when every documented success response declares that field
+//! required. With `"*"`, the content's schema stands beside the header members.
 use super::{J, Projection, projected_slot};
-use crate::{Error, ErrorKind, analysis::Profile, binding::Slot};
+use crate::{
+    Error, ErrorKind,
+    analysis::Profile,
+    binding::{OutputMap, Slot},
+};
 use openbindings::{JsonKind, JsonLimits, JsonRef, JsonValue};
 use std::collections::BTreeSet;
 
@@ -29,6 +39,8 @@ pub(super) struct Side {
 /// through.
 const MEDIA: &str = "The binding's media applies a declared key other than the one this implementation projects the body under, so it does not judge the operation's input.";
 const BODY: &str = "The binding's body slot names a request body this implementation leaves out of its projection, as it cannot send it under its declared media, so it does not judge the operation's input.";
+const SPREAD: &str = "The binding's output places the content's members with \"*\" beside header members, and this implementation cannot establish that the content's schema admits those members and declares none of them, so it does not judge the operation's output.";
+const UNCERTAIN: &str = "The binding's output places the content's members with \"*\", and not every documented success response declares content, so this implementation does not judge the operation's output.";
 const REST: &str = "The binding's body slot gathers the input's other members with \"*\", beside members other slots name, and this implementation cannot establish that the body's schema admits those members and declares none of them, so it does not judge the operation's input.";
 
 /// Charge `bytes` copied into a side to what remains of the budget for sides,
@@ -236,6 +248,50 @@ pub(super) fn input(
         None => members.object(true),
     };
     side(written, projection.input_lossy).map(Ok)
+}
+
+/// The output pull would write for `map`, an author's output member map of target `index`,
+/// or what a report says when this implementation does not project the output through it.
+/// What the side copies is charged to `budget`.
+pub(super) fn output(
+    map: &OutputMap<'_>,
+    projection: &Projection,
+    offered: &JsonValue,
+    index: usize,
+    budget: &mut usize,
+) -> Result<Result<Side, &'static str>, Error> {
+    // The value content is read as; none when no success response declares content.
+    let read = offered.at(&format!("/operations/u{index}/output"));
+    let mut members = Members {
+        list: Vec::new(),
+        budget,
+    };
+    let mut rest = None;
+    match (map.body, read) {
+        (Some(Slot::Member(member)), Some(read)) => {
+            members.add(member, read.text(), projection.content)?
+        }
+        (Some(Slot::Rest), Some(read)) => rest = Some(read),
+        _ => {}
+    }
+    for (field, member) in &map.header {
+        let required = projection.headers.contains(field);
+        members.add(member, r#"{"type":"string"}"#, required)?;
+    }
+    let written = match rest {
+        // Without content nothing is spread, so the content's schema does not hold.
+        Some(_) if !projection.content => return Ok(Err(UNCERTAIN)),
+        Some(read) => {
+            charge(members.budget, read.text().len())?;
+            match spread(offered, read, &members) {
+                Some(written) => written,
+                None => return Ok(Err(SPREAD)),
+            }
+        }
+        None => members.object(true),
+    };
+    let lossy = read.is_some() && map.body.is_some() && projection.output_lossy;
+    side(written, lossy).map(Ok)
 }
 
 /// The relocated keys a schema refers to, as `#/schemas/<key>`, wherever it holds a

@@ -1629,6 +1629,172 @@ async fn an_authored_map_gives_each_member_the_schemas_of_its_slots() {
 }
 
 #[tokio::test]
+async fn an_output_map_gives_an_object_of_the_content_and_header_fields() {
+    let mut api = json!({
+        "openapi": "3.1.2",
+        "info": {"title": "Notes", "version": "1"},
+        "servers": [{"url": "https://api.example.test"}],
+        "paths": {
+            "/notes/{id}": {"get": {
+                "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                "responses": {"200": {
+                    "description": "The note",
+                    "headers": {
+                        "ETag": {"$ref": "#/components/headers/ETag"},
+                        "X-Note": {"schema": {"type": "string"}},
+                        "Set-Cookie": {"required": true, "schema": {"type": "string"}}
+                    },
+                    "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Note"}}}
+                }}
+            }},
+            "/maybe": {"get": {"responses": {
+                "200": {"description": "A note", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Note"}}}},
+                "204": {"description": "None"}
+            }}}
+        },
+        "components": {
+            "headers": {"ETag": {"required": true, "schema": {"type": "string"}}},
+            "schemas": {"Note": {"type": "object", "properties": {"title": {"type": "string"}}}}
+        }
+    });
+    let note = |output: Value| json!({"path": "/notes/{id}", "method": "get", "input": {"path": {"id": "id"}}, "output": output});
+    let maybe =
+        |output: Value| json!({"path": "/maybe", "method": "get", "input": {}, "output": output});
+    let maps = [
+        // The content under its member, beside each header field's; the response view
+        // never holds `set-cookie`, so its member is never required.
+        (
+            "named",
+            note(
+                json!({"body": "note", "header": {"ETag": "etag", "X-Note": "remark", "Set-Cookie": "cookie"}}),
+            ),
+        ),
+        // The content's members beside a header field's.
+        (
+            "spread",
+            note(json!({"body": "*", "header": {"ETag": "etag"}})),
+        ),
+        // A header member the content's schema declares too.
+        (
+            "shadowed",
+            note(json!({"body": "*", "header": {"ETag": "title"}})),
+        ),
+        // Content not every success response declares.
+        ("optional", maybe(json!({"body": "note"}))),
+        ("uncertain", maybe(json!({"body": "*"}))),
+    ];
+    let mut operations = serde_json_compat::Map::new();
+    let mut bindings = serde_json_compat::Map::new();
+    // The input each note binding's map gives, so only outputs are proposed.
+    let id = json!({"type": "object", "properties": {"id": {"type": "string"}},
+        "required": ["id"], "additionalProperties": false});
+    for (key, data) in &maps {
+        let operation = if data["path"] == "/maybe" {
+            json!({"input": {"type": "object", "properties": {}, "additionalProperties": false}})
+        } else {
+            json!({"input": id})
+        };
+        operations.insert((*key).to_owned(), operation);
+        bindings.insert(
+            format!("{key}.api"),
+            json!({"operation": key, "source": "api", "data": data}),
+        );
+    }
+    let document = |api: &Value| {
+        sdk::conformant(
+            &json!({
+                "openbindings": "0.2.0",
+                "operations": operations,
+                "sources": {"api": {"kind": KIND_31, "data": {"document": api.to_string()}}},
+                "bindings": bindings
+            })
+            .to_string(),
+        )
+    };
+    let original = document(&api);
+    let (result, _) = report(original.clone()).await;
+    let output = |key: &str| {
+        let entry = entry(&result, &format!("{key}.api"));
+        assert_eq!(entry["status"], "stale", "{key}: {result}");
+        entry["proposal"]["output"].clone()
+    };
+    // An output where the operation declares none only adds to what callers receive.
+    for key in ["named", "spread", "optional"] {
+        assert_eq!(
+            entry(&result, &format!("{key}.api"))["change"],
+            "non-breaking"
+        );
+    }
+    let string = json!({"type": "string"});
+    assert_eq!(
+        output("named"),
+        json!({"type": "object", "properties": {
+            "note": {"$ref": "#/schemas/Note"}, "etag": string, "remark": string, "cookie": string
+        }, "required": ["note", "etag"], "additionalProperties": false})
+    );
+    assert_eq!(
+        output("spread"),
+        json!({"allOf": [{"$ref": "#/schemas/Note"}, {"type": "object",
+            "properties": {"etag": string}, "required": ["etag"]}]})
+    );
+    assert_eq!(
+        output("optional"),
+        json!({"type": "object", "properties": {"note": {"$ref": "#/schemas/Note"}},
+            "additionalProperties": false})
+    );
+    for key in ["shadowed", "uncertain"] {
+        let entry = entry(&result, &format!("{key}.api"));
+        assert_eq!(entry["status"], "unassessed", "{key}");
+        assert_eq!(entry["reasonCode"], "openbindings.openapi.output-adapted");
+        assert!(
+            entry["message"].as_str().unwrap().contains("\"*\""),
+            "{entry}"
+        );
+    }
+    // Taken, each output is current, and so is one a `failure` key leaves the 2xx's.
+    let mut edits = vec![Edit::set(
+        &["schemas"],
+        value(&result["additions"]["schemas"]),
+    )];
+    for key in ["named", "spread", "optional"] {
+        edits.push(Edit::set(
+            &["operations", key, "output"],
+            value(&output(key)),
+        ));
+    }
+    edits.push(Edit::set(
+        &["bindings", "named.api", "data", "failure"],
+        value(&json!(["404"])),
+    ));
+    let applied = edit(&original, &edits);
+    let (result, pulled) = report(applied.clone()).await;
+    for key in ["named", "spread", "optional"] {
+        assert_eq!(
+            entry(&result, &format!("{key}.api"))["status"],
+            "current",
+            "{key}: {result}"
+        );
+    }
+    assert!(!pulled.complete());
+    // When the description no longer requires ETag, its member is optional now.
+    api["components"]["headers"]["ETag"]["required"] = json!(false);
+    let (result, _) = report(described(&applied, &api)).await;
+    let spread = entry(&result, "spread.api");
+    assert_eq!(spread["status"], "stale", "{result}");
+    assert_eq!(spread["change"], "dangerous");
+    assert!(
+        spread["proposal"]["output"]["allOf"][1]
+            .get("required")
+            .is_none()
+    );
+    // Beside `failure`, a changed output is not judged.
+    assert_eq!(
+        entry(&result, "named.api")["reasonCode"],
+        "openbindings.openapi.output-adapted"
+    );
+}
+
+#[tokio::test]
 async fn a_changed_constant_is_classified_on_its_own() {
     // The API moves to a new `api-version` and adds an optional parameter. The input only
     // gains an optional member, but every request now carries another constant.
