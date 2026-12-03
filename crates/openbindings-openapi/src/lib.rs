@@ -95,6 +95,20 @@ impl Kind {
     }
 }
 
+/// Which HTTP loopback origins the host guarantees it reaches directly, using only
+/// loopback addresses and no proxy on every hop to those origins, including redirects
+/// (OA31-102).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum DirectLoopback {
+    /// No guarantee. A bearer alternative over `http` is unusable.
+    #[default]
+    None,
+    /// These canonical loopback origins only.
+    Origins(BTreeSet<String>),
+    /// Every loopback origin (`localhost`, `127.0.0.0/8` and `::1`), on any port.
+    Every,
+}
+
 /// Fixed resources and finite admission budgets. Changing these requires a new provider.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -137,10 +151,8 @@ pub struct Options {
     /// transport, as the kinds' security considerations advise ("Context chooses
     /// destinations", section 13).
     pub caller_base_url: bool,
-    /// Canonical HTTP loopback origins the host guarantees it reaches directly,
-    /// using only loopback addresses and no proxy, including on same-origin redirects
-    /// (OA31-102). An absent origin has no such guarantee, so a bearer alternative is unusable.
-    pub direct_loopback_origins: BTreeSet<String>,
+    /// The host's direct-route guarantee for HTTP loopback origins (OA31-102).
+    pub direct_loopback: DirectLoopback,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -153,7 +165,7 @@ impl Default for Options {
             result_bytes: 8 << 20,
             context_bytes: 64 << 10,
             caller_base_url: true,
-            direct_loopback_origins: BTreeSet::new(),
+            direct_loopback: DirectLoopback::default(),
         }
     }
 }

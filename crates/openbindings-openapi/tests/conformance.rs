@@ -50,7 +50,7 @@ use openbindings_invocation::{
     BindingInvokerExt, BindingRequest, CancellationToken, Context, InvocationError, OutputEvent,
 };
 use openbindings_openapi::{
-    KIND_30, KIND_31, OpenApi, Options, PreRequest, RefusalClass, ResourceInput,
+    DirectLoopback, KIND_30, KIND_31, OpenApi, Options, PreRequest, RefusalClass, ResourceInput,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -417,7 +417,7 @@ fn options(vector: JsonRef<'_>) -> Options {
         .filter_map(|origin| origin.as_str())
         .collect();
     // The scripted host connects directly unless a vector says otherwise (OA31-102).
-    options.direct_loopback_origins = vector
+    let direct_origins = vector
         .get("context")
         .and_then(|context| context.get("credentials"))
         .and_then(|credentials| credentials.members())
@@ -427,6 +427,7 @@ fn options(vector: JsonRef<'_>) -> Options {
         .filter(|origin| !proxied.contains(origin))
         .map(str::to_owned)
         .collect();
+    options.direct_loopback = DirectLoopback::Origins(direct_origins);
     let denied: Vec<&str> = vector
         .get("host")
         .and_then(|h| h.get("deniedResolvedUrls"))

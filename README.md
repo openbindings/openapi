@@ -2,7 +2,7 @@ The OpenBindings implementation of the kind-description, source-checking, source
 
 The packages are unpublished. This repository depends on the SDK at
 `cf663a514ebcb8b1f32ee4af3402668aa4582ec3` and the independent client at
-`8d1c4a2f0479215beaa1d4bb7408824c73d0cd4c`. The SDK defines the roles and supplies
+`325f055057580512db1b91718ac52c2126feac15`. The SDK defines the roles and supplies
 no kind-specific instances. This project supplies the OpenAPI provider.
 
 Use `OpenApi::default()` to describe the kinds, check a proposed source and pull a

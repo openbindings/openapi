@@ -9,7 +9,7 @@
 mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
-use openbindings_openapi::{KIND_30, KIND_31, OpenApi, Options};
+use openbindings_openapi::{DirectLoopback, KIND_30, KIND_31, OpenApi, Options};
 use sdk::{alternatives, credential_origin, selected};
 use serde_json_compat::{Value, json};
 use wire::{Seen, Source, Wire, call, challenge, host, source};
@@ -67,26 +67,18 @@ async fn send(
     path: &str,
     context: Option<&Value>,
 ) -> Result<Wire, openbindings_invocation::InvocationError> {
-    send_with(
-        src,
-        path,
-        context,
-        &["http://127.0.0.1:8080", "http://localhost:8080"],
-    )
-    .await
+    let mut options = Options::default();
+    options.direct_loopback = DirectLoopback::Origins(["http://127.0.0.1:8080".into()].into());
+    send_with(src, path, context, options).await
 }
 
 async fn send_with(
     src: &Source,
     path: &str,
     context: Option<&Value>,
-    direct: &[&str],
+    options: Options,
 ) -> Result<Wire, openbindings_invocation::InvocationError> {
     let seen = Seen::default();
-    let mut options = Options::default();
-    options
-        .direct_loopback_origins
-        .extend(direct.iter().map(|s| (*s).to_owned()));
     let provider = OpenApi::new(options)
         .unwrap()
         .with_transport(host(seen.clone()));
@@ -483,25 +475,59 @@ async fn a_bearer_token_goes_only_to_https_or_loopback() {
             .await
             .unwrap();
         assert_eq!(credentials(&wire), [("x-key", "fixture-Key")]);
-        // Loopback hosts count as equivalent transport security.
-        for (path, origin) in [
-            ("/loopback", "http://127.0.0.1:8080"),
-            ("/localhost", "http://localhost:8080"),
+    }
+}
+
+#[tokio::test]
+async fn bearer_over_http_requires_a_direct_route_to_its_loopback_origin() {
+    let ipv4 = "http://127.0.0.1:8080";
+    let plain = "http://plain.example.test";
+    let default = Options::default();
+    let mut listed = Options::default();
+    listed.direct_loopback = DirectLoopback::Origins([ipv4.into(), plain.into()].into());
+    let mut every = Options::default();
+    every.direct_loopback = DirectLoopback::Every;
+    for (kind, version) in KINDS {
+        let src = source(kind, &document(version), None);
+        for (path, origin, default_allowed, listed_allowed, every_allowed) in [
+            ("/one", ORIGIN, true, true, true),
+            ("/loopback", ipv4, false, true, true),
+            ("/localhost", "http://localhost:8080", false, false, true),
+            ("/one", "http://127.0.0.1:8081", false, false, true),
+            ("/one", "http://127.1.2.3:9090", false, false, true),
+            ("/one", "http://[::1]:8765", false, false, true),
+            ("/plain-token", plain, false, false, false),
         ] {
-            let context = keyed(origin, &["Token"]);
-            // OA31-102: absent route assurance, including a proxied route, is unusable.
-            assert_eq!(
-                send_with(&src, path, Some(&context), &[])
-                    .await
-                    .unwrap_err()
-                    .code(),
-                "ERR_REFUSED"
-            );
-            let wire = send(&src, path, Some(&context)).await.unwrap();
-            assert_eq!(
-                credentials(&wire),
-                [("authorization", "Bearer fixture-Token")]
-            );
+            let mut context = keyed(origin, &["Token"]);
+            if path == "/one" && origin != ORIGIN {
+                context["server"] = json!({"baseUrl": origin});
+            }
+            for (options, allowed) in [
+                (&default, default_allowed),
+                (&listed, listed_allowed),
+                (&every, every_allowed),
+            ] {
+                let outcome = send_with(&src, path, Some(&context), options.clone()).await;
+                let policy = &options.direct_loopback;
+                if allowed {
+                    let wire = outcome.unwrap();
+                    assert_eq!(
+                        wire.target,
+                        format!("{origin}{path}"),
+                        "{version} {policy:?}"
+                    );
+                    assert_eq!(
+                        credentials(&wire),
+                        [("authorization", "Bearer fixture-Token")]
+                    );
+                } else {
+                    assert_eq!(
+                        outcome.unwrap_err().code(),
+                        "ERR_REFUSED",
+                        "{version} {origin} {policy:?}"
+                    );
+                }
+            }
         }
     }
 }

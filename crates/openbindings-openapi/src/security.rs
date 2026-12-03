@@ -5,12 +5,13 @@
 //! the entry for the canonical origin of the request's actual destination, and it is
 //! placed only on requests to that origin: the client releases it to that origin alone and
 //! removes it on a redirect to another. An alternative needing a bearer token is usable
-//! only at an `https` or loopback destination. The alternative is chosen in this order: a
-//! supplied `security` set naming a usable alternative; else the one usable alternative
-//! whose every scheme has a credential for the destination; else the anonymous
-//! alternative when nothing is satisfied; else the caller chooses.
+//! only at an `https` or guaranteed direct loopback destination. A supplied `security`
+//! set naming a usable alternative wins. Otherwise the request uses the sole usable
+//! alternative whose every scheme has a credential for the destination. When nothing is
+//! satisfied and an anonymous alternative exists, the request uses it. In other cases
+//! the caller chooses.
 use crate::{
-    Options,
+    DirectLoopback, Options,
     analysis::Profile,
     challenge::{Challenge, Credentials, Secret, offered},
     context::{Destination, Supplied},
@@ -295,7 +296,7 @@ pub(crate) fn named_collides(
 }
 
 /// Whether an alternative can be used at the destination: one no kind rule disables, and
-/// one needing a bearer token only at an `https` or loopback origin.
+/// one needing a bearer token only at an `https` or guaranteed direct loopback origin.
 fn usable(
     profile: &Profile,
     index: Option<usize>,
@@ -304,9 +305,11 @@ fn usable(
 ) -> bool {
     let bearer_allowed = destination.canonical.starts_with("https:")
         || (destination.secure
-            && options
-                .direct_loopback_origins
-                .contains(&destination.canonical));
+            && match &options.direct_loopback {
+                DirectLoopback::None => false,
+                DirectLoopback::Origins(origins) => origins.contains(&destination.canonical),
+                DirectLoopback::Every => true,
+            });
     index.is_none_or(|i| {
         let alternative = &profile.security[i];
         !alternative.defective
