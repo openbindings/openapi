@@ -1676,7 +1676,7 @@ async fn authored_maps_are_judged_around_what_pull_cannot_carry() {
     assert_eq!(upload["status"], "unassessed", "{result}");
     assert_eq!(
         upload["reasonCode"],
-        "openbindings.openapi.input-map-not-assessed"
+        "openbindings.openapi.only-unjudged-members"
     );
     assert_eq!(upload["message"], format!("{unsent} {lossy}"));
     assert!(!pulled.complete());

@@ -405,6 +405,8 @@ enum Why {
     Unsent,
 }
 
+const ONLY_UNJUDGED_MEMBERS: &str = "only-unjudged-members";
+
 /// What judging a side around the members it leaves unjudged finds.
 enum Around {
     /// The judged parts agree: every difference is in a member left unjudged.
@@ -1006,7 +1008,14 @@ impl<'a> Pull<'a> {
             }
         }
         let Some(change) = proposal.change else {
-            return match proposal.unjudged.first() {
+            // A binding passes the row 64 check only if every unassessed side was
+            // successfully compared around the members pull cannot judge.
+            let decisive = proposal
+                .unjudged
+                .iter()
+                .find(|(reason, _)| *reason != ONLY_UNJUDGED_MEMBERS)
+                .or_else(|| proposal.unjudged.first());
+            return match decisive {
                 Some((reason, message)) => unassessed(reason, &proposal.said(message)),
                 None => Ok(BTreeMap::from([("status", text("current")?)])),
             };
@@ -1056,7 +1065,7 @@ impl<'a> Pull<'a> {
         let unseen = side.unjudged.values().any(|why| *why != Why::Lossy);
         match verdict {
             Verdict::Same if !unseen => return Ok((leaves, false)),
-            Verdict::Unassessed => {
+            Verdict::Unassessed if side.whole || side.unjudged.is_empty() => {
                 proposal.unassessed("comparison-unavailable", COMPARISON);
                 return Ok((leaves, false));
             }
@@ -1078,13 +1087,26 @@ impl<'a> Pull<'a> {
                 through::refs(side.value.view(), &self.relocated),
             ),
             Some(Around::Agrees(kept)) => {
-                for (reason, message) in notes {
-                    proposal.unassessed(reason, message);
-                }
+                proposal.unassessed(
+                    ONLY_UNJUDGED_MEMBERS,
+                    format!(
+                        "Pull found no difference outside the unjudged members. {}",
+                        notes
+                            .into_iter()
+                            .map(|(_, message)| message)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    ),
+                );
                 return Ok((kept, false));
             }
             Some(Around::Unjudged(kept)) if !anew => {
-                if notes.is_empty() {
+                if !notes.is_empty() {
+                    proposal.unassessed(
+                        "comparison-around-members-unavailable",
+                        "Pull could not compare the schemas around the unjudged members.",
+                    );
+                } else {
                     let message = if output {
                         OUTPUT_NOT_PROJECTED
                     } else {
