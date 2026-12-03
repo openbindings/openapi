@@ -1545,13 +1545,9 @@ async fn an_array_value_reads_its_items_coding_whatever_the_property_type() {
 }
 
 #[tokio::test]
-async fn a_media_type_with_a_star_inside_a_token_is_an_implementation_limit() {
-    // RFC 9110 admits `*` inside a type or subtype token, so `application/x*y` is a media
-    // type, which the kinds send under a declared key; the client's parser refuses one. A
-    // declared key holding one is refused before any challenge as this implementation's
-    // limit, never as a body OA31-035 makes unusable, and a pull does not offer it. A binding
-    // `media` holds no `*` at all (OA31-024), so one holding it is binding data the kind does
-    // not admit.
+async fn a_key_with_a_star_inside_a_token_is_not_concrete() {
+    // A key containing a star cannot be elected as a concrete type (OA31-033).
+    // An explicit binding media containing a star is invalid (OA31-024).
     let body = |required: bool, keys: &[&str]| {
         let content: serde_json_compat::Map<String, Value> =
             keys.iter().map(|k| ((*k).to_owned(), json!({}))).collect();
@@ -1576,7 +1572,7 @@ async fn a_media_type_with_a_star_inside_a_token_is_an_implementation_limit() {
             })
             .await;
         }
-        // The declared key the kinds choose without `media`.
+        // The lone key is neither concrete nor eligible for the wildcard default.
         let target = document(
             ask,
             "/upload",
@@ -1591,7 +1587,7 @@ async fn a_media_type_with_a_star_inside_a_token_is_an_implementation_limit() {
             context: None,
             refused: Some(r#"{"body":"AAE="}"#),
             challenged: None,
-            reason: "request-media-unimplemented",
+            reason: "request-media-unchosen",
             every_input: false,
         })
         .await;
@@ -1599,7 +1595,7 @@ async fn a_media_type_with_a_star_inside_a_token_is_an_implementation_limit() {
             omitted(&target).await,
             [(
                 "/paths/~1upload/post".to_owned(),
-                "openbindings.openapi.request-media-unimplemented".to_owned()
+                "openbindings.openapi.request-media-unchosen".to_owned()
             )]
         );
         let optional = document(

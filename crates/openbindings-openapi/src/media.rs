@@ -132,7 +132,7 @@ impl Media {
         })
     }
     pub fn concrete(&self) -> bool {
-        self.kind != "*" && self.subtype != "*"
+        !self.kind.contains('*') && !self.subtype.contains('*')
     }
     /// Whether the client's media parser reads this media type or range too. RFC 9110 admits
     /// a parameter named twice, and a `*` inside a type or subtype token other than a range's
