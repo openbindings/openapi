@@ -26,6 +26,7 @@ use openbindings_source_pull::{
     CancellationToken, PullFailure, PullOutcome, PullRequest, PullResult, SourcePuller,
 };
 use std::{
+    borrow::Cow,
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     future::{Ready, ready},
@@ -250,6 +251,22 @@ impl<T> OpenApi<T> {
         request: &PullRequest,
         control: &CancellationToken,
     ) -> Result<PullResult, Error> {
+        check(control)?;
+        // The SDK admits nonempty exact strings. The puller checks the OpenBindings name
+        // grammar before projecting anything, including strings with unpaired surrogates.
+        let key_prefix = request
+            .key_prefix()
+            .map(|prefix| {
+                prefix
+                    .as_str()
+                    .filter(|prefix| openbindings::is_valid_name(prefix))
+                    .ok_or_else(|| Error {
+                        message: Some("keyPrefix must be an OpenBindings name (OBI-04).".into()),
+                        ..Error::new(ErrorKind::InvalidInput, "key-prefix-invalid")
+                    })
+            })
+            .transpose()?
+            .unwrap_or_default();
         let interface = request.interface();
         let source = interface
             .source(request.source())
@@ -262,7 +279,8 @@ impl<T> OpenApi<T> {
             &cancellation,
             self.options.result_bytes,
             &self.options.limits,
-        );
+        )
+        .with_key_prefix(key_prefix);
         let mut projections = Vec::with_capacity(prepared.units.len());
         for unit in &prepared.units {
             check(control)?;
@@ -281,8 +299,8 @@ impl<T> OpenApi<T> {
         drop(projector);
         drop(relay);
         let mut pull = Pull::new(
-            interface,
-            request.source(),
+            request,
+            key_prefix,
             &prepared,
             control,
             self.options.result_bytes,
@@ -475,6 +493,7 @@ fn unjudged_notes(unjudged: &BTreeMap<String, Why>, output: bool) -> Vec<(&'stat
 struct Pull<'a> {
     interface: &'a ConformantDocument,
     source: &'a str,
+    key_prefix: &'a str,
     prepared: &'a analysis::Prepared,
     control: &'a dyn WorkControl,
     /// Each target's projection, by its position; `None` for an unsupported target.
@@ -530,8 +549,8 @@ struct Pull<'a> {
 }
 impl<'a> Pull<'a> {
     fn new(
-        interface: &'a ConformantDocument,
-        source: &'a str,
+        request: &'a PullRequest,
+        key_prefix: &'a str,
         prepared: &'a analysis::Prepared,
         control: &'a dyn WorkControl,
         report: usize,
@@ -567,9 +586,11 @@ impl<'a> Pull<'a> {
         let unbounded = crate::admitted_json_limits();
         let offered = JsonValue::parse_with_limits(text.as_bytes(), unbounded)
             .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))?;
+        let interface = request.interface();
         Ok(Self {
             interface,
-            source,
+            source: request.source(),
+            key_prefix,
             prepared,
             control,
             projections,
@@ -1500,22 +1521,25 @@ impl<'a> Pull<'a> {
     /// Offer one target no existing binding of the source binds.
     fn offer(&mut self, index: usize) -> Result<(), Error> {
         let unit = &self.prepared.units[index];
+        let key = match unit.key.as_deref() {
+            Some(key) if !self.key_prefix.is_empty() => {
+                self.room(self.key_prefix.len().saturating_add(key.len()))?;
+                Some(Cow::Owned(format!("{}{key}", self.key_prefix)))
+            }
+            key => key.map(Cow::Borrowed),
+        };
+        let key = key.as_deref();
         let projection = match (&unit.profile, &self.projections[index]) {
             (Err(reason), _) | (Ok(_), Some(Err(reason))) => {
                 let message = self.explained(unit, reason)?;
-                return self.omit(unit.key.as_deref(), reason, &message, unit);
+                return self.omit(key, reason, &message, unit);
             }
             (Ok(_), Some(Ok(projection))) => projection,
             (Ok(_), None) => {
-                return self.omit(
-                    unit.key.as_deref(),
-                    "profile-unsupported",
-                    PROFILE_UNSUPPORTED,
-                    unit,
-                );
+                return self.omit(key, "profile-unsupported", PROFILE_UNSUPPORTED, unit);
             }
         };
-        let Some(key) = unit.key.as_deref() else {
+        let Some(key) = key else {
             return self.omit(None, "operation-key-unresolved", KEY_UNRESOLVED, unit);
         };
         let binding_key = format!("{key}.{}", self.source);
@@ -1609,12 +1633,20 @@ impl<'a> Pull<'a> {
             let mut entries = Vec::new();
             // An `operationId` the key is not, and why.
             if let Some(note) = &unit.key_note {
+                let note = if self.key_prefix.is_empty() {
+                    Cow::Borrowed(note.as_str())
+                } else {
+                    Cow::Owned(format!(
+                        "{note} The pull's prefixed operation key is {}.",
+                        crate::stop::quoted(key)
+                    ))
+                };
                 entries.push(object(BTreeMap::from([
                     (
                         "reasonCode",
                         text(&crate::qualified("operation-id-not-used"))?,
                     ),
-                    ("message", text(note)?),
+                    ("message", text(&note)?),
                 ]))?);
             }
             for name in &legacy_binary {
