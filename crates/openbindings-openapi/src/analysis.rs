@@ -495,7 +495,7 @@ pub(crate) struct Profile {
     pub unsendable: BTreeMap<(&'static str, String), Unsent>,
     /// The parameters with `content`, by location and compared name, with how their one
     /// media type represents a value.
-    pub content: BTreeMap<(&'static str, String), Representation>,
+    pub content: BTreeMap<(&'static str, String), Option<Representation>>,
     /// Each path parameter with a style, by name: its style and whether it explodes. A
     /// `simple` expansion can be empty.
     pub path_styles: BTreeMap<String, PathStyle>,
@@ -1152,20 +1152,23 @@ fn profile(
         if let Some(declared) = raw.get("content") {
             match representation(&declared)? {
                 Ok(representation) => {
-                    content.insert((location, name.clone()), representation);
+                    content.insert((location, name.clone()), Some(representation));
                 }
                 // A form media type, or text in a charset other than UTF-8 or US-ASCII,
                 // cannot be sent: a required parameter makes the target unusable, and a
                 // value for an optional one refuses.
                 Err(_) if param.required() => return Err("content-parameter-unusable".into()),
-                Err(rule) => unsent(
-                    (location, name.clone()),
-                    if rule == "OA31-063" {
-                        UNSENT_FORM_CONTENT
-                    } else {
-                        UNSENT_CHARSET
-                    },
-                ),
+                Err(rule) => {
+                    content.insert((location, name.clone()), None);
+                    unsent(
+                        (location, name.clone()),
+                        if rule == "OA31-063" {
+                            UNSENT_FORM_CONTENT
+                        } else {
+                            UNSENT_CHARSET
+                        },
+                    );
+                }
             }
         } else if !styled {
             return Err("parameter-representation-unimplemented".into());

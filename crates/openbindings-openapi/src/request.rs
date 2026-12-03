@@ -434,7 +434,7 @@ pub(crate) fn parameters(
             return Err(refused_because(
                 "parameter-required-absent",
                 format!(
-                    "The {location} parameter {} is required, and the request gives it no value; null, [] and {{}} give none (OA31-055, OA31-061).",
+                    "The {location} parameter {} is required, and the request gives it no value (OA31-055, OA31-061).",
                     quoted(name)
                 ),
             ));
@@ -543,7 +543,7 @@ type Defined<'n> = BTreeSet<(&'static str, Cow<'n, str>)>;
 /// Each of the native request's parameters checked and serialized in turn, given to `place`
 /// in its location with the exact value the client takes, after the checks that need no
 /// context: each names a parameter the target declares in its location; a null value, an
-/// empty array and an empty object are undefined and contribute nothing; a value with a
+/// empty array and an empty object are undefined in the style branch and contribute nothing; a value with a
 /// style is a scalar, or an array or object of scalars; a `content` parameter's value is
 /// its representation; and a path value that would be an empty segment cannot be sent.
 /// Returns the parameters that contribute something, by location and compared name, and
@@ -603,9 +603,6 @@ fn checked<'n>(
                 ),
             ));
         }
-        if undefined(*value) {
-            continue;
-        }
         // Header names compare ignoring ASCII case; a value for a header or cookie parameter
         // whose field or pair cannot be sent is refused. A cookie parameter is one pair, so
         // it carries one scalar.
@@ -618,6 +615,10 @@ fn checked<'n>(
             .content
             .get(&(*location, compared.to_string()))
             .copied();
+        // OA31-061 defines empty values only for the style branch.
+        if content.is_none() && undefined(*value) {
+            continue;
+        }
         if let Some(unsent) = profile.unsendable.get(&(*location, compared.to_string())) {
             return Err(refused_because(
                 "parameter-unsendable",
@@ -669,7 +670,7 @@ fn checked<'n>(
         } else {
             ("limits.document_bytes", limits.document_bytes)
         };
-        if let Some(content) = content {
+        if let Some(Some(content)) = content {
             let represented = represented(*value, content, location, limits, budget, limit)
                 .and_then(|text| client_value(&text, limits));
             let value = represented.map_err(|why| unsendable(&why))?;
@@ -847,7 +848,7 @@ pub(crate) fn expanded_path(
             return Ok(None);
         };
         let written = match profile.content.get(&("path", name.to_owned())) {
-            Some(content) => match representation(
+            Some(Some(content)) => match representation(
                 value,
                 *content,
                 "path",
@@ -861,6 +862,7 @@ pub(crate) fn expanded_path(
                 }
                 Err(_) => false,
             },
+            Some(None) => false,
             None => match profile.path_styles.get(name) {
                 Some(style) => out.styled(name, value, *style, limits.number_conversion_chars)?,
                 None => false,

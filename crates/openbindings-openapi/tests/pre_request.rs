@@ -614,7 +614,7 @@ fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
             search.clone(),
             None,
             Some(r#"{"query":{"sort":["secret-four"]}}"#),
-            "The query parameter \"q\" is required, and the request gives it no value; null, [] and {} give none (OA31-055, OA31-061).",
+            "The query parameter \"q\" is required, and the request gives it no value (OA31-055, OA31-061).",
             "secret-four",
         ),
         (
