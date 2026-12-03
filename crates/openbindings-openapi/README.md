@@ -656,7 +656,11 @@ expanded with its defaults beyond it, the source's analysis stops as an exhauste
 
 An alternative that needs a bearer token is usable over HTTPS. Over HTTP, it is usable
 only at a loopback origin covered by the host's direct-route guarantee in
-`Options.direct_loopback` (OA31-102). The adapter selects an alternative in this order.
+`Options.direct_loopback` (OA31-102). For direct connections, the reqwest client used to
+qualify this adapter resolves `localhost` only to loopback addresses, which is one
+condition a host relies on when choosing `DirectLoopback::Every`.
+
+The adapter selects an alternative in this order.
 
 1. the usable alternative whose exact scheme set context `security` names, `[]` naming
    the anonymous one. A set naming no usable alternative is asked for again, offering
