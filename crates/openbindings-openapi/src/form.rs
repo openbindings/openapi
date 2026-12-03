@@ -31,8 +31,8 @@
 //! `contentEncoding` and `items` that do not, they take the member's media type, octets
 //! beside an octet `contentType` or under the default for a coded `string` (Q299).
 //! Text under a declared `charset` other than UTF-8 or US-ASCII cannot be sent, and
-//! US-ASCII text holds only ASCII; without a `charset`, text is sent as UTF-8, in either form
-//! media type and either branch (OA31-074, ruling R3-7).
+//! US-ASCII text holds only ASCII. An unlabelled text part uses the multipart form's
+//! `_charset_`, if supplied. Otherwise unlabelled form text uses UTF-8 (OA31-074).
 //!
 //! In `multipart/form-data`, each media-branch field is a part carrying its media type,
 //! with `filename="blob"` when that media type falls in the content table's last row; the
@@ -380,9 +380,7 @@ pub(crate) fn urlencoded(
                         true,
                     )
                     .map_err(|reason| Unsendable::member(name, reason))?;
-                    if let Some(reason) = unsendable_text(&piece) {
-                        return Err(Unsendable::member(name, reason));
-                    }
+                    check_text(&piece, name, false)?;
                     let written = out.field().and_then(|()| {
                         out.serialized(name.as_bytes())?;
                         out.raw("=")?;
@@ -409,6 +407,18 @@ pub(crate) fn multipart(
     form: Form<'_>,
     limits: &Limits,
 ) -> Result<(Vec<Field>, usize), Unsendable> {
+    let ascii_default = match body.get("_charset_").and_then(|value| value.as_str()) {
+        None => false,
+        Some(charset) if charset.eq_ignore_ascii_case("utf-8") => false,
+        Some(charset) if charset.eq_ignore_ascii_case("us-ascii") => true,
+        Some(_) => {
+            return Err(Unsendable::member(
+                "_charset_",
+                "the default charset of a multipart form must be UTF-8 or US-ASCII (OA31-074)",
+            )
+            .classified(crate::RefusalClass::CannotBeSent));
+        }
+    };
     let mut budget = Budget::new(limits);
     let mut charges = Charges::default();
     let mut fields = Vec::new();
@@ -433,9 +443,20 @@ pub(crate) fn multipart(
                 client,
             } => (declared, kind, client),
             Plan::Styled(encoding) => {
-                let styled =
-                    styled_parts(name, value, &encoding, limits, &mut budget, &mut charges)
-                        .ok_or_else(|| failed(&budget, &charges, STYLED))?;
+                let styled = styled_parts(
+                    name,
+                    value,
+                    &encoding,
+                    limits,
+                    &mut budget,
+                    &mut charges,
+                    ascii_default,
+                )
+                .map_err(|reason| match reason {
+                    Some(reason) => Unsendable::member(name, reason)
+                        .classified(crate::RefusalClass::CannotBeSent),
+                    None => failed(&budget, &charges, STYLED),
+                })?;
                 if let Some(value) = styled {
                     // The field and its one plan, which reads the headers once.
                     charges.plan = charges.plan.saturating_add(2).saturating_add(headers);
@@ -465,9 +486,7 @@ pub(crate) fn multipart(
                 false,
             )
             .map_err(|reason| Unsendable::member(name, reason))?;
-            if let Some(reason) = unsendable_text(&piece) {
-                return Err(Unsendable::member(name, reason));
-            }
+            check_text(&piece, name, ascii_default)?;
             if !client_charset(&piece.media) {
                 return Err(Unsendable::member(
                     name,
@@ -911,6 +930,8 @@ fn part_name(name: &str) -> bool {
         .all(|b| (0x20..0x7F).contains(&b) && !matches!(b, b'"' | b'\\'))
 }
 
+const MULTIPART_ASCII: &str = "it holds non-ASCII text without a charset, and the form's _charset_ sets the default to US-ASCII (OA31-074). Declare charset=utf-8 on the part or use UTF-8 as the form default";
+
 /// A style-branch `multipart/form-data` member's exact value for the client to serialize,
 /// after checking and charging each part its pairs make: its name, `name[key]` for a
 /// `deepObject` member, can be sent; each part counts against `form_parts`, its one header
@@ -919,8 +940,8 @@ fn part_name(name: &str) -> bool {
 /// part, and the boundaries the part holds, are charged ([`Charges`]). Each piece of a
 /// pair's value is charged as it is produced, so nothing past a limit is built. Its content
 /// is the value's UTF-8 octets, which a part without `Content-Type` carries in the form's
-/// charset (OA31-077, RFC 7578 sections 4.4 and 5.1.2). `Some(None)` when the member emits
-/// no pair; `None` when it cannot be sent here.
+/// charset (OA31-077, RFC 7578 sections 4.4 and 5.1.2). `Ok(None)` when the member emits
+/// no pair. The error carries a specific reason for a charset conflict.
 fn styled_parts(
     name: &str,
     value: JsonRef<'_>,
@@ -928,7 +949,8 @@ fn styled_parts(
     limits: &Limits,
     budget: &mut Budget<'_>,
     charges: &mut Charges,
-) -> Option<Option<Value>> {
+    ascii_default: bool,
+) -> Result<Option<Value>, Option<&'static str>> {
     let attempts = limits.boundary_attempts;
     let deep = encoding
         .get("style")
@@ -937,6 +959,7 @@ fn styled_parts(
     // 4,096 octets of the name it checks for brackets, charged with the first pair.
     let mut walk = 1usize.saturating_add(if deep { units(name.len()) } else { 0 });
     let mut emitted = false;
+    let mut charset_refused = false;
     // The part being charged: its emitted name's octets, its pieces so far, the units of its
     // content's writes, and whether a space or pipe delimiter is looked for in each piece.
     let (mut emitted_name, mut pieces, mut written, mut spaced) = (0usize, 0usize, 0usize, false);
@@ -973,6 +996,10 @@ fn styled_parts(
                 charges.collide(key_text.as_bytes(), attempts);
             }
             Emitted::Piece(piece, _) => {
+                if ascii_default && !piece.is_ascii() {
+                    charset_refused = true;
+                    return None;
+                }
                 // Each piece after the first follows a delimiter, one octet written alone.
                 let delimiter = usize::from(pieces > 0);
                 budget.bytes(delimiter.saturating_add(piece.len()))?;
@@ -1004,9 +1031,10 @@ fn styled_parts(
             }
         }
         Some(())
-    })?;
+    })
+    .ok_or_else(|| charset_refused.then_some(MULTIPART_ASCII))?;
     if !emitted {
-        return Some(None);
+        return Ok(None);
     }
     // The JSON text the client reads is no content itself: the client holds it, as every
     // value it takes, to `document_bytes` and to the call's totals, which the caller sums,
@@ -1017,8 +1045,10 @@ fn styled_parts(
         limits.depth,
         limits.document_bytes,
     )
-    .ok()?;
-    Some(Some(Value::parse(text.as_bytes(), limits.clone()).ok()?))
+    .map_err(|_| None)?;
+    Value::parse(text.as_bytes(), limits.clone())
+        .map(Some)
+        .map_err(|_| None)
 }
 
 /// What a media-branch member contributes in order: an array's items, each with the kind
@@ -1059,17 +1089,24 @@ fn sends(value: JsonRef<'_>, styled: bool) -> bool {
 /// and RFC 7578 gives a part the form's charset, UTF-8 when nothing names one, in place of
 /// RFC 2046's US-ASCII. A media type in another row can be sent; one that does not parse
 /// cannot.
-fn unsendable_text(piece: &Piece) -> Option<String> {
+fn check_text(piece: &Piece, name: &str, ascii_default: bool) -> Result<(), Unsendable> {
     if piece.binary() {
-        return None;
+        return Ok(());
     }
-    let Some(media) = Media::parse(&piece.media) else {
-        return Some("its media type does not parse".into());
-    };
+    let media = Media::parse(&piece.media)
+        .ok_or_else(|| Unsendable::member(name, "its media type does not parse"))?;
     if media.row() != crate::media::Row::Text {
-        return None;
+        return Ok(());
     }
-    crate::content::charset(media.parameter("charset"), piece.octets.is_ascii(), true)
+    let charset = media.parameter("charset");
+    let ascii = piece.octets.is_ascii();
+    if ascii_default && charset.is_none() && !ascii {
+        return Err(
+            Unsendable::member(name, MULTIPART_ASCII).classified(crate::RefusalClass::CannotBeSent)
+        );
+    }
+    crate::content::charset(charset, ascii, true)
+        .map_or(Ok(()), |reason| Err(Unsendable::member(name, reason)))
 }
 
 /// The members of a form body that send a field or part ([`sends`]), in ascending order of
@@ -2620,6 +2657,25 @@ mod tests {
             openapi30: false,
             ..Form::default()
         }
+    }
+
+    #[test]
+    fn multipart_default_applies_to_text_parts_without_an_explicit_charset() {
+        // OA31-074. The corpus exercises the style branch. The text row of the media
+        // branch also takes the form default when the part's own charset is absent.
+        let limits = Limits::default();
+        let body = JsonValue::parse(r#"{"_charset_":"Us-AsCiI","note":"café"}"#).unwrap();
+        let schema = Value::parse(
+            r#"{"type":"object","properties":{"_charset_":{"type":"string"},"note":{"type":"string"}}}"#,
+            limits.clone(),
+        ).unwrap();
+        let error = multipart(body.view(), form(Some(&schema), None), &limits)
+            .err()
+            .unwrap();
+        assert_eq!(error.member.as_deref(), Some("note"));
+        assert_eq!(error.class, Some(crate::RefusalClass::CannotBeSent));
+        assert!(error.reason.contains("_charset_"));
+        assert!(urlencoded(body.view(), form(Some(&schema), None), &limits).is_ok());
     }
 
     #[test]

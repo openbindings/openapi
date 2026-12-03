@@ -1,30 +1,21 @@
 # Conformance corpus provenance
 
-`README.md`, `format.json`, `requests.json` and `responses.json` were initially copied from
-the delta conformance corpus beside the OpenAPI 3.0 kind candidate,
-`binding-specs/openapi-3.0/conformance/` in the OpenBindings specification repository, at
-commit `737dc334277365cc887d92769c6f59fea3e70d2f` (branch `feat/openapi-kind`, 2026-11-23:
-ruling R3-10 added Q30-043, ruling R3-12 added Q30-044 and ruling R3-13 added Q30-045, and
-the 3.0 kind incorporates the 3.1 kind as it stands at `3492a65`; the four files are
-byte-identical to those at `3cb2f43`, since Q299 and Q300 change no 3.0 vector), the same commit as
-the OpenAPI 3.1 corpus in `../conformance/`. The corpus is informative:
-where it and the defining document differ, the document governs. It is a delta: it covers
-the differences the 3.0 kind states and a few ordinary calls, and the 3.1 corpus exercises
-the incorporated rules. Its README's links are relative to its own folder in the
-specification repository.
+`README.md`, `format.json`, `requests.json` and `responses.json` are direct copies
+from `binding-specs/openapi-3.0/conformance/` in the OpenBindings specification repository,
+branch `release/0.2`, commit `58b009c6503543e6e9529aa64a9f9580d684046a` (spec#204).
+The corpus is informative. Where it and the defining document differ, the document governs.
+The README links are relative to the corpus folder in the specification repository.
 
-The first adapter follow-up also takes Q30-047, Q30-048 in requests.json verbatim from spec commit e045514233b6c7ae33ef48f4fa8203b583168f23.
+The 3.0 corpus is a delta. The 3.1 corpus exercises the incorporated rules.
 
 | File | SHA-256 |
 | --- | --- |
-| `README.md` | `91d8da5d1cabf78035612d72e16f726cf6ea7a0973e24b1fe8981ddeb395554f` |
-| `format.json` | `7e83977ce4c52879271afd5cdb46d98c93e82ee91bfa2a902c93e1b16aeafb6c` |
-| `requests.json` | `7136c8085e010276cdc5e62cd42f8c556bf8100ada0a73c51d6702fc382b8af9` |
-| `responses.json` | `bc85263404e8af0dc9ef5592ad3c6e637c70fdd166282af6351ae791481164b9` |
+| `README.md` | `420f9abb7b79f1647bc05546cd40d0826bdf92b86dff9af7933a8423869f944d` |
+| `format.json` | `adaea647d1fa28cc1ec7310479cd27df537d15795b79990e61916e587dcbdbac` |
+| `requests.json` | `1cfd3ed639ff947830faf74df5763dbecd03dda9cfff639bd6d9a692d46408b2` |
+| `responses.json` | `427e169d6506ae3cd0898940f1eced5afc956463b2cb1c356e17d853fd82721e` |
 
-`COVERAGE.txt` is this repository's own: the vectors this adapter does not pass, with the
-class and reason `tests/conformance.rs` records for each. The runner reads each vector's
-candidate identifier as this adapter's kind for the same OpenAPI line. To update the corpus,
-copy the four files from a newer specification commit, change the commit and digests above,
-run `CONFORMANCE_BLESS=1 cargo test --locked --offline -p openbindings-openapi --test
-conformance`, and review the change to `COVERAGE.txt`.
+`COVERAGE.txt` records this adapter's results. To update the corpus, copy the four
+files from a newer specification commit, record the commit and digests above, run
+`CONFORMANCE_BLESS=1 cargo test --locked --offline -p openbindings-openapi --test conformance`,
+and review the change to `COVERAGE.txt`.

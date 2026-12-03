@@ -620,6 +620,17 @@ fn checked<'n>(
             continue;
         }
         if let Some(unsent) = profile.unsendable.get(&(*location, compared.to_string())) {
+            if *unsent == crate::analysis::UNSENT_DEEP_OBJECT {
+                return Err(crate::stop::classified(
+                    "parameter-unsendable",
+                    format!(
+                        "The {location} parameter {} cannot be sent because {}.",
+                        quoted(&compared),
+                        unsent.why
+                    ),
+                    crate::RefusalClass::Excluded,
+                ));
+            }
             return Err(refused_because(
                 "parameter-unsendable",
                 format!(

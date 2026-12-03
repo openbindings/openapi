@@ -246,6 +246,24 @@ async fn a_query_style_combination_oas_marks_not_applicable_is_refused_before_an
             .await;
             // A pull leaves the optional parameter out and discloses it.
             let data = sdk::source_data(&optional, None);
+            if style["style"] == "deepObject" {
+                let kind = kind_of(&optional);
+                let binding = json!({"path": "/items", "method": "get"});
+                let supplied = JsonValue::parse(r#"{"query":{"f":{"a":"1"}}}"#).unwrap();
+                let request = sdk::request(kind, &data, &binding, None);
+                let PreRequest::Refused(reason) = OpenApi::default()
+                    .pre_request(&request, Some(&supplied))
+                    .unwrap()
+                else {
+                    panic!("expected a deepObject refusal");
+                };
+                assert_eq!(
+                    reason.class(),
+                    Some(openbindings_openapi::RefusalClass::Excluded)
+                );
+                assert!(reason.message().unwrap().contains("explode: true"));
+                assert!(entry["message"].as_str().unwrap().contains("explode: true"));
+            }
             let pulled = sdk::pulled(&OpenApi::default(), KIND_31, &data).await;
             let result = sdk::result_json(&pulled);
             let key = sdk::binding_for(&pulled, "/items", "get").unwrap();

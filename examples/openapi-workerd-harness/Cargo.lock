@@ -671,6 +671,7 @@ dependencies = [
  "dynamic-openapi-client",
  "fluent-uri",
  "futures-core",
+ "granit-parser",
  "icu_normalizer",
  "openbindings",
  "openbindings-invocation",

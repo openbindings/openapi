@@ -38,10 +38,10 @@ schemas they refer to, relocated; it judges the source's existing bindings side 
 Reloaded documents must pass SDK validation before invocation. It
 implements no published OpenAPI binding standard. The kinds follow the third revision of
 the project's candidate `openbindings.openapi-3.1@1` text, and its conformance corpora run
-as tests, which keep these totals current; a refusal is one before any request, which the
-candidate allows, and none fails:
-the 3.1 corpus's 414 vectors give 351 passes and 63 refusals,
-and the 3.0 delta corpus's 52 vectors give 48 passes and 4 refusals.
+as tests, which keep these totals current. The coverage files record profile refusals and
+known differences.
+the 3.1 corpus's 430 vectors give 360 passes and 67 refusals, with 3 known differences,
+and the 3.0 delta corpus's 60 vectors give 56 passes and 3 refusals, with 1 known difference.
 
 The finite profile admits GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS and anonymous bodyless TRACE for OpenAPI 3.0
 and 3.1, supplied references, declared servers with variables or a caller's base URL,
@@ -50,8 +50,8 @@ form-urlencoded and multipart form request bodies, finite responses read by thei
 received media, followed redirects, and
 caller-supplied API keys, HTTP Basic credentials and bearer, OAuth 2 and OpenID Connect
 tokens. No request schema is evaluated, and no security acquisition, implicit fetching,
-automatic retry or full OpenAPI coverage is claimed. YAML documents and bindings carrying
-JSONata expressions are refused for now. Streaming delivery and literal Unicode
+automatic retry or full OpenAPI coverage is claimed. The adapter reads JSON and YAML entry
+documents. Bindings carrying JSONata expressions are refused. Streaming delivery and literal Unicode
 path templates remain outside the invocation profile. See the
 [complete package guide](crates/openbindings-openapi/README.md) for the kind contract,
 each role, what is refused for now, budgets, security policy and pull reports; its

@@ -69,7 +69,7 @@ impl Kind {
             "properties": {
                 "document": {
                     "title": "Entry document",
-                    "description": format!("The entry OpenAPI {minor} document, embedded as a JSON object, or as a string of its JSON text. The kind also admits YAML text, which this implementation refuses: convert it to JSON."),
+                    "description": format!("The entry OpenAPI {minor} document, embedded as a JSON object or as a string of its JSON or YAML text."),
                     "oneOf": [
                         {
                             "title": "JSON object",
@@ -77,12 +77,12 @@ impl Kind {
                             "properties": {"openapi": {"type": "string", "pattern": version}},
                             "required": ["openapi"]
                         },
-                        {"title": "JSON text (YAML text is refused by this implementation)", "type": "string"}
+                        {"title": "JSON or YAML text", "type": "string"}
                     ]
                 },
                 "location": {
                     "title": "Location",
-                    "description": "An absolute URI with no fragment and no userinfo: the entry document's retrieval URI and the base for its relative references and relative server URLs. Beside a document it is never dereferenced. The kind also admits location alone, naming the document to obtain, which this implementation refuses: it never retrieves a document, so embed it as document.",
+                    "description": "An absolute URI with no fragment and no userinfo: the entry document's retrieval URI and the base for its relative references and relative server URLs. With location alone, the host supplies the original document bytes at that URI. The adapter does not fetch them.",
                     "type": "string",
                     "pattern": "^[A-Za-z][A-Za-z0-9+.-]*:[^#]*$"
                 }
@@ -196,8 +196,8 @@ fn describe<T: Slot>(kind: Kind, caller_base_url: bool) -> Result<KindDescriptio
     let limit = |_| Error::new(ErrorKind::Limit, "result-limit");
     let mut builder = KindDescription::builder(kind.label(), kind.description(caller_base_url))
         .supports(supports::<T>())
-        .check(CheckDescription::new("Reads the embedded document and the resources this provider was configured with, and returns the source unchanged; it fetches nothing.", false).map_err(limit)?)
-        .pull(PullDescription::new("Reads the embedded document and the configured resources, and proposes one operation and binding for each operation it can represent; it fetches nothing.", false).map_err(limit)?)
+        .check(CheckDescription::new("Reads the embedded or host-supplied entry document and the configured resources, and returns the source unchanged. It fetches nothing.", false).map_err(limit)?)
+        .pull(PullDescription::new("Reads the embedded or host-supplied entry document and the configured resources, and proposes one operation and binding for each operation it can represent. It fetches nothing.", false).map_err(limit)?)
         .source_data(crate::json(&kind.source_data())?)
         .binding_data(crate::json(&binding_data())?);
     if T::INVOKES {
@@ -305,6 +305,9 @@ fn failure(error: Error) -> CheckFailure<Error> {
 /// prepared, says: what is wrong with the source data, the rule, and what to change; or,
 /// for a source within the kind, what this implementation does not support.
 pub(crate) fn source_message(error: &Error) -> String {
+    if let Some(message) = &error.message {
+        return message.clone();
+    }
     let said = match error.code() {
         "unsupported-kind" => {
             "This provider does not read sources of this kind; it reads local.openapi-3.1.r3 and local.openapi-3.0.r3."
@@ -336,11 +339,11 @@ pub(crate) fn source_message(error: &Error) -> String {
         "unqualified-description" => {
             "The entry document is not an OpenAPI description of this kind's minor version: its openapi member names another version, or it has none. A 3.0 description takes local.openapi-3.0.r3, and a 3.1 description local.openapi-3.1.r3."
         }
-        "yaml-document-unimplemented" => {
-            "The entry document is YAML, which the kind admits and this implementation does not read; convert it to JSON and embed it as document."
+        "location-document-unusable" => {
+            "The entry document supplied for location fails a load gate (OA31-012, OA30-008). Supply a valid OpenAPI description of the kind's minor version."
         }
         "document-retrieval-unimplemented" => {
-            "The source data gives location without document, which the kind admits and this implementation does not support: it never retrieves a document. Embed the entry document as document beside location."
+            "The source gives location alone and the host supplied no entry document for that URI. Supply the original document bytes through the host or embed the document beside location."
         }
         "location-unsupported" => {
             "The source data's location is an absolute URI the client cannot use as the entry document's identity, which the kind admits and this implementation does not support; give an http or https location, or none."

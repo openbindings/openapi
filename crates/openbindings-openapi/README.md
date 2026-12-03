@@ -26,10 +26,9 @@ The cache holds one source: a call, check or pull of another source replaces it,
 serving several sources keeps one provider for each and owns that map and its eviction.
 Analysis is synchronous: the first call, check or pull of a source analyzes every
 operation inside one `poll`, which on Workers is request CPU. `kind_for(text)` picks
-`KIND_31` or `KIND_30` from a JSON document's `openapi` version. YAML and a source with
-`location` alone are refused, so a host fetches the document, converts it to JSON and
-embeds it as `document`, with `location` set to where it was retrieved when its server
-URLs are relative.
+`KIND_31` or `KIND_30` from a JSON document's `openapi` version. A host importing YAML
+calls `check_description_yaml` on the original bytes before converting it to JSON. It
+can also pass through the original JSON or YAML text as `document`.
 
 **Hosts.** [`examples/native_host.rs`](examples/native_host.rs) runs the reqwest companion
 behind a destination check, records each request's status and the diagnostics of a 503
@@ -281,10 +280,10 @@ before the first request. Some rules need client changes to apply in full; see
 
 The candidate's conformance corpus runs as a test, `tests/conformance.rs`, through the
 SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus runs beside
-it. A refusal is one before any request where the kinds send one or reach another outcome,
-and none fails; the test keeps these totals current:
-the 3.1 corpus's 414 vectors give 351 passes and 63 refusals,
-and the 3.0 delta corpus's 52 vectors give 48 passes and 4 refusals. Every vector that does not pass is listed with its reason in
+it. A profile refusal is one before any request where the kinds send one or reach another
+outcome. The test keeps these totals current and checks each recorded difference.
+the 3.1 corpus's 430 vectors give 360 passes and 67 refusals, with 3 known differences,
+and the 3.0 delta corpus's 60 vectors give 56 passes and 3 refusals, with 1 known difference. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` or `tests/fixtures/conformance-30/COVERAGE.txt`.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
 the challenge's schema requires, proceeds: it is not refused, and its request goes to the
@@ -309,29 +308,27 @@ makes the data not valid under the kind, except members whose names begin with `
 which carry no meaning.
 
 - `document` is the entry document, embedded either as a JSON object or as a string of
-  JSON text. An embedded object reaches the client as that member's own exact JSON text,
+  JSON or YAML text. An embedded object reaches the client as that member's own exact JSON text,
   never a re-serialization, so its numbers keep their exact values, including integers
   beyond JavaScript's exact range. A string is read as its decoded text.
 - `location` is an absolute URI with no fragment and no userinfo: the entry document's
   retrieval URI and the base for its relative references and relative server URLs. Beside
-  a document it is never dereferenced.
+  a document it is never dereferenced. With `location` alone, the host provides the original
+  bytes in `Options.location_documents`, keyed by the source's URI as written (OA31-016).
+  A source with no supplied entry document is refused
+  (`openbindings.openapi.document-retrieval-unimplemented`). `Options.resources` supplies
+  referenced resources.
 
-Refused for now, as unsupported and before any request:
+The client reads a YAML scalar key as its text, so `200:` names the key `"200"`. A plain,
+untagged `<<` mapping key fails the load gate (OA31-012, OA30-008). The diagnostic names the
+line and JSON Pointer and asks the author to expand the merge or quote `"<<"`. An embedded
+entry with this key is invalid (`openbindings.openapi.yaml-merge-key`). A host-supplied
+entry for `location` that fails the gate is unusable (`openbindings.openapi.location-document-unusable`).
 
-- a `document` string holding YAML (`openbindings.openapi.yaml-document-unimplemented`).
-  The kinds admit YAML; this implementation reads JSON only;
-- a `location` without a `document` (`openbindings.openapi.document-retrieval-unimplemented`).
-  This implementation never fetches, and bytes supplied in `Options.resources` at that
-  identity do not stand in for `document`.
-
-When reading a description by its `location` is added, the kinds' rule for such live
-documents applies: a request may go only to the origin of `location` as written in the
-source data, unless context `server` names the destination by a declared server's URL or
-a base URL of the caller's own; a `server.url` the current reading no longer declares is
-asked for again. A `server.url` names the destination only when context also supplies
-every variable in that URL's scheme or authority, since a default from a mutable document
-must not move the origin. The base of a retrieved description is the last URI of its
-retrieval, redirects included. Embedded documents use their servers as written.
+For a `location`-only source, a first request may go to the origin of `location` as written,
+or to a destination the caller supplies at `server.baseUrl` or names by an absolute declared
+`server.url` and all its authority variables (OA31-094). A relative server from a different
+origin needs `server.baseUrl`. Embedded documents use their own servers as written.
 
 A member the kinds do not define (`openbindings.openapi.undefined-member`), a `document`
 that is neither an object nor a string, or a `location` that is not an absolute URI (a
@@ -342,8 +339,7 @@ carries data that repeats a member name or holds an unpaired surrogate escape; a
 check refuses such proposed data as invalid. Another absolute URI the client cannot use as
 a document identity is refused as unsupported. Each rejection's message says what is
 wrong and what to change, such as the kind to use for a description of another OpenAPI
-line. The kind descriptor's source data schema is the kind's, and its titles and
-descriptions mark the forms this implementation refuses: YAML text, and `location` alone.
+line. The kind descriptor describes the supported entry forms and who supplies their bytes.
 
 Put additional `ResourceInput` values in `Options.resources`; a resource supplied for a
 URI counts as a reading of it. Saving an OBI preserves its source; independent cold reload
@@ -470,7 +466,8 @@ What the request carries:
   (`deepObject` without `explode: true`, `spaceDelimited` or `pipeDelimited` exploded), and
   `deepObject` under a parameter name holding `[` or `]`, serializes no value at all: a
   required such parameter makes the target unusable, and a value for an optional one
-  refuses. The `n/a` combinations are an exclusion of the kinds (OA31-132), so a pull
+  refuses. The deepObject refusal names `explode: true` as the author's fix. The `n/a`
+  combinations are an exclusion of the kinds (OA31-132), so a pull
   reports such a target `excluded` under `OA31-059` (`parameter-style-unusable`); the
   bracketed name, which OA31-067 says cannot be sent, is `excluded` under `OA31-067`
   (`parameter-name-unusable`).
@@ -786,10 +783,12 @@ alphanumerics and `*-._` as themselves, every other octet `%HH`, and a line brea
 whatever that is, and null contributes nothing. A member that sends nothing (null, `[]`,
 in the media branch an array of nulls, and in the style branch `{}`) is not planned, in
 either form, so nothing about its own schema or `contentType` refuses the body, which an
-Encoding Object or a Media Type schema that makes the body unusable still does. A member's
-text with no `charset` is sent as UTF-8, in this form and in multipart, in either branch (ruling R3-7). Text under an
-explicit `charset` holds only what that charset can: US-ASCII text only ASCII, and any
-charset other than UTF-8 or US-ASCII cannot be sent. The client's own form writer spells these the same way, but it refuses a
+Encoding Object or a Media Type schema that makes the body unusable still does. Unlabelled
+form text uses UTF-8 by default. Multipart `_charset_` accepts UTF-8 or US-ASCII, compared
+ignoring ASCII case. Any other name refuses the form. US-ASCII also refuses non-ASCII text
+in a part without a `charset`, including style-branch parts. Both conflicts are `cannotBeSent`
+(OA31-074). Parts retain their existing labels. Text under an explicit `charset` holds only
+what that charset can. The client's own form writer spells these the same way, but it refuses a
 `contentEncoding` member and a Base64 octet member, which the kinds send, and leaves a
 line break as written, so the adapter writes these octets itself, within the client's
 limits as it goes ([limits](#embedding)). In the 3.1 kind a member's property schema is
@@ -1387,7 +1386,7 @@ serialization, without the fragment, as the kinds do (OA31-114).
 `describeKind` returns, for each kind, an overview, the schema of its source data, the
 schema of its binding data, and one disclosure each for its check, its pull and, with a
 transport, its call. All three disclosures say `executes: false`: a check and a pull read
-the embedded document and the configured resources, and a call reaches a service the
+the embedded or host-supplied entry document and the configured resources, and a call reaches a service the
 document declares. The overview names the context members a call reads and what each
 does: `server.url`, `server.variables`, `server.baseUrl` where the host accepts a caller's
 base URL (the way to a service whose sole declared server is wrong or a placeholder),
@@ -1399,9 +1398,8 @@ caller can choose the host ([destinations](#embedding)). The source data schema 
 `required` clauses. The binding data schema describes `path`, a lowercase `method`,
 `media`, `input` and `output` each as a member map or a JSONata string, and `failure` as
 distinct 3xx, 4xx or 5xx response keys or a JSONata string. Both schemas are closed but for members
-beginning `x-`, matching what the kinds admit. They describe the kinds, not this
-implementation: they accept forms it refuses as unimplemented, such as YAML text and the
-JSONata strings.
+beginning `x-`, matching what the kinds admit. The binding schema includes the kinds'
+JSONata expressions, which this adapter refuses until it has an evaluator.
 
 A source check analyzes the proposed source exactly as a pull or a call would, without
 any request, and returns `{kind, data}` with the data exactly as proposed and no

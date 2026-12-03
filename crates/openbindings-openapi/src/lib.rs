@@ -27,6 +27,7 @@ mod response;
 mod security;
 mod server;
 mod stop;
+mod yaml;
 
 use dynamic_openapi_client::graph::DocumentBuilder;
 /// What a host names to implement [`Transport`] and to configure a provider, from the one
@@ -43,10 +44,11 @@ use openbindings::{JsonValue, WorkControl};
 use openbindings_invocation::CancellationToken;
 pub use response::ResponseDiagnostics;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
 pub use stop::{Refusal, RefusalClass};
+pub use yaml::check_description_yaml;
 
 /// The private kind for OpenAPI 3.1 descriptions: sources whose document's `openapi`
 /// is 3.1.x. Defined by this project for its own use; not a published standard.
@@ -103,6 +105,10 @@ pub struct Options {
     pub graph_limits: GraphLimits,
     /// Explicit resource bytes and identities; no automatic acquisition occurs.
     pub resources: Vec<ResourceInput>,
+    /// Original bytes the host supplies in place of dereferencing a `location`-only
+    /// source (OA31-016). Keys match the source's URI as written, which also serves as the
+    /// entry's retrieval base. These bytes are ignored when the source embeds `document`.
+    pub location_documents: BTreeMap<String, Arc<[u8]>>,
     /// Maximum encoded source data, including its document text.
     pub source_bytes: usize,
     /// Maximum charged adapter inventory bytes, including retained server, parameter and
@@ -142,6 +148,7 @@ impl Default for Options {
             limits: Limits::default(),
             graph_limits: GraphLimits::default(),
             resources: vec![],
+            location_documents: BTreeMap::new(),
             source_bytes: 16 << 20,
             result_bytes: 8 << 20,
             context_bytes: 64 << 10,
@@ -153,8 +160,8 @@ impl Default for Options {
 
 /// The kind of a description, picked from its JSON text's `openapi` field: [`KIND_31`] for
 /// `3.1.x`, [`KIND_30`] for `3.0.x`. `None` for any other version, a Swagger 2.0 document,
-/// a missing or malformed `openapi` field, and text that is not one JSON object, YAML
-/// included, which this implementation does not read. A version is three dot-separated
+/// a missing or malformed `openapi` field, and text that is not one JSON object.
+/// A version is three dot-separated
 /// decimal numbers without leading zeros, as the client reads it.
 pub fn kind_for(document: &str) -> Option<&'static str> {
     let document = JsonValue::parse(document).ok()?;
@@ -197,6 +204,7 @@ pub enum ErrorKind {
 pub struct Error {
     kind: ErrorKind,
     code: &'static str,
+    message: Option<String>,
 }
 impl Error {
     /// Typed admission category.
@@ -208,7 +216,11 @@ impl Error {
         self.code
     }
     pub(crate) fn new(kind: ErrorKind, code: &'static str) -> Self {
-        Self { kind, code }
+        Self {
+            kind,
+            code,
+            message: None,
+        }
     }
     /// The namespaced code reports and rejections carry.
     pub(crate) fn qualified(&self) -> String {
@@ -217,7 +229,11 @@ impl Error {
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "OpenAPI adapter admission: {}", self.code)
+        write!(f, "OpenAPI adapter admission: {}", self.code)?;
+        if let Some(message) = &self.message {
+            write!(f, ": {message}")?;
+        }
+        Ok(())
     }
 }
 impl std::error::Error for Error {}

@@ -19,6 +19,7 @@ openbindings-kind-description = { version = "=0.2.0-alpha.1", git = "https://git
 openbindings-source-pull = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "abcaf61018e906d0ae969631c9107bb00ece4fc8" }
 openbindings-schema-comparison = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "abcaf61018e906d0ae969631c9107bb00ece4fc8" }
 dynamic-openapi-client = { git = "https://github.com/openbindings/openapi-client", rev = "8d1c4a2f0479215beaa1d4bb7408824c73d0cd4c", version = "=0.0.0" }
+granit-parser = { version = "1.3.0", default-features = false }
 serde_json_compat = { package = "serde_json", version = "1.0.151", features = ["arbitrary_precision", "raw_value"] }
 serde = "1"
 fluent-uri = "0.4.1"
