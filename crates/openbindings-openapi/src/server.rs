@@ -241,15 +241,16 @@ impl Server {
     /// declared in a resource obtained by reference is live input, as a retrieved document
     /// is: it may be the destination only when that is the origin of the source's
     /// `location` as written, or when context names it, by a `server.url` whose template
-    /// fixes an absolute origin by literal text and variables context supplies. A server in
-    /// the entry document applies as written.
+    /// fixes an absolute origin by literal text and variables context supplies. A server
+    /// in an embedded entry document applies as written.
     pub fn admits_live(
         &self,
         choice: &Choice<'_>,
         destination: &Destination,
         location: Option<&str>,
+        retrieved_entry: bool,
     ) -> bool {
-        if !self.live || location == Some(destination.canonical.as_str()) {
+        if (!self.live && !retrieved_entry) || location == Some(destination.canonical.as_str()) {
             return true;
         }
         choice.url == Some(self.url.as_str())

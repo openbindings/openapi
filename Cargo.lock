@@ -1047,6 +1047,7 @@ dependencies = [
  "dynamic-openapi-client-reqwest",
  "fluent-uri",
  "futures-core",
+ "granit-parser",
  "icu_normalizer",
  "openbindings",
  "openbindings-invocation",

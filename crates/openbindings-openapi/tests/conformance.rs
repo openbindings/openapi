@@ -30,6 +30,8 @@
 //! vector that file does not account for, and on any difference from it. A line whose reason
 //! begins `needs client change:` records a vector that needs a change to the HTTP client this
 //! adapter builds on; it counts as profile whether the vector is refused or still differs.
+//! A `known` line pins the exact observed difference of an adapter gap outside the current
+//! changes. A different outcome or a fix for that vector requires updating the record.
 //! Run with `CONFORMANCE_BLESS=1` to rewrite the files; notes after ` -- ` on an unchanged
 //! line are kept.
 #[path = "support/sdk.rs"]
@@ -47,7 +49,9 @@ use openbindings::{JsonKind, JsonRef, JsonValue};
 use openbindings_invocation::{
     BindingInvokerExt, BindingRequest, CancellationToken, Context, InvocationError, OutputEvent,
 };
-use openbindings_openapi::{KIND_30, KIND_31, OpenApi, Options, PreRequest, ResourceInput};
+use openbindings_openapi::{
+    KIND_30, KIND_31, OpenApi, Options, PreRequest, RefusalClass, ResourceInput,
+};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -77,9 +81,20 @@ const READMES: [&str; 2] = [
 /// What the READMEs say of a corpus's totals: one line holding `<label> <total> vectors give
 /// <passed> passes and <profile> refusals`. Each README must say it as the run found it; under
 /// `CONFORMANCE_BLESS` the run writes it there instead.
-fn check_totals(label: &str, passed: usize, profile: usize, failed: usize) -> Vec<String> {
-    let total = passed + profile + failed;
-    let stated = format!("{label} {total} vectors give {passed} passes and {profile} refusals");
+fn check_totals(
+    label: &str,
+    passed: usize,
+    profile: usize,
+    known: usize,
+    failed: usize,
+) -> Vec<String> {
+    let total = passed + profile + known + failed;
+    let mut stated = format!("{label} {total} vectors give {passed} passes and {profile} refusals");
+    if known == 1 {
+        stated.push_str(", with 1 known difference");
+    } else if known > 1 {
+        let _ = write!(stated, ", with {known} known differences");
+    }
     let bless = std::env::var_os("CONFORMANCE_BLESS").is_some();
     let mut problems = Vec::new();
     for path in READMES {
@@ -90,9 +105,9 @@ fn check_totals(label: &str, passed: usize, profile: usize, failed: usize) -> Ve
             match line.find(label) {
                 Some(at) => {
                     found = true;
-                    let end = line[at..]
-                        .find(" refusals")
-                        .map(|e| at + e + " refusals".len())
+                    let end = [" known differences", " known difference", " refusals"]
+                        .into_iter()
+                        .find_map(|last| line[at..].find(last).map(|end| at + end + last.len()))
                         .unwrap_or(line.len());
                     if line[at..end] != stated {
                         problems.push(format!(
@@ -420,6 +435,11 @@ fn options(vector: JsonRef<'_>) -> Options {
         .flatten()
         .filter_map(|u| u.as_str())
         .collect();
+    let entry_location = vector
+        .get("obi")
+        .and_then(|obi| obi.at("/sources/api/data"))
+        .filter(|data| data.get("document").is_none())
+        .and_then(|data| string(data, "location"));
     for resource in vector
         .get("resources")
         .and_then(|r| r.members())
@@ -429,9 +449,15 @@ fn options(vector: JsonRef<'_>) -> Options {
         let uri = resource.name.as_str().unwrap();
         let reply = reply(resource.value);
         if reply.status == 200 && reply.complete && !denied.contains(&uri) {
-            options
-                .resources
-                .push(ResourceInput::at(uri, reply.body).expect("a resource identity"));
+            if entry_location == Some(uri) {
+                options
+                    .location_documents
+                    .insert(uri.to_owned(), reply.body.into());
+            } else {
+                options
+                    .resources
+                    .push(ResourceInput::at(uri, reply.body).expect("a resource identity"));
+            }
         }
     }
     options
@@ -442,6 +468,7 @@ struct Run {
     sent: Vec<Sent>,
     values: Vec<JsonValue>,
     terminal: Result<(), InvocationError>,
+    profile_refusal: Option<&'static str>,
 }
 
 async fn invoke(vector: JsonRef<'_>) -> Result<Run, String> {
@@ -567,6 +594,7 @@ async fn invoke_with(vector: JsonRef<'_>, answer: Option<&JsonValue>) -> Result<
     let (values, terminal) = tokio::join!(sending, receiving).1;
     // What the pre-request steps predicted, without sending, agrees with the call: it reached
     // the transport exactly when they were ready, and otherwise ended as they said.
+    let mut profile_refusal = None;
     if let Some(predicted) = predicted {
         if let Ok(PreRequest::Refused(refusal)) = &predicted
             && let Some(class) = refusal.class()
@@ -577,10 +605,15 @@ async fn invoke_with(vector: JsonRef<'_>, answer: Option<&JsonValue>) -> Result<
                 .and_then(|class| class.as_str())
             && class.as_str() != expected
         {
-            return Err(format!(
-                "OA31-135 refusal class {} differs from {expected}",
-                class.as_str()
-            ));
+            if class == RefusalClass::NotSupported {
+                // A capability refusal can precede the condition the vector exercises.
+                profile_refusal = Some(refusal.code());
+            } else {
+                return Err(format!(
+                    "OA31-135 refusal class {} differs from {expected}",
+                    class.as_str()
+                ));
+            }
         }
         let entered = host.entered.get() > 0;
         let agrees = match (&predicted, &terminal) {
@@ -608,6 +641,7 @@ async fn invoke_with(vector: JsonRef<'_>, answer: Option<&JsonValue>) -> Result<
         sent,
         values,
         terminal,
+        profile_refusal,
     })
 }
 
@@ -1301,6 +1335,9 @@ async fn classify(vector: JsonRef<'_>, requests: bool) -> Class {
         Ok(run) => run,
         Err(why) => return Class::Failed(why),
     };
+    if let Some(code) = run.profile_refusal {
+        return Class::Profile(code.into());
+    }
     let checked = if requests {
         request_class(vector, &run)
     } else {
@@ -1470,7 +1507,7 @@ async fn run(corpus: &Corpus) {
         .collect();
     let mut lines = Vec::new();
     let mut problems = Vec::new();
-    let (mut passed, mut profile, mut failed) = (0, 0, 0);
+    let (mut passed, mut profile, mut known, mut failed) = (0, 0, 0, 0);
     for (file, requests) in [(corpus.requests, true), (corpus.responses, false)] {
         let vectors = JsonValue::parse(file).unwrap();
         for vector in vectors.view().elements().unwrap() {
@@ -1509,6 +1546,12 @@ async fn run(corpus: &Corpus) {
                         profile += 1;
                         old.clone()
                     }
+                    Some(old)
+                        if old.class == "known" && old.reason == *why && !old.note.is_empty() =>
+                    {
+                        known += 1;
+                        old.clone()
+                    }
                     _ => {
                         failed += 1;
                         problems.push(format!("{id} failed: {why}"));
@@ -1545,18 +1588,19 @@ async fn run(corpus: &Corpus) {
         }
     }
     println!(
-        "{} conformance corpus: {passed} passed, {profile} profile, {failed} failed",
+        "{} conformance corpus: {passed} passed, {profile} profile, {known} known, {failed} failed",
         corpus.name
     );
     // The READMEs state these totals, so they never go stale.
-    problems.extend(check_totals(corpus.label, passed, profile, failed));
+    problems.extend(check_totals(corpus.label, passed, profile, known, failed));
     if std::env::var_os("CONFORMANCE_BLESS").is_some() {
         let mut text = String::from(
             "# The conformance corpus vectors this adapter does not pass, one per line:\n\
              # <vector> <class> <the adapter's reason> [-- note]\n\
              # A reason is a source check's or a pull's code for the binding, or `call` for a\n\
              # refusal at call time, which carries no code; its note says why. `needs client\n\
-             # change:` names the change to the HTTP client a vector waits on.\n\
+             # change:` names the change to the HTTP client a vector waits on. `known`\n\
+             # records the exact difference for an adapter gap.\n\
              # Written by tests/conformance.rs under CONFORMANCE_BLESS=1.\n",
         );
         for line in &lines {

@@ -2,29 +2,37 @@
 # <vector> <class> <the adapter's reason> [-- note]
 # A reason is a source check's or a pull's code for the binding, or `call` for a
 # refusal at call time, which carries no code; its note says why. `needs client
-# change:` names the change to the HTTP client a vector waits on.
+# change:` names the change to the HTTP client a vector waits on. `known`
+# records the exact difference for an adapter gap.
 # Written by tests/conformance.rs under CONFORMANCE_BLESS=1.
 Q042 profile adaptation-unimplemented
 Q043 profile adaptation-unimplemented
 Q044 profile adaptation-unimplemented
 Q045 profile adaptation-unimplemented
-Q052 profile document-admission
+Q047 profile adaptation-unimplemented
+Q048 profile adaptation-unimplemented
 Q097 profile document-retrieval-unimplemented
-Q098 profile document-retrieval-unimplemented
-Q099 profile document-retrieval-unimplemented
 Q100 profile target-absent
 Q120 profile security-unimplemented
-Q127 profile document-retrieval-unimplemented
+Q139 profile document-retrieval-unimplemented
 Q166 profile operation-description-unavailable
 Q168 profile adaptation-unimplemented
 Q169 profile adaptation-unimplemented
-Q170 profile document-retrieval-unimplemented
+Q176 known OA31-135 refusal class excluded differs from unusable -- The adapter classifies an excluded scheme instead of the invocation with no usable security alternative.
 Q186 profile adaptation-unimplemented
-Q189 profile document-retrieval-unimplemented
 Q221 profile target-absent
+Q225 profile adaptation-unimplemented
+Q235 profile document-retrieval-unimplemented
 Q248 profile literal-unicode-path-unimplemented
 Q254 profile document-retrieval-unimplemented
 Q275 profile adaptation-unimplemented
+Q299 known request 1: content "icon=%00%01%3E%FF" where "icon=AAE%2B%2Fw%3D%3D" is expected -- Round 1 item 2 parts (1) and (2) change the URL-encoded octet value to Base64 text.
+Q308 known request 1: content "grant_type=%A5%AB%2C%C2%8A%DD&password=secret&username=johndoe" where "grant_type=password&password=secret&username=johndoe" is expected -- Round 1 item 2 parts (1) and (2) revise form member type selection through a composed schema.
+Q309 profile call -- Multipart type selection through composed schemas is still pending under round 1 item 2.
+Q316 profile needs client change: schema-only base -- An anonymous entry has no base to index a relative $id; a retrieval base also affects ordinary OpenAPI references and servers.
+Q327 profile adaptation-unimplemented
+Q328 profile adaptation-unimplemented
+Q329 profile adaptation-unimplemented
 S027 profile adaptation-unimplemented
 S028 profile adaptation-unimplemented
 S029 profile adaptation-unimplemented

@@ -143,7 +143,7 @@ async fn the_source_data_schema_agrees_with_what_the_kinds_admit() {
             (
                 json!({"document": format!("openapi: {version}\ninfo: {{title: Y, version: '1'}}\npaths: {{}}\n")})
                     .to_string(),
-                false,
+                true,
             ),
         ] {
             assert!(satisfies(&schema, &data), "{kind} {data}");
@@ -315,7 +315,7 @@ async fn a_checked_source_is_the_proposed_entry_unchanged() {
 }
 
 #[tokio::test]
-async fn documents_outside_a_kind_are_invalid_data_and_unimplemented_forms_unsupported() {
+async fn documents_outside_a_kind_and_missing_location_bytes_have_distinct_rejections() {
     let provider = OpenApi::default();
     // Each rejection says what is wrong and what to do: another minor version takes the
     // other kind, and a form this implementation does not read is named as one the kind
@@ -343,17 +343,19 @@ async fn documents_outside_a_kind_are_invalid_data_and_unimplemented_forms_unsup
                 "{kind} {data}"
             );
         }
-        // Forms within the kind that this implementation does not read.
-        for data in [
-            json!({"location": LOCATION}).to_string(),
-            json!({"document": format!("openapi: {version}\npaths: {{}}\n")}).to_string(),
-        ] {
-            let (code, message) = sdk::rejected(&provider, kind, &data).await;
-            assert!(code.ends_with("-unimplemented"), "{code}");
-            assert!(
-                message.contains("which the kind admits and this implementation"),
-                "{message}"
-            );
-        }
+        let data = json!({"location": LOCATION}).to_string();
+        let (code, message) = sdk::rejected(&provider, kind, &data).await;
+        assert_eq!(
+            code,
+            "openbindings.openapi.document-retrieval-unimplemented"
+        );
+        assert!(
+            message.contains("the host supplied no entry document"),
+            "{message}"
+        );
+        assert!(
+            message.contains("embed the document beside location"),
+            "{message}"
+        );
     }
 }

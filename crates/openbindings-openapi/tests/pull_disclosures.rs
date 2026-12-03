@@ -587,19 +587,14 @@ async fn the_kind_descriptor_labels_what_this_implementation_refuses() {
         document["description"]
             .as_str()
             .unwrap()
-            .contains("YAML text, which this implementation refuses")
+            .contains("JSON or YAML text")
     );
-    assert_eq!(
-        document["oneOf"][1]["title"],
-        "JSON text (YAML text is refused by this implementation)"
-    );
+    assert_eq!(document["oneOf"][1]["title"], "JSON or YAML text");
     assert!(
         schema["properties"]["location"]["description"]
             .as_str()
             .unwrap()
-            .contains(
-                "location alone, naming the document to obtain, which this implementation refuses"
-            )
+            .contains("the host supplies the original document bytes at that URI")
     );
 }
 

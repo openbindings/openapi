@@ -3,9 +3,8 @@ use dynamic_openapi_client::{
     Cancellation, Diagnostic, Document, Operation, ParameterLocation,
     diagnostics::Code,
     exact::{Value, ValueKind},
-    graph::{DocumentBuilder, ReferenceKind, ResourceInput, YamlKeys},
+    graph::{DocumentBuilder, ReferenceKind, ResourceInput, ResourceLayout},
     inspect::Method,
-    source::SourceFormat,
 };
 use openbindings::{JsonKind, JsonRef, JsonValue, WorkControl};
 use std::{
@@ -202,6 +201,10 @@ const UNSENT_CHARSET: Unsent = Unsent {
 const UNSENT_COMBINATION: Unsent = Unsent {
     rule: "OA31-059",
     why: "its style and explode form a combination OAS marks n/a, which serializes no value (OA31-059)",
+};
+pub(crate) const UNSENT_DEEP_OBJECT: Unsent = Unsent {
+    rule: "OA31-059",
+    why: "its deepObject serialization is undefined unless the author sets `explode: true` (OA31-059)",
 };
 const UNSENT_BRACKET: Unsent = Unsent {
     rule: "OA31-067",
@@ -617,6 +620,80 @@ fn document_text(document: JsonRef<'_>) -> Result<&str, Error> {
         _ => Err(invalid()),
     }
 }
+
+/// Give the client the Path Item interpretation of a same-document reference into a
+/// root extension (OA31-020). The client indexes declared OpenAPI positions itself, but
+/// a root extension has no type until a Path Item `$ref` uses it as one.
+fn extension_path_items(
+    document: Document,
+    kind: Kind,
+    options: &Options,
+    control: &dyn WorkControl,
+    cancellation: &Cancellation,
+) -> Result<Document, Error> {
+    let root = document.root();
+    let context = root
+        .source_trace()
+        .authored
+        .map(|position| position.context());
+    let mut pointers = BTreeSet::new();
+    let mut layout = ResourceLayout::new();
+    for issue in document.graph_issues() {
+        check(control)?;
+        if issue.code() != Code::WrongReferenceKind || issue.source_context() != context {
+            continue;
+        }
+        let Some(location) = issue.location() else {
+            continue;
+        };
+        let mut pointer = location.pointer.clone();
+        for _ in 0..options.limits.reference_steps {
+            check(control)?;
+            if !pointer.starts_with("/x-") || pointers.contains(&pointer) {
+                break;
+            }
+            let Ok(value) = root.pointer(&pointer) else {
+                break;
+            };
+            if value.kind() != ValueKind::Object {
+                break;
+            }
+            if pointers.len() >= options.graph_limits.layout_roots {
+                return Err(Error::new(ErrorKind::Limit, "document-limit"));
+            }
+            pointers.insert(pointer.clone());
+            layout = layout.protocol(pointer, ReferenceKind::PathItem, kind.edition());
+            let reference = value.get("$ref");
+            let Some(reference) = reference.as_ref().and_then(Value::as_str) else {
+                break;
+            };
+            let Some(fragment) = fluent_uri::UriRef::parse(reference)
+                .ok()
+                .filter(|_| reference.starts_with('#'))
+                .and_then(|uri| uri.fragment())
+            else {
+                break;
+            };
+            let Ok(decoded) = fragment.decode().to_string() else {
+                break;
+            };
+            pointer = decoded.into_owned();
+        }
+    }
+    if pointers.is_empty() {
+        return Ok(document);
+    }
+    let entry = document.entry_resource().id();
+    let mut builder = DocumentBuilder::from_document(&document);
+    if let Err(diagnostic) = builder.enrich_layout_with_cancellation(entry, layout, cancellation) {
+        return stopped(&diagnostic, "document-limit").map_or(Ok(document), Err);
+    }
+    match builder.build_with_cancellation(entry, cancellation) {
+        Ok(enriched) => Ok(enriched),
+        Err(diagnostic) => stopped(&diagnostic, "document-limit").map_or(Ok(document), Err),
+    }
+}
+
 /// Analyze one source. `control` is checked between the adapter's own steps;
 /// `cancellation` follows it into the client's parsing, graph building and description.
 pub(crate) fn prepare(
@@ -644,34 +721,45 @@ pub(crate) fn prepare(
                 .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "location-invalid"))
         })
         .transpose()?;
-    let text = match data.get("document") {
-        Some(document) => document_text(document)?,
-        // The adapter never fetches: without `document`, nothing is analyzed.
-        None if location.is_some() => {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                "document-retrieval-unimplemented",
-            ));
-        }
-        None => return Err(Error::new(ErrorKind::InvalidInput, "document-required")),
-    };
-    // `location` is the entry document's identity and the base of its relative references
-    // and relative server URLs. An absolute URI the client cannot use is unsupported.
-    let input = match location {
-        Some(uri) => ResourceInput::at(uri, text.as_bytes())
-            .map_err(|_| Error::new(ErrorKind::Unsupported, "location-unsupported"))?,
-        None => ResourceInput::anonymous(text.as_bytes()),
+    let embedded = data.get("document");
+    let bytes = if let Some(document) = embedded {
+        document_text(document)?.as_bytes()
+    } else if let Some(uri) = location {
+        options
+            .location_documents
+            .get(uri)
+            .ok_or_else(|| Error::new(ErrorKind::Unsupported, "document-retrieval-unimplemented"))?
+            .as_ref()
+    } else {
+        return Err(Error::new(ErrorKind::InvalidInput, "document-required"));
     };
     // The kinds follow at most 20 redirects; a lower host setting still applies. Every
     // request prepared from this document, and every hop it leads to, keeps this limit.
     let mut limits = options.limits.clone();
     limits.redirects = limits.redirects.min(crate::redirect::MAX);
+    // A retrieved description that fails a load gate makes a use of the source unusable.
+    let entry_error = |mut error: Error| {
+        if embedded.is_none() && error.kind() == ErrorKind::InvalidInput {
+            error.code = "location-document-unusable";
+        }
+        error
+    };
+    crate::yaml::check_keys(bytes, &limits, control).map_err(entry_error)?;
+    // `location` is the entry document's identity and the base of its relative references
+    // and relative server URLs. An absolute URI the client cannot use is unsupported.
+    let input = match location {
+        Some(uri) => ResourceInput::at(uri, bytes)
+            .map_err(|_| Error::new(ErrorKind::Unsupported, "location-unsupported"))?,
+        None => ResourceInput::anonymous(bytes),
+    };
+    // The client reads every YAML scalar key as its text (OA31-012, OA30-008).
     let mut builder = DocumentBuilder::new(limits, options.graph_limits.clone());
     let entry = builder
-        .add_with_cancellation(input.yaml_keys(YamlKeys::Strings), cancellation)
+        .add_with_cancellation(input, cancellation)
         .map_err(|diagnostic| {
-            stopped(&diagnostic, "document-limit")
-                .unwrap_or_else(|| Error::new(ErrorKind::InvalidInput, "document-admission"))
+            stopped(&diagnostic, "document-limit").unwrap_or_else(|| {
+                entry_error(Error::new(ErrorKind::InvalidInput, "document-admission"))
+            })
         })?;
     for resource in &options.resources {
         check(control)?;
@@ -688,20 +776,14 @@ pub(crate) fn prepare(
             cancelled(&diagnostic)
                 .unwrap_or_else(|| Error::new(ErrorKind::Unreadable, "graph-admission"))
         })?;
-    if document.format() == SourceFormat::Yaml {
-        // YAML is within both kinds' domain; this implementation reads JSON only.
-        return Err(Error::new(
-            ErrorKind::Unsupported,
-            "yaml-document-unimplemented",
-        ));
-    }
     // A document that is not OpenAPI of the kind's minor version is outside the kind.
-    if document.format() != SourceFormat::Json || document.edition().ok() != Some(kind.edition()) {
-        return Err(Error::new(
+    if document.edition().ok() != Some(kind.edition()) {
+        return Err(entry_error(Error::new(
             ErrorKind::InvalidInput,
             "unqualified-description",
-        ));
+        )));
     }
+    let document = extension_path_items(document, kind, options, control, cancellation)?;
     let root = document.root();
     let mut exhaustive = document.discovery_complete()
         && root
@@ -1208,7 +1290,9 @@ fn profile(
                 }
                 unsent(
                     ("query", name.clone()),
-                    if combination {
+                    if combination && style == QueryKind::DeepObject {
+                        UNSENT_DEEP_OBJECT
+                    } else if combination {
                         UNSENT_COMBINATION
                     } else {
                         UNSENT_BRACKET
@@ -1381,8 +1465,8 @@ fn header_rule(lower: &str, required: bool) -> Option<&'static str> {
     }
 }
 
-/// The rule that makes a target unusable for `reason`, `header-parameter-unusable` or
-/// `content-parameter-unusable`, and what a report says of it: the first effective
+/// The rule that makes a target unusable for a parameter `reason`, and what a report says
+/// of it: the first effective
 /// parameter, in the order analysis reads them, that makes the target unusable for that
 /// reason, named by `in` and name. `None` for another reason, or when the operation cannot
 /// be described again.
@@ -1394,7 +1478,7 @@ pub(crate) fn unusable_parameter(
     use crate::stop::quoted;
     if !matches!(
         reason,
-        "header-parameter-unusable" | "content-parameter-unusable"
+        "header-parameter-unusable" | "content-parameter-unusable" | "parameter-style-unusable"
     ) {
         return Ok(None);
     }
@@ -1409,6 +1493,26 @@ pub(crate) fn unusable_parameter(
             ParameterLocation::Header => "header",
             ParameterLocation::Cookie => "cookie",
         };
+        if reason == "parameter-style-unusable" {
+            let raw = &param.resolved().target;
+            if location != "query" || !param.required() || raw.get("content").is_some() {
+                continue;
+            }
+            let explode = raw.get("explode").and_then(|v| v.as_bool()) == Some(true);
+            let style = raw.get("style");
+            match style.as_ref().and_then(Value::as_str) {
+                Some("deepObject") if !explode => {
+                    let said = format!(
+                        "The required query parameter {} cannot be sent because {}.",
+                        quoted(param.name()),
+                        UNSENT_DEEP_OBJECT.why
+                    );
+                    return Ok(Some((UNSENT_DEEP_OBJECT.rule, said)));
+                }
+                Some("spaceDelimited" | "pipeDelimited") if explode => return Ok(None),
+                _ => continue,
+            }
+        }
         let rule = if reason == "header-parameter-unusable" {
             if location != "header" {
                 continue;

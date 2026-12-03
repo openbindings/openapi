@@ -95,14 +95,17 @@ pub(crate) fn refused_because(reason: &'static str, message: String) -> Stop {
         | "source-data-invalid"
         | "document-required"
         | "location-invalid"
+        | "yaml-merge-key"
         | "document-admission" => Some(NotValid),
-        "target-absent"
+        "location-document-unusable"
+        | "target-absent"
         | "member-map-unusable"
         | "media-unmatched"
         | "security-unusable"
         | "server-unusable"
         | crate::pull::BODY_DIALECT => Some(Unusable),
         "unqualified-description"
+        | "parameter-style-unusable"
         | "security-scheme-excluded"
         | "server-scheme-excluded"
         | crate::pull::MEDIA_EXCLUDED => Some(Excluded),
@@ -117,7 +120,6 @@ pub(crate) fn refused_because(reason: &'static str, message: String) -> Stop {
         | "server-needs-base-url"
         | "unsupported-kind"
         | "document-retrieval-unimplemented"
-        | "yaml-document-unimplemented"
         | "location-unsupported"
         | "source-limit"
         | "document-limit"

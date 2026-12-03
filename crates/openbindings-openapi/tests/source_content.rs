@@ -1,4 +1,4 @@
-//! Source data: `document` embedded as an object or as JSON text, `location` as its
+//! Source data: `document` embedded as an object or as JSON or YAML text, `location` as its
 //! identity and reference base, and the forms this implementation refuses.
 #[path = "support/sdk.rs"]
 mod sdk;
@@ -13,7 +13,8 @@ use dynamic_openapi_client::{graph::ReferenceKind, inspect::Edition};
 use openbindings::JsonValue;
 use openbindings_invocation::{BindingInvoker, OperationRequest};
 use openbindings_openapi::{
-    ErrorKind, KIND_30, KIND_31, OpenApi, Options, ResourceInput, ResourceLayout,
+    ErrorKind, KIND_30, KIND_31, OpenApi, Options, PreRequest, RefusalClass, ResourceInput,
+    ResourceLayout, check_description_yaml,
 };
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
@@ -218,8 +219,9 @@ async fn document_text_and_an_embedded_object_describe_the_same_operations() {
 }
 
 #[tokio::test]
-async fn yaml_document_text_is_refused_as_unsupported() {
+async fn yaml_document_text_uses_scalar_keys_as_written() {
     let yaml = include_str!("fixtures/minimal-31.yaml");
+    let yaml = yaml.replace("\"200\"", "200");
     for (kind, text) in [
         (KIND_31, yaml.to_owned()),
         (KIND_30, yaml.replace("3.1.2", "3.0.4")),
@@ -228,23 +230,73 @@ async fn yaml_document_text_is_refused_as_unsupported() {
             kind,
             &serde_json_compat::json!({"document": text}).to_string(),
         );
-        assert_eq!(
-            sdk::rejection(&OpenApi::default(), kind, &src.data).await,
-            "openbindings.openapi.yaml-document-unimplemented"
-        );
-        assert_eq!(
-            pull_error(&OpenApi::default(), &src).await,
-            "yaml-document-unimplemented"
-        );
+        sdk::pull(
+            &OpenApi::default(),
+            sdk::empty(kind, &src.data),
+            sdk::SOURCE,
+        )
+        .await
+        .unwrap();
         let seen = Seen::default();
         let provider = OpenApi::default().with_transport(host(seen.clone()));
         assert_eq!(
-            call(&provider, &src, "/items", "{}")
-                .await
-                .unwrap_err()
-                .code(),
-            "ERR_REFUSED"
+            call(&provider, &src, "/items", "{}").await.unwrap(),
+            ["null"]
         );
+        assert_eq!(seen.borrow().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn plain_untagged_yaml_merge_key_reports_line_and_path_on_each_read() {
+    // OA31-012 and OA30-008. The `--from` reader can check the original spelling before
+    // normalizing. Both invocation source forms must report the same authored location.
+    let yaml = include_str!("fixtures/minimal-31.yaml");
+    let extension = "x-key/~:\n  - note: << # This scalar is a value.\n    \"<<\": ok\n  - ? !!str <<\n    : ok\n    ? <<\n    : refuse\n";
+    let location_data = format!(r#"{{"location":"{LOCATION}"}}"#);
+    for (kind, text) in [
+        (KIND_31, yaml.to_owned()),
+        (KIND_30, yaml.replace("3.1.2", "3.0.4")),
+    ] {
+        let line = text.lines().count() + 6;
+        let text = text + extension;
+        let fragment = format!(r#"line {line}, path "/x-key~1~0/1/<<""#);
+        let error = check_description_yaml(text.as_bytes(), &Default::default()).unwrap_err();
+        assert_eq!(error.code(), "yaml-merge-key");
+        assert!(error.to_string().contains(&fragment), "{error}");
+        let embedded_data = serde_json_compat::json!({"document": text}).to_string();
+        let mut options = Options::default();
+        options
+            .location_documents
+            .insert(LOCATION.to_owned(), Arc::from(text.as_bytes()));
+        let checker = OpenApi::new(options).unwrap();
+        let seen = Seen::default();
+        let provider = checker.with_transport(host(seen.clone()));
+        for (data, code, class) in [
+            (&embedded_data, "yaml-merge-key", RefusalClass::NotValid),
+            (
+                &location_data,
+                "location-document-unusable",
+                RefusalClass::Unusable,
+            ),
+        ] {
+            let binding = serde_json_compat::json!({"path":"/items","method":"get"});
+            let request = sdk::request(kind, data, &binding, None);
+            let PreRequest::Refused(why) = provider.pre_request(&request, None).unwrap() else {
+                panic!("expected a source refusal");
+            };
+            assert_eq!((why.code(), why.class()), (code, Some(class)));
+            let message = why.message().unwrap();
+            assert!(message.contains(&fragment), "{message}");
+            assert!(message.contains(r#"Expand the merge or quote the literal key as "<<""#));
+            assert_eq!(
+                call(&provider, &source(kind, data), "/items", "{}")
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED"
+            );
+        }
         assert!(seen.borrow().is_empty());
     }
 }
