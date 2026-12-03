@@ -8,6 +8,7 @@
 //! by side: a side pull would write is current or stale. An author's member map is judged
 //! through itself ([`through`]): pull proposes for it what the wire now requires, and the
 //! operation input that map gives the target now.
+mod renames;
 mod through;
 
 use crate::{
@@ -301,6 +302,12 @@ impl<T> OpenApi<T> {
 
 /// A comparison's verdict, with the relocated keys it kept as leaves ([`Pull::compare`]).
 type Judged = (Verdict, BTreeSet<String>);
+struct RenamedSide {
+    value: JsonValue,
+    verdict: Verdict,
+    leaves: BTreeSet<String>,
+    pairs: BTreeSet<renames::Pair>,
+}
 /// A classification's operation key, new input text and members not compared
 /// ([`Pull::classify`]).
 type Classified = (String, String, Vec<String>);
@@ -418,6 +425,8 @@ enum Around {
     /// Nothing can be judged around them: the schemas are not objects whose members can be
     /// told apart, or the comparison could not finish.
     Unjudged(BTreeSet<String>),
+    /// The judged parts would need a name correspondence the references cannot establish.
+    Ambiguous(BTreeSet<String>),
 }
 
 /// What a report says of each member a side leaves unjudged, grouped by why.
@@ -507,6 +516,10 @@ struct Pull<'a> {
     reached: BTreeSet<String>,
     /// The relocated keys an addition or a proposal needs in the pulled document.
     needed: BTreeSet<String>,
+    /// Reference correspondences observed while judging existing entries. An active pair
+    /// is one a proposal or its comparison actually relies on under the document's name.
+    correspondences: RefCell<renames::Correspondences>,
+    active_renames: RefCell<BTreeSet<renames::Pair>>,
     /// Schema comparisons made.
     #[cfg(test)]
     compared: std::cell::Cell<usize>,
@@ -573,6 +586,8 @@ impl<'a> Pull<'a> {
             schema_verdicts: RefCell::default(),
             reached: BTreeSet::new(),
             needed: BTreeSet::new(),
+            correspondences: RefCell::default(),
+            active_renames: RefCell::default(),
             #[cfg(test)]
             compared: Default::default(),
         })
@@ -624,19 +639,34 @@ impl<'a> Pull<'a> {
     /// differently on the two sides was compared where it was followed, and nothing relies
     /// on the document's entry under it.
     fn compare(&self, offered: Option<&SchemaInput>, existing: Option<&SchemaInput>) -> Judged {
+        self.compare_accounting(offered, existing, &BTreeSet::new())
+    }
+
+    fn compare_accounting(
+        &self,
+        offered: Option<&SchemaInput>,
+        existing: Option<&SchemaInput>,
+        renamed: &BTreeSet<String>,
+    ) -> Judged {
         #[cfg(test)]
         self.compared.set(self.compared.get() + 1);
         let relocated = &self.relocated;
         let leaves = RefCell::new(BTreeSet::new());
         let accounted = |reference: ReferenceContext<'_>| {
-            let key = reference
+            if reference.base().is_some() {
+                return false;
+            }
+            if let Some(key) = reference
                 .spelling()
                 .strip_prefix("#/schemas/")
-                .filter(|key| reference.base().is_none() && relocated.contains_key(*key));
-            if let Some(key) = key {
+                .filter(|key| relocated.contains_key(*key))
+            {
                 leaves.borrow_mut().insert(key.to_owned());
+                return true;
             }
-            key.is_some()
+            !renamed.is_empty()
+                && renames::key(reference.spelling())
+                    .is_some_and(|key| renamed.contains(key.as_ref()))
         };
         let limits = ComparisonLimits::default();
         let verdict = match identical_with_references_and_control(
@@ -651,6 +681,54 @@ impl<'a> Pull<'a> {
             Err(_) => Verdict::Unassessed,
         };
         (verdict, leaves.into_inner())
+    }
+
+    fn align_refs<'held>(
+        &self,
+        offered: JsonRef<'_>,
+        held: JsonRef<'held>,
+    ) -> Result<renames::Alignment<'held>, Error> {
+        renames::align(
+            offered,
+            held,
+            &|key| self.relocated.contains_key(key),
+            &|key| self.has_schema(key),
+            self.control,
+        )
+    }
+
+    fn observe_refs(&self, alignment: &renames::Alignment<'_>) {
+        let mut observed = self.correspondences.borrow_mut();
+        for pair in &alignment.pairs {
+            observed.insert(pair);
+        }
+        observed.uncertain(alignment);
+    }
+
+    /// Carry the references' correspondence into a second comparison. An authored
+    /// reference that can be accounted for is a leaf in the rewritten offer too, so a
+    /// change inside its target belongs in the target's own report entry.
+    fn compare_renamed(
+        &self,
+        offered: &JsonValue,
+        held: &SchemaInput,
+        alignment: renames::Alignment<'_>,
+    ) -> Result<Option<RenamedSide>, Error> {
+        let pairs = alignment.retargeted.clone();
+        let targets: BTreeSet<_> = pairs.iter().map(|(_, to)| to.clone()).collect();
+        let Some(value) = alignment.rewritten(offered.text(), &self.sides)? else {
+            return Ok(None);
+        };
+        let input = self.offered_context.schema(value.clone());
+        let (verdict, mut leaves) = self.compare_accounting(Some(&input), Some(held), &targets);
+        // These leaves are accounted for by their pairs, not by the source's key.
+        leaves.retain(|key| !targets.contains(key));
+        Ok(Some(RenamedSide {
+            value,
+            verdict,
+            leaves,
+            pairs,
+        }))
     }
     /// How an existing operation's slot compares with target `index`'s offer, once per
     /// operation, target and slot, with the relocated keys the comparison relies on.
@@ -972,7 +1050,6 @@ impl<'a> Pull<'a> {
                 proposal.unassessed("output-adapted", FAILURE);
             }
         } else {
-            let mut leaves = BTreeSet::new();
             match (existing, offered) {
                 (false, false) => {}
                 (false, true) => {
@@ -983,28 +1060,27 @@ impl<'a> Pull<'a> {
                     proposal.remove_output = true;
                     proposal.change(Change::Breaking);
                 }
-                (true, true) => match self.judge_slot(&operation, index, true) {
-                    (Verdict::Same, kept) => leaves = kept,
-                    (Verdict::Unassessed, kept) => {
-                        leaves = kept;
-                        proposal.unassessed("comparison-unavailable", COMPARISON);
+                (true, true) => {
+                    let offered = self.offered_slot(index, true).expect("projected output");
+                    let side = through::Side {
+                        text: std::borrow::Cow::Borrowed(offered.schema().text()),
+                        value: offered.schema().clone(),
+                        unjudged: BTreeMap::new(),
+                        whole: projection.output_lossy,
+                    };
+                    let judged = self.judge_slot(&operation, index, true);
+                    let (reached, needed) =
+                        self.judge_side(&operation, true, &side, judged, &mut proposal)?;
+                    if needed {
+                        self.needed.extend(reached.iter().cloned());
                     }
-                    (Verdict::Different, kept) if projection.output_lossy => {
-                        leaves = kept;
-                        proposal.unassessed("schema-contract-not-projected", OUTPUT_NOT_PROJECTED);
-                    }
-                    (Verdict::Different, _) => {
-                        proposal.output = projection.output.clone();
-                        proposal.change(Change::Dangerous);
-                    }
-                },
+                    self.reached.extend(reached);
+                }
             }
-            if proposal.output.is_some() {
+            if !existing && proposal.output.is_some() {
                 let reached = self.reach(index, false, true);
                 self.reached.extend(reached.iter().cloned());
                 self.needed.extend(reached);
-            } else {
-                self.reached.extend(leaves);
             }
         }
         let Some(change) = proposal.change else {
@@ -1062,11 +1138,37 @@ impl<'a> Pull<'a> {
         operation: &openbindings::Operation,
         output: bool,
         side: &through::Side<'_>,
-        (verdict, leaves): Judged,
+        (mut verdict, mut leaves): Judged,
         proposal: &mut Proposal,
     ) -> Result<(BTreeSet<String>, bool), Error> {
         // A member pull has no schema for is never judged, even where it compares equal.
         let unseen = side.unjudged.values().any(|why| *why != Why::Lossy);
+        let mut renamed_value = None;
+        let mut renamed_targets = BTreeSet::new();
+        if !side.whole
+            && side.unjudged.is_empty()
+            && let Some(held) = self.existing_slot(operation, output)
+        {
+            let alignment = self.align_refs(side.value.view(), held.schema().view())?;
+            self.observe_refs(&alignment);
+            if verdict != Verdict::Same {
+                if alignment.ambiguous() {
+                    proposal.unassessed(renames::AMBIGUOUS, renames::AMBIGUITY);
+                    return Ok((leaves, false));
+                }
+                if let Some(renamed) = self.compare_renamed(&side.value, &held, alignment)? {
+                    if renamed.verdict == Verdict::Unassessed {
+                        proposal.unassessed("comparison-unavailable", COMPARISON);
+                        return Ok((leaves, false));
+                    }
+                    verdict = renamed.verdict;
+                    leaves = renamed.leaves;
+                    renamed_targets.extend(renamed.pairs.iter().map(|(_, to)| to.clone()));
+                    self.active_renames.borrow_mut().extend(renamed.pairs);
+                    renamed_value = Some(renamed.value);
+                }
+            }
+        }
         match verdict {
             Verdict::Same if !unseen => return Ok((leaves, false)),
             Verdict::Unassessed if side.whole || side.unjudged.is_empty() => {
@@ -1085,15 +1187,20 @@ impl<'a> Pull<'a> {
         };
         let notes = unjudged_notes(&side.unjudged, output);
         let (text, value, refs) = match around {
-            None => (
-                side.text.to_string(),
-                side.value.clone(),
-                through::refs(side.value.view(), &self.relocated),
-            ),
+            None => {
+                let value = renamed_value.unwrap_or_else(|| side.value.clone());
+                let mut refs = through::refs(value.view(), &self.relocated);
+                refs.retain(|key| !renamed_targets.contains(key));
+                (value.text().to_owned(), value, refs)
+            }
             Some(Around::Agrees(kept)) => {
                 for (_, message) in notes {
                     proposal.unassessed(ONLY_UNJUDGED_MEMBERS, message);
                 }
+                return Ok((kept, false));
+            }
+            Some(Around::Ambiguous(kept)) => {
+                proposal.unassessed(renames::AMBIGUOUS, renames::AMBIGUITY);
                 return Ok((kept, false));
             }
             Some(Around::Unjudged(kept)) if !anew => {
@@ -1178,27 +1285,50 @@ impl<'a> Pull<'a> {
             JsonValue::parse(text.as_bytes())
                 .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))
         };
-        let (offered, held) = (parse(&offered)?, parse(&held)?);
-        let (verdict, leaves) = self.compare(
+        let mut offered = parse(&offered)?;
+        let held = self.original.schema(parse(&held)?);
+        let (mut verdict, mut leaves) = self.compare(
             Some(&self.offered_context.schema(offered.clone())),
-            Some(&self.original.schema(held)),
+            Some(&held),
         );
+        let alignment = self.align_refs(offered.view(), held.schema().view())?;
+        self.observe_refs(&alignment);
+        let mut renamed_targets = BTreeSet::new();
+        if verdict != Verdict::Same {
+            if alignment.ambiguous() {
+                return Ok(Around::Ambiguous(leaves));
+            }
+            if let Some(renamed) = self.compare_renamed(&offered, &held, alignment)? {
+                if renamed.verdict == Verdict::Unassessed {
+                    return Ok(Around::Ambiguous(leaves));
+                }
+                verdict = renamed.verdict;
+                leaves = renamed.leaves;
+                renamed_targets.extend(renamed.pairs.iter().map(|(_, to)| to.clone()));
+                self.active_renames.borrow_mut().extend(renamed.pairs);
+                offered = renamed.value;
+            }
+        }
         match verdict {
             Verdict::Same => Ok(Around::Agrees(leaves)),
             Verdict::Unassessed => Ok(Around::Unjudged(leaves)),
             Verdict::Different => {
                 let held = |member: &str| existing.get("properties")?.get(member);
-                let text = through::rewrite(side.value.view(), &members, |member| {
-                    held(member).map(|schema| schema.text().to_owned())
+                let projected = |member: &str| side.value.get("properties")?.get(member);
+                let text = through::rewrite(offered.view(), &members, |member| {
+                    held(member)
+                        .or_else(|| projected(member))
+                        .map(|schema| schema.text().to_owned())
                 })
                 .ok_or_else(|| Error::new(ErrorKind::Limit, "pull-result-limit"))?;
                 through::charge(&self.sides, text.len())?;
                 // What it relies on: the judged parts, and each member left unjudged that it
                 // keeps as projected, which the operation does not declare.
                 let mut refs = through::refs(offered.view(), &self.relocated);
+                refs.retain(|key| !renamed_targets.contains(key));
                 for member in &members {
                     if held(member).is_none()
-                        && let Some(kept) = side.value.get("properties").and_then(|p| p.get(member))
+                        && let Some(kept) = projected(member)
                     {
                         refs.extend(through::refs(kept, &self.relocated));
                     }
@@ -1791,30 +1921,108 @@ impl<'a> Pull<'a> {
         object(fields)
     }
 
-    fn finish(mut self, limit: usize) -> Result<PullResult, Error> {
-        // Each schema the document already holds under a relocated key a report entry
-        // relies on is listed, and so is each one its comparison relies on in turn; a stale
-        // one proposes what pull would write, which may need further keys.
-        let mut work: Vec<String> = self.reached.iter().cloned().collect();
-        let mut listed = BTreeSet::new();
-        let mut schemas = Vec::new();
-        while let Some(key) = work.pop() {
+    /// Account for conflicting evidence before writing any schema proposal. Pairs reached
+    /// through another pair's schema are observed once, so cycles do not repeat work.
+    fn schema_correspondences(&self) -> Result<renames::Correspondences, Error> {
+        let mut matches = self.correspondences.take();
+        let mut pending: Vec<_> = matches.pairs().collect();
+        let mut scanned = BTreeSet::new();
+        pending.extend(
+            self.reached
+                .iter()
+                .filter(|key| self.has_schema(key))
+                .map(|key| (key.clone(), key.clone())),
+        );
+        while let Some(pair) = pending.pop() {
             check(self.control)?;
-            if !self.has_schema(&key) || !listed.insert(key.clone()) {
+            if !scanned.insert(pair.clone()) {
                 continue;
             }
-            let (verdict, leaves) = self.schema_verdict(&key);
-            work.extend(leaves);
+            matches.insert(&pair);
+            let (from, to) = &pair;
+            let (Some(offered), Some(held)) = (
+                self.offer_at(&format!("/schemas/{from}")),
+                self.interface.schema(to),
+            ) else {
+                continue;
+            };
+            let held = held.json();
+            let alignment = self.align_refs(offered.schema().view(), held.view())?;
+            matches.uncertain(&alignment);
+            pending.extend(alignment.pairs);
+        }
+        Ok(matches)
+    }
+
+    fn finish(mut self, limit: usize) -> Result<PullResult, Error> {
+        // An existing schema is listed once, at the name its dependent references use.
+        let matches = self.schema_correspondences()?;
+        let mut work: Vec<_> = self
+            .reached
+            .iter()
+            .map(|key| (key.clone(), key.clone()))
+            .collect();
+        work.extend(self.active_renames.borrow().iter().cloned());
+        let mut listed = BTreeSet::new();
+        let mut schemas = Vec::new();
+        while let Some((from, to)) = work.pop() {
+            check(self.control)?;
+            let (Some(relocated), Some(held)) =
+                (self.relocated.get(&from), self.interface.schema(&to))
+            else {
+                continue;
+            };
+            if !listed.insert(to.clone()) {
+                continue;
+            }
+            if matches.ambiguous(&from, &to) {
+                let message = matches.message(&from, &to);
+                schemas.push((to, unassessed(renames::AMBIGUOUS, &message)?));
+                continue;
+            }
+            let offered = self
+                .offer_at(&format!("/schemas/{from}"))
+                .expect("relocated schema");
+            let held = self.original.schema(held.json());
+            let (mut verdict, mut leaves) = if from == to {
+                self.schema_verdict(&from)
+            } else {
+                self.compare(Some(&offered), Some(&held))
+            };
+            let mut renamed = None;
+            if verdict != Verdict::Same {
+                let alignment = self.align_refs(offered.schema().view(), held.schema().view())?;
+                if alignment.ambiguous() {
+                    schemas.push((to, unassessed(renames::AMBIGUOUS, renames::AMBIGUITY)?));
+                    continue;
+                }
+                if let Some(side) = self.compare_renamed(offered.schema(), &held, alignment)? {
+                    verdict = side.verdict;
+                    leaves = side.leaves.clone();
+                    if verdict != Verdict::Unassessed {
+                        work.extend(side.pairs.iter().cloned());
+                    }
+                    renamed = Some(side);
+                }
+            }
+            work.extend(leaves.into_iter().map(|key| (key.clone(), key)));
             let entry = match verdict {
                 Verdict::Same => BTreeMap::from([("status", text("current")?)]),
                 Verdict::Unassessed => unassessed("comparison-unavailable", COMPARISON)?,
                 Verdict::Different => {
-                    let relocated = &self.relocated[&key];
-                    let refs = projection::closure(relocated.refs.iter().cloned(), &self.relocated);
-                    self.room(relocated.schema.len())?;
-                    let proposal =
-                        object(BTreeMap::from([("schema", Json(relocated.schema.clone()))]))?;
-                    work.extend(refs.iter().cloned());
+                    let (schema, refs) = if let Some(side) = &renamed {
+                        let mut refs = through::refs(side.value.view(), &self.relocated);
+                        for (_, to) in &side.pairs {
+                            refs.remove(to);
+                        }
+                        (side.value.text(), refs)
+                    } else {
+                        (relocated.schema.as_str(), relocated.refs.clone())
+                    };
+                    let refs = projection::closure(refs, &self.relocated);
+                    self.room(schema.len())?;
+                    let proposal = object(BTreeMap::from([("schema", Json(schema.to_owned()))]))?;
+                    work.extend(refs.iter().map(|key| (key.clone(), key.clone())));
                     self.needed.extend(refs);
                     BTreeMap::from([
                         ("status", text("stale")?),
@@ -1824,7 +2032,7 @@ impl<'a> Pull<'a> {
                     ])
                 }
             };
-            schemas.push((key, entry));
+            schemas.push((to, entry));
         }
         schemas.sort_by(|a, b| a.0.cmp(&b.0));
         for (key, mut entry) in schemas {

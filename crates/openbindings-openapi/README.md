@@ -1766,7 +1766,11 @@ relies on is listed too: `current`, or `stale` with the schema pull would write
 (`dangerous`). Comparisons follow the comparison profile's identical mode with the source
 puller's reference rule: a reference to a relocated key, spelled the same at the same
 place on both sides, is a leaf, so a change behind it is reported once, at the schema's
-own entry; every other reference is followed. An addition, or a proposal carrying an input
+own entry; every other reference is followed. When corresponding references show that a
+source schema is held under another name, a proposal keeps the document's reference and
+reports the schema change once under that name. If the references give competing names or
+shapes, the report leaves that change `unassessed` (`schema-reference-ambiguous`). An
+addition, or a proposal carrying an input
 or output, relies on every key the schemas it carries reach. A binding judged without
 such a proposal, or one realizing an existing operation, relies only on the keys its
 comparison kept as leaves, and a listed entry's comparison may rely on further keys in
