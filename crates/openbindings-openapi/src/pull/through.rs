@@ -26,7 +26,7 @@ use crate::{
     analysis::Profile,
     binding::{OutputMap, Slot},
 };
-use openbindings::{JsonKind, JsonLimits, JsonRef, JsonValue};
+use openbindings::{JsonKind, JsonRef, JsonValue};
 use std::{
     borrow::Cow,
     cell::Cell,
@@ -166,11 +166,7 @@ fn side(
 ) -> Result<Side<'static>, Error> {
     let text = written.text();
     // Every schema it copies was charged as it was copied.
-    let unbounded = JsonLimits {
-        max_bytes: usize::MAX,
-        max_depth: usize::MAX,
-        max_nodes: u32::MAX as usize,
-    };
+    let unbounded = crate::admitted_json_limits();
     let value = JsonValue::parse_with_limits(text.as_bytes(), unbounded)
         .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))?;
     let whole = lossy || (spread && !members.unjudged.is_empty());

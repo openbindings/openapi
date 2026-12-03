@@ -16,7 +16,7 @@ use crate::{
     check,
     projection::{self, J, LOCATIONS, Projection, Projector, Relocated},
 };
-use openbindings::{ConformantDocument, JsonKind, JsonLimits, JsonRef, JsonValue, WorkControl};
+use openbindings::{ConformantDocument, JsonKind, JsonRef, JsonValue, WorkControl};
 use openbindings_schema_comparison::{
     ComparisonContext, ComparisonLimits, ReferenceContext, SchemaInput,
     identical_with_references_and_control,
@@ -405,6 +405,8 @@ enum Why {
     Unsent,
 }
 
+const ONLY_UNJUDGED_MEMBERS: &str = "only-unjudged-members";
+
 /// What judging a side around the members it leaves unjudged finds.
 enum Around {
     /// The judged parts agree: every difference is in a member left unjudged.
@@ -545,11 +547,7 @@ impl<'a> Pull<'a> {
             text.push_str(&format!("{}:{}", self::text(key)?.0, schema.schema));
         }
         text.push_str("}}");
-        let unbounded = JsonLimits {
-            max_bytes: usize::MAX,
-            max_depth: usize::MAX,
-            max_nodes: u32::MAX as usize,
-        };
+        let unbounded = crate::admitted_json_limits();
         let offered = JsonValue::parse_with_limits(text.as_bytes(), unbounded)
             .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))?;
         Ok(Self {
@@ -1010,7 +1008,18 @@ impl<'a> Pull<'a> {
             }
         }
         let Some(change) = proposal.change else {
-            return match proposal.unjudged.first() {
+            // A binding passes the row 64 check only if every unassessed side was
+            // successfully compared around the members pull cannot judge.
+            let decisive = proposal
+                .unjudged
+                .iter()
+                .find(|(reason, _)| *reason != ONLY_UNJUDGED_MEMBERS)
+                .or_else(|| proposal.unjudged.first());
+            return match decisive {
+                Some((ONLY_UNJUDGED_MEMBERS, _)) => unassessed(
+                    ONLY_UNJUDGED_MEMBERS,
+                    &proposal.said("Pull found no difference outside the unjudged members."),
+                ),
                 Some((reason, message)) => unassessed(reason, &proposal.said(message)),
                 None => Ok(BTreeMap::from([("status", text("current")?)])),
             };
@@ -1060,7 +1069,7 @@ impl<'a> Pull<'a> {
         let unseen = side.unjudged.values().any(|why| *why != Why::Lossy);
         match verdict {
             Verdict::Same if !unseen => return Ok((leaves, false)),
-            Verdict::Unassessed => {
+            Verdict::Unassessed if side.whole || side.unjudged.is_empty() => {
                 proposal.unassessed("comparison-unavailable", COMPARISON);
                 return Ok((leaves, false));
             }
@@ -1082,13 +1091,18 @@ impl<'a> Pull<'a> {
                 through::refs(side.value.view(), &self.relocated),
             ),
             Some(Around::Agrees(kept)) => {
-                for (reason, message) in notes {
-                    proposal.unassessed(reason, message);
+                for (_, message) in notes {
+                    proposal.unassessed(ONLY_UNJUDGED_MEMBERS, message);
                 }
                 return Ok((kept, false));
             }
             Some(Around::Unjudged(kept)) if !anew => {
-                if notes.is_empty() {
+                if !notes.is_empty() {
+                    proposal.unassessed(
+                        "comparison-around-members-unavailable",
+                        "Pull could not compare the schemas around the unjudged members.",
+                    );
+                } else {
                     let message = if output {
                         OUTPUT_NOT_PROJECTED
                     } else {
@@ -1391,6 +1405,7 @@ impl<'a> Pull<'a> {
         let dropped = projection.dropped.clone();
         let unsent_constants = projection.unsent_constants.clone();
         let octets = projection.octets.clone();
+        let legacy_binary = projection.legacy_binary.clone();
         let schema_needs = projection.needs.clone();
         let reached = self.reach(index, true, true);
         let (realized, reused) = match self.interface.resolve_operation(key) {
@@ -1456,7 +1471,7 @@ impl<'a> Pull<'a> {
         if reused {
             entry.insert("reused", Json::boolean(true));
         }
-        if !losses.is_empty() || unit.key_note.is_some() {
+        if !losses.is_empty() || !legacy_binary.is_empty() || unit.key_note.is_some() {
             let mut entries = Vec::new();
             // An `operationId` the key is not, and why.
             if let Some(note) = &unit.key_note {
@@ -1466,6 +1481,20 @@ impl<'a> Pull<'a> {
                         text(&crate::qualified("operation-id-not-used"))?,
                     ),
                     ("message", text(note)?),
+                ]))?);
+            }
+            for name in &legacy_binary {
+                let message = format!(
+                    "The OpenAPI 3.1 form member {} uses format: binary. It has no encoding meaning in OpenAPI 3.1 (OA31-078, OA31-079). Use contentMediaType for raw binary data.",
+                    crate::stop::quoted(name),
+                );
+                entries.push(object(BTreeMap::from([
+                    (
+                        "reasonCode",
+                        text(&crate::qualified("form-legacy-binary-format"))?,
+                    ),
+                    ("message", text(&message)?),
+                    ("details", object(BTreeMap::from([("name", text(name)?)]))?),
                 ]))?);
             }
             for code in &losses {

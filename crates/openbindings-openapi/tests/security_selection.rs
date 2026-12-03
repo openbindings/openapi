@@ -9,7 +9,7 @@
 mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
-use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
+use openbindings_openapi::{KIND_30, KIND_31, OpenApi, Options};
 use sdk::{alternatives, credential_origin, selected};
 use serde_json_compat::{Value, json};
 use wire::{Seen, Source, Wire, call, challenge, host, source};
@@ -67,8 +67,29 @@ async fn send(
     path: &str,
     context: Option<&Value>,
 ) -> Result<Wire, openbindings_invocation::InvocationError> {
+    send_with(
+        src,
+        path,
+        context,
+        &["http://127.0.0.1:8080", "http://localhost:8080"],
+    )
+    .await
+}
+
+async fn send_with(
+    src: &Source,
+    path: &str,
+    context: Option<&Value>,
+    direct: &[&str],
+) -> Result<Wire, openbindings_invocation::InvocationError> {
     let seen = Seen::default();
-    let provider = OpenApi::default().with_transport(host(seen.clone()));
+    let mut options = Options::default();
+    options
+        .direct_loopback_origins
+        .extend(direct.iter().map(|s| (*s).to_owned()));
+    let provider = OpenApi::new(options)
+        .unwrap()
+        .with_transport(host(seen.clone()));
     let result = call(&provider, src, path, "get", &["{}"], context).await;
     let seen = seen.borrow();
     match result {
@@ -467,9 +488,16 @@ async fn a_bearer_token_goes_only_to_https_or_loopback() {
             ("/loopback", "http://127.0.0.1:8080"),
             ("/localhost", "http://localhost:8080"),
         ] {
-            let wire = send(&src, path, Some(&keyed(origin, &["Token"])))
-                .await
-                .unwrap();
+            let context = keyed(origin, &["Token"]);
+            // OA31-102: absent route assurance, including a proxied route, is unusable.
+            assert_eq!(
+                send_with(&src, path, Some(&context), &[])
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED"
+            );
+            let wire = send(&src, path, Some(&context)).await.unwrap();
             assert_eq!(
                 credentials(&wire),
                 [("authorization", "Bearer fixture-Token")]

@@ -614,7 +614,7 @@ fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
             search.clone(),
             None,
             Some(r#"{"query":{"sort":["secret-four"]}}"#),
-            "The query parameter \"q\" is required, and the request gives it no value; null, [] and {} give none (OA31-055, OA31-061).",
+            "The query parameter \"q\" is required, and the request gives it no value (OA31-055, OA31-061).",
             "secret-four",
         ),
         (
@@ -680,7 +680,7 @@ fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
             at("/plain", "get"),
             Some(json!({"credentials": {"http://plain.example.test": {"Token": "secret-token"}}})),
             Some("{}"),
-            "No security alternative of the operation is usable at the destination: each one a kind rule leaves usable needs a bearer token, which goes only to an https origin or a loopback host, and the destination is neither (OA31-098, OA31-102).",
+            "No security alternative of the operation is usable at the destination: each one a kind rule leaves usable needs a bearer token, which requires HTTPS or a connection guaranteed to go directly to a loopback address with no proxy (OA31-098, OA31-102).",
             "secret-token",
         ),
     ];

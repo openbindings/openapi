@@ -1,7 +1,7 @@
 //! The OpenAPI kinds' conformance corpora, run against this adapter: the OpenAPI 3.1 kind's
 //! corpus and the OpenAPI 3.0 kind's delta corpus.
 //!
-//! Each corpus is copied unchanged into its folder under `tests/fixtures/`
+//! Each corpus is copied into its folder under `tests/fixtures/`
 //! (`conformance/` for 3.1, `conformance-30/` for 3.0), whose `PROVENANCE.md` names the
 //! specification commit it comes from. Every request and response vector is invoked through
 //! the SDK's checked binding invoker, with a scripted transport that records each request the
@@ -393,6 +393,25 @@ fn options(vector: JsonRef<'_>) -> Options {
             options.source_bytes = limit.text().parse().unwrap();
         }
     }
+    let proxied: BTreeSet<_> = vector
+        .get("host")
+        .and_then(|host| host.get("proxiedOrigins"))
+        .and_then(|origins| origins.elements())
+        .into_iter()
+        .flatten()
+        .filter_map(|origin| origin.as_str())
+        .collect();
+    // The scripted host connects directly unless a vector says otherwise (OA31-102).
+    options.direct_loopback_origins = vector
+        .get("context")
+        .and_then(|context| context.get("credentials"))
+        .and_then(|credentials| credentials.members())
+        .into_iter()
+        .flatten()
+        .filter_map(|member| member.name.as_str())
+        .filter(|origin| !proxied.contains(origin))
+        .map(str::to_owned)
+        .collect();
     let denied: Vec<&str> = vector
         .get("host")
         .and_then(|h| h.get("deniedResolvedUrls"))
@@ -549,6 +568,20 @@ async fn invoke_with(vector: JsonRef<'_>, answer: Option<&JsonValue>) -> Result<
     // What the pre-request steps predicted, without sending, agrees with the call: it reached
     // the transport exactly when they were ready, and otherwise ended as they said.
     if let Some(predicted) = predicted {
+        if let Ok(PreRequest::Refused(refusal)) = &predicted
+            && let Some(class) = refusal.class()
+            && let Some(expected) = vector
+                .get("expected")
+                .and_then(|expected| expected.get("terminal"))
+                .and_then(|terminal| terminal.get("refusal"))
+                .and_then(|class| class.as_str())
+            && class.as_str() != expected
+        {
+            return Err(format!(
+                "OA31-135 refusal class {} differs from {expected}",
+                class.as_str()
+            ));
+        }
         let entered = host.entered.get() > 0;
         let agrees = match (&predicted, &terminal) {
             (Ok(PreRequest::Ready), _) => entered,

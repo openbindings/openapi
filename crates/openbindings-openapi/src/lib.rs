@@ -19,7 +19,6 @@ mod invocation;
 mod media;
 mod naming;
 mod needs;
-mod number;
 mod projection;
 mod pull;
 mod redirect;
@@ -43,8 +42,11 @@ pub use invocation::{InvocationFuture, PreRequest, Transport};
 use openbindings::{JsonValue, WorkControl};
 use openbindings_invocation::CancellationToken;
 pub use response::ResponseDiagnostics;
-use std::sync::{Arc, Mutex};
-pub use stop::Refusal;
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex},
+};
+pub use stop::{Refusal, RefusalClass};
 
 /// The private kind for OpenAPI 3.1 descriptions: sources whose document's `openapi`
 /// is 3.1.x. Defined by this project for its own use; not a published standard.
@@ -129,6 +131,10 @@ pub struct Options {
     /// transport, as the kinds' security considerations advise ("Context chooses
     /// destinations", section 13).
     pub caller_base_url: bool,
+    /// Canonical HTTP loopback origins the host guarantees it reaches directly,
+    /// using only loopback addresses and no proxy, including on same-origin redirects
+    /// (OA31-102). An absent origin has no such guarantee, so a bearer alternative is unusable.
+    pub direct_loopback_origins: BTreeSet<String>,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -140,6 +146,7 @@ impl Default for Options {
             result_bytes: 8 << 20,
             context_bytes: 64 << 10,
             caller_base_url: true,
+            direct_loopback_origins: BTreeSet::new(),
         }
     }
 }
@@ -426,6 +433,15 @@ fn check(control: &dyn WorkControl) -> Result<(), Error> {
 }
 fn json(value: &serde_json_compat::Value) -> Result<JsonValue, Error> {
     JsonValue::parse(value.to_string()).map_err(|_| Error::new(ErrorKind::Limit, "result-limit"))
+}
+
+/// Limits for reparsing JSON whose bounds were already checked.
+pub(crate) fn admitted_json_limits() -> openbindings::JsonLimits {
+    let mut limits = openbindings::JsonLimits::default();
+    limits.max_bytes = usize::MAX;
+    limits.max_depth = usize::MAX;
+    limits.max_nodes = u32::MAX as usize;
+    limits
 }
 
 #[cfg(test)]

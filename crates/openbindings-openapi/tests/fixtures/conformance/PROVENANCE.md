@@ -1,6 +1,6 @@
 # Conformance corpus provenance
 
-`README.md`, `format.json`, `requests.json` and `responses.json` are unchanged copies of
+`README.md`, `format.json`, `requests.json` and `responses.json` were initially copied from
 the conformance corpus beside the OpenAPI 3.1 kind candidate,
 `binding-specs/openapi-3.1/conformance/` in the OpenBindings specification repository, at
 commit `60fa939e2f26872e4d43e680e979af225238651c` (branch `release/0.2`, 2026-12-02,
@@ -12,6 +12,10 @@ JSON media (Q301 to Q303, S099) and labels non-ASCII text sent under bare `text/
 `charset=utf-8` (Q233 changed, Q304 to Q306). The corpus is informative: where it
 and the defining document differ, the document governs. Its README's links are relative
 to its own folder in the specification repository.
+
+The first adapter follow-up also takes Q135, Q310, Q311, Q312, Q314, Q315, Q317, Q318, Q319 in requests.json verbatim from spec commit e045514233b6c7ae33ef48f4fa8203b583168f23.
+
+The first adapter follow-up also takes S100 in responses.json verbatim from spec commit e045514233b6c7ae33ef48f4fa8203b583168f23.
 
 | File | SHA-256 |
 | --- | --- |

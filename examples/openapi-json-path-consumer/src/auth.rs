@@ -12,7 +12,7 @@ use dynamic_openapi_client::{
 };
 use openbindings::{Edit, JsonValue};
 use openbindings_invocation::{
-    BindingInvoker, BindingInvokerExt, CancellationToken, Context, ContextShapeError,
+    BindingInvoker, BindingInvokerExt, CancellationToken, CarrierErrorKind, Context,
     InvocationError, InvocationSupport, OutputEvent,
 };
 use openbindings_openapi::{CODE_RESPONSE, CODE_STATUS, OpenApi, Options};
@@ -82,7 +82,7 @@ fn names(list: &Value) -> Vec<String> {
 pub fn unadmitted(text: &str) {
     assert!(matches!(
         Context::try_from(JsonValue::parse(text).unwrap()),
-        Err(ContextShapeError::DuplicateMember)
+        Err(error) if error.kind() == CarrierErrorKind::DuplicateMember
     ));
 }
 /// A context choosing the alternative of exactly these schemes, with a credential for each
@@ -1011,14 +1011,13 @@ pub async fn bounds(v30: bool) {
     for (limit, code) in [(n, "CONTEXT_REQUIRED"), (n - 1, "ERR_EXECUTION_FAILED")] {
         let seen = Rc::new(Seen::default());
         let p = OpenApi::default().with_transport(host(seen.clone(), 200, OUTPUT));
+        let mut limits = openbindings_invocation::InvocationLimits::default();
+        limits.max_error_bytes = limit;
         let call = p
             .invoke_with_limits(
                 request(&src, "/items", "get", None),
                 CancellationToken::new(),
-                openbindings_invocation::InvocationLimits {
-                    max_error_bytes: limit,
-                    ..Default::default()
-                },
+                limits,
             )
             .unwrap();
         let (values, outcome) = drive(call, vec![JsonValue::parse("{}").unwrap()]).await;

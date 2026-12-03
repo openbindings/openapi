@@ -3,11 +3,11 @@ use dynamic_openapi_client::{
     Cancellation, Diagnostic, Document, Operation, ParameterLocation,
     diagnostics::Code,
     exact::{Value, ValueKind},
-    graph::{DocumentBuilder, ReferenceKind, ResourceInput},
+    graph::{DocumentBuilder, ReferenceKind, ResourceInput, YamlKeys},
     inspect::Method,
     source::SourceFormat,
 };
-use openbindings::{JsonKind, JsonLimits, JsonRef, JsonValue, WorkControl};
+use openbindings::{JsonKind, JsonRef, JsonValue, WorkControl};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -495,7 +495,7 @@ pub(crate) struct Profile {
     pub unsendable: BTreeMap<(&'static str, String), Unsent>,
     /// The parameters with `content`, by location and compared name, with how their one
     /// media type represents a value.
-    pub content: BTreeMap<(&'static str, String), Representation>,
+    pub content: BTreeMap<(&'static str, String), Option<Representation>>,
     /// Each path parameter with a style, by name: its style and whether it explodes. A
     /// `simple` expansion can be empty.
     pub path_styles: BTreeMap<String, PathStyle>,
@@ -668,7 +668,7 @@ pub(crate) fn prepare(
     limits.redirects = limits.redirects.min(crate::redirect::MAX);
     let mut builder = DocumentBuilder::new(limits, options.graph_limits.clone());
     let entry = builder
-        .add_with_cancellation(input, cancellation)
+        .add_with_cancellation(input.yaml_keys(YamlKeys::Strings), cancellation)
         .map_err(|diagnostic| {
             stopped(&diagnostic, "document-limit")
                 .unwrap_or_else(|| Error::new(ErrorKind::InvalidInput, "document-admission"))
@@ -962,11 +962,7 @@ fn detached(data: &JsonValue) -> Result<JsonValue, Error> {
     if data.original_source().len() == data.bytes().len() {
         return Ok(data.clone());
     }
-    let unbounded = JsonLimits {
-        max_bytes: usize::MAX,
-        max_depth: usize::MAX,
-        max_nodes: u32::MAX as usize,
-    };
+    let unbounded = crate::admitted_json_limits();
     JsonValue::parse_with_limits(data.bytes(), unbounded)
         .map_err(|_| Error::new(ErrorKind::Limit, "source-limit"))
 }
@@ -1156,20 +1152,23 @@ fn profile(
         if let Some(declared) = raw.get("content") {
             match representation(&declared)? {
                 Ok(representation) => {
-                    content.insert((location, name.clone()), representation);
+                    content.insert((location, name.clone()), Some(representation));
                 }
                 // A form media type, or text in a charset other than UTF-8 or US-ASCII,
                 // cannot be sent: a required parameter makes the target unusable, and a
                 // value for an optional one refuses.
                 Err(_) if param.required() => return Err("content-parameter-unusable".into()),
-                Err(rule) => unsent(
-                    (location, name.clone()),
-                    if rule == "OA31-063" {
-                        UNSENT_FORM_CONTENT
-                    } else {
-                        UNSENT_CHARSET
-                    },
-                ),
+                Err(rule) => {
+                    content.insert((location, name.clone()), None);
+                    unsent(
+                        (location, name.clone()),
+                        if rule == "OA31-063" {
+                            UNSENT_FORM_CONTENT
+                        } else {
+                            UNSENT_CHARSET
+                        },
+                    );
+                }
             }
         } else if !styled {
             return Err("parameter-representation-unimplemented".into());

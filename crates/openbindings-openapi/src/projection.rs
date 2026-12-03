@@ -36,7 +36,7 @@ use dynamic_openapi_client::{
     inspect::{EffectiveOperationDescription, MediaDescription, ResponseDescription},
     schema::{SchemaDescription, SchemaHandle, SchemaReferenceKind},
 };
-use openbindings::{JsonLimits, JsonValue, WorkControl};
+use openbindings::{JsonValue, WorkControl};
 use std::{
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
@@ -249,15 +249,6 @@ impl Dropped {
 /// The native request's parameter locations, in its order.
 pub(crate) const LOCATIONS: [&str; 4] = ["path", "query", "header", "cookie"];
 
-/// Parse limits for JSON text this projection wrote and charged already.
-fn unbounded() -> JsonLimits {
-    JsonLimits {
-        max_bytes: usize::MAX,
-        max_depth: usize::MAX,
-        max_nodes: u32::MAX as usize,
-    }
-}
-
 /// A schema relocated under the OBI's `schemas`.
 pub(crate) struct Relocated {
     /// Its JSON text; empty while it is being written.
@@ -296,6 +287,7 @@ pub(crate) struct Projection {
     /// The body's form members sent as the octets of a Base64 string because their
     /// property schema has no `type`.
     pub octets: Vec<String>,
+    pub legacy_binary: Vec<String>,
     /// Whether every documented success response the output is read from declares content,
     /// so that an output member map's body member is always present.
     pub content: bool,
@@ -1201,7 +1193,8 @@ impl<'a> Projector<'a> {
         value: &J,
         profile: &Profile,
     ) -> Option<String> {
-        let value = JsonValue::parse_with_limits(value.text(), unbounded()).ok()?;
+        let value =
+            JsonValue::parse_with_limits(value.text(), crate::admitted_json_limits()).ok()?;
         let native = crate::request::Native::one(location, name, value.view());
         match crate::request::constants(&native, profile, &self.limits, self.control) {
             Err(crate::stop::Stop::Refused(refusal)) => Some(refusal.sentence()),
@@ -1267,6 +1260,7 @@ impl<'a> Projector<'a> {
         let mut body = None;
         let mut media = None;
         let mut body_octets = Vec::new();
+        let mut legacy_binary = Vec::new();
         if let (Some(declared), Some(requested)) = (&d.request_body, &profile.body) {
             // No media can be chosen for a body: a required one leaves the target nothing
             // this implementation can call, and an optional one is left out of the input and
@@ -1327,6 +1321,9 @@ impl<'a> Projector<'a> {
                 losses.insert(OCTETS_LOSS);
             }
             body_octets = octets;
+            if matches!(row, Row::Form | Row::Multipart) {
+                legacy_binary = requested.legacy_binary_members(index);
+            }
             // The chosen key's schema, from the client's description of the keys it reads.
             let schema = requested
                 .described(index)
@@ -1429,8 +1426,9 @@ impl<'a> Projector<'a> {
         // The binding data is kept as its text, charged before it is kept.
         let data = J::obj(data).text();
         self.charge(data.len())?;
-        let data = JsonValue::parse_owned_with_limits(data.into_bytes(), unbounded())
-            .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))?;
+        let data =
+            JsonValue::parse_owned_with_limits(data.into_bytes(), crate::admitted_json_limits())
+                .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))?;
         let mut output_emit = Emit::default();
         let output = if method == "head" {
             // A HEAD response carries no content, so there is no output; the headers its
@@ -1489,6 +1487,7 @@ impl<'a> Projector<'a> {
             dropped,
             unsent_constants,
             octets: body_octets,
+            legacy_binary,
             needs,
             content,
             headers,

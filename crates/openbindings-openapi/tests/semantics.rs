@@ -533,7 +533,7 @@ async fn incomplete_headers_and_pre_cancel_are_not_success() {
 #[tokio::test]
 async fn defective_author_references_withhold_values_and_preserve_unresolved_errors() {
     use openbindings::{NoVerdictReason, ValueOutcome};
-    use openbindings_invocation::operation::ValidationEvidence;
+    use openbindings_invocation::ValidationEvidence;
     for direction in ["input", "output"] {
         let calls = Rc::new(Cell::new(0));
         let provider = OpenApi::default().with_transport(host(

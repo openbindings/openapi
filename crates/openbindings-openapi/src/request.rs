@@ -417,9 +417,13 @@ pub(crate) fn parameters(
 ) -> Result<(RequestBuilder, Totals), Stop> {
     let mut input = Some(input);
     let (defined, totals) = checked(native, profile, limits, control, |location, name, value| {
-        input = input
-            .take()
-            .map(|input| input.parameter_exact(location, name, value));
+        input = input.take().map(|input| {
+            if location == ParameterLocation::Header {
+                input.sensitive_parameter(location, name, &HeaderParameter(value))
+            } else {
+                input.parameter_exact(location, name, value)
+            }
+        });
     })?;
     // An absent or undefined required parameter, every path parameter included, cannot be
     // sent.
@@ -430,7 +434,7 @@ pub(crate) fn parameters(
             return Err(refused_because(
                 "parameter-required-absent",
                 format!(
-                    "The {location} parameter {} is required, and the request gives it no value; null, [] and {{}} give none (OA31-055, OA31-061).",
+                    "The {location} parameter {} is required, and the request gives it no value (OA31-055, OA31-061).",
                     quoted(name)
                 ),
             ));
@@ -445,6 +449,27 @@ pub(crate) fn parameters(
         )),
         (_, _, Some(input)) => Ok((input, totals)),
         (_, _, None) => unreachable!("the builder is taken back after every parameter"),
+    }
+}
+
+/// Preserve the sorted member order and exact numbers through the client's
+/// Serde-only sensitive parameter setter (OA31-115).
+struct HeaderParameter<'a>(&'a Value);
+
+impl serde::Serialize for HeaderParameter<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error as _, SerializeMap as _};
+        if let Some(members) = self.0.members() {
+            let mut map = serializer.serialize_map(Some(members.len()))?;
+            for (name, value) in members {
+                map.serialize_entry(name, &HeaderParameter(&value))?;
+            }
+            map.end()
+        } else {
+            let value = serde_json_compat::from_str::<serde_json_compat::Value>(self.0.raw())
+                .map_err(S::Error::custom)?;
+            value.serialize(serializer)
+        }
     }
 }
 
@@ -518,7 +543,7 @@ type Defined<'n> = BTreeSet<(&'static str, Cow<'n, str>)>;
 /// Each of the native request's parameters checked and serialized in turn, given to `place`
 /// in its location with the exact value the client takes, after the checks that need no
 /// context: each names a parameter the target declares in its location; a null value, an
-/// empty array and an empty object are undefined and contribute nothing; a value with a
+/// empty array and an empty object are undefined in the style branch and contribute nothing; a value with a
 /// style is a scalar, or an array or object of scalars; a `content` parameter's value is
 /// its representation; and a path value that would be an empty segment cannot be sent.
 /// Returns the parameters that contribute something, by location and compared name, and
@@ -578,9 +603,6 @@ fn checked<'n>(
                 ),
             ));
         }
-        if undefined(*value) {
-            continue;
-        }
         // Header names compare ignoring ASCII case; a value for a header or cookie parameter
         // whose field or pair cannot be sent is refused. A cookie parameter is one pair, so
         // it carries one scalar.
@@ -593,6 +615,10 @@ fn checked<'n>(
             .content
             .get(&(*location, compared.to_string()))
             .copied();
+        // OA31-061 defines empty values only for the style branch.
+        if content.is_none() && undefined(*value) {
+            continue;
+        }
         if let Some(unsent) = profile.unsendable.get(&(*location, compared.to_string())) {
             return Err(refused_because(
                 "parameter-unsendable",
@@ -644,7 +670,7 @@ fn checked<'n>(
         } else {
             ("limits.document_bytes", limits.document_bytes)
         };
-        if let Some(content) = content {
+        if let Some(Some(content)) = content {
             let represented = represented(*value, content, location, limits, budget, limit)
                 .and_then(|text| client_value(&text, limits));
             let value = represented.map_err(|why| unsendable(&why))?;
@@ -822,7 +848,7 @@ pub(crate) fn expanded_path(
             return Ok(None);
         };
         let written = match profile.content.get(&("path", name.to_owned())) {
-            Some(content) => match representation(
+            Some(Some(content)) => match representation(
                 value,
                 *content,
                 "path",
@@ -836,6 +862,7 @@ pub(crate) fn expanded_path(
                 }
                 Err(_) => false,
             },
+            Some(None) => false,
             None => match profile.path_styles.get(name) {
                 Some(style) => out.styled(name, value, *style, limits.number_conversion_chars)?,
                 None => false,
@@ -1079,7 +1106,7 @@ fn text(value: JsonRef<'_>, chars: usize) -> Option<Cow<'_, str>> {
     match value.kind() {
         JsonKind::String => value.as_str().map(Cow::Borrowed),
         JsonKind::Boolean => Some(Cow::Borrowed(value.text())),
-        JsonKind::Number => crate::number::canonical(value.number_text()?, chars),
+        JsonKind::Number => value.as_number()?.canonical_text(chars),
         _ => None,
     }
 }

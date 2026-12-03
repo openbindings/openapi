@@ -215,11 +215,26 @@ async fn a_changed_schema_is_proposed_and_what_cannot_be_judged_is_unassessed() 
     assert_eq!(entries[3]["status"], "unassessed");
     assert_eq!(
         entries[3]["reasonCode"],
-        "openbindings.openapi.schema-contract-not-projected"
+        "openbindings.openapi.only-unjudged-members"
     );
     assert_eq!(
         entries[3]["message"],
-        "This implementation does not carry every source constraint of the operation's input member body, so it leaves it unjudged."
+        "Pull found no difference outside the unjudged members. This implementation does not carry every source constraint of the operation's input member body, so it leaves it unjudged."
+    );
+    // Decision panel row 64. Pull cannot blank an individual member beneath an applicator.
+    let composed = edit(
+        &refined,
+        &[Edit::set(
+            &["operations", "lossy", "input"],
+            value(&json!({"allOf": [offered("lossy", "input"), {
+                "properties": {"body": body}
+            }]})),
+        )],
+    );
+    let (result, _) = report(composed).await;
+    assert_eq!(
+        result["report"]["existing"][3]["reasonCode"],
+        "openbindings.openapi.comparison-around-members-unavailable"
     );
     // When the source changes a part it carries, pull proposes that change and keeps the
     // author's member.
@@ -908,11 +923,11 @@ async fn an_author_s_media_for_the_key_pull_projects_is_kept() {
     assert_eq!(create["status"], "unassessed");
     assert_eq!(
         create["reasonCode"],
-        "openbindings.openapi.input-map-not-assessed"
+        "openbindings.openapi.only-unjudged-members"
     );
     assert_eq!(
         create["message"],
-        "The binding's media applies a declared key other than the one this implementation projects the body under, so it leaves the operation's input member body unjudged."
+        "Pull found no difference outside the unjudged members. The binding's media applies a declared key other than the one this implementation projects the body under, so it leaves the operation's input member body unjudged."
     );
     // A change beside it is proposed, keeping the operation's own schema for the body:
     // here a newly required parameter, which the map needs a slot for.

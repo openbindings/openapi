@@ -29,6 +29,40 @@ async fn report(kind: &str, document: &Value) -> Value {
     sdk::result_json(&sdk::pulled(&OpenApi::default(), kind, &data).await)["report"].clone()
 }
 
+#[tokio::test]
+async fn a_31_form_discloses_the_30_binary_spelling() {
+    // OA31-078 and OA31-079 read no encoding fact from format: binary.
+    let document = description(
+        "3.1.2",
+        json!({
+            "/upload": {"post": {
+                "operationId": "upload",
+                "responses": empty(),
+                "requestBody": {"required": true, "content": {"multipart/form-data": {
+                    "schema": {"type": "object", "properties": {
+                        "file": {"$ref": "#/components/schemas/File"}
+                    }}
+                }}}
+            }}
+        }),
+        json!({"schemas": {"File": {"type": "string", "format": "binary"}}}),
+    );
+    let row = added(&report(KIND_31, &document).await, "upload");
+    let warning = row["lossy"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["reasonCode"] == "openbindings.openapi.form-legacy-binary-format")
+        .expect("a pull disclosure");
+    assert_eq!(warning["details"]["name"], "file");
+    assert!(
+        warning["message"]
+            .as_str()
+            .unwrap()
+            .contains("contentMediaType")
+    );
+}
+
 /// The omitted entry for the target at `pointer`.
 fn omitted(report: &Value, pointer: &str) -> Value {
     report["omitted"]

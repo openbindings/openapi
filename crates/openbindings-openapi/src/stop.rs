@@ -8,6 +8,34 @@
 //! error as it is.
 use openbindings_invocation::InvocationError;
 
+/// A host-side refusal class from OA31-135.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RefusalClass {
+    /// Source or binding data is outside the kind's valid shape.
+    NotValid,
+    /// The source, binding, or a declaration it relies on is unusable.
+    Unusable,
+    /// A rule explicitly excludes this request from the kind's domain.
+    Excluded,
+    /// A condition of this particular invocation prevents sending its request.
+    CannotBeSent,
+    /// The host or implementation declines a request that the kind could send.
+    NotSupported,
+}
+impl RefusalClass {
+    /// The class as named by OA31-135.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotValid => "notValid",
+            Self::Unusable => "unusable",
+            Self::Excluded => "excluded",
+            Self::CannotBeSent => "cannotBeSent",
+            Self::NotSupported => "notSupported",
+        }
+    }
+}
+
 /// Why a call is refused before any request: a static reason code, such as
 /// `parameter-required-absent`, and a message naming what failed.
 ///
@@ -18,12 +46,17 @@ use openbindings_invocation::InvocationError;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {
     code: &'static str,
+    class: Option<RefusalClass>,
     message: Option<String>,
 }
 impl Refusal {
     /// The stable reason code, outside the portable record.
     pub fn code(&self) -> &'static str {
         self.code
+    }
+    /// The OA31-135 class, where the adapter can determine it from the cause.
+    pub fn class(&self) -> Option<RefusalClass> {
+        self.class
     }
     /// The sentence naming what failed, the rule that applies and what to change. Every
     /// refusal carries one; the `Option` keeps the signature hosts already call.
@@ -56,8 +89,76 @@ pub(crate) enum Stop {
 }
 /// A refusal before any request, for `reason`, with a message naming what failed.
 pub(crate) fn refused_because(reason: &'static str, message: String) -> Stop {
+    use RefusalClass::*;
+    let class = match reason {
+        "binding-data-invalid"
+        | "source-data-invalid"
+        | "document-required"
+        | "location-invalid"
+        | "document-admission" => Some(NotValid),
+        "target-absent"
+        | "member-map-unusable"
+        | "media-unmatched"
+        | "security-unusable"
+        | "server-unusable"
+        | crate::pull::BODY_DIALECT => Some(Unusable),
+        "unqualified-description"
+        | "security-scheme-excluded"
+        | "server-scheme-excluded"
+        | crate::pull::MEDIA_EXCLUDED => Some(Excluded),
+        "input-limit"
+        | "target-limit"
+        | "context-limit"
+        | "parameter-limit"
+        | "challenge-limit"
+        | "caller-base-url-refused"
+        | "adaptation-unimplemented"
+        | "request-media-unimplemented"
+        | "server-needs-base-url"
+        | "unsupported-kind"
+        | "document-retrieval-unimplemented"
+        | "yaml-document-unimplemented"
+        | "location-unsupported"
+        | "source-limit"
+        | "document-limit"
+        | "description-limit" => Some(NotSupported),
+        "input-not-native"
+        | "input-duplicate-name"
+        | "parameter-required-absent"
+        | "body-required-absent"
+        | "body-undeclared"
+        | "parameter-undeclared"
+        | "header-parameter-repeated"
+        | "path-segment-empty"
+        | "path-dot-segment"
+        | "path-concrete-collision"
+        | "target-unserialized"
+        | "context-security-invalid"
+        | "context-credentials-invalid"
+        | "credentials-origin-invalid"
+        | "context-server-invalid"
+        | "base-url-invalid"
+        | "server-variables-unadmitted"
+        | "server-url-unsendable"
+        | "credential-collision"
+        | "credential-form-invalid"
+        | "credential-absent"
+        | "credential-unsendable" => Some(CannotBeSent),
+        // These and client diagnoses can summarize several different causes.
+        _ => None,
+    };
     Stop::Refused(Refusal {
         code: reason,
+        class,
+        message: Some(message),
+    })
+}
+
+/// Record a class for a reason shared by refusals with different causes.
+pub(crate) fn classified(reason: &'static str, message: String, class: RefusalClass) -> Stop {
+    Stop::Refused(Refusal {
+        code: reason,
+        class: Some(class),
         message: Some(message),
     })
 }

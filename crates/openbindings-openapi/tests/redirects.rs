@@ -582,9 +582,8 @@ async fn a_followed_redirect_targets_its_location_and_adds_no_query_key() {
     for (kind, version) in KINDS {
         let src = source(kind, version);
         let context = credentials("Query");
-        // The first request carries the key as a query pair. Each next target is the
-        // resolved Location exactly: a key the Location does not carry is not added, one it
-        // carries goes as written, and nothing is removed, on either origin.
+        // The first request carries the key as a query pair. Followed redirects use
+        // Location as given, including unrelated pairs with the same name (OA31-114).
         let (result, log) = run(
             &src,
             "/query",
@@ -611,6 +610,40 @@ async fn a_followed_redirect_targets_its_location_and_adds_no_query_key() {
             ],
             "{version}"
         );
+    }
+}
+
+#[tokio::test]
+async fn a_redirect_that_would_carry_a_query_credential_after_leaving_its_origin_is_final() {
+    for (kind, version) in KINDS {
+        let src = source(kind, version);
+        let context = credentials("Query");
+        for (replies, dispatched) in [
+            // The client's origin grant prevents forwarding the applied credential.
+            (
+                vec![Reply::to(
+                    307,
+                    "https://other.example.test/landing?api_key=fixture-credential",
+                )],
+                1,
+            ),
+            // The adapter still applies OA31-115 when Location goes back to that grant.
+            (
+                vec![
+                    Reply::to(307, "https://other.example.test/landing"),
+                    Reply::to(
+                        307,
+                        "https://api.example.test/back?api_key=fixture-credential",
+                    ),
+                ],
+                2,
+            ),
+        ] {
+            let (result, log) = run(&src, "/query", "get", "{}", Some(&context), replies).await;
+            unmapped(result);
+            assert_eq!(log.executed(), dispatched, "{version}");
+            assert_eq!(log.dispatched().len(), dispatched, "{version}");
+        }
     }
 }
 

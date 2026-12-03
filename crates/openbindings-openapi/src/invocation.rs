@@ -196,6 +196,8 @@ pub struct InvocationFuture<'a, T: Transport> {
     plan: Option<Plan>,
     /// Redirects followed so far.
     hops: usize,
+    /// Whether any followed redirect left the destination origin (OA31-115).
+    left_origin: bool,
     emitting: Option<Emit>,
     control: openbindings_invocation::Cancellation,
     cancellation: Cancellation,
@@ -374,7 +376,7 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         InvocationError::execution_failed()
                     }));
                 }
-                match redirect::step(&sent, &outcome) {
+                match redirect::step(&sent, &outcome, &mut this.left_origin) {
                     Ok(next) => {
                         // Cancellation is checked between hops, before the transport is
                         // entered again.
@@ -450,6 +452,7 @@ impl<T: Transport> BindingInvoker for OpenApi<T> {
             sent: None,
             plan: None,
             hops: 0,
+            left_origin: false,
             emitting: None,
             control: work.cancelled(),
             cancellation: Cancellation::default(),
@@ -988,7 +991,7 @@ fn prepare_request<T>(
         ));
     }
     let reauthentication =
-        security::reauthenticates(profile, &destination).then(|| Reauthentication {
+        security::reauthenticates(profile, &destination, options).then(|| Reauthentication {
             prepared: p.clone(),
             unit: unit_index,
             destination,
@@ -1076,11 +1079,16 @@ fn content<'p>(
         ));
     }
     let unsendable = |why: crate::content::Unsendable| {
-        refused_because("body-unsendable", unsendable_message(sent, at, &why))
+        let message = unsendable_message(sent, at, &why);
+        match why.class {
+            Some(class) => crate::stop::classified("body-unsendable", message, class),
+            None => refused_because("body-unsendable", message),
+        }
     };
     let content = crate::content::content(sent, body.view(), form, limits).map_err(unsendable)?;
-    let sent = match content {
+    let sent = match &content {
         Content::Labelled(_) => Cow::Owned(format!("{sent}; charset=utf-8")),
+        Content::FramedMultipart(_, boundary) => Cow::Owned(format!("{sent}; boundary={boundary}")),
         _ => Cow::Borrowed(sent),
     };
     let mut totals = request::Totals::default();
@@ -1102,7 +1110,9 @@ fn content<'p>(
             totals.value(&value);
             Sent::Json(value)
         }
-        Content::Octets(octets) | Content::Labelled(octets) => Sent::Octets(octets),
+        Content::Octets(octets)
+        | Content::Labelled(octets)
+        | Content::FramedMultipart(octets, _) => Sent::Octets(octets),
         Content::Multipart(fields) => {
             for field in &fields {
                 totals.text(field.name.len());

@@ -1100,7 +1100,11 @@ async fn credentials_are_keyed_by_the_destinations_canonical_origin() {
             let src = source(kind, &document, None);
             // A credential under the canonical origin is the destination's.
             let seen = Seen::default();
-            let provider = OpenApi::default().with_transport(host(seen.clone()));
+            let mut options = openbindings_openapi::Options::default();
+            options.direct_loopback_origins.insert(origin.to_owned());
+            let provider = OpenApi::new(options)
+                .unwrap()
+                .with_transport(host(seen.clone()));
             let context = json!({"credentials": {origin: {"Token": "fixture-token"}}});
             call(&provider, &src, "/ping", "get", &["{}"], Some(&context))
                 .await
@@ -1111,7 +1115,9 @@ async fn credentials_are_keyed_by_the_destinations_canonical_origin() {
                 "{version} {url}"
             );
             // Unanswered, the challenge names that canonical origin.
-            let error = targets(&src, "/ping", "get", None).await.unwrap_err();
+            let error = call(&provider, &src, "/ping", "get", &["{}"], None)
+                .await
+                .unwrap_err();
             assert_eq!(
                 sdk::credential_origin(&challenge(&error)["schema"]).as_deref(),
                 Some(origin),
