@@ -5,8 +5,8 @@ mod sdk;
 use openbindings::JsonValue;
 use openbindings_invocation::CancellationToken;
 use openbindings_kind_description::{
-    CheckFailure, CheckSourceRequest, DescribeKindRequest, KindDescription, KindDescriptorExt,
-    KindError, SourceCheckerExt,
+    CheckResult, CheckSourceRequest, DescribeKindRequest, KindDescription, KindDescriptorExt,
+    SourceCheckerExt,
 };
 use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
 use sdk::satisfies;
@@ -155,7 +155,7 @@ async fn the_source_data_schema_agrees_with_what_the_kinds_admit() {
                     provider
                         .check_source(request, CancellationToken::new())
                         .await
-                        .is_ok(),
+                        .is_ok_and(|answer| answer.into_checked().is_some()),
                     "{kind} {data}"
                 );
             } else {
@@ -182,7 +182,8 @@ async fn the_source_data_schema_agrees_with_what_the_kinds_admit() {
         let checked = provider
             .check_source(request, CancellationToken::new())
             .await
-            .ok()
+            .unwrap()
+            .into_checked()
             .unwrap();
         assert_eq!(checked.data().unwrap().text(), extended);
         // A sample of data the schema refuses, each refused by the check as well. An object
@@ -288,7 +289,8 @@ async fn a_checked_source_is_the_proposed_entry_unchanged() {
         let checked = provider
             .check_source(request, CancellationToken::new())
             .await
-            .ok()
+            .unwrap()
+            .into_checked()
             .unwrap();
         assert_eq!(checked.data().unwrap().text(), data);
         assert!(checked.description().is_none());
@@ -299,7 +301,7 @@ async fn a_checked_source_is_the_proposed_entry_unchanged() {
             .check_source(absent, CancellationToken::new())
             .await
         {
-            Err(KindError::Provider(CheckFailure::Rejected(rejection))) => assert_eq!(
+            Ok(CheckResult::Rejected(rejection)) => assert_eq!(
                 rejection.code().as_str(),
                 Some("openbindings.openapi.missing-source-data")
             ),

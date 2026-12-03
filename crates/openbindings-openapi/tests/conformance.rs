@@ -1363,7 +1363,7 @@ async fn classify(vector: JsonRef<'_>, requests: bool) -> Class {
 /// binding the adapter can act on was refused at call time, which carries no code.
 async fn reason(vector: JsonRef<'_>) -> String {
     use openbindings_kind_description::{
-        CheckFailure, CheckSourceRequest, KindError, SourceCheckerExt,
+        CheckFailure, CheckResult, CheckSourceRequest, KindError, SourceCheckerExt,
     };
     let Ok(obi) = translated(vector) else {
         return "obi".into();
@@ -1394,14 +1394,14 @@ async fn reason(vector: JsonRef<'_>) -> String {
         .map(|d| d.to_owned());
     let check = CheckSourceRequest::new(kind, data, None).unwrap();
     match provider.check_source(check, CancellationToken::new()).await {
-        Err(KindError::Provider(CheckFailure::Rejected(rejection))) => {
+        Ok(CheckResult::Rejected(rejection)) => {
             return short(rejection.code().as_str().unwrap());
         }
         Err(KindError::Provider(CheckFailure::Operational(error))) => {
             return error.code().to_owned();
         }
-        Err(_) => return "source-check".into(),
-        Ok(_) => {}
+        Ok(CheckResult::Checked(_)) => {}
+        _ => return "source-check".into(),
     }
     // The binding's own report entry names what the adapter cannot act on in its data: an
     // expression, data not valid under the kind, or a target the source does not have.

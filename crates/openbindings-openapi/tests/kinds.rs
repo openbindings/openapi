@@ -13,7 +13,7 @@ use openbindings_invocation::{
     BindingInvoker, BindingInvokerExt, CancellationToken, InvocationSupport, OutputEvent,
 };
 use openbindings_kind_description::{
-    CHECK_SOURCE, CheckFailure, CheckSourceRequest, DescribeKindRequest, KindDescriptorExt,
+    CHECK_SOURCE, CheckResult, CheckSourceRequest, DescribeKindRequest, KindDescriptorExt,
     KindError, SourceCheckerExt,
 };
 use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
@@ -207,7 +207,7 @@ async fn retired_labels_are_refused_as_unknown_kinds_before_any_work() {
             for data in &carriers {
                 let check = CheckSourceRequest::new(kind, Some(sdk::value(data)), None).unwrap();
                 match provider.check_source(check, CancellationToken::new()).await {
-                    Err(KindError::Provider(CheckFailure::Rejected(rejection))) => assert_eq!(
+                    Ok(CheckResult::Rejected(rejection)) => assert_eq!(
                         rejection.code().as_str(),
                         Some("openbindings.openapi.unsupported-kind")
                     ),

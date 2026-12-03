@@ -167,6 +167,7 @@ pub async fn pull<P: SourcePuller>(
     provider
         .pull_source(PullRequest::new(document, source), CancellationToken::new())
         .await
+        .map(|answer| answer.into_pulled().expect("the pull needs no context"))
 }
 
 /// A document holding only `source`, of `kind` with `data`, for a pull to add to.
@@ -402,7 +403,7 @@ pub async fn rejected<C: openbindings_kind_description::SourceChecker>(
     kind: &str,
     data: &str,
 ) -> (String, String) {
-    use openbindings_kind_description::{CheckFailure, KindError, SourceCheckerExt};
+    use openbindings_kind_description::{CheckResult, SourceCheckerExt};
     let data = JsonValue::parse(data).unwrap();
     let request =
         openbindings_kind_description::CheckSourceRequest::new(kind, Some(data), None).unwrap();
@@ -410,7 +411,7 @@ pub async fn rejected<C: openbindings_kind_description::SourceChecker>(
         .check_source(request, CancellationToken::new())
         .await
     {
-        Err(KindError::Provider(CheckFailure::Rejected(rejection))) => (
+        Ok(CheckResult::Rejected(rejection)) => (
             rejection.code().as_str().unwrap().to_owned(),
             rejection.message().as_str().unwrap().to_owned(),
         ),

@@ -5,9 +5,8 @@
 //!
 //! [`InvocationSupport`]: openbindings_invocation::InvocationSupport
 use crate::{Error, ErrorKind, Kind, OpenApi, check, sealed::Slot};
-use openbindings::JsonValue;
 use openbindings_kind_description::{
-    CHECK_SOURCE, CancellationToken, CheckDescription, CheckFailure, CheckRejection,
+    CHECK_SOURCE, CancellationToken, CheckDescription, CheckFailure, CheckRejection, CheckResult,
     CheckSourceRequest, CheckedSource, DescribeKindRequest, InvokeDescription, KindDescription,
     KindDescriptor, KindSummary, PullDescription, SourceChecker,
 };
@@ -258,7 +257,7 @@ impl<T: Slot> KindDescriptor for OpenApi<T> {
 impl<T> SourceChecker for OpenApi<T> {
     type Error = Error;
     type Check<'a>
-        = Ready<Result<CheckedSource, CheckFailure<Error>>>
+        = Ready<Result<CheckResult, CheckFailure<Error>>>
     where
         Self: 'a;
     /// Analyze the proposed source as invocation and pull would, and stand behind it
@@ -268,19 +267,15 @@ impl<T> SourceChecker for OpenApi<T> {
         request: CheckSourceRequest,
         control: CancellationToken,
     ) -> Self::Check<'_> {
-        let checked = || {
-            let kind = request.kind();
-            let kind = kind.as_str().unwrap_or_default();
-            let data = request.data();
-            self.prepare(kind, data.as_ref(), &control)
-                .map_err(failure)?;
-            let mut entry = vec![("kind", JsonValue::string(kind).map_err(limit)?)];
-            entry.extend(data.map(|data| ("data", data)));
-            let entry = JsonValue::from_serializable(&std::collections::BTreeMap::from_iter(entry))
-                .map_err(limit)?;
-            CheckedSource::from_json(entry).map_err(limit)
-        };
-        ready(checked())
+        let kind_ref = request.kind();
+        let kind = kind_ref.as_str().unwrap_or_default();
+        let data = request.data();
+        ready(match self.prepare(kind, data.as_ref(), &control) {
+            Ok(_) => CheckedSource::new(kind, data)
+                .map(CheckResult::Checked)
+                .map_err(limit),
+            Err(error) => failure(error),
+        })
     }
 }
 fn limit<E>(_: E) -> CheckFailure<Error> {
@@ -288,17 +283,15 @@ fn limit<E>(_: E) -> CheckFailure<Error> {
 }
 /// A source the kinds or this implementation cannot stand behind is rejected with its
 /// code; an exhausted budget or unreadable resources are operational failures.
-fn failure(error: Error) -> CheckFailure<Error> {
+fn failure(error: Error) -> Result<CheckResult, CheckFailure<Error>> {
     match error.kind() {
-        ErrorKind::Cancelled => CheckFailure::Cancelled,
+        ErrorKind::Cancelled => Err(CheckFailure::Cancelled),
         ErrorKind::InvalidInput | ErrorKind::Unsupported => {
-            let rejection = json!({"code": error.qualified(), "message": source_message(&error)});
-            match crate::json(&rejection).map(CheckRejection::from_json) {
-                Ok(Ok(rejection)) => CheckFailure::Rejected(rejection),
-                _ => CheckFailure::Operational(error),
-            }
+            CheckRejection::new(error.qualified(), source_message(&error), None)
+                .map(CheckResult::Rejected)
+                .map_err(|_| CheckFailure::Operational(error))
         }
-        ErrorKind::Unreadable | ErrorKind::Limit => CheckFailure::Operational(error),
+        ErrorKind::Unreadable | ErrorKind::Limit => Err(CheckFailure::Operational(error)),
     }
 }
 /// What a rejection of a source, and a call's refusal of a binding whose source cannot be

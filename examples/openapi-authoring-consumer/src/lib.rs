@@ -20,7 +20,9 @@ pub async fn checked(provider: &OpenApi, data: &str) -> Result<JsonValue, Box<dy
     let entry = provider
         .check_source(request, CancellationToken::new())
         .await
-        .map_err(|_| "the source is not one the kind stands behind")?;
+        .map_err(|_| "the source check did not complete")?
+        .into_checked()
+        .ok_or("the source is not one the kind stands behind")?;
     Ok(entry.value().value().clone())
 }
 
@@ -39,7 +41,9 @@ pub async fn offered(
     let (result, _) = provider
         .pull_source(PullRequest::new(document, SOURCE), control)
         .await
-        .map_err(|_| "the pull did not complete")?;
+        .map_err(|_| "the pull did not complete")?
+        .into_pulled()
+        .ok_or("the pull needs context")?;
     Ok(result)
 }
 

@@ -191,8 +191,10 @@ pub async fn cs_analyze() -> Result<(), JsValue> {
     provider
         .handle_check_source(check, CancellationToken::new())
         .await
+        .map_err(|_| harness("source check"))?
+        .into_checked()
         .map(|_| ())
-        .map_err(|_| harness("source check"))
+        .ok_or_else(|| harness("source check did not accept the entry"))
 }
 
 /// The SDK's operation invoker prepares the operation's input and output schemas with

@@ -23,7 +23,7 @@ use openbindings_schema_comparison::{
     identical_with_references_and_control,
 };
 use openbindings_source_pull::{
-    CancellationToken, PullFailure, PullRequest, PullResult, SourcePuller,
+    CancellationToken, PullFailure, PullOutcome, PullRequest, PullResult, SourcePuller,
 };
 use std::{
     cell::RefCell,
@@ -222,7 +222,7 @@ const WEBHOOK: &str =
 impl<T> SourcePuller for OpenApi<T> {
     type Error = Error;
     type Pull<'a>
-        = Ready<Result<PullResult, PullFailure<Error>>>
+        = Ready<Result<PullOutcome, PullFailure<Error>>>
     where
         Self: 'a;
     fn handle_pull_source(
@@ -230,13 +230,17 @@ impl<T> SourcePuller for OpenApi<T> {
         request: PullRequest,
         control: CancellationToken,
     ) -> Self::Pull<'_> {
-        ready(self.pull(&request, &control).map_err(|error| {
-            if error.kind() == ErrorKind::Cancelled {
-                PullFailure::Cancelled
-            } else {
-                PullFailure::Operational(error)
-            }
-        }))
+        ready(
+            self.pull(&request, &control)
+                .map(PullOutcome::Pulled)
+                .map_err(|error| {
+                    if error.kind() == ErrorKind::Cancelled {
+                        PullFailure::Cancelled
+                    } else {
+                        PullFailure::Operational(error)
+                    }
+                }),
+        )
     }
 }
 
