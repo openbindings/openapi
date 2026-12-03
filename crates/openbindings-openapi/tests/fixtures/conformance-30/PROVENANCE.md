@@ -1,6 +1,6 @@
 # Conformance corpus provenance
 
-`README.md`, `format.json`, `requests.json` and `responses.json` are unchanged copies of
+`README.md`, `format.json`, `requests.json` and `responses.json` were initially copied from
 the delta conformance corpus beside the OpenAPI 3.0 kind candidate,
 `binding-specs/openapi-3.0/conformance/` in the OpenBindings specification repository, at
 commit `737dc334277365cc887d92769c6f59fea3e70d2f` (branch `feat/openapi-kind`, 2026-11-23:
@@ -12,6 +12,8 @@ where it and the defining document differ, the document governs. It is a delta: 
 the differences the 3.0 kind states and a few ordinary calls, and the 3.1 corpus exercises
 the incorporated rules. Its README's links are relative to its own folder in the
 specification repository.
+
+The first adapter follow-up also takes Q30-047, Q30-048 in requests.json verbatim from spec commit e045514233b6c7ae33ef48f4fa8203b583168f23.
 
 | File | SHA-256 |
 | --- | --- |

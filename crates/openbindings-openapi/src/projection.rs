@@ -287,6 +287,7 @@ pub(crate) struct Projection {
     /// The body's form members sent as the octets of a Base64 string because their
     /// property schema has no `type`.
     pub octets: Vec<String>,
+    pub legacy_binary: Vec<String>,
     /// Whether every documented success response the output is read from declares content,
     /// so that an output member map's body member is always present.
     pub content: bool,
@@ -1259,6 +1260,7 @@ impl<'a> Projector<'a> {
         let mut body = None;
         let mut media = None;
         let mut body_octets = Vec::new();
+        let mut legacy_binary = Vec::new();
         if let (Some(declared), Some(requested)) = (&d.request_body, &profile.body) {
             // No media can be chosen for a body: a required one leaves the target nothing
             // this implementation can call, and an optional one is left out of the input and
@@ -1319,6 +1321,9 @@ impl<'a> Projector<'a> {
                 losses.insert(OCTETS_LOSS);
             }
             body_octets = octets;
+            if matches!(row, Row::Form | Row::Multipart) {
+                legacy_binary = requested.legacy_binary_members(index);
+            }
             // The chosen key's schema, from the client's description of the keys it reads.
             let schema = requested
                 .described(index)
@@ -1482,6 +1487,7 @@ impl<'a> Projector<'a> {
             dropped,
             unsent_constants,
             octets: body_octets,
+            legacy_binary,
             needs,
             content,
             headers,

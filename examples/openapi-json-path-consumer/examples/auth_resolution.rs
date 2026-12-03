@@ -96,7 +96,8 @@ fn factory(
     } else {
         openbindings_openapi::KIND_31
     };
-    let mut functions: Vec<(&str, Box<dyn FnMut()>)> = vec![];
+    type TimedStep = (&'static str, Box<dyn FnMut()>);
+    let mut functions: Vec<TimedStep> = vec![];
     let mut context_bytes = 0;
     let text = description(
         version,
@@ -484,6 +485,10 @@ fn construct(row: &Row, phase: &str, cohort: usize, anon: bool) -> Cohort {
         .collect();
     Cohort { objects, configs }
 }
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The measurement records each sample coordinate."
+)]
 fn sample(
     cohort: &mut Cohort,
     ci: usize,

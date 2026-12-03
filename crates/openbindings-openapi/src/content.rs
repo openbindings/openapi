@@ -27,13 +27,12 @@ pub(crate) enum Content {
     Json,
     /// The octets sent, a `text/json` body's JSON text among them.
     Octets(Vec<u8>),
-    /// UTF-8 text under `text/plain` with no `charset` that holds a non-ASCII character,
-    /// sent with `; charset=utf-8` after the media type chosen (OA31-036, OA31-074), since
-    /// RFC 2046 makes US-ASCII that type's default. All-ASCII text, the same octets under
-    /// either reading, is [`Self::Octets`] and keeps the type as written.
+    /// Non-ASCII text sent with a UTF-8 label after the chosen media type (OA31-036, OA31-074).
     Labelled(Vec<u8>),
     /// `multipart/form-data` fields, which the client frames.
     Multipart(Vec<crate::form::Field>),
+    /// A checked OA30-017 multipart body framed from composed schema facts.
+    FramedMultipart(Vec<u8>, String),
 }
 
 /// Why a body cannot be sent under the media type chosen, as a refusal says it: the name of
@@ -43,6 +42,7 @@ pub(crate) enum Content {
 pub(crate) struct Unsendable {
     pub member: Option<String>,
     pub reason: String,
+    pub class: Option<crate::RefusalClass>,
 }
 impl Unsendable {
     /// The body as a whole cannot be sent.
@@ -50,13 +50,19 @@ impl Unsendable {
         Self {
             member: None,
             reason: reason.into(),
+            class: None,
         }
+    }
+    pub fn classified(mut self, class: crate::RefusalClass) -> Self {
+        self.class = Some(class);
+        self
     }
     /// The body member `name` cannot be sent.
     pub fn member(name: &str, reason: impl Into<String>) -> Self {
         Self {
             member: Some(name.to_owned()),
             reason: reason.into(),
+            class: None,
         }
     }
 }
@@ -134,13 +140,19 @@ pub(crate) fn content(
         Row::Json => Ok(Content::Octets(body.text().as_bytes().to_vec())),
         Row::Text => text(&media, body, limit)
             .map(|octets| {
-                if unlabelled_plain(&media) && !octets.is_ascii() {
+                if unlabelled_utf8(&media) && !octets.is_ascii() {
                     Content::Labelled(octets)
                 } else {
                     Content::Octets(octets)
                 }
             })
-            .map_err(whole),
+            .map_err(|reason| whole(reason).classified(if body.as_str().is_some_and(|text| text.len() > limit) {
+                crate::RefusalClass::NotSupported
+            } else if media.parameter("charset").is_some_and(|name| !matches!(name, "utf-8" | "us-ascii")) {
+                crate::RefusalClass::Excluded
+            } else {
+                crate::RefusalClass::CannotBeSent
+            })),
         Row::Binary => decoded(body, limit, limit)
             .map(Content::Octets)
             .map_err(whole),
@@ -151,33 +163,71 @@ pub(crate) fn content(
             "the client writes multipart content only in UTF-8, and the media type names another charset"
                 .into(),
         )),
-        Row::Multipart => crate::form::multipart(body, form, limits).map(Content::Multipart),
+        Row::Multipart => crate::form::multipart(body, form, limits).map(|(fields, attempt)| {
+            if form.composed_30 {
+                let (bytes, boundary) = crate::form::frame_composed_30(fields, attempt);
+                Content::FramedMultipart(bytes, boundary)
+            } else {
+                Content::Multipart(fields)
+            }
+        }),
         Row::Excluded => Err(whole(
             "the kind excludes multipart media other than multipart/form-data (OA31-073)".into(),
-        )),
+        ).classified(crate::RefusalClass::Excluded)),
     }
 }
 
-/// Whether `media` is `text/plain` with no `charset`, whose text is sent as UTF-8 and
-/// labelled when it is not ASCII (OA31-074). Other `text` subtypes keep US-ASCII's default.
-fn unlabelled_plain(media: &Media) -> bool {
-    media.is("text", "plain") && media.parameter("charset").is_none()
+/// Types whose non-ASCII text the kind sends with a UTF-8 label (OA31-074).
+fn unlabelled_utf8(media: &Media) -> bool {
+    media.parameter("charset").is_none() && (media.is("text", "plain") || xml_text(media))
 }
 
 /// A string's UTF-8 octets under a text media type, at most `limit` of them, or why they
 /// cannot be sent.
-pub(crate) fn text(media: &Media, body: JsonRef<'_>, limit: usize) -> Result<Vec<u8>, String> {
+fn text(media: &Media, body: JsonRef<'_>, limit: usize) -> Result<Vec<u8>, String> {
     let text = body.as_str().ok_or_else(|| {
         "a text media type sends a string, and the body is not one (OA31-073)".to_owned()
     })?;
     if text.len() > limit {
         return Err(past("limits.body_bytes", limit));
     }
-    let utf8_by_default = unlabelled_plain(media);
+    let utf8_by_default = unlabelled_utf8(media);
     if let Some(reason) = charset(media.parameter("charset"), text.is_ascii(), utf8_by_default) {
         return Err(reason);
     }
+    if utf8_by_default
+        && !text.is_ascii()
+        && xml_text(media)
+        && xml_encoding(text).is_some_and(|encoding| !encoding.eq_ignore_ascii_case("utf-8"))
+    {
+        return Err("the XML declaration names an encoding other than UTF-8, which would disagree with charset=utf-8 (OA31-074)".into());
+    }
     Ok(text.as_bytes().to_vec())
+}
+
+fn xml_text(media: &Media) -> bool {
+    media.is("text", "xml") || media.is("text", "xml-external-parsed-entity")
+}
+
+/// Read the declaration's encoding, if present. The rest of the document is opaque.
+fn xml_encoding(text: &str) -> Option<&str> {
+    let start = text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(text)
+        .strip_prefix("<?xml")?;
+    let mut declaration = start.split_once("?>")?.0;
+    let xml_space = |c| matches!(c, ' ' | '\t' | '\r' | '\n');
+    while declaration.starts_with(xml_space) {
+        let (name, value) = declaration.trim_start_matches(xml_space).split_once('=')?;
+        let value = value.trim_start_matches(xml_space);
+        let quote = value.chars().next().filter(|&c| c == '\'' || c == '"')?;
+        let (value, rest) = value[1..].split_once(quote)?;
+        if name.trim_end_matches(xml_space) == "encoding" {
+            return Some(value);
+        }
+        declaration = rest;
+    }
+    None
 }
 
 /// The octets a canonical Base64 string encodes, at most `limit` of them: RFC 4648 section

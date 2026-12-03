@@ -127,7 +127,7 @@ this implementation has no profile for refuses with the reason a pull gives for 
 out, and says what the pull's report says ([reports](#reports)); a source the adapter cannot
 prepare refuses with its source check code, such as `source-limit`, and the check's message.
 The test `tests/readme_codes.rs` keeps this table listing every code the source refuses
-with:
+with: A refusal can also provide its OA31-135 class through `class()`.
 
 | Code | What the message names |
 | --- | --- |
@@ -283,8 +283,8 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus runs beside
 it. A refusal is one before any request where the kinds send one or reach another outcome,
 and none fails; the test keeps these totals current:
-the 3.1 corpus's 405 vectors give 342 passes and 63 refusals,
-and the 3.0 delta corpus's 50 vectors give 46 passes and 4 refusals. Every vector that does not pass is listed with its reason in
+the 3.1 corpus's 414 vectors give 351 passes and 63 refusals,
+and the 3.0 delta corpus's 52 vectors give 48 passes and 4 refusals. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` or `tests/fixtures/conformance-30/COVERAGE.txt`.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
 the challenge's schema requires, proceeds: it is not refused, and its request goes to the
@@ -494,12 +494,13 @@ What the request carries:
   name is not a token makes the target unusable (`cookie-parameter-unusable`).
 - An absent `body` sends no content; `"body": null` sends JSON null. A `body` on an
   operation that declares no request body refuses.
-- `null`, `[]` and `{}` are undefined values (RFC 6570 section 2.3) and contribute
+- In the style branch, `null`, `[]` and `{}` are undefined values (RFC 6570 section 2.3) and contribute
   nothing: an optional query parameter so supplied sends no pair, and a required one,
   every path parameter included, refuses. The empty string is not undefined: it sends
   `name=` in the query.
 - A parameter with `content` is its value represented under its one media type: JSON as
-  compact JSON text, its members sorted and its numbers canonical; `text/plain` as a
+  compact JSON text, including `null`, `[]` and `{}`, with sorted members and canonical
+  numbers (OA31-063). `text/plain` represents a value as a
   string's characters or a number's or boolean's text. Text with no `charset` is sent as
   UTF-8 in a path or query, which carries its octets percent-encoded, and a non-ASCII
   string needs `charset=utf-8` in a header or cookie (ruling R3-7). The representation is
@@ -656,9 +657,9 @@ expanded with its defaults beyond it, the source's analysis stops as an exhauste
 
 ### Security selection
 
-An alternative that needs a bearer token is usable only when the destination is an
-`https` origin or a loopback host (`localhost`, `127.0.0.0/8` or `::1`), where TLS or
-equivalent transport security carries it. The alternative used is:
+An alternative that needs a bearer token is usable over HTTPS. Over HTTP, the host must
+guarantee a direct connection to a loopback address with no proxy and list the canonical
+origin in `Options.direct_loopback_origins` (OA31-102). The alternative used is:
 
 1. the usable alternative whose exact scheme set context `security` names, `[]` naming
    the anonymous one. A set naming no usable alternative is asked for again, offering
@@ -695,7 +696,8 @@ server or credential is asked for.
 When a body is supplied without `media`, its media is the operation's one declared key:
 a concrete key is sent as written, and a single `*/*` or `application/*` resolves to
 `application/json`. With several keys, it is the one concrete JSON type when there is
-exactly one: `application/json`, `text/json`, or any `+json` subtype, whatever its
+exactly one. A concrete key contains no `*`. The JSON types are
+`application/json`, `text/json`, or a `+json` subtype, whatever its
 top-level type, so `model/gltf+json` counts. A `text/json` key does not count beside an
 `application/json` key, parameters aside, since ASP.NET Core declares the two for one
 representation (OA31-033). Otherwise no body is sent without `media`: the call refuses
@@ -706,7 +708,7 @@ text/json]` sends `application/json`, `[text/json, text/plain]` sends `text/json
 
 With `media`, a concrete media type, the applicable declared key is the most specific one
 matching it (RFC 9110 section 12.5.1), and `Content-Type` is `media` as written, but for
-the `charset` label bare `text/plain` takes (below). A key
+the UTF-8 label some text types take (below). A key
 matches when its type and subtype equal `media`'s or are wildcards, and `media` carries
 each of the key's parameters with an equal value. `type/subtype` ranks before `type/*`,
 which ranks before `*/*`; within a rank, a key with more parameters is more specific, and
@@ -737,7 +739,7 @@ media type chosen:
 | JSON: `application/json`, `text/json`, or a `+json` subtype under any type | Any JSON value | Its JSON text, numbers exact |
 | `application/x-www-form-urlencoded` | An object | Form fields, below |
 | `multipart/form-data` | An object | Form parts, below |
-| Text: `text/*`, or any type with a `charset` | A string | Its UTF-8 octets; a charset other than UTF-8 or US-ASCII, or a non-ASCII string without `charset=utf-8` but under bare `text/plain`, refuses |
+| Text: `text/*`, or any type with a `charset` | A string | Its UTF-8 octets. The rules below determine the accepted charsets. |
 | Any other but `multipart/*` | A canonical Base64 string | The octets it encodes |
 
 Under `text/plain` with no `charset`, text is sent as UTF-8, and a string holding a
@@ -745,8 +747,9 @@ non-ASCII character is labelled: `Content-Type` is the media type chosen followe
 `; charset=utf-8`, so `"media": "text/plain; format=flowed"` sends
 `text/plain; format=flowed; charset=utf-8` (OA31-036, OA31-074). RFC 2046 makes US-ASCII
 that type's default, and the label states what a reader honouring it would misread. An
-all-ASCII string, the same octets under either reading, keeps the type as written. Other
-`text` subtypes with no `charset`, such as `text/csv`, still refuse a non-ASCII string.
+all-ASCII string keeps the type as written. The same UTF-8 label applies to
+`text/xml` and `text/xml-external-parsed-entity`. A non-ASCII body under either type
+with no charset is refused if its XML declaration names an encoding other than UTF-8.
 
 A body of another JSON type refuses before any request. JSON Patch and Merge Patch are
 `+json` media types, so a PATCH body in either is sent as its JSON text. The client sends
@@ -850,6 +853,10 @@ for every media-branch member, and of the part, and reads no fact of one holding
 `anyOf`, `oneOf`, `not`, `if`, `then` or `else`, or of a `false` schema; such a member is
 refused before any challenge (see [what waits on the client](#what-waits-on-the-client)).
 
+For 3.0, OA30-017 reads a form property or item’s type and format through `allOf` and
+Reference Objects. Conflicts that give no default refuse a supplied member without an
+explicit `contentType`. The adapter frames composed 3.0 multipart bodies from the checked parts.
+
 In the 3.0 kind a request body on GET, HEAD, DELETE, OPTIONS or TRACE has no meaning
 (OA30-013): it is never sent, a supplied `body` refuses, and the proposed input schema has
 no `body`. In the 3.1 kind these methods can send a declared body except on TRACE (OA31-109). A 3.0 operation without
@@ -913,6 +920,7 @@ most one value.
 
 | Final response | Outcome |
 | --- | --- |
+| An unsolicited 101 (OA31-117) | `ERR_EXECUTION_FAILED` |
 | Any 2xx | Success with the value its content becomes, none without content, or the object an `output` member map makes of it |
 | A 401 answering the invocation's only transmission, with no redirect followed and either a safe method or a host that resends nothing, on a target with a usable alternative that needs credentials at the destination | `CONTEXT_REQUIRED`, asking for that origin's credentials |
 | A 407 | `openbindings.openapi.status` |
@@ -1027,8 +1035,9 @@ the adapter does not repeat:
   same origin (scheme, host and effective port, compared lowercase) the request keeps its
   header and cookie credentials. On another origin every credential the request carries is removed,
   wherever it was applied, together with every `Authorization` and `Cookie` field, and it
-  does not return on a later hop back to the original origin. Other header fields,
-  `Accept` included, and the content of a followed 307 or 308 are repeated.
+  does not return on a later hop back to the original origin. The same rule applies
+  to every declared header parameter (OA31-115). `Accept` and the content of a
+  followed 307 or 308 are repeated.
 - **Limit.** At most `Limits::redirects` redirects are followed, taken from
   `Options.limits`: 20 by default, the Fetch standard's limit. A lower setting applies; a
   higher one is held at 20.
@@ -1252,9 +1261,9 @@ nor a pull needs or stores secrets.
   (RFC 7617 section 2); a user name holding `:`, or either string holding a control
   character, refuses. The adapter does not judge whether a server will accept a
   credential, and acquires no token.
-- **Bearer tokens and transport.** A bearer or access token goes only to an `https`
-  origin or a loopback host; at a plain `http` origin its alternative is unusable. API
-  keys and Basic have no such rule and travel in clear over `http`.
+- **Bearer tokens and transport.** An HTTP destination must be a loopback origin with the
+  direct-route guarantee in `Options.direct_loopback_origins`. API keys and Basic can
+  travel in clear over HTTP.
 - **Challenges.** A challenge asks for each credential under the destination origin, as
   a `writeOnly` string, or for Basic as an object of two `writeOnly` strings. For an
   `oauth2` or `openIdConnect` scheme the property carries the context interface's
@@ -1335,7 +1344,8 @@ serialization, without the fragment, as the kinds do (OA31-114).
   whenever no `contentType` is declared. It also reads a fact of the body schema for
   every media-branch member, and of each part's schema whatever its media type, and
   reads none of a schema holding `allOf`, `anyOf`, `oneOf`, `not`, `if`, `then` or `else`
-  or of a `false` schema, so it refuses such a member, which the kinds send; and it
+  or of a `false` schema. The adapter frames composed 3.0 property and item schemas
+  under OA30-017. The client
   follows a 3.1 `$dynamicRef`, which the adapter does not read. Its schema index refuses
   each such schema, the body schema included, that is not a schema node (an object, or in
   3.1 a boolean) and, in 3.1, one holding `$schema` where no resource begins, or where one
@@ -1363,8 +1373,8 @@ serialization, without the fragment, as the kinds do (OA31-114).
   3.0 part schema with a `nullable` that is not a boolean and no `type`.
 - **A `*` inside a media type token.** The client's media parser refuses a type or subtype
   holding `*` other than a range's own, which RFC 9110 admits. A declared request key or a
-  part `contentType` such as `application/x*y` is refused here before any challenge, and a
-  pull does not write one. A binding's `media` holds no `*` at all (OA31-024), so one that
+  part `contentType` such as `application/x*y` is ineligible as a concrete type (OA31-033),
+  and a pull does not write it. A binding's `media` holds no `*` at all (OA31-024), so one that
   does is binding data the kind does not admit (`binding-data-invalid`).
 - **Schema fact work in a 3.0 multipart body.** The client plans a multipart body's parts
   within one `limits.schema_fact_work` budget, and under the 3.0 kind each fact it reads of

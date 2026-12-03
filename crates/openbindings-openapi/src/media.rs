@@ -329,6 +329,8 @@ pub(crate) struct Form<'a> {
     /// OA30-020): multipart has no style branch, and a member's default media type is keyed
     /// on `format` and its Schema Object's one `type` name.
     pub openapi30: bool,
+    pub conflicts: Option<&'a std::collections::BTreeMap<String, crate::form_schema::Conflict>>,
+    pub composed_30: bool,
 }
 
 /// A declared request body's media keys.
@@ -474,6 +476,28 @@ impl RequestMedia {
             .get(index)
             .is_some_and(|key| matches!(key.schema, Schema::Dialect))
     }
+    /// Form members carrying the OpenAPI 3.0 binary spelling in a 3.1 description.
+    pub fn legacy_binary_members(&self, index: usize) -> Vec<String> {
+        let form = self.form(index);
+        if form.openapi30 {
+            return Vec::new();
+        }
+        let properties = form.schema.and_then(|schema| schema.get("properties"));
+        properties
+            .as_ref()
+            .and_then(Value::members)
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, schema)| {
+                let binary = |schema: &Value| {
+                    schema.get("format").as_ref().and_then(Value::as_str) == Some("binary")
+                };
+                (binary(&schema) || schema.get("items").as_ref().is_some_and(binary))
+                    .then(|| name.to_owned())
+            })
+            .collect()
+    }
+
     /// Whether every declared key that could carry the body is one a property schema of
     /// another dialect makes unusable (OA31-079), and there is one: every key the client
     /// reads, a range a binding's `media` may apply included, but a `multipart` type other
@@ -590,7 +614,7 @@ impl RequestMedia {
                 crate::stop::quoted(media)
             ),
             None => format!(
-                "The request body's media keys do not decide the media type: none is a sole concrete key, and no one of them is a concrete JSON type (OA31-033); name one in the binding's media. The keys are {keys}."
+                "The request body's media keys do not decide the media type: there is neither a sole concrete key nor exactly one concrete JSON type (OA31-033); name one in the binding's media. The keys are {keys}."
             ),
         }
     }
@@ -689,11 +713,16 @@ impl RequestMedia {
     /// The key at `index` as a form body reads it.
     fn form(&self, index: usize) -> Form<'_> {
         let key = &self.keys[index];
-        let (schema, unreadable, dialect) = match &key.schema {
-            Schema::Absent => (None, false, false),
-            Schema::Readable { wire, .. } => (Some(wire), false, false),
-            Schema::Unreadable => (None, true, false),
-            Schema::Dialect => (None, true, true),
+        let (schema, unreadable, dialect, conflicts, composed_30) = match &key.schema {
+            Schema::Absent => (None, false, false, None, false),
+            Schema::Readable {
+                wire,
+                conflicts,
+                composed_30,
+                ..
+            } => (Some(wire), false, false, Some(conflicts), *composed_30),
+            Schema::Unreadable => (None, true, false, None, false),
+            Schema::Dialect => (None, true, true, None, false),
         };
         Form {
             schema,
@@ -701,6 +730,8 @@ impl RequestMedia {
             dialect,
             encoding: key.encoding.as_ref(),
             openapi30: self.openapi30,
+            conflicts,
+            composed_30,
         }
     }
     /// How a pull projects each member a form body's schema declares, under the media

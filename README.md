@@ -40,8 +40,8 @@ implements no published OpenAPI binding standard. The kinds follow the third rev
 the project's candidate `openbindings.openapi-3.1@1` text, and its conformance corpora run
 as tests, which keep these totals current; a refusal is one before any request, which the
 candidate allows, and none fails:
-the 3.1 corpus's 405 vectors give 342 passes and 63 refusals,
-and the 3.0 delta corpus's 50 vectors give 46 passes and 4 refusals.
+the 3.1 corpus's 414 vectors give 351 passes and 63 refusals,
+and the 3.0 delta corpus's 52 vectors give 48 passes and 4 refusals.
 
 The finite profile admits GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS and anonymous bodyless TRACE for OpenAPI 3.0
 and 3.1, supplied references, declared servers with variables or a caller's base URL,

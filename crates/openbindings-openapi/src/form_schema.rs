@@ -49,10 +49,18 @@ pub(crate) enum Schema {
         /// Authored contributors when the root was resolved. Pull uses their full
         /// assertions when it projects Base64 fields specific to this media type.
         roots: Vec<Value>,
+        conflicts: BTreeMap<String, Conflict>,
+        composed_30: bool,
     },
     Unreadable,
     /// A 3.1 property belongs to a dialect outside OA31-079.
     Dialect,
+}
+
+#[derive(Default)]
+pub(crate) struct Conflict {
+    pub property: bool,
+    pub items: bool,
 }
 
 const DIALECTS: [&str; 3] = [
@@ -90,6 +98,8 @@ impl Reader<'_> {
                 return Ok(Schema::Readable {
                     wire: schema.value.clone(),
                     roots: Vec::new(),
+                    conflicts: BTreeMap::new(),
+                    composed_30: false,
                 });
             }
             self.resolve(&schema.value, budget)
@@ -144,10 +154,11 @@ impl Reader<'_> {
             {
                 return Err(Issue::Dialect);
             }
-            resolve |= referenced(&property, self.openapi30)
-                || items
-                    .as_ref()
-                    .is_some_and(|v| referenced(v, self.openapi30));
+            let resolve_facts = |schema: &Value| {
+                referenced(schema, self.openapi30)
+                    || (self.openapi30 && schema.get("allOf").is_some())
+            };
+            resolve |= resolve_facts(&property) || items.as_ref().is_some_and(resolve_facts);
         }
         Ok(resolve)
     }
@@ -231,6 +242,8 @@ impl Reader<'_> {
             return Ok(Schema::Readable {
                 wire: only.clone(),
                 roots,
+                conflicts: BTreeMap::new(),
+                composed_30: false,
             });
         }
         let mut remaining = *budget;
@@ -238,11 +251,25 @@ impl Reader<'_> {
             reader: self,
             budget: &mut remaining,
             work,
+            conflicts: BTreeMap::new(),
+            composed_30: false,
         };
-        let text = view.object(&roots, Position::Body)?.text();
+        let text = view
+            .object(&roots, Position::Body, &mut Conflict::default())?
+            .text();
         let wire = Value::parse_with_cancellation(text, self.limits.clone(), self.cancellation)?;
+        let View {
+            conflicts,
+            composed_30,
+            ..
+        } = view;
         *budget = remaining;
-        Ok(Schema::Readable { wire, roots })
+        Ok(Schema::Readable {
+            wire,
+            roots,
+            conflicts,
+            composed_30,
+        })
     }
 }
 
@@ -272,6 +299,8 @@ struct View<'a, 'd> {
     reader: &'a Reader<'d>,
     budget: &'a mut usize,
     work: usize,
+    conflicts: BTreeMap<String, Conflict>,
+    composed_30: bool,
 }
 impl View<'_, '_> {
     fn charge(&mut self, bytes: usize) -> Result<(), Issue> {
@@ -284,7 +313,15 @@ impl View<'_, '_> {
 
     /// Write a bounded view for a schema intersection. Values and property names retain
     /// their original spelling/identity until each child reference has been resolved.
-    fn object(&mut self, parts: &[Value], position: Position) -> Result<J, Issue> {
+    fn object(
+        &mut self,
+        parts: &[Value],
+        position: Position,
+        conflict: &mut Conflict,
+    ) -> Result<J, Issue> {
+        let compose = self.reader.openapi30 && position != Position::Body;
+        let mut disagree_on_type = false;
+        let mut format_rows = [false; 2];
         let mut facts = BTreeMap::<&str, Value>::new();
         let mut properties = BTreeMap::<String, Vec<Value>>::new();
         let mut items = Vec::new();
@@ -307,6 +344,30 @@ impl View<'_, '_> {
             for &key in KEYWORDS {
                 let Some(v) = part.get(key) else { continue };
                 match key {
+                    "allOf" if compose => {}
+                    "type" if compose && v.as_str().is_some() => {
+                        let previous = facts.get(key).and_then(Value::as_str);
+                        match (previous, v.as_str()) {
+                            (None, _) | (Some("number"), Some("integer")) => {
+                                facts.insert(key, v);
+                            }
+                            (Some("integer"), Some("number")) => {}
+                            (left, right) => disagree_on_type |= left != right,
+                        }
+                    }
+                    "format" if compose && v.as_str().is_some() => {
+                        let format = v.as_str().unwrap_or_default();
+                        let binary = matches!(format, "binary" | "byte");
+                        format_rows[usize::from(binary)] = true;
+                        let previous = facts.get(key).and_then(Value::as_str);
+                        // OA30-019 and OA30-020 read byte even if another format is present.
+                        if previous.is_none()
+                            || format == "byte"
+                            || (binary && !matches!(previous, Some("byte" | "binary")))
+                        {
+                            facts.insert(key, v);
+                        }
+                    }
                     "properties" if position == Position::Body => {
                         for (name, property) in v.members().ok_or(Issue::Unreadable)? {
                             check(self.reader.control)?;
@@ -320,7 +381,12 @@ impl View<'_, '_> {
                     }
                     "items" if position == Position::Property => items.push(v),
                     "properties" | "items" => {}
-                    "format" | "nullable" if !self.reader.openapi30 => {}
+                    "format" if !self.reader.openapi30 => {
+                        if v.as_str() == Some("binary") {
+                            facts.insert(key, v);
+                        }
+                    }
+                    "nullable" if !self.reader.openapi30 => {}
                     "contentEncoding" if self.reader.openapi30 => {}
                     "additionalProperties" | "patternProperties" | "unevaluatedProperties"
                         if position != Position::Body => {}
@@ -338,6 +404,14 @@ impl View<'_, '_> {
                 }
             }
         }
+        let no_default = disagree_on_type
+            || (format_rows == [true, true]
+                && facts.get("type").and_then(Value::as_str) == Some("string"));
+        match position {
+            Position::Body => {}
+            Position::Property => conflict.property = no_default,
+            Position::Items => conflict.items = no_default,
+        }
         let mut members = Vec::new();
         for (key, value) in facts {
             self.charge(
@@ -350,22 +424,65 @@ impl View<'_, '_> {
         if !properties.is_empty() {
             let mut fields = Vec::with_capacity(properties.len());
             for (name, roots) in properties {
-                fields.push((name, self.child(&roots, Position::Property)?));
+                let mut conflict = Conflict::default();
+                let property = self.child(&roots, Position::Property, &mut conflict)?;
+                if conflict.property || conflict.items {
+                    self.conflicts.insert(name.clone(), conflict);
+                }
+                fields.push((name, property));
             }
             members.push(("properties".into(), J::Obj(fields)));
         }
         if !items.is_empty() {
-            members.push(("items".into(), self.child(&items, Position::Items)?));
+            members.push((
+                "items".into(),
+                self.child(&items, Position::Items, conflict)?,
+            ));
         }
         self.charge(64)?;
         Ok(J::Obj(members))
     }
 
-    fn child(&mut self, roots: &[Value], position: Position) -> Result<J, Issue> {
+    fn child(
+        &mut self,
+        roots: &[Value],
+        position: Position,
+        conflict: &mut Conflict,
+    ) -> Result<J, Issue> {
         let mut parts = Vec::new();
-        for root in roots {
-            match self.reader.chain(root, position, &mut self.work) {
-                Ok(chain) => parts.extend(chain),
+        let mut seen = BTreeSet::new();
+        let mut pending: Vec<_> = roots
+            .iter()
+            .cloned()
+            .rev()
+            .map(|value| (value, 0))
+            .collect();
+        while let Some((root, depth)) = pending.pop() {
+            match self.reader.chain(&root, position, &mut self.work) {
+                Ok(chain) => {
+                    for part in chain {
+                        if self.reader.openapi30 {
+                            if !seen.insert((part.source_context().id, part.location().start)) {
+                                continue;
+                            }
+                            if let Some(all_of) = part.get("allOf") {
+                                self.composed_30 = true;
+                                let children = all_of.elements().ok_or(Issue::Unreadable)?;
+                                if depth >= self.reader.limits.schema_fact_depth
+                                    || children.len() > self.work.saturating_sub(pending.len())
+                                {
+                                    return Err(
+                                        Error::new(ErrorKind::Limit, "description-limit").into()
+                                    );
+                                }
+                                let start = pending.len();
+                                pending.extend(children.map(|child| (child, depth + 1)));
+                                pending[start..].reverse();
+                            }
+                        }
+                        parts.push(part);
+                    }
+                }
                 // In 3.0 an unresolved member affects that member alone. Keep its
                 // reference so the writer can refuse it if a value actually uses it.
                 Err(Issue::Unreadable) if self.reader.openapi30 && root.get("$ref").is_some() => {
@@ -375,7 +492,7 @@ impl View<'_, '_> {
                 Err(issue) => return Err(issue),
             }
         }
-        self.object(&parts, position)
+        self.object(&parts, position, conflict)
     }
 }
 

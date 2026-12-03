@@ -1409,6 +1409,7 @@ impl<'a> Pull<'a> {
         let dropped = projection.dropped.clone();
         let unsent_constants = projection.unsent_constants.clone();
         let octets = projection.octets.clone();
+        let legacy_binary = projection.legacy_binary.clone();
         let schema_needs = projection.needs.clone();
         let reached = self.reach(index, true, true);
         let (realized, reused) = match self.interface.resolve_operation(key) {
@@ -1474,7 +1475,7 @@ impl<'a> Pull<'a> {
         if reused {
             entry.insert("reused", Json::boolean(true));
         }
-        if !losses.is_empty() || unit.key_note.is_some() {
+        if !losses.is_empty() || !legacy_binary.is_empty() || unit.key_note.is_some() {
             let mut entries = Vec::new();
             // An `operationId` the key is not, and why.
             if let Some(note) = &unit.key_note {
@@ -1484,6 +1485,20 @@ impl<'a> Pull<'a> {
                         text(&crate::qualified("operation-id-not-used"))?,
                     ),
                     ("message", text(note)?),
+                ]))?);
+            }
+            for name in &legacy_binary {
+                let message = format!(
+                    "The OpenAPI 3.1 form member {} uses format: binary. It has no encoding meaning in OpenAPI 3.1 (OA31-078, OA31-079). Use contentMediaType for raw binary data.",
+                    crate::stop::quoted(name),
+                );
+                entries.push(object(BTreeMap::from([
+                    (
+                        "reasonCode",
+                        text(&crate::qualified("form-legacy-binary-format"))?,
+                    ),
+                    ("message", text(&message)?),
+                    ("details", object(BTreeMap::from([("name", text(name)?)]))?),
                 ]))?);
             }
             for code in &losses {

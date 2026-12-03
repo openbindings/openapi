@@ -408,7 +408,7 @@ pub(crate) fn multipart(
     body: JsonRef<'_>,
     form: Form<'_>,
     limits: &Limits,
-) -> Result<Vec<Field>, Unsendable> {
+) -> Result<(Vec<Field>, usize), Unsendable> {
     let mut budget = Budget::new(limits);
     let mut charges = Charges::default();
     let mut fields = Vec::new();
@@ -522,12 +522,12 @@ pub(crate) fn multipart(
                     ),
                 )
             };
-            let payload = match (&declared, piece.kind) {
-                (Some(_), _) | (None, Kind::Octets) => Payload::Octets(piece.octets),
-                (None, Kind::Json) => Payload::Value(
+            let payload = match (form.composed_30 || declared.is_some(), piece.kind) {
+                (true, _) | (false, Kind::Octets) => Payload::Octets(piece.octets),
+                (false, Kind::Json) => Payload::Value(
                     Value::parse(&piece.octets, limits.clone()).map_err(|_| taken())?,
                 ),
-                (None, _) => {
+                (false, _) => {
                     let json = std::str::from_utf8(&piece.octets)
                         .ok()
                         .and_then(|text| serde_json_compat::to_string(text).ok())
@@ -539,7 +539,7 @@ pub(crate) fn multipart(
             };
             // Under OAS's default, the client chooses the part's media type itself; where
             // its choice is not the one the kinds make, the part cannot be sent here.
-            if declared.is_none() {
+            if declared.is_none() && !form.composed_30 {
                 let given = match &payload {
                     Payload::Octets(_) => None,
                     Payload::Value(value) => Some(value.kind()),
@@ -603,15 +603,50 @@ pub(crate) fn multipart(
             content: FieldContent::Parts { parts, array },
         });
     }
-    if budget.bytes(CLOSE_FRAMING).is_none() || charges.finish(limits).is_none() {
-        return Err(Unsendable::body(
-            budget
-                .passed()
-                .or_else(|| charges.exceeded(limits))
-                .unwrap_or_else(|| LIMITS.to_owned()),
-        ));
+    let boundary = budget
+        .bytes(CLOSE_FRAMING)
+        .and_then(|()| charges.finish(limits))
+        .ok_or_else(|| {
+            Unsendable::body(
+                budget
+                    .passed()
+                    .or_else(|| charges.exceeded(limits))
+                    .unwrap_or_else(|| LIMITS.to_owned()),
+            )
+        })?;
+    Ok((fields, boundary))
+}
+
+/// Frame the already checked OA30-017 parts. The client cannot carry these
+/// through its own form writer because it refuses to read composition.
+pub(crate) fn frame_composed_30(fields: Vec<Field>, attempt: usize) -> (Vec<u8>, String) {
+    let boundary = format!("openapi-boundary-{attempt:016x}");
+    let mut bytes = Vec::new();
+    for field in fields {
+        let FieldContent::Parts { parts, .. } = field.content else {
+            unreachable!("OA30-015 has no multipart style branch")
+        };
+        for part in parts {
+            let Payload::Octets(octets) = part.payload else {
+                unreachable!("the composed form planner serializes each part")
+            };
+            bytes.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"",
+                    field.name,
+                )
+                .as_bytes(),
+            );
+            if part.binary {
+                bytes.extend_from_slice(b"; filename=\"blob\"");
+            }
+            bytes.extend_from_slice(format!("\r\nContent-Type: {}\r\n\r\n", part.media).as_bytes());
+            bytes.extend(octets);
+            bytes.extend_from_slice(b"\r\n");
+        }
     }
-    Ok(fields)
+    bytes.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    (bytes, boundary)
 }
 
 /// Why a part cannot carry a member's name (OA31-084).
@@ -793,7 +828,7 @@ impl Charges {
     }
     /// Whether the client takes and writes the body within its limits: taking the fields,
     /// resolving the headers, choosing a boundary and the form work in all.
-    fn finish(&self, limits: &Limits) -> Option<()> {
+    fn finish(&self, limits: &Limits) -> Option<usize> {
         let compared = self.fields.checked_mul(self.fields.saturating_sub(1))? / 2;
         let taken = self.fields.checked_add(compared)?.checked_add(self.parts)?;
         if taken > limits.form_work
@@ -809,7 +844,7 @@ impl Charges {
         let failed = usize::try_from(failed)
             .ok()
             .filter(|failed| *failed < limits.boundary_attempts)?;
-        (self.total(failed)? <= limits.form_work).then_some(())
+        (self.total(failed)? <= limits.form_work).then_some(failed)
     }
 }
 
@@ -1084,9 +1119,17 @@ fn plan<'a>(
             encoding,
             value.kind() == JsonKind::Array,
             rules,
+            form.conflicts.and_then(|conflicts| conflicts.get(name)),
             || selected(schema, property.as_ref(), rules),
         )
-        .map_err(|why| Unsendable::member(name, why))?;
+        .map_err(|why| {
+            let unsendable = Unsendable::member(name, why);
+            if why == CONFLICTED_DEFAULT {
+                unsendable.classified(crate::RefusalClass::CannotBeSent)
+            } else {
+                unsendable
+            }
+        })?;
         out.push((name, value, plan));
     }
     Ok(out)
@@ -1133,6 +1176,8 @@ const CLIENT_MEDIA: &str =
 const STYLE: &str = "its Encoding Object names a style and explode OAS marks n/a, which a part cannot carry (OA31-059)";
 const PART_CHARSET: &str =
     "its contentType names a charset other than UTF-8, and the client writes a part only in UTF-8";
+const CONFLICTED_DEFAULT: &str =
+    "its schema's type or format constraints give no default media type (OA30-017)";
 
 /// The schema the client selects for a media-branch member of a `multipart/form-data` body
 /// (`property`, its entry in `properties`), from which it chooses the member's default media
@@ -1282,6 +1327,7 @@ fn member(
     encoding: Option<Value>,
     array: bool,
     rules: Rules,
+    conflict: Option<&crate::form_schema::Conflict>,
     selected: impl FnOnce() -> Result<Option<Value>, &'static str>,
 ) -> Result<Plan, &'static str> {
     let Rules {
@@ -1317,6 +1363,17 @@ fn member(
             return Err(UNRESOLVED);
         }
         return encoding.map(Plan::Styled).ok_or(ENCODINGS);
+    }
+    if encoding
+        .as_ref()
+        .and_then(|e| e.get("contentType"))
+        .is_none()
+        && conflict.is_some_and(|facts| {
+            facts.property
+                || (array && rules.property_type(property) == Some("array") && facts.items)
+        })
+    {
+        return Err(CONFLICTED_DEFAULT);
     }
     if unread(property) {
         return Err(UNRESOLVED);
@@ -1611,7 +1668,8 @@ fn projection(
             if multipart {
                 let additional = selected(schema, None, rules).map_err(|why| (None, why))?;
                 let array = rules.property_type(additional.as_ref()) == Some("array");
-                member(None, None, array, rules, || Ok(additional)).map_err(|why| (None, why))?;
+                member(None, None, array, rules, None, || Ok(additional))
+                    .map_err(|why| (None, why))?;
             }
             return Ok(Vec::new());
         }
@@ -1621,7 +1679,8 @@ fn projection(
         let fault = |why| (Some(name.to_owned()), why);
         let encoding = form.encoding.and_then(|e| e.get(name));
         let array = rules.property_type(Some(&property)) == Some("array");
-        let plan = member(Some(&property), encoding, array, rules, || {
+        let conflict = form.conflicts.and_then(|conflicts| conflicts.get(name));
+        let plan = member(Some(&property), encoding, array, rules, conflict, || {
             selected(schema, Some(&property), rules)
         });
         let projected = match plan {
@@ -2496,6 +2555,14 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn multipart(
+        body: JsonRef<'_>,
+        form: Form<'_>,
+        limits: &Limits,
+    ) -> Result<Vec<Field>, Unsendable> {
+        super::multipart(body, form, limits).map(|(fields, _)| fields)
+    }
     use openbindings::JsonValue;
 
     #[test]
@@ -2551,6 +2618,7 @@ mod tests {
             dialect: false,
             encoding,
             openapi30: false,
+            ..Form::default()
         }
     }
 
@@ -2808,6 +2876,7 @@ mod tests {
                 dialect: false,
                 encoding: Some(&encoding),
                 openapi30: version.starts_with("3.0"),
+                ..Form::default()
             };
             let body = JsonValue::parse(body.to_string()).unwrap();
             let fields = multipart(body.view(), form, &Limits::default()).unwrap();
@@ -2851,6 +2920,7 @@ mod tests {
             dialect: false,
             encoding: Some(&empty),
             openapi30: false,
+            ..Form::default()
         };
         assert!(multipart(body.view(), form, &Limits::default()).is_err());
     }
@@ -2898,6 +2968,7 @@ mod tests {
             dialect: false,
             encoding: Some(&encoding),
             openapi30: false,
+            ..Form::default()
         };
         let body = JsonValue::parse(body.to_string()).unwrap();
         let fields = |form_fields| Limits {
@@ -2928,6 +2999,7 @@ mod tests {
             dialect: false,
             encoding: None,
             openapi30: false,
+            ..Form::default()
         };
         for (text, sent) in [
             (r#"{"a":"x","c":[]}"#, true),

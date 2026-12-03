@@ -1076,11 +1076,16 @@ fn content<'p>(
         ));
     }
     let unsendable = |why: crate::content::Unsendable| {
-        refused_because("body-unsendable", unsendable_message(sent, at, &why))
+        let message = unsendable_message(sent, at, &why);
+        match why.class {
+            Some(class) => crate::stop::classified("body-unsendable", message, class),
+            None => refused_because("body-unsendable", message),
+        }
     };
     let content = crate::content::content(sent, body.view(), form, limits).map_err(unsendable)?;
-    let sent = match content {
+    let sent = match &content {
         Content::Labelled(_) => Cow::Owned(format!("{sent}; charset=utf-8")),
+        Content::FramedMultipart(_, boundary) => Cow::Owned(format!("{sent}; boundary={boundary}")),
         _ => Cow::Borrowed(sent),
     };
     let mut totals = request::Totals::default();
@@ -1102,7 +1107,9 @@ fn content<'p>(
             totals.value(&value);
             Sent::Json(value)
         }
-        Content::Octets(octets) | Content::Labelled(octets) => Sent::Octets(octets),
+        Content::Octets(octets)
+        | Content::Labelled(octets)
+        | Content::FramedMultipart(octets, _) => Sent::Octets(octets),
         Content::Multipart(fields) => {
             for field in &fields {
                 totals.text(field.name.len());

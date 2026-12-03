@@ -46,7 +46,7 @@ use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex},
 };
-pub use stop::Refusal;
+pub use stop::{Refusal, RefusalClass};
 
 /// The private kind for OpenAPI 3.1 descriptions: sources whose document's `openapi`
 /// is 3.1.x. Defined by this project for its own use; not a published standard.
@@ -435,6 +435,15 @@ fn json(value: &serde_json_compat::Value) -> Result<JsonValue, Error> {
     JsonValue::parse(value.to_string()).map_err(|_| Error::new(ErrorKind::Limit, "result-limit"))
 }
 
+/// Limits for reparsing JSON whose bounds were already checked.
+pub(crate) fn admitted_json_limits() -> openbindings::JsonLimits {
+    let mut limits = openbindings::JsonLimits::default();
+    limits.max_bytes = usize::MAX;
+    limits.max_depth = usize::MAX;
+    limits.max_nodes = u32::MAX as usize;
+    limits
+}
+
 #[cfg(test)]
 mod cache_tests {
     use super::*;
@@ -693,13 +702,4 @@ mod cache_tests {
         assert_eq!(error.code(), "result-limit");
         assert!(bounded.cached.lock().unwrap().is_none());
     }
-}
-
-/// Limits for reparsing JSON whose bounds were already checked.
-pub(crate) fn admitted_json_limits() -> openbindings::JsonLimits {
-    let mut limits = openbindings::JsonLimits::default();
-    limits.max_bytes = usize::MAX;
-    limits.max_depth = usize::MAX;
-    limits.max_nodes = u32::MAX as usize;
-    limits
 }
