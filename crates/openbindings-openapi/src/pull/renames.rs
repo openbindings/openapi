@@ -1,0 +1,302 @@
+//! Pair local schema references at corresponding positions of an offer and a held schema.
+//! This is evidence for proposals on existing entries. Projection and additions still
+//! choose their names from the source alone.
+use crate::{Error, ErrorKind, check};
+use openbindings::{JsonRef, JsonValue, WorkControl};
+use std::{
+    borrow::Cow,
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
+
+pub(super) type Pair = (String, String);
+
+const MAPS: [&str; 4] = [
+    "properties",
+    "dependentSchemas",
+    "patternProperties",
+    "$defs",
+];
+const CHILDREN: [&str; 10] = [
+    "items",
+    "additionalProperties",
+    "not",
+    "if",
+    "then",
+    "else",
+    "contains",
+    "propertyNames",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+];
+const COMBINATORS: [&str; 3] = ["allOf", "oneOf", "anyOf"];
+
+pub(super) const AMBIGUOUS: &str = "schema-reference-ambiguous";
+pub(super) const AMBIGUITY: &str = "The document's schema references leave more than one correspondence with the source's schemas. Pull leaves those schema changes unassessed.";
+
+#[derive(Default)]
+pub(super) struct Correspondences {
+    targets: BTreeMap<String, BTreeSet<String>>,
+    sources: BTreeMap<String, BTreeSet<String>>,
+    uncertain_sources: BTreeSet<String>,
+    uncertain_targets: BTreeSet<String>,
+}
+impl Correspondences {
+    pub fn pairs(&self) -> impl Iterator<Item = Pair> + '_ {
+        self.targets.iter().flat_map(|(source, targets)| {
+            targets
+                .iter()
+                .map(|target| (source.clone(), target.clone()))
+        })
+    }
+    pub fn insert(&mut self, (source, target): &Pair) {
+        self.targets
+            .entry(source.clone())
+            .or_default()
+            .insert(target.clone());
+        self.sources
+            .entry(target.clone())
+            .or_default()
+            .insert(source.clone());
+    }
+    pub fn ambiguous(&self, source: &str, target: &str) -> bool {
+        self.uncertain_sources.contains(source)
+            || self.uncertain_targets.contains(target)
+            || self.targets.get(source).is_some_and(|keys| keys.len() > 1)
+            || self.sources.get(target).is_some_and(|keys| keys.len() > 1)
+    }
+    pub fn uncertain(&mut self, alignment: &Alignment<'_>) {
+        self.uncertain_sources
+            .extend(alignment.uncertain_sources.iter().cloned());
+        self.uncertain_targets
+            .extend(alignment.uncertain_targets.iter().cloned());
+    }
+    pub fn message(&self, source: &str, target: &str) -> String {
+        let list = |keys: &BTreeSet<String>| {
+            keys.iter()
+                .map(|key| crate::stop::quoted(key))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if let Some(keys) = self.targets.get(source).filter(|keys| keys.len() > 1) {
+            format!(
+                "The source schema {} corresponds to several schema names in the document ({}). Pull cannot choose which schema to update.",
+                crate::stop::quoted(source),
+                list(keys)
+            )
+        } else if let Some(keys) = self.sources.get(target).filter(|keys| keys.len() > 1) {
+            format!(
+                "The document's schema {} corresponds to several source schemas ({}). Pull cannot choose which shape to propose.",
+                crate::stop::quoted(target),
+                list(keys)
+            )
+        } else {
+            AMBIGUITY.to_owned()
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Alignment<'a> {
+    pub pairs: BTreeSet<Pair>,
+    pub retargeted: BTreeSet<Pair>,
+    uncertain_sources: BTreeSet<String>,
+    uncertain_targets: BTreeSet<String>,
+    replacements: Vec<(Range<usize>, &'a str)>,
+}
+impl Alignment<'_> {
+    pub fn ambiguous(&self) -> bool {
+        !self.uncertain_sources.is_empty()
+    }
+
+    pub fn rewritten(
+        mut self,
+        offered: &str,
+        budget: &Cell<usize>,
+    ) -> Result<Option<JsonValue>, Error> {
+        if self.replacements.is_empty() {
+            return Ok(None);
+        }
+        self.replacements.sort_by_key(|(range, _)| range.start);
+        let replaced: usize = self.replacements.iter().map(|(range, _)| range.len()).sum();
+        let inserted = self
+            .replacements
+            .iter()
+            .fold(0usize, |len, (_, token)| len.saturating_add(token.len()));
+        let bytes = (offered.len() - replaced).saturating_add(inserted);
+        super::through::charge(budget, bytes)?;
+        let mut text = String::with_capacity(bytes);
+        let mut cursor = 0;
+        for (range, replacement) in self.replacements {
+            text.push_str(&offered[cursor..range.start]);
+            text.push_str(replacement);
+            cursor = range.end;
+        }
+        text.push_str(&offered[cursor..]);
+        let value = JsonValue::parse_with_limits(text, crate::admitted_json_limits())
+            .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))?;
+        Ok(Some(value))
+    }
+}
+
+/// Match static whole-entry references at named schema positions and tuple indices.
+/// A multi-branch combinator has no positional pairing. A nested resource does not
+/// interpret `#/schemas/...` against the OpenBindings document.
+pub(super) fn align<'a>(
+    offered: JsonRef<'_>,
+    held: JsonRef<'a>,
+    is_offered: &impl Fn(&str) -> bool,
+    is_held: &impl Fn(&str) -> bool,
+    control: &dyn WorkControl,
+) -> Result<Alignment<'a>, Error> {
+    let mut result = Alignment::default();
+    if !offered.text().contains("#/schemas/") {
+        return Ok(result);
+    }
+    let start = offered.text().as_ptr().addr();
+    let mut pending = vec![(offered, held)];
+    while let Some((left, right)) = pending.pop() {
+        check(control)?;
+        if [left, right]
+            .iter()
+            .any(|s| s.get("$id").is_some() || s.get("$schema").is_some())
+        {
+            continue;
+        }
+        // A schema consisting of a singleton combinator can expose the same reference
+        // on either side of the wrapper. There are no sibling constraints to align.
+        if let Some(inner) = singleton(left) {
+            pending.push((inner, right));
+            continue;
+        }
+        if let Some(inner) = singleton(right) {
+            pending.push((left, inner));
+            continue;
+        }
+        if let Some(reference) = left.get("$ref")
+            && let Some(from) = reference
+                .as_str()
+                .and_then(key)
+                .filter(|key| is_offered(key))
+            && let Some(target) = right.get("$ref")
+            && let Some(to) = target.as_str().and_then(key).filter(|key| is_held(key))
+        {
+            result.pairs.insert((from.to_string(), to.to_string()));
+            if reference.as_str() != target.as_str() {
+                result
+                    .retargeted
+                    .insert((from.into_owned(), to.into_owned()));
+                // Each token here is a view of the offered root's exact source text.
+                let offset = reference.text().as_ptr().addr() - start;
+                let range = offset..offset + reference.text().len();
+                result.replacements.push((range, target.text()));
+            }
+        }
+        for scope in MAPS {
+            if let (Some(a), Some(b)) = (
+                left.get(scope).and_then(JsonRef::members),
+                right.get(scope).and_then(JsonRef::members),
+            ) {
+                let b: BTreeMap<_, _> = b
+                    .filter_map(|m| Some((m.name.as_str()?, m.value)))
+                    .collect();
+                pending.extend(a.filter_map(|m| Some((m.value, *b.get(m.name.as_str()?)?))));
+            }
+        }
+        for child in CHILDREN {
+            if let (Some(a), Some(b)) = (left.get(child), right.get(child)) {
+                pending.push((a, b));
+            }
+        }
+        for keyword in COMBINATORS.into_iter().chain(["prefixItems"]) {
+            let (Some(mut a), Some(mut b)) = (
+                left.get(keyword).and_then(JsonRef::elements),
+                right.get(keyword).and_then(JsonRef::elements),
+            ) else {
+                continue;
+            };
+            if keyword == "prefixItems" {
+                pending.extend(a.zip(b));
+            } else if a.len() == 1 && b.len() == 1 {
+                pending.extend(a.next().zip(b.next()));
+            } else {
+                let from = references(a, is_offered, control)?;
+                let to = references(b, is_held, control)?;
+                if !from.is_empty() && !to.is_empty() && from != to {
+                    result
+                        .uncertain_sources
+                        .extend(from.into_iter().map(Cow::into_owned));
+                    result
+                        .uncertain_targets
+                        .extend(to.into_iter().map(Cow::into_owned));
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn singleton(schema: JsonRef<'_>) -> Option<JsonRef<'_>> {
+    let mut members = schema.members()?;
+    if members.len() == 1 {
+        let member = members.next()?;
+        if COMBINATORS.contains(&member.name.as_str()?) {
+            let mut children = member.value.elements()?;
+            if children.len() == 1 {
+                return children.next();
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn key(spelling: &str) -> Option<Cow<'_, str>> {
+    if !spelling.contains('%') {
+        return spelling.strip_prefix("#/schemas/").map(Cow::Borrowed);
+    }
+    if !spelling.starts_with('#') {
+        return None;
+    }
+    let uri = fluent_uri::UriRef::parse(spelling).ok()?;
+    let pointer = uri.fragment()?.decode().to_string().ok()?;
+    Some(Cow::Owned(pointer.strip_prefix("/schemas/")?.to_owned()))
+}
+
+fn references<'a>(
+    schemas: impl Iterator<Item = JsonRef<'a>>,
+    accepts: &impl Fn(&str) -> bool,
+    control: &dyn WorkControl,
+) -> Result<BTreeSet<Cow<'a, str>>, Error> {
+    let mut result = BTreeSet::new();
+    let mut pending: Vec<_> = schemas.collect();
+    while let Some(schema) = pending.pop() {
+        check(control)?;
+        if schema.get("$id").is_some() || schema.get("$schema").is_some() {
+            continue;
+        }
+        result.extend(
+            schema
+                .get("$ref")
+                .and_then(JsonRef::as_str)
+                .and_then(key)
+                .filter(|key| accepts(key)),
+        );
+        for scope in MAPS {
+            if let Some(members) = schema.get(scope).and_then(JsonRef::members) {
+                pending.extend(members.map(|m| m.value));
+            }
+        }
+        pending.extend(CHILDREN.into_iter().filter_map(|child| schema.get(child)));
+        for keyword in COMBINATORS.into_iter().chain(["prefixItems"]) {
+            pending.extend(
+                schema
+                    .get(keyword)
+                    .and_then(JsonRef::elements)
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+    }
+    Ok(result)
+}

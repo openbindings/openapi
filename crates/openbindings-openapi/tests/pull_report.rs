@@ -833,6 +833,175 @@ async fn a_schema_the_document_holds_under_another_name_is_not_judged_by_the_off
     assert!(result["additions"].as_object().unwrap().is_empty());
 }
 
+/// Five operations share the source's PickSlip, as in the r3-lifecycle case. One binding
+/// maps the response body to a member. Another sends PickSlip as a request body.
+async fn shared_pick_slip() -> (Value, Value) {
+    let reference = json!({"$ref": "#/components/schemas/PickSlip"});
+    let mut api = json!({
+        "openapi": "3.1.2", "info": {"title": "Fulfillment", "version": "1"},
+        "servers": [{"url": "https://stock.example.test"}],
+        "paths": {},
+        "components": {"schemas": {"PickSlip": {
+            "type": "object", "properties": {"id": {"type": "string"}}
+        }}}
+    });
+    for (key, path) in [
+        ("getItem", "/item"),
+        ("getQueue", "/queue"),
+        ("getDesk", "/desk"),
+        ("getArchived", "/archived"),
+    ] {
+        api["paths"][path] = json!({"get": {
+            "operationId": key,
+            "responses": {"200": {"description": "ok", "content": {"application/json": {"schema": reference}}}}
+        }});
+    }
+    api["paths"]["/save"] = json!({"post": {
+        "operationId": "saveItem", "requestBody": {"required": true, "content": {"application/json": {"schema": reference}}},
+        "responses": {"204": {"description": "saved"}}
+    }});
+    let adopted = sdk::pull_new(&OpenApi::default(), KIND_31, &data(&api.to_string()))
+        .await
+        .ok()
+        .unwrap();
+    let mut doc: Value = serde_json_compat::from_str(&adopted.text()).unwrap();
+    doc["schemas"]["DeskTicket"] = doc["schemas"]
+        .as_object_mut()
+        .unwrap()
+        .remove("PickSlip")
+        .unwrap();
+    let ticket = json!({"$ref": "#/schemas/DeskTicket"});
+    for key in ["getItem", "getQueue", "getDesk"] {
+        doc["operations"][key]["output"] = ticket.clone();
+    }
+    doc["operations"]["saveItem"]["input"]["properties"]["body"] = ticket.clone();
+    doc["bindings"]["getArchived.api"]["data"]["output"] = json!({"body": "ticket"});
+    doc["operations"]["getArchived"]["output"] = json!({
+        "type": "object", "properties": {"ticket": ticket},
+        "additionalProperties": false, "required": ["ticket"]
+    });
+    api["components"]["schemas"]["PickSlip"]["properties"]["bin"] = json!({"type": "integer"});
+    doc["sources"]["api"]["data"]["document"] = json!(api.to_string());
+    (api, doc)
+}
+
+#[tokio::test]
+async fn a_shared_renamed_schema_gets_one_proposal_at_the_documents_name() {
+    let (mut api, mut doc) = shared_pick_slip().await;
+    let (result, _) = report(sdk::conformant(&doc.to_string())).await;
+    let entries = result["report"]["existing"].as_array().unwrap();
+    let bindings: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.get("binding").is_some())
+        .collect();
+    assert_eq!(bindings.len(), 5, "{result}");
+    assert!(
+        bindings.iter().all(|entry| entry["status"] == "current"),
+        "{result}"
+    );
+    let proposals: Vec<_> = result["report"]["existing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry.get("proposal").is_some())
+        .collect();
+    assert_eq!(proposals.len(), 1, "{result}");
+    assert_eq!(proposals[0]["schema"], "DeskTicket");
+    assert_eq!(
+        proposals[0]["proposal"]["schema"]["properties"]["bin"],
+        json!({"type": "integer"})
+    );
+    assert_eq!(result["additions"], json!({}));
+
+    // Applying just that proposal settles every binding that shares the reference.
+    doc["schemas"]["DeskTicket"] = proposals[0]["proposal"]["schema"].clone();
+    let (result, _) = report(sdk::conformant(&doc.to_string())).await;
+    assert!(
+        result["report"]["existing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["status"] == "current"),
+        "{result}"
+    );
+
+    // A new constraint on one output still keeps its reference to the renamed schema.
+    api["paths"]["/item"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["required"] =
+        json!(["bin"]);
+    doc["sources"]["api"]["data"]["document"] = json!(api.to_string());
+    let (result, _) = report(sdk::conformant(&doc.to_string())).await;
+    let item = result["report"]["existing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["binding"] == "getItem.api")
+        .unwrap();
+    assert_eq!(
+        item["proposal"]["output"],
+        json!({"$ref": "#/schemas/DeskTicket", "required": ["bin"]}),
+        "{result}"
+    );
+    assert_eq!(result["additions"], json!({}));
+}
+
+#[tokio::test]
+async fn conflicting_reference_names_leave_the_schema_change_unassessed() {
+    let (_, mut doc) = shared_pick_slip().await;
+    doc["schemas"]["DispatchTicket"] = doc["schemas"]["DeskTicket"].clone();
+    doc["operations"]["getQueue"]["output"] = json!({"$ref": "#/schemas/DispatchTicket"});
+    let (result, pulled) = report(sdk::conformant(&doc.to_string())).await;
+    assert!(!pulled.complete(), "{result}");
+    assert_eq!(result["additions"], json!({}));
+    let entries = result["report"]["existing"].as_array().unwrap();
+    assert!(
+        entries.iter().all(|entry| entry.get("proposal").is_none()),
+        "{result}"
+    );
+    for key in ["DeskTicket", "DispatchTicket"] {
+        let entry = entries.iter().find(|entry| entry["schema"] == key).unwrap();
+        assert_eq!(entry["status"], "unassessed");
+        assert_eq!(
+            entry["reasonCode"],
+            "openbindings.openapi.schema-reference-ambiguous"
+        );
+        let message = entry["message"].as_str().unwrap();
+        assert!(
+            message.contains("DeskTicket") && message.contains("DispatchTicket"),
+            "{message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_change_below_a_renamed_schema_is_proposed_at_the_nested_target() {
+    let (mut api, mut doc) = shared_pick_slip().await;
+    api["components"]["schemas"]["Bin"] = json!({"type": "integer"});
+    api["components"]["schemas"]["PickSlip"]["properties"]["bin"] =
+        json!({"$ref": "#/components/schemas/Bin"});
+    doc["schemas"]["DeskBin"] = json!({"type": "string"});
+    doc["schemas"]["DeskTicket"]["properties"]["bin"] = json!({"$ref": "#/schemas/%44eskBin"});
+    doc["sources"]["api"]["data"]["document"] = json!(api.to_string());
+
+    let (result, _) = report(sdk::conformant(&doc.to_string())).await;
+    let entries = result["report"]["existing"].as_array().unwrap();
+    let proposals: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.get("proposal").is_some())
+        .collect();
+    assert_eq!(proposals.len(), 1, "{result}");
+    assert_eq!(proposals[0]["schema"], "DeskBin");
+    assert_eq!(
+        proposals[0]["proposal"]["schema"],
+        json!({"type": "integer"})
+    );
+    let parent = entries
+        .iter()
+        .find(|entry| entry["schema"] == "DeskTicket")
+        .unwrap();
+    assert_eq!(parent["status"], "current");
+    assert_eq!(result["additions"], json!({}));
+}
+
 #[tokio::test]
 async fn an_author_s_media_for_the_key_pull_projects_is_kept() {
     // OA31-033: a `media` matching a declared key is valid binding data. One applying the
