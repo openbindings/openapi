@@ -654,9 +654,9 @@ expanded with its defaults beyond it, the source's analysis stops as an exhauste
 
 ### Security selection
 
-An alternative that needs a bearer token is usable over HTTPS. Over HTTP, the host must
-guarantee a direct connection to a loopback address with no proxy and list the canonical
-origin in `Options.direct_loopback_origins` (OA31-102). The alternative used is:
+An alternative that needs a bearer token is usable over HTTPS. Over HTTP, it is usable
+only at a loopback origin covered by the host's direct-route guarantee in
+`Options.direct_loopback` (OA31-102). The adapter selects an alternative in this order.
 
 1. the usable alternative whose exact scheme set context `security` names, `[]` naming
    the anonymous one. A set naming no usable alternative is asked for again, offering
@@ -1258,9 +1258,13 @@ nor a pull needs or stores secrets.
   (RFC 7617 section 2); a user name holding `:`, or either string holding a control
   character, refuses. The adapter does not judge whether a server will accept a
   credential, and acquires no token.
-- **Bearer tokens and transport.** An HTTP destination must be a loopback origin with the
-  direct-route guarantee in `Options.direct_loopback_origins`. API keys and Basic can
-  travel in clear over HTTP.
+- **Bearer tokens and transport.** For HTTP, set `Options.direct_loopback` to
+  `DirectLoopback::Origins` with the canonical origins the host guarantees, or to
+  `DirectLoopback::Every` when the guarantee covers `localhost`, all of `127.0.0.0/8`,
+  and `::1` on any port. The host reaches those origins using only loopback addresses and
+  no proxy, including on redirect hops. For `localhost`, this includes resolving it only
+  to loopback addresses. `DirectLoopback::None` is the default and leaves HTTP bearer
+  alternatives unusable. API keys and Basic can travel in clear over HTTP.
 - **Challenges.** A challenge asks for each credential under the destination origin, as
   a `writeOnly` string, or for Basic as an object of two `writeOnly` strings. For an
   `oauth2` or `openIdConnect` scheme the property carries the context interface's

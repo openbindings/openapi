@@ -5,7 +5,7 @@
 #[path = "support/sdk.rs"]
 mod sdk;
 use dynamic_openapi_client::{Cancellation, transport::PreparedRequest};
-use openbindings_openapi::OpenApi;
+use openbindings_openapi::{DirectLoopback, OpenApi};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 
@@ -75,7 +75,7 @@ async fn authenticated_wire_and_status_effects() {
         let context = serde_json_compat::json!({"credentials":{&origin:{"ServiceToken":"wire-fixture-token"}}});
         let client = dynamic_openapi_client_reqwest::Client::new().unwrap();
         let mut options = openbindings_openapi::Options::default();
-        options.direct_loopback_origins.insert(origin.clone());
+        options.direct_loopback = DirectLoopback::Origins([origin.clone()].into());
         let p = OpenApi::new(options).unwrap().with_transport(
             move |request: PreparedRequest, cancel: Cancellation| {
                 let client = client.clone();

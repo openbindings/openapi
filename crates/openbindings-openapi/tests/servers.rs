@@ -7,7 +7,7 @@
 mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
-use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
+use openbindings_openapi::{DirectLoopback, KIND_30, KIND_31, OpenApi};
 use serde_json_compat::{Value, json};
 use wire::{Seen, Source, call, challenge, host, source};
 
@@ -1101,7 +1101,7 @@ async fn credentials_are_keyed_by_the_destinations_canonical_origin() {
             // A credential under the canonical origin is the destination's.
             let seen = Seen::default();
             let mut options = openbindings_openapi::Options::default();
-            options.direct_loopback_origins.insert(origin.to_owned());
+            options.direct_loopback = DirectLoopback::Origins([origin.to_owned()].into());
             let provider = OpenApi::new(options)
                 .unwrap()
                 .with_transport(host(seen.clone()));
