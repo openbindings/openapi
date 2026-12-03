@@ -14,7 +14,7 @@ serializes its own tests with a local lock because they count process-global own
 `NOTICE` describes this resolved graph. No SDK implementation is copied into this
 product repository. The current immutable Git pins are SDK
 `abcaf61018e906d0ae969631c9107bb00ece4fc8` and client
-`b49a5b92c7700cca1a4a64e2fc54d33589a213f6`, both from GitHub.
+`44cd859d917ea87cd5dba98a91911e7f55690708`, both from GitHub.
 
 **Current state, 2026-11-21.** The SDK at `614f32c` is rebuilt on OpenBindings 0.2 and
 defines the kind-description, source-checking, source-pull and binding-invocation roles;

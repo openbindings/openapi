@@ -417,9 +417,13 @@ pub(crate) fn parameters(
 ) -> Result<(RequestBuilder, Totals), Stop> {
     let mut input = Some(input);
     let (defined, totals) = checked(native, profile, limits, control, |location, name, value| {
-        input = input
-            .take()
-            .map(|input| input.parameter_exact(location, name, value));
+        input = input.take().map(|input| {
+            if location == ParameterLocation::Header {
+                input.sensitive_parameter(location, name, &HeaderParameter(value))
+            } else {
+                input.parameter_exact(location, name, value)
+            }
+        });
     })?;
     // An absent or undefined required parameter, every path parameter included, cannot be
     // sent.
@@ -445,6 +449,27 @@ pub(crate) fn parameters(
         )),
         (_, _, Some(input)) => Ok((input, totals)),
         (_, _, None) => unreachable!("the builder is taken back after every parameter"),
+    }
+}
+
+/// Preserve the sorted member order and exact numbers through the client's
+/// Serde-only sensitive parameter setter (OA31-115).
+struct HeaderParameter<'a>(&'a Value);
+
+impl serde::Serialize for HeaderParameter<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error as _, SerializeMap as _};
+        if let Some(members) = self.0.members() {
+            let mut map = serializer.serialize_map(Some(members.len()))?;
+            for (name, value) in members {
+                map.serialize_entry(name, &HeaderParameter(&value))?;
+            }
+            map.end()
+        } else {
+            let value = serde_json_compat::from_str::<serde_json_compat::Value>(self.0.raw())
+                .map_err(S::Error::custom)?;
+            value.serialize(serializer)
+        }
     }
 }
 

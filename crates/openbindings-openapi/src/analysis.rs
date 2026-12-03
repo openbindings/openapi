@@ -3,7 +3,7 @@ use dynamic_openapi_client::{
     Cancellation, Diagnostic, Document, Operation, ParameterLocation,
     diagnostics::Code,
     exact::{Value, ValueKind},
-    graph::{DocumentBuilder, ReferenceKind, ResourceInput},
+    graph::{DocumentBuilder, ReferenceKind, ResourceInput, YamlKeys},
     inspect::Method,
     source::SourceFormat,
 };
@@ -668,7 +668,7 @@ pub(crate) fn prepare(
     limits.redirects = limits.redirects.min(crate::redirect::MAX);
     let mut builder = DocumentBuilder::new(limits, options.graph_limits.clone());
     let entry = builder
-        .add_with_cancellation(input, cancellation)
+        .add_with_cancellation(input.yaml_keys(YamlKeys::Strings), cancellation)
         .map_err(|diagnostic| {
             stopped(&diagnostic, "document-limit")
                 .unwrap_or_else(|| Error::new(ErrorKind::InvalidInput, "document-admission"))

@@ -114,7 +114,7 @@ dependencies = [
 [[package]]
 name = "dynamic-openapi-client"
 version = "0.0.0"
-source = "git+https://github.com/openbindings/openapi-client?rev=b49a5b92c7700cca1a4a64e2fc54d33589a213f6#b49a5b92c7700cca1a4a64e2fc54d33589a213f6"
+source = "git+https://github.com/openbindings/openapi-client?rev=44cd859d917ea87cd5dba98a91911e7f55690708#44cd859d917ea87cd5dba98a91911e7f55690708"
 dependencies = [
  "base64",
  "fluent-uri",
@@ -127,7 +127,7 @@ dependencies = [
 [[package]]
 name = "dynamic-openapi-client-fetch"
 version = "0.0.0"
-source = "git+https://github.com/openbindings/openapi-client?rev=b49a5b92c7700cca1a4a64e2fc54d33589a213f6#b49a5b92c7700cca1a4a64e2fc54d33589a213f6"
+source = "git+https://github.com/openbindings/openapi-client?rev=44cd859d917ea87cd5dba98a91911e7f55690708#44cd859d917ea87cd5dba98a91911e7f55690708"
 dependencies = [
  "dynamic-openapi-client",
  "js-sys",
@@ -677,6 +677,7 @@ dependencies = [
  "openbindings-kind-description",
  "openbindings-schema-comparison",
  "openbindings-source-pull",
+ "serde",
  "serde_json",
  "url",
 ]
