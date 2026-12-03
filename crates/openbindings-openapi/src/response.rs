@@ -29,7 +29,8 @@ pub(crate) fn complete(outcome: &Outcome) -> Result<u16, InvocationError> {
         return Err(failed());
     }
     let status = outcome.status().ok_or_else(failed)?;
-    if outcome.body_state() != Some(BodyState::Complete)
+    if status == 101 // This kind never asks to switch protocols (OA31-117).
+        || outcome.body_state() != Some(BodyState::Complete)
         || outcome.header_delivery() != Some(HeaderDelivery::Complete)
         || outcome.omitted_header_lines() != Some(0)
     {
