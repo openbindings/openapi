@@ -19,7 +19,6 @@ mod invocation;
 mod media;
 mod naming;
 mod needs;
-mod number;
 mod projection;
 mod pull;
 mod redirect;
@@ -686,4 +685,13 @@ mod cache_tests {
         assert_eq!(error.code(), "result-limit");
         assert!(bounded.cached.lock().unwrap().is_none());
     }
+}
+
+/// Limits for reparsing JSON whose bounds were already checked.
+pub(crate) fn admitted_json_limits() -> openbindings::JsonLimits {
+    let mut limits = openbindings::JsonLimits::default();
+    limits.max_bytes = usize::MAX;
+    limits.max_depth = usize::MAX;
+    limits.max_nodes = u32::MAX as usize;
+    limits
 }

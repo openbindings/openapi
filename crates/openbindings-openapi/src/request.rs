@@ -1079,7 +1079,7 @@ fn text(value: JsonRef<'_>, chars: usize) -> Option<Cow<'_, str>> {
     match value.kind() {
         JsonKind::String => value.as_str().map(Cow::Borrowed),
         JsonKind::Boolean => Some(Cow::Borrowed(value.text())),
-        JsonKind::Number => crate::number::canonical(value.number_text()?, chars),
+        JsonKind::Number => value.as_number()?.canonical_text(chars),
         _ => None,
     }
 }

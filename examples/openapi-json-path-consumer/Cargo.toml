@@ -12,14 +12,14 @@ crate-type = ["rlib", "cdylib"]
 [features]
 wasm-probe = ["dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys"]
 [dependencies]
-openbindings = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "614f32c52af270ece2a75e527a0af1d329ea9767" }
-openbindings-source-pull = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "614f32c52af270ece2a75e527a0af1d329ea9767" }
-openbindings-invocation = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "614f32c52af270ece2a75e527a0af1d329ea9767" }
-openbindings-json-schema-evaluator = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "614f32c52af270ece2a75e527a0af1d329ea9767" }
+openbindings = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "abcaf61018e906d0ae969631c9107bb00ece4fc8" }
+openbindings-source-pull = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "abcaf61018e906d0ae969631c9107bb00ece4fc8" }
+openbindings-invocation = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "abcaf61018e906d0ae969631c9107bb00ece4fc8" }
+openbindings-json-schema-evaluator = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "abcaf61018e906d0ae969631c9107bb00ece4fc8" }
 openbindings-openapi = { version = "=0.2.0-alpha.1", path = "../../crates/openbindings-openapi" }
 dynamic-openapi-client = { git = "https://github.com/openbindings/openapi-client", rev = "b49a5b92c7700cca1a4a64e2fc54d33589a213f6", version = "=0.0.0", features = ["qualification"] }
 # Test instrumentation only; the consumer API uses the public packages above.
-openbindings-internal-json = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "614f32c52af270ece2a75e527a0af1d329ea9767" }
+openbindings-internal-json = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "abcaf61018e906d0ae969631c9107bb00ece4fc8" }
 serde_json = "1.0.151"
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = { version = "=0.2.129", optional = true }

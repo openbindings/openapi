@@ -16,7 +16,7 @@ use crate::{
     check,
     projection::{self, J, LOCATIONS, Projection, Projector, Relocated},
 };
-use openbindings::{ConformantDocument, JsonKind, JsonLimits, JsonRef, JsonValue, WorkControl};
+use openbindings::{ConformantDocument, JsonKind, JsonRef, JsonValue, WorkControl};
 use openbindings_schema_comparison::{
     ComparisonContext, ComparisonLimits, ReferenceContext, SchemaInput,
     identical_with_references_and_control,
@@ -545,11 +545,7 @@ impl<'a> Pull<'a> {
             text.push_str(&format!("{}:{}", self::text(key)?.0, schema.schema));
         }
         text.push_str("}}");
-        let unbounded = JsonLimits {
-            max_bytes: usize::MAX,
-            max_depth: usize::MAX,
-            max_nodes: u32::MAX as usize,
-        };
+        let unbounded = crate::admitted_json_limits();
         let offered = JsonValue::parse_with_limits(text.as_bytes(), unbounded)
             .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))?;
         Ok(Self {

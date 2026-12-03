@@ -2104,7 +2104,7 @@ fn scalar(value: JsonRef<'_>, number_chars: usize) -> Option<Cow<'_, str>> {
     match value.kind() {
         JsonKind::String => value.as_str().map(Cow::Borrowed),
         JsonKind::Boolean => Some(Cow::Borrowed(value.text())),
-        JsonKind::Number => crate::number::canonical(value.number_text()?, number_chars),
+        JsonKind::Number => value.as_number()?.canonical_text(number_chars),
         _ => None,
     }
 }
@@ -2166,8 +2166,8 @@ impl Compact {
             JsonKind::Null | JsonKind::Boolean => self.push(value.text()),
             JsonKind::Number => {
                 let numeral = value
-                    .number_text()
-                    .and_then(|n| crate::number::canonical(n, self.number_chars))
+                    .as_number()
+                    .and_then(|n| n.canonical_text(self.number_chars))
                     .ok_or(Unwritten::Numeral)?;
                 self.push(&numeral)
             }

@@ -14,9 +14,9 @@ use dynamic_openapi_client::{
 use dynamic_openapi_client_fetch::{Client, Profile, advanced};
 use openbindings::{ConformantDocument, Document, ExternalSchemas, JsonValue};
 use openbindings_invocation::{
-    BindingInvokerExt, BindingRequest, CancellationToken, Context, DefaultOperationInvoker,
-    Invocation, InvocationError, OperationRequest, OutputEvent, WriteError,
-    operation::{BindingChoice, PreparedOperation},
+    BindingChoice, BindingInvokerExt, BindingRequest, CancellationToken, Context,
+    DefaultOperationInvoker, Invocation, InvocationError, OperationRequest, OutputEvent,
+    PreparedOperation, WriteError,
 };
 use openbindings_json_schema_evaluator::{DefaultEvaluator, DefaultValidator};
 use openbindings_openapi::{OpenApi, Transport};

@@ -7,7 +7,7 @@ use dynamic_openapi_client::{
     inspect::Method,
     source::SourceFormat,
 };
-use openbindings::{JsonKind, JsonLimits, JsonRef, JsonValue, WorkControl};
+use openbindings::{JsonKind, JsonRef, JsonValue, WorkControl};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -962,11 +962,7 @@ fn detached(data: &JsonValue) -> Result<JsonValue, Error> {
     if data.original_source().len() == data.bytes().len() {
         return Ok(data.clone());
     }
-    let unbounded = JsonLimits {
-        max_bytes: usize::MAX,
-        max_depth: usize::MAX,
-        max_nodes: u32::MAX as usize,
-    };
+    let unbounded = crate::admitted_json_limits();
     JsonValue::parse_with_limits(data.bytes(), unbounded)
         .map_err(|_| Error::new(ErrorKind::Limit, "source-limit"))
 }

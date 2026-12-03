@@ -7,9 +7,9 @@
 use crate::{Error, ErrorKind, Kind, OpenApi, check, sealed::Slot};
 use openbindings::JsonValue;
 use openbindings_kind_description::{
-    CHECK_SOURCE, CancellationToken, CheckFailure, CheckRejection, CheckSourceRequest,
-    CheckedSource, DescribeKindRequest, KindDescription, KindDescriptor, KindSummary,
-    SourceChecker,
+    CHECK_SOURCE, CancellationToken, CheckDescription, CheckFailure, CheckRejection,
+    CheckSourceRequest, CheckedSource, DescribeKindRequest, InvokeDescription, KindDescription,
+    KindDescriptor, KindSummary, PullDescription, SourceChecker,
 };
 use serde_json_compat::{Value, json};
 use std::future::{Ready, ready};
@@ -192,29 +192,23 @@ fn binding_data() -> Value {
     })
 }
 
-fn disclosure(text: &str) -> Value {
-    json!({"description": text, "executes": false})
-}
-
 fn describe<T: Slot>(kind: Kind, caller_base_url: bool) -> Result<KindDescription, Error> {
-    let mut value = json!({
-        "kind": kind.label(),
-        "description": kind.description(caller_base_url),
-        "supports": supports::<T>(),
-        "check": disclosure("Reads the embedded document and the resources this provider was configured with, and returns the source unchanged; it fetches nothing."),
-        "pull": disclosure("Reads the embedded document and the configured resources, and proposes one operation and binding for each operation it can represent; it fetches nothing."),
-        "sourceData": kind.source_data(),
-        "bindingData": binding_data()
-    });
+    let limit = |_| Error::new(ErrorKind::Limit, "result-limit");
+    let mut builder = KindDescription::builder(kind.label(), kind.description(caller_base_url))
+        .supports(supports::<T>())
+        .check(CheckDescription::new("Reads the embedded document and the resources this provider was configured with, and returns the source unchanged; it fetches nothing.", false).map_err(limit)?)
+        .pull(PullDescription::new("Reads the embedded document and the configured resources, and proposes one operation and binding for each operation it can represent; it fetches nothing.", false).map_err(limit)?)
+        .source_data(crate::json(&kind.source_data())?)
+        .binding_data(crate::json(&binding_data())?);
     if T::INVOKES {
-        value["invoke"] = disclosure(if caller_base_url {
+        let text = if caller_base_url {
             "Sends one HTTP request to a server the document declares, or to a base URL the caller's context supplies at server.baseUrl, through the host's transport, plus the redirects it follows, with credentials only for the destination's origin. A server variable the document declares without enum takes the value the caller's context supplies at server.variables, so the caller can choose the host."
         } else {
             "Sends one HTTP request to a server the document declares through the host's transport, plus the redirects it follows, with credentials only for the destination's origin. A server variable the document declares without enum takes the value the caller's context supplies at server.variables, so the caller can choose the host."
-        });
+        };
+        builder = builder.invoke(InvokeDescription::new(text, false).map_err(limit)?);
     }
-    KindDescription::from_json(crate::json(&value)?)
-        .map_err(|_| Error::new(ErrorKind::Limit, "result-limit"))
+    builder.build().map_err(limit)
 }
 
 impl<T: Slot> KindDescriptor for OpenApi<T> {
@@ -233,12 +227,10 @@ impl<T: Slot> KindDescriptor for OpenApi<T> {
             Kind::ALL
                 .into_iter()
                 .map(|kind| {
-                    let value = json!({
-                        "kind": kind.label(),
-                        "description": format!("OpenAPI {} descriptions.", kind.versions().0),
-                        "supports": supports::<T>()
-                    });
-                    KindSummary::from_json(crate::json(&value)?)
+                    KindSummary::builder(kind.label())
+                        .description(format!("OpenAPI {} descriptions.", kind.versions().0))
+                        .supports(supports::<T>())
+                        .build()
                         .map_err(|_| Error::new(ErrorKind::Limit, "result-limit"))
                 })
                 .collect()

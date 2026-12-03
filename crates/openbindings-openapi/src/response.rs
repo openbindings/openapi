@@ -518,12 +518,11 @@ fn json(content: &[u8], limits: &Limits) -> Result<JsonValue, Unread> {
     // The client's response bounds, within the SDK's own. The SDK also counts each member
     // name as a parsed node, so the parse allows two nodes per value; the client's count
     // of values is enforced on its own below.
-    let limits = JsonLimits {
-        max_bytes: limits.body_bytes.min(sdk.max_bytes),
-        max_depth: limits.depth.min(sdk.max_depth),
-        max_nodes: limits.nodes.saturating_mul(2).min(sdk.max_nodes),
-    };
-    let value = JsonValue::parse_with_limits(content, limits).map_err(|e| match e.kind() {
+    let mut json_limits = JsonLimits::default();
+    json_limits.max_bytes = limits.body_bytes.min(sdk.max_bytes);
+    json_limits.max_depth = limits.depth.min(sdk.max_depth);
+    json_limits.max_nodes = limits.nodes.saturating_mul(2).min(sdk.max_nodes);
+    let value = JsonValue::parse_with_limits(content, json_limits).map_err(|e| match e.kind() {
         InputErrorKind::Limit => Unread::Bound,
         _ => unreadable(format!(
             "is not well-formed JSON: it fails at line {}, byte column {} (OA31-121)",
@@ -540,7 +539,7 @@ fn json(content: &[u8], limits: &Limits) -> Result<JsonValue, Unread> {
         return Err(Unread::Bound);
     }
     if value.has_duplicate_names() {
-        last_occurrences(&value, limits).ok_or(Unread::Bound)
+        last_occurrences(&value, json_limits).ok_or(Unread::Bound)
     } else {
         Ok(value)
     }

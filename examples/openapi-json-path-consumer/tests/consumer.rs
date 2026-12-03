@@ -239,10 +239,8 @@ async fn a_value_the_call_does_not_accept_ends_the_call_unsent() {
                     .await
             }
         });
-    let limits = InvocationLimits {
-        max_value_bytes: Some(16),
-        ..InvocationLimits::default()
-    };
+    let mut limits = InvocationLimits::default();
+    limits.max_value_bytes = Some(16);
     let oversized =
         openbindings::JsonValue::parse(r#"{"query":{"q":"a value longer than sixteen bytes"}}"#)
             .unwrap();

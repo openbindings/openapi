@@ -10,8 +10,8 @@ use dynamic_openapi_client::{
 use dynamic_openapi_client_fetch::{Client, Profile, advanced};
 use openbindings::{ConformantDocument, Document, ExternalSchemas, JsonValue};
 use openbindings_invocation::{
-    BindingInvokerExt, BindingRequest, CancellationToken, Context, DefaultOperationInvoker,
-    operation::{BindingChoice, PreparedOperation},
+    BindingChoice, BindingInvokerExt, BindingRequest, CancellationToken, Context,
+    DefaultOperationInvoker, PreparedOperation,
 };
 use openbindings_json_schema_evaluator::{DefaultEvaluator, DefaultValidator};
 use openbindings_kind_description::{CheckSourceRequest, SourceChecker};

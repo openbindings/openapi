@@ -11,7 +11,7 @@ mod sdk;
 #[path = "support/wire.rs"]
 mod wire;
 use openbindings::JsonValue;
-use openbindings_invocation::{Context, ContextShapeError, InvocationError};
+use openbindings_invocation::{CarrierErrorKind, Context, InvocationError};
 use openbindings_openapi::{KIND_30, KIND_31, OpenApi, Options};
 use serde_json_compat::{Value, json};
 use wire::{Seen, Source, Wire, host, source};
@@ -78,7 +78,7 @@ fn unadmitted(context: &str) {
     assert!(parsed.has_duplicate_names(), "{context}");
     assert!(matches!(
         Context::try_from(parsed),
-        Err(ContextShapeError::DuplicateMember)
+        Err(error) if error.kind() == CarrierErrorKind::DuplicateMember
     ));
 }
 /// What `/secured` needs to send to `A`: the server and a credential for its origin.

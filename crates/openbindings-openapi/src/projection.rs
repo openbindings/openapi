@@ -36,7 +36,7 @@ use dynamic_openapi_client::{
     inspect::{EffectiveOperationDescription, MediaDescription, ResponseDescription},
     schema::{SchemaDescription, SchemaHandle, SchemaReferenceKind},
 };
-use openbindings::{JsonLimits, JsonValue, WorkControl};
+use openbindings::{JsonValue, WorkControl};
 use std::{
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
@@ -248,15 +248,6 @@ impl Dropped {
 
 /// The native request's parameter locations, in its order.
 pub(crate) const LOCATIONS: [&str; 4] = ["path", "query", "header", "cookie"];
-
-/// Parse limits for JSON text this projection wrote and charged already.
-fn unbounded() -> JsonLimits {
-    JsonLimits {
-        max_bytes: usize::MAX,
-        max_depth: usize::MAX,
-        max_nodes: u32::MAX as usize,
-    }
-}
 
 /// A schema relocated under the OBI's `schemas`.
 pub(crate) struct Relocated {
@@ -1201,7 +1192,8 @@ impl<'a> Projector<'a> {
         value: &J,
         profile: &Profile,
     ) -> Option<String> {
-        let value = JsonValue::parse_with_limits(value.text(), unbounded()).ok()?;
+        let value =
+            JsonValue::parse_with_limits(value.text(), crate::admitted_json_limits()).ok()?;
         let native = crate::request::Native::one(location, name, value.view());
         match crate::request::constants(&native, profile, &self.limits, self.control) {
             Err(crate::stop::Stop::Refused(refusal)) => Some(refusal.sentence()),
@@ -1429,8 +1421,9 @@ impl<'a> Projector<'a> {
         // The binding data is kept as its text, charged before it is kept.
         let data = J::obj(data).text();
         self.charge(data.len())?;
-        let data = JsonValue::parse_owned_with_limits(data.into_bytes(), unbounded())
-            .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))?;
+        let data =
+            JsonValue::parse_owned_with_limits(data.into_bytes(), crate::admitted_json_limits())
+                .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))?;
         let mut output_emit = Emit::default();
         let output = if method == "head" {
             // A HEAD response carries no content, so there is no output; the headers its

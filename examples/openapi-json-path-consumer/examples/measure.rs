@@ -3,9 +3,8 @@ use dynamic_openapi_client as client;
 use openapi_json_path_consumer::{Source, conformant, finite, reply, source};
 use openbindings::{ConformantDocument, Document, Edit, ExternalSchemas, JsonValue, ValueOutcome};
 use openbindings_invocation::{
-    BindingInvoker, BindingInvokerExt, BindingRequest, CancellationToken, ContextChallenge,
-    DefaultOperationInvoker, InvocationError, OperationRequest, ProviderIo,
-    operation::BindingChoice,
+    BindingChoice, BindingInvoker, BindingInvokerExt, BindingRequest, CancellationToken,
+    ContextChallenge, DefaultOperationInvoker, InvocationError, OperationRequest, ProviderIo,
 };
 use openbindings_json_schema_evaluator::DefaultEvaluator;
 use openbindings_openapi::OpenApi;
