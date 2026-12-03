@@ -109,7 +109,7 @@ pub async fn pull(
         .pull_source(PullRequest::new(document, source), CancellationToken::new())
         .await;
     match pulled {
-        Ok(pulled) => pulled,
+        Ok(answer) => answer.into_pulled().expect("the pull needs no context"),
         Err(_) => panic!("the pull completes"),
     }
 }

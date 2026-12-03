@@ -1443,12 +1443,27 @@ Operations that would share any other key each take their derived key, `_`, and 
 `"{lowercase method} {exact Paths key}"`. A suffixed key that still collides uses all
 16 digits. One that collides even then has no key: the pull omits it as
 implementation-unsupported with `openbindings.openapi.operation-key-unresolved` and no
-`item`. An added operation whose key is not its `operationId` as written says why, as a
+`item`. An added operation whose projected key differs from its `operationId` as written says why, as a
 loss its entry discloses, `openbindings.openapi.operation-id-not-used`: the identifier
 does not fit the key grammar, another operation declares it too, or its key is another
 operation's too. No aliases are generated. The binding key is the operation key, `.` and the
 source key, `getTask.tasks`, so a second source can bind the same operation. Generated
 keys are author-owned and may be renamed consistently.
+
+The source-puller request can supply `keyPrefix`. In Rust, use
+`openbindings_source_pull::PullRequest::new(document, source).with_key_prefix("billing_")?`.
+The adapter prefixes the generated operation, schema and binding keys before comparing
+offers or checking conflicts. A binding for a new operation names its prefixed key, and
+each generated schema reference, including nested references, names its prefixed target.
+This kind's binding `data` names the HTTP target and request slots. A value written into
+a constant slot keeps its literal content.
+
+An omitted entry's `item` names the prefixed offer. Its `existing` label keeps the
+document's own key. Existing bindings are still matched by their HTTP target, and a
+schema proposal follows the corresponding reference under the document's curated name.
+Supply the same prefix on later pulls of that source. The SDK rejects empty prefixes;
+the adapter refuses a supplied prefix outside the OpenBindings name grammar (OBI-04)
+with `key-prefix-invalid` before reading the source.
 
 An offered operation carries metadata from the Operation Object's own fields, never the
 Path Item's. A non-empty `summary` and `description` become the `description`, joined by a

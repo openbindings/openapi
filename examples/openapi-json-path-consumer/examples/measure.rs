@@ -159,6 +159,8 @@ fn main() {
             ready(provider.pull_source(req.clone(), CancellationToken::new()))
                 .ok()
                 .unwrap()
+                .into_pulled()
+                .unwrap()
         };
         let (_, initial) = pull(&provider);
         assert_eq!(initial.operations().len(), n);

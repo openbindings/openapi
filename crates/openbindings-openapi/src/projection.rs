@@ -414,6 +414,8 @@ pub(crate) struct Projector<'a> {
     cancellation: &'a Cancellation,
     /// What remains of the bytes the projection may write.
     budget: usize,
+    /// The request prefix. Claims use the source's keys and emission applies the prefix.
+    key_prefix: &'a str,
     /// The client's limits, which bound the deepest schema projected.
     limits: dynamic_openapi_client::Limits,
     /// Each claimed key, with the schema and side it was claimed for.
@@ -459,6 +461,7 @@ impl<'a> Projector<'a> {
             control,
             cancellation,
             budget,
+            key_prefix: "",
             limits: limits.clone(),
             names: BTreeMap::new(),
             suffixes: BTreeMap::new(),
@@ -489,6 +492,11 @@ impl<'a> Projector<'a> {
             projector.bases.insert(identity, key);
         }
         projector
+    }
+
+    pub fn with_key_prefix(mut self, key_prefix: &'a str) -> Self {
+        self.key_prefix = key_prefix;
+        self
     }
 
     /// Charge `bytes` written to the projection's budget.
@@ -848,6 +856,14 @@ impl<'a> Projector<'a> {
             }
         } else {
             base
+        };
+        let key = if self.key_prefix.is_empty() {
+            key
+        } else {
+            if self.key_prefix.len().saturating_add(key.len()) > self.budget {
+                return Err(Error::new(ErrorKind::Limit, "pull-result-limit"));
+            }
+            format!("{}{key}", self.key_prefix)
         };
         if !self.relocated.contains_key(&key) {
             self.relocated.insert(

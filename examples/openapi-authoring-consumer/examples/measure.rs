@@ -81,6 +81,8 @@ fn main() {
                 ready(provider.pull_source(black_box(request.clone()), CancellationToken::new()))
                     .ok()
                     .unwrap()
+                    .into_pulled()
+                    .unwrap()
                     .0,
             )
         };

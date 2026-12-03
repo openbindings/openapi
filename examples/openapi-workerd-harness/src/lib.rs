@@ -264,7 +264,9 @@ pub async fn pull_source(kind: String, description: String) -> Result<String, Js
     let (result, pulled) = OpenApi::default()
         .pull_source(PullRequest::new(document, "api"), CancellationToken::new())
         .await
-        .map_err(|_| harness("pull"))?;
+        .map_err(|_| harness("pull"))?
+        .into_pulled()
+        .ok_or_else(|| harness("pull needs context"))?;
     Ok(json!({
         "document": pulled.value().text(),
         "added": result.report().added().len(),
