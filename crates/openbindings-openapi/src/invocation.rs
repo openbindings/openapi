@@ -988,7 +988,7 @@ fn prepare_request<T>(
         ));
     }
     let reauthentication =
-        security::reauthenticates(profile, &destination).then(|| Reauthentication {
+        security::reauthenticates(profile, &destination, options).then(|| Reauthentication {
             prepared: p.clone(),
             unit: unit_index,
             destination,

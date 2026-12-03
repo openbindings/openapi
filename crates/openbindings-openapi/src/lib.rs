@@ -42,7 +42,10 @@ pub use invocation::{InvocationFuture, PreRequest, Transport};
 use openbindings::{JsonValue, WorkControl};
 use openbindings_invocation::CancellationToken;
 pub use response::ResponseDiagnostics;
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex},
+};
 pub use stop::Refusal;
 
 /// The private kind for OpenAPI 3.1 descriptions: sources whose document's `openapi`
@@ -128,6 +131,10 @@ pub struct Options {
     /// transport, as the kinds' security considerations advise ("Context chooses
     /// destinations", section 13).
     pub caller_base_url: bool,
+    /// Canonical HTTP loopback origins the host guarantees it reaches directly,
+    /// using only loopback addresses and no proxy, including on same-origin redirects
+    /// (OA31-102). An absent origin has no such guarantee, so a bearer alternative is unusable.
+    pub direct_loopback_origins: BTreeSet<String>,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -139,6 +146,7 @@ impl Default for Options {
             result_bytes: 8 << 20,
             context_bytes: 64 << 10,
             caller_base_url: true,
+            direct_loopback_origins: BTreeSet::new(),
         }
     }
 }

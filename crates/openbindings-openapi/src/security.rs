@@ -296,11 +296,21 @@ pub(crate) fn named_collides(
 
 /// Whether an alternative can be used at the destination: one no kind rule disables, and
 /// one needing a bearer token only at an `https` or loopback origin.
-fn usable(profile: &Profile, index: Option<usize>, destination: &Destination) -> bool {
+fn usable(
+    profile: &Profile,
+    index: Option<usize>,
+    destination: &Destination,
+    options: &Options,
+) -> bool {
+    let bearer_allowed = destination.canonical.starts_with("https:")
+        || (destination.secure
+            && options
+                .direct_loopback_origins
+                .contains(&destination.canonical));
     index.is_none_or(|i| {
         let alternative = &profile.security[i];
         !alternative.defective
-            && (destination.secure
+            && (bearer_allowed
                 || alternative
                     .schemes
                     .values()
@@ -311,7 +321,7 @@ fn usable(profile: &Profile, index: Option<usize>, destination: &Destination) ->
 /// Why no alternative is usable at a destination, once analysis left some usable: a kind
 /// rule disables each alternative that has a defect, and each left needs a bearer token,
 /// which goes only to an `https` origin or a loopback host.
-const UNUSABLE: &str = "No security alternative of the operation is usable at the destination: each one a kind rule leaves usable needs a bearer token, which goes only to an https origin or a loopback host, and the destination is neither (OA31-098, OA31-102).";
+const UNUSABLE: &str = "No security alternative of the operation is usable at the destination: each one a kind rule leaves usable needs a bearer token, which requires HTTPS or a connection guaranteed to go directly to a loopback address with no proxy (OA31-098, OA31-102).";
 const UNMATCHED: &str =
     "The supplied security set names none of the operation's usable security alternatives for ";
 const MISSING: &str = "Supply the credentials of one of the operation's security alternatives for ";
@@ -411,7 +421,7 @@ pub(crate) fn select<'p>(
     let offer = |message: &str| {
         let usable: Vec<_> = alternatives
             .iter()
-            .filter(|(_, index)| usable(profile, *index, destination))
+            .filter(|(_, index)| usable(profile, *index, destination, options))
             .collect();
         if usable.is_empty() {
             return refused_because("security-unusable", UNUSABLE.to_owned());
@@ -442,13 +452,13 @@ pub(crate) fn select<'p>(
             .find(|(names, index)| {
                 names.len() == set.len()
                     && names.iter().eq(set.iter())
-                    && usable(profile, *index, destination)
+                    && usable(profile, *index, destination, options)
             })
             .ok_or_else(|| offer(UNMATCHED))?,
         None => {
             let mut satisfied = alternatives.iter().filter(|(names, index)| {
                 !names.is_empty()
-                    && usable(profile, *index, destination)
+                    && usable(profile, *index, destination, options)
                     && names.iter().all(|name| credential(name).is_some())
             });
             match (satisfied.next(), satisfied.next()) {
@@ -539,10 +549,14 @@ pub(crate) fn select<'p>(
 
 /// Whether a final 401 to the first request asks for credentials: the target has a usable
 /// alternative that needs credentials at the destination.
-pub(crate) fn reauthenticates(profile: &Profile, destination: &Destination) -> bool {
+pub(crate) fn reauthenticates(
+    profile: &Profile,
+    destination: &Destination,
+    options: &Options,
+) -> bool {
     alternatives(profile)
         .iter()
-        .any(|(names, index)| !names.is_empty() && usable(profile, *index, destination))
+        .any(|(names, index)| !names.is_empty() && usable(profile, *index, destination, options))
 }
 
 /// The challenge a first-request 401 completes with: the usable alternatives that need
@@ -558,7 +572,7 @@ pub(crate) fn rejected(
     let alternatives = alternatives(profile);
     let offered: Vec<_> = alternatives
         .iter()
-        .filter(|(names, index)| !names.is_empty() && usable(profile, *index, destination))
+        .filter(|(names, index)| !names.is_empty() && usable(profile, *index, destination, options))
         .collect();
     challenge(
         REJECTED,
