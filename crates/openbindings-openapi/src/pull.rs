@@ -1016,6 +1016,10 @@ impl<'a> Pull<'a> {
                 .find(|(reason, _)| *reason != ONLY_UNJUDGED_MEMBERS)
                 .or_else(|| proposal.unjudged.first());
             return match decisive {
+                Some((ONLY_UNJUDGED_MEMBERS, _)) => unassessed(
+                    ONLY_UNJUDGED_MEMBERS,
+                    &proposal.said("Pull found no difference outside the unjudged members."),
+                ),
                 Some((reason, message)) => unassessed(reason, &proposal.said(message)),
                 None => Ok(BTreeMap::from([("status", text("current")?)])),
             };
@@ -1087,17 +1091,9 @@ impl<'a> Pull<'a> {
                 through::refs(side.value.view(), &self.relocated),
             ),
             Some(Around::Agrees(kept)) => {
-                proposal.unassessed(
-                    ONLY_UNJUDGED_MEMBERS,
-                    format!(
-                        "Pull found no difference outside the unjudged members. {}",
-                        notes
-                            .into_iter()
-                            .map(|(_, message)| message)
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    ),
-                );
+                for (_, message) in notes {
+                    proposal.unassessed(ONLY_UNJUDGED_MEMBERS, message);
+                }
                 return Ok((kept, false));
             }
             Some(Around::Unjudged(kept)) if !anew => {

@@ -887,7 +887,7 @@ async fn a_multipart_schema_the_client_cannot_read_is_refused_first() {
             json!({"anyOf": [string]}),
             Some(json!({"contentType": "text/plain"})),
         ),
-        ("3.0.4", json!({"allOf": [string]}), None),
+        // OA30-017 gives 3.0 property allOf its own tests, Q30-047 and Q30-048.
         (
             "3.0.4",
             json!({"type": "string", "not": {"enum": ["x"]}}),
@@ -1595,7 +1595,7 @@ async fn a_key_with_a_star_inside_a_token_is_not_concrete() {
             omitted(&target).await,
             [(
                 "/paths/~1upload/post".to_owned(),
-                "openbindings.openapi.request-media-unchosen".to_owned()
+                "openbindings.openapi.request-media-unimplemented".to_owned()
             )]
         );
         let optional = document(
