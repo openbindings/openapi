@@ -1,8 +1,8 @@
 //! Following redirects. The client's step derives the request that follows a redirect,
 //! applying the method, content, credential and downgrade rules and the chain limit
 //! (`Limits::redirects`, 20 by default and never more than [`MAX`]). The adapter sends that
-//! request through the same `Transport::execute` as a separate call, and this module maps
-//! the step's answer onto the kinds' outcomes.
+//! request through the same `Transport::execute` as a separate call. This module tracks
+//! the kinds' origin history and maps the client's answer onto the kinds' outcomes.
 //!
 //! The kinds decide whether a redirect is followed before its ceiling applies (OA31-113):
 //! a `Location` that is not a URI reference, or that resolves to a URL that cannot be sent
@@ -31,7 +31,11 @@ pub(crate) enum End {
 }
 
 /// The request that follows `outcome`, which `sent` produced, or how the chain ends.
-pub(crate) fn step(sent: &PreparedRequest, outcome: &Outcome) -> Result<PreparedRequest, End> {
+pub(crate) fn step(
+    sent: &PreparedRequest,
+    outcome: &Outcome,
+    left_origin: &mut bool,
+) -> Result<PreparedRequest, End> {
     // Only a hop the host received completely can lead to another. A reported transport
     // failure or a truncated body makes the invocation unsuccessful before a next request
     // is derived, whatever the headers say; a final response is refused alike when read.
@@ -44,37 +48,39 @@ pub(crate) fn step(sent: &PreparedRequest, outcome: &Outcome) -> Result<Prepared
     if unfollowable(sent, outcome) {
         return Err(End::Final);
     }
-    let refusal = match sent.follow_redirect(outcome) {
-        Ok(Some(next)) => return Ok(next),
+    let next = match sent.follow_redirect(outcome) {
+        Ok(Some(next)) => next,
         // No response, a status that is not a redirect to follow (300, 304 and 305
         // included), or no `Location`.
         Ok(None) => return Err(End::Final),
-        Err(refusal) => refusal,
+        // The client enforces the credential's origin grant. Its refusal leaves the
+        // 3xx available as the final response (decision panel item 46).
+        Err(refusal) if refusal.code() == Code::CredentialOrigin => return Err(End::Final),
+        Err(refusal) => {
+            return Err(match refusal.reason() {
+                Some(DiagnosticReason::Redirect(
+                    RedirectRefusal::Downgrade | RedirectRefusal::Location,
+                )) => End::Final,
+                // Beyond the limit, an opaque redirect, or unusable host evidence.
+                _ => End::Failed,
+            });
+        }
     };
-    // A browser's manual redirect is opaque: it exposes neither a `Location` to follow
-    // nor a status to read as the final response. Letting the platform follow it would
-    // skip the credential and downgrade rules, so a host that cannot observe a redirect
-    // makes the call unsuccessful.
-    if refusal.code() == Code::OpaqueRedirect {
-        return Err(End::Failed);
+    let origin = |request: &PreparedRequest| uri::origin(request.target()).map_err(|_| End::Failed);
+    *left_origin = *left_origin || origin(sent)? != origin(&next)?;
+    // Under OA31-115 the invocation cannot resume carrying a credential once it has
+    // left the destination origin. The client identifies the applied credentials that
+    // Location repeats, including a query credential on a return to its allowed origin.
+    if *left_origin && !next.credential_schemes().is_empty() {
+        return Err(End::Final);
     }
-    Err(match refusal.reason() {
-        // An https to http hop is not followed, nor a `Location` that is not a URI
-        // reference or resolves to a URL that cannot be sent: the 3xx is the final response.
-        Some(DiagnosticReason::Redirect(
-            RedirectRefusal::Downgrade | RedirectRefusal::Location,
-        )) => End::Final,
-        // More redirects than the limit, incomplete header evidence, or evidence the
-        // client cannot admit.
-        _ => End::Failed,
-    })
+    Ok(next)
 }
 
 /// Whether `outcome` is a redirect the kinds do not follow, its 3xx the final response: one
 /// `Location` field that is not a URI reference or resolves to a URL that cannot be sent,
-/// several `Location` field lines, or a redirect from `https` to `http`. A status that is not
-/// a redirect, header evidence that is not complete, and no `Location` are the client
-/// step's to answer.
+/// or a redirect from `https` to `http`. The client handles status eligibility, incomplete
+/// header evidence, and absent or repeated `Location` fields.
 fn unfollowable(sent: &PreparedRequest, outcome: &Outcome) -> bool {
     let (Some(status), Some(headers)) = (outcome.status(), outcome.headers()) else {
         return false;
@@ -88,12 +94,9 @@ fn unfollowable(sent: &PreparedRequest, outcome: &Outcome) -> bool {
     let mut locations = headers
         .iter()
         .filter(|h| h.name().eq_ignore_ascii_case("location"));
-    let Some(location) = locations.next() else {
+    let (Some(location), None) = (locations.next(), locations.next()) else {
         return false;
     };
-    if locations.next().is_some() {
-        return true;
-    }
     let Some(next) = std::str::from_utf8(location.value())
         .ok()
         .and_then(|reference| next_target(reference, sent.target()))
@@ -260,7 +263,7 @@ mod tests {
         ] {
             let outcome = outcome(sent, status, location, delivery, opaque).await;
             assert_eq!(
-                name(&step(sent, &outcome)),
+                name(&step(sent, &outcome, &mut false)),
                 expected,
                 "{status} {location:?} {delivery:?} {opaque}"
             );

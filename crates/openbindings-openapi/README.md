@@ -1018,9 +1018,8 @@ authorize retry.
 A 301, 302, 303, 307 or 308 with a `Location` is followed, up to 20 times. The client
 derives each next request with `PreparedRequest::follow_redirect`, and the adapter sends it
 through the same `Transport::execute` as a separate call, so every hop passes the host's
-admission and destination policy. The adapter first decides by the kinds' URL rules
-whether a redirect is followed at all, below; the client then applies these rules, which
-the adapter does not repeat:
+admission and destination policy. The adapter applies the kinds' URL checks before the
+client derives the next request. It also applies the invocation's credential history.
 
 - **Methods and content.** A 303 changes every method but GET and HEAD to GET without
   content; 301 and 302 turn POST into GET without content; otherwise the method and
@@ -1028,15 +1027,15 @@ the adapter does not repeat:
   `Content-Encoding`, `Content-Language` and `Content-Location`, so a 3.1 GET that
   carries content keeps it, and its content fields, on a 303.
 - **Target.** `Location` resolves against the request's target as a URI reference, and
-  its fragment is dropped. The result is the next target exactly: no query pair is added
-  or removed, so a query API key reaches the next request only when `Location` carries
-  it.
+  its fragment is dropped. A followed hop uses that target as given. The client refuses
+  to follow a `Location` carrying an applied query API key beyond its origin grant.
+  The adapter also stops a hop that would carry such a key after leaving the destination
+  origin, even on a return (OA31-115). In either case the 3xx is the final response.
 - **Credentials.** A credential goes only on requests to the destination origin. On the
   same origin (scheme, host and effective port, compared lowercase) the request keeps its
-  header and cookie credentials. On another origin every credential the request carries is removed,
-  wherever it was applied, together with every `Authorization` and `Cookie` field, and it
-  does not return on a later hop back to the original origin. The same rule applies
-  to every declared header parameter (OA31-115). `Accept` and the content of a
+  header and cookie credentials. The client drops them on the first hop to another
+  origin, along with sensitive fields, including every header parameter the adapter marks
+  under OA31-115. These fields stay absent on later hops. `Accept` and the content of a
   followed 307 or 308 are repeated.
 - **Limit.** At most `Limits::redirects` redirects are followed, taken from
   `Options.limits`: 20 by default, the Fetch standard's limit. A lower setting applies; a
@@ -1045,8 +1044,7 @@ the adapter does not repeat:
 Cancellation is checked between hops, and dropping the invocation still cancels the hop in
 progress. Each hop is a new request the server asked for, not a replay.
 
-A redirect that is not followed, decided before the limit applies, so neither the limit
-nor the client's own reading of a URL changes it:
+The adapter checks URL validity and scheme downgrades before the redirect limit.
 
 - **An https to http redirect** is not followed. That 3xx is the final response and is
   read under the outcome rules: a non-2xx that completes with

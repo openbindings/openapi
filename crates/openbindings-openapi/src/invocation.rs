@@ -196,6 +196,8 @@ pub struct InvocationFuture<'a, T: Transport> {
     plan: Option<Plan>,
     /// Redirects followed so far.
     hops: usize,
+    /// Whether any followed redirect left the destination origin (OA31-115).
+    left_origin: bool,
     emitting: Option<Emit>,
     control: openbindings_invocation::Cancellation,
     cancellation: Cancellation,
@@ -374,7 +376,7 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         InvocationError::execution_failed()
                     }));
                 }
-                match redirect::step(&sent, &outcome) {
+                match redirect::step(&sent, &outcome, &mut this.left_origin) {
                     Ok(next) => {
                         // Cancellation is checked between hops, before the transport is
                         // entered again.
@@ -450,6 +452,7 @@ impl<T: Transport> BindingInvoker for OpenApi<T> {
             sent: None,
             plan: None,
             hops: 0,
+            left_origin: false,
             emitting: None,
             control: work.cancelled(),
             cancellation: Cancellation::default(),
