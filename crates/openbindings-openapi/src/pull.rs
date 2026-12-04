@@ -1732,7 +1732,7 @@ impl<'a> Pull<'a> {
                         entries.push(object(BTreeMap::from([
                             ("reasonCode", text(&crate::qualified(code))?),
                             ("message", text(&format!(
-                                "The form member {} takes canonical Base64. {}",
+                                "The form member {} takes canonical Base64. {} Its other schema constraints are left out.",
                                 crate::stop::quoted(name), if urlencoded {
                                     "The URL-encoded field sends the Base64 text (OA31-085, OA30-020)."
                                 } else {
@@ -2543,32 +2543,46 @@ fn schema_changes(side: &str, old: Option<JsonRef<'_>>, new: JsonRef<'_>) -> Str
 }
 
 fn only_optional_additions(old: JsonRef<'_>, new: JsonRef<'_>) -> bool {
-    let (Some(before), Some(after)) = (old.get("properties"), new.get("properties")) else {
+    let closed = |s: JsonRef<'_>| {
+        s.get("type").and_then(|v| v.as_str()) == Some("object")
+            && s.get("additionalProperties").and_then(|v| v.as_bool()) == Some(false)
+    };
+    let Some(after) = new.get("properties") else {
         return false;
     };
-    let closed =
-        |s: JsonRef<'_>| s.get("additionalProperties").and_then(|v| v.as_bool()) == Some(false);
-    closed(old)
-        && closed(new)
-        && before.members().zip(after.members()).is_some_and(|(b, a)| {
-            b.len() < a.len()
-                && b.into_iter().all(|m| {
-                    m.name.as_str().and_then(|n| after.get(n)).is_some_and(|v| {
-                        m.value.to_owned().semantic_eq(&v.to_owned()) == Some(true)
-                    })
-                })
-        })
-        && old.members().zip(new.members()).is_some_and(|(b, a)| {
-            b.len() == a.len()
-                && b.into_iter().all(|m| {
-                    m.name.as_str().is_some_and(|n| {
-                        n == "properties"
-                            || new.get(n).is_some_and(|v| {
-                                m.value.to_owned().semantic_eq(&v.to_owned()) == Some(true)
-                            })
-                    })
-                })
-        })
+    if !closed(old) || !closed(new) {
+        return false;
+    }
+    let before = old.get("properties");
+    let Some(after_count) = after.members().map(|m| m.len()) else {
+        return false;
+    };
+    let before_members = before.and_then(|v| v.members());
+    if before_members.as_ref().map_or(0, |m| m.len()) >= after_count {
+        return false;
+    }
+    let unchanged = |member: openbindings::JsonMember<'_>, object: JsonRef<'_>| {
+        member
+            .name
+            .as_str()
+            .and_then(|name| object.get(name))
+            .is_some_and(|value| {
+                member.value.to_owned().semantic_eq(&value.to_owned()) == Some(true)
+            })
+    };
+    before_members
+        .into_iter()
+        .flatten()
+        .all(|m| unchanged(m, after))
+        && old
+            .members()
+            .zip(new.members())
+            .is_some_and(|(before_keys, after_keys)| {
+                before_keys.len() + usize::from(before.is_none()) == after_keys.len()
+                    && before_keys
+                        .into_iter()
+                        .all(|m| m.name.as_str() == Some("properties") || unchanged(m, new))
+            })
 }
 
 /// Report JSON Pointers relative to the two schemas. Keep the changed required

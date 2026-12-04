@@ -2113,3 +2113,15 @@ async fn requiring_or_removing_a_nested_named_schema_member_is_breaking() {
         );
     }
 }
+
+#[tokio::test]
+async fn the_first_optional_property_of_a_closed_named_schema_is_non_breaking() {
+    let mut api = parse(STORAGE);
+    api["components"]["schemas"]["Sku"] = json!({"type":"object","additionalProperties":false});
+    let document = adopted(KIND_31, &api.to_string()).await;
+    api["components"]["schemas"]["Sku"]["properties"] = json!({"lot":{"type":"integer"}});
+    let (result, _) = report(described(&document, &api)).await;
+    let row = entry(&result, "Sku");
+    assert_eq!(row["change"], "non-breaking", "{row}");
+    assert!(row["message"].as_str().unwrap().contains("/properties/lot"));
+}
