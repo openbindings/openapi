@@ -1770,14 +1770,14 @@ can see. The report stays incomplete and blocks `--prune`.
 | --- | --- |
 | Member map, data and schemas as pull would write them now, `x-` members, the author's response adaptation and an author's `media` for pull's key aside | `current` |
 | A side pull writes that differs | `stale`, proposing that side's binding data and schemas whole |
-| An author's member map whose slots name a parameter the target no longer declares, or lack a newly required parameter or body, or whose `media` the declarations now reject or need | `stale`, proposing that change to the data, `change: breaking`, and the input the repaired map gives where the operation's differs; a `media` goes with the request body |
+| An author's member map whose slots name a parameter the target no longer declares, or lack a newly required parameter or body, or whose `media` the declarations now reject or need | `stale`, proposing that change to the data and the input the repaired map gives where the operation's differs; a `media` goes with the request body |
 | An author's member map that such a change would still leave unusable, as a call admits a binding | `unassessed`, `binding-repair-unavailable` |
 | An author's member map giving the operation's input | `current` |
 | An author's member map giving another input | `stale`, proposing that input |
 | An author's member map with `"*"` beside members the body's schema may not admit, or gathering a body pull has no schema for | `unassessed`, `input-map-not-assessed`, saying which |
 | Input passed as the native request | `unassessed`, `input-not-mapped` |
 | An author's output member map giving the operation's output | `current` |
-| An author's output member map giving another output | `stale`, proposing that output; `non-breaking` where the operation declares none, `dangerous` otherwise |
+| An author's output member map giving another output | `stale`, proposing that output with its directional change class |
 | An author's output member map with `"*"` where not every success response declares content, or beside header members the content's schema may not admit; or `failure`, with an operation output other than the 2xx's | `unassessed`, `output-adapted`, saying which |
 | A side differing only in members pull cannot judge | `unassessed`, `only-unjudged-members`, naming each member |
 | A matching whole-output external reference with current binding data and input, as described above | `unassessed`, `only-unjudged-members`, naming the absolute URI |
@@ -1790,20 +1790,19 @@ can see. The report stays incomplete and blocks `--prune`.
 | A `path` and `method` naming no target the source enumerates | `unmatched`, `target-absent` |
 | Any other data | `unmatched`, `binding-data-unrecognized` |
 
-A proposal's `change` is `non-breaking` when the new input only adds optional members, or
-an output appears where none was declared; `breaking` when it leaves out a member,
-requires a new one at any depth (a top-level member, or a member of an object schema the
-input reaches through `properties` and `items`, where a reference spelled alike on both
-sides is judged at the schema's own entry), removes the output, or changes an author's
-data, since a caller that satisfied the old input may fail (the source-puller
-interface's `breaking`); `dangerous` otherwise. A proposal that changes a constant every request carries, adding, removing or
-changing one, is `dangerous` at least, whatever the input's change. A proposal never carries the operation's `description`, the binding's
+Pull uses the SDK's directional schema comparison to classify an established difference.
+The existing operation is the target contract and the proposed realization is the candidate.
+The proposed input must accept every input the old contract accepted. The existing output
+must admit every output the proposal can produce. An incompatible verdict is `breaking`.
+Other differences are `dangerous`, including a compatible change, a data-only repair and
+a slot present on only one side. An indeterminate or failed directional comparison gives
+`dangerous` because incompatibility has not been established. If the earlier identity
+comparison cannot establish a difference, the existing row remains `unassessed`. A proposal never carries the operation's `description`, the binding's
 `preference` or `idempotent`, or the author's `x-` members, response adaptation and
 `media` for pull's key, which it keeps. Each `schemas` entry the document already holds under a key a report entry
 relies on is listed too. A `stale` named schema includes the proposed schema and the
-JSON Pointers that differ. Removing a property or requiring a new one is `breaking`.
-Adding only optional properties to a closed object is `non-breaking`. Other changes,
-including a change of type, are `dangerous`. Comparisons follow the comparison profile's identical mode with the source
+JSON Pointers that differ. A named schema uses the directions of the slots that reach it, including through
+another named schema. An incompatible verdict in either applicable direction is `breaking`. Comparisons follow the comparison profile's identical mode with the source
 puller's reference rule: a reference to a relocated key, spelled the same at the same
 place on both sides, is a leaf, so a change behind it is reported once, at the schema's
 own entry; every other reference is followed. When corresponding references show that a

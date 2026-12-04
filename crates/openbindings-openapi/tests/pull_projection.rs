@@ -1300,7 +1300,7 @@ async fn a_changed_schema_is_reported_once_at_its_entry_and_a_new_operation_need
     }
     let sku = entry(&result, "Sku");
     assert_eq!(sku["status"], "stale");
-    assert_eq!(sku["change"], "dangerous");
+    assert_eq!(sku["change"], "breaking");
     assert!(
         sku["message"]
             .as_str()
@@ -1504,7 +1504,7 @@ async fn a_constant_pull_would_not_write_is_kept_as_the_authors() {
     let (result, _) = report(described(&document, &moved)).await;
     let list = entry(&result, "list.api");
     assert_eq!(list["status"], "stale", "{result}");
-    assert_eq!(list["change"], "dangerous");
+    assert_eq!(list["change"], "breaking");
     assert_eq!(
         list["proposal"],
         json!({"input": {"type": "object", "properties": {"q": {"type": "string", "maxLength": 64}},
@@ -1705,7 +1705,7 @@ async fn authored_maps_are_judged_around_what_pull_cannot_carry() {
     let (result, pulled) = report(document(&api)).await;
     let upload = entry(&result, "upload.api");
     assert_eq!(upload["status"], "stale", "{result}");
-    assert_eq!(upload["change"], "dangerous");
+    assert_eq!(upload["change"], "breaking");
     assert_eq!(
         upload["proposal"],
         json!({"input": {"type": "object", "properties": {
@@ -1811,10 +1811,7 @@ async fn an_output_map_gives_an_object_of_the_content_and_header_fields() {
     };
     // An output where the operation declares none only adds to what callers receive.
     for key in ["named", "spread", "optional"] {
-        assert_eq!(
-            entry(&result, &format!("{key}.api"))["change"],
-            "non-breaking"
-        );
+        assert_eq!(entry(&result, &format!("{key}.api"))["change"], "dangerous");
     }
     let string = json!({"type": "string"});
     assert_eq!(
@@ -1872,7 +1869,7 @@ async fn an_output_map_gives_an_object_of_the_content_and_header_fields() {
     let (result, _) = report(described(&applied, &api)).await;
     let spread = entry(&result, "spread.api");
     assert_eq!(spread["status"], "stale", "{result}");
-    assert_eq!(spread["change"], "dangerous");
+    assert_eq!(spread["change"], "breaking");
     assert!(
         spread["proposal"]["output"]["allOf"][1]
             .get("required")
@@ -2008,7 +2005,7 @@ async fn adapted_responses_and_native_inputs_are_the_authors() {
     );
     let native = entry(&result, "native");
     assert_eq!(native["status"], "stale");
-    assert_eq!(native["change"], "breaking");
+    assert_eq!(native["change"], "dangerous");
     // The declarations choose the media themselves, so `media` goes.
     assert_eq!(
         native["proposal"]["data"],
@@ -2088,6 +2085,71 @@ async fn referenced_form_schemas_and_members_serialize_like_inline_declarations(
 }
 
 #[tokio::test]
+async fn stale_schemas_use_the_compatibility_direction_of_each_slot() {
+    let object = json!({"type":"object","additionalProperties":false,
+        "properties":{"n":{"type":"string"}}});
+    let mut required = object.clone();
+    required["required"] = json!(["n"]);
+    let mut typed = object.clone();
+    typed["properties"]["n"]["type"] = json!("integer");
+    let mut added = object.clone();
+    added["properties"]["lot"] = json!({"type":"integer"});
+    let mut annotated = object.clone();
+    annotated["description"] = json!("Warehouse lot.");
+    for named in [false, true] {
+        for (input, output) in [(true, false), (false, true), (true, true)] {
+            let description = |schema: &Value| {
+                let mut api = json!({"openapi":"3.1.0","info":{"title":"Lots","version":"1"},
+                    "servers":[{"url":"https://lots.example"}],
+                    "paths":{"/lots":{"post":{"operationId":"lots","responses":{"200":{"description":"ok"}}}}}});
+                let reference = json!({"$ref":"#/components/schemas/Lot"});
+                let slot = if named {
+                    api["components"]["schemas"]["Lot"] = schema.clone();
+                    &reference
+                } else {
+                    schema
+                };
+                let operation = &mut api["paths"]["/lots"]["post"];
+                if input {
+                    operation["requestBody"] =
+                        json!({"required":true,"content":{"application/json":{"schema":slot}}});
+                }
+                if output {
+                    operation["responses"]["200"]["content"] =
+                        json!({"application/json":{"schema":slot}});
+                }
+                api
+            };
+            let document = adopted(KIND_31, &description(&object).to_string()).await;
+            for (schema, change) in [
+                (&typed, Some("breaking")),
+                (
+                    &required,
+                    Some(if input { "breaking" } else { "dangerous" }),
+                ),
+                (&added, Some("dangerous")),
+                (&annotated, None),
+            ] {
+                let (result, _) = report(described(&document, &description(schema))).await;
+                let row = entry(&result, if named { "Lot" } else { "lots.api" });
+                assert_eq!(
+                    row["change"].as_str(),
+                    change,
+                    "input {input} output {output} named {named}: {row}"
+                );
+                assert_eq!(
+                    row["status"],
+                    if change.is_some() { "stale" } else { "current" }
+                );
+                if named {
+                    assert_eq!(entry(&result, "lots.api")["status"], "current");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn requiring_or_removing_a_nested_named_schema_member_is_breaking() {
     let mut api = parse(STORAGE);
     api["components"]["schemas"]["Sku"]["properties"]["lot"] =
@@ -2115,13 +2177,13 @@ async fn requiring_or_removing_a_nested_named_schema_member_is_breaking() {
 }
 
 #[tokio::test]
-async fn the_first_optional_property_of_a_closed_named_schema_is_non_breaking() {
+async fn the_first_optional_property_of_a_closed_named_schema_is_dangerous() {
     let mut api = parse(STORAGE);
     api["components"]["schemas"]["Sku"] = json!({"type":"object","additionalProperties":false});
     let document = adopted(KIND_31, &api.to_string()).await;
     api["components"]["schemas"]["Sku"]["properties"] = json!({"lot":{"type":"integer"}});
     let (result, _) = report(described(&document, &api)).await;
     let row = entry(&result, "Sku");
-    assert_eq!(row["change"], "non-breaking", "{row}");
+    assert_eq!(row["change"], "dangerous", "{row}");
     assert!(row["message"].as_str().unwrap().contains("/properties/lot"));
 }

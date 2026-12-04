@@ -450,12 +450,12 @@ async fn a_changed_schema_is_proposed_and_what_cannot_be_judged_is_unassessed() 
         ]
     );
     let entries = result["report"]["existing"].as_array().unwrap();
-    assert_eq!(entries[1]["change"], "dangerous");
+    assert_eq!(entries[1]["change"], "breaking");
     assert_eq!(
         entries[1]["proposal"],
         json!({"output": offered("get_parcels_parcelId", "output")})
     );
-    assert_eq!(entries[2]["change"], "dangerous");
+    assert_eq!(entries[2]["change"], "breaking");
     assert_eq!(
         entries[2]["proposal"],
         json!({"input": offered("health", "input")})
@@ -463,7 +463,7 @@ async fn a_changed_schema_is_proposed_and_what_cannot_be_judged_is_unassessed() 
     // The input is judged around `body`, which the projection does not carry whole: the
     // rest differs, so pull proposes its own input, keeping the operation's own schema for
     // `body` where it declares one, and names what it left unjudged.
-    assert_eq!(entries[3]["change"], "dangerous");
+    assert_eq!(entries[3]["change"], "breaking");
     assert_eq!(
         entries[3]["proposal"],
         json!({"input": offered("lossy", "input")})
@@ -532,7 +532,7 @@ async fn a_changed_schema_is_proposed_and_what_cannot_be_judged_is_unassessed() 
         .find(|e| e["binding"] == "lossy.api")
         .unwrap();
     assert_eq!(lossy["status"], "stale", "{result}");
-    assert_eq!(lossy["change"], "non-breaking");
+    assert_eq!(lossy["change"], "dangerous");
     assert_eq!(lossy["proposal"]["input"]["properties"]["body"], body);
     assert_eq!(
         lossy["proposal"]["input"]["properties"]["dry"],
@@ -577,10 +577,10 @@ async fn a_change_is_classified_by_its_effect_on_callers() {
     let fields = json!({"name": "fields", "in": "query", "schema": {"type": "string"}});
     for (parameters, change, slots) in [
         // A new optional parameter: a caller of the old input is unaffected.
-        (json!([path, query(false), fields]), "non-breaking", Some(2)),
-        // A parameter made required, or one removed, can fail a caller.
+        (json!([path, query(false), fields]), "dangerous", Some(2)),
+        // Requiring the parameter excludes an old input. For removal the SDK gives no incompatible verdict.
         (json!([path, query(true)]), "breaking", None),
-        (json!([path]), "breaking", Some(0)),
+        (json!([path]), "dangerous", Some(0)),
     ] {
         let (result, _) = report(pulled_with(parameters.clone())).await;
         let entry = result["report"]["existing"]
@@ -1354,7 +1354,7 @@ async fn an_author_s_media_for_the_key_pull_projects_is_kept() {
     let (result, _) = report(moved).await;
     let put = entry(&result, "putNoteText.api");
     assert_eq!(put["status"], "stale");
-    assert_eq!(put["change"], "non-breaking");
+    assert_eq!(put["change"], "dangerous");
     assert_eq!(
         put["proposal"]["data"],
         json!({"path": "/notes/{id}/text", "method": "put", "media": "text/plain; charset=utf-8",
@@ -1417,9 +1417,7 @@ async fn an_author_s_media_for_the_key_pull_projects_is_kept() {
 #[tokio::test]
 async fn a_member_newly_required_at_any_depth_is_breaking() {
     // The source-puller interface's `breaking`: a caller that satisfied the old input may
-    // fail. A member the body newly requires, however deep, is such a change; another
-    // change inside the body, such as a member's type, cannot be classified, so it is
-    // dangerous.
+    // fail. Newly required members and incompatible member types both break old inputs.
     let tasks = |task: Value| {
         json!({
             "openapi": "3.1.0",
@@ -1471,7 +1469,7 @@ async fn a_member_newly_required_at_any_depth_is_breaking() {
         // A member's type changes, and nothing newly required.
         (
             task(json!(["title"]), json!(["text"]), "integer"),
-            "dangerous",
+            "breaking",
         ),
         // A requirement dropped: an old caller still satisfies the new input.
         (task(json!([]), json!(["text"]), "string"), "dangerous"),
