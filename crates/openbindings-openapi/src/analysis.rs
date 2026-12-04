@@ -544,7 +544,7 @@ impl Profile {
             .map_or(0, crate::media::RequestMedia::retained_bytes)
             .saturating_add(self.accept.as_ref().map_or(0, String::len));
         let security = self.security.iter().fold(media, |n, a| {
-            let annotations = a.oauth2.values().map(String::len).sum::<usize>();
+            let annotations = a.oauth2.values().map(String::len).chain(a.descriptions.iter().map(|(name,text)| name.len() + text.len() + 64)).sum::<usize>();
             a.schemes
                 .keys()
                 .fold(n.saturating_add(72 + annotations), |n, k| {
@@ -1718,6 +1718,10 @@ fn alternatives(
             }
             if !alternative.fields.insert((location, compared.clone())) {
                 defects.push(Defect::Shared(location, compared));
+            }
+            if let Some(text) = r.declaration.target.get("description")
+                && let Some(text) = text.as_str().filter(|text| !text.trim().is_empty()) {
+                alternative.descriptions.insert(r.name.clone(), format!("{}\n\n{text}", family.description()));
             }
             alternative.schemes.insert(r.name.clone(), family);
         }

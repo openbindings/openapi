@@ -1122,3 +1122,13 @@ async fn a_name_no_scheme_answers_to_disables_only_its_alternative() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_credential_prompt_includes_the_scheme_description() {
+    let mut doc = document("3.1.2");
+    doc["components"]["securitySchemes"]["Token"]["description"] = json!("Use the service account token.");
+    let src = source(KIND_31, &doc, None);
+    let error = send(&src, "/either", None).await.unwrap_err();
+    let value = challenge(&error).to_string();
+    assert!(value.contains(r"A bearer token, sent in the Authorization header.\n\nUse the service account token."), "{value}");
+}

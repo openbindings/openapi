@@ -43,7 +43,7 @@ pub(crate) enum Family {
 }
 impl Family {
     /// What a challenge says the credential is.
-    fn description(self) -> &'static str {
+    pub(crate) fn description(self) -> &'static str {
         match self {
             Self::Bearer => "A bearer token, sent in the Authorization header.",
             Self::Basic => {
@@ -184,6 +184,7 @@ pub(crate) struct Alternative {
     pub fields: BTreeSet<(&'static str, String)>,
     /// Each OAuth 2.0 or OpenID Connect scheme's `oauth2` annotation, as JSON text.
     pub oauth2: BTreeMap<String, String>,
+    pub descriptions: BTreeMap<String, String>,
     pub defective: bool,
     /// Whether it names a scheme the kinds exclude, which makes it unusable (OA31-098).
     pub excluded: bool,
@@ -613,7 +614,7 @@ fn challenge(
                     .iter()
                     .map(|(name, family)| {
                         let secret = Secret {
-                            description: family.description(),
+                            description: profile.security[i].descriptions.get(name).map_or(family.description(), String::as_str),
                             basic: *family == Family::Basic,
                             oauth2: profile.security[i].oauth2.get(name).map(String::as_str),
                         };
