@@ -339,7 +339,7 @@ type Classified = (String, String, Vec<String>);
 enum Verdict {
     Same,
     Different,
-    /// The comparison could not finish, as on a reference cycle or an unresolved reference.
+    /// The comparison could not finish, as on an unsupported cycle or an unresolved reference.
     Unassessed,
 }
 

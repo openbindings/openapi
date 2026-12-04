@@ -1809,9 +1809,12 @@ or output, relies on every key the schemas it carries reach. A binding judged wi
 such a proposal, or one realizing an existing operation, relies only on the keys its
 comparison kept as leaves, and a listed entry's comparison may rely on further keys in
 turn. So a document holding the source's `Item` as `WarehouseItem`, beside an `Item` of
-its own, has that `Item` neither listed nor judged stale. A comparison that cannot finish, such as one
-through a reference cycle, makes the entry unassessed. Annotations an author adds never
-make an entry stale.
+its own, has that `Item` neither listed nor judged stale. Identical mode compares
+the structure of guarded cycles through `properties`, `additionalProperties` or
+`items`, including when the document uses different definition names. An unguarded
+cycle, a closing reference with a constraining sibling, or an `allOf` merge through
+a cycle leaves the comparison unassessed. Annotations an author adds never make an
+entry stale.
 
 The supported profile uses GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS and anonymous bodyless TRACE, declared
 HTTP(S) servers with variables and relative URLs or a caller's base URL, path, query,
