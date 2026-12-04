@@ -18,7 +18,8 @@
   legacy pattern escapes, and reports the location of omitted constraints.
   Schema proposals identify nested differences and mark an incompatible
   directional comparison as breaking. An unchecked request schema names the
-  bundling remedy when the description needs an external file.
+  bundling remedy when the description needs an external file. Losses and omissions
+  list their missing files in `details.inventory.requiredResources`.
 - Pull names its request media choice, unusable response keys, array cookies
   and host-like relative server URLs. Credential challenges follow document
   order and include the scheme description. OAuth and OpenID Connect annotations

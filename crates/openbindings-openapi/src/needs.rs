@@ -24,7 +24,7 @@ pub(crate) struct Needs {
     /// One sentence per source location and cause, including the keyword pointer.
     facts: BTreeSet<String>,
     /// Fragment-free resource names at unresolved external edges.
-    resources: BTreeSet<String>,
+    pub(crate) resources: BTreeSet<String>,
 }
 impl Needs {
     /// Record what a failed resolution names: the resource whose representation was not

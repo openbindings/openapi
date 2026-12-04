@@ -914,6 +914,32 @@ async fn what_an_unresolved_reference_needs_is_named_by_its_absolute_uri() {
                 "{version}"
             );
         }
+        let files = |entry: &Value| entry["details"]["inventory"]["requiredResources"].clone();
+        let search_entry = omitted
+            .iter()
+            .find(|e| e["details"]["target"] == "/paths/~1search/get")
+            .unwrap();
+        assert_eq!(
+            files(search_entry),
+            json!([
+                "https://specs.example.test/api/common/limits.json",
+                "https://specs.example.test/api/v1/shared.json"
+            ])
+        );
+        let draft_entry = sdk::added(&result)
+            .into_iter()
+            .find(|e| e["binding"] == "draft.api")
+            .unwrap();
+        let body_loss = draft_entry["lossy"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["reasonCode"] == "openbindings.openapi.request-body-not-sendable")
+            .unwrap();
+        assert_eq!(
+            files(body_loss),
+            json!(["https://specs.example.test/api/v1/note.json"])
+        );
         let search = message(&omitted, "/paths/~1search/get");
         let once = |message: &str, reference: &str, pointer: &str| {
             assert_eq!(
@@ -968,6 +994,14 @@ async fn what_an_unresolved_reference_needs_is_named_by_its_absolute_uri() {
         let result = sdk::pulled(&OpenApi::default(), kind, &embedded).await;
         let json = sdk::result_json(&result);
         let omitted = json["report"]["omitted"].as_array().unwrap().clone();
+        let search_entry = omitted
+            .iter()
+            .find(|e| e["details"]["target"] == "/paths/~1search/get")
+            .unwrap();
+        assert_eq!(
+            files(search_entry),
+            json!(["../common/limits.json", "./shared.json"])
+        );
         let search = message(&omitted, "/paths/~1search/get");
         once(
             &search,
@@ -1197,4 +1231,32 @@ async fn bundling_a_missing_request_schema_restores_input_checking() {
     assert!(!accepts_text(
         &result["additions"]["operations"]["addLot"]["input"]
     ));
+}
+
+#[tokio::test]
+async fn split_description_names_both_missing_files_in_structured_report_details() {
+    // Round 4: one missing file hides a path, the other hides an offered response schema.
+    let doc = json!({"openapi":"3.1.0","info":{"title":"Split","version":"1"},
+        "servers":[{"url":"http://127.0.0.1:19802"}],
+        "paths":{"/health":{"$ref":"paths.json#/health"},
+            "/docs":{"get":{"operationId":"listDocuments","responses":{"200":{"description":"ok",
+                "content":{"application/json":{"schema":{"$ref":"schemas/common.json#/Doc"}}}}}}}}});
+    let result = pulled(&OpenApi::default(), &doc.to_string()).await;
+    let report = &sdk::result_json(&result.result)["report"];
+    let files = |entry: &Value| entry["details"]["inventory"]["requiredResources"].clone();
+    assert_eq!(
+        files(&report["limitation"]),
+        json!(["https://descriptions.example.invalid/paths.json"])
+    );
+    let added = &report["added"][0];
+    assert_eq!(added["binding"], "listDocuments.api");
+    let loss = &added["lossy"][0];
+    assert_eq!(
+        loss["reasonCode"],
+        "openbindings.openapi.schema-not-projected"
+    );
+    assert_eq!(
+        files(loss),
+        json!(["https://descriptions.example.invalid/schemas/common.json"])
+    );
 }

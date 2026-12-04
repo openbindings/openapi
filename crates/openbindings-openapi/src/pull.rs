@@ -1454,8 +1454,15 @@ impl<'a> Pull<'a> {
         let key = key.as_deref();
         let projection = match (&unit.profile, &self.projections[index]) {
             (Err(reason), _) | (Ok(_), Some(Err(reason))) => {
-                let message = self.explained(unit, reason)?;
-                return self.omit(key, reason, &message, unit);
+                let (message, needs) =
+                    explain_with_resources(self.prepared, unit, reason, self.control)?;
+                return self.omit_with_details(
+                    key,
+                    reason,
+                    &message,
+                    unit,
+                    resource_details(&needs),
+                );
             }
             (Ok(_), Some(Ok(projection))) => projection,
             (Ok(_), None) => {
@@ -1473,12 +1480,12 @@ impl<'a> Pull<'a> {
                 "The document already has binding {binding_key}, bound to source {}, under this target's generated key.",
                 holder.source_key()
             );
-            return self.omit_holding(
+            return self.omit_with_details(
                 Some(key),
                 "binding-key-occupied",
                 &message,
                 unit,
-                Some(&binding_key),
+                BTreeMap::from([("binding", text(&format!("bindings/{binding_key}"))?)]),
             );
         }
         let data = projection.data.text().to_owned();
@@ -1661,10 +1668,17 @@ impl<'a> Pull<'a> {
                 {
                     message = format!("{reason} The input leaves out the optional body.");
                 }
-                entries.push(object(BTreeMap::from([
+                let mut loss = BTreeMap::from([
                     ("reasonCode", text(&crate::qualified(code))?),
                     ("message", text(&message)?),
-                ]))?);
+                ]);
+                if let Some(needs) = needs {
+                    let details = resource_details(&needs);
+                    if !details.is_empty() {
+                        loss.insert("details", object(details)?);
+                    }
+                }
+                entries.push(object(loss)?);
             }
             entry.insert("lossy", array(entries)?);
         }
@@ -1761,27 +1775,23 @@ impl<'a> Pull<'a> {
         message: &str,
         unit: &analysis::Unit,
     ) -> Result<(), Error> {
-        self.omit_holding(key, reason, message, unit, None)
+        self.omit_with_details(key, reason, message, unit, BTreeMap::new())
     }
-    /// [`Self::omit`], with `details.binding` labelling the binding that holds the target's
-    /// binding key, when one does.
-    fn omit_holding(
+    /// An omission with the evidence for its cause alongside the target.
+    fn omit_with_details(
         &mut self,
         key: Option<&str>,
         reason: &str,
         message: &str,
         unit: &analysis::Unit,
-        holder: Option<&str>,
+        mut details: BTreeMap<&'static str, Json>,
     ) -> Result<(), Error> {
         // A reason several rules decide names the one that applies to this target.
         let excluded = match exclusion(reason) {
             Some((rule, _)) => Some(self.rule(unit, reason, rule)?),
             None => None,
         };
-        let mut details = BTreeMap::from([("target", text(&unit.source_ref)?)]);
-        if let Some(holder) = holder {
-            details.insert("binding", text(&format!("bindings/{holder}"))?);
-        }
+        details.insert("target", text(&unit.source_ref)?);
         let mut entry = BTreeMap::from([
             (
                 "status",
@@ -2138,13 +2148,22 @@ pub(crate) fn explained(
     reason: &str,
     control: &dyn WorkControl,
 ) -> Result<String, Error> {
+    explain_with_resources(prepared, unit, reason, control).map(|(message, _)| message)
+}
+
+fn explain_with_resources(
+    prepared: &analysis::Prepared,
+    unit: &analysis::Unit,
+    reason: &str,
+    control: &dyn WorkControl,
+) -> Result<(String, crate::needs::Needs), Error> {
     let document = &prepared.document;
     let operation = &unit.operation;
     let needs = crate::needs::of_target(document, operation, prepared.kind, control)?;
     if reason == "operation-description-unavailable"
         && let Some(cause) = needs.sentence()
     {
-        return Ok(cause);
+        return Ok((cause, needs));
     }
     let mut message = profile_message(reason).to_owned();
     let mut add = |said: &str| {
@@ -2173,9 +2192,12 @@ pub(crate) fn explained(
                     .iter()
                     .find(|p| p.required() && analysis::array_cookie(document, prepared.kind, p))
             {
-                return Ok(format!(
-                    "The required cookie parameter {} is an array and cannot be sent as a single cookie pair (OA31-072).",
-                    crate::stop::quoted(param.name())
+                return Ok((
+                    format!(
+                        "The required cookie parameter {} is an array and cannot be sent as a single cookie pair (OA31-072).",
+                        crate::stop::quoted(param.name())
+                    ),
+                    Default::default(),
                 ));
             }
         }
@@ -2191,7 +2213,7 @@ pub(crate) fn explained(
                         && let Some((key,_)) = content.members().into_iter().flatten().find(|(key, _)| {
                             !keys.contains(key) || !matches!(crate::media::accept(std::iter::once(*key)), Ok(Some(field)) if analysis::field_value(&field))
                         }) {
-                        return Ok(format!("Response {} declares the unusable media key {} (OA31-105).", response.status, crate::stop::quoted(key)));
+                        return Ok((format!("Response {} declares the unusable media key {} (OA31-105).", response.status, crate::stop::quoted(key)), Default::default()));
                     }
                 }
             }
@@ -2245,7 +2267,7 @@ pub(crate) fn explained(
     if let Some(sentence) = needs.sentence() {
         add(&sentence);
     }
-    Ok(message)
+    Ok((message, needs))
 }
 
 /// The rule of the kinds that leaves webhooks out of the targets; the 3.0 kind
@@ -2864,6 +2886,20 @@ fn requires(profile: &analysis::Profile, location: &str, name: &str) -> bool {
         .and_then(|declared| declared.get(&compared))
         .copied()
         == Some(true)
+}
+
+/// Resource evidence uses the inventory limitation's shape on every report row.
+fn resource_details(needs: &crate::needs::Needs) -> BTreeMap<&'static str, Json> {
+    if needs.resources.is_empty() {
+        BTreeMap::new()
+    } else {
+        BTreeMap::from([(
+            "inventory",
+            Json::serde(&serde_json_compat::json!({
+                "requiredResources": needs.resources
+            })),
+        )])
+    }
 }
 
 /// Why the report is not exhaustive, naming the resources that would establish more.
