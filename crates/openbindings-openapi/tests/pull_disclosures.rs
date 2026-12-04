@@ -787,3 +787,15 @@ async fn a_response_media_exclusion_names_its_key() {
     let row = omitted(&report(KIND_31,&doc).await, "/paths/~1gz/get");
     assert_eq!(row["message"], r#"Response 200 declares the unusable media key "gzip" (OA31-105)."#);
 }
+
+#[tokio::test]
+async fn array_cookies_are_excluded_or_disclosed_on_pull() {
+    let op = |required| json!({"get":{"parameters":[{"in":"cookie","name":"ids","required":required,"schema":{"$ref":"#/components/schemas/Ids"}}],"responses":empty()}});
+    let doc = description("3.1.0",json!({"/required":op(true),"/optional":op(false)}),json!({"schemas":{"Ids":{"type":"array","items":{"type":"integer"}}}}));
+    let report = report(KIND_31,&doc).await;
+    let row = omitted(&report, "/paths/~1required/get");
+    assert_eq!(row["rule"], "OA31-072");
+    assert!(row["message"].as_str().unwrap().contains("ids"));
+    let loss = &added(&report,"get_optional")["lossy"][0];
+    assert_eq!(loss["details"],json!({"rule":"OA31-072","in":"cookie","name":"ids"}));
+}

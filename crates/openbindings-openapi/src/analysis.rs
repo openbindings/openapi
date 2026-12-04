@@ -359,6 +359,30 @@ pub(crate) fn declaration_defect(
     Ok(None)
 }
 
+/// A schema-style cookie whose only non-null declared type is array. Follow
+/// static references in the supplied graph, respecting 3.0 Reference Objects.
+pub(crate) fn array_cookie(document: &Document, kind: Kind, param: &dynamic_openapi_client::inspect::Parameter) -> bool {
+    if param.location() != ParameterLocation::Cookie { return false; }
+    let Some(schema) = param.schema_description() else { return false; };
+    let Some(mut handle) = document.resources().find(|r| r.root().source_context().id == schema.value.source_context().id)
+        .and_then(|r| r.schema_at(&schema.value.location().pointer).ok()) else { return false; };
+    let mut seen = BTreeSet::new();
+    loop {
+        if !handle.keywords_supported() { return false; }
+        let value = handle.authored();
+        let reference = value.get("$ref").is_some();
+        if !(kind == Kind::OpenApi30 && reference) && let Some(t) = value.get("type") {
+            if t.as_str() == Some("array") || (kind == Kind::OpenApi31 &&
+                t.elements().is_some_and(|mut e| e.any(|n| n.as_str() == Some("array"))) &&
+                t.elements().is_some_and(|mut e| e.all(|n| matches!(n.as_str(), Some("array" | "null"))))) { return true; }
+        }
+        if !reference || !seen.insert((value.source_context().id, value.location().start)) { return false; }
+        let Some(target) = handle.references().ok().and_then(|mut edges| edges.find(|e| e.kind() == dynamic_openapi_client::schema::SchemaReferenceKind::Ref))
+            .and_then(|e| e.resolve_static().ok()) else { return false; };
+        handle = target.target().clone();
+    }
+}
+
 /// The first template expression of a described target's path that names no path
 /// parameter (OA31-031), with what a report says of it.
 pub(crate) fn unmatched_template(

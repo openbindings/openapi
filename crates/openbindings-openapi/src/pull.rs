@@ -72,7 +72,7 @@ const MEDIA_EXCLUDED_MESSAGE: &str = "The request body is required and declares 
 /// kind incorporates each rule but OA30-009, its own. A reason several rules decide names
 /// the one that applies to the target ([`analysis::unusable_parameter`]); the rule here is
 /// the first of them. With what the report says.
-const EXCLUSIONS: [(&str, &str, &str); 25] = [
+const EXCLUSIONS: [(&str, &str, &str); 26] = [
     (MEDIA_EXCLUDED, "OA31-073", MEDIA_EXCLUDED_MESSAGE),
     (
         "security-scheme-excluded",
@@ -130,6 +130,7 @@ const EXCLUSIONS: [(&str, &str, &str); 25] = [
         "OA31-104",
         "A header parameter names a field the kind owns, or a required one names a field a header parameter cannot be sent as, or is not a token, so the target is unusable (OA31-071, OA31-104, OA31-108).",
     ),
+    ("cookie-array-unusable", "OA31-072", "A required array cookie parameter cannot be sent as a single cookie pair (OA31-072)."),
     (
         "cookie-parameter-unusable",
         "OA31-072",
@@ -2229,6 +2230,12 @@ pub(crate) fn explained(
                 && let Some(said) = analysis::unmatched_template(operation.path(), &d.parameters)
             {
                 add(&said);
+            }
+        }
+        "cookie-array-unusable" => {
+            if let Ok(d) = operation.describe()
+                && let Some(param) = d.parameters.iter().find(|p| p.required() && analysis::array_cookie(document, prepared.kind, p)) {
+                return Ok(format!("The required cookie parameter {} is an array and cannot be sent as a single cookie pair (OA31-072).", crate::stop::quoted(param.name())));
             }
         }
         "response-media-key-unusable" => {
