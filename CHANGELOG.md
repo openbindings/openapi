@@ -11,6 +11,10 @@
 
 ### Changed
 
+- OpenAPI 3.1 bindings can select final success content with `responseMedia`.
+  Pull selects a concrete representation for multi-media outputs. Invocation
+  advertises that type plus mapped failure media and checks the returned content.
+
 - OpenAPI 3.1 request media selection matches structured suffix keys between
   exact subtypes and type wildcards when the binding specifies a media type.
 

@@ -33,7 +33,7 @@ use dynamic_openapi_client::{
     Cancellation, Document, ParameterLocation,
     exact::{Value, ValueKind},
     graph::{ReferenceKind, ResourceHandle, ResourceNeedKind},
-    inspect::{EffectiveOperationDescription, MediaDescription, ResponseDescription},
+    inspect::{EffectiveOperationDescription, ResponseDescription},
     schema::{SchemaDescription, SchemaHandle, SchemaReferenceKind},
 };
 use openbindings::{JsonValue, WorkControl};
@@ -1497,6 +1497,12 @@ impl<'a> Projector<'a> {
         if let Some(media) = &media {
             data.push(("media", J::str(media)));
         }
+        let selected = (self.kind == Kind::OpenApi31 && method != "head")
+            .then(|| response_choice(&d))
+            .flatten();
+        if let Some(media) = &selected {
+            data.push(("responseMedia", J::str(&media.canonical())));
+        }
         data.push(("input", J::obj(map)));
         // The binding data is kept as its text, charged before it is kept.
         let data = J::obj(data).text();
@@ -1513,7 +1519,7 @@ impl<'a> Projector<'a> {
             }
             None
         } else {
-            self.output(&d, &mut output_emit, &mut losses)?
+            self.output(&d, selected.as_ref(), &mut output_emit, &mut losses)?
         };
         let (content, headers) = self.guaranteed(&d, method == "head")?;
         // Losses of the relocated schemas each side reaches count for that side.
@@ -1907,6 +1913,7 @@ impl<'a> Projector<'a> {
     fn output(
         &mut self,
         d: &EffectiveOperationDescription,
+        selected: Option<&Media>,
         emit: &mut Emit,
         losses: &mut BTreeSet<&'static str>,
     ) -> Result<Option<J>, Error> {
@@ -1925,8 +1932,26 @@ impl<'a> Projector<'a> {
             if matches!(response.status.as_str(), "204" | "205") {
                 continue;
             }
-            for media in &response.media {
-                let schema = self.response_media(media, emit, losses)?;
+            let content = response.declaration.target.get("content");
+            let entries = || {
+                content
+                    .iter()
+                    .flat_map(|v| v.members().into_iter().flatten())
+            };
+            let rank =
+                |key: &str| selected.and_then(|choice| Media::parse(key)?.rank(choice, true));
+            let best = selected.and_then(|_| entries().filter_map(|(key, _)| rank(key)).max());
+            for (key, object) in entries() {
+                if selected.is_some() && (best.is_none() || rank(key) != best) {
+                    continue;
+                }
+                let schema = self.response_media(
+                    key,
+                    object.get("schema").as_ref(),
+                    selected,
+                    emit,
+                    losses,
+                )?;
                 if distinct.insert(schema.text()) {
                     schemas.push(schema);
                 }
@@ -1946,32 +1971,72 @@ impl<'a> Projector<'a> {
     /// may be read in more than one way, and its value is unconstrained.
     fn response_media(
         &mut self,
-        media: &MediaDescription,
+        key: &str,
+        schema: Option<&Value>,
+        selected: Option<&Media>,
         emit: &mut Emit,
         losses: &mut BTreeSet<&'static str>,
     ) -> Result<J, Error> {
-        let Some(parsed) = Media::parse(&media.media_type).filter(Media::concrete) else {
-            if media.schema.is_some() {
+        let declared = Media::parse(key);
+        let Some(parsed) = selected.or(declared.as_ref().filter(|m| m.concrete())) else {
+            if schema.is_some() {
                 losses.insert(MEDIA_LOSS);
             }
             return Ok(J::any());
         };
         if parsed.json() {
-            return Ok(match &media.schema {
-                Some(schema) => self.root(&schema.value, Side::Response, emit)?,
+            return Ok(match schema {
+                Some(schema) => self.root(schema, Side::Response, emit)?,
                 None => J::any(),
             });
         }
         // The content reaches the caller as a string, so a schema saying more than that is
         // not carried.
-        if let Some(schema) = &media.schema
-            && self.non_string_constraint(&schema.value)?.is_some()
+        if let Some(schema) = schema
+            && self.non_string_constraint(schema)?.is_some()
         {
             losses.insert(MEDIA_LOSS);
         }
         let text = parsed.kind() == "text" || parsed.parameter("charset").is_some();
         Ok(J::string(!text))
     }
+}
+
+/// A concrete representation for a multi-media success output. Prefer ordinary JSON,
+/// other JSON, text, then bytes. Use canonical spelling to break ties deterministically.
+fn response_choice(d: &EffectiveOperationDescription) -> Option<Media> {
+    let mut keys = BTreeMap::new();
+    for response in successes(d) {
+        if matches!(response.status.as_str(), "204" | "205") {
+            continue;
+        }
+        for (key, _) in response
+            .declaration
+            .target
+            .get("content")
+            .iter()
+            .flat_map(|v| v.members().into_iter().flatten())
+        {
+            let media = Media::parse(key)?;
+            keys.insert(media.canonical(), media);
+        }
+    }
+    if keys.len() < 2 {
+        return None;
+    }
+    keys.into_values()
+        .filter(|m| m.concrete() && !m.canonical().contains('*'))
+        .min_by_key(|m| {
+            if m.is("application", "json") {
+                0
+            } else if m.json() {
+                1
+            } else if m.kind() == "text" || m.parameter("charset").is_some() {
+                2
+            } else {
+                3
+            }
+        })
 }
 
 /// Whether a response declares headers, which the operation's output does not carry.
@@ -1996,6 +2061,9 @@ fn successes(d: &EffectiveOperationDescription) -> Vec<&ResponseDescription> {
         })
         .collect();
     exact.sort_by(|a, b| a.status.cmp(&b.status));
+    if exact.len() == 100 {
+        return exact;
+    }
     if let Some(range) = d.responses.iter().find(|r| r.status == "2XX") {
         exact.push(range);
     } else if exact.len() < 100
@@ -2360,7 +2428,11 @@ mod tests {
                 json!({}),
                 true,
             ),
-            (json!({"text/plain": {}, "image/*": {}}), json!({}), false),
+            (
+                json!({"text/plain": {}, "image/*": {}}),
+                json!({"type":"string"}),
+                false,
+            ),
             // Any concrete type with a `charset` is read as text, a form or multipart too.
             (
                 json!({"application/x-www-form-urlencoded; charset=utf-8": {}}),

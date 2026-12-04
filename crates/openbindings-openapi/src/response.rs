@@ -168,6 +168,7 @@ pub(crate) fn content(
     outcome: &Outcome,
     status: u16,
     head: bool,
+    selected: Option<&crate::media::Media>,
     limits: &Limits,
 ) -> Result<Option<JsonValue>, Unread> {
     let failed = InvocationError::execution_failed;
@@ -203,7 +204,13 @@ pub(crate) fn content(
             "a 205 response carries content, which cannot be read (OA31-119)",
         ));
     }
-    value(headers, content, limits).map(Some)
+    value(
+        headers,
+        content,
+        selected.filter(|_| (200..300).contains(&status)),
+        limits,
+    )
+    .map(Some)
 }
 
 /// An output member map, owned: the member holding the value content becomes, or `None`
@@ -364,25 +371,64 @@ fn coded(headers: &[Header]) -> bool {
 }
 
 /// The value of non-empty content, chosen by its one `Content-Type`.
-fn value(headers: &[Header], content: &[u8], limits: &Limits) -> Result<JsonValue, Unread> {
+fn value(
+    headers: &[Header],
+    content: &[u8],
+    selected: Option<&crate::media::Media>,
+    limits: &Limits,
+) -> Result<JsonValue, Unread> {
     let mut fields = headers
         .iter()
         .filter(|h| h.name().eq_ignore_ascii_case("content-type"));
     // No `Content-Type` is read as `application/octet-stream`, without sniffing.
-    let Some(field) = fields.next() else {
-        return base64(content);
-    };
+    let received = fields
+        .next()
+        .map_or(b"application/octet-stream".as_slice(), |field| {
+            field.value()
+        });
     if fields.next().is_some() {
         return Err(unreadable(
             "the response has more than one Content-Type field, so its media type is unknown (OA31-121)",
         ));
     }
-    let written = crate::stop::quoted(&String::from_utf8_lossy(field.value()));
-    let media = MediaType::parse(field.value()).ok_or_else(|| {
+    let written = crate::stop::quoted(&String::from_utf8_lossy(received));
+    // Compare the actual parameter octets. A lossy UTF-8 conversion could make two
+    // different values equal. Extra received parameters need no storage.
+    let mut needed = std::collections::BTreeMap::<_, BTreeSet<_>>::new();
+    for (name, value) in selected.into_iter().flat_map(|m| m.parameters()) {
+        needed.entry(name).or_default().insert(value);
+    }
+    let media = MediaType::parse(received, |name, raw| {
+        if needed.is_empty() {
+            return;
+        }
+        let name = String::from_utf8_lossy(name).to_ascii_lowercase();
+        if let Some(values) = needed.get_mut(name.as_str())
+            && let Ok(value) = std::str::from_utf8(raw)
+        {
+            if name == "charset" {
+                values.remove(value.to_ascii_lowercase().as_str());
+            } else {
+                values.remove(value);
+            }
+            if values.is_empty() {
+                needed.remove(name.as_str());
+            }
+        }
+    })
+    .ok_or_else(|| {
         unreadable(format!(
             "its Content-Type {written} is not one media type (OA31-121)"
         ))
     })?;
+    if let Some(selected) = selected
+        && (!needed.is_empty() || !selected.same_type(media.kind, media.subtype))
+    {
+        return Err(unreadable(format!(
+            "the response media type {written} does not match the binding's responseMedia {} (OA31-117)",
+            crate::stop::quoted(&selected.canonical())
+        )));
+    }
     if media.is_json() {
         json(content, limits).map_err(|unread| match unread {
             Unread::Unreadable(why) => unreadable(format!(
@@ -431,7 +477,7 @@ struct MediaType<'a> {
 impl<'a> MediaType<'a> {
     /// `type "/" subtype *( OWS ";" OWS [ parameter ] )`, or `None` when the field value
     /// does not parse as one media type. A list of media types does not parse.
-    fn parse(value: &'a [u8]) -> Option<Self> {
+    fn parse(value: &'a [u8], mut visit: impl FnMut(&[u8], &[u8])) -> Option<Self> {
         let mut at = 0;
         let kind = token(value, &mut at)?;
         if value.get(at) != Some(&b'/') {
@@ -461,6 +507,7 @@ impl<'a> MediaType<'a> {
             } else {
                 Cow::Borrowed(token(value, &mut at)?)
             };
+            visit(name, &parameter);
             if name.eq_ignore_ascii_case(b"charset") {
                 charsets += 1;
                 charset = Some(parameter);
@@ -787,7 +834,9 @@ mod tests {
             map.text()
         ))
         .unwrap();
-        let binding = crate::binding::BindingData::read(data.view()).ok().unwrap();
+        let binding = crate::binding::BindingData::read(data.view(), crate::Kind::OpenApi31)
+            .ok()
+            .unwrap();
         let output = Output::of(binding.output.as_ref().unwrap());
         let value = JsonValue::parse(format!(
             "{{{}}}",
@@ -832,6 +881,24 @@ mod tests {
     }
 
     #[test]
+    fn selected_response_parameters_match_the_received_octets() {
+        let selected = crate::media::Media::parse("application/json; label=\"\u{fffd}\"").unwrap();
+        let accepts = |header: &[u8]| {
+            super::value(
+                &[Header::new("content-type", header)],
+                b"{}",
+                Some(&selected),
+                &Limits::default(),
+            )
+            .is_ok()
+        };
+        assert!(accepts(
+            b"application/json; label=\"\xef\xbf\xbd\"; extra=\"\xff\""
+        ));
+        assert!(!accepts(b"application/json; label=\"\xff\""));
+    }
+
+    #[test]
     fn media_types_parse_as_one_type_with_parameters() {
         for (value, parsed) in [
             ("application/json", Some(("application", "json", None, 0))),
@@ -863,7 +930,7 @@ mod tests {
             ("", None),
             ("text/plain; a=b c", None),
         ] {
-            let media = MediaType::parse(value.as_bytes());
+            let media = MediaType::parse(value.as_bytes(), |_, _| {});
             assert_eq!(
                 media.map(|m| (
                     String::from_utf8(m.kind.to_vec()).unwrap(),
@@ -941,7 +1008,7 @@ mod tests {
                 )
                 .await;
             let read = complete(&outcome).and_then(|status| {
-                content(&outcome, status, head, &Limits::default()).map_err(|u| u.split().0)
+                content(&outcome, status, head, None, &Limits::default()).map_err(|u| u.split().0)
             });
             assert_eq!(
                 read.as_ref()

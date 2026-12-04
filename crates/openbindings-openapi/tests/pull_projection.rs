@@ -524,15 +524,12 @@ async fn servers_security_media_callbacks_and_webhooks_take_their_places() {
             "openbindings.openapi.callbacks-not-represented"
         ]
     );
-    // JSON content gives its schema, text a string, other media Base64; `2XX` counts too.
+    assert_eq!(offer.data("getExport")["responseMedia"], "application/json");
     assert_eq!(
         offer.operation("getExport")["output"],
-        json!({"anyOf": [{"$ref": "#/schemas/Export"}, {"type": "string"}, {"type": "string", "contentEncoding": "base64"}]})
+        json!({"$ref": "#/schemas/Export"})
     );
-    assert_eq!(
-        offer.losses("getExport"),
-        ["openbindings.openapi.response-schema-not-projected"]
-    );
+    assert!(offer.losses("getExport").is_empty());
     assert_eq!(
         offer.operation("downloadExport")["output"],
         json!({"type": "string", "contentEncoding": "base64"})
@@ -592,13 +589,14 @@ async fn servers_security_media_callbacks_and_webhooks_take_their_places() {
         "getExport",
         r#"{"exportId":"e-1","session":"s-9"}"#,
         Some(global.clone()),
-        reply(200, Some("text/csv"), "id,status\ne-1,done\n"),
+        reply(200, Some("application/json"), export),
     )
     .await;
     assert_eq!(wire.target, "https://exports.example.test/v3/exports/e-1");
     assert_eq!(wire.header("cookie"), Some("session=s-9"));
     assert_eq!(wire.header("authorization"), Some("Bearer fixture-token"));
-    assert_eq!(values, [r#""id,status\ne-1,done\n""#]);
+    assert_eq!(wire.header("accept"), Some("application/json"));
+    assert_eq!(values, [export]);
     let (_, values) = run(
         document,
         "downloadExport",
@@ -2186,4 +2184,68 @@ async fn the_first_optional_property_of_a_closed_named_schema_is_dangerous() {
     let row = entry(&result, "Sku");
     assert_eq!(row["change"], "dangerous", "{row}");
     assert!(row["message"].as_str().unwrap().contains("/properties/lot"));
+}
+
+#[tokio::test]
+async fn wild31_selects_json_and_refuses_an_ndjson_success() {
+    let api = json!({"openapi":"3.1.0","info":{"title":"wild31","version":"1"},
+    "servers":[{"url":"https://wild.example"}],"paths":{"/items":{"get":{"operationId":"items","responses":{
+        "200":{"description":"ok","content":{"application/x-ndjson":{},"application/json":{"schema":{"type":"object"}}}},
+        "404":{"description":"missing","content":{"application/problem+json":{}}}
+    }}}}});
+    let pulled = pulled(KIND_31, &api.to_string()).await;
+    let offer = Offer::new(&pulled);
+    assert_eq!(offer.data("items")["responseMedia"], "application/json");
+    assert_eq!(offer.operation("items")["output"], json!({"type":"object"}));
+    let binding = "items.api";
+    let before = edit(
+        &pulled.document,
+        &[Edit::remove(&[
+            "bindings",
+            binding,
+            "data",
+            "responseMedia",
+        ])],
+    );
+    let (report, _) = report(before).await;
+    let row = entry(&report, binding);
+    assert_eq!(row["status"], "stale");
+    assert_eq!(row["change"], "dangerous");
+    assert_eq!(row["proposal"]["data"]["responseMedia"], "application/json");
+    assert!(
+        row["message"]
+            .as_str()
+            .unwrap()
+            .contains("projected the output from that type")
+    );
+    for failure in [false, true] {
+        let doc = if failure {
+            edit(
+                &pulled.document,
+                &[Edit::set(
+                    &["bindings", binding, "data", "failure"],
+                    value(&json!(["404"])),
+                )],
+            )
+        } else {
+            pulled.document.clone()
+        };
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(
+            seen.clone(),
+            reply(200, Some("application/x-ndjson"), "{}\n"),
+        ));
+        let error = sdk::values(&provider, BindingRequest::new(doc, binding), &["{}"])
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), openbindings_openapi::CODE_RESPONSE);
+        assert_eq!(
+            seen.borrow()[0].header("accept"),
+            Some(if failure {
+                "application/json, application/problem+json"
+            } else {
+                "application/json"
+            })
+        );
+    }
 }

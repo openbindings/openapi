@@ -166,6 +166,7 @@ with: A refusal can also provide its OA31-135 class through `class()`.
 | `path-dot-segment` | The path whose expansion holds a `.` or `..` segment (OA31-068) |
 | `path-segment-empty` | The path parameter whose expansion is an empty segment (OA31-068) |
 | `request-body-dialect-unusable` | The media type whose form has a property schema of another dialect (OA31-079) |
+| `response-media-unmatched` | The selected `responseMedia` matches no applicable 2xx content key (OA31-105) |
 | `request-media-unchosen` | The binding's `media` or the declarations, and the declared keys (OA31-033, OA31-035) |
 | `request-media-unimplemented` | The media type the client cannot read |
 | `request-unbuildable` | What the client reports, and the setting that would admit the request |
@@ -286,7 +287,7 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus runs beside
 it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 451 vectors give 372 passes and 77 refusals, with 1 known difference,
+the 3.1 corpus's 451 vectors give 380 passes and 70 refusals, with 1 known difference,
 and the 3.0 delta corpus's 60 vectors give 57 passes and 3 refusals. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` or `tests/fixtures/conformance-30/COVERAGE.txt`.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
@@ -374,6 +375,7 @@ add the request media, member maps and response keys:
 | `path` | A string starting with `/` | An exact key of the entry document's Paths Object |
 | `method` | `get`, `put`, `post`, `delete`, `options`, `head`, `patch` or `trace` | The Path Item field holding the target |
 | `media` | A concrete media type, not a range, with no CR, LF or `boundary` parameter | The request content's media type, when the declarations do not decide it ([request media](#request-media)) |
+| `responseMedia` (3.1) | A concrete media type with no `*`, CR, LF or `q` parameter | Selects the representation of final 2xx content (OA31-024, OA31-105, OA31-117) |
 | `input` | A member map, or a JSONata string | How the operation's input becomes the native request ([the native request](#the-native-request)) |
 | `output` | A member map, or a JSONata string | How a final 2xx becomes the output value ([outcomes](#outcomes)) |
 | `failure` | Distinct response keys for 3xx, 4xx or 5xx (`"404"`, `"4XX"`), or a JSONata string | Which final non-2xx responses become output values ([outcomes](#outcomes)) |
@@ -895,7 +897,13 @@ part as in 3.1.
 
 ### Fields the kinds set
 
-- **`Accept`** lists the distinct media ranges of the target's Response Objects, every
+- With the 3.1 binding member `responseMedia`, **`Accept`** lists the selected type and
+  media for statuses selected by an array `failure`. Exact status declarations take
+  precedence over a range and then `default`. At least one effective 2xx content key
+  must match the selection. A final 2xx with content must match its type, subtype and
+  selected parameters or the call ends with `openbindings.openapi.response`. A missing
+  Content-Type means `application/octet-stream`.
+- Without a selection, **`Accept`** lists the distinct media ranges of the target's Response Objects, every
   status and `default`, references resolved, each in one spelling: lowercase type,
   subtype and parameter names, a lowercase `charset` value, parameters in ascending order
   of name, `; ` between, and a value quoted only when a token cannot hold it. Equal
@@ -1412,7 +1420,7 @@ caller can choose the host ([destinations](#embedding)). The source data schema 
 `openapi` names the kind's minor version, or a string of JSON or YAML text) and
 `location` (an absolute URI with no fragment), at least one of them, as an `anyOf` of
 `required` clauses. The binding data schema describes `path`, a lowercase `method`,
-`media`, `input` and `output` each as a member map or a JSONata string, and `failure` as
+request `media`, success `responseMedia` under 3.1, `input` and `output` each as a member map or a JSONata string, and `failure` as
 distinct 3xx, 4xx or 5xx response keys or a JSONata string. Both schemas are closed but for members
 beginning `x-`, matching what the kinds admit. The binding schema includes the kinds'
 JSONata expressions, which this adapter refuses until it has an evaluator.
@@ -1558,6 +1566,11 @@ content table's last row, is projected as that Base64 string, and an array of th
 array of such strings, since its value is the canonical Base64 of the octets sent.
 
 ### Output
+
+For a 3.1 target that offers multiple success representations, pull writes a concrete
+`responseMedia` and projects the matching success schemas. It prefers application/json,
+then other JSON, text, then bytes, breaking ties by canonical spelling. It leaves the
+selector absent for a single representation or when every key is a range.
 
 The output comes from the documented success responses: each exact 2xx code in
 ascending order, then `2XX` or a `default` that can cover a remaining 2xx status. Each response's

@@ -157,6 +157,7 @@ enum Sent {
 struct Plan {
     /// The binding's `failure` response keys.
     failure: Vec<crate::binding::Selector>,
+    response_media: Option<crate::media::Media>,
     /// The binding's output member map, which shapes a complete final 2xx.
     output: Option<response::Output>,
     /// What a final 401 to the first request asks for, when the target has a usable
@@ -243,7 +244,15 @@ impl<T: Transport> InvocationFuture<'_, T> {
                 error
             })
         };
-        let content = || response::content(outcome, status, self.head, &options.limits);
+        let content = || {
+            response::content(
+                outcome,
+                status,
+                self.head,
+                plan.response_media.as_ref(),
+                &options.limits,
+            )
+        };
         if (200..300).contains(&status) {
             let value = read(content())?;
             return match &plan.output {
@@ -579,8 +588,8 @@ fn admit(request: &BindingRequest) -> Result<(), Stop> {
         .interface
         .binding(&request.binding)
         .ok_or_else(InvocationError::binding_not_found)?;
-    if Kind::from_label(binding.source().kind()).is_none() {
-        return Err(refused_because(
+    let kind = Kind::from_label(binding.source().kind()).ok_or_else(|| {
+        refused_because(
             "unsupported-kind",
             format!(
                 "The binding's source has the kind {}, which this provider does not implement; it implements {} and {}.",
@@ -588,10 +597,10 @@ fn admit(request: &BindingRequest) -> Result<(), Stop> {
                 crate::KIND_31,
                 crate::KIND_30
             ),
-        ));
-    }
+        )
+    })?;
     let data = binding.data().ok_or_else(data_absent)?;
-    BindingData::read(data.view())
+    BindingData::read(data.view(), kind)
         .map(|_| ())
         .map_err(|unacted| unacted_refusal(data.view(), unacted))
 }
@@ -766,8 +775,6 @@ fn bound<'d, T>(
         .interface
         .binding(&request.binding)
         .ok_or_else(InvocationError::binding_not_found)?;
-    let data =
-        BindingData::read(data.view()).map_err(|unacted| unacted_refusal(data.view(), unacted))?;
     let source = binding.source();
     // A source that cannot be prepared refuses with the source's own code, as a check
     // reports it.
@@ -780,6 +787,8 @@ fn bound<'d, T>(
                 refused_because(error.code(), crate::description::source_message(&error))
             }
         })?;
+    let data = BindingData::read(data.view(), p.kind)
+        .map_err(|unacted| unacted_refusal(data.view(), unacted))?;
     let (unit_index, unit) = p.unit(data.path, data.method).ok_or_else(|| {
         refused_because(
             "target-absent",
@@ -931,7 +940,8 @@ fn prepare_request<T>(
     if let Some((_, _, taken)) = &body {
         totals.add(*taken);
     }
-    if let Some(accept) = &profile.accept {
+    let accept = profile.responses.accept(&data);
+    if let Some(accept) = &accept {
         totals.text("Accept".len().saturating_add(accept.len()));
     }
     if !totals.within(&options.limits) {
@@ -971,8 +981,8 @@ fn prepare_request<T>(
         }
         None => {}
     }
-    if let Some(accept) = &profile.accept {
-        input = input.header(Header::new("Accept", accept));
+    if let Some(accept) = &accept {
+        input = input.header(Header::new("Accept", accept.as_ref()));
     }
     input = security::apply(
         security::Selection {
@@ -1029,6 +1039,7 @@ fn prepare_request<T>(
         prepared,
         Plan {
             failure: data.failure,
+            response_media: data.response_media,
             output: data.output.as_ref().map(response::Output::of),
             reauthentication,
         },
@@ -1214,7 +1225,8 @@ fn constant_defects<'d>(
         }
         None => (BTreeSet::new(), request::Totals::default()),
     };
-    if let Some(accept) = &profile.accept {
+    let accept = profile.responses.accept(data);
+    if let Some(accept) = &accept {
         totals.text("Accept".len().saturating_add(accept.len()));
     }
     if !totals.within(&options.limits) {

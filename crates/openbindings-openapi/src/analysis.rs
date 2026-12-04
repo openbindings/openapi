@@ -572,9 +572,8 @@ pub(crate) struct Profile {
     pub body: Option<crate::media::RequestMedia>,
     /// Whether the declared request body is required.
     pub body_required: bool,
-    /// The `Accept` field: the distinct media ranges of the Response Objects in their one
-    /// canonical spelling, in ascending order, joined by `, `; `None` when none are declared.
-    pub accept: Option<String>,
+    /// Canonical response media by status, used for binding usability and `Accept`.
+    pub responses: crate::media::ResponseMedia,
     pub security: Vec<crate::security::Alternative>,
     /// Each distinct scheme set's first alternative in `security`, in document order, found once here so that a call reads each alternative once.
     pub distinct: Vec<usize>,
@@ -605,7 +604,7 @@ impl Profile {
             .body
             .as_ref()
             .map_or(0, crate::media::RequestMedia::retained_bytes)
-            .saturating_add(self.accept.as_ref().map_or(0, String::len));
+            .saturating_add(self.responses.retained_bytes());
         let security = self.security.iter().fold(media, |n, a| {
             let annotations = a
                 .oauth2
@@ -1444,36 +1443,15 @@ fn profile(
         .transpose()
         .map_err(NoProfile::Stopped)?
         .transpose()?;
-    // The received response alone decides how it is read, so response declarations only
-    // inform coverage and `Accept`. A media key that is not a media range, or that carries
-    // `q`, makes the target unusable, since `Accept` lists every declared key.
-    for response in &d.responses {
-        let declared_keys = response
-            .declaration
-            .target
-            .get("content")
-            .and_then(|content| content.members().map(|m| m.count()))
-            .unwrap_or(0);
-        if declared_keys != response.media.len() {
-            return Err("response-media-key-unusable".into());
-        }
-    }
-    let accept = crate::media::accept(
-        d.responses
-            .iter()
-            .flat_map(|r| r.media.iter().map(|m| m.media_type.as_str())),
-    )
-    .map_err(|()| "response-media-key-unusable")?;
-    if accept.as_deref().is_some_and(|a| !field_value(a)) {
-        return Err("response-media-key-unusable".into());
-    }
+    let responses = crate::media::ResponseMedia::read(&d, kind == Kind::OpenApi31)
+        .map_err(|()| "response-media-key-unusable")?;
     Ok(Profile {
         trace,
         distinct: crate::security::distinct(&security),
         security,
         body_required: request_body.is_some_and(|b| b.required),
         body,
-        accept,
+        responses,
         servers,
         parameters,
         unsendable,

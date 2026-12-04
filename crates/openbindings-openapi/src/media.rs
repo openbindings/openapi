@@ -143,6 +143,14 @@ impl Media {
         let inside = |token: &str| token != "*" && token.contains('*');
         !self.repeated && !inside(&self.kind) && !inside(&self.subtype)
     }
+    fn suffix_key(&self) -> bool {
+        self.kind != "*"
+            && !self.kind.contains('*')
+            && self
+                .subtype
+                .strip_prefix("*+")
+                .is_some_and(|suffix| !suffix.is_empty() && !suffix.contains(['*', '+']))
+    }
     /// The lowercase top-level type.
     pub fn kind(&self) -> &str {
         &self.kind
@@ -166,6 +174,15 @@ impl Media {
     /// content, and represents no `content` parameter, under `text/json`.
     pub fn client_json(&self) -> bool {
         self.json() && !self.is("text", "json")
+    }
+    pub fn same_type(&self, kind: &[u8], subtype: &[u8]) -> bool {
+        self.kind.as_bytes().eq_ignore_ascii_case(kind)
+            && self.subtype.as_bytes().eq_ignore_ascii_case(subtype)
+    }
+    pub fn parameters(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.parameters
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
     }
     /// The first value of the parameter `name`, which is lowercase.
     pub fn parameter(&self, name: &str) -> Option<&str> {
@@ -212,14 +229,7 @@ impl Media {
             3
         } else if self.subtype == "*" {
             1
-        } else if suffix_keys
-            && self.subtype.strip_prefix('*').is_some_and(|suffix| {
-                suffix.starts_with('+')
-                    && suffix.len() > 1
-                    && !suffix[1..].contains(['*', '+'])
-                    && media.subtype.ends_with(suffix)
-            })
-        {
+        } else if suffix_keys && self.suffix_key() && media.subtype.ends_with(&self.subtype[1..]) {
             2
         } else {
             return None;
@@ -292,20 +302,101 @@ pub(crate) fn valid(media: &str) -> bool {
     !media.contains('*') && Media::parse(media).is_some_and(|m| m.concrete() && !m.defective())
 }
 
-/// The `Accept` field from the target's response media keys, `Ok(None)` when none are
-/// declared: each key in its canonical spelling, equal spellings once, in ascending order of
-/// that spelling, joined by `, ` without weights. A key that is not a media range, or that
-/// carries `q`, makes the target unusable.
-pub(crate) fn accept<'k>(keys: impl Iterator<Item = &'k str>) -> Result<Option<String>, ()> {
-    let mut ranges = std::collections::BTreeSet::new();
-    for key in keys {
-        let media = Media::parse(key).ok_or(())?;
-        if media.parameter("q").is_some() {
-            return Err(());
+fn accept_field(ranges: std::collections::BTreeSet<String>) -> Option<String> {
+    (!ranges.is_empty()).then(|| ranges.into_iter().collect::<Vec<_>>().join(", "))
+}
+
+/// Canonical response media by Responses Object key. Empty content is kept so an
+/// exact response with no media still takes precedence over a range or default.
+pub(crate) struct ResponseMedia {
+    all: Option<String>,
+    keys: std::collections::BTreeMap<String, Vec<String>>,
+}
+impl ResponseMedia {
+    pub fn read(
+        d: &dynamic_openapi_client::inspect::EffectiveOperationDescription,
+        openapi31: bool,
+    ) -> Result<Self, ()> {
+        let mut keys = std::collections::BTreeMap::new();
+        let mut all = std::collections::BTreeSet::new();
+        for response in &d.responses {
+            let mut ranges = Vec::new();
+            let content = response.declaration.target.get("content");
+            for (key, _) in content
+                .iter()
+                .flat_map(|v| v.members().into_iter().flatten())
+            {
+                let canonical = Self::key(key, openapi31).ok_or(())?;
+                all.insert(canonical.clone());
+                ranges.push(canonical);
+            }
+            keys.insert(response.status.clone(), ranges);
         }
-        ranges.insert(media.canonical());
+        let all = accept_field(all);
+        Ok(Self { all, keys })
     }
-    Ok((!ranges.is_empty()).then(|| ranges.into_iter().collect::<Vec<_>>().join(", ")))
+    pub fn key(key: &str, openapi31: bool) -> Option<String> {
+        let media = Media::parse(key)?;
+        if media.parameter("q").is_some()
+            || !(media.client_reads() || openapi31 && media.suffix_key() && !media.repeated)
+        {
+            return None;
+        }
+        let canonical = media.canonical();
+        crate::analysis::field_value(&canonical).then_some(canonical)
+    }
+    fn covering(&self, statuses: impl Iterator<Item = u16>) -> std::collections::BTreeSet<&str> {
+        let mut declarations = std::collections::BTreeSet::new();
+        for code in statuses {
+            let exact = code.to_string();
+            let class = format!("{}XX", code / 100);
+            if let Some((key, _)) = [exact.as_str(), &class, "default"]
+                .into_iter()
+                .find_map(|key| self.keys.get_key_value(key))
+            {
+                declarations.insert(key);
+            }
+        }
+        declarations
+            .into_iter()
+            .flat_map(|key| self.keys[key].iter().map(String::as_str))
+            .collect()
+    }
+    pub fn supports(&self, selected: &Media) -> bool {
+        self.covering(200..300)
+            .iter()
+            .any(|key| Media::parse(key).is_some_and(|m| m.rank(selected, true).is_some()))
+    }
+    pub fn accept(
+        &self,
+        data: &crate::binding::BindingData<'_>,
+    ) -> Option<std::borrow::Cow<'_, str>> {
+        let Some(selected) = &data.response_media else {
+            return self.all.as_deref().map(std::borrow::Cow::Borrowed);
+        };
+        let mut ranges = if data.failure.is_empty() {
+            std::collections::BTreeSet::new()
+        } else {
+            self.covering((300..600).filter(|&code| data.failure.iter().any(|f| f.matches(code))))
+        };
+        let chosen = selected.canonical();
+        ranges.insert(&chosen);
+        Some(std::borrow::Cow::Owned(
+            ranges.into_iter().collect::<Vec<_>>().join(", "),
+        ))
+    }
+    pub fn retained_bytes(&self) -> usize {
+        self.keys.iter().fold(
+            self.all.as_ref().map_or(0, String::len),
+            |n, (key, ranges)| {
+                ranges
+                    .iter()
+                    .fold(n.saturating_add(key.len() + 64), |n, s| {
+                        n.saturating_add(s.len() + 24)
+                    })
+            },
+        )
+    }
 }
 
 /// One declared key: as written, and as read, with its Media Type Object's `schema` and
@@ -918,7 +1009,7 @@ thread_local! {
 
 #[cfg(test)]
 mod tests {
-    use super::{COMPARED, KEYS, Media, RequestMedia, accept, valid};
+    use super::{COMPARED, KEYS, Media, RequestMedia, ResponseMedia, accept_field, valid};
 
     #[test]
     fn many_parameters_are_read_and_matched_in_linear_work() {
@@ -1144,7 +1235,12 @@ mod tests {
 
     #[test]
     fn accept_lists_canonical_ranges_in_ascending_order() {
-        let accept = |keys: &[&str]| accept(keys.iter().copied());
+        let accept = |keys: &[&str]| {
+            keys.iter()
+                .map(|key| ResponseMedia::key(key, true).ok_or(()))
+                .collect::<Result<_, _>>()
+                .map(accept_field)
+        };
         assert_eq!(
             accept(&[
                 "text/plain",

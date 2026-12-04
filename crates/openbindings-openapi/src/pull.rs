@@ -882,7 +882,7 @@ impl<'a> Pull<'a> {
         let Some((index, _)) = self.prepared.unit(path, method) else {
             return Bound::Absent;
         };
-        match BindingData::read(data.view()) {
+        match BindingData::read(data.view(), self.prepared.kind) {
             Err(Unacted::Invalid(_)) => Bound::Invalid(index),
             Err(Unacted::Expression) => Bound::Adapted(index),
             Ok(_) => Bound::Target(index),
@@ -915,7 +915,7 @@ impl<'a> Pull<'a> {
         let Some(raw) = binding.data() else {
             return invalid();
         };
-        let Ok(data) = BindingData::read(raw.view()) else {
+        let Ok(data) = BindingData::read(raw.view(), self.prepared.kind) else {
             return invalid();
         };
         let operation = binding.operation();
@@ -930,23 +930,29 @@ impl<'a> Pull<'a> {
             (Some(media), Some(body)) => (false, body.matches(media)),
             _ => (false, false),
         };
+        let own_response = data
+            .response_media
+            .as_ref()
+            .is_some_and(|m| profile.responses.supports(m));
+        let projected_response = projection
+            .data
+            .get("responseMedia")
+            .and_then(|v| v.as_str());
         // The input side is pull's when its member map is one pull writes.
         let written = data
             .input
             .filter(|map| generated_map(*map, projection, profile));
         let generated = written.filter(|_| !other_key);
         if let Some(map) = generated {
-            let current = if authored_media {
-                meaningful(raw.view(), true)?
-                    .semantic_eq(&meaningful(projection.data.view(), true)?)
-            } else {
-                meaningful(raw.view(), false)?.semantic_eq(&projection.data)
-            } == Some(true);
+            let current = meaningful(raw.view(), authored_media, own_response)?.semantic_eq(
+                &meaningful(projection.data.view(), authored_media, own_response)?,
+            ) == Some(true);
             if !current {
                 proposal.data = Some(with_authored(
                     raw.view(),
                     projection.data.view(),
                     authored_media,
+                    own_response,
                 )?);
                 // A changed constant changes every request, whatever the input's change.
                 if constants_changed(map, projection.data.get("input")) {
@@ -984,7 +990,7 @@ impl<'a> Pull<'a> {
             // itself: the input it gives the target now is the input pull would write.
             let repaired = match wire(raw.view(), &data, profile, projection).map(|f| f.text()) {
                 // A repair is proposed only when a call would admit the binding it leaves.
-                Some(fixed) if !usable(&fixed, profile) => {
+                Some(fixed) if !usable(&fixed, profile, self.prepared.kind) => {
                     proposal.unassessed(
                         "binding-repair-unavailable",
                         "The binding no longer fits the target, and this implementation has no repair of its authored member map that a call would admit.",
@@ -1048,7 +1054,14 @@ impl<'a> Pull<'a> {
         let failure = raw.get("failure").is_some();
         let offered = projection.output.is_some();
         let existing = operation.output().is_some();
-        if let Some(map) = &data.output {
+        if own_response
+            && data
+                .response_media
+                .as_ref()
+                .is_some_and(|m| projected_response.is_some_and(|choice| choice != m.canonical()))
+        {
+            proposal.unassessed("output-adapted", "The binding selects a responseMedia other than the one pull projects, so pull leaves its output unjudged.");
+        } else if let Some(map) = &data.output {
             let side = through::output(map, projection, &self.offered, index, &self.sides)?;
             match side {
                 Ok(side) if failure => {
@@ -2206,16 +2219,24 @@ fn explain_with_resources(
         "response-media-key-unusable" => {
             if let Ok(description) = operation.describe() {
                 for response in &description.responses {
-                    let keys: BTreeSet<_> = response
-                        .media
-                        .iter()
-                        .map(|m| m.media_type.as_str())
-                        .collect();
                     if let Some(content) = response.declaration.target.get("content")
-                        && let Some((key,_)) = content.members().into_iter().flatten().find(|(key, _)| {
-                            !keys.contains(key) || !matches!(crate::media::accept(std::iter::once(*key)), Ok(Some(field)) if analysis::field_value(&field))
-                        }) {
-                        return Ok((format!("Response {} declares the unusable media key {} (OA31-105).", response.status, crate::stop::quoted(key)), Default::default()));
+                        && let Some((key, _)) =
+                            content.members().into_iter().flatten().find(|(key, _)| {
+                                crate::media::ResponseMedia::key(
+                                    key,
+                                    prepared.kind == crate::Kind::OpenApi31,
+                                )
+                                .is_none()
+                            })
+                    {
+                        return Ok((
+                            format!(
+                                "Response {} declares the unusable media key {} (OA31-105).",
+                                response.status,
+                                crate::stop::quoted(key)
+                            ),
+                            Default::default(),
+                        ));
                     }
                 }
             }
@@ -2325,6 +2346,11 @@ fn stale_said(
         && let Ok(new) = JsonValue::parse(data.as_bytes())
     {
         said.push(data_changes(raw, new.view()));
+        if let Some(selected) = new.get("responseMedia").and_then(|s| s.as_str())
+            && raw.get("responseMedia").and_then(|s| s.as_str()) != Some(selected)
+        {
+            said.push(format!("The success responses declare several media types. Pull proposes responseMedia {} because it projected the output from that type.", crate::stop::quoted(selected)));
+        }
     }
     for (side, schema, existing) in [
         ("input", &proposal.input, operation.input()),
@@ -2381,7 +2407,7 @@ fn data_changes(old: JsonRef<'_>, new: JsonRef<'_>) -> String {
         _ => false,
     };
     let mut parts = Vec::new();
-    let members: Vec<String> = ["path", "method", "media"]
+    let members: Vec<String> = ["path", "method", "media", "responseMedia"]
         .into_iter()
         .filter(|m| !same(old.get(m), new.get(m)))
         .map(str::to_owned)
@@ -2673,7 +2699,7 @@ fn constants_changed(map: JsonRef<'_>, projected: Option<JsonRef<'_>>) -> bool {
 
 /// The binding data the kind reads, without `x-` members and without the response
 /// adaptation an author writes; without `media` too when `media` is the author's.
-fn meaningful(data: JsonRef<'_>, media: bool) -> Result<JsonValue, Error> {
+fn meaningful(data: JsonRef<'_>, media: bool, response_media: bool) -> Result<JsonValue, Error> {
     let mut out = String::from("{");
     let mut first = true;
     for member in data.members().into_iter().flatten() {
@@ -2683,6 +2709,7 @@ fn meaningful(data: JsonRef<'_>, media: bool) -> Result<JsonValue, Error> {
         if name.starts_with("x-")
             || matches!(name, "output" | "failure")
             || (media && name == "media")
+            || (response_media && name == "responseMedia")
         {
             continue;
         }
@@ -2699,12 +2726,18 @@ fn meaningful(data: JsonRef<'_>, media: bool) -> Result<JsonValue, Error> {
 }
 /// What pull would write, keeping the binding's response adaptation and `x-` members, and
 /// its `media` in place of pull's when `media` is the author's, as JSON text.
-fn with_authored(data: JsonRef<'_>, written: JsonRef<'_>, media: bool) -> Result<String, Error> {
+fn with_authored(
+    data: JsonRef<'_>,
+    written: JsonRef<'_>,
+    media: bool,
+    response_media: bool,
+) -> Result<String, Error> {
     let authored = data.members().into_iter().flatten().filter(|member| {
-        member
-            .name
-            .as_str()
-            .is_some_and(|name| name.starts_with("x-") || matches!(name, "output" | "failure"))
+        member.name.as_str().is_some_and(|name| {
+            name.starts_with("x-")
+                || matches!(name, "output" | "failure")
+                || response_media && name == "responseMedia"
+        })
     });
     let own_media = data
         .members()
@@ -2715,6 +2748,7 @@ fn with_authored(data: JsonRef<'_>, written: JsonRef<'_>, media: bool) -> Result
     for member in written.members().into_iter().flatten() {
         match member.name.as_str() {
             Some("media") if media => {}
+            Some("responseMedia") if response_media => {}
             Some("method") => {
                 members.push(member);
                 members.extend(own_media);
@@ -2836,6 +2870,17 @@ fn wire(
         }
         (media, _) => media,
     };
+    let keep_response = data
+        .response_media
+        .as_ref()
+        .is_some_and(|m| profile.responses.supports(m));
+    if !keep_response {
+        let selected = projection.data.get("responseMedia");
+        changed |= data.response_media.is_some() || selected.is_some();
+        if let Some(selected) = selected {
+            members.push(("responseMedia".into(), J::Raw(selected.text().to_owned())));
+        }
+    }
     if !changed {
         return None;
     }
@@ -2845,6 +2890,7 @@ fn wire(
         };
         match name {
             "media" => {}
+            "responseMedia" if !keep_response => {}
             "input" => {
                 if let Some(map) = &map_written {
                     members.push(("input".into(), map.clone()));
@@ -2867,11 +2913,11 @@ fn wire(
 /// Whether a call would admit binding data, given as JSON text, for the target: data the
 /// kind and this implementation act on, which the call then checks against the target as
 /// [`BindingData::unusable`] does, the one test both use, before it reads its input.
-fn usable(data: &str, profile: &analysis::Profile) -> bool {
+fn usable(data: &str, profile: &analysis::Profile, kind: crate::Kind) -> bool {
     let Ok(value) = JsonValue::parse(data) else {
         return false;
     };
-    BindingData::read(value.view()).is_ok_and(|data| data.unusable(profile).is_none())
+    BindingData::read(value.view(), kind).is_ok_and(|data| data.unusable(profile).is_none())
 }
 
 /// Whether the target requires a parameter of this name in `location`, a header's name
@@ -3215,7 +3261,11 @@ mod tests {
                 false,
             ),
         ] {
-            assert_eq!(usable(data, profile(method)), admitted, "{data}");
+            assert_eq!(
+                usable(data, profile(method), crate::Kind::OpenApi31),
+                admitted,
+                "{data}"
+            );
         }
     }
 
