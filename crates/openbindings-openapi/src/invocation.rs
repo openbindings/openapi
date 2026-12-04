@@ -479,7 +479,12 @@ impl<T: Transport> BindingInvoker for OpenApi<T> {
         request: BindingRequest,
         control: CancellationToken,
     ) -> Self::Preflight<'a> {
-        ready(preflight(self, &request, &control))
+        ready(match self.preflight_details(&request, &control) {
+            Ok(PreRequest::Ready) => Ok(None),
+            Ok(PreRequest::Challenge(challenge)) => Ok(Some(challenge)),
+            Ok(PreRequest::Refused(_)) => Err(InvocationError::refused()),
+            Err(error) => Err(error),
+        })
     }
 }
 impl<T: Slot> InvocationSupport for OpenApi<T> {
@@ -526,7 +531,19 @@ impl<T> OpenApi<T> {
         let decided = admit(request).and_then(|()| {
             prepare_request(self, request, input, &control, &Cancellation::default())
         });
-        match decided {
+        pre_request_result(decided)
+    }
+
+    /// Evaluate the same input-independent checks as the portable preflight.
+    /// A refusal retains its reason. Ready means the binding and context pass
+    /// those checks. An invocation still checks its input before dispatch.
+    pub fn preflight_details(&self, request: &BindingRequest, control: &CancellationToken) -> Result<PreRequest, InvocationError> {
+        pre_request_result(preflight(self, request, control))
+    }
+}
+
+fn pre_request_result<T>(result: Result<T, Stop>) -> Result<PreRequest, InvocationError> {
+        match result {
             Ok(_) => Ok(PreRequest::Ready),
             Err(Stop::Refused(reason)) => Ok(PreRequest::Refused(reason)),
             Err(Stop::Ended(error)) => match error.context_required() {
@@ -534,7 +551,6 @@ impl<T> OpenApi<T> {
                 None => Err(error),
             },
         }
-    }
 }
 
 const SERVER: &str = "Choose the operation server to send the request to.";
@@ -810,9 +826,8 @@ fn preflight<T>(
     provider: &OpenApi<T>,
     request: &BindingRequest,
     control: &CancellationToken,
-) -> Result<Option<ContextChallenge>, InvocationError> {
+) -> Result<(), Stop> {
     let options = &provider.options;
-    let decided = (|| {
         admit(request)?;
         let data = binding_data(request)?;
         let (data, p, unit_index) = bound(provider, request, &data, control)?;
@@ -847,16 +862,7 @@ fn preflight<T>(
             options,
             control,
         )?;
-        Ok::<_, Stop>(())
-    })();
-    match decided {
-        Ok(()) => Ok(None),
-        Err(Stop::Refused(_)) => Err(InvocationError::refused()),
-        Err(Stop::Ended(error)) => match error.context_required() {
-            Some(challenge) => Ok(Some(challenge)),
-            None => Err(error),
-        },
-    }
+    Ok(())
 }
 
 fn prepare_request<T>(

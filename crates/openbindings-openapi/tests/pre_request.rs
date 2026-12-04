@@ -248,6 +248,11 @@ async fn preflight_predicts_from_the_binding_and_context_alone() {
             .unwrap()
             .is_none()
     );
+    let bad_destination = request(items.clone(), Some(json!({"server":{"baseUrl":"ftp://invalid.test"}})), KIND_31);
+    assert!(matches!(provider.preflight_details(&bad_destination, &CancellationToken::new()), Ok(PreRequest::Refused(_))));
+    let bad_token = request(secured.clone(), Some(json!({"credentials":{ORIGIN:{"Token":"bad token"}}})), KIND_31);
+    assert!(matches!(provider.preflight_details(&bad_token, &CancellationToken::new()),
+        Ok(PreRequest::Refused(r)) if r.code() == "credential-unsendable"));
     // Refusals that hold whatever the input.
     for (binding, context) in [
         (
