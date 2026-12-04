@@ -1801,12 +1801,15 @@ must admit every output the proposal can produce. An incompatible verdict is `br
 Other differences are `dangerous`, including a compatible change, a data-only repair and
 a slot present on only one side. An indeterminate or failed directional comparison gives
 `dangerous` because incompatibility has not been established. If the earlier identity
-comparison cannot establish a difference, the existing row remains `unassessed`. A proposal never carries the operation's `description`, the binding's
+comparison cannot establish a difference, the existing row remains `unassessed`.
+A proposal never carries the operation's `description`, the binding's
 `preference` or `idempotent`, or the author's `x-` members, response adaptation and
-`media` for pull's key, which it keeps. Each `schemas` entry the document already holds under a key a report entry
-relies on is listed too. A `stale` named schema includes the proposed schema and the
-JSON Pointers that differ. A named schema uses the directions of the slots that reach it, including through
-another named schema. An incompatible verdict in either applicable direction is `breaking`. Comparisons follow the comparison profile's identical mode with the source
+`media` for pull's key, which it keeps. Each `schemas` entry the document already holds
+under a key a report entry relies on is listed too. A `stale` named schema includes the
+proposed schema and the JSON Pointers that differ. A named schema uses the directions of
+the projected slots that reach it, including through another named schema. An incompatible
+verdict in either applicable direction is `breaking`. Identity comparisons follow the
+comparison profile's identical mode with the source
 puller's reference rule: a reference to a relocated key, spelled the same at the same
 place on both sides, is a leaf, so a change behind it is reported once, at the schema's
 own entry; every other reference is followed. When corresponding references show that a

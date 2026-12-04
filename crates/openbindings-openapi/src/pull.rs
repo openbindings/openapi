@@ -1379,6 +1379,8 @@ impl<'a> Pull<'a> {
         held: &SchemaInput,
         offered: &SchemaInput,
     ) -> Result<Change, Error> {
+        #[cfg(test)]
+        self.compared.set(self.compared.get() + 1);
         let mut limits = ComparisonLimits::default();
         limits.max_work = Some(1_000_000_000);
         let result = compare_with_control(direction, held, offered, &limits, self.control);
@@ -3074,11 +3076,11 @@ mod tests {
         assert!(
             existing
                 .iter()
-                .all(|e| e["status"] == "stale" && e["change"] == "non-breaking"),
+                .all(|e| e["status"] == "stale" && e["change"] == "dangerous"),
             "{report}"
         );
-        // One comparison of the input slot, then one of each common property, once.
-        assert_eq!(provider.comparisons.load(Ordering::Relaxed), 1 + PROPERTIES);
+        // The forty bindings share one identity check and one directional comparison.
+        assert_eq!(provider.comparisons.load(Ordering::Relaxed), 2);
     }
 
     #[test]
