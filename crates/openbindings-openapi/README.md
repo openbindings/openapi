@@ -1697,7 +1697,7 @@ schemas, its request body and its media's schemas, its Response Objects and the 
 schemes its requirements name. A `schema-not-projected` disclosure names what the schemas
 it left out need, and a `request-body-not-sendable` one what the request body needs. Each
 resource is named by its absolute URI, resolved against the base of the document or
-schema holding the reference (OA31-019), with its fragment and without userinfo. The report gives the source pointer. Each
+schema holding the reference (OA31-019), with its fragment and without userinfo. The report gives the source pointer. When an offered input lacks an external schema, the warning explains how to bundle the description and pull it again to check the input. Each
 reference with no base is named as written, as is each relative `$id` with no base,
 in place of the reference that reaches its schema. The classification and code stay what they
 were: the target is still omitted, or the schema still left out. A report is exhaustive when the

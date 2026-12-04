@@ -952,6 +952,7 @@ async fn what_an_unresolved_reference_needs_is_named_by_its_absolute_uri() {
             "/paths/~1drafts/post/requestBody/content/multipart~1form-data/schema/properties/text/$ref",
         );
         let factions = lossy(&result, "factions.api", "schema-not-projected");
+        assert!(!factions.contains("Bundle the description"));
         once(
             &factions,
             "https://models.example.test/Meta.json#/x",
@@ -979,6 +980,7 @@ async fn what_an_unresolved_reference_needs_is_named_by_its_absolute_uri() {
             "/paths/~1search/get/parameters/0/$ref",
         );
         let factions = lossy(&result, "factions.api", "schema-not-projected");
+        assert!(!factions.contains("Bundle the description"));
         once(
             &factions,
             "https://models.example.test/Meta.json#/x",
@@ -1159,4 +1161,40 @@ async fn a_target_a_kind_rule_makes_unusable_is_excluded_under_the_rule_that_app
     assert!(sdk::binding_for(&result.result, "/ok", "get").is_some());
     // Excluded targets do not keep the pull from being complete.
     assert!(result.complete());
+}
+
+#[tokio::test]
+async fn bundling_a_missing_request_schema_restores_input_checking() {
+    let mut api = json!({"openapi":"3.1.0","info":{"title":"Lots","version":"1"},
+        "servers":[{"url":"https://lots.example"}],
+        "paths":{"/lots":{"post":{"operationId":"addLot","requestBody":{"required":true,"content":{
+            "application/json":{"schema":{"$ref":"parts.json#/Lot"}}}},"responses":{"204":{"description":"ok"}}}}}});
+    let adapter = OpenApi::default();
+    let split = pulled(&adapter, &api.to_string()).await;
+    let result = sdk::result_json(&split.result);
+    let input = &result["additions"]["operations"]["addLot"]["input"];
+    let accepts_text = |input: &Value| {
+        sdk::satisfies(
+            &JsonValue::parse(input.to_string()).unwrap(),
+            r#"{"body":"text"}"#,
+        )
+    };
+    assert!(accepts_text(input));
+    let warning = &sdk::added(&split.result)[0]["lossy"][0]["message"];
+    let warning = warning.as_str().unwrap();
+    assert!(
+        warning.contains("https://descriptions.example.invalid/parts.json#/Lot"),
+        "{warning}"
+    );
+    assert!(warning.ends_with("This part of the input is unchecked. Bundle the description with the referenced files and pull it again to check the input against the projected schema."), "{warning}");
+
+    // The bundle inlines the schema the external pointer identifies.
+    api["paths"]["/lots"]["post"]["requestBody"]["content"]["application/json"]["schema"] =
+        json!({"type":"integer"});
+    let bundled = pulled(&adapter, &api.to_string()).await;
+    assert!(bundled.lossless());
+    let result = sdk::result_json(&bundled.result);
+    assert!(!accepts_text(
+        &result["additions"]["operations"]["addLot"]["input"]
+    ));
 }

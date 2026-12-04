@@ -23,6 +23,8 @@ use std::collections::BTreeSet;
 pub(crate) struct Needs {
     /// One sentence per source location and cause, including the keyword pointer.
     facts: BTreeSet<String>,
+    /// Fragment-free resource names at unresolved external edges.
+    resources: BTreeSet<String>,
 }
 impl Needs {
     /// Record what a failed resolution names: the resource whose representation was not
@@ -59,6 +61,7 @@ impl Needs {
             .and_then(|need| need.requested_uri())
         {
             let uri = without_userinfo(uri);
+            self.resources.insert(uri.clone());
             let full = spelling
                 .split_once('#')
                 .map_or(uri.clone(), |(_, fragment)| format!("{uri}#{fragment}"));
@@ -73,6 +76,10 @@ impl Needs {
                     crate::stop::quoted(&id)
                 )
             } else {
+                let resource = spelling.split('#').next().unwrap_or_default();
+                if !resource.is_empty() {
+                    self.resources.insert(without_userinfo(resource));
+                }
                 format!(
                     "The relative reference {} at {pointer} has no base (OA31-020).",
                     crate::stop::quoted(&without_userinfo(spelling))
@@ -94,6 +101,13 @@ impl Needs {
     }
     pub fn extend(&mut self, other: &Self) {
         self.facts.extend(other.facts.iter().cloned());
+        self.resources.extend(other.resources.iter().cloned());
+    }
+    /// Explain the remedy only for an offered input that needs another file.
+    pub fn request_bundling(&mut self) {
+        if !self.resources.is_empty() {
+            self.facts.insert("This part of the input is unchecked. Bundle the description with the referenced files and pull it again to check the input against the projected schema.".to_owned());
+        }
     }
     pub fn sentence(&self) -> Option<String> {
         (!self.facts.is_empty()).then(|| self.facts.iter().cloned().collect::<Vec<_>>().join(" "))

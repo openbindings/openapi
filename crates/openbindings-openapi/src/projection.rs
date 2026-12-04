@@ -1540,12 +1540,15 @@ impl<'a> Projector<'a> {
         // What the references each side leaves out need, its own and those of the schemas
         // it reaches.
         let mut needs = Needs::default();
-        for emit in [&input_emit, &output_emit] {
+        for (input_side, emit) in [(true, &input_emit), (false, &output_emit)] {
             needs.extend(&emit.needs);
             for key in closure(emit.refs.iter().cloned(), &self.relocated) {
                 if let Some(relocated) = self.relocated.get(&key) {
                     needs.extend(&relocated.needs);
                 }
+            }
+            if input_side {
+                needs.request_bundling();
             }
         }
         let input = input.text();
