@@ -1752,6 +1752,16 @@ and its proposal keeps the operation's own schema for each such member it declar
 applying it never replaces an author's schema with less than the source says. A stale
 entry's message names every part left unjudged, of either side.
 
+For an unadapted response, pull can also judge around the whole output of a single
+`200` success response with one `application/json` representation. When its schema
+is an external `$ref` that pull cannot resolve, the operation's output must consist
+of that same absolute `$ref` with the fragment intact. Pull compares against the URI
+resolved using the description's base. The reference remains eligible after bundling
+when the operation still carries it directly. If the binding data and input are current,
+the report says `only-unjudged-members` and names the URI. Pull can see changes to the
+reference or the response around it. The external file's contents are beyond what it
+can see. The report stays incomplete and blocks `--prune`.
+
 | Existing binding | Status |
 | --- | --- |
 | Member map, data and schemas as pull would write them now, `x-` members, the author's response adaptation and an author's `media` for pull's key aside | `current` |
@@ -1765,7 +1775,8 @@ entry's message names every part left unjudged, of either side.
 | An author's output member map giving the operation's output | `current` |
 | An author's output member map giving another output | `stale`, proposing that output; `non-breaking` where the operation declares none, `dangerous` otherwise |
 | An author's output member map with `"*"` where not every success response declares content, or beside header members the content's schema may not admit; or `failure`, with an operation output other than the 2xx's | `unassessed`, `output-adapted`, saying which |
-| A side differing only in members pull cannot judge | `unassessed`, `schema-contract-not-projected` for a schema the projection does not carry whole, `input-map-not-assessed` for a body it has no schema for, naming each member |
+| A side differing only in members pull cannot judge | `unassessed`, `only-unjudged-members`, naming each member |
+| A matching whole-output external reference with current binding data and input, as described above | `unassessed`, `only-unjudged-members`, naming the absolute URI |
 | A side differing in other parts too | `stale`, proposing the side with the operation's own schema for each such member; the message names them |
 | Any stale binding | Its message names what differs: the binding data's members and member map slots, the members the operation's input or output gains, loses or changes, and what it now requires or no longer requires |
 | A pull-written output that differs where the projection leaves part of a source schema out, or a side that differs where no member can be told apart | `unassessed`, `schema-contract-not-projected` |

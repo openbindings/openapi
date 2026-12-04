@@ -1086,6 +1086,27 @@ impl<'a> Pull<'a> {
                     proposal.change(Change::Breaking);
                 }
                 (true, true) => {
+                    if proposal.change.is_none()
+                        && proposal.data.is_none()
+                        && proposal.unjudged.is_empty()
+                        && let Some(uri) = &projection.external_output_reference
+                        && operation.output().is_some_and(|output| {
+                            let schema = output.json();
+                            schema
+                                .view()
+                                .members()
+                                .is_some_and(|members| members.len() == 1)
+                                && schema.get("$ref").and_then(|r| r.as_str()) == Some(uri.as_str())
+                        })
+                    {
+                        let uri = serde_json_compat::to_string(uri).unwrap_or_default();
+                        return unassessed(
+                            ONLY_UNJUDGED_MEMBERS,
+                            &format!(
+                                "The whole output refers to {uri}. Pull can see changes to the reference or the response around it. It cannot see changes inside the external file."
+                            ),
+                        );
+                    }
                     let offered = self.offered_slot(index, true).expect("projected output");
                     let side = through::Side {
                         text: std::borrow::Cow::Borrowed(offered.schema().text()),

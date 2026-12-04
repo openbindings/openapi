@@ -32,7 +32,7 @@ use crate::{
 use dynamic_openapi_client::{
     Cancellation, Document, ParameterLocation,
     exact::{Value, ValueKind},
-    graph::{ReferenceKind, ResourceHandle},
+    graph::{ReferenceKind, ResourceHandle, ResourceNeedKind},
     inspect::{EffectiveOperationDescription, MediaDescription, ResponseDescription},
     schema::{SchemaDescription, SchemaHandle, SchemaReferenceKind},
 };
@@ -274,6 +274,9 @@ pub(crate) struct Projection {
     /// Whether the output schema, or a schema it reaches, leaves part of a source schema
     /// out.
     pub output_lossy: bool,
+    /// The absolute reference when the whole output is a missing external schema in
+    /// the ordinary 200 JSON response.
+    pub external_output_reference: Option<String>,
     /// The input members whose schema, or a schema it reaches, leaves part of a source
     /// schema out.
     pub lossy_members: BTreeSet<String>,
@@ -1473,6 +1476,11 @@ impl<'a> Projector<'a> {
         if input_lossy || output_lossy {
             losses.insert(SCHEMA_LOSS);
         }
+        let external_output_reference = if output_emit.lossy && output == Some(J::any()) {
+            self.external_output_reference(&d)?
+        } else {
+            None
+        };
         // What the references each side leaves out need, its own and those of the schemas
         // it reaches.
         let mut needs = Needs::default();
@@ -1489,7 +1497,8 @@ impl<'a> Projector<'a> {
         self.charge(
             input
                 .len()
-                .saturating_add(output.as_ref().map_or(0, String::len)),
+                .saturating_add(output.as_ref().map_or(0, String::len))
+                .saturating_add(external_output_reference.as_ref().map_or(0, String::len)),
         )?;
         Ok(Ok(Projection {
             input,
@@ -1498,6 +1507,7 @@ impl<'a> Projector<'a> {
             input_refs: input_emit.refs,
             output_refs: output_emit.refs,
             output_lossy,
+            external_output_reference,
             lossy_members,
             losses: losses.into_iter().collect(),
             dropped,
@@ -1764,6 +1774,61 @@ impl<'a> Projector<'a> {
             });
         }
         Ok((content, headers.unwrap_or_default()))
+    }
+
+    /// Row 64w. The binding carries no response status or media baseline. Only a single
+    /// 200 response with a single application/json representation can use the exception.
+    fn external_output_reference(
+        &self,
+        description: &EffectiveOperationDescription,
+    ) -> Result<Option<String>, Error> {
+        let responses = successes(description);
+        let [response] = responses.as_slice() else {
+            return Ok(None);
+        };
+        let [media] = response.media.as_slice() else {
+            return Ok(None);
+        };
+        if response.status != "200" || media.media_type != "application/json" {
+            return Ok(None);
+        }
+        let Some(schema) = media.schema.as_ref().map(|schema| &schema.value) else {
+            return Ok(None);
+        };
+        let Some(reference) = schema
+            .get("$ref")
+            .filter(|_| schema.members().is_some_and(|members| members.len() == 1))
+        else {
+            return Ok(None);
+        };
+        let Some(edge) = self
+            .handle(schema)
+            .and_then(|handle| handle.references().ok())
+            .and_then(|mut edges| edges.next())
+        else {
+            return Ok(None);
+        };
+        let Err(diagnostic) = edge.resolve_static_with_cancellation(self.cancellation) else {
+            return Ok(None);
+        };
+        if let Some(error) = analysis::stopped(&diagnostic, "description-limit") {
+            return Err(error);
+        }
+        // The client reports the URI resolved against the schema's base, without its
+        // fragment. Keep the authored fragment in full, including an empty one.
+        let Some(uri) = diagnostic
+            .resource_need()
+            .filter(|need| need.kind() == ResourceNeedKind::Bytes)
+            .and_then(|need| need.requested_uri())
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            match reference.as_str().and_then(|s| s.split_once('#')) {
+                Some((_, fragment)) => format!("{uri}#{fragment}"),
+                None => uri.to_owned(),
+            },
+        ))
     }
 
     /// The output schema from the documented success responses.

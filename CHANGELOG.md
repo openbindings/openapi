@@ -8,3 +8,9 @@
   `Options.direct_loopback_origins`. The default requires HTTPS for bearer authentication.
 - Pin openapi-client to `325f055`, which resolves `localhost` only to loopback addresses
   for direct connections in the native reqwest client.
+
+### Changed
+
+- Pull reports `only-unjudged-members` when a current binding's whole output names the
+  same unresolved external schema as its single `200 application/json` response.
+  The report names the reference and still blocks pruning.
