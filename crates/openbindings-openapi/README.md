@@ -715,7 +715,10 @@ With `media`, a concrete media type, the applicable declared key is the most spe
 matching it (RFC 9110 section 12.5.1), and `Content-Type` is `media` as written, but for
 the UTF-8 label some text types take (below). A key
 matches when its type and subtype equal `media`'s or are wildcards, and `media` carries
-each of the key's parameters with an equal value. `type/subtype` ranks before `type/*`,
+each of the key's parameters with an equal value. Under 3.1, `type/*+suffix` also matches
+a subtype ending in that suffix including the plus sign, within the same top-level type.
+The pinned client rechecks the keys when it prepares the request. A selection that relies
+on a suffix key can still fail there (Q340 and Q341). An exact subtype ranks before a suffix match, which ranks before `type/*`,
 which ranks before `*/*`; within a rank, a key with more parameters is more specific, and
 two equally specific keys tie, so no body is sent. Types, subtypes, parameter names and a
 `charset` value compare ignoring ASCII case, other values exactly, and a quoted value

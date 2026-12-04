@@ -201,21 +201,33 @@ impl Media {
     }
     /// How specifically this declared key matches the concrete `media`: its rank, a range
     /// below a concrete type, then its number of parameters. `None` when it does not match.
-    fn rank(&self, media: &Self) -> Option<(u8, usize)> {
+    pub fn rank(&self, media: &Self, suffix_keys: bool) -> Option<(u8, usize)> {
         #[cfg(test)]
         KEYS.with(|c| c.set(c.get() + 1));
-        let matches = (self.kind == "*" || self.kind == media.kind)
-            && (self.subtype == "*" || self.subtype == media.subtype)
-            && self
-                .parameters
-                .iter()
-                .all(|(n, v)| media.parameter(n) == Some(v.as_str()));
-        matches.then(|| {
-            (
-                u8::from(self.kind != "*") + u8::from(self.subtype != "*"),
-                self.parameters.len(),
-            )
-        })
+        let rank = if self.kind == "*" {
+            0
+        } else if self.kind != media.kind {
+            return None;
+        } else if self.subtype == media.subtype {
+            3
+        } else if self.subtype == "*" {
+            1
+        } else if suffix_keys
+            && self.subtype.strip_prefix('*').is_some_and(|suffix| {
+                suffix.starts_with('+')
+                    && suffix.len() > 1
+                    && !suffix[1..].contains(['*', '+'])
+                    && media.subtype.ends_with(suffix)
+            })
+        {
+            2
+        } else {
+            return None;
+        };
+        self.parameters
+            .iter()
+            .all(|(n, v)| media.parameter(n) == Some(v.as_str()))
+            .then_some((rank, self.parameters.len()))
     }
     /// The one spelling `Accept` uses: lowercase type, subtype and parameter names, a
     /// lowercase `charset` value, parameters in ascending order of name, `; ` between, and a
@@ -638,7 +650,7 @@ impl RequestMedia {
         let mut best: Option<((u8, usize), usize)> = None;
         let mut tied = false;
         for (index, key) in self.keys.iter().enumerate() {
-            let Some(rank) = key.media.rank(media) else {
+            let Some(rank) = key.media.rank(media, !self.openapi30) else {
                 continue;
             };
             match &best {
@@ -980,6 +992,29 @@ mod tests {
         fn sent<'a>(&'a self, media: Option<&'a str>) -> Option<&'a str> {
             self.elect(media).map(|(sent, _)| sent)
         }
+    }
+
+    #[test]
+    fn explicit_media_ranks_suffix_keys_in_openapi_31() {
+        let mut body = RequestMedia::from_keys(
+            [
+                "*/*",
+                "application/*; v=1",
+                "application/*+json",
+                "application/vnd.lot+json",
+            ]
+            .into_iter(),
+            &Running,
+        )
+        .unwrap();
+        let selected =
+            |body: &RequestMedia, sent: &str| body.elect_key(Some(sent)).map(|(_, index)| index);
+        assert_eq!(selected(&body, "application/vnd.lot+json; v=1"), Some(3));
+        assert_eq!(selected(&body, "application/other+json; v=1"), Some(2));
+        assert_eq!(selected(&body, "application/json; v=1"), Some(1));
+        assert_eq!(selected(&body, "text/other+json"), Some(0));
+        body.openapi30 = true;
+        assert_eq!(selected(&body, "application/other+json; v=1"), Some(1));
     }
 
     #[test]

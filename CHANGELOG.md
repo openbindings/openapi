@@ -11,6 +11,9 @@
 
 ### Changed
 
+- OpenAPI 3.1 request media selection matches structured suffix keys between
+  exact subtypes and type wildcards when the binding specifies a media type.
+
 - Form fields carry canonical Base64 text in URL-encoded requests. Multipart
   fields carry the decoded bytes. Form projection reads composed member types
   and preserves nullable binary fields.
