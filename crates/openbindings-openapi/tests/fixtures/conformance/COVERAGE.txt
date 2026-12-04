@@ -30,6 +30,14 @@ Q316 profile needs client change: schema-only base -- An anonymous entry has no 
 Q327 profile adaptation-unimplemented
 Q328 profile adaptation-unimplemented
 Q329 profile adaptation-unimplemented
+Q331 profile binding-data-invalid
+Q332 failed OA31-135 refusal class notValid differs from unusable
+Q335 profile binding-data-invalid
+Q336 profile binding-data-invalid
+Q337 profile call
+Q340 profile call
+Q341 profile call
+Q345 profile binding-data-invalid
 S027 profile adaptation-unimplemented
 S028 profile adaptation-unimplemented
 S029 profile adaptation-unimplemented
@@ -72,3 +80,7 @@ S089 profile adaptation-unimplemented
 S095 profile adaptation-unimplemented
 S096 profile adaptation-unimplemented
 S098 profile adaptation-unimplemented
+S101 profile binding-data-invalid
+S102 profile binding-data-invalid
+S103 profile binding-data-invalid
+S104 profile binding-data-invalid
