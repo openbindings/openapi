@@ -5,7 +5,6 @@
 # change:` names the change to the HTTP client a vector waits on. `known`
 # records the exact difference for an adapter gap.
 # Written by tests/conformance.rs under CONFORMANCE_BLESS=1.
-Q30-028 known request 1: content "pic=%00%01" where "pic=AAE%3D" is expected -- Round 1 item 2 parts (1) and (2) change the URL-encoded octet value to Base64 text.
 Q30-034 profile call -- needs client change: the client refuses a 3.0 property schema whose type is not one type name as an invalid declaration, where OA30-016 and OA30-017 let the value decide its part's media type
 Q30-040 profile operation-description-unavailable
 S30-004 profile adaptation-unimplemented

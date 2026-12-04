@@ -457,11 +457,7 @@ async fn form_bodies_are_fields_in_name_order_and_media_values_form_serialized()
         // media-branch value takes the URL Standard's form serializer, so `*` stays and `~`
         // is `%7E`.
         let wire = send(&src, "/form", "post", None, body).await.unwrap();
-        let untyped = if version.starts_with("3.0") {
-            "b=AAE%3D"
-        } else {
-            "b=%00%01"
-        };
+        let untyped = "b=AAE%3D";
         assert_eq!(
             wire.body.as_deref(),
             Some(
@@ -1152,7 +1148,7 @@ async fn a_form_urlencoded_member_declaring_content_encoding_is_its_own_text() {
     .unwrap();
     assert_eq!(
         wire.body.as_deref(),
-        Some("c=AAE%3D&cs=AAE%3D&cs=AQ%3D%3D&raw=%00%01")
+        Some("c=AAE%3D&cs=AAE%3D&cs=AQ%3D%3D&raw=AAE%3D")
     );
 }
 
@@ -1366,35 +1362,35 @@ async fn an_array_value_takes_its_coding_from_items_alone() {
             KIND_31,
             json!({"contentEncoding": "base64"}),
             &octets,
-            "icon=%00%01%3E%FF",
+            "icon=AAE%2B%2Fw%3D%3D",
         ),
         (
             "3.1.2",
             KIND_31,
             json!({"type": "string", "contentEncoding": "base64"}),
             &octets,
-            "icon=%00%01%3E%FF",
+            "icon=AAE%2B%2Fw%3D%3D",
         ),
         (
             "3.1.2",
             KIND_31,
             json!({"type": "array", "contentEncoding": "base64", "items": {"type": "string"}}),
             &octets,
-            "icon=%00%01%3E%FF",
+            "icon=AAE%2B%2Fw%3D%3D",
         ),
         (
             "3.1.2",
             KIND_31,
             json!({"contentEncoding": "base64"}),
             &none,
-            "icon=%00%01%3E%FF",
+            "icon=AAE%2B%2Fw%3D%3D",
         ),
         (
             "3.1.2",
             KIND_31,
             json!({"type": "string", "contentEncoding": "base64"}),
             &none,
-            "icon=%00%01%3E%FF",
+            "icon=AAE%2B%2Fw%3D%3D",
         ),
         // Under an `array` property the items' own schema gives them text.
         (
@@ -1409,28 +1405,28 @@ async fn an_array_value_takes_its_coding_from_items_alone() {
             KIND_30,
             json!({"format": "byte"}),
             &octets,
-            "icon=%00%01%3E%FF",
+            "icon=AAE%2B%2Fw%3D%3D",
         ),
         (
             "3.0.4",
             KIND_30,
             json!({"type": "string", "format": "byte"}),
             &octets,
-            "icon=%00%01%3E%FF",
+            "icon=AAE%2B%2Fw%3D%3D",
         ),
         (
             "3.0.4",
             KIND_30,
             json!({"type": "array", "format": "byte", "items": {"type": "string"}}),
             &octets,
-            "icon=%00%01%3E%FF",
+            "icon=AAE%2B%2Fw%3D%3D",
         ),
         (
             "3.0.4",
             KIND_30,
             json!({"type": "string", "format": "byte"}),
             &none,
-            "icon=%00%01%3E%FF",
+            "icon=AAE%2B%2Fw%3D%3D",
         ),
         // A 3.0 schema without `type` follows the value: a string item is text.
         (

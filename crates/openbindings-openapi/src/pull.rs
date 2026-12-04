@@ -1584,6 +1584,7 @@ impl<'a> Pull<'a> {
         let dropped = projection.dropped.clone();
         let unsent_constants = projection.unsent_constants.clone();
         let octets = projection.octets.clone();
+        let urlencoded = projection.urlencoded;
         let legacy_binary = projection.legacy_binary.clone();
         let schema_needs = projection.needs.clone();
         let reached = self.reach(index, true, true);
@@ -1697,8 +1698,12 @@ impl<'a> Pull<'a> {
                         entries.push(object(BTreeMap::from([
                             ("reasonCode", text(&crate::qualified(code))?),
                             ("message", text(&format!(
-                                "The form member {} has no type in its property schema, so OAS's default sends it as application/octet-stream (OA31-078): its value is a Base64 string whose decoded octets are sent, and its schema's other constraints are not carried. A text value is given in Base64.",
-                                crate::stop::quoted(name)
+                                "The form member {} takes canonical Base64. {}",
+                                crate::stop::quoted(name), if urlencoded {
+                                    "The URL-encoded field sends the Base64 text (OA31-085, OA30-020)."
+                                } else {
+                                    "The multipart part sends the decoded octets (OA31-073)."
+                                }
                             ))?),
                             ("details", object(BTreeMap::from([("name", text(name)?)]))?),
                         ]))?);

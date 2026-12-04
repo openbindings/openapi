@@ -559,23 +559,6 @@ impl RequestMedia {
         }
         crate::form::unprojected(self.form(index), multipart)
     }
-    /// The members of the form the media `media` elects whose property schema has no `type`,
-    /// each sent as the octets of a Base64 string ([`crate::form::untyped_octets`]).
-    pub fn untyped_octets(&self, media: Option<&str>) -> Vec<String> {
-        let Some((sent, index)) = self.elect_key(media) else {
-            return Vec::new();
-        };
-        let Some(parsed) = Media::parse(sent) else {
-            return Vec::new();
-        };
-        match parsed.row() {
-            Row::Form => crate::form::untyped_octets(self.form(index), false),
-            Row::Multipart if parsed.is("multipart", "form-data") => {
-                crate::form::untyped_octets(self.form(index), true)
-            }
-            _ => Vec::new(),
-        }
-    }
     /// Whether every declared key that could carry the body is text in a charset other than
     /// UTF-8 or US-ASCII, which cannot be sent (OA31-074), and there is one: every key the
     /// client reads, but a `multipart` type other than `multipart/form-data`, which the kinds

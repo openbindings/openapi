@@ -1663,29 +1663,6 @@ pub(crate) fn unprojected(form: Form<'_>, multipart: bool) -> Option<String> {
         })
 }
 
-/// The members of a form a body is offered under whose property schema has no `type`, so
-/// OAS's default sends each as `application/octet-stream` (OA31-078): its value is a Base64
-/// string whose octets are sent, whatever else the schema says of it. Under the 3.0 kind
-/// such a member goes by its value's JSON type instead (OA30-016), so there are none.
-pub(crate) fn untyped_octets(form: Form<'_>, multipart: bool) -> Vec<String> {
-    if form.openapi30 {
-        return Vec::new();
-    }
-    let properties = form.schema.and_then(|s| s.get("properties"));
-    projection(form, multipart)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(name, projected)| {
-            *projected != Projected::AsDeclared
-                && properties
-                    .as_ref()
-                    .and_then(|p| p.get(name))
-                    .is_some_and(|p| p.kind() == ValueKind::Object && p.get("type").is_none())
-        })
-        .map(|(name, _)| name)
-        .collect()
-}
-
 /// [`projected`], or the member at fault, when one is, and why no body is offered.
 #[allow(clippy::type_complexity)]
 fn projection(
@@ -2189,6 +2166,16 @@ fn member_octets(
                 return Err(past("limits.body_bytes", limits.body_bytes));
             }
             Ok(text.into_owned().into_bytes())
+        }
+        Kind::Octets if breaks => {
+            let text = value.as_str().filter(|_| value.kind() == JsonKind::String)
+                .ok_or("a URL-encoded binary field requires a canonical Base64 string (OA31-085, OA30-020)")?;
+            if text.len() > remaining {
+                return Err(past("limits.body_bytes", limits.body_bytes));
+            }
+            crate::content::decoded(value, remaining, limits.body_bytes)
+                .map_err(|_| "a URL-encoded binary field requires a canonical Base64 string (OA31-085, OA30-020)")?;
+            Ok(text.as_bytes().to_vec())
         }
         Kind::Octets => crate::content::decoded(value, remaining, limits.body_bytes),
         Kind::ByValue => Err("this implementation does not decide how it is written".into()),
