@@ -31,7 +31,7 @@ pub(crate) enum Content {
     Labelled(Vec<u8>),
     /// `multipart/form-data` fields, which the client frames.
     Multipart(Vec<crate::form::Field>),
-    /// A checked OA30-017 multipart body framed from composed schema facts.
+    /// A checked OA30-017 or OA31-079 multipart body framed from composed schema facts.
     FramedMultipart(Vec<u8>, String),
 }
 

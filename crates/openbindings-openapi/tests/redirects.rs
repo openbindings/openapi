@@ -656,7 +656,12 @@ async fn a_redirect_that_would_carry_a_query_credential_after_leaving_its_origin
         ] {
             let (result, log) = run(&src, "/query", "get", "{}", Some(&context), replies).await;
             unmapped(result);
-            if dispatched == 1 { assert_eq!(log.reasons.borrow().as_slice(), ["a redirect to https://other.example.test would carry the query credential"]); }
+            if dispatched == 1 {
+                assert_eq!(
+                    log.reasons.borrow().as_slice(),
+                    ["a redirect to https://other.example.test would carry the query credential"]
+                );
+            }
             assert_eq!(log.executed(), dispatched, "{version}");
             assert_eq!(log.dispatched().len(), dispatched, "{version}");
         }

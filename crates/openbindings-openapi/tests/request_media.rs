@@ -1818,7 +1818,22 @@ async fn fastapi_login_and_upload_send_text_parts_and_omit_nulls() {
     ] {
         doc["paths"][path] = json!({"post":{"requestBody":{"content":{media:{"schema":{"type":"object","properties":properties}}}},"responses":{"204":{"description":"empty"}}}});
     }
+    let photo =
+        &mut doc["paths"]["/photo"]["post"]["requestBody"]["content"]["multipart/form-data"];
+    photo["schema"]["properties"]["caption"]["not"] = json!({"type":"number"});
+    photo["schema"]["properties"]["tags"] = json!({"type":"array","items":{"type":"string"}});
+    photo["encoding"] = json!({"tags":{"style":"form","explode":false}});
     doc["components"]["schemas"]["Text"] = json!({"type":"string"});
+    let pulled = openbindings_openapi::OpenApi::default();
+    let data = sdk::source_data(&doc, None);
+    let result = sdk::result_json(&sdk::pulled(&pulled, KIND_31, &data).await);
+    let grant = &result["additions"]["operations"]["post_login"]["input"]["properties"]["body"]["properties"]
+        ["grant_type"];
+    assert_eq!(
+        grant,
+        &doc["paths"]["/login"]["post"]["requestBody"]["content"]["application/x-www-form-urlencoded"]
+            ["schema"]["properties"]["grant_type"]
+    );
     let src = source(KIND_31, &doc, None);
     for (input, expected) in [
         (
@@ -1835,7 +1850,7 @@ async fn fastapi_login_and_upload_send_text_parts_and_omit_nulls() {
         "/photo",
         "post",
         None,
-        r#"{"body":{"file":"CLAY","caption":"clay"}}"#,
+        r#"{"body":{"file":"CLAY","caption":"clay","tags":["red","blue"]}}"#,
     )
     .await
     .unwrap();
@@ -1849,7 +1864,7 @@ async fn fastapi_login_and_upload_send_text_parts_and_omit_nulls() {
     assert_eq!(
         wire.body.unwrap(),
         format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\nContent-Type: text/plain\r\n\r\nclay\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"\r\nContent-Type: text/plain\r\n\r\nCLAY\r\n--{boundary}--\r\n"
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\nContent-Type: text/plain\r\n\r\nclay\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"\r\nContent-Type: text/plain\r\n\r\nCLAY\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"tags\"\r\n\r\nred,blue\r\n--{boundary}--\r\n"
         )
     );
 }

@@ -1318,7 +1318,7 @@ const CLIENT_DIALECTS: [&str; 4] = [
 /// dialect the client reads ([`CLIENT_DIALECTS`]). The index also resolves a relative `$id`
 /// against the schema's base, which this implementation does not track, so a relative one
 /// with no base is left to the client.
-pub(crate) fn indexed(schema: &Value, openapi30: bool, entry: bool) -> bool {
+pub(super) fn indexed(schema: &Value, openapi30: bool, entry: bool) -> bool {
     match schema.kind() {
         ValueKind::Object => {}
         ValueKind::Boolean => return !openapi30,
@@ -2079,7 +2079,7 @@ fn piece(
     declared: Option<&(String, Kind)>,
     limits: &Limits,
     remaining: usize,
-    breaks: bool,
+    urlencoded: bool,
 ) -> Result<Piece, String> {
     let kind = match kind {
         Kind::ByValue => match value.kind() {
@@ -2097,7 +2097,7 @@ fn piece(
         }
         .to_owned(),
     };
-    let octets = member_octets(value, kind, limits, remaining, breaks)?;
+    let octets = member_octets(value, kind, limits, remaining, urlencoded)?;
     if octets.len() > remaining {
         return Err(past("limits.body_bytes", limits.body_bytes));
     }
@@ -2156,14 +2156,14 @@ fn content_type(declared: &str) -> Option<Kind> {
     })
 }
 
-/// A media-branch value's octets under a decided `kind`, at most `remaining` of them; with
-/// `breaks`, a line break in text, CR LF or a CR or LF alone, is made CR LF.
+/// A media-branch value's octets under a decided `kind`, at most `remaining` of them; in
+/// a URL-encoded field, a line break in text, CR LF or a CR or LF alone, is made CR LF.
 fn member_octets(
     value: JsonRef<'_>,
     kind: Kind,
     limits: &Limits,
     remaining: usize,
-    breaks: bool,
+    urlencoded: bool,
 ) -> Result<Vec<u8>, String> {
     let chars = limits.number_conversion_chars;
     match kind {
@@ -2195,7 +2195,7 @@ fn member_octets(
                     )
                 })?,
             };
-            let text = if breaks && text.contains(['\r', '\n']) {
+            let text = if urlencoded && text.contains(['\r', '\n']) {
                 Cow::Owned(
                     text.replace("\r\n", "\n")
                         .replace('\r', "\n")
@@ -2209,7 +2209,7 @@ fn member_octets(
             }
             Ok(text.into_owned().into_bytes())
         }
-        Kind::Octets if breaks => {
+        Kind::Octets if urlencoded => {
             let text = value.as_str().filter(|_| value.kind() == JsonKind::String)
                 .ok_or("a URL-encoded binary field requires a canonical Base64 string (OA31-085, OA30-020)")?;
             if text.len() > remaining {

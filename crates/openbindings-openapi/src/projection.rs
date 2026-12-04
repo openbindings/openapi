@@ -178,8 +178,7 @@ pub(crate) const PARAMETER_LOSS: &str = "parameter-not-sendable";
 /// input keeps it as a member, and a call giving it that value is refused.
 pub(crate) const CONSTANT_LOSS: &str = "parameter-constant-unsendable";
 pub(crate) const BODY_LOSS: &str = "request-body-not-sendable";
-/// A form member whose property schema has no `type`, so its value is a Base64 string whose
-/// octets are sent (OA31-078), disclosed once for each such member.
+/// A form member or array item projected as canonical Base64, disclosed once per member.
 pub(crate) const OCTETS_LOSS: &str = "form-member-octets";
 /// A target offered only because a caller's base URL can reach it: every effective server
 /// names a scheme the kinds exclude, and without a base URL a call refuses.
@@ -189,10 +188,10 @@ pub(crate) const FORM_UNIMPLEMENTED: &str = "form-body-unimplemented";
 /// The message of each disclosure.
 pub(crate) fn loss_message(code: &str) -> &'static str {
     match code {
-        SCHEMA_LOSS => {
-            "Part of the source schema could not be projected."
+        SCHEMA_LOSS => "Part of the source schema could not be projected.",
+        "default-success-response" => {
+            "The output includes the default response because it can describe a 2xx status with no exact response."
         }
-        "default-success-response" => "The output includes the default response because it can describe a 2xx status with no exact response.",
         HEADERS_LOSS => {
             "The success responses declare headers, which the operation's output does not carry."
         }
@@ -288,8 +287,7 @@ pub(crate) struct Projection {
     pub dropped: Vec<Dropped>,
     /// The required parameters whose one admitted value a call could not send.
     pub unsent_constants: Vec<Dropped>,
-    /// The body's form members sent as the octets of a Base64 string because their
-    /// property schema has no `type`.
+    /// Form members projected as canonical Base64.
     pub octets: Vec<String>,
     pub urlencoded: bool,
     pub legacy_binary: Vec<String>,
@@ -651,9 +649,11 @@ impl<'a> Projector<'a> {
                     Some(resolved.target().clone())
                 }
                 Ok(_) => {
-                    if let Some(n) = needs.as_deref_mut() { n.omitted(&edge.authored().location().pointer); }
+                    if let Some(n) = needs.as_deref_mut() {
+                        n.omitted(&edge.authored().location().pointer);
+                    }
                     None
-                },
+                }
                 Err(diagnostic) => {
                     if let Some(error) = analysis::stopped(&diagnostic, "description-limit") {
                         return Err(error);
@@ -1039,7 +1039,11 @@ impl<'a> Projector<'a> {
         }
         let reference = value.get("$ref").is_some() || value.get("$dynamicRef").is_some();
         // One reference is written; a schema with both keywords loses the dynamic one.
-        if value.get("$ref").is_some() && let Some(dynamic) = value.get("$dynamicRef") { emit.omit(&dynamic); }
+        if value.get("$ref").is_some()
+            && let Some(dynamic) = value.get("$dynamicRef")
+        {
+            emit.omit(&dynamic);
+        }
         let written = if reference && write_reference {
             let target = match self.handle_at(resource, value) {
                 Some(handle) => self.resolve(&handle, Some(&mut emit.needs))?,
@@ -1085,8 +1089,9 @@ impl<'a> Projector<'a> {
                 }
                 _ if DROPPED.contains(&name) => {}
                 "pattern" => {
-                    if let Some(pattern) = member.as_str().and_then(|p| unicode_pattern(p, thirty)) {
-                        self.charge(pattern.len())?;
+                    if let Some(pattern) = member.as_str().and_then(|p| unicode_pattern(p, thirty))
+                    {
+                        self.charge(member.raw().len().max(pattern.len()))?;
                         members.push((name.into(), J::Str(pattern)));
                     } else {
                         emit.omit(&member);
@@ -1273,7 +1278,10 @@ impl<'a> Projector<'a> {
                 };
             }
         };
-        if d.parameters.iter().any(|p| p.required() && analysis::array_cookie(&self.document, self.kind, p)) {
+        if d.parameters
+            .iter()
+            .any(|p| p.required() && analysis::array_cookie(&self.document, self.kind, p))
+        {
             return Ok(Err("cookie-array-unusable"));
         }
         let mut losses = BTreeSet::new();
@@ -1308,7 +1316,10 @@ impl<'a> Projector<'a> {
         let mut body_reason = None;
         let mut notes = Vec::new();
         for server in profile.servers.iter().filter(|s| s.relative_host()) {
-            let message = format!("The server URL {} starts with a host name and resolves relative to the description location (OA31-090). It may be missing a scheme.", crate::stop::quoted(&server.url));
+            let message = format!(
+                "The server URL {} starts with a host name and resolves relative to the description location (OA31-090). It may be missing a scheme.",
+                crate::stop::quoted(&server.url)
+            );
             self.charge(message.len())?;
             notes.push(("relative-server-url", message));
         }
@@ -1366,7 +1377,9 @@ impl<'a> Projector<'a> {
                 }));
             }
             let (written, index, row) = chosen.unwrap_or((None, usize::MAX, Row::Other));
-            if projected.is_some() && let Some(note) = requested.election_note(written.as_deref(), index) {
+            if projected.is_some()
+                && let Some(note) = requested.election_note(written.as_deref(), index)
+            {
                 self.charge(note.len())?;
                 notes.push(("request-media-chosen", note));
             }
@@ -1409,8 +1422,10 @@ impl<'a> Projector<'a> {
                     // Text is sent as a string, whatever its schema says: a schema constraining
                     // more than that is left out, and disclosed.
                     (Row::Text, schema, _) => {
-                        if let Some(schema) = schema {
-                            if !self.string_only(&schema.value)? { own.omit(&schema.value); }
+                        if let Some(schema) = schema
+                            && let Some(keyword) = self.non_string_constraint(&schema.value)?
+                        {
+                            own.omit(&keyword);
                         }
                         Some(J::string(false))
                     }
@@ -1568,7 +1583,7 @@ impl<'a> Projector<'a> {
     /// references it starts with, no keyword but `type` naming `string` alone and
     /// annotations. A schema of a dialect this implementation does not read says more, as
     /// far as it can tell.
-    fn string_only(&self, value: &Value) -> Result<bool, Error> {
+    fn non_string_constraint(&self, value: &Value) -> Result<Option<Value>, Error> {
         const ANNOTATIONS: [&str; 13] = [
             "title",
             "description",
@@ -1585,17 +1600,17 @@ impl<'a> Projector<'a> {
             "$schema",
         ];
         let Some(mut handle) = self.handle(value) else {
-            return Ok(value.kind() == ValueKind::Boolean && value.as_bool() == Some(true));
+            return Ok((value.as_bool() != Some(true)).then(|| value.clone()));
         };
         for _ in 0..32 {
             if !handle.keywords_supported() {
-                return Ok(false);
+                return Ok(Some(handle.authored()));
             }
             let value = handle.authored();
             match value.kind() {
-                ValueKind::Boolean => return Ok(value.as_bool() == Some(true)),
+                ValueKind::Boolean => return Ok((value.as_bool() != Some(true)).then_some(value)),
                 ValueKind::Object => {}
-                _ => return Ok(false),
+                _ => return Ok(Some(value)),
             }
             let reference = value.get("$ref").is_some();
             let thirty_reference = self.kind == Kind::OpenApi30 && reference;
@@ -1608,18 +1623,18 @@ impl<'a> Projector<'a> {
                     _ => !ANNOTATIONS.contains(&name) && !name.starts_with("x-"),
                 };
                 if said {
-                    return Ok(false);
+                    return Ok(Some(member));
                 }
             }
             if !reference {
-                return Ok(true);
+                return Ok(None);
             }
             match self.target(&handle)? {
                 Some(target) => handle = target,
-                None => return Ok(false),
+                None => return Ok(value.get("$ref")),
             }
         }
-        Ok(false)
+        Ok(Some(handle.authored()))
     }
 
     /// The input members of a target's effective parameters, and the member map's slots in
@@ -1673,8 +1688,12 @@ impl<'a> Projector<'a> {
                 continue;
             }
             if analysis::array_cookie(&self.document, self.kind, param) {
-                dropped.push(Dropped { location, name: param.name().to_owned(), rule: Some("OA31-072"),
-                    why: "its array cannot be sent as a single cookie pair (OA31-072)".into() });
+                dropped.push(Dropped {
+                    location,
+                    name: param.name().to_owned(),
+                    rule: Some("OA31-072"),
+                    why: "its array cannot be sent as a single cookie pair (OA31-072)".into(),
+                });
                 continue;
             }
             let description = param.schema_description();
@@ -1714,8 +1733,10 @@ impl<'a> Projector<'a> {
                         // declared there is left out.
                         None => {
                             if let Some(content) = param.resolved().target.get("content") {
-                                for (_,media) in content.members().into_iter().flatten() {
-                                    if let Some(schema) = media.get("schema") { own.omit(&schema); }
+                                for (_, media) in content.members().into_iter().flatten() {
+                                    if let Some(schema) = media.get("schema") {
+                                        own.omit(&schema);
+                                    }
                                 }
                             }
                             J::any()
@@ -1941,7 +1962,7 @@ impl<'a> Projector<'a> {
         // The content reaches the caller as a string, so a schema saying more than that is
         // not carried.
         if let Some(schema) = &media.schema
-            && !self.string_only(&schema.value)?
+            && self.non_string_constraint(&schema.value)?.is_some()
         {
             losses.insert(MEDIA_LOSS);
         }
@@ -1974,7 +1995,9 @@ fn successes(d: &EffectiveOperationDescription) -> Vec<&ResponseDescription> {
     exact.sort_by(|a, b| a.status.cmp(&b.status));
     if let Some(range) = d.responses.iter().find(|r| r.status == "2XX") {
         exact.push(range);
-    } else if exact.len() < 100 && let Some(default) = d.responses.iter().find(|r| r.status == "default") {
+    } else if exact.len() < 100
+        && let Some(default) = d.responses.iter().find(|r| r.status == "default")
+    {
         exact.push(default);
     }
     exact
@@ -2042,27 +2065,88 @@ fn unicode_pattern(pattern: &str, thirty: bool) -> Option<String> {
     let mut out = String::with_capacity(pattern.len());
     let mut chars = pattern.chars().peekable();
     let mut class = false;
+    // An ES5.1 dot consuming exactly one code unit
+    // cannot match an astral character between both anchors. An unbounded
+    // sequence of dots can consume the entire surrogate pair.
+    if thirty {
+        match pattern {
+            "^.$" => return Some(r"^[^\u{10000}-\u{10ffff}\n\r\u2028\u2029]$".into()),
+            ".*" | ".+" | "^.*" | "^.+" | ".*$" | ".+$" | "^.*$" | "^.+$" => {
+                return Some(pattern.to_owned());
+            }
+            _ => {}
+        }
+    }
     while let Some(c) = chars.next() {
         if c != '\\' {
-            if thirty && (c.len_utf16() > 1 || (!class && c == '.') ||
-                (!class && c == '[' && chars.peek() == Some(&'^'))) {
+            if thirty && c == '(' && !class && chars.peek() == Some(&'?') {
+                let mut group = chars.clone();
+                group.next();
+                if !matches!(group.next(), Some(':' | '=' | '!')) {
+                    return None;
+                }
+            }
+            if thirty
+                && ((c.len_utf16() > 1
+                    && (class || matches!(chars.peek(), Some('?' | '*' | '+' | '{'))))
+                    || (!class && c == '.')
+                    || (!class && c == '[' && chars.peek() == Some(&'^')))
+            {
                 // ES5.1 can consume just half a surrogate pair here.
                 return None;
             }
-            match c { '[' => class = true, ']' => class = false, _ => {} }
+            match c {
+                '[' => class = true,
+                ']' => class = false,
+                _ => {}
+            }
             out.push(c);
             continue;
         }
         let escaped = chars.next()?;
-        if thirty && (matches!(escaped, 'D' | 'W' | 'S') ||
-            (matches!(escaped, 'u' | 'p' | 'P') && chars.peek() == Some(&'{')) ||
-            (escaped == 'k' && chars.peek() == Some(&'<'))) {
+        if thirty
+            && (matches!(escaped, 'D' | 'W' | 'S')
+                || (matches!(escaped, 'u' | 'p' | 'P') && chars.peek() == Some(&'{'))
+                || (escaped == 'k' && chars.peek() == Some(&'<')))
+        {
             return None;
         }
-        if matches!(escaped, '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '/' |
-            'b' | 'd' | 'D' | 's' | 'S' | 'w' | 'W' | 'f' | 'n' | 'r' | 't' | 'v' | 'c' | 'u' | 'x' | '0'..='9')
-            || (escaped == '-' && class) || (escaped == 'B' && !class)
-            || (!thirty && matches!(escaped, 'p' | 'P' | 'k')) {
+        if matches!(
+            escaped,
+            '^' | '$'
+                | '\\'
+                | '.'
+                | '*'
+                | '+'
+                | '?'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '|'
+                | '/'
+                | 'b'
+                | 'd'
+                | 'D'
+                | 's'
+                | 'S'
+                | 'w'
+                | 'W'
+                | 'f'
+                | 'n'
+                | 'r'
+                | 't'
+                | 'v'
+                | 'c'
+                | 'u'
+                | 'x'
+                | '0'..='9'
+        ) || (escaped == '-' && class)
+            || (escaped == 'B' && !class)
+            || (!thirty && matches!(escaped, 'p' | 'P' | 'k'))
+        {
             out.push('\\');
         }
         out.push(escaped);

@@ -361,24 +361,63 @@ pub(crate) fn declaration_defect(
 
 /// A schema-style cookie whose only non-null declared type is array. Follow
 /// static references in the supplied graph, respecting 3.0 Reference Objects.
-pub(crate) fn array_cookie(document: &Document, kind: Kind, param: &dynamic_openapi_client::inspect::Parameter) -> bool {
-    if param.location() != ParameterLocation::Cookie { return false; }
-    let Some(schema) = param.schema_description() else { return false; };
-    let Some(mut handle) = document.resources().find(|r| r.root().source_context().id == schema.value.source_context().id)
-        .and_then(|r| r.schema_at(&schema.value.location().pointer).ok()) else { return false; };
+pub(crate) fn array_cookie(
+    document: &Document,
+    kind: Kind,
+    param: &dynamic_openapi_client::inspect::Parameter,
+) -> bool {
+    if param.location() != ParameterLocation::Cookie {
+        return false;
+    }
+    let Some(schema) = param.schema_description() else {
+        return false;
+    };
+    let Some(mut handle) = document
+        .resources()
+        .find(|r| r.root().source_context().id == schema.value.source_context().id)
+        .and_then(|r| r.schema_at(&schema.value.location().pointer).ok())
+    else {
+        return false;
+    };
     let mut seen = BTreeSet::new();
     loop {
-        if !handle.keywords_supported() { return false; }
+        if !handle.keywords_supported() {
+            return false;
+        }
         let value = handle.authored();
         let reference = value.get("$ref").is_some();
-        if !(kind == Kind::OpenApi30 && reference) && let Some(t) = value.get("type") {
-            if t.as_str() == Some("array") || (kind == Kind::OpenApi31 &&
-                t.elements().is_some_and(|mut e| e.any(|n| n.as_str() == Some("array"))) &&
-                t.elements().is_some_and(|mut e| e.all(|n| matches!(n.as_str(), Some("array" | "null"))))) { return true; }
+        if !(kind == Kind::OpenApi30 && reference)
+            && value.get("type").is_some_and(|t| {
+                t.as_str() == Some("array")
+                    || (kind == Kind::OpenApi31
+                        && t.elements().is_some_and(|mut names| {
+                            let mut array = false;
+                            names.all(|name| match name.as_str() {
+                                Some("array") => {
+                                    array = true;
+                                    true
+                                }
+                                Some("null") => true,
+                                _ => false,
+                            }) && array
+                        }))
+            })
+        {
+            return true;
         }
-        if !reference || !seen.insert((value.source_context().id, value.location().start)) { return false; }
-        let Some(target) = handle.references().ok().and_then(|mut edges| edges.find(|e| e.kind() == dynamic_openapi_client::schema::SchemaReferenceKind::Ref))
-            .and_then(|e| e.resolve_static().ok()) else { return false; };
+        if !reference || !seen.insert((value.source_context().id, value.location().start)) {
+            return false;
+        }
+        let Some(target) = handle
+            .references()
+            .ok()
+            .and_then(|mut edges| {
+                edges.find(|e| e.kind() == dynamic_openapi_client::schema::SchemaReferenceKind::Ref)
+            })
+            .and_then(|e| e.resolve_static().ok())
+        else {
+            return false;
+        };
         handle = target.target().clone();
     }
 }
@@ -568,7 +607,16 @@ impl Profile {
             .map_or(0, crate::media::RequestMedia::retained_bytes)
             .saturating_add(self.accept.as_ref().map_or(0, String::len));
         let security = self.security.iter().fold(media, |n, a| {
-            let annotations = a.oauth2.values().map(String::len).chain(a.descriptions.iter().map(|(name,text)| name.len() + text.len() + 64)).sum::<usize>();
+            let annotations = a
+                .oauth2
+                .values()
+                .map(String::len)
+                .chain(
+                    a.descriptions
+                        .iter()
+                        .map(|(name, text)| name.len() + text.len() + 64),
+                )
+                .sum::<usize>();
             a.schemes
                 .keys()
                 .fold(n.saturating_add(72 + annotations), |n, k| {
@@ -1744,8 +1792,12 @@ fn alternatives(
                 defects.push(Defect::Shared(location, compared));
             }
             if let Some(text) = r.declaration.target.get("description")
-                && let Some(text) = text.as_str().filter(|text| !text.trim().is_empty()) {
-                alternative.descriptions.insert(r.name.clone(), format!("{}\n\n{text}", family.description()));
+                && let Some(text) = text.as_str().filter(|text| !text.trim().is_empty())
+            {
+                alternative.descriptions.insert(
+                    r.name.clone(),
+                    format!("{}\n\n{text}", family.description()),
+                );
             }
             alternative.schemes.insert(r.name.clone(), family);
         }

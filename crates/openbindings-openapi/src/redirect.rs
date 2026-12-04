@@ -58,7 +58,10 @@ pub(crate) fn step(
         // The client enforces the credential's origin grant. Its refusal leaves the
         // 3xx available as the final response (decision panel item 46).
         Err(refusal) if refusal.code() == Code::CredentialOrigin => {
-            let origin = outcome.headers().into_iter().flatten()
+            let origin = outcome
+                .headers()
+                .into_iter()
+                .flatten()
                 .find(|h| h.name().eq_ignore_ascii_case("location"))
                 .and_then(|h| std::str::from_utf8(h.value()).ok())
                 .and_then(|reference| next_target(reference, sent.target()))
@@ -67,7 +70,11 @@ pub(crate) fn step(
         }
         Err(refusal) => {
             return Err(match refusal.reason() {
-                Some(DiagnosticReason::Limit { kind: LimitKind::Redirects, maximum, .. }) => End::Limit(*maximum),
+                Some(DiagnosticReason::Limit {
+                    kind: LimitKind::Redirects,
+                    maximum,
+                    ..
+                }) => End::Limit(*maximum),
                 Some(DiagnosticReason::Redirect(
                     RedirectRefusal::Downgrade | RedirectRefusal::Location,
                 )) => End::Final,

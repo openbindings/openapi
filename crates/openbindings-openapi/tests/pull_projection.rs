@@ -310,9 +310,15 @@ async fn an_azure_style_description_offers_natural_operations_with_constant_slot
     assert_eq!(delete["output"], json!({"$ref":"#/schemas/ErrorResponse"}));
     assert_eq!(
         offer.losses("StorageAccounts_Create"),
-        ["openbindings.openapi.default-success-response","openbindings.openapi.response-headers-not-projected"]
+        [
+            "openbindings.openapi.default-success-response",
+            "openbindings.openapi.response-headers-not-projected"
+        ]
     );
-    assert_eq!(offer.losses("StorageAccounts_GetProperties"), ["openbindings.openapi.default-success-response"]);
+    assert_eq!(
+        offer.losses("StorageAccounts_GetProperties"),
+        ["openbindings.openapi.default-success-response"]
+    );
 
     // Each binding runs with natural input and no evaluator.
     let document = &pulled.document;
@@ -513,7 +519,10 @@ async fn servers_security_media_callbacks_and_webhooks_take_their_places() {
     );
     assert_eq!(
         offer.losses("startExport"),
-        ["openbindings.openapi.callbacks-not-represented"]
+        [
+            "openbindings.openapi.request-media-chosen",
+            "openbindings.openapi.callbacks-not-represented"
+        ]
     );
     // JSON content gives its schema, text a string, other media Base64; `2XX` counts too.
     assert_eq!(
@@ -1292,7 +1301,12 @@ async fn a_changed_schema_is_reported_once_at_its_entry_and_a_new_operation_need
     let sku = entry(&result, "Sku");
     assert_eq!(sku["status"], "stale");
     assert_eq!(sku["change"], "dangerous");
-    assert!(sku["message"].as_str().unwrap().contains("/properties/name/enum"));
+    assert!(
+        sku["message"]
+            .as_str()
+            .unwrap()
+            .contains("/properties/name/enum")
+    );
     assert_eq!(
         sku["proposal"]["schema"]["properties"]["name"]["enum"],
         json!(["Standard_LRS", "Premium_LRS", "Standard_ZRS"])
@@ -2058,7 +2072,7 @@ async fn referenced_form_schemas_and_members_serialize_like_inline_declarations(
             )
             .await;
             if media == "application/x-www-form-urlencoded" {
-                assert_eq!(wire.text(), Some("file=A&names=a+b&names=c"));
+                assert_eq!(wire.text(), Some("file=QQ%3D%3D&names=a+b&names=c"));
             } else {
                 let boundary = wire
                     .header("content-type")
@@ -2076,16 +2090,26 @@ async fn referenced_form_schemas_and_members_serialize_like_inline_declarations(
 #[tokio::test]
 async fn requiring_or_removing_a_nested_named_schema_member_is_breaking() {
     let mut api = parse(STORAGE);
-    api["components"]["schemas"]["Sku"]["properties"]["lot"] = json!({"type":"object","properties":{"n":{"type":"integer"}}});
+    api["components"]["schemas"]["Sku"]["properties"]["lot"] =
+        json!({"type":"object","properties":{"n":{"type":"integer"}}});
     let document = adopted(KIND_31, &api.to_string()).await;
     for (next, keyword) in [
-        (json!({"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}), "required"),
-        (json!({"type":"object","properties":{}}), "properties/n")
+        (
+            json!({"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}),
+            "required",
+        ),
+        (json!({"type":"object","properties":{}}), "properties/n"),
     ] {
         api["components"]["schemas"]["Sku"]["properties"]["lot"] = next;
         let (result, _) = report(described(&document, &api)).await;
         let row = entry(&result, "Sku");
         assert_eq!(row["change"], "breaking", "{row}");
-        assert!(row["message"].as_str().unwrap().contains(&format!("/properties/lot/{keyword}")), "{row}");
+        assert!(
+            row["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("/properties/lot/{keyword}")),
+            "{row}"
+        );
     }
 }

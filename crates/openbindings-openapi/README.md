@@ -72,7 +72,8 @@ response's. To tell concurrent calls apart, bind a recording transport to each w
 **Diagnostics.** When a call ends with `openbindings.openapi.status`, or with
 `openbindings.openapi.response` after a final response, the adapter lends the host that
 response's diagnostics (OA31-134) through its transport's `Transport::diagnose`, once,
-just before the call ends, and in no other ending. Its default ignores them, so a closure
+just before the call ends. A complete redirect response that exceeds the redirect limit
+also reaches the hook with the limit as its reason. Its default ignores them, so a closure
 transport never sees them; a host that wants them implements the method on its transport
 type. `ResponseDiagnostics` gives:
 
@@ -93,7 +94,8 @@ type. `ResponseDiagnostics` gives:
   JSON under a JSON media type, with the line and byte column where it fails, text in a
   charset the kind does not read (OA31-074), or more than one `Content-Type`; for
   `openbindings.openapi.status`, that the status is not a 2xx the binding's `failure`
-  maps. It names the response's own media type and codings, never its content.
+  maps. For a stopped redirect it gives the destination origin that would receive the query
+  credential, or the number of redirects allowed by the limit.
 
 Diagnostics are the host's alone: they enter no value and no outcome, never change how the
 call ends, and the error carries none of them. They hold the responder's words, which can
@@ -113,6 +115,8 @@ input and sends nothing: from the binding and the context alone it returns the s
 credential challenge a call would meet, `None` when the call needs neither, or
 `ERR_REFUSED` when every call of the binding with that context is refused. A call may
 still refuse its input before any challenge, and only the call meets a 401.
+A host can call `OpenApi::preflight_details(&request, &cancellation)` for the same
+input-independent decision and inspect a refusal's code and message.
 
 **Refusals.** A call refused before any request ends with `ERR_REFUSED` and no data, the
 portable record (K5). The reason stays outside that record: `OpenApi::pre_request(&request,
@@ -771,7 +775,7 @@ and values percent-encoded as in a query (a space `%20`, `*` `%2A`, `~` as writt
 under `allowReserved` its values as a query parameter's are. Any
 other member is its value under its Encoding Object's `contentType`, or OAS's default for
 its property schema (`object` JSON, `string`, `number`, `integer` or `boolean` text, any
-other schema without `type` Base64 octets, none by the value's JSON type), with JSON
+schema admitting every type Base64, several types or no schema by the value's JSON type), with JSON
 compact and its members sorted. A member whose schema declares `contentEncoding`, whatever
 its `type`, is its own text and is never decoded, even beside a `contentType`, so a list or
 range there changes nothing (OA31-085, rulings R3-10 and R3-13), and so is each item of an
@@ -779,8 +783,7 @@ array value whose `items` declares `contentEncoding`, whatever the property's `t
 (ruling R3-12). An array value takes its coding from `items` alone: under a property schema
 that declares `contentEncoding` and `items` that do not, or no `items`, its items take the
 member's media type, so beside an octet `contentType`, or under the default for a `string`
-with `contentEncoding` or a schema without `type`, each is the octets its Base64 encodes
-(Q299). A member's name and value
+with `contentEncoding` or a schema admitting every type, each URL-encoded field carries its canonical Base64 text (Q299). A member's name and value
 take the URL Standard's `application/x-www-form-urlencoded` serializer: a space `+`, ASCII
 alphanumerics and `*-._` as themselves, every other octet `%HH`, and a line break in text
 `%0D%0A` (ruling R3-5). An array member is one field per item under its media type,
@@ -817,7 +820,8 @@ member's part carries `Content-Disposition: form-data; name="<name>"`, with
 `filename="blob"` when its media type falls in the content table's last row, and
 `Content-Type` with that media type; its content is the value's octets under it, text as
 written. The adapter gives the client each part's name, media type and octets, or under
-OAS's default its value, and the client frames them and chooses a boundary that occurs in
+OAS's default its value, and the client frames them. For composed members the adapter frames the parts itself.
+Both choose a boundary that occurs in
 none of them, trying `openapi-boundary-` and 16 hexadecimal digits counting up. The adapter
 charges the body as the client does before any challenge: its framing against
 `limits.body_bytes`, its copied names against `limits.form_metadata_bytes`, the client's
@@ -851,10 +855,9 @@ part's value, its text as a JSON string or its compact JSON, so that it chooses 
 adapter's; where it would choose another, the part is refused before any challenge (see
 [what waits on the client](#what-waits-on-the-client)). Refused for now: an Encoding
 header reached through `$ref`, which may be required, and the same schema forms as
-form-urlencoded, in either branch. The client reads a schema of the body
-for every media-branch member, and of the part, and reads no fact of one holding `allOf`,
-`anyOf`, `oneOf`, `not`, `if`, `then` or `else`, or of a `false` schema; such a member is
-refused before any challenge (see [what waits on the client](#what-waits-on-the-client)).
+form-urlencoded, in either branch. For a 3.1 property or item, the adapter reads type constraints through
+`$ref`, `allOf`, `oneOf` and `anyOf` (OA31-079). A single non-null type chooses
+the same row as its inline declaration. The adapter frames composed parts directly.
 
 For 3.0, OA30-017 reads a form property or item’s type and format through `allOf` and
 Reference Objects. Conflicts that give no default refuse a supplied member without an
@@ -1349,8 +1352,8 @@ serialization, without the fragment, as the kinds do (OA31-114).
   whenever no `contentType` is declared. It also reads a fact of the body schema for
   every media-branch member, and of each part's schema whatever its media type, and
   reads none of a schema holding `allOf`, `anyOf`, `oneOf`, `not`, `if`, `then` or `else`
-  or of a `false` schema. The adapter frames composed 3.0 property and item schemas
-  under OA30-017. The client
+  or of a `false` schema. The adapter frames composed property and item schemas
+  under OA30-017 and OA31-079. The client
   follows a 3.1 `$dynamicRef`, which the adapter does not read. Its schema index refuses
   each such schema, the body schema included, that is not a schema node (an object, or in
   3.1 a boolean) and, in 3.1, one holding `$schema` where no resource begins, or where one
@@ -1552,7 +1555,7 @@ array of such strings, since its value is the canonical Base64 of the octets sen
 ### Output
 
 The output comes from the documented success responses: each exact 2xx code in
-ascending order, then `2XX`, and `default` only when no 2xx is declared. Each response's
+ascending order, then `2XX` or a `default` that can cover a remaining 2xx status. Each response's
 media keys give what the kinds' response reading (OA31-121) yields for content of that
 type: a JSON type, `application/json`, `text/json` or any `+json` subtype, its schema
 (any value without one); `text/*`, or any other type with a `charset` parameter, a form or multipart
@@ -1587,7 +1590,9 @@ gains a meaning it did not have. What cannot be carried is left out and the addi
 discloses it as `openbindings.openapi.schema-not-projected`: a reference that does not
 resolve here, a dynamic reference that needs runtime scope, a schema in a dialect other
 than OAS 3.1's or JSON Schema 2020-12 (written as `{}`), or a keyword value JSON Schema
-2020-12's meta-schemas reject. A schema whose only content is such a reference is written
+2020-12's meta-schemas reject. Pull translates legacy pattern escapes such as `\_` to
+`_` when they mean the same thing in Unicode mode. When it cannot preserve the
+pattern it leaves it out and names the `pattern` pointer. A schema whose only content is such a reference is written
 as `{}`, which every value satisfies, so the projection claims nothing the source does not:
 the kinds read the request by each value's own JSON type and a response by its media
 (OA31-121), and a response schema is not among a target's dependencies (OA31-023).
@@ -1600,9 +1605,8 @@ or under a media range;
 parameter left out because its value could not be sent, naming it, with `details` holding
 its `in`, `name` and rule; `parameter-constant-unsendable` for each required parameter whose
 one admitted value a call would refuse, such as `null` or an empty path segment, kept as a
-member rather than a constant; `form-member-octets` for each form member whose property
-schema has no `type`, which OAS's default sends as `application/octet-stream` (OA31-078), so
-its value is a Base64 string whose decoded octets are sent; `schema-not-projected` also for
+member rather than a constant; `form-member-octets` for each form member that takes Base64,
+with the Base64 text in a URL-encoded field and the decoded bytes in a multipart part; `schema-not-projected` also for
 a text request body whose schema says more than that it is a string; `request-body-not-sendable` for an
 optional request body left out because no body could be sent under its form, or under any
 media it declares; and `server-base-url-required` for a target whose every effective server
@@ -1693,8 +1697,8 @@ schemas, its request body and its media's schemas, its Response Objects and the 
 schemes its requirements name. A `schema-not-projected` disclosure names what the schemas
 it left out need, and a `request-body-not-sendable` one what the request body needs. Each
 resource is named by its absolute URI, resolved against the base of the document or
-schema holding the reference (OA31-019), without its fragment or any userinfo; each
-reference with no base is named as written, and so is each relative `$id` with no base,
+schema holding the reference (OA31-019), with its fragment and without userinfo. The report gives the source pointer. Each
+reference with no base is named as written, as is each relative `$id` with no base,
 in place of the reference that reaches its schema. The classification and code stay what they
 were: the target is still omitted, or the schema still left out. A report is exhaustive when the
 supplied resources establish every interaction; otherwise its limitation is

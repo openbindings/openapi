@@ -130,7 +130,11 @@ const EXCLUSIONS: [(&str, &str, &str); 26] = [
         "OA31-104",
         "A header parameter names a field the kind owns, or a required one names a field a header parameter cannot be sent as, or is not a token, so the target is unusable (OA31-071, OA31-104, OA31-108).",
     ),
-    ("cookie-array-unusable", "OA31-072", "A required array cookie parameter cannot be sent as a single cookie pair (OA31-072)."),
+    (
+        "cookie-array-unusable",
+        "OA31-072",
+        "A required array cookie parameter cannot be sent as a single cookie pair (OA31-072).",
+    ),
     (
         "cookie-parameter-unusable",
         "OA31-072",
@@ -1499,8 +1503,13 @@ impl<'a> Pull<'a> {
             match (reference(old), reference(new)) {
                 (Some(a), Some(b)) if a == b => {}
                 (None, None) => {
-                    let removed = old.get("properties").and_then(|p| p.members()).into_iter().flatten()
-                        .filter_map(|m| m.name.as_str()).any(|name| property(new, name).is_none());
+                    let removed = old
+                        .get("properties")
+                        .and_then(|p| p.members())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|m| m.name.as_str())
+                        .any(|name| property(new, name).is_none());
                     if removed || !names(new).is_subset(&names(old)) {
                         return true;
                     }
@@ -1516,8 +1525,19 @@ impl<'a> Pull<'a> {
                             pending.push((old, member.value));
                         }
                     }
-                    if let (Some(old), Some(new)) = (old.get("items"), new.get("items")) {
-                        pending.push((old, new));
+                    for key in ["items", "additionalProperties", "contains"] {
+                        if let (Some(a), Some(b)) = (old.get(key), new.get(key)) {
+                            pending.push((a, b));
+                        }
+                    }
+                    for key in ["allOf", "oneOf", "anyOf", "prefixItems"] {
+                        if let (Some(a), Some(b)) = (
+                            old.get(key).and_then(|v| v.elements()),
+                            new.get(key).and_then(|v| v.elements()),
+                        ) && a.len() == b.len()
+                        {
+                            pending.extend(a.zip(b));
+                        }
                     }
                 }
                 (a, b) => {
@@ -1655,7 +1675,11 @@ impl<'a> Pull<'a> {
         if reused {
             entry.insert("reused", Json::boolean(true));
         }
-        if !notes.is_empty() || !losses.is_empty() || !legacy_binary.is_empty() || unit.key_note.is_some() {
+        if !notes.is_empty()
+            || !losses.is_empty()
+            || !legacy_binary.is_empty()
+            || unit.key_note.is_some()
+        {
             let mut entries = Vec::new();
             // An `operationId` the key is not, and why.
             if let Some(note) = &unit.key_note {
@@ -1752,7 +1776,9 @@ impl<'a> Pull<'a> {
                 let mut message = projection::loss_message(code).to_owned();
                 if let Some(cause) = needs.as_ref().and_then(|n| n.sentence()) {
                     message = cause;
-                } else if *code == projection::BODY_LOSS && let Some(reason) = &body_reason {
+                } else if *code == projection::BODY_LOSS
+                    && let Some(reason) = &body_reason
+                {
                     message = format!("{reason} The input leaves out the optional body.");
                 }
                 entries.push(object(BTreeMap::from([
@@ -2093,7 +2119,10 @@ impl<'a> Pull<'a> {
                         (relocated.schema.as_str(), relocated.refs.clone())
                     };
                     let before = held.schema().view();
-                    let after = renamed.as_ref().map_or(offered.schema(), |side| &side.value).view();
+                    let after = renamed
+                        .as_ref()
+                        .map_or(offered.schema(), |side| &side.value)
+                        .view();
                     let change = if self.breaking_members(before, after) {
                         Change::Breaking
                     } else if only_optional_additions(before, after) {
@@ -2216,7 +2245,9 @@ pub(crate) fn explained(
     let document = &prepared.document;
     let operation = &unit.operation;
     let needs = crate::needs::of_target(document, operation, prepared.kind, control)?;
-    if reason == "operation-description-unavailable" && let Some(cause) = needs.sentence() {
+    if reason == "operation-description-unavailable"
+        && let Some(cause) = needs.sentence()
+    {
         return Ok(cause);
     }
     let mut message = profile_message(reason).to_owned();
@@ -2241,14 +2272,25 @@ pub(crate) fn explained(
         }
         "cookie-array-unusable" => {
             if let Ok(d) = operation.describe()
-                && let Some(param) = d.parameters.iter().find(|p| p.required() && analysis::array_cookie(document, prepared.kind, p)) {
-                return Ok(format!("The required cookie parameter {} is an array and cannot be sent as a single cookie pair (OA31-072).", crate::stop::quoted(param.name())));
+                && let Some(param) = d
+                    .parameters
+                    .iter()
+                    .find(|p| p.required() && analysis::array_cookie(document, prepared.kind, p))
+            {
+                return Ok(format!(
+                    "The required cookie parameter {} is an array and cannot be sent as a single cookie pair (OA31-072).",
+                    crate::stop::quoted(param.name())
+                ));
             }
         }
         "response-media-key-unusable" => {
             if let Ok(description) = operation.describe() {
                 for response in &description.responses {
-                    let keys: BTreeSet<_> = response.media.iter().map(|m| m.media_type.as_str()).collect();
+                    let keys: BTreeSet<_> = response
+                        .media
+                        .iter()
+                        .map(|m| m.media_type.as_str())
+                        .collect();
                     if let Some(content) = response.declaration.target.get("content")
                         && let Some((key,_)) = content.members().into_iter().flatten().find(|(key, _)| {
                             !keys.contains(key) || !matches!(crate::media::accept(std::iter::once(*key)), Ok(Some(field)) if analysis::field_value(&field))
@@ -2492,7 +2534,7 @@ fn data_changes(old: JsonRef<'_>, new: JsonRef<'_>) -> String {
 
 /// What changes between an operation's input or output (`side`) and the schema a pull
 /// proposes: the members its object schema gains, loses or changes, and the members it now
-/// requires or no longer requires. A difference elsewhere is said without names.
+/// requires or no longer requires. Other differences name the changed keyword.
 fn schema_changes(side: &str, old: Option<JsonRef<'_>>, new: JsonRef<'_>) -> String {
     let Some(old) = old else {
         return format!("The operation gains an {side}.");
@@ -2501,16 +2543,32 @@ fn schema_changes(side: &str, old: Option<JsonRef<'_>>, new: JsonRef<'_>) -> Str
 }
 
 fn only_optional_additions(old: JsonRef<'_>, new: JsonRef<'_>) -> bool {
-    let (Some(before), Some(after)) = (old.get("properties"), new.get("properties")) else { return false; };
-    let closed = |s: JsonRef<'_>| s.get("additionalProperties").and_then(|v| v.as_bool()) == Some(false);
-    closed(old) && closed(new)
-        && before.members().zip(after.members()).is_some_and(|(b,a)| b.len() < a.len() && b.into_iter().all(|m| {
-            m.name.as_str().and_then(|n| after.get(n)).is_some_and(|v| m.value.to_owned().semantic_eq(&v.to_owned()) == Some(true))
-        }))
-        && old.members().zip(new.members()).is_some_and(|(b,a)| b.len() == a.len() && b.into_iter().all(|m| {
-            m.name.as_str().is_some_and(|n| n == "properties" ||
-                new.get(n).is_some_and(|v| m.value.to_owned().semantic_eq(&v.to_owned()) == Some(true)))
-        }))
+    let (Some(before), Some(after)) = (old.get("properties"), new.get("properties")) else {
+        return false;
+    };
+    let closed =
+        |s: JsonRef<'_>| s.get("additionalProperties").and_then(|v| v.as_bool()) == Some(false);
+    closed(old)
+        && closed(new)
+        && before.members().zip(after.members()).is_some_and(|(b, a)| {
+            b.len() < a.len()
+                && b.into_iter().all(|m| {
+                    m.name.as_str().and_then(|n| after.get(n)).is_some_and(|v| {
+                        m.value.to_owned().semantic_eq(&v.to_owned()) == Some(true)
+                    })
+                })
+        })
+        && old.members().zip(new.members()).is_some_and(|(b, a)| {
+            b.len() == a.len()
+                && b.into_iter().all(|m| {
+                    m.name.as_str().is_some_and(|n| {
+                        n == "properties"
+                            || new.get(n).is_some_and(|v| {
+                                m.value.to_owned().semantic_eq(&v.to_owned()) == Some(true)
+                            })
+                    })
+                })
+        })
 }
 
 /// Report JSON Pointers relative to the two schemas. Keep the changed required
@@ -2519,31 +2577,108 @@ fn schema_differences(subject: &str, old: JsonRef<'_>, new: JsonRef<'_>) -> Stri
     let mut work = vec![(String::new(), Some(old), Some(new))];
     let mut changes = Vec::new();
     while let Some((path, old, new)) = work.pop() {
+        if changes.len() > 6 {
+            break;
+        }
         match (old, new) {
             (Some(a), Some(b)) if a.text() == b.text() => {}
+            (None, Some(b)) if path.ends_with("/properties") && b.kind() == JsonKind::Object => {
+                for m in b.members().into_iter().flatten().take(7) {
+                    if let Some(name) = m.name.as_str() {
+                        changes.push(format!(
+                            "adds {}",
+                            crate::stop::quoted(&format!(
+                                "{path}/{}",
+                                name.replace('~', "~0").replace('/', "~1")
+                            ))
+                        ));
+                    }
+                }
+            }
             (Some(a), Some(b)) if a.kind() == JsonKind::Object && b.kind() == JsonKind::Object => {
-                let keys: BTreeSet<_> = [a,b].into_iter().flat_map(|v| v.members().into_iter().flatten())
-                    .filter_map(|m| m.name.as_str()).collect();
+                let keys: BTreeSet<_> = [a, b]
+                    .into_iter()
+                    .flat_map(|v| v.members().into_iter().flatten())
+                    .filter_map(|m| m.name.as_str())
+                    .collect();
                 for key in keys.into_iter().rev() {
                     let token = key.replace('~', "~0").replace('/', "~1");
                     work.push((format!("{path}/{token}"), a.get(key), b.get(key)));
                 }
             }
-            (a, b) if path.ends_with("/required") && a.into_iter().chain(b).all(|v| v.kind() == JsonKind::Array) => {
-                let names = |v: Option<JsonRef<'_>>| v.and_then(|r| r.elements()).into_iter().flatten().filter_map(|n| n.as_str().map(str::to_owned)).collect::<BTreeSet<_>>();
+            (a, b)
+                if path.ends_with("/required")
+                    && a.into_iter().chain(b).all(|v| v.kind() == JsonKind::Array) =>
+            {
+                let names = |v: Option<JsonRef<'_>>| {
+                    v.and_then(|r| r.elements())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|n| n.as_str().map(str::to_owned))
+                        .collect::<BTreeSet<_>>()
+                };
                 let (was, now) = (names(a), names(b));
-                for (verb, names) in [("requires",now.difference(&was).cloned().collect::<Vec<_>>()), ("releases",was.difference(&now).cloned().collect())] {
-                    if !names.is_empty() {changes.push(format!("{verb} {} at {}", listed(&names), crate::stop::quoted(&path))); }
+                for (verb, names) in [
+                    (
+                        "requires",
+                        now.difference(&was).cloned().collect::<Vec<_>>(),
+                    ),
+                    ("releases", was.difference(&now).cloned().collect()),
+                ] {
+                    if !names.is_empty() {
+                        changes.push(format!(
+                            "{verb} {} at {}",
+                            listed(&names),
+                            crate::stop::quoted(&path)
+                        ));
+                    }
+                }
+            }
+            (Some(a), Some(b))
+                if ["allOf", "oneOf", "anyOf", "prefixItems"]
+                    .contains(&path.rsplit('/').next().unwrap_or(""))
+                    && a.kind() == JsonKind::Array
+                    && b.kind() == JsonKind::Array =>
+            {
+                let before: Vec<_> = a.elements().into_iter().flatten().collect();
+                let after: Vec<_> = b.elements().into_iter().flatten().collect();
+                for i in (0..before.len().max(after.len())).rev() {
+                    work.push((
+                        format!("{path}/{i}"),
+                        before.get(i).copied(),
+                        after.get(i).copied(),
+                    ));
                 }
             }
             (Some(a), Some(b)) if a.to_owned().semantic_eq(&b.to_owned()) == Some(true) => {}
-            (a,b) => {
-                let verb = if a.is_none() {"adds"} else if b.is_none() {"removes"} else {"changes"};
-                changes.push(format!("{verb} {}", if path.is_empty() { "the root schema".into() } else { crate::stop::quoted(&path) }));
+            (a, b) => {
+                let verb = if a.is_none() {
+                    "adds"
+                } else if b.is_none() {
+                    "removes"
+                } else {
+                    "changes"
+                };
+                changes.push(format!(
+                    "{verb} {}",
+                    if path.is_empty() {
+                        "the root schema".into()
+                    } else {
+                        crate::stop::quoted(&path)
+                    }
+                ));
             }
         }
     }
-    if changes.is_empty() { return format!("{subject} differs from the existing schema."); }
+    if changes.is_empty() {
+        return format!("{subject} differs from the existing schema.");
+    }
+    if changes.len() > 6 {
+        return format!(
+            "{subject} {} and has other differences.",
+            changes[..6].join(", ")
+        );
+    }
     format!("{subject} {}.", changes.join(", "))
 }
 

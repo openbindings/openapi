@@ -133,7 +133,7 @@ async fn a_supplied_security_set_wins() {
             let error = send(&src, "/either", Some(&both)).await.unwrap_err();
             assert_eq!(
                 offered(&error),
-                [vec!["Key"], vec!["Token"]],
+                [vec!["Token"], vec!["Key"]],
                 "{version} {set}"
             );
         }
@@ -230,7 +230,7 @@ async fn the_one_alternative_the_credentials_satisfy_is_used() {
             let error = send(&src, "/either", Some(&context)).await.unwrap_err();
             assert_eq!(
                 offered(&error),
-                [vec!["Key"], vec!["Token"]],
+                [vec!["Token"], vec!["Key"]],
                 "{convenience}"
             );
         }
@@ -279,9 +279,9 @@ async fn credentials_satisfying_several_alternatives_leave_the_choice_to_the_cal
     for (kind, version) in KINDS {
         let src = source(kind, &document(version), None);
         for (path, choices) in [
-            ("/either", json!([["Key"], ["Token"]])),
-            ("/either-or-anonymous", json!([[], ["Key"], ["Token"]])),
-            ("/pair-or-key", json!([["Key"], ["Key", "Second"]])),
+            ("/either", json!([["Token"], ["Key"]])),
+            ("/either-or-anonymous", json!([["Token"], ["Key"], []])),
+            ("/pair-or-key", json!([["Key", "Second"], ["Key"]])),
         ] {
             let names = if path == "/pair-or-key" {
                 vec!["Key", "Second"]
@@ -361,12 +361,12 @@ async fn with_nothing_satisfied_or_anonymous_the_missing_credentials_are_challen
             assert_eq!(
                 asked,
                 [
-                    (json!("Key"), vec!["Key".to_owned()]),
-                    (json!("Token"), vec!["Token".to_owned()])
+                    (json!("Token"), vec!["Token".to_owned()]),
+                    (json!("Key"), vec!["Key".to_owned()])
                 ]
             );
             let key =
-                &offered[0]["properties"]["credentials"]["properties"][ORIGIN]["properties"]["Key"];
+                &offered[1]["properties"]["credentials"]["properties"][ORIGIN]["properties"]["Key"];
             assert!(key["description"].as_str().unwrap().contains("API key"));
         }
         // Supplying one alternative's credentials then selects it.
@@ -1126,9 +1126,15 @@ async fn a_name_no_scheme_answers_to_disables_only_its_alternative() {
 #[tokio::test]
 async fn a_credential_prompt_includes_the_scheme_description() {
     let mut doc = document("3.1.2");
-    doc["components"]["securitySchemes"]["Token"]["description"] = json!("Use the service account token.");
+    doc["components"]["securitySchemes"]["Token"]["description"] =
+        json!("Use the service account token.");
     let src = source(KIND_31, &doc, None);
     let error = send(&src, "/either", None).await.unwrap_err();
     let value = challenge(&error).to_string();
-    assert!(value.contains(r"A bearer token, sent in the Authorization header.\n\nUse the service account token."), "{value}");
+    assert!(
+        value.contains(
+            r"A bearer token, sent in the Authorization header.\n\nUse the service account token."
+        ),
+        "{value}"
+    );
 }

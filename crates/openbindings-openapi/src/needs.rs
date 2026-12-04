@@ -5,12 +5,9 @@
 //! here, though dereferencing its URI might obtain it (OA31-020). A reference that needs a
 //! base the document lacks, a relative one in a document embedded without `location`,
 //! cannot be resolved at all (OA31-020). A pull's report names both where they leave a
-//! target out or a schema unprojected: each resource by its absolute URI without its
-//! fragment, resolved against the base OA31-019 gives the reference and without any
-//! userinfo, and each base-less reference as written. A schema a reference reaches whose
-//! relative `$id` has no base, since a source without a location has none (OA31-011), is
-//! not resolved either; the report names that `$id` as written, not the reference, which
-//! may well resolve. These are the document's own words.
+//! target out or a schema unprojected. Each cause names the reference and its source
+//! pointer. Resolved URIs keep the fragment and omit userinfo. If the missing base
+//! belongs to the target schema's relative `$id`, report that identifier as written.
 use crate::{Error, Kind, analysis, check};
 use dynamic_openapi_client::{
     Diagnostic, Document, Operation,
@@ -39,28 +36,61 @@ impl Needs {
         reference: Option<&Value>,
         resources: impl IntoIterator<Item = ResourceHandle>,
     ) {
-        let Some(reference) = reference else { return };
-        let Some(spelling) = reference.as_str() else { return };
+        // A protocol reference may lead through several Reference Objects.
+        // Use the edge that actually needs the missing resource.
+        let source = diagnostic.resource_need().map(|need| need.source());
+        let edge = source.and_then(|value| {
+            if value.as_str().is_some() {
+                Some(value)
+            } else {
+                value.get("$ref")
+            }
+        });
+        let Some(reference) = edge.as_ref().or(reference) else {
+            return;
+        };
+        let Some(spelling) = reference.as_str() else {
+            return;
+        };
         let pointer = crate::stop::quoted(&reference.location().pointer);
-        let reason = if let Some(uri) = diagnostic.resource_need()
+        let reason = if let Some(uri) = diagnostic
+            .resource_need()
             .filter(|need| need.kind() == ResourceNeedKind::Bytes)
-            .and_then(|need| need.requested_uri()) {
+            .and_then(|need| need.requested_uri())
+        {
             let uri = without_userinfo(uri);
-            let full = spelling.split_once('#').map_or(uri.clone(), |(_,fragment)| format!("{uri}#{fragment}"));
-            format!("The reference {} at {pointer} needs a resource the source did not supply (OA31-016, OA31-020).", crate::stop::quoted(&full))
+            let full = spelling
+                .split_once('#')
+                .map_or(uri.clone(), |(_, fragment)| format!("{uri}#{fragment}"));
+            format!(
+                "The reference {} at {pointer} needs a resource the source did not supply (OA31-016, OA31-020).",
+                crate::stop::quoted(&full)
+            )
         } else if diagnostic.code() == Code::MissingResourceBase {
             if let Some(id) = relative_id(diagnostic, resources) {
-                format!("The reference at {pointer} reaches a relative $id {} without a base (OA31-011).", crate::stop::quoted(&id))
+                format!(
+                    "The reference at {pointer} reaches a relative $id {} without a base (OA31-011).",
+                    crate::stop::quoted(&id)
+                )
             } else {
-                format!("The relative reference {} at {pointer} has no base (OA31-020).", crate::stop::quoted(&without_userinfo(spelling)))
+                format!(
+                    "The relative reference {} at {pointer} has no base (OA31-020).",
+                    crate::stop::quoted(&without_userinfo(spelling))
+                )
             }
         } else {
-            format!("The reference {} at {pointer} could not be resolved.", crate::stop::quoted(&without_userinfo(spelling)))
+            format!(
+                "The reference {} at {pointer} could not be resolved.",
+                crate::stop::quoted(&without_userinfo(spelling))
+            )
         };
         self.facts.insert(reason);
     }
     pub fn omitted(&mut self, pointer: &str) {
-        self.facts.insert(format!("Pull left out the schema constraint at {}.", crate::stop::quoted(pointer)));
+        self.facts.insert(format!(
+            "Pull left out the schema constraint at {}.",
+            crate::stop::quoted(pointer)
+        ));
     }
     pub fn extend(&mut self, other: &Self) {
         self.facts.extend(other.facts.iter().cloned());
@@ -200,11 +230,8 @@ impl<'a> Walk<'a> {
             Ok(target) => Ok(Some(target)),
             Err(diagnostic) => {
                 let reference = value.get("$ref");
-                self.needs.note(
-                    &diagnostic,
-                    reference.as_ref(),
-                    self.document.resources(),
-                );
+                self.needs
+                    .note(&diagnostic, reference.as_ref(), self.document.resources());
                 Ok(None)
             }
         }
@@ -251,11 +278,8 @@ impl<'a> Walk<'a> {
                         Ok(resolved) => work.push(resolved.target().authored()),
                         Err(diagnostic) => {
                             let written = edge.authored();
-                            self.needs.note(
-                                &diagnostic,
-                                Some(&written),
-                                self.document.resources(),
-                            );
+                            self.needs
+                                .note(&diagnostic, Some(&written), self.document.resources());
                         }
                     }
                 }

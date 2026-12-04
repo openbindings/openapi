@@ -388,10 +388,17 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         continue;
                     }
                     Err(redirect::End::Final) => None,
-                    Err(redirect::End::CredentialOrigin(origin)) => Some(format!("a redirect to {origin} would carry the query credential")),
+                    Err(redirect::End::CredentialOrigin(origin)) => Some(format!(
+                        "a redirect to {origin} would carry the query credential"
+                    )),
                     Err(redirect::End::Limit(maximum)) => {
-                        if let Some(diagnostics) = response::ResponseDiagnostics::of(&sent, &outcome, this.head) {
-                            this.provider.transport.diagnose(&diagnostics.with_reason(Some(format!("more than {maximum} redirects"))));
+                        if let Some(diagnostics) =
+                            response::ResponseDiagnostics::of(&sent, &outcome, this.head)
+                        {
+                            this.provider.transport.diagnose(
+                                &diagnostics
+                                    .with_reason(Some(format!("more than {maximum} redirects"))),
+                            );
                         }
                         break Poll::Ready(Err(InvocationError::execution_failed()));
                     }
@@ -414,9 +421,9 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                             && let Some(diagnostics) =
                                 response::ResponseDiagnostics::of(&sent, &outcome, this.head)
                         {
-                            this.provider
-                                .transport
-                                .diagnose(&diagnostics.with_reason(redirect_reason.or(this.reason.take())));
+                            this.provider.transport.diagnose(
+                                &diagnostics.with_reason(redirect_reason.or(this.reason.take())),
+                            );
                         }
                         break Poll::Ready(Err(e));
                     }
@@ -537,20 +544,24 @@ impl<T> OpenApi<T> {
     /// Evaluate the same input-independent checks as the portable preflight.
     /// A refusal retains its reason. Ready means the binding and context pass
     /// those checks. An invocation still checks its input before dispatch.
-    pub fn preflight_details(&self, request: &BindingRequest, control: &CancellationToken) -> Result<PreRequest, InvocationError> {
+    pub fn preflight_details(
+        &self,
+        request: &BindingRequest,
+        control: &CancellationToken,
+    ) -> Result<PreRequest, InvocationError> {
         pre_request_result(preflight(self, request, control))
     }
 }
 
 fn pre_request_result<T>(result: Result<T, Stop>) -> Result<PreRequest, InvocationError> {
-        match result {
-            Ok(_) => Ok(PreRequest::Ready),
-            Err(Stop::Refused(reason)) => Ok(PreRequest::Refused(reason)),
-            Err(Stop::Ended(error)) => match error.context_required() {
-                Some(challenge) => Ok(PreRequest::Challenge(challenge)),
-                None => Err(error),
-            },
-        }
+    match result {
+        Ok(_) => Ok(PreRequest::Ready),
+        Err(Stop::Refused(reason)) => Ok(PreRequest::Refused(reason)),
+        Err(Stop::Ended(error)) => match error.context_required() {
+            Some(challenge) => Ok(PreRequest::Challenge(challenge)),
+            None => Err(error),
+        },
+    }
 }
 
 const SERVER: &str = "Choose the operation server to send the request to.";
@@ -828,40 +839,40 @@ fn preflight<T>(
     control: &CancellationToken,
 ) -> Result<(), Stop> {
     let options = &provider.options;
-        admit(request)?;
-        let data = binding_data(request)?;
-        let (data, p, unit_index) = bound(provider, request, &data, control)?;
-        let unit = &p.units[unit_index];
-        let profile = unit
-            .profile
-            .as_ref()
-            .map_err(|code| unprofiled(&p, unit, code, control))?;
-        // A member map's constants are in every call, so one a call refuses at step 3
-        // refuses them all.
-        let (emitted, mut totals) = constant_defects(&data, &p, profile, options, control)?;
-        let supplied = Supplied::read(
-            request.context.as_ref().map(|c| c.value().value()),
-            options.context_bytes,
-        )?;
-        security::named_collides(profile, &supplied, &emitted)?;
-        let (base, destination, applied) = destination(&p, profile, &supplied, options)?;
-        // Every call counts the base URL with its values, as the constants are counted.
-        totals.text(base.len());
-        if !totals.within(&options.limits) {
-            return Err(request::input_limit(&options.limits));
-        }
-        security::select(
-            security::Selection {
-                profile,
-                supplied: &supplied,
-                destination: &destination,
-                server: applied.as_deref(),
-                emitted: &emitted,
-                totals,
-            },
-            options,
-            control,
-        )?;
+    admit(request)?;
+    let data = binding_data(request)?;
+    let (data, p, unit_index) = bound(provider, request, &data, control)?;
+    let unit = &p.units[unit_index];
+    let profile = unit
+        .profile
+        .as_ref()
+        .map_err(|code| unprofiled(&p, unit, code, control))?;
+    // A member map's constants are in every call, so one a call refuses at step 3
+    // refuses them all.
+    let (emitted, mut totals) = constant_defects(&data, &p, profile, options, control)?;
+    let supplied = Supplied::read(
+        request.context.as_ref().map(|c| c.value().value()),
+        options.context_bytes,
+    )?;
+    security::named_collides(profile, &supplied, &emitted)?;
+    let (base, destination, applied) = destination(&p, profile, &supplied, options)?;
+    // Every call counts the base URL with its values, as the constants are counted.
+    totals.text(base.len());
+    if !totals.within(&options.limits) {
+        return Err(request::input_limit(&options.limits));
+    }
+    security::select(
+        security::Selection {
+            profile,
+            supplied: &supplied,
+            destination: &destination,
+            server: applied.as_deref(),
+            emitted: &emitted,
+            totals,
+        },
+        options,
+        control,
+    )?;
     Ok(())
 }
 

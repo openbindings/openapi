@@ -303,7 +303,7 @@ async fn a_first_request_401_asks_for_the_destinations_credentials_again() {
             .iter()
             .map(sdk::selected)
             .collect();
-        assert_eq!(offered, [vec!["Key"], vec!["Token"]]);
+        assert_eq!(offered, [vec!["Token"], vec!["Key"]]);
     }
 }
 

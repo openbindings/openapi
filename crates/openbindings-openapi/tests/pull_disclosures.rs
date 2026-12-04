@@ -767,54 +767,108 @@ async fn nullable_binary_multipart_members_keep_null_in_openapi_30() {
 #[tokio::test]
 async fn legacy_identity_escapes_keep_their_literal_meaning() {
     for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
-        let doc = description(version, json!({"/filter":{"get":{"operationId":"filter","parameters":[
+        let doc = description(
+            version,
+            json!({"/filter":{"get":{"operationId":"filter","parameters":[
             {"in":"query","name":"fastapi","schema":{"type":"string","pattern":r"^([A-Z0-9\_]+)$"}},
             {"in":"query","name":"aws","schema":{"type":"string","pattern":r"^arn[\/\:\-\_\.a-zA-Z0-9]+$"}},
             {"in":"query","name":"invalid","schema":{"type":"string","pattern":"["}}
-        ],"responses":empty()}}}),json!({}));
-        let result = sdk::result_json(&sdk::pulled(&OpenApi::default(),kind,&sdk::source_data(&doc,None)).await);
+        ],"responses":empty()}}}),
+            json!({}),
+        );
+        let result = sdk::result_json(
+            &sdk::pulled(&OpenApi::default(), kind, &sdk::source_data(&doc, None)).await,
+        );
         let props = &result["additions"]["operations"]["filter"]["input"]["properties"];
         assert_eq!(props["fastapi"]["pattern"], "^([A-Z0-9_]+)$");
         assert_eq!(props["aws"]["pattern"], r"^arn[\/:\-_\.a-zA-Z0-9]+$");
         assert!(props["invalid"].get("pattern").is_none());
-        assert!(added(&result["report"],"filter")["lossy"].to_string().contains("schema-not-projected"));
+        assert!(
+            added(&result["report"], "filter")["lossy"]
+                .to_string()
+                .contains("/paths/~1filter/get/parameters/2/schema/pattern")
+        );
+        assert!(
+            added(&result["report"], "filter")["lossy"]
+                .to_string()
+                .contains("schema-not-projected")
+        );
     }
 }
 
 #[tokio::test]
 async fn a_response_media_exclusion_names_its_key() {
-    let doc = description("3.1.0",json!({"/gz":{"get":{"responses":{"200":{"description":"ok","content":{"gzip":{}}}}}}}),json!({}));
-    let row = omitted(&report(KIND_31,&doc).await, "/paths/~1gz/get");
-    assert_eq!(row["message"], r#"Response 200 declares the unusable media key "gzip" (OA31-105)."#);
+    let doc = description(
+        "3.1.0",
+        json!({"/gz":{"get":{"responses":{"200":{"description":"ok","content":{"gzip":{}}}}}}}),
+        json!({}),
+    );
+    let row = omitted(&report(KIND_31, &doc).await, "/paths/~1gz/get");
+    assert_eq!(
+        row["message"],
+        r#"Response 200 declares the unusable media key "gzip" (OA31-105)."#
+    );
 }
 
 #[tokio::test]
 async fn array_cookies_are_excluded_or_disclosed_on_pull() {
     let op = |required| json!({"get":{"parameters":[{"in":"cookie","name":"ids","required":required,"schema":{"$ref":"#/components/schemas/Ids"}}],"responses":empty()}});
-    let doc = description("3.1.0",json!({"/required":op(true),"/optional":op(false)}),json!({"schemas":{"Ids":{"type":"array","items":{"type":"integer"}}}}));
-    let report = report(KIND_31,&doc).await;
+    let doc = description(
+        "3.1.0",
+        json!({"/required":op(true),"/optional":op(false)}),
+        json!({"schemas":{"Ids":{"type":"array","items":{"type":"integer"}}}}),
+    );
+    let report = report(KIND_31, &doc).await;
     let row = omitted(&report, "/paths/~1required/get");
     assert_eq!(row["rule"], "OA31-072");
     assert!(row["message"].as_str().unwrap().contains("ids"));
-    let loss = &added(&report,"get_optional")["lossy"][0];
-    assert_eq!(loss["details"],json!({"rule":"OA31-072","in":"cookie","name":"ids"}));
+    let loss = &added(&report, "get_optional")["lossy"][0];
+    assert_eq!(
+        loss["details"],
+        json!({"rule":"OA31-072","in":"cookie","name":"ids"})
+    );
 }
 
 #[tokio::test]
 async fn a_request_media_note_names_the_implicit_choice_and_the_other_media() {
-    let doc = description("3.1.2",json!({"/choice":{"post":{"requestBody":{"content":{"text/csv":{},"application/json":{}}},"responses":empty()}}}),json!({}));
-    let row = added(&report(KIND_31,&doc).await,"post_choice");
+    let doc = description(
+        "3.1.2",
+        json!({"/choice":{"post":{"requestBody":{"content":{"text/csv":{},"application/json":{}}},"responses":empty()}}}),
+        json!({}),
+    );
+    let row = added(&report(KIND_31, &doc).await, "post_choice");
     let note = &row["lossy"][0];
-    assert_eq!(note["reasonCode"],"openbindings.openapi.request-media-chosen");
-    assert_eq!(note["message"], r#"Pull chose "application/json" for the request body. The other declared media are "text/csv"."#);
+    assert_eq!(
+        note["reasonCode"],
+        "openbindings.openapi.request-media-chosen"
+    );
+    assert_eq!(
+        note["message"],
+        r#"Pull chose "application/json" for the request body. The other declared media are "text/csv"."#
+    );
 }
 
 #[tokio::test]
 async fn a_host_like_relative_server_is_named() {
-    let mut doc = description("3.1.0",json!({"/items":{"get":{"responses":empty()}}}),json!({}));
-    doc["servers"] = json!([{"url":"api.example.test/api/v1"},{"url":"../v1"},{"url":"./api.test/v2"}]);
-    let row = added(&report(KIND_31,&doc).await,"get_items");
-    let notes: Vec<_> = row["lossy"].as_array().unwrap().iter().filter(|r| r["reasonCode"] == "openbindings.openapi.relative-server-url").collect();
-    assert_eq!(notes.len(),1);
-    assert!(notes[0]["message"].as_str().unwrap().contains("api.example.test/api/v1"));
+    let mut doc = description(
+        "3.1.0",
+        json!({"/items":{"get":{"responses":empty()}}}),
+        json!({}),
+    );
+    doc["servers"] =
+        json!([{"url":"api.example.test/api/v1"},{"url":"../v1"},{"url":"./api.test/v2"}]);
+    let row = added(&report(KIND_31, &doc).await, "get_items");
+    let notes: Vec<_> = row["lossy"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["reasonCode"] == "openbindings.openapi.relative-server-url")
+        .collect();
+    assert_eq!(notes.len(), 1);
+    assert!(
+        notes[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("api.example.test/api/v1")
+    );
 }

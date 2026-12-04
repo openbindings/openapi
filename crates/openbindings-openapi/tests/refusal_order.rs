@@ -882,59 +882,22 @@ async fn offered_without_body(document: &Value) -> bool {
 
 #[tokio::test]
 async fn a_multipart_schema_the_client_cannot_read_is_refused_first() {
-    // The client reads a fact of the body schema for every media-branch member, and of each
-    // part's schema, and refuses any schema holding `allOf`, `anyOf`, `oneOf`, `not`, `if`,
-    // `then` or `else`, and a `false` schema. Such a member is refused before any challenge,
-    // whatever its `contentType`; a pull does not offer a required body holding one, and
-    // offers an optional one without its body.
-    let string = json!({"type": "string"});
-    let mut members = vec![
-        ("3.1.2", json!({"anyOf": [string, {"type": "null"}]}), None),
-        ("3.1.2", json!({"allOf": [string]}), None),
-        ("3.1.2", json!({"oneOf": [string]}), None),
-        ("3.1.2", json!({"not": {"type": "object"}}), None),
-        (
-            "3.1.2",
-            json!({"if": string, "then": {"minLength": 1}}),
-            None,
-        ),
-        ("3.1.2", json!({"type": "string", "else": {}}), None),
-        ("3.1.2", json!(false), None),
-        (
-            "3.1.2",
-            json!({"anyOf": [string]}),
-            Some(json!({"contentType": "text/plain"})),
-        ),
-        // OA30-017 gives 3.0 property allOf its own tests, Q30-047 and Q30-048.
-        (
-            "3.0.4",
-            json!({"type": "string", "not": {"enum": ["x"]}}),
-            None,
-        ),
-    ];
-    for version in ["3.1.2", "3.0.4"] {
-        members.push((
-            version,
-            json!({"type": "array", "items": {"oneOf": [string]}}),
-            None,
-        ));
-    }
-    members.push(("3.1.2", json!({"type": "array", "items": false}), None));
+    // Conditional and negative schemas still use the client's part writer.
+    let string = json!({"type":"string"});
     let mut cases = Vec::new();
-    for (version, schema, encoding) in members {
-        let array = schema["type"] == "array";
-        let mut media =
-            json!({"schema": {"type": "object", "properties": {"v": schema, "w": string}}});
-        if let Some(encoding) = encoding {
-            media["encoding"] = json!({"v": encoding});
-        }
-        // Canonical Base64, which a member without `type` sends as octets in 3.1.
-        let value = if array {
-            r#"{"body":{"v":["AAE="]}}"#
-        } else {
-            r#"{"body":{"v":"AAE="}}"#
-        };
-        cases.push((version, media, value, r#"{"body":{"w":"abc"}}"#));
+    for (version, schema) in [
+        ("3.1.2", json!({"not":{"type":"object"}})),
+        ("3.1.2", json!({"if":string,"then":{"minLength":1}})),
+        ("3.1.2", json!({"type":"string","else":{}})),
+        ("3.0.4", json!({"type":"string","not":{"enum":["x"]}})),
+    ] {
+        let media = json!({"schema":{"type":"object","properties":{"v":schema,"w":string}}});
+        cases.push((
+            version,
+            media,
+            r#"{"body":{"v":"AAE="}}"#,
+            r#"{"body":{"w":"abc"}}"#,
+        ));
     }
     // The body schema itself, read for every media-branch member, whether `properties` names
     // it or `additionalProperties` gives its schema. A style-branch member reads no schema, so

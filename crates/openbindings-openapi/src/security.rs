@@ -234,10 +234,14 @@ fn alternatives(profile: &Profile) -> Vec<(Vec<&str>, Option<usize>)> {
 /// (OA31-097: alternatives with the same set of names are one).
 pub(crate) fn distinct(security: &[Alternative]) -> Vec<usize> {
     let mut seen = BTreeSet::new();
-    security.iter().enumerate().filter_map(|(index, alternative)| {
-        let names: Vec<_> = alternative.schemes.keys().collect();
-        seen.insert(names).then_some(index)
-    }).collect()
+    security
+        .iter()
+        .enumerate()
+        .filter_map(|(index, alternative)| {
+            let names: Vec<_> = alternative.schemes.keys().collect();
+            seen.insert(names).then_some(index)
+        })
+        .collect()
 }
 /// The query name a credential of the alternative at `index` would share with a name only
 /// the input's values emit, when one would: a query API key named like an exploded object's
@@ -614,7 +618,10 @@ fn challenge(
                     .iter()
                     .map(|(name, family)| {
                         let secret = Secret {
-                            description: profile.security[i].descriptions.get(name).map_or(family.description(), String::as_str),
+                            description: profile.security[i]
+                                .descriptions
+                                .get(name)
+                                .map_or(family.description(), String::as_str),
                             basic: *family == Family::Basic,
                             oauth2: profile.security[i].oauth2.get(name).map(String::as_str),
                         };

@@ -11,6 +11,19 @@
 
 ### Changed
 
+- Form fields carry canonical Base64 text in URL-encoded requests. Multipart
+  fields carry the decoded bytes. Form projection reads composed member types
+  and preserves nullable binary fields.
+- Pull includes `default` when it can cover a successful status, translates
+  legacy pattern escapes, and reports the location of omitted constraints.
+  Schema proposals identify nested differences and classify removed or newly
+  required properties as breaking.
+- Pull names its request media choice, unusable response keys, array cookies
+  and host-like relative server URLs. Credential challenges follow document
+  order and include the scheme description.
+- Hosts can use `OpenApi::preflight_details` to inspect an input-independent
+  refusal and `ResponseDiagnostics::reason` to explain a stopped redirect.
+
 - Pin the SDK to `c0256ae`, which applies the schema-comparison profile's structural
   identity rule for guarded reference cycles and normalizes a shared reference to a
   self-contained recursive schema once instead of once per path.

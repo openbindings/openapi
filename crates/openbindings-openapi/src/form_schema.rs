@@ -453,11 +453,7 @@ impl View<'_, '_> {
     /// Intersect the types of reference targets and allOf entries. Within each
     /// anyOf or oneOf, union the types first. Items and coding annotations are
     /// collected at the original locations before writing the compact wire view.
-    fn child31(
-        &mut self,
-        roots: &[Value],
-        position: Position,
-    ) -> Result<J, Issue> {
+    fn child31(&mut self, roots: &[Value], position: Position) -> Result<J, Issue> {
         const TYPES: [&str; 6] = ["null", "string", "number", "boolean", "object", "array"];
         const ALL: u8 = (1 << TYPES.len()) - 1;
         fn bit(v: &Value) -> Result<u8, Issue> {
@@ -474,6 +470,8 @@ impl View<'_, '_> {
         }
         let mut pending = vec![Step::Combine(roots.len(), false)];
         pending.extend(roots.iter().cloned().map(|v| Step::Read(v, 0)));
+        let mut scheduled = roots.len();
+        let mut composed = false;
         let mut masks = Vec::new();
         let mut items = Vec::new();
         let mut members = BTreeMap::<String, J>::new();
@@ -489,6 +487,7 @@ impl View<'_, '_> {
                     masks.push(mask);
                 }
                 Step::Read(root, depth) => {
+                    scheduled -= 1;
                     if depth > self.reader.limits.schema_fact_depth {
                         return Err(Error::new(ErrorKind::Limit, "description-limit").into());
                     }
@@ -502,7 +501,7 @@ impl View<'_, '_> {
                             }
                             continue;
                         }
-                        if !crate::form::indexed(&part, false, false) {
+                        if !crate::form::indexed(&part, false, part.location().pointer.is_empty()) {
                             return Err(Issue::Unreadable);
                         }
                         if let Some(t) = part.get("type") {
@@ -534,15 +533,15 @@ impl View<'_, '_> {
                         }
                         for key in ["allOf", "anyOf", "oneOf"] {
                             if let Some(v) = part.get(key) {
-                                let children = v.elements().ok_or(Issue::Unreadable)?;
-                                if children.len() > self.work {
+                                let count = v.elements().ok_or(Issue::Unreadable)?.len();
+                                scheduled = scheduled.saturating_add(count);
+                                if scheduled > self.work {
                                     return Err(
                                         Error::new(ErrorKind::Limit, "description-limit").into()
                                     );
                                 }
-                                drop(children);
                                 groups.push((key != "allOf", v));
-                                self.composed_parts = true;
+                                composed = true;
                             }
                         }
                     }
@@ -554,6 +553,14 @@ impl View<'_, '_> {
                         pending.extend(children.map(|v| Step::Read(v, depth + 1)));
                     }
                 }
+            }
+        }
+        if composed {
+            self.composed_parts = true;
+            // These assertions do not narrow the wire facts in OA31-079.
+            // The adapter frames this member using the composed type below.
+            for key in ["not", "if", "then", "else", "prefixItems"] {
+                members.remove(key);
             }
         }
         let mask = masks[0];
@@ -575,10 +582,7 @@ impl View<'_, '_> {
             members.insert("type".into(), ty);
         }
         if !items.is_empty() {
-            members.insert(
-                "items".into(),
-                self.child31(&items, Position::Items)?,
-            );
+            members.insert("items".into(), self.child31(&items, Position::Items)?);
         }
         self.charge(256)?;
         Ok(J::Obj(members.into_iter().collect()))
