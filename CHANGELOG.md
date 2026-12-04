@@ -11,8 +11,9 @@
 
 ### Changed
 
-- Pin the SDK to `287689b`, which applies the schema-comparison profile's structural
-  identity rule for guarded reference cycles.
+- Pin the SDK to `c0256ae`, which applies the schema-comparison profile's structural
+  identity rule for guarded reference cycles and normalizes a shared reference to a
+  self-contained recursive schema once instead of once per path.
 - Pull reports `only-unjudged-members` when a current binding's whole output names the
   same unresolved external schema as its single `200 application/json` response.
   The report names the reference and still blocks pruning.
