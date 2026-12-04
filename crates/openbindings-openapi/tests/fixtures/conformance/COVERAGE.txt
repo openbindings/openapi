@@ -31,7 +31,6 @@ Q327 profile adaptation-unimplemented
 Q328 profile adaptation-unimplemented
 Q329 profile adaptation-unimplemented
 Q335 profile adaptation-unimplemented -- The string failure is a JSONata expression. This adapter has no expression evaluator.
-Q337 profile call -- The multipart planner excludes identity content codings before ruling 2.
 Q340 profile call -- needs client change: recognize and rank type/*+suffix in request preparation. It drops application/*+json and cannot prepare the selected vendor media.
 Q341 profile call -- needs client change: recognize and rank type/*+suffix in request preparation. It drops the winning suffix key and reports the two lower-ranked type wildcards as a tie.
 S027 profile adaptation-unimplemented

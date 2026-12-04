@@ -11,6 +11,9 @@
 
 ### Changed
 
+- OpenAPI 3.1 multipart members and array items with the identity coding `7bit`,
+  `8bit` or `binary` take canonical Base64. Both encoding branches send the decoded bytes (OA31-084).
+
 - OpenAPI 3.1 bindings can select final success content with `responseMedia`.
   Pull selects a concrete representation for multi-media outputs. Invocation
   advertises that type plus mapped failure media and checks the returned content.

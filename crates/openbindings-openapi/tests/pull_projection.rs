@@ -980,6 +980,45 @@ async fn a_pull_offers_a_multipart_target_whose_every_member_can_be_sent() {
 }
 
 #[tokio::test]
+async fn a_discord_upload_projects_base64_and_sends_the_decoded_file() {
+    let api = json!({"openapi":"3.1.0","info":{"title":"Discord upload","version":"1"},
+        "servers":[{"url":"https://api.example.test"}],"paths":{"/messages":{"post":{
+        "operationId":"sendMessage","responses":{"204":{"description":"sent"}},
+        "requestBody":{"required":true,"content":{"multipart/form-data":{"schema":{
+            "type":"object","properties":{"files[0]":{"type":"string","contentEncoding":"binary"},
+            "payload_json":{"type":"string"}},"required":["files[0]"]}}}}
+    }}}});
+    let pulled = pulled(KIND_31, &api.to_string()).await;
+    let offer = Offer::new(&pulled);
+    let properties = &offer.operation("sendMessage")["input"]["properties"]["body"]["properties"];
+    assert_eq!(
+        properties["files[0]"],
+        json!({"type":"string","contentEncoding":"base64"})
+    );
+    let input = r#"{"body":{"files[0]":"AP8=","payload_json":"{\"content\":\"hello\"}"}}"#;
+    assert!(satisfies(&pulled.document, "sendMessage", false, input));
+    let (wire, _) = run(
+        &pulled.document,
+        "sendMessage",
+        input,
+        None,
+        reply(204, None, ""),
+    )
+    .await;
+    let body = wire.body.as_deref().unwrap();
+    let file = b"name=\"files[0]\"; filename=\"blob\"\r\nContent-Type: application/octet-stream\r\n\r\n\x00\xff\r\n";
+    assert!(body.windows(file.len()).any(|w| w == file));
+    let message =
+        b"name=\"payload_json\"\r\nContent-Type: text/plain\r\n\r\n{\"content\":\"hello\"}\r\n";
+    assert!(body.windows(message.len()).any(|w| w == message));
+    assert!(
+        !String::from_utf8_lossy(body)
+            .to_ascii_lowercase()
+            .contains("content-transfer-encoding")
+    );
+}
+
+#[tokio::test]
 async fn a_multipart_member_a_part_cannot_carry_keeps_its_target_from_being_offered() {
     // A member no part can carry, or one the client refuses whatever its value, is no body
     // a pull offers: a required one omits the target, and an optional one is left out.

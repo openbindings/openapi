@@ -164,8 +164,8 @@ pub(crate) fn content(
                 .into(),
         )),
         Row::Multipart => crate::form::multipart(body, form, limits).map(|(fields, attempt)| {
-            if form.composed_parts {
-                let (bytes, boundary) = crate::form::frame_composed_parts(fields, attempt);
+            if form.adapter_framed {
+                let (bytes, boundary) = crate::form::frame_parts(fields, attempt);
                 Content::FramedMultipart(bytes, boundary)
             } else {
                 Content::Multipart(fields)

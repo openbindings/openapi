@@ -433,7 +433,7 @@ pub(crate) struct Form<'a> {
     /// on `format` and its Schema Object's one `type` name.
     pub openapi30: bool,
     pub conflicts: Option<&'a std::collections::BTreeMap<String, crate::form_schema::Conflict>>,
-    pub composed_parts: bool,
+    pub adapter_framed: bool,
 }
 
 /// A declared request body's media keys.
@@ -825,14 +825,14 @@ impl RequestMedia {
     /// The key at `index` as a form body reads it.
     fn form(&self, index: usize) -> Form<'_> {
         let key = &self.keys[index];
-        let (schema, unreadable, dialect, conflicts, composed_parts) = match &key.schema {
+        let (schema, unreadable, dialect, conflicts, adapter_framed) = match &key.schema {
             Schema::Absent => (None, false, false, None, false),
             Schema::Readable {
                 wire,
                 conflicts,
-                composed_parts,
+                adapter_framed,
                 ..
-            } => (Some(wire), false, false, Some(conflicts), *composed_parts),
+            } => (Some(wire), false, false, Some(conflicts), *adapter_framed),
             Schema::Unreadable => (None, true, false, None, false),
             Schema::Dialect => (None, true, true, None, false),
         };
@@ -843,7 +843,7 @@ impl RequestMedia {
             encoding: key.encoding.as_ref(),
             openapi30: self.openapi30,
             conflicts,
-            composed_parts,
+            adapter_framed,
         }
     }
     /// How a pull projects each member a form body's schema declares, under the media

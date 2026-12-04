@@ -287,7 +287,7 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus runs beside
 it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 451 vectors give 380 passes and 70 refusals, with 1 known difference,
+the 3.1 corpus's 451 vectors give 381 passes and 69 refusals, with 1 known difference,
 and the 3.0 delta corpus's 60 vectors give 57 passes and 3 refusals. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` or `tests/fixtures/conformance-30/COVERAGE.txt`.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
@@ -843,12 +843,10 @@ member or its member name holding `[` or `]`, cannot be sent, with or without
 `allowReserved`; a percent-encoded triple is data. The adapter checks and charges the
 pairs, and gives the client the member's value to serialize. A part name that is not
 ASCII or holds `"`, `\` or a control
-character, a part whose schema declares `contentEncoding`, the member's property schema or,
-for a member whose value is an array, its `items` alone, whatever `type` they declare, in
-either branch (OA31-084, rulings R3-10 to R3-12), text in a
+character, a part declaring a coding other than `7bit`, `8bit` or `binary`, text in a
 charset other than UTF-8 or US-ASCII, and non-ASCII text under `charset=us-ascii` cannot be sent; text with no
 `charset`, a style-branch part's included, is sent as its UTF-8 octets, which RFC 7578
-reads in the form's charset. A property `type` that includes
+reads in the form's charset. Under OA31-084 either branch reads an identity coding on the member or, for an array value, its item schema. The three coding names compare ignoring ASCII case. Pull projects canonical Base64 text. Each non-null value sends its decoded octets in one part under the member name, with the usual branch headers and no `Content-Transfer-Encoding`. A property `type` that includes
 `"null"` chooses by its other type. A required Encoding header other than `Content-Type`
 makes the request body unusable, and so, in either form, does a `contentType` that is not
 a media type, even for a member not sent. A member whose media type OAS's defaults take
@@ -1528,8 +1526,8 @@ form-urlencoded body is offered unless this implementation sends nothing under i
 its members, for example when the Media Type schema reference cannot be resolved, or
 in 3.1 when a referenced property has an unsupported dialect or conflicting types. A `multipart/form-data`
 body is offered only when every member its schema declares can be sent as a part: one in
-a part it cannot carry (one not typed `array` whose schema declares `contentEncoding` in
-3.1, or an array-typed one whose `items` declares it, in either branch, or likewise
+a part it cannot carry (one not typed `array` with an excluded `contentEncoding` in
+3.1, or an array-typed one whose `items` declares an excluded coding, in either branch, or likewise
 `format: byte` in 3.0, a name outside
 printable ASCII, a style combination OAS does not define) or one the client
 refuses whatever its value ([what waits on the client](#what-waits-on-the-client)), such
@@ -1682,7 +1680,7 @@ declare `required: true`, `request-charset-unsendable` (`OA31-074`) for a requir
 every key of which is text in another charset than UTF-8 or US-ASCII, the form rules
 naming the member or Encoding Object at fault, `form-content-type-unusable` (`OA31-078`),
 `form-header-unusable` (`OA31-083`) and `form-part-unsendable` for a member the body
-requires whose part declares a content coding (`OA31-084`, or `OA30-019` under the 3.0
+requires whose part declares an excluded content coding (`OA31-084`, or `OA30-019` under the 3.0
 kind), and `security-header-unusable` (`OA31-098`), naming each alternative's schemes and
 the scheme, header or field at fault. Under the 3.0 kind a `mutualTLS` scheme is
 malformed (`OA30-024`) and disables only the alternatives naming it. A reason several rules decide names the rule that

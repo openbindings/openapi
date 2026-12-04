@@ -193,7 +193,7 @@ const EXCLUSIONS: [(&str, &str, &str); 26] = [
     (
         FORM_PART,
         "OA31-084",
-        "A member the required multipart body requires declares a content coding, so its part, and the body, cannot be sent (OA31-084).",
+        "A required multipart member declares a contentEncoding other than 7bit, 8bit or binary, so its part cannot be sent (OA31-084).",
     ),
 ];
 /// What a report and a refusal say of a target whose every security alternative a kind

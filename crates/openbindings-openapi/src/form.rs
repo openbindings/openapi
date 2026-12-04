@@ -45,9 +45,9 @@
 //! `Content-Type` and no percent-encoding: the adapter checks and charges the pairs, and the
 //! client serializes the member's value into them. A part name that is not ASCII, or holds
 //! `"`, `\`, or a control character, and a part whose schema, the member's property schema
-//! or, for a member whose value is an array, its `items`, declares `contentEncoding`
-//! whatever their `type`, in either branch (OA31-084, rulings R3-10 to R3-12), cannot be
-//! sent. A required Encoding header other than `Content-Type` makes the request body
+//! or, for a member whose value is an array, its `items`, declares a coding other than `7bit`, `8bit` or `binary`
+//! in either branch (OA31-084, rulings R3-10 to R3-12), cannot be
+//! sent. Identity-coded parts carry the decoded octets of canonical Base64. A required Encoding header other than `Content-Type` makes the request body
 //! unusable.
 //!
 //! A `contentType` that is not a media type, or holds CR or LF, makes the request body
@@ -135,7 +135,7 @@ pub(crate) enum FieldContent {
 /// One media-branch part of a `multipart/form-data` member: its media type, what the client
 /// writes as its content, and whether it carries `filename="blob"`.
 pub(crate) struct MediaPart {
-    pub media: String,
+    pub media: Option<String>,
     pub payload: Payload,
     pub binary: bool,
 }
@@ -163,6 +163,8 @@ enum Plan {
         declared: Option<(String, Kind)>,
         kind: Kind,
         client: Option<Value>,
+        /// An identity-coded part in the style branch carries only its disposition.
+        style_octets: bool,
     },
 }
 
@@ -440,12 +442,13 @@ pub(crate) fn multipart(
         let (headers, resolved) = encoding_headers(form.encoding, name).ok_or_else(|| {
             Unsendable::member(name, "its Encoding Object's headers is not an object")
         })?;
-        let (declared, kind, client) = match plan {
+        let (declared, kind, client, style_octets) = match plan {
             Plan::Media {
                 declared,
                 kind,
                 client,
-            } => (declared, kind, client),
+                style_octets,
+            } => (declared, kind, client, style_octets),
             Plan::Styled(encoding) => {
                 let styled = styled_parts(
                     name,
@@ -470,7 +473,7 @@ pub(crate) fn multipart(
                         .ok_or_else(|| failed(&budget, &charges, STYLED))?;
                     fields.push(Field {
                         name: name.to_owned(),
-                        content: if form.composed_parts {
+                        content: if form.adapter_framed {
                             FieldContent::FramedStyle(
                                 framed_style(name, value, &encoding, limits)
                                     .ok_or_else(|| failed(&budget, &charges, STYLED))?,
@@ -498,25 +501,34 @@ pub(crate) fn multipart(
             )
             .map_err(|reason| Unsendable::member(name, reason))?;
             check_text(&piece, name, ascii_default)?;
-            if !client_charset(&piece.media) {
+            if !piece.binary() && !client_charset(&piece.media) {
                 return Err(Unsendable::member(
                     name,
                     "the client writes a part's text only in UTF-8, and its media type names another charset",
                 ));
             }
-            let binary = piece.binary();
+            let media = (!style_octets).then_some(piece.media.as_str());
+            let media_len = media.map_or(0, str::len);
+            let binary = !style_octets
+                && declared
+                    .as_ref()
+                    .map_or(piece.binary(), |(_, kind)| *kind == Kind::Octets);
             let filename = if binary { BLOB.len() } else { 0 };
             let charged = budget
                 .part()
                 // `Content-Disposition` and `Content-Type`.
-                .and_then(|()| budget.headers(2))
+                .and_then(|()| budget.headers(if style_octets { 1 } else { 2 }))
                 .and_then(|()| {
                     budget.bytes(
                         PART_FRAMING
                             .saturating_add(name.len())
                             .saturating_add(if binary { FILENAME_FRAMING } else { 0 })
-                            .saturating_add(CONTENT_TYPE_FRAMING)
-                            .saturating_add(piece.media.len())
+                            .saturating_add(if style_octets {
+                                0
+                            } else {
+                                CONTENT_TYPE_FRAMING
+                            })
+                            .saturating_add(media_len)
                             .saturating_add(piece.octets.len()),
                     )
                 })
@@ -524,10 +536,10 @@ pub(crate) fn multipart(
                     budget.metadata(
                         name.len()
                             .saturating_add(filename)
-                            .saturating_add(piece.media.len()),
+                            .saturating_add(media_len),
                     )
                 })
-                .and_then(|()| charges.part(filename.saturating_add(piece.media.len()), limits));
+                .and_then(|()| charges.part(filename.saturating_add(media_len), limits));
             if charged.is_none() {
                 return Err(failed(&budget, &charges, LIMITS));
             }
@@ -538,10 +550,12 @@ pub(crate) fn multipart(
                 4usize
                     .saturating_add(units(name.len()))
                     .saturating_add(if binary { 3 } else { 0 })
-                    .saturating_add(units(piece.media.len()))
+                    .saturating_add(units(media_len))
                     .saturating_add(units(piece.octets.len())),
             );
-            charges.collide(piece.media.as_bytes(), limits.boundary_attempts);
+            if let Some(media) = media {
+                charges.collide(media.as_bytes(), limits.boundary_attempts);
+            }
             charges.collide(&piece.octets, limits.boundary_attempts);
             let taken = || {
                 Unsendable::member(
@@ -552,7 +566,7 @@ pub(crate) fn multipart(
                     ),
                 )
             };
-            let payload = match (form.composed_parts || declared.is_some(), piece.kind) {
+            let payload = match (form.adapter_framed || declared.is_some(), piece.kind) {
                 (true, _) | (false, Kind::Octets) => Payload::Octets(piece.octets),
                 (false, Kind::Json) => Payload::Value(
                     Value::parse(&piece.octets, limits.clone()).map_err(|_| taken())?,
@@ -569,7 +583,7 @@ pub(crate) fn multipart(
             };
             // Under OAS's default, the client chooses the part's media type itself; where
             // its choice is not the one the kinds make, the part cannot be sent here.
-            if declared.is_none() && !form.composed_parts {
+            if declared.is_none() && !form.adapter_framed {
                 let given = match &payload {
                     Payload::Octets(_) => None,
                     Payload::Value(value) => Some(value.kind()),
@@ -584,7 +598,7 @@ pub(crate) fn multipart(
                 }
             }
             parts.push(MediaPart {
-                media: piece.media,
+                media: (!style_octets).then_some(piece.media),
                 payload,
                 binary,
             });
@@ -647,9 +661,8 @@ pub(crate) fn multipart(
     Ok((fields, boundary))
 }
 
-/// Frame the already checked OA30-017 or OA31-079 parts. The client cannot carry these
-/// through its own form writer because it refuses to read composition.
-pub(crate) fn frame_composed_parts(fields: Vec<Field>, attempt: usize) -> (Vec<u8>, String) {
+/// Frame checked multipart fields when composition or an identity coding requires the adapter to write the parts.
+pub(crate) fn frame_parts(fields: Vec<Field>, attempt: usize) -> (Vec<u8>, String) {
     let boundary = format!("openapi-boundary-{attempt:016x}");
     let mut bytes = Vec::new();
     for field in fields {
@@ -677,7 +690,11 @@ pub(crate) fn frame_composed_parts(fields: Vec<Field>, attempt: usize) -> (Vec<u
             if part.binary {
                 bytes.extend_from_slice(b"; filename=\"blob\"");
             }
-            bytes.extend_from_slice(format!("\r\nContent-Type: {}\r\n\r\n", part.media).as_bytes());
+            if let Some(media) = part.media {
+                bytes.extend_from_slice(b"\r\nContent-Type: ");
+                bytes.extend_from_slice(media.as_bytes());
+            }
+            bytes.extend_from_slice(b"\r\n\r\n");
             bytes.extend(octets);
             bytes.extend_from_slice(b"\r\n");
         }
@@ -900,7 +917,12 @@ pub(crate) fn client_parts(fields: &[Field]) -> Vec<Vec<Part<'_>>> {
                         Payload::Octets(octets) => Part::bytes(octets.as_slice()),
                         Payload::Value(value) => Part::value(value.clone()),
                     }
-                    .media_type(piece.media.as_str());
+                    .media_type(
+                        piece
+                            .media
+                            .as_deref()
+                            .expect("client media parts carry Content-Type"),
+                    );
                     if piece.binary {
                         part.filename(BLOB)
                     } else {
@@ -1155,7 +1177,20 @@ fn plan<'a>(
             continue;
         };
         let encoding = form.encoding.and_then(|e| e.get(name));
-        if !sends(member.value, rules.styled(encoding.as_ref())) {
+        let property = properties.as_ref().and_then(|p| p.get(name));
+        let styled = rules.styled(encoding.as_ref());
+        let array = member.value.kind() == JsonKind::Array;
+        let items = property
+            .as_ref()
+            .filter(|_| array)
+            .and_then(|p| p.get("items"));
+        let part_schema = if array {
+            items.as_ref()
+        } else {
+            property.as_ref()
+        };
+        let identity = multipart && !form.openapi30 && styled && identity_part(part_schema);
+        if !sends(member.value, styled && !identity) {
             continue;
         }
         if sending.len() == limits.form_fields {
@@ -1164,12 +1199,11 @@ fn plan<'a>(
                 limits.form_fields,
             )));
         }
-        sending.push((name, member.value, encoding));
+        sending.push((name, member.value, encoding, property));
     }
     sending.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
     let mut out = Vec::with_capacity(sending.len());
-    for (name, value, encoding) in sending {
-        let property = properties.as_ref().and_then(|p| p.get(name));
+    for (name, value, encoding, property) in sending {
         let plan = member(
             property.as_ref(),
             encoding,
@@ -1222,7 +1256,9 @@ fn readable(
 const UNREAD_SCHEMA: &str = "its Media Type schema is one this implementation does not read";
 const UNRESOLVED: &str = "its schema holds a reference that does not resolve here";
 const ENCODINGS: &str = "an Encoding Object is not an object, gives a contentType that is not a media type, or, in multipart, a header other than Content-Type that is not a Header Object or may be required, which this implementation does not send";
-const CODED: &str = "its schema declares a content coding, contentEncoding or under OpenAPI 3.0 format byte, which a multipart part cannot carry (OA31-084, OA30-019)";
+const CODED: &str = "its schema declares a contentEncoding other than 7bit, 8bit or binary, which a multipart part cannot carry (OA31-084)";
+const BYTE_FORMAT: &str =
+    "its schema declares format byte, which a multipart part cannot carry (OA30-019)";
 const PART_SCHEMA: &str = "the client does not read the schema of each part it makes: an array's prefixItems, an items that is not a schema, a reference that does not resolve, allOf, anyOf, oneOf, not, if, then or else, or under OpenAPI 3.0 a format that is not a string";
 const PART_TYPE: &str =
     "the type of each part's schema is one the client does not read to choose a part's media type";
@@ -1371,7 +1407,7 @@ pub(crate) fn referenced(schema: &Value, openapi30: bool) -> bool {
 /// with one is planned at all: see [`Form`]); a `contentType` that is a
 /// list, a range or a form, except beside a content coding in form-urlencoded content, which
 /// sends the member's own text whatever its `contentType` (ruling R3-13);
-/// in multipart a part whose schema declares a content coding ([`coded`]), the property
+/// in multipart a part whose schema declares an excluded content coding ([`coded`]), the property
 /// schema's or, for an array value, its `items`' alone, in either branch (rulings R3-11 and
 /// R3-12); and in multipart a media-branch member the
 /// client refuses whatever its value: one for which `selected`, the schema the client
@@ -1397,26 +1433,30 @@ fn member(
     // schema's own, or for an array value its `items`' alone, whatever `type` either
     // declares, since JSON Schema applies `contentEncoding` to a string and never to an
     // array's items (OA31-084, OA30-019, ruling R3-12, Q299).
-    let coded_member = coded(
-        if array {
-            array_items.as_ref()
-        } else {
-            property
-        },
-        openapi30,
-    );
-    // Such a multipart part would need a `Content-Transfer-Encoding`, which RFC 7578
-    // deprecates (OA31-084, OA30-019, ruling R3-10), in either branch (ruling R3-11).
-    let coded_part = multipart && coded_member;
+    let part_schema = if array {
+        array_items.as_ref()
+    } else {
+        property
+    };
+    let coded_member = coded(part_schema, openapi30);
+    let identity = multipart && !openapi30 && identity_part(part_schema);
+    if multipart && coded_member && !identity {
+        return Err(if openapi30 { BYTE_FORMAT } else { CODED });
+    }
     let unread = |schema: Option<&Value>| schema.is_some_and(|s| referenced(s, openapi30));
     if rules.styled(encoding.as_ref()) {
         // A style-branch part's schema is read for its coding alone, so one reached through a
         // reference that remains unresolved cannot be sent in multipart.
-        if coded_part {
-            return Err(CODED);
-        }
         if multipart && (unread(property) || unread(array_items.as_ref())) {
             return Err(UNRESOLVED);
+        }
+        if identity {
+            return Ok(Plan::Media {
+                declared: None,
+                kind: Kind::Octets,
+                client: None,
+                style_octets: true,
+            });
         }
         return encoding.map(Plan::Styled).ok_or(ENCODINGS);
     }
@@ -1435,16 +1475,12 @@ fn member(
         return Err(UNRESOLVED);
     }
     // The client selects a schema for every media-branch part, whatever its media type.
-    let selected = if multipart { selected()? } else { None };
-    if coded_part {
-        return Err(CODED);
-    }
     // A declared `contentType` applies to the member, and to each item of an array.
     // Otherwise an array's items take the media type its `items` schema gives them under an
     // array property schema, and the property schema's own otherwise. Items whose schema
     // declares a coding are their own text in form-urlencoded content whatever the
     // property's `type` (OA31-085, OA30-020, ruling R3-12), so their `items` govern them
-    // too; in multipart such a part is never written ([`coded`]).
+    // too.
     let governing = if array && (rules.property_type(property) == Some("array") || coded_member) {
         if unread(array_items.as_ref()) {
             return Err(UNRESOLVED);
@@ -1457,11 +1493,11 @@ fn member(
     // is encoded text, which form-urlencoded content sends as its own text, even beside a
     // `contentType`, and never decodes (OA31-085, OA30-019, OA30-020, ruling R3-13): that row
     // is decided before the `contentType` is read, so a list or range there changes nothing.
-    // In multipart such a part was refused above. The items of an array value under a
+    // Multipart identity codings take the octet path below. The items of an array value under a
     // property schema that declares a coding, but whose `items` declares none, are not
     // such items: they take the member's `contentType`, or the default for that property
     // schema ([`Rules::default_kind`]).
-    let (declared, kind) = if coded_member {
+    let (declared, kind) = if coded_member && !multipart {
         (None, Kind::Text)
     } else {
         let declared = match encoding.as_ref().and_then(|e| e.get("contentType")) {
@@ -1487,14 +1523,29 @@ fn member(
         };
         (declared, kind)
     };
+    if identity {
+        // OA31-082 chooses the headers by media. OA31-084 chooses the payload independently.
+        let declared = declared.or_else(|| match kind {
+            Kind::Octets => None,
+            Kind::Json => Some(("application/json".into(), Kind::Json)),
+            Kind::Text | Kind::ByValue => Some(("text/plain".into(), Kind::Text)),
+        });
+        return Ok(Plan::Media {
+            declared,
+            kind: Kind::Octets,
+            client: None,
+            style_octets: false,
+        });
+    }
     // The client reads a schema for each part, which must be one it reads, and refuses a
     // part whose schema declares a content coding, whatever its media type. Under OAS's
     // default it chooses the part's media type from that schema's `type`; whether its choice
     // is the kinds' is decided for each part, by its value ([`client_media`]).
     let client = if multipart {
+        let selected = selected()?;
         let client = client_schema(selected.as_ref(), array, openapi30).ok_or(PART_SCHEMA)?;
         if coded(client.as_ref(), openapi30) {
-            return Err(CODED);
+            return Err(if openapi30 { BYTE_FORMAT } else { CODED });
         }
         if declared.is_none()
             && client
@@ -1511,6 +1562,7 @@ fn member(
         declared,
         kind,
         client,
+        style_octets: false,
     })
 }
 
@@ -1736,6 +1788,7 @@ fn projection(
                     return Err(fault(PART_NAME));
                 }
                 if multipart
+                    && kind != Kind::Octets
                     && declared
                         .as_ref()
                         .is_some_and(|(media, _)| !client_charset(media))
@@ -1876,7 +1929,7 @@ fn format(property: &Value) -> Option<String> {
 
 /// Whether a part's schema declares a content coding, whatever its `type`: `contentEncoding`
 /// under the 3.1 kind (OA31-084), `format: byte` under the 3.0 kind (OA30-019). Such a part
-/// cannot be sent in `multipart/form-data`, and such a field is its own text in
+/// is excluded from multipart unless it declares an identity coding. A coded field is its own text in
 /// `application/x-www-form-urlencoded`, whatever its `contentType` (OA31-085, OA30-020,
 /// ruling R3-13).
 fn coded(schema: Option<&Value>, openapi30: bool) -> bool {
@@ -1887,6 +1940,21 @@ fn coded(schema: Option<&Value>, openapi30: bool) -> bool {
             s.get("contentEncoding").is_some()
         }
     })
+}
+
+pub(crate) fn identity_coding(coding: &Value) -> bool {
+    coding.as_str().is_some_and(|name| {
+        ["7bit", "8bit", "binary"]
+            .iter()
+            .any(|id| name.eq_ignore_ascii_case(id))
+    })
+}
+
+fn identity_part(schema: Option<&Value>) -> bool {
+    schema
+        .and_then(|s| s.get("contentEncoding"))
+        .as_ref()
+        .is_some_and(identity_coding)
 }
 
 /// What a kind rule says of a form body no body is offered under: the rule, what a report
@@ -1905,7 +1973,7 @@ pub(crate) struct Defect {
 /// a range, which the kinds exclude for the member it names (OA31-078); in multipart, a
 /// required Encoding header other than `Content-Type`, which makes the body unusable
 /// (OA31-083), and a member whose property schema, or for an array its `items`, declares a
-/// content coding, whose part cannot be sent (OA31-084; OA30-019 under the 3.0 kind). A
+/// excluded content coding, whose part cannot be sent (OA31-084; OA30-019 under the 3.0 kind). A
 /// member's defect makes the body unusable only when the body schema requires the member.
 /// What is read through a reference is not judged here. `None` when no such defect is found.
 pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
@@ -1998,11 +2066,14 @@ pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
         } else {
             Some(&property)
         };
-        if coded(schema, form.openapi30) {
+        if coded(schema, form.openapi30) && (form.openapi30 || !identity_part(schema)) {
             let (rule, declares) = if form.openapi30 {
                 ("OA30-019", "format byte")
             } else {
-                ("OA31-084", "contentEncoding")
+                (
+                    "OA31-084",
+                    "a contentEncoding other than 7bit, 8bit or binary",
+                )
             };
             return Some(Defect {
                 rule,

@@ -50,7 +50,7 @@ pub(crate) enum Schema {
         /// assertions when it projects Base64 fields specific to this media type.
         roots: Vec<Value>,
         conflicts: BTreeMap<String, Conflict>,
-        composed_parts: bool,
+        adapter_framed: bool,
     },
     Unreadable,
     /// A 3.1 property belongs to a dialect outside OA31-079.
@@ -99,7 +99,7 @@ impl Reader<'_> {
                     wire: schema.value.clone(),
                     roots: Vec::new(),
                     conflicts: BTreeMap::new(),
-                    composed_parts: false,
+                    adapter_framed: false,
                 });
             }
             self.resolve(&schema.value, budget)
@@ -161,6 +161,10 @@ impl Reader<'_> {
                         .any(|key| schema.get(key).is_some())
                     || (!self.openapi30
                         && (schema.as_bool() == Some(false)
+                            || schema
+                                .get("contentEncoding")
+                                .as_ref()
+                                .is_some_and(crate::form::identity_coding)
                             || schema
                                 .get("type")
                                 .is_some_and(|t| t.elements().is_some_and(|e| e.len() > 1))))
@@ -250,7 +254,7 @@ impl Reader<'_> {
                 wire: only.clone(),
                 roots,
                 conflicts: BTreeMap::new(),
-                composed_parts: false,
+                adapter_framed: false,
             });
         }
         let mut remaining = *budget;
@@ -259,7 +263,7 @@ impl Reader<'_> {
             budget: &mut remaining,
             work,
             conflicts: BTreeMap::new(),
-            composed_parts: false,
+            adapter_framed: false,
         };
         let text = view
             .object(&roots, Position::Body, &mut Conflict::default())?
@@ -267,7 +271,7 @@ impl Reader<'_> {
         let wire = Value::parse_with_cancellation(text, self.limits.clone(), self.cancellation)?;
         let View {
             conflicts,
-            composed_parts,
+            adapter_framed,
             ..
         } = view;
         *budget = remaining;
@@ -275,7 +279,7 @@ impl Reader<'_> {
             wire,
             roots,
             conflicts,
-            composed_parts,
+            adapter_framed,
         })
     }
 }
@@ -307,7 +311,7 @@ struct View<'a, 'd> {
     budget: &'a mut usize,
     work: usize,
     conflicts: BTreeMap<String, Conflict>,
-    composed_parts: bool,
+    adapter_framed: bool,
 }
 impl View<'_, '_> {
     fn charge(&mut self, bytes: usize) -> Result<(), Issue> {
@@ -512,8 +516,16 @@ impl View<'_, '_> {
                                 bit(&t)?
                             };
                         }
-                        if part.get("contentEncoding").is_some() {
-                            members.insert("contentEncoding".into(), J::Bool(true));
+                        if let Some(coding) = part.get("contentEncoding") {
+                            if crate::form::identity_coding(&coding) {
+                                self.adapter_framed = true;
+                                members
+                                    .entry("contentEncoding".into())
+                                    .or_insert_with(|| J::Str("binary".into()));
+                            } else {
+                                // An excluded coding anywhere in the applicable schema wins.
+                                members.insert("contentEncoding".into(), J::Bool(true));
+                            }
                         }
                         if part
                             .get("format")
@@ -556,7 +568,7 @@ impl View<'_, '_> {
             }
         }
         if composed {
-            self.composed_parts = true;
+            self.adapter_framed = true;
             // These assertions do not narrow the wire facts in OA31-079.
             // The adapter frames this member using the composed type below.
             for key in ["not", "if", "then", "else", "prefixItems"] {
@@ -613,10 +625,10 @@ impl View<'_, '_> {
                             if !seen.insert((part.source_context().id, part.location().start)) {
                                 continue;
                             }
-                            self.composed_parts |=
+                            self.adapter_framed |=
                                 part.get("anyOf").is_some() || part.get("oneOf").is_some();
                             if let Some(all_of) = part.get("allOf") {
-                                self.composed_parts = true;
+                                self.adapter_framed = true;
                                 let children = all_of.elements().ok_or(Issue::Unreadable)?;
                                 if depth >= self.reader.limits.schema_fact_depth
                                     || children.len() > self.work.saturating_sub(pending.len())
