@@ -664,13 +664,20 @@ async fn http_basic_takes_a_user_name_and_password_in_normalization_form_c() {
                 "{version} {value}"
             );
         }
-        // Without one, the challenge asks for both strings, as secrets.
+        // The challenge asks for the user-id and marks the password as secret.
         let schema = challenge(&send(&src, "/basic", None).await.unwrap_err())["schema"].clone();
         let credential = &schema["properties"]["credentials"]["properties"]["http://plain.example.test"]
             ["properties"]["Basic"];
         assert_eq!(credential["type"], "object");
         assert_eq!(credential["required"], json!(["username", "password"]));
-        assert_eq!(credential["properties"]["password"]["writeOnly"], true);
+        assert_eq!(
+            credential["properties"]["username"],
+            json!({"type":"string"})
+        );
+        assert_eq!(
+            credential["properties"]["password"],
+            json!({"type":"string","writeOnly":true})
+        );
     }
 }
 

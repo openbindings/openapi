@@ -79,7 +79,10 @@ fn least(schema: &Value, name: &str) -> Value {
             Value::Object(object)
         }
         Some("string") => {
-            assert_eq!(schema["writeOnly"], true, "only secrets are free strings");
+            assert_eq!(
+                schema["writeOnly"], true,
+                "these fixtures ask for bearer tokens and API keys"
+            );
             json!(format!("fixture-{name}"))
         }
         Some("array") => schema["items"]["enum"].clone(),

@@ -1125,9 +1125,9 @@ credential it names under the destination's canonical origin, whether or not som
 supplied already; the anonymous alternative requires `security: []` alone. Alternatives
 are titled `oneOf` branches, told apart by their sets, so an answer to one never satisfies
 another; the server fields are required once, beside the `oneOf`, so a caller answers with
-them and one branch. A single alternative is the schema itself. Credentials are
-`writeOnly` strings whose `description` says whether a bearer token or an API key is
-meant. A declared server's branch is titled by its URL and carries the document's own
+them and one branch. A single alternative is the schema itself. Bearer tokens and API
+keys are `writeOnly` strings with a description of the credential. Basic asks for a
+plain string user name and a `writeOnly` string password. A declared server's branch is titled by its URL and carries the document's own
 `description` of it. Messages and other titles are fixed text whose only variable parts
 are canonical origins and scheme names; no response text and no secret appears. Every challenge is written
 incrementally within `Options.result_bytes`; one that would not fit refuses with
@@ -1273,7 +1273,8 @@ nor a pull needs or stores secrets.
   to loopback addresses. `DirectLoopback::None` is the default and leaves HTTP bearer
   alternatives unusable. API keys and Basic can travel in clear over HTTP.
 - **Challenges.** A challenge asks for each credential under the destination origin, as
-  a `writeOnly` string, or for Basic as an object of two `writeOnly` strings. For an
+  a `writeOnly` string, or for Basic as an object with a plain string `username`
+  and a `writeOnly` string `password`. For an
   `oauth2` or `openIdConnect` scheme the property carries the context interface's
   `oauth2` annotation with the document's facts: the authorization code flow's endpoints,
   else the implicit flow's `authorizationUrl` and the client credentials or password

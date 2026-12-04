@@ -23,7 +23,8 @@
 - Pull names its request media choice, unusable response keys, array cookies
   and host-like relative server URLs. Credential challenges follow document
   order and include the scheme description. OAuth and OpenID Connect annotations
-  also carry HTTP endpoints on loopback hosts.
+  also carry HTTP endpoints on loopback hosts. Basic prompts mark only the
+  password as `writeOnly`.
 - Hosts can use `OpenApi::preflight_details` to inspect an input-independent
   refusal and `ResponseDiagnostics::reason` to explain a stopped redirect.
 

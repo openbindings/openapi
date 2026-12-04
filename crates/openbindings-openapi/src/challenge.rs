@@ -6,8 +6,9 @@
 //! then by scheme name). Alternatives are titled `oneOf` branches told apart by their exact
 //! `security` set, so no answer satisfies two; a single alternative is the schema itself.
 //! The server fields this attempt applied, only the recognized non-secret ones that decided
-//! the destination, are required once as a `const`, beside the branches. Credentials are
-//! `writeOnly` strings. A server challenge offers each declared server as a branch titled
+//! the destination, are required once as a `const`, beside the branches. Tokens, API keys
+//! and Basic passwords are `writeOnly` strings. A Basic user name is a plain string.
+//! A server challenge offers each declared server as a branch titled
 //! by its URL, in document order, with the server's own `description`. Messages and other
 //! titles are fixed text whose only variable parts are canonical origins and scheme names;
 //! nothing from a response appears.
@@ -382,7 +383,7 @@ impl Bounded {
             }
             self.string(name)?;
             if secret.basic {
-                self.raw(":{\"type\":\"object\",\"properties\":{\"username\":{\"type\":\"string\",\"writeOnly\":true},\"password\":{\"type\":\"string\",\"writeOnly\":true}},\"required\":[\"username\",\"password\"],\"additionalProperties\":false,\"description\":")?;
+                self.raw(":{\"type\":\"object\",\"properties\":{\"username\":{\"type\":\"string\"},\"password\":{\"type\":\"string\",\"writeOnly\":true}},\"required\":[\"username\",\"password\"],\"additionalProperties\":false,\"description\":")?;
             } else {
                 self.raw(":{\"type\":\"string\",\"writeOnly\":true,\"description\":")?;
             }
