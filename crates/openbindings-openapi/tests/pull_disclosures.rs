@@ -763,3 +763,20 @@ async fn nullable_binary_multipart_members_keep_null_in_openapi_30() {
         json!({"type":["string","null"],"contentEncoding":"base64"})
     );
 }
+
+#[tokio::test]
+async fn legacy_identity_escapes_keep_their_literal_meaning() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let doc = description(version, json!({"/filter":{"get":{"operationId":"filter","parameters":[
+            {"in":"query","name":"fastapi","schema":{"type":"string","pattern":r"^([A-Z0-9\_]+)$"}},
+            {"in":"query","name":"aws","schema":{"type":"string","pattern":r"^arn[\/\:\-\_\.a-zA-Z0-9]+$"}},
+            {"in":"query","name":"invalid","schema":{"type":"string","pattern":"["}}
+        ],"responses":empty()}}}),json!({}));
+        let result = sdk::result_json(&sdk::pulled(&OpenApi::default(),kind,&sdk::source_data(&doc,None)).await);
+        let props = &result["additions"]["operations"]["filter"]["input"]["properties"];
+        assert_eq!(props["fastapi"]["pattern"], "^([A-Z0-9_]+)$");
+        assert_eq!(props["aws"]["pattern"], r"^arn[\/:\-_\.a-zA-Z0-9]+$");
+        assert!(props["invalid"].get("pattern").is_none());
+        assert!(added(&result["report"],"filter")["lossy"].to_string().contains("schema-not-projected"));
+    }
+}

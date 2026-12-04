@@ -1049,6 +1049,7 @@ dependencies = [
  "futures-core",
  "granit-parser",
  "icu_normalizer",
+ "jsonschema-regex",
  "openbindings",
  "openbindings-invocation",
  "openbindings-json-schema-evaluator",

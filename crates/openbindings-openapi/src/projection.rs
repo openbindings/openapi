@@ -1074,6 +1074,14 @@ impl<'a> Projector<'a> {
                     }
                 }
                 _ if DROPPED.contains(&name) => {}
+                "pattern" => {
+                    if let Some(pattern) = member.as_str().and_then(|p| unicode_pattern(p, thirty)) {
+                        self.charge(pattern.len())?;
+                        members.push((name.into(), J::Str(pattern)));
+                    } else {
+                        emit.lossy = true;
+                    }
+                }
                 "dependencies" => emit.lossy = true,
                 "nullable" if thirty => {}
                 "type" => match type_value(&member, nullable) {
@@ -1994,6 +2002,41 @@ pub(crate) fn closure(
         }
     }
     reached
+}
+
+/// Preserve syntax escapes, including the literal hyphen inside a class. A
+/// legacy identity escape denotes its character. Check the repaired pattern as
+/// a whole so malformed ranges, groups and backreferences become pull losses.
+fn unicode_pattern(pattern: &str, thirty: bool) -> Option<String> {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars().peekable();
+    let mut class = false;
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            if thirty && (c.len_utf16() > 1 || (!class && c == '.') ||
+                (!class && c == '[' && chars.peek() == Some(&'^'))) {
+                // ES5.1 can consume just half a surrogate pair here.
+                return None;
+            }
+            match c { '[' => class = true, ']' => class = false, _ => {} }
+            out.push(c);
+            continue;
+        }
+        let escaped = chars.next()?;
+        if thirty && (matches!(escaped, 'D' | 'W' | 'S') ||
+            (matches!(escaped, 'u' | 'p' | 'P') && chars.peek() == Some(&'{')) ||
+            (escaped == 'k' && chars.peek() == Some(&'<'))) {
+            return None;
+        }
+        if matches!(escaped, '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '/' |
+            'b' | 'd' | 'D' | 's' | 'S' | 'w' | 'W' | 'f' | 'n' | 'r' | 't' | 'v' | 'c' | 'u' | 'x' | '0'..='9')
+            || (escaped == '-' && class) || (escaped == 'B' && !class)
+            || (!thirty && matches!(escaped, 'p' | 'P' | 'k')) {
+            out.push('\\');
+        }
+        out.push(escaped);
+    }
+    jsonschema_regex::is_valid_ecma_regex(&out).then_some(out)
 }
 
 fn type_name(name: &str, nullable: bool) -> J {
