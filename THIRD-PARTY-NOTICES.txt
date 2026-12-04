@@ -14882,7 +14882,7 @@ Public package behavior is bounded by the declared core or companion scope.
 
 ===== openbindings-context 0.2.0-alpha.1: NOTICE =====
 OpenBindings Rust SDK
-Applies OpenBindings draft revision c1419c9fc3ae5a00c2b83da710c11bf67dab7934.
+Applies OpenBindings draft revision e045514233b6c7ae33ef48f4fa8203b583168f23.
 Public package behavior is bounded by the declared core or companion scope.
 
 ===== openbindings-internal-cancellation 0.2.0-alpha.1: LICENSE =====
@@ -16106,7 +16106,7 @@ certification process.
 
 ===== openbindings-invocation 0.2.0-alpha.1: NOTICE =====
 OpenBindings Rust SDK
-Applies OpenBindings draft revision c1419c9fc3ae5a00c2b83da710c11bf67dab7934.
+Applies OpenBindings draft revision e045514233b6c7ae33ef48f4fa8203b583168f23.
 Public package behavior is bounded by the declared core or companion scope.
 
 ===== openbindings-json-schema-evaluator 0.2.0-alpha.1: LICENSE =====
@@ -16520,7 +16520,7 @@ Public package behavior is bounded by the declared core or companion scope.
 
 ===== openbindings-kind-description 0.2.0-alpha.1: NOTICE =====
 OpenBindings Rust SDK
-Applies OpenBindings draft revision c1419c9fc3ae5a00c2b83da710c11bf67dab7934.
+Applies OpenBindings draft revision e045514233b6c7ae33ef48f4fa8203b583168f23.
 Public package behavior is bounded by the declared core or companion scope.
 
 ===== openbindings-schema-comparison 0.2.0-alpha.1: LICENSE =====
@@ -16727,7 +16727,7 @@ Public package behavior is bounded by the declared core or companion scope.
 
 ===== openbindings-schema-comparison 0.2.0-alpha.1: NOTICE =====
 OpenBindings Rust SDK
-Applies OpenBindings draft revision c1419c9fc3ae5a00c2b83da710c11bf67dab7934.
+Applies OpenBindings draft revision e045514233b6c7ae33ef48f4fa8203b583168f23.
 Public package behavior is bounded by the declared core or companion scope.
 
 ===== openbindings-source-pull 0.2.0-alpha.1: LICENSE =====
@@ -16934,7 +16934,7 @@ Public package behavior is bounded by the declared core or companion scope.
 
 ===== openbindings-source-pull 0.2.0-alpha.1: NOTICE =====
 OpenBindings Rust SDK
-Applies OpenBindings draft revision c1419c9fc3ae5a00c2b83da710c11bf67dab7934.
+Applies OpenBindings draft revision e045514233b6c7ae33ef48f4fa8203b583168f23.
 Public package behavior is bounded by the declared core or companion scope.
 
 ===== openssl-probe 0.2.1: LICENSE-APACHE =====

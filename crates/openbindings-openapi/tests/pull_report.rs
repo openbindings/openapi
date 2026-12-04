@@ -57,6 +57,100 @@ fn existing(result: &Value) -> Vec<(String, String, Option<String>)> {
         .collect()
 }
 
+const HELD_TREE: &str = "#/schemas/Definitions/$defs/Tree";
+
+fn recursive_output(value_type: &str, closing: Value, bound: bool) -> ConformantDocument {
+    let mut obi = json!({
+        "openbindings": "0.2.0",
+        "operations": {
+            "walk": {
+                "input": {"type": "object", "properties": {}, "additionalProperties": false},
+                "output": {"$ref": HELD_TREE}
+            }
+        },
+        "schemas": {
+            "Definitions": {"$defs": {"Tree": {"type": "object", "properties": {
+                "value": {"type": value_type}, "next": closing
+            }}}}
+        },
+        "sources": {(sdk::SOURCE): {"kind": KIND_31, "data": {"document": {
+            "openapi": "3.1.2",
+            "info": {"title": "Tree", "version": "1"},
+            "paths": {"/walk": {"get": {
+                "operationId": "walk",
+                "responses": {"200": {"description": "Tree", "content": {
+                    "application/json": {"schema": {"$ref": "#/components/schemas/Node"}}
+                }}}
+            }}},
+            "components": {"schemas": {"Node": {"type": "object", "properties": {
+                "value": {"type": "string"}, "next": {"$ref": "#/components/schemas/Node"}
+            }}}}
+        }}}}
+    });
+    if bound {
+        obi["bindings"] = json!({"walk.api": {
+            "operation": "walk", "source": sdk::SOURCE,
+            "data": {"path": "/walk", "method": "get", "input": {}}
+        }});
+    }
+    sdk::conformant(&obi.to_string())
+}
+
+#[tokio::test]
+async fn recursive_output_can_realize_an_existing_operation() {
+    let (result, pulled) = report(recursive_output(
+        "string",
+        json!({"$ref": HELD_TREE}),
+        false,
+    ))
+    .await;
+    assert!(pulled.complete(), "{result}");
+    assert_eq!(result["report"]["added"][0]["binding"], "walk.api");
+    assert_eq!(result["report"]["added"][0]["reused"], true);
+    assert!(result["additions"].get("operations").is_none());
+
+    let (result, _) = report(recursive_output(
+        "integer",
+        json!({"$ref": HELD_TREE}),
+        false,
+    ))
+    .await;
+    let omitted = &result["report"]["omitted"][0];
+    assert_eq!(omitted["status"], "conflict", "{result}");
+    assert_eq!(
+        omitted["reasonCode"],
+        "openbindings.openapi.operation-conflict"
+    );
+    assert_eq!(omitted["existing"], "operations/walk");
+
+    let (result, pulled) = report(recursive_output(
+        "string",
+        json!({"$ref": HELD_TREE, "type": "object"}),
+        false,
+    ))
+    .await;
+    let omitted = &result["report"]["omitted"][0];
+    assert_eq!(omitted["status"], "implementation-unsupported", "{result}");
+    assert_eq!(
+        omitted["reasonCode"],
+        "openbindings.openapi.comparison-unavailable"
+    );
+    assert!(!pulled.complete());
+}
+
+#[tokio::test]
+async fn recursive_output_is_current_through_a_differently_spelled_reference() {
+    // The nested pointer cannot be accounted for as a relocated key. Pull follows it.
+    let (result, pulled) =
+        report(recursive_output("string", json!({"$ref": HELD_TREE}), true)).await;
+    assert!(pulled.complete(), "{result}");
+    assert_eq!(
+        existing(&result),
+        [("walk.api".into(), "current".into(), None)]
+    );
+    assert!(result["additions"].as_object().unwrap().is_empty());
+}
+
 const FACETS_REFERENCE: &str = "http://127.0.0.1:19732/schemas/common.json#/$defs/FacetList";
 const FACETS_RELATIVE: &str = "schemas/common.json#/$defs/FacetList";
 const FACETS_LOCATION: &str = "http://127.0.0.1:19732/openapi.json";
