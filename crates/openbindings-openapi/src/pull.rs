@@ -1588,6 +1588,7 @@ impl<'a> Pull<'a> {
         let urlencoded = projection.urlencoded;
         let legacy_binary = projection.legacy_binary.clone();
         let schema_needs = projection.needs.clone();
+        let body_reason = projection.body_reason.clone();
         let reached = self.reach(index, true, true);
         let (realized, reused) = match self.interface.resolve_operation(key) {
             None => {
@@ -1741,9 +1742,10 @@ impl<'a> Pull<'a> {
                     _ => None,
                 };
                 let mut message = projection::loss_message(code).to_owned();
-                if let Some(sentence) = needs.as_ref().and_then(|n| n.sentence()) {
-                    message.push(' ');
-                    message.push_str(&sentence);
+                if let Some(cause) = needs.as_ref().and_then(|n| n.sentence()) {
+                    message = cause;
+                } else if *code == projection::BODY_LOSS && let Some(reason) = &body_reason {
+                    message = format!("{reason} The input leaves out the optional body.");
                 }
                 entries.push(object(BTreeMap::from([
                     ("reasonCode", text(&crate::qualified(code))?),
@@ -2205,6 +2207,10 @@ pub(crate) fn explained(
 ) -> Result<String, Error> {
     let document = &prepared.document;
     let operation = &unit.operation;
+    let needs = crate::needs::of_target(document, operation, prepared.kind, control)?;
+    if reason == "operation-description-unavailable" && let Some(cause) = needs.sentence() {
+        return Ok(cause);
+    }
     let mut message = profile_message(reason).to_owned();
     let mut add = |said: &str| {
         message.push(' ');
@@ -2271,7 +2277,6 @@ pub(crate) fn explained(
             _ => {}
         }
     }
-    let needs = crate::needs::of_target(document, operation, prepared.kind, control)?;
     if let Some(sentence) = needs.sentence() {
         add(&sentence);
     }

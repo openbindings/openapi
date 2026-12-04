@@ -190,7 +190,7 @@ pub(crate) const FORM_UNIMPLEMENTED: &str = "form-body-unimplemented";
 pub(crate) fn loss_message(code: &str) -> &'static str {
     match code {
         SCHEMA_LOSS => {
-            "Part of a source schema could not be carried into the operation's schemas and is left out: a reference that does not resolve here, a dynamic reference, another schema dialect, a keyword JSON Schema 2020-12 does not admit, or a content parameter's schema."
+            "Part of the source schema could not be projected."
         }
         "default-success-response" => "The output includes the default response because it can describe a 2xx status with no exact response.",
         HEADERS_LOSS => {
@@ -293,6 +293,7 @@ pub(crate) struct Projection {
     pub octets: Vec<String>,
     pub urlencoded: bool,
     pub legacy_binary: Vec<String>,
+    pub body_reason: Option<String>,
     /// Whether every documented success response the output is read from declares content,
     /// so that an output member map's body member is always present.
     pub content: bool,
@@ -325,6 +326,10 @@ struct Emit {
     needs: Needs,
 }
 impl Emit {
+    fn omit(&mut self, value: &Value) {
+        self.lossy = true;
+        self.needs.omitted(&value.location().pointer);
+    }
     /// Fold what one input member's schema collected into its side's, keeping the member's
     /// own loss and the keys its schema refers to directly.
     fn fold(&mut self, member: Emit) -> (bool, BTreeSet<String>) {
@@ -644,7 +649,10 @@ impl<'a> Projector<'a> {
                 Ok(resolved) if !resolved.requires_dynamic_scope() => {
                     Some(resolved.target().clone())
                 }
-                Ok(_) => None,
+                Ok(_) => {
+                    if let Some(n) = needs.as_deref_mut() { n.omitted(&edge.authored().location().pointer); }
+                    None
+                },
                 Err(diagnostic) => {
                     if let Some(error) = analysis::stopped(&diagnostic, "description-limit") {
                         return Err(error);
@@ -652,7 +660,7 @@ impl<'a> Projector<'a> {
                     if let Some(needs) = needs.as_deref_mut() {
                         needs.note(
                             &diagnostic,
-                            edge.authored().as_str(),
+                            Some(&edge.authored()),
                             self.resources.iter().cloned(),
                         );
                     }
@@ -929,6 +937,7 @@ impl<'a> Projector<'a> {
                 }
                 _ => {
                     emit.lossy = true;
+                    emit.needs.omitted(&identity.1);
                     J::any()
                 }
             };
@@ -950,7 +959,7 @@ impl<'a> Projector<'a> {
     /// A schema the description holds at an operation's own position, written for `side`.
     fn root(&mut self, value: &Value, side: Side, emit: &mut Emit) -> Result<J, Error> {
         let Some(handle) = self.handle(value).filter(SchemaHandle::keywords_supported) else {
-            emit.lossy = true;
+            emit.omit(&value.get("$schema").unwrap_or_else(|| value.clone()));
             return Ok(J::any());
         };
         let schema = self.emit(
@@ -982,7 +991,7 @@ impl<'a> Projector<'a> {
             let mut schemas = Vec::new();
             for root in roots {
                 let Some(handle) = self.handle(root) else {
-                    emit.lossy = true;
+                    emit.omit(root);
                     continue;
                 };
                 let mut schema =
@@ -1016,20 +1025,20 @@ impl<'a> Projector<'a> {
     ) -> Result<J, Error> {
         check(self.control)?;
         if depth > self.limits.depth {
-            emit.lossy = true;
+            emit.omit(&value.get("$schema").unwrap_or_else(|| value.clone()));
             return Ok(J::any());
         }
         match value.kind() {
             ValueKind::Boolean => return Ok(J::Bool(value.as_bool() == Some(true))),
             ValueKind::Object => {}
             _ => {
-                emit.lossy = true;
+                emit.omit(value);
                 return Ok(J::any());
             }
         }
         let reference = value.get("$ref").is_some() || value.get("$dynamicRef").is_some();
         // One reference is written; a schema with both keywords loses the dynamic one.
-        emit.lossy |= value.get("$ref").is_some() && value.get("$dynamicRef").is_some();
+        if value.get("$ref").is_some() && let Some(dynamic) = value.get("$dynamicRef") { emit.omit(&dynamic); }
         let written = if reference && write_reference {
             let target = match self.handle_at(resource, value) {
                 Some(handle) => self.resolve(&handle, Some(&mut emit.needs))?,
@@ -1079,14 +1088,14 @@ impl<'a> Projector<'a> {
                         self.charge(pattern.len())?;
                         members.push((name.into(), J::Str(pattern)));
                     } else {
-                        emit.lossy = true;
+                        emit.omit(&member);
                     }
                 }
-                "dependencies" => emit.lossy = true,
+                "dependencies" => emit.omit(&member),
                 "nullable" if thirty => {}
                 "type" => match type_value(&member, nullable) {
                     Some(written) => members.push((name.into(), written)),
-                    None => emit.lossy = true,
+                    None => emit.omit(&member),
                 },
                 "exclusiveMinimum" | "exclusiveMaximum" if thirty => {
                     let bound = if name == "exclusiveMinimum" {
@@ -1099,7 +1108,7 @@ impl<'a> Projector<'a> {
                             members.push((name.into(), J::copy(&limit)));
                         }
                         (Some(_), _) => {}
-                        (None, _) => emit.lossy = true,
+                        (None, _) => emit.omit(&member),
                     }
                 }
                 "minimum" | "maximum"
@@ -1116,19 +1125,19 @@ impl<'a> Projector<'a> {
                     // A list the side's removals empty is left out.
                     Some(J::Arr(names)) if names.is_empty() && !removed.is_empty() => {}
                     Some(written) => members.push((name.into(), written)),
-                    None => emit.lossy = true,
+                    None => emit.omit(&member),
                 },
                 _ if SCHEMA_KEYWORDS.contains(&name) => {
                     if matches!(member.kind(), ValueKind::Object | ValueKind::Boolean) {
                         let written = self.emit(&member, resource, side, emit, depth + 1, true)?;
                         members.push((name.into(), written));
                     } else {
-                        emit.lossy = true;
+                        emit.omit(&member);
                     }
                 }
                 _ if SCHEMA_MAPS.contains(&name) => {
                     let Some(entries) = member.members() else {
-                        emit.lossy = true;
+                        emit.omit(&member);
                         continue;
                     };
                     let mut written = Vec::new();
@@ -1141,7 +1150,7 @@ impl<'a> Projector<'a> {
                             let sub = self.emit(&sub, resource, side, emit, depth + 1, true)?;
                             written.push((property.to_owned(), sub));
                         } else {
-                            emit.lossy = true;
+                            emit.omit(&member);
                         }
                     }
                     members.push((name.into(), J::Obj(written)));
@@ -1153,7 +1162,7 @@ impl<'a> Projector<'a> {
                             .iter()
                             .any(|i| !matches!(i.kind(), ValueKind::Object | ValueKind::Boolean))
                     {
-                        emit.lossy = true;
+                        emit.omit(&member);
                         continue;
                     }
                     let mut written = Vec::with_capacity(items.len());
@@ -1167,7 +1176,7 @@ impl<'a> Projector<'a> {
                         self.charge(member.raw().len())?;
                         members.push((name.into(), J::copy(&member)));
                     } else {
-                        emit.lossy = true;
+                        emit.omit(&member);
                     }
                 }
             }
@@ -1292,6 +1301,7 @@ impl<'a> Projector<'a> {
         let mut member_emits: Vec<(String, (bool, BTreeSet<String>))> = Vec::new();
         let mut body = None;
         let mut media = None;
+        let mut body_reason = None;
         let mut body_octets = Vec::new();
         let mut urlencoded = false;
         let mut legacy_binary = Vec::new();
@@ -1368,6 +1378,7 @@ impl<'a> Projector<'a> {
             let member =
                 match (row, schema, projected) {
                     (_, _, None) => {
+                        body_reason = requested.form_unprojected(written.as_deref());
                         losses.insert(BODY_LOSS);
                         None
                     }
@@ -1385,7 +1396,7 @@ impl<'a> Projector<'a> {
                     // more than that is left out, and disclosed.
                     (Row::Text, schema, _) => {
                         if let Some(schema) = schema {
-                            own.lossy |= !self.string_only(&schema.value)?;
+                            if !self.string_only(&schema.value)? { own.omit(&schema.value); }
                         }
                         Some(J::string(false))
                     }
@@ -1531,6 +1542,7 @@ impl<'a> Projector<'a> {
             octets: body_octets,
             urlencoded,
             legacy_binary,
+            body_reason,
             needs,
             content,
             headers,
@@ -1681,12 +1693,11 @@ impl<'a> Projector<'a> {
                         // the client describes no schema of its Media Type Object, so one
                         // declared there is left out.
                         None => {
-                            own.lossy |= param.resolved().target.get("content").is_some_and(|c| {
-                                c.members()
-                                    .into_iter()
-                                    .flatten()
-                                    .any(|(_, media)| media.get("schema").is_some())
-                            });
+                            if let Some(content) = param.resolved().target.get("content") {
+                                for (_,media) in content.members().into_iter().flatten() {
+                                    if let Some(schema) = media.get("schema") { own.omit(&schema); }
+                                }
+                            }
                             J::any()
                         }
                     };

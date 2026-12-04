@@ -24,13 +24,8 @@ use std::collections::BTreeSet;
 /// The resources and base-less references a set of declarations needs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Needs {
-    /// Absolute URIs, without fragment or userinfo, of resources not supplied.
-    uris: BTreeSet<String>,
-    /// References that need a base the document lacks, as written.
-    unbased: BTreeSet<String>,
-    /// Relative `$id` values of schemas references reach, with no base to resolve
-    /// against, as written.
-    ids: BTreeSet<String>,
+    /// One sentence per source location and cause, including the keyword pointer.
+    facts: BTreeSet<String>,
 }
 impl Needs {
     /// Record what a failed resolution names: the resource whose representation was not
@@ -41,62 +36,37 @@ impl Needs {
     pub fn note(
         &mut self,
         diagnostic: &Diagnostic,
-        reference: Option<&str>,
+        reference: Option<&Value>,
         resources: impl IntoIterator<Item = ResourceHandle>,
     ) {
-        if let Some(need) = diagnostic.resource_need() {
-            if need.kind() == ResourceNeedKind::Bytes
-                && let Some(uri) = need.requested_uri()
-            {
-                self.uris.insert(without_userinfo(uri));
-            }
+        let Some(reference) = reference else { return };
+        let Some(spelling) = reference.as_str() else { return };
+        let pointer = crate::stop::quoted(&reference.location().pointer);
+        let reason = if let Some(uri) = diagnostic.resource_need()
+            .filter(|need| need.kind() == ResourceNeedKind::Bytes)
+            .and_then(|need| need.requested_uri()) {
+            let uri = without_userinfo(uri);
+            let full = spelling.split_once('#').map_or(uri.clone(), |(_,fragment)| format!("{uri}#{fragment}"));
+            format!("The reference {} at {pointer} needs a resource the source did not supply (OA31-016, OA31-020).", crate::stop::quoted(&full))
         } else if diagnostic.code() == Code::MissingResourceBase {
             if let Some(id) = relative_id(diagnostic, resources) {
-                self.ids.insert(id);
-            } else if let Some(reference) = reference {
-                self.unbased.insert(reference.to_owned());
+                format!("The reference at {pointer} reaches a relative $id {} without a base (OA31-011).", crate::stop::quoted(&id))
+            } else {
+                format!("The relative reference {} at {pointer} has no base (OA31-020).", crate::stop::quoted(&without_userinfo(spelling)))
             }
-        }
+        } else {
+            format!("The reference {} at {pointer} could not be resolved.", crate::stop::quoted(&without_userinfo(spelling)))
+        };
+        self.facts.insert(reason);
+    }
+    pub fn omitted(&mut self, pointer: &str) {
+        self.facts.insert(format!("Pull left out the schema constraint at {}.", crate::stop::quoted(pointer)));
     }
     pub fn extend(&mut self, other: &Self) {
-        self.uris.extend(other.uris.iter().cloned());
-        self.unbased.extend(other.unbased.iter().cloned());
-        self.ids.extend(other.ids.iter().cloned());
+        self.facts.extend(other.facts.iter().cloned());
     }
-    /// What a report says of them, `None` when there is nothing to say: the resources in
-    /// ascending order, then the base-less references, then the base-less `$id` values,
-    /// each quoted as a JSON string.
     pub fn sentence(&self) -> Option<String> {
-        let mut sentences = Vec::new();
-        if !self.uris.is_empty() {
-            sentences.push(format!(
-                "Its references name resources this implementation was not given, and it fetches none (OA31-016, OA31-020): {}.",
-                self.uris.iter().cloned().collect::<Vec<_>>().join(", ")
-            ));
-        }
-        if !self.unbased.is_empty() {
-            let quoted: Vec<_> = self
-                .unbased
-                .iter()
-                .map(|r| serde_json_compat::to_string(r).unwrap_or_default())
-                .collect();
-            sentences.push(format!(
-                "Its relative references need a base the source does not give without a location, so they cannot be resolved (OA31-020): {}.",
-                quoted.join(", ")
-            ));
-        }
-        if !self.ids.is_empty() {
-            let quoted: Vec<_> = self
-                .ids
-                .iter()
-                .map(|r| serde_json_compat::to_string(r).unwrap_or_default())
-                .collect();
-            sentences.push(format!(
-                "The schemas its references reach declare a relative $id, which has no base to resolve against in a source without a location (OA31-011), so this implementation does not resolve them: {}.",
-                quoted.join(", ")
-            ));
-        }
-        (!sentences.is_empty()).then(|| sentences.join(" "))
+        (!self.facts.is_empty()).then(|| self.facts.iter().cloned().collect::<Vec<_>>().join(" "))
     }
 }
 
@@ -232,7 +202,7 @@ impl<'a> Walk<'a> {
                 let reference = value.get("$ref");
                 self.needs.note(
                     &diagnostic,
-                    reference.as_ref().and_then(Value::as_str),
+                    reference.as_ref(),
                     self.document.resources(),
                 );
                 Ok(None)
@@ -283,7 +253,7 @@ impl<'a> Walk<'a> {
                             let written = edge.authored();
                             self.needs.note(
                                 &diagnostic,
-                                written.as_str(),
+                                Some(&written),
                                 self.document.resources(),
                             );
                         }
