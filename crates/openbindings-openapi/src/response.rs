@@ -41,7 +41,8 @@ pub(crate) fn complete(outcome: &Outcome) -> Result<u16, InvocationError> {
 
 /// Diagnostics of the final response of an invocation that completed with
 /// [`CODE_STATUS`](crate::CODE_STATUS), or with [`CODE_RESPONSE`](crate::CODE_RESPONSE)
-/// after a final response, which the adapter lends its host through
+/// after a final response, or of the redirect response that exceeded the limit.
+/// The adapter lends these diagnostics to its host through
 /// [`Transport::diagnose`](crate::Transport::diagnose) (OA31-134). They are the host's
 /// alone: they enter no value and no outcome, the error carries none of them, and they
 /// never change how the invocation ends.

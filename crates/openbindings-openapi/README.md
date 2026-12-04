@@ -1782,7 +1782,7 @@ can see. The report stays incomplete and blocks `--prune`.
 | A side differing only in members pull cannot judge | `unassessed`, `only-unjudged-members`, naming each member |
 | A matching whole-output external reference with current binding data and input, as described above | `unassessed`, `only-unjudged-members`, naming the absolute URI |
 | A side differing in other parts too | `stale`, proposing the side with the operation's own schema for each such member; the message names them |
-| Any stale binding | Its message names what differs: the binding data's members and member map slots, the members the operation's input or output gains, loses or changes, and what it now requires or no longer requires |
+| Any stale binding | Its message names what differs: the binding data's members and member map slots, the members the operation's input or output gains, loses or changes, and the nested keyword pointers and required names that differ |
 | A pull-written output that differs where the projection leaves part of a source schema out, or a side that differs where no member can be told apart | `unassessed`, `schema-contract-not-projected` |
 | A target this implementation cannot represent | `unassessed`, with its reason |
 | Data carrying a JSONata expression | `unassessed`, `adaptation-unimplemented` |
@@ -1800,8 +1800,10 @@ interface's `breaking`); `dangerous` otherwise. A proposal that changes a consta
 changing one, is `dangerous` at least, whatever the input's change. A proposal never carries the operation's `description`, the binding's
 `preference` or `idempotent`, or the author's `x-` members, response adaptation and
 `media` for pull's key, which it keeps. Each `schemas` entry the document already holds under a key a report entry
-relies on is listed too: `current`, or `stale` with the schema pull would write
-(`dangerous`). Comparisons follow the comparison profile's identical mode with the source
+relies on is listed too. A `stale` named schema includes the proposed schema and the
+JSON Pointers that differ. Removing a property or requiring a new one is `breaking`.
+Adding only optional properties to a closed object is `non-breaking`. Other changes,
+including a change of type, are `dangerous`. Comparisons follow the comparison profile's identical mode with the source
 puller's reference rule: a reference to a relocated key, spelled the same at the same
 place on both sides, is a leaf, so a change behind it is reported once, at the schema's
 own entry; every other reference is followed. When corresponding references show that a
