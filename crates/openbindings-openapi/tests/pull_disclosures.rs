@@ -808,3 +808,13 @@ async fn a_request_media_note_names_the_implicit_choice_and_the_other_media() {
     assert_eq!(note["reasonCode"],"openbindings.openapi.request-media-chosen");
     assert_eq!(note["message"], r#"Pull chose "application/json" for the request body. The other declared media are "text/csv"."#);
 }
+
+#[tokio::test]
+async fn a_host_like_relative_server_is_named() {
+    let mut doc = description("3.1.0",json!({"/items":{"get":{"responses":empty()}}}),json!({}));
+    doc["servers"] = json!([{"url":"api.example.test/api/v1"},{"url":"../v1"},{"url":"./api.test/v2"}]);
+    let row = added(&report(KIND_31,&doc).await,"get_items");
+    let notes: Vec<_> = row["lossy"].as_array().unwrap().iter().filter(|r| r["reasonCode"] == "openbindings.openapi.relative-server-url").collect();
+    assert_eq!(notes.len(),1);
+    assert!(notes[0]["message"].as_str().unwrap().contains("api.example.test/api/v1"));
+}

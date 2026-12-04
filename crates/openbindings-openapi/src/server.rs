@@ -68,6 +68,15 @@ struct Variable {
     used: bool,
 }
 impl Server {
+    /// A dotted host in the first path segment is a common missing scheme.
+    pub fn relative_host(&self) -> bool {
+        let first = self.url.split(['/', '?', '#']).next().unwrap_or_default();
+        first.contains('.') && first.split('.').all(|label| {
+            !label.is_empty() && label.len() <= 63 && !label.starts_with('-') && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    }
+
     /// Whether the URL as written names a scheme other than `http` or `https`, a server the
     /// kinds exclude (OA31-093, OA31-132).
     pub(crate) fn excluded(&self) -> bool {
@@ -313,6 +322,15 @@ impl Server {
 }
 
 impl Server {
+    /// A dotted host in the first path segment is a common missing scheme.
+    pub fn relative_host(&self) -> bool {
+        let first = self.url.split(['/', '?', '#']).next().unwrap_or_default();
+        first.contains('.') && first.split('.').all(|label| {
+            !label.is_empty() && label.len() <= 63 && !label.starts_with('-') && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    }
+
     /// Why a choice's `variables` cannot apply to this server ([`Server::admits`]), as a
     /// refusal says it (OA31-089): for the first variable context gives, in its order, that
     /// a declaration of the URL lacks, the variables the URL declares; for one whose value is

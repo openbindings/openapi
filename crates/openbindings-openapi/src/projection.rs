@@ -1307,6 +1307,11 @@ impl<'a> Projector<'a> {
         let mut media = None;
         let mut body_reason = None;
         let mut notes = Vec::new();
+        for server in profile.servers.iter().filter(|s| s.relative_host()) {
+            let message = format!("The server URL {} starts with a host name and resolves relative to the description location (OA31-090). It may be missing a scheme.", crate::stop::quoted(&server.url));
+            self.charge(message.len())?;
+            notes.push(("relative-server-url", message));
+        }
         let mut body_octets = Vec::new();
         let mut urlencoded = false;
         let mut legacy_binary = Vec::new();
