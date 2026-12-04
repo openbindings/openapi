@@ -1279,7 +1279,8 @@ nor a pull needs or stores secrets.
   else the implicit flow's `authorizationUrl` and the client credentials or password
   flow's `tokenUrl`; OpenID Connect's discovery document as `metadataUrl`; and the scopes
   the alternative names, with the descriptions a flow gives them. These URLs are the
-  document's claims, so only absolute `https` URLs are carried, and a scheme declared in a
+  document's claims. A credential challenge carries absolute HTTPS URLs and HTTP
+  URLs on `localhost`, `127.0.0.0/8` or `::1` (OA31-102). A scheme declared in a
   resource obtained by reference, which is live input, gets no annotation.
 - **`security`** is an exact set of source-declared names with no duplicates and no
   ordering requirement, and it is optional: without it the alternative is chosen by the

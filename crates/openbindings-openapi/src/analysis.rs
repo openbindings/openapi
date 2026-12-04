@@ -1933,23 +1933,31 @@ fn owned_header(name: &str) -> bool {
 /// client credentials or password flow's token endpoint), OpenID Connect's discovery
 /// document as `metadataUrl`, and the scopes the alternative names, each with the
 /// description a flow gives it. These are the document's facts, its claims; nothing is
-/// fetched. Only an absolute `https` URL is carried, so a relative, `http` or `javascript:`
-/// URL never reaches an application as a place to sign in.
+/// fetched. Carry absolute HTTPS URLs and absolute HTTP URLs whose host is localhost,
+/// an address in 127.0.0.0/8, or ::1 (OA31-102).
 fn oauth2(
     flows: &[dynamic_openapi_client::inspect::OAuthFlowDescription],
     metadata: Option<&str>,
     scopes: &[String],
 ) -> String {
-    let https = |url: &String| url::Url::parse(url).is_ok_and(|u| u.scheme() == "https");
+    let endpoint = |url: &String| {
+        url::Url::parse(url).is_ok_and(|u| {
+            u.scheme() == "https"
+                || (u.scheme() == "http"
+                    && fluent_uri::Uri::parse(url.as_str())
+                        .is_ok_and(|uri| uri.authority().is_some())
+                    && u.host().is_some_and(crate::context::loopback_host))
+        })
+    };
     let flow = |name: &str| flows.iter().find(|f| f.flow == name);
     let authorization = ["authorizationCode", "implicit"]
         .into_iter()
         .find_map(|name| flow(name)?.authorization_url.clone())
-        .filter(https);
+        .filter(endpoint);
     let token = ["authorizationCode", "clientCredentials", "password"]
         .into_iter()
         .find_map(|name| flow(name)?.token_url.clone())
-        .filter(https);
+        .filter(endpoint);
     let mut annotation = serde_json_compat::Map::new();
     if let Some(url) = authorization {
         annotation.insert("authorizationUrl".into(), url.into());
@@ -1957,7 +1965,7 @@ fn oauth2(
     if let Some(url) = token {
         annotation.insert("tokenUrl".into(), url.into());
     }
-    if let Some(url) = metadata.map(str::to_owned).filter(https) {
+    if let Some(url) = metadata.map(str::to_owned).filter(endpoint) {
         annotation.insert("metadataUrl".into(), url.into());
     }
     if !scopes.is_empty() {
