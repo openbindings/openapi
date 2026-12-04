@@ -254,11 +254,11 @@ async fn an_azure_style_description_offers_natural_operations_with_constant_slot
             "additionalProperties": false
         })
     );
-    // The success output, not the `default` error; the response side leaves `writeOnly`
+    // The exact and default shapes both cover successes. The response side leaves `writeOnly`
     // properties out and the request side `readOnly` ones, each under its own key.
     assert_eq!(
         get["output"],
-        json!({"$ref": "#/schemas/StorageAccount-Output"})
+        json!({"anyOf":[{"$ref":"#/schemas/StorageAccount-Output"},{"$ref":"#/schemas/ErrorResponse"}]})
     );
     let create = offer.operation("StorageAccounts_Create");
     assert_eq!(
@@ -267,11 +267,12 @@ async fn an_azure_style_description_offers_natural_operations_with_constant_slot
     );
     assert_eq!(
         create["output"],
-        json!({"$ref": "#/schemas/StorageAccount-Output"})
+        json!({"anyOf":[{"$ref":"#/schemas/StorageAccount-Output"},{"$ref":"#/schemas/ErrorResponse"}]})
     );
     assert_eq!(
         offer.schema_keys(),
         [
+            "ErrorResponse",
             "Resource",
             "Resource-Input",
             "Sku",
@@ -306,12 +307,12 @@ async fn an_azure_style_description_offers_natural_operations_with_constant_slot
     );
     let delete = offer.operation("StorageAccounts_Delete");
     assert_eq!(delete["deprecated"], true);
-    assert!(delete.get("output").is_none());
+    assert_eq!(delete["output"], json!({"$ref":"#/schemas/ErrorResponse"}));
     assert_eq!(
         offer.losses("StorageAccounts_Create"),
-        ["openbindings.openapi.response-headers-not-projected"]
+        ["openbindings.openapi.default-success-response","openbindings.openapi.response-headers-not-projected"]
     );
-    assert!(offer.losses("StorageAccounts_GetProperties").is_empty());
+    assert_eq!(offer.losses("StorageAccounts_GetProperties"), ["openbindings.openapi.default-success-response"]);
 
     // Each binding runs with natural input and no evaluator.
     let document = &pulled.document;

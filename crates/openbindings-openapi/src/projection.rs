@@ -192,6 +192,7 @@ pub(crate) fn loss_message(code: &str) -> &'static str {
         SCHEMA_LOSS => {
             "Part of a source schema could not be carried into the operation's schemas and is left out: a reference that does not resolve here, a dynamic reference, another schema dialect, a keyword JSON Schema 2020-12 does not admit, or a content parameter's schema."
         }
+        "default-success-response" => "The output includes the default response because it can describe a 2xx status with no exact response.",
         HEADERS_LOSS => {
             "The success responses declare headers, which the operation's output does not carry."
         }
@@ -1847,6 +1848,9 @@ impl<'a> Projector<'a> {
         losses: &mut BTreeSet<&'static str>,
     ) -> Result<Option<J>, Error> {
         let chosen = successes(d);
+        if chosen.len() > 1 && chosen.iter().any(|r| r.status == "default") {
+            losses.insert("default-success-response");
+        }
         // The distinct schemas, told apart by their text.
         let mut schemas: Vec<J> = Vec::new();
         let mut distinct = BTreeSet::new();
@@ -1917,7 +1921,7 @@ fn declares_headers(response: &ResponseDescription) -> bool {
 }
 
 /// The documented success responses the output is read from: by exact code, then `2XX`,
-/// then `default` when no 2xx is declared.
+/// then `default` if it can cover a 2xx status.
 fn successes(d: &EffectiveOperationDescription) -> Vec<&ResponseDescription> {
     let mut exact: Vec<_> = d
         .responses
@@ -1929,15 +1933,12 @@ fn successes(d: &EffectiveOperationDescription) -> Vec<&ResponseDescription> {
         })
         .collect();
     exact.sort_by(|a, b| a.status.cmp(&b.status));
-    let range: Vec<_> = d.responses.iter().filter(|r| r.status == "2XX").collect();
-    if exact.is_empty() && range.is_empty() {
-        d.responses
-            .iter()
-            .filter(|r| r.status == "default")
-            .collect()
-    } else {
-        exact.into_iter().chain(range).collect()
+    if let Some(range) = d.responses.iter().find(|r| r.status == "2XX") {
+        exact.push(range);
+    } else if exact.len() < 100 && let Some(default) = d.responses.iter().find(|r| r.status == "default") {
+        exact.push(default);
     }
+    exact
 }
 
 /// Each subschema of a schema object, under the keyword that holds it. Under the 3.0 kind,
