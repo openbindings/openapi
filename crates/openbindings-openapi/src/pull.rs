@@ -209,7 +209,6 @@ const CONFLICT: &str =
     "The document already identifies an operation by this key, with other schemas.";
 const SCHEMA_CONFLICT: &str =
     "The operation needs a schema the document already holds under this key with another shape.";
-const SCHEMA_STALE: &str = "The source now describes this schema differently.";
 const STALE: &str = "The binding or its operation differs from what the source now describes.";
 /// What a report says of an author's member map naming a slot pull does not project.
 const NOT_ASSESSED: &str = "The binding's member map names a slot this implementation does not project, so it does not judge the operation's input.";
@@ -1464,7 +1463,7 @@ impl<'a> Pull<'a> {
         let deeper = compared().any(|member| {
             matches!(
                 (property(old.view(), member), property(new, member)),
-                (Some(old), Some(new)) if self.newly_required(old, new)
+                (Some(old), Some(new)) if self.breaking_members(old, new)
             )
         });
         if deeper {
@@ -1479,7 +1478,7 @@ impl<'a> Pull<'a> {
     /// schema's own entry, as the comparison judges it; one spelled differently is followed
     /// into its side's `schemas`, each pair of spellings once, so a cycle ends. A
     /// reference's sibling keywords, and every other keyword, prove nothing either way.
-    fn newly_required<'v>(&'v self, old: JsonRef<'v>, new: JsonRef<'v>) -> bool {
+    fn breaking_members<'v>(&'v self, old: JsonRef<'v>, new: JsonRef<'v>) -> bool {
         let original = self.interface.document().value();
         let names = |schema: JsonRef<'_>| -> BTreeSet<String> {
             schema
@@ -1499,7 +1498,9 @@ impl<'a> Pull<'a> {
             match (reference(old), reference(new)) {
                 (Some(a), Some(b)) if a == b => {}
                 (None, None) => {
-                    if !names(new).is_subset(&names(old)) {
+                    let removed = old.get("properties").and_then(|p| p.members()).into_iter().flatten()
+                        .filter_map(|m| m.name.as_str()).any(|name| property(new, name).is_none());
+                    if removed || !names(new).is_subset(&names(old)) {
                         return true;
                     }
                     for member in new
@@ -2081,6 +2082,16 @@ impl<'a> Pull<'a> {
                     } else {
                         (relocated.schema.as_str(), relocated.refs.clone())
                     };
+                    let before = held.schema().view();
+                    let after = renamed.as_ref().map_or(offered.schema(), |side| &side.value).view();
+                    let change = if self.breaking_members(before, after) {
+                        Change::Breaking
+                    } else if only_optional_additions(before, after) {
+                        Change::NonBreaking
+                    } else {
+                        Change::Dangerous
+                    };
+                    let message = schema_differences("The proposed schema", before, after);
                     let refs = projection::closure(refs, &self.relocated);
                     self.room(schema.len())?;
                     let proposal = object(BTreeMap::from([("schema", Json(schema.to_owned()))]))?;
@@ -2088,9 +2099,9 @@ impl<'a> Pull<'a> {
                     self.needed.extend(refs);
                     BTreeMap::from([
                         ("status", text("stale")?),
-                        ("change", text(Change::Dangerous.label())?),
+                        ("change", text(change.label())?),
                         ("proposal", proposal),
-                        ("message", text(SCHEMA_STALE)?),
+                        ("message", text(&message)?),
                     ])
                 }
             };
@@ -2454,72 +2465,54 @@ fn schema_changes(side: &str, old: Option<JsonRef<'_>>, new: JsonRef<'_>) -> Str
     let Some(old) = old else {
         return format!("The operation gains an {side}.");
     };
-    // An object schema's members by name; one with no `properties` names none.
-    let properties = |schema: JsonRef<'_>| -> Option<Vec<(String, JsonValue)>> {
-        if schema.kind() != JsonKind::Object {
-            return None;
-        }
-        Some(match schema.get("properties") {
-            None => Vec::new(),
-            Some(properties) => properties
-                .members()?
-                .filter_map(|m| Some((m.name.as_str()?.to_owned(), m.value.to_owned())))
-                .collect(),
-        })
-    };
-    let required = |schema: JsonRef<'_>| -> BTreeSet<String> {
-        schema
-            .get("required")
-            .and_then(|r| r.elements())
-            .into_iter()
-            .flatten()
-            .filter_map(|n| n.as_str().map(str::to_owned))
-            .collect()
-    };
-    let unnamed = format!(
-        "The operation's {side} schema differs from the one the source now gives, beyond the names of its members."
-    );
-    let (Some(before), Some(after)) = (properties(old), properties(new)) else {
-        return unnamed;
-    };
-    let mut added = Vec::new();
-    let mut changed = Vec::new();
-    for (name, value) in &after {
-        match before.iter().find(|(n, _)| n == name) {
-            None => added.push(name.clone()),
-            Some((_, was)) if was.semantic_eq(value) != Some(true) => changed.push(name.clone()),
-            Some(_) => {}
-        }
-    }
-    let dropped: Vec<String> = before
-        .iter()
-        .filter(|(name, _)| !after.iter().any(|(n, _)| n == name))
-        .map(|(name, _)| name.clone())
-        .collect();
-    let (was, now) = (required(old), required(new));
-    let requires: Vec<String> = now.difference(&was).cloned().collect();
-    let releases: Vec<String> = was.difference(&now).cloned().collect();
-    let mut parts = Vec::new();
-    for (verb, names) in [
-        ("adds the member", &added),
-        ("drops the member", &dropped),
-        ("changes the member", &changed),
-        ("now requires", &requires),
-        ("no longer requires", &releases),
-    ] {
-        if !names.is_empty() {
-            let verb = if names.len() > 1 {
-                verb.replace("the member", "the members")
-            } else {
-                verb.to_owned()
-            };
-            parts.push(format!("{verb} {}", listed(names)));
+    schema_differences(&format!("The operation's {side}"), old, new)
+}
+
+fn only_optional_additions(old: JsonRef<'_>, new: JsonRef<'_>) -> bool {
+    let (Some(before), Some(after)) = (old.get("properties"), new.get("properties")) else { return false; };
+    let closed = |s: JsonRef<'_>| s.get("additionalProperties").and_then(|v| v.as_bool()) == Some(false);
+    closed(old) && closed(new)
+        && before.members().zip(after.members()).is_some_and(|(b,a)| b.len() < a.len() && b.into_iter().all(|m| {
+            m.name.as_str().and_then(|n| after.get(n)).is_some_and(|v| m.value.to_owned().semantic_eq(&v.to_owned()) == Some(true))
+        }))
+        && old.members().zip(new.members()).is_some_and(|(b,a)| b.len() == a.len() && b.into_iter().all(|m| {
+            m.name.as_str().is_some_and(|n| n == "properties" ||
+                new.get(n).is_some_and(|v| m.value.to_owned().semantic_eq(&v.to_owned()) == Some(true)))
+        }))
+}
+
+/// Report JSON Pointers relative to the two schemas. Keep the changed required
+/// names beside their keyword. The stack visits only corresponding objects.
+fn schema_differences(subject: &str, old: JsonRef<'_>, new: JsonRef<'_>) -> String {
+    let mut work = vec![(String::new(), Some(old), Some(new))];
+    let mut changes = Vec::new();
+    while let Some((path, old, new)) = work.pop() {
+        match (old, new) {
+            (Some(a), Some(b)) if a.text() == b.text() => {}
+            (Some(a), Some(b)) if a.kind() == JsonKind::Object && b.kind() == JsonKind::Object => {
+                let keys: BTreeSet<_> = [a,b].into_iter().flat_map(|v| v.members().into_iter().flatten())
+                    .filter_map(|m| m.name.as_str()).collect();
+                for key in keys.into_iter().rev() {
+                    let token = key.replace('~', "~0").replace('/', "~1");
+                    work.push((format!("{path}/{token}"), a.get(key), b.get(key)));
+                }
+            }
+            (a, b) if path.ends_with("/required") && a.into_iter().chain(b).all(|v| v.kind() == JsonKind::Array) => {
+                let names = |v: Option<JsonRef<'_>>| v.and_then(|r| r.elements()).into_iter().flatten().filter_map(|n| n.as_str().map(str::to_owned)).collect::<BTreeSet<_>>();
+                let (was, now) = (names(a), names(b));
+                for (verb, names) in [("requires",now.difference(&was).cloned().collect::<Vec<_>>()), ("releases",was.difference(&now).cloned().collect())] {
+                    if !names.is_empty() {changes.push(format!("{verb} {} at {}", listed(&names), crate::stop::quoted(&path))); }
+                }
+            }
+            (Some(a), Some(b)) if a.to_owned().semantic_eq(&b.to_owned()) == Some(true) => {}
+            (a,b) => {
+                let verb = if a.is_none() {"adds"} else if b.is_none() {"removes"} else {"changes"};
+                changes.push(format!("{verb} {}", if path.is_empty() { "the root schema".into() } else { crate::stop::quoted(&path) }));
+            }
         }
     }
-    if parts.is_empty() {
-        return unnamed;
-    }
-    format!("The operation's {side} {}.", parts.join(", "))
+    if changes.is_empty() { return format!("{subject} differs from the existing schema."); }
+    format!("{subject} {}.", changes.join(", "))
 }
 
 /// The `$ref` a schema holds, as written.

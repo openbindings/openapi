@@ -1292,6 +1292,7 @@ async fn a_changed_schema_is_reported_once_at_its_entry_and_a_new_operation_need
     let sku = entry(&result, "Sku");
     assert_eq!(sku["status"], "stale");
     assert_eq!(sku["change"], "dangerous");
+    assert!(sku["message"].as_str().unwrap().contains("/properties/name/enum"));
     assert_eq!(
         sku["proposal"]["schema"]["properties"]["name"]["enum"],
         json!(["Standard_LRS", "Premium_LRS", "Standard_ZRS"])
@@ -1699,7 +1700,7 @@ async fn authored_maps_are_judged_around_what_pull_cannot_carry() {
     );
     assert_eq!(
         upload["message"],
-        format!("The operation's input changes the member \"title\". {unsent} {lossy}")
+        format!("The operation's input adds \"/properties/title/maxLength\". {unsent} {lossy}")
     );
     assert!(pulled.complete());
 }
@@ -2069,5 +2070,22 @@ async fn referenced_form_schemas_and_members_serialize_like_inline_declarations(
                 ).as_str()));
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn requiring_or_removing_a_nested_named_schema_member_is_breaking() {
+    let mut api = parse(STORAGE);
+    api["components"]["schemas"]["Sku"]["properties"]["lot"] = json!({"type":"object","properties":{"n":{"type":"integer"}}});
+    let document = adopted(KIND_31, &api.to_string()).await;
+    for (next, keyword) in [
+        (json!({"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}), "required"),
+        (json!({"type":"object","properties":{}}), "properties/n")
+    ] {
+        api["components"]["schemas"]["Sku"]["properties"]["lot"] = next;
+        let (result, _) = report(described(&document, &api)).await;
+        let row = entry(&result, "Sku");
+        assert_eq!(row["change"], "breaking", "{row}");
+        assert!(row["message"].as_str().unwrap().contains(&format!("/properties/lot/{keyword}")), "{row}");
     }
 }

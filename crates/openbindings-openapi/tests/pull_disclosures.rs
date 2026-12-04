@@ -742,7 +742,7 @@ async fn a_stale_binding_says_what_changed() {
     assert_eq!(entry["status"], "stale", "{report}");
     assert_eq!(
         entry["message"],
-        r#"The binding's data drops the member map slot "query page". The operation's input drops the member "page", now requires "q"."#
+        r#"The binding's data drops the member map slot "query page". The operation's input removes "/properties/page", requires "q" at "/required"."#
     );
 }
 
