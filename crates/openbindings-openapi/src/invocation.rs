@@ -106,8 +106,8 @@ pub trait Transport {
     /// Receive the diagnostics of the final response when the invocation completes with
     /// [`CODE_STATUS`](crate::CODE_STATUS), or with [`CODE_RESPONSE`](crate::CODE_RESPONSE)
     /// after a final response (OA31-134): its origin, status, `Retry-After` value and
-    /// content. It is called once, just before the invocation ends with that code, and in
-    /// no other ending. What the host does with them is its own; they enter no value and no
+    /// content. It is also called for a complete redirect response at the redirect limit.
+    /// It is called once, just before the invocation ends. What the host does with them is its own; they enter no value and no
     /// outcome. The default ignores them. A host that wants them, to log why a call
     /// failed for example, implements this and binds a transport per call with
     /// [`OpenApi::share`](crate::OpenApi::share) to tell concurrent calls apart.
@@ -376,7 +376,7 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         InvocationError::execution_failed()
                     }));
                 }
-                match redirect::step(&sent, &outcome, &mut this.left_origin) {
+                let redirect_reason = match redirect::step(&sent, &outcome, &mut this.left_origin) {
                     Ok(next) => {
                         // Cancellation is checked between hops, before the transport is
                         // entered again.
@@ -387,11 +387,18 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         this.send(next);
                         continue;
                     }
-                    Err(redirect::End::Final) => {}
+                    Err(redirect::End::Final) => None,
+                    Err(redirect::End::CredentialOrigin(origin)) => Some(format!("a redirect to {origin} would carry the query credential")),
+                    Err(redirect::End::Limit(maximum)) => {
+                        if let Some(diagnostics) = response::ResponseDiagnostics::of(&sent, &outcome, this.head) {
+                            this.provider.transport.diagnose(&diagnostics.with_reason(Some(format!("more than {maximum} redirects"))));
+                        }
+                        break Poll::Ready(Err(InvocationError::execution_failed()));
+                    }
                     Err(redirect::End::Failed) => {
                         break Poll::Ready(Err(InvocationError::execution_failed()));
                     }
-                }
+                };
                 let concluded =
                     response::complete(&outcome).and_then(|status| this.conclude(&outcome, status));
                 match concluded {
@@ -409,7 +416,7 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         {
                             this.provider
                                 .transport
-                                .diagnose(&diagnostics.with_reason(this.reason.take()));
+                                .diagnose(&diagnostics.with_reason(redirect_reason.or(this.reason.take())));
                         }
                         break Poll::Ready(Err(e));
                     }

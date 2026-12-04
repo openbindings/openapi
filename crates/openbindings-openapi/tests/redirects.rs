@@ -171,6 +171,7 @@ impl Reply {
 /// reached the HTTP callback after the client's admission.
 #[derive(Default)]
 struct Log {
+    reasons: RefCell<Vec<String>>,
     executed: RefCell<Vec<Hop>>,
     dispatched: RefCell<Vec<Hop>>,
 }
@@ -209,6 +210,19 @@ fn host(log: &Rc<Log>, replies: Vec<Reply>) -> Host {
                 .await
         })
     })
+}
+
+struct Observed(Host, Rc<Log>);
+impl openbindings_openapi::Transport for Observed {
+    type Execution<'a> = Pin<Box<dyn Future<Output = Outcome>>>;
+    fn execute(&self, request: PreparedRequest, cancellation: Cancellation) -> Self::Execution<'_> {
+        self.0(request, cancellation)
+    }
+    fn diagnose(&self, diagnostics: &openbindings_openapi::ResponseDiagnostics<'_>) {
+        if let Some(reason) = diagnostics.reason() {
+            self.1.reasons.borrow_mut().push(reason.to_owned());
+        }
+    }
 }
 
 /// Invoke one binding with one input value and return its output text, if any.
@@ -261,7 +275,7 @@ async fn run_with(
     let log = Rc::new(Log::default());
     let provider = OpenApi::new(options)
         .unwrap()
-        .with_transport(host(&log, replies));
+        .with_transport(Observed(host(&log, replies), log.clone()));
     let control = CancellationToken::new();
     let result = call(&provider, source, path, method, input, context, &control).await;
     (result, log)
@@ -408,6 +422,7 @@ async fn twenty_redirects_are_followed_and_a_twenty_first_fails() {
         assert_eq!(log.dispatched().len(), 21);
         let (result, log) = run(&src, "/items", "get", "{}", None, chain(21)).await;
         failed(result);
+        assert_eq!(log.reasons.borrow().as_slice(), ["more than 20 redirects"]);
         assert_eq!(
             log.executed(),
             21,
@@ -641,6 +656,7 @@ async fn a_redirect_that_would_carry_a_query_credential_after_leaving_its_origin
         ] {
             let (result, log) = run(&src, "/query", "get", "{}", Some(&context), replies).await;
             unmapped(result);
+            if dispatched == 1 { assert_eq!(log.reasons.borrow().as_slice(), ["a redirect to https://other.example.test would carry the query credential"]); }
             assert_eq!(log.executed(), dispatched, "{version}");
             assert_eq!(log.dispatched().len(), dispatched, "{version}");
         }
