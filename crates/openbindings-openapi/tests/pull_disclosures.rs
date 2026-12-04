@@ -799,3 +799,12 @@ async fn array_cookies_are_excluded_or_disclosed_on_pull() {
     let loss = &added(&report,"get_optional")["lossy"][0];
     assert_eq!(loss["details"],json!({"rule":"OA31-072","in":"cookie","name":"ids"}));
 }
+
+#[tokio::test]
+async fn a_request_media_note_names_the_implicit_choice_and_the_other_media() {
+    let doc = description("3.1.2",json!({"/choice":{"post":{"requestBody":{"content":{"text/csv":{},"application/json":{}}},"responses":empty()}}}),json!({}));
+    let row = added(&report(KIND_31,&doc).await,"post_choice");
+    let note = &row["lossy"][0];
+    assert_eq!(note["reasonCode"],"openbindings.openapi.request-media-chosen");
+    assert_eq!(note["message"], r#"Pull chose "application/json" for the request body. The other declared media are "text/csv"."#);
+}

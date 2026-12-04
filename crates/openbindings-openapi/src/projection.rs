@@ -294,6 +294,7 @@ pub(crate) struct Projection {
     pub urlencoded: bool,
     pub legacy_binary: Vec<String>,
     pub body_reason: Option<String>,
+    pub notes: Vec<(&'static str, String)>,
     /// Whether every documented success response the output is read from declares content,
     /// so that an output member map's body member is always present.
     pub content: bool,
@@ -1305,6 +1306,7 @@ impl<'a> Projector<'a> {
         let mut body = None;
         let mut media = None;
         let mut body_reason = None;
+        let mut notes = Vec::new();
         let mut body_octets = Vec::new();
         let mut urlencoded = false;
         let mut legacy_binary = Vec::new();
@@ -1359,6 +1361,10 @@ impl<'a> Projector<'a> {
                 }));
             }
             let (written, index, row) = chosen.unwrap_or((None, usize::MAX, Row::Other));
+            if projected.is_some() && let Some(note) = requested.election_note(written.as_deref(), index) {
+                self.charge(note.len())?;
+                notes.push(("request-media-chosen", note));
+            }
             urlencoded = row == Row::Form;
             body_octets = projected
                 .iter()
@@ -1546,6 +1552,7 @@ impl<'a> Projector<'a> {
             urlencoded,
             legacy_binary,
             body_reason,
+            notes,
             needs,
             content,
             headers,

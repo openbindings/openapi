@@ -1590,6 +1590,7 @@ impl<'a> Pull<'a> {
         let legacy_binary = projection.legacy_binary.clone();
         let schema_needs = projection.needs.clone();
         let body_reason = projection.body_reason.clone();
+        let notes = projection.notes.clone();
         let reached = self.reach(index, true, true);
         let (realized, reused) = match self.interface.resolve_operation(key) {
             None => {
@@ -1654,7 +1655,7 @@ impl<'a> Pull<'a> {
         if reused {
             entry.insert("reused", Json::boolean(true));
         }
-        if !losses.is_empty() || !legacy_binary.is_empty() || unit.key_note.is_some() {
+        if !notes.is_empty() || !losses.is_empty() || !legacy_binary.is_empty() || unit.key_note.is_some() {
             let mut entries = Vec::new();
             // An `operationId` the key is not, and why.
             if let Some(note) = &unit.key_note {
@@ -1672,6 +1673,12 @@ impl<'a> Pull<'a> {
                         text(&crate::qualified("operation-id-not-used"))?,
                     ),
                     ("message", text(&note)?),
+                ]))?);
+            }
+            for (code, message) in &notes {
+                entries.push(object(BTreeMap::from([
+                    ("reasonCode", text(&crate::qualified(code))?),
+                    ("message", text(message)?),
                 ]))?);
             }
             for name in &legacy_binary {

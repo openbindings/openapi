@@ -574,6 +574,17 @@ impl RequestMedia {
             .peekable();
         carriers.peek().is_some() && carriers.all(|key| key.media.charset_unsendable())
     }
+    /// The concrete media a pull elected and the other declarations in document order.
+    pub fn election_note(&self, media: Option<&str>, index: usize) -> Option<String> {
+        if self.keys.len() < 2 { return None; }
+        let (sent, _) = self.elect_key(media)?;
+        let others = self.keys.iter().enumerate().filter(|(i,_)| *i != index)
+            .map(|(_,k)| crate::stop::quoted(&k.written)).collect::<Vec<_>>().join(", ");
+        let key = self.keys.get(index)?.written.trim();
+        let via = if key == sent { String::new() } else { format!(" under the declared key {}", crate::stop::quoted(key)) };
+        Some(format!("Pull chose {}{via} for the request body. The other declared media are {others}.", crate::stop::quoted(sent)))
+    }
+
     /// The declared keys as written, each quoted, joined by `, `, as a refusal lists them.
     pub fn keys(&self) -> String {
         self.keys
