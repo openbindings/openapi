@@ -287,7 +287,7 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus runs beside
 it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 451 vectors give 381 passes and 69 refusals, with 1 known difference,
+the 3.1 corpus's 451 vectors give 383 passes and 67 refusals, with 1 known difference,
 and the 3.0 delta corpus's 60 vectors give 57 passes and 3 refusals. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` or `tests/fixtures/conformance-30/COVERAGE.txt`.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
@@ -719,9 +719,9 @@ the UTF-8 label some text types take (below). A key
 matches when its type and subtype equal `media`'s or are wildcards, and `media` carries
 each of the key's parameters with an equal value. Under 3.1, `type/*+suffix` also matches
 a subtype ending in that suffix including the plus sign, within the same top-level type.
-The pinned client rechecks the keys when it prepares the request. A selection that relies
-on a suffix key can still fail there (Q340 and Q341). An exact subtype ranks before a suffix match, which ranks before `type/*`,
-which ranks before `*/*`; within a rank, a key with more parameters is more specific, and
+The client uses the same ranking during request preparation (Q340 and Q341).
+An exact subtype ranks before a suffix match, then `type/*`, then `*/*`.
+Within a rank, a key with more parameters is more specific, and
 two equally specific keys tie, so no body is sent. Types, subtypes, parameter names and a
 `charset` value compare ignoring ASCII case, other values exactly, and a quoted value
 equals the same unquoted one. So `"media": "application/ld+json; profile=\"p\""` applies

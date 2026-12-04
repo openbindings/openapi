@@ -6,8 +6,11 @@
   authentication over HTTP wherever they guarantee a direct loopback route on every hop.
   Use `DirectLoopback::Origins` for the per-origin guarantee formerly set through
   `Options.direct_loopback_origins`. The default requires HTTPS for bearer authentication.
-- Pin openapi-client to `325f055`, which resolves `localhost` only to loopback addresses
-  for direct connections in the native reqwest client.
+- Pin openapi-client to `dd015b5` for structured-suffix request media keys
+  (openapi-client#104) and `Content-Length: 0` on empty native request bodies
+  (openapi-client#103).
+- The native reqwest client resolves `localhost` only to loopback addresses
+  for direct connections (openapi-client#102).
 
 ### Changed
 

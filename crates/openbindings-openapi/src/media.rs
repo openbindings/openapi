@@ -134,7 +134,7 @@ impl Media {
     pub fn concrete(&self) -> bool {
         !self.kind.contains('*') && !self.subtype.contains('*')
     }
-    /// Whether the client's media parser reads this media type or range too. RFC 9110 admits
+    /// Whether the client reads this media type or ordinary wildcard range. RFC 9110 admits
     /// a parameter named twice, and a `*` inside a type or subtype token other than a range's
     /// own `*`, as in `application/x*y`, both of which the client refuses. Such a media type
     /// is one the kinds send, so a part, a binding `media` or a declared key holding one is
@@ -142,6 +142,11 @@ impl Media {
     pub fn client_reads(&self) -> bool {
         let inside = |token: &str| token != "*" && token.contains('*');
         !self.repeated && !inside(&self.kind) && !inside(&self.subtype)
+    }
+    /// The pinned client also reads structured-suffix keys in a declaration. Only
+    /// the 3.1 kind currently uses them for media selection.
+    fn readable_key(&self, openapi31: bool) -> bool {
+        self.client_reads() || openapi31 && self.suffix_key() && !self.repeated
     }
     fn suffix_key(&self) -> bool {
         self.kind != "*"
@@ -337,9 +342,7 @@ impl ResponseMedia {
     }
     pub fn key(key: &str, openapi31: bool) -> Option<String> {
         let media = Media::parse(key)?;
-        if media.parameter("q").is_some()
-            || !(media.client_reads() || openapi31 && media.suffix_key() && !media.repeated)
-        {
+        if media.parameter("q").is_some() || !media.readable_key(openapi31) {
             return None;
         }
         let canonical = media.canonical();
@@ -481,7 +484,7 @@ impl RequestMedia {
             {
                 key.described = Some(next);
                 next += 1;
-            } else if key.media.client_reads() {
+            } else if key.media.readable_key(!openapi30) {
                 media.unusable = true;
             }
         }
@@ -570,7 +573,9 @@ impl RequestMedia {
     /// Whether a declared key is a media type the client cannot read, such as
     /// `application/x*y`: a call that chooses it refuses, and a pull never writes it.
     pub fn unreadable(&self) -> bool {
-        self.keys.iter().any(|key| !key.media.client_reads())
+        self.keys
+            .iter()
+            .any(|key| !key.media.readable_key(!self.openapi30))
     }
     /// Whether a form body under the key at `index` is unusable because a member's property
     /// schema is of another dialect than OAS's own or JSON Schema 2020-12 (OA31-079).
@@ -612,7 +617,7 @@ impl RequestMedia {
             .keys
             .iter()
             .filter(|key| {
-                key.media.client_reads()
+                key.media.readable_key(!self.openapi30)
                     && !(key.media.concrete()
                         && key.media.kind == "multipart"
                         && key.media.subtype != "form-data")
@@ -671,7 +676,7 @@ impl RequestMedia {
             .keys
             .iter()
             .filter(|key| {
-                key.media.client_reads()
+                key.media.readable_key(!self.openapi30)
                     && !(key.media.kind == "multipart" && key.media.subtype != "form-data")
             })
             .peekable();
@@ -1100,11 +1105,13 @@ mod tests {
         .unwrap();
         let selected =
             |body: &RequestMedia, sent: &str| body.elect_key(Some(sent)).map(|(_, index)| index);
+        assert!(!body.unreadable());
         assert_eq!(selected(&body, "application/vnd.lot+json; v=1"), Some(3));
         assert_eq!(selected(&body, "application/other+json; v=1"), Some(2));
         assert_eq!(selected(&body, "application/json; v=1"), Some(1));
         assert_eq!(selected(&body, "text/other+json"), Some(0));
         body.openapi30 = true;
+        assert!(body.unreadable());
         assert_eq!(selected(&body, "application/other+json; v=1"), Some(1));
     }
 
