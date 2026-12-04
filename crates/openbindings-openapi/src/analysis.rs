@@ -513,8 +513,7 @@ pub(crate) struct Profile {
     /// canonical spelling, in ascending order, joined by `, `; `None` when none are declared.
     pub accept: Option<String>,
     pub security: Vec<crate::security::Alternative>,
-    /// Each distinct scheme set's first alternative in `security`, ordered by the set's
-    /// scheme names, found once here so that a call reads each alternative once.
+    /// Each distinct scheme set's first alternative in `security`, in document order, found once here so that a call reads each alternative once.
     pub distinct: Vec<usize>,
 }
 impl Profile {
