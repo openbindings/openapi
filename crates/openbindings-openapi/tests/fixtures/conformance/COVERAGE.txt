@@ -26,8 +26,6 @@ Q235 profile document-retrieval-unimplemented
 Q248 profile literal-unicode-path-unimplemented
 Q254 profile document-retrieval-unimplemented
 Q275 profile adaptation-unimplemented
-Q308 known request 1: content "grant_type=%A5%AB%2C%C2%8A%DD&password=secret&username=johndoe" where "grant_type=password&password=secret&username=johndoe" is expected -- Round 1 item 2 parts (1) and (2) revise form member type selection through a composed schema.
-Q309 profile call -- Multipart type selection through composed schemas is still pending under round 1 item 2.
 Q316 profile needs client change: schema-only base -- An anonymous entry has no base to index a relative $id; a retrieval base also affects ordinary OpenAPI references and servers.
 Q327 profile adaptation-unimplemented
 Q328 profile adaptation-unimplemented

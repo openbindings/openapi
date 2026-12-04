@@ -1129,6 +1129,9 @@ fn content<'p>(
                         }
                     }
                     crate::form::FieldContent::Styled(value) => totals.value(value),
+                    crate::form::FieldContent::FramedStyle(_) => {
+                        unreachable!("composed bodies are already framed")
+                    }
                 }
             }
             Sent::Multipart(fields)

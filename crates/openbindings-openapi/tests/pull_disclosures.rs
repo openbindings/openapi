@@ -599,10 +599,7 @@ async fn the_kind_descriptor_labels_what_this_implementation_refuses() {
 }
 
 #[tokio::test]
-async fn a_form_member_the_client_refuses_and_an_untyped_member_are_named() {
-    // FastAPI's generated forms: a multipart body whose optional member is `anyOf [string,
-    // null]`, which the pinned client does not compose for a part's media type, and a login
-    // form whose `grant_type` has no `type`, which OAS's default sends as octets (OA31-078).
+async fn fastapi_form_members_keep_their_declared_constraints() {
     let nullable = json!({"anyOf": [{"type": "string"}, {"type": "null"}]});
     let document = description(
         "3.1.2",
@@ -629,51 +626,18 @@ async fn a_form_member_the_client_refuses_and_an_untyped_member_are_named() {
         }),
         json!({}),
     );
-    let report = report(KIND_31, &document).await;
-    let upload = omitted(&report, "/paths/~1upload/post");
-    assert_eq!(upload["status"], "implementation-unsupported");
-    assert!(
-        upload["message"].as_str().unwrap().contains(
-            r#"The multipart member "alt_text" cannot be sent here: its property schema holds allOf, anyOf, oneOf, not, if, then or else, whose facts the client does not compose for a part's media type."#
-        ),
-        "{upload}"
-    );
-    let token = added(&report, "post_token");
-    let loss = &token["lossy"][0];
-    assert_eq!(
-        loss["reasonCode"],
-        "openbindings.openapi.form-member-octets"
-    );
-    assert_eq!(loss["details"]["name"], "grant_type");
-    assert!(
-        loss["message"]
-            .as_str()
-            .unwrap()
-            .contains("its value is a Base64 string whose decoded octets are sent"),
-        "{loss}"
-    );
-    // A call through a hand-written binding names the same member and cause.
     let data = sdk::source_data(&document, None);
-    let request = sdk::request(
-        KIND_31,
-        &data,
-        &json!({"path": "/upload", "method": "post"}),
-        None,
+    let result = sdk::result_json(&sdk::pulled(&OpenApi::default(), KIND_31, &data).await);
+    let report = &result["report"];
+    added(report, "post_upload");
+    let token = added(report, "post_token");
+    assert!(token.get("lossy").is_none(), "{token}");
+    let input = &result["additions"]["operations"]["post_token"]["input"];
+    assert_eq!(
+        input["properties"]["body"]["properties"]["grant_type"],
+        json!({"anyOf":[{"type":"string","pattern":"^password$"},{"type":"null"}]}),
+        "{result}"
     );
-    let value =
-        openbindings::JsonValue::parse(r#"{"body":{"file":"QUJD","alt_text":"QUJD"}}"#).unwrap();
-    match OpenApi::default().pre_request(&request, Some(&value)) {
-        Ok(openbindings_openapi::PreRequest::Refused(refusal)) => {
-            assert_eq!(refusal.code(), "body-unsendable");
-            assert_eq!(
-                refusal.message(),
-                Some(
-                    "The body member at /body/alt_text cannot be sent as multipart/form-data: its property schema holds allOf, anyOf, oneOf, not, if, then or else, whose facts the client does not compose for a part's media type."
-                )
-            );
-        }
-        other => panic!("{other:?}"),
-    }
 }
 
 #[tokio::test]
@@ -779,5 +743,23 @@ async fn a_stale_binding_says_what_changed() {
     assert_eq!(
         entry["message"],
         r#"The binding's data drops the member map slot "query page". The operation's input drops the member "page", now requires "q"."#
+    );
+}
+
+#[tokio::test]
+async fn nullable_binary_multipart_members_keep_null_in_openapi_30() {
+    let doc = description(
+        "3.0.4",
+        json!({"/upload":{"post":{"operationId":"upload","requestBody":{"content":{
+        "multipart/form-data":{"schema":{"type":"object","properties":{"file":{"type":"string","format":"binary","nullable":true}}}}
+    }},"responses":empty()}}}),
+        json!({}),
+    );
+    let result = sdk::result_json(
+        &sdk::pulled(&OpenApi::default(), KIND_30, &sdk::source_data(&doc, None)).await,
+    );
+    assert_eq!(
+        result["additions"]["operations"]["upload"]["input"]["properties"]["body"]["properties"]["file"],
+        json!({"type":["string","null"],"contentEncoding":"base64"})
     );
 }

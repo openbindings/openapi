@@ -545,10 +545,14 @@ impl<'a> Projector<'a> {
             #[cfg(test)]
             BASE64_EXAMINED.with(|e| e.set(e.get() + 1));
             let schema = match rewritten.get(name.as_str()) {
-                Some(Projected::Base64) => J::string(true),
-                Some(Projected::Base64Items) => {
-                    J::obj(vec![("type", J::str("array")), ("items", J::string(true))])
-                }
+                Some(Projected::Base64 { nullable }) => binary_schema(*nullable),
+                Some(Projected::Base64Items {
+                    nullable,
+                    nullable_items,
+                }) => J::obj(vec![
+                    ("type", type_name("array", *nullable)),
+                    ("items", binary_schema(*nullable_items)),
+                ]),
                 Some(Projected::AsDeclared) | None => continue,
             };
             self.charge(schema.text().len())?;
@@ -1334,9 +1338,12 @@ impl<'a> Projector<'a> {
             }
             let (written, index, row) = chosen.unwrap_or((None, usize::MAX, Row::Other));
             urlencoded = row == Row::Form;
-            body_octets = projected.iter().flatten()
+            body_octets = projected
+                .iter()
+                .flatten()
                 .filter(|(_, kind)| *kind != crate::form::Projected::AsDeclared)
-                .map(|(name, _)| name.clone()).collect();
+                .map(|(name, _)| name.clone())
+                .collect();
             if !body_octets.is_empty() {
                 losses.insert(OCTETS_LOSS);
             }
@@ -1988,6 +1995,20 @@ pub(crate) fn closure(
     reached
 }
 
+fn type_name(name: &str, nullable: bool) -> J {
+    if nullable {
+        J::Arr(vec![J::str(name), J::str("null")])
+    } else {
+        J::str(name)
+    }
+}
+fn binary_schema(nullable: bool) -> J {
+    J::obj(vec![
+        ("type", type_name("string", nullable)),
+        ("contentEncoding", J::str("base64")),
+    ])
+}
+
 /// A parameter's description and deprecation, as annotations on its member's schema.
 fn annotate(schema: &mut J, parameter: &Value) {
     let description = parameter
@@ -2348,7 +2369,10 @@ mod tests {
         static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let cancellation = Cancellation::default();
         let limits = dynamic_openapi_client::Limits::default();
-        let members = [("m".to_owned(), crate::form::Projected::Base64)];
+        let members = [(
+            "m".to_owned(),
+            crate::form::Projected::Base64 { nullable: false },
+        )];
         let object = || J::obj(vec![("properties", J::obj(vec![("m", J::any())]))]);
         let mut root = object();
         let mut cancelled =

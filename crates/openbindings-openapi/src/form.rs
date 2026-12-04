@@ -121,12 +121,16 @@ pub(crate) struct Field {
 pub(crate) enum FieldContent {
     /// A media-branch member's parts in order, each with its media type. `array` when the
     /// member's value is an array whose items are each a part.
-    Parts { parts: Vec<MediaPart>, array: bool },
+    Parts {
+        parts: Vec<MediaPart>,
+        array: bool,
+    },
     /// A style-branch member's exact value, read from compact JSON text, its object members
     /// in order and its numbers canonical. The client serializes it by the member's Encoding
     /// Object, as a query would, into parts that carry no `Content-Type` and no
     /// percent-encoding (OA31-077, OA31-082); the adapter has checked the pairs it emits.
     Styled(Value),
+    FramedStyle(Vec<(String, String)>),
 }
 /// One media-branch part of a `multipart/form-data` member: its media type, what the client
 /// writes as its content, and whether it carries `filename="blob"`.
@@ -457,7 +461,7 @@ pub(crate) fn multipart(
                         .classified(crate::RefusalClass::CannotBeSent),
                     None => failed(&budget, &charges, STYLED),
                 })?;
-                if let Some(value) = styled {
+                if let Some(exact) = styled {
                     // The field and its one plan, which reads the headers once.
                     charges.plan = charges.plan.saturating_add(2).saturating_add(headers);
                     charges.resolutions = charges.resolutions.saturating_add(resolved);
@@ -466,7 +470,14 @@ pub(crate) fn multipart(
                         .ok_or_else(|| failed(&budget, &charges, STYLED))?;
                     fields.push(Field {
                         name: name.to_owned(),
-                        content: FieldContent::Styled(value),
+                        content: if form.composed_parts {
+                            FieldContent::FramedStyle(
+                                framed_style(name, value, &encoding, limits)
+                                    .ok_or_else(|| failed(&budget, &charges, STYLED))?,
+                            )
+                        } else {
+                            FieldContent::Styled(exact)
+                        },
                     });
                 }
                 continue;
@@ -541,7 +552,7 @@ pub(crate) fn multipart(
                     ),
                 )
             };
-            let payload = match (form.composed_30 || declared.is_some(), piece.kind) {
+            let payload = match (form.composed_parts || declared.is_some(), piece.kind) {
                 (true, _) | (false, Kind::Octets) => Payload::Octets(piece.octets),
                 (false, Kind::Json) => Payload::Value(
                     Value::parse(&piece.octets, limits.clone()).map_err(|_| taken())?,
@@ -558,7 +569,7 @@ pub(crate) fn multipart(
             };
             // Under OAS's default, the client chooses the part's media type itself; where
             // its choice is not the one the kinds make, the part cannot be sent here.
-            if declared.is_none() && !form.composed_30 {
+            if declared.is_none() && !form.composed_parts {
                 let given = match &payload {
                     Payload::Octets(_) => None,
                     Payload::Value(value) => Some(value.kind()),
@@ -636,14 +647,21 @@ pub(crate) fn multipart(
     Ok((fields, boundary))
 }
 
-/// Frame the already checked OA30-017 parts. The client cannot carry these
+/// Frame the already checked OA30-017 or OA31-079 parts. The client cannot carry these
 /// through its own form writer because it refuses to read composition.
-pub(crate) fn frame_composed_30(fields: Vec<Field>, attempt: usize) -> (Vec<u8>, String) {
+pub(crate) fn frame_composed_parts(fields: Vec<Field>, attempt: usize) -> (Vec<u8>, String) {
     let boundary = format!("openapi-boundary-{attempt:016x}");
     let mut bytes = Vec::new();
     for field in fields {
-        let FieldContent::Parts { parts, .. } = field.content else {
-            unreachable!("OA30-015 has no multipart style branch")
+        let parts = match field.content {
+            FieldContent::Parts { parts, .. } => parts,
+            FieldContent::FramedStyle(pairs) => {
+                for (name, text) in pairs {
+                    bytes.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{text}\r\n").as_bytes());
+                }
+                continue;
+            }
+            FieldContent::Styled(_) => unreachable!("composed bodies have preframed style parts"),
         };
         for part in parts {
             let Payload::Octets(octets) = part.payload else {
@@ -890,7 +908,7 @@ pub(crate) fn client_parts(fields: &[Field]) -> Vec<Vec<Part<'_>>> {
                     }
                 })
                 .collect(),
-            FieldContent::Styled(_) => Vec::new(),
+            FieldContent::Styled(_) | FieldContent::FramedStyle(_) => Vec::new(),
         })
         .collect()
 }
@@ -907,6 +925,7 @@ pub(crate) fn client_fields<'a>(
         .iter()
         .zip(parts)
         .map(|(field, parts)| match &field.content {
+            FieldContent::FramedStyle(_) => unreachable!("composed bodies are already framed"),
             FieldContent::Styled(value) => FormField::exact(field.name.as_str(), value.clone()),
             FieldContent::Parts { array: false, .. } if parts.len() == 1 => {
                 FormField::part(field.name.as_str(), parts[0].clone())
@@ -1299,7 +1318,7 @@ const CLIENT_DIALECTS: [&str; 4] = [
 /// dialect the client reads ([`CLIENT_DIALECTS`]). The index also resolves a relative `$id`
 /// against the schema's base, which this implementation does not track, so a relative one
 /// with no base is left to the client.
-fn indexed(schema: &Value, openapi30: bool, entry: bool) -> bool {
+pub(crate) fn indexed(schema: &Value, openapi30: bool, entry: bool) -> bool {
     match schema.kind() {
         ValueKind::Object => {}
         ValueKind::Boolean => return !openapi30,
@@ -1628,8 +1647,13 @@ fn client_media(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Projected {
     AsDeclared,
-    Base64,
-    Base64Items,
+    Base64 {
+        nullable: bool,
+    },
+    Base64Items {
+        nullable: bool,
+        nullable_items: bool,
+    },
 }
 
 /// How a pull projects each member a form body's schema declares, by name, or `None` when
@@ -1719,8 +1743,13 @@ fn projection(
                     return Err(fault(PART_CHARSET));
                 }
                 match kind {
-                    Kind::Octets if array => Projected::Base64Items,
-                    Kind::Octets => Projected::Base64,
+                    Kind::Octets if array => Projected::Base64Items {
+                        nullable: rules.nullable(&property),
+                        nullable_items: property.get("items").is_some_and(|i| rules.nullable(&i)),
+                    },
+                    Kind::Octets => Projected::Base64 {
+                        nullable: rules.nullable(&property),
+                    },
                     _ => Projected::AsDeclared,
                 }
             }
@@ -1764,6 +1793,19 @@ struct Rules {
     openapi30: bool,
 }
 impl Rules {
+    fn nullable(self, schema: &Value) -> bool {
+        if self.openapi30 {
+            schema
+                .get("nullable")
+                .is_some_and(|v| v.as_bool() == Some(true))
+        } else {
+            schema.get("type").is_some_and(|t| {
+                t.as_str() == Some("null")
+                    || t.elements()
+                        .is_some_and(|mut names| names.any(|v| v.as_str() == Some("null")))
+            })
+        }
+    }
     /// Whether an Encoding Object puts its member in the style branch: it sets `style`,
     /// `explode` or `allowReserved` (OA31-076, OA30-014), except in a 3.0 multipart body,
     /// where all three are ignored and every member takes the media branch (OA30-015).
@@ -2321,6 +2363,46 @@ enum Emitted<'e> {
     /// The pair ends.
     End,
 }
+/// Collect style pairs after the multipart budget has admitted every piece.
+fn framed_style(
+    name: &str,
+    value: JsonRef<'_>,
+    encoding: &Value,
+    limits: &Limits,
+) -> Option<Vec<(String, String)>> {
+    let mut pairs = Vec::new();
+    let mut join = Delimiter::Comma;
+    let mut first = true;
+    styled_pairs(name, value, encoding, limits, true, |event| {
+        match event {
+            Emitted::Pair {
+                name,
+                key,
+                delimiter,
+                ..
+            } => {
+                pairs.push((
+                    key.map_or_else(|| name.to_owned(), |k| format!("{name}[{k}]")),
+                    String::new(),
+                ));
+                first = true;
+                join = delimiter;
+            }
+            Emitted::Piece(text, _) => {
+                let value = &mut pairs.last_mut()?.1;
+                if !first {
+                    value.push(join.raw());
+                }
+                first = false;
+                value.push_str(text);
+            }
+            Emitted::End => {}
+        }
+        Some(())
+    })?;
+    Some(pairs)
+}
+
 /// The delimiter a non-exploded `form`, `spaceDelimited` or `pipeDelimited` value joins its
 /// pieces with.
 #[derive(Clone, Copy)]
@@ -2712,7 +2794,7 @@ mod tests {
         let copied = 64 * (1024 + "text/plain".len());
         let parts = |fields: Vec<Field>| match &fields[0].content {
             FieldContent::Parts { parts, .. } => parts.len(),
-            FieldContent::Styled(_) => 0,
+            FieldContent::Styled(_) | FieldContent::FramedStyle(_) => 0,
         };
         let schema = Value::parse(
             format!(

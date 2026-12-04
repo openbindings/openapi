@@ -1800,3 +1800,56 @@ async fn empty_request_content_offers_only_a_bodyless_call_when_optional() {
         }
     }
 }
+
+#[tokio::test]
+async fn fastapi_login_and_upload_send_text_parts_and_omit_nulls() {
+    let mut doc = document("3.1.0");
+    for (path, media, properties) in [
+        (
+            "/login",
+            "application/x-www-form-urlencoded",
+            json!({"grant_type": {"anyOf":[{"type":"string","pattern":"^password$"},{"type":"null"}]}}),
+        ),
+        (
+            "/photo",
+            "multipart/form-data",
+            json!({"file":{"type":"string","format":"binary"}, "caption":{"oneOf":[{"allOf":[{"$ref":"#/components/schemas/Text"}]},{"type":"null"}]}}),
+        ),
+    ] {
+        doc["paths"][path] = json!({"post":{"requestBody":{"content":{media:{"schema":{"type":"object","properties":properties}}}},"responses":{"204":{"description":"empty"}}}});
+    }
+    doc["components"]["schemas"]["Text"] = json!({"type":"string"});
+    let src = source(KIND_31, &doc, None);
+    for (input, expected) in [
+        (
+            r#"{"body":{"grant_type":"password"}}"#,
+            "grant_type=password",
+        ),
+        (r#"{"body":{"grant_type":null}}"#, ""),
+    ] {
+        let wire = send(&src, "/login", "post", None, input).await.unwrap();
+        assert_eq!(wire.body.as_deref(), Some(expected));
+    }
+    let wire = send(
+        &src,
+        "/photo",
+        "post",
+        None,
+        r#"{"body":{"file":"CLAY","caption":"clay"}}"#,
+    )
+    .await
+    .unwrap();
+    let boundary = wire
+        .header("content-type")
+        .unwrap()
+        .split_once("boundary=")
+        .unwrap()
+        .1
+        .to_owned();
+    assert_eq!(
+        wire.body.unwrap(),
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\nContent-Type: text/plain\r\n\r\nclay\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"\r\nContent-Type: text/plain\r\n\r\nCLAY\r\n--{boundary}--\r\n"
+        )
+    );
+}
