@@ -2,8 +2,7 @@
 
 `README.md`, `format.json`, `requests.json` and `responses.json` are direct copies
 from `binding-specs/openapi-3.1/conformance/` in the OpenBindings specification repository,
-branch `adopt4/kind-rulings`, commit `2bd90b5a1a0d625fc6e86dd0472c8debda1cb37b` (spec#205 head before merge).
-The pin moves to the squash commit after the merge.
+branch `release/0.2`, commit `256aae851a9a553f65b752ef863844940288740c` (spec#205 squash).
 The corpus is informative. Where it and the defining document differ, the document governs.
 The README links are relative to the corpus folder in the specification repository.
 
