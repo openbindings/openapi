@@ -11,7 +11,7 @@
 
 ### Changed
 
-- Pin the SDK to `d62c846`, which applies the schema-comparison profile's structural
+- Pin the SDK to `287689b`, which applies the schema-comparison profile's structural
   identity rule for guarded reference cycles.
 - Pull reports `only-unjudged-members` when a current binding's whole output names the
   same unresolved external schema as its single `200 application/json` response.
