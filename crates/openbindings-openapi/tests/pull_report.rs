@@ -57,6 +57,188 @@ fn existing(result: &Value) -> Vec<(String, String, Option<String>)> {
         .collect()
 }
 
+const FACETS_REFERENCE: &str = "http://127.0.0.1:19732/schemas/common.json#/$defs/FacetList";
+const FACETS_RELATIVE: &str = "schemas/common.json#/$defs/FacetList";
+const FACETS_LOCATION: &str = "http://127.0.0.1:19732/openapi.json";
+
+/// The r2-own31 getFacets operation, with the held OpenAPI source and bundled schema.
+fn facets() -> Value {
+    json!({
+        "openbindings": "0.2.0",
+        "operations": {
+            "getFacets": {
+                "input": {"type": "object", "properties": {}, "additionalProperties": false},
+                "output": {"$ref": FACETS_REFERENCE}
+            }
+        },
+        "sources": {
+            "catalog": {"kind": KIND_31, "data": {
+                "location": FACETS_LOCATION,
+                "document": {
+                    "openapi": "3.1.0",
+                    "info": {"title": "Catalog", "version": "1"},
+                    "paths": {"/facets": {"get": {
+                        "operationId": "getFacets",
+                        "responses": {"200": {"description": "Facets", "content": {
+                            "application/json": {"schema": {"$ref": FACETS_RELATIVE}}
+                        }}}
+                    }}}
+                }
+            }}
+        },
+        "bindings": {
+            "getFacets.catalog": {
+                "operation": "getFacets", "source": "catalog",
+                "data": {"path": "/facets", "method": "get", "input": {}}
+            }
+        },
+        "schemas": {
+            "common": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$id": "http://127.0.0.1:19732/schemas/common.json",
+                "$defs": {"FacetList": {"type": "array", "items": {"type": "string"}}}
+            }
+        }
+    })
+}
+
+async fn facets_report(obi: Value) -> (Value, sdk::Pulled) {
+    let pulled = sdk::pull_document(
+        &OpenApi::default(),
+        sdk::conformant(&obi.to_string()),
+        "catalog",
+    )
+    .await
+    .ok()
+    .unwrap();
+    let result = sdk::result_json(&pulled.result);
+    let entries = result["report"]["existing"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{result}");
+    assert_eq!(entries[0]["binding"], "getFacets.catalog");
+    (entries[0].clone(), pulled)
+}
+
+#[tokio::test]
+async fn a_whole_external_output_with_the_same_reference_is_unjudged_and_blocks_pruning() {
+    let (entry, pulled) = facets_report(facets()).await;
+    assert_eq!(entry["status"], "unassessed");
+    assert_eq!(
+        entry["reasonCode"],
+        "openbindings.openapi.only-unjudged-members"
+    );
+    assert_eq!(
+        entry["message"],
+        format!(
+            "The whole output refers to \"{FACETS_REFERENCE}\". Pull can see changes to the reference or the response around it. It cannot see changes inside the external file."
+        )
+    );
+    assert!(entry.get("proposal").is_none());
+    assert!(pulled.exhaustive());
+    assert!(!pulled.complete());
+    assert!(sdk::added(&pulled.result).is_empty());
+}
+
+#[tokio::test]
+async fn a_whole_external_output_requires_the_same_absolute_reference() {
+    for (location, reference, agrees) in [
+        (
+            FACETS_LOCATION,
+            "schemas/other.json#/$defs/FacetList",
+            false,
+        ),
+        (FACETS_LOCATION, "schemas/common.json#/$defs/Facet", false),
+        (
+            "http://127.0.0.1:19732/v2/openapi.json",
+            FACETS_RELATIVE,
+            false,
+        ),
+        (
+            "http://127.0.0.1:19732/v2/openapi.json",
+            "../schemas/common.json#/$defs/FacetList",
+            true,
+        ),
+    ] {
+        let mut obi = facets();
+        let data = &mut obi["sources"]["catalog"]["data"];
+        data["location"] = json!(location);
+        data["document"]["paths"]["/facets"]["get"]["responses"]["200"]["content"]["application/json"]
+            ["schema"]["$ref"] = json!(reference);
+        let (entry, _) = facets_report(obi).await;
+        assert_eq!(entry["status"], "unassessed");
+        let reason = if agrees {
+            assert!(
+                entry["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(FACETS_REFERENCE)
+            );
+            "openbindings.openapi.only-unjudged-members"
+        } else {
+            "openbindings.openapi.schema-contract-not-projected"
+        };
+        assert_eq!(
+            entry["reasonCode"], reason,
+            "{location}, {reference}: {entry}"
+        );
+    }
+
+    // A document-local pointer can reach the same schema via its bundled $id.
+    // The operation itself must carry the absolute reference for row 64w.
+    let mut obi = facets();
+    obi["operations"]["getFacets"]["output"] = json!({"$ref": "#/schemas/common/$defs/FacetList"});
+    let (entry, _) = facets_report(obi).await;
+    assert_eq!(entry["status"], "unassessed");
+    assert_eq!(
+        entry["reasonCode"],
+        "openbindings.openapi.schema-contract-not-projected"
+    );
+}
+
+#[tokio::test]
+async fn a_whole_external_output_cannot_hide_response_input_or_binding_changes() {
+    for responses in [
+        json!({"201": {"description": "Facets", "content": {
+            "application/json": {"schema": {"$ref": FACETS_RELATIVE}}
+        }}}),
+        json!({"200": {"description": "Facets", "content": {
+            "application/vnd.catalog+json": {"schema": {"$ref": FACETS_RELATIVE}}
+        }}}),
+    ] {
+        let mut obi = facets();
+        obi["sources"]["catalog"]["data"]["document"]["paths"]["/facets"]["get"]["responses"] =
+            responses;
+        let (entry, _) = facets_report(obi).await;
+        assert_eq!(entry["status"], "unassessed");
+        assert_eq!(
+            entry["reasonCode"],
+            "openbindings.openapi.schema-contract-not-projected"
+        );
+    }
+
+    let mut obi = facets();
+    let current_input = obi["operations"]["getFacets"]["input"].clone();
+    obi["operations"]["getFacets"]["input"]["properties"]["filter"] = json!({"type": "string"});
+    let (entry, _) = facets_report(obi).await;
+    assert_eq!(entry["status"], "stale");
+    assert_eq!(entry["proposal"], json!({"input": current_input}));
+    assert!(
+        entry["message"]
+            .as_str()
+            .unwrap()
+            .contains("does not carry every source constraint")
+    );
+
+    let mut obi = facets();
+    obi["bindings"]["getFacets.catalog"]["data"]["input"]["query"] = json!({"filter": "filter"});
+    let (entry, _) = facets_report(obi).await;
+    assert_eq!(entry["status"], "stale");
+    assert_eq!(
+        entry["proposal"]["data"],
+        json!({"path": "/facets", "method": "get", "input": {}})
+    );
+    assert!(entry.get("reasonCode").is_none());
+}
+
 #[tokio::test]
 async fn a_repeated_pull_finds_its_own_bindings_current_and_adds_nothing() {
     let document = adopted().await;
