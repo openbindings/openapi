@@ -19,8 +19,8 @@ use crate::{
 };
 use openbindings::{ConformantDocument, JsonKind, JsonRef, JsonValue, WorkControl};
 use openbindings_schema_comparison::{
-    ComparisonContext, ComparisonLimits, ReferenceContext, SchemaInput,
-    identical_with_references_and_control,
+    ComparisonContext, ComparisonLimits, Direction, ReferenceContext, SchemaInput,
+    Verdict as Compatibility, compare_with_control, identical_with_references_and_control,
 };
 use openbindings_source_pull::{
     CancellationToken, PullFailure, PullOutcome, PullRequest, PullResult, SourcePuller,
@@ -72,7 +72,7 @@ const MEDIA_EXCLUDED_MESSAGE: &str = "The request body is required and declares 
 /// kind incorporates each rule but OA30-009, its own. A reason several rules decide names
 /// the one that applies to the target ([`analysis::unusable_parameter`]); the rule here is
 /// the first of them. With what the report says.
-const EXCLUSIONS: [(&str, &str, &str); 25] = [
+const EXCLUSIONS: [(&str, &str, &str); 26] = [
     (MEDIA_EXCLUDED, "OA31-073", MEDIA_EXCLUDED_MESSAGE),
     (
         "security-scheme-excluded",
@@ -129,6 +129,11 @@ const EXCLUSIONS: [(&str, &str, &str); 25] = [
         "header-parameter-unusable",
         "OA31-104",
         "A header parameter names a field the kind owns, or a required one names a field a header parameter cannot be sent as, or is not a token, so the target is unusable (OA31-071, OA31-104, OA31-108).",
+    ),
+    (
+        "cookie-array-unusable",
+        "OA31-072",
+        "A required array cookie parameter cannot be sent as a single cookie pair (OA31-072).",
     ),
     (
         "cookie-parameter-unusable",
@@ -188,7 +193,7 @@ const EXCLUSIONS: [(&str, &str, &str); 25] = [
     (
         FORM_PART,
         "OA31-084",
-        "A member the required multipart body requires declares a content coding, so its part, and the body, cannot be sent (OA31-084).",
+        "A required multipart member declares a contentEncoding other than 7bit, 8bit or binary, so its part cannot be sent (OA31-084).",
     ),
 ];
 /// What a report and a refusal say of a target whose every security alternative a kind
@@ -209,7 +214,6 @@ const CONFLICT: &str =
     "The document already identifies an operation by this key, with other schemas.";
 const SCHEMA_CONFLICT: &str =
     "The operation needs a schema the document already holds under this key with another shape.";
-const SCHEMA_STALE: &str = "The source now describes this schema differently.";
 const STALE: &str = "The binding or its operation differs from what the source now describes.";
 /// What a report says of an author's member map naming a slot pull does not project.
 const NOT_ASSESSED: &str = "The binding's member map names a slot this implementation does not project, so it does not judge the operation's input.";
@@ -330,9 +334,8 @@ struct RenamedSide {
     leaves: BTreeSet<String>,
     pairs: BTreeSet<renames::Pair>,
 }
-/// A classification's operation key, new input text and members not compared
-/// ([`Pull::classify`]).
-type Classified = (String, String, Vec<String>);
+/// Operation key, output flag, projected schema and unjudged members.
+type Classified = (String, bool, String, Vec<String>);
 
 /// How an offered schema compares with an existing one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -346,14 +349,12 @@ enum Verdict {
 /// A proposal's effect on a caller of the operation, least severe first.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Change {
-    NonBreaking,
     Dangerous,
     Breaking,
 }
 impl Change {
     fn label(self) -> &'static str {
         match self {
-            Self::NonBreaking => "non-breaking",
             Self::Dangerous => "dangerous",
             Self::Breaking => "breaking",
         }
@@ -441,9 +442,9 @@ enum Around {
     /// The judged parts agree: every difference is in a member left unjudged.
     Agrees(BTreeSet<String>),
     /// The judged parts differ. The side pull would write, keeping the operation's own
-    /// schema at each member left unjudged it declares, as JSON text and value, with the
+    /// schema at each member left unjudged it declares, as JSON text, with the
     /// relocated keys the parts pull writes refer to.
-    Differs(String, JsonValue, BTreeSet<String>),
+    Differs(String, BTreeSet<String>),
     /// Nothing can be judged around them: the schemas are not objects whose members can be
     /// told apart, or the comparison could not finish.
     Unjudged(BTreeSet<String>),
@@ -527,9 +528,7 @@ struct Pull<'a> {
     /// the operation's key, the slot and that schema's text, so bindings sharing all three
     /// are compared once.
     mapped: RefCell<BTreeMap<(String, bool, String), Judged>>,
-    /// The change a new input makes for an existing operation's callers, by the operation's
-    /// key, the new input's text and the members not compared, so bindings sharing all three
-    /// classify it once.
+    /// The directional result for bindings sharing the same old and proposed contract.
     classified: RefCell<BTreeMap<Classified, Change>>,
     /// How each existing `schemas` entry compares with the schema relocated under its key,
     /// with the relocated keys the comparison kept as leaves.
@@ -883,7 +882,7 @@ impl<'a> Pull<'a> {
         let Some((index, _)) = self.prepared.unit(path, method) else {
             return Bound::Absent;
         };
-        match BindingData::read(data.view()) {
+        match BindingData::read(data.view(), self.prepared.kind) {
             Err(Unacted::Invalid(_)) => Bound::Invalid(index),
             Err(Unacted::Expression) => Bound::Adapted(index),
             Ok(_) => Bound::Target(index),
@@ -916,7 +915,7 @@ impl<'a> Pull<'a> {
         let Some(raw) = binding.data() else {
             return invalid();
         };
-        let Ok(data) = BindingData::read(raw.view()) else {
+        let Ok(data) = BindingData::read(raw.view(), self.prepared.kind) else {
             return invalid();
         };
         let operation = binding.operation();
@@ -931,23 +930,29 @@ impl<'a> Pull<'a> {
             (Some(media), Some(body)) => (false, body.matches(media)),
             _ => (false, false),
         };
+        let own_response = data
+            .response_media
+            .as_ref()
+            .is_some_and(|m| profile.responses.supports(m));
+        let projected_response = projection
+            .data
+            .get("responseMedia")
+            .and_then(|v| v.as_str());
         // The input side is pull's when its member map is one pull writes.
         let written = data
             .input
             .filter(|map| generated_map(*map, projection, profile));
         let generated = written.filter(|_| !other_key);
         if let Some(map) = generated {
-            let current = if authored_media {
-                meaningful(raw.view(), true)?
-                    .semantic_eq(&meaningful(projection.data.view(), true)?)
-            } else {
-                meaningful(raw.view(), false)?.semantic_eq(&projection.data)
-            } == Some(true);
+            let current = meaningful(raw.view(), authored_media, own_response)?.semantic_eq(
+                &meaningful(projection.data.view(), authored_media, own_response)?,
+            ) == Some(true);
             if !current {
                 proposal.data = Some(with_authored(
                     raw.view(),
                     projection.data.view(),
                     authored_media,
+                    own_response,
                 )?);
                 // A changed constant changes every request, whatever the input's change.
                 if constants_changed(map, projection.data.get("input")) {
@@ -985,7 +990,7 @@ impl<'a> Pull<'a> {
             // itself: the input it gives the target now is the input pull would write.
             let repaired = match wire(raw.view(), &data, profile, projection).map(|f| f.text()) {
                 // A repair is proposed only when a call would admit the binding it leaves.
-                Some(fixed) if !usable(&fixed, profile) => {
+                Some(fixed) if !usable(&fixed, profile, self.prepared.kind) => {
                     proposal.unassessed(
                         "binding-repair-unavailable",
                         "The binding no longer fits the target, and this implementation has no repair of its authored member map that a call would admit.",
@@ -993,7 +998,7 @@ impl<'a> Pull<'a> {
                     None
                 }
                 Some(fixed) => {
-                    proposal.change(Change::Breaking);
+                    proposal.change(Change::Dangerous);
                     let value = JsonValue::parse(fixed.as_bytes())
                         .map_err(|_| Error::new(ErrorKind::Limit, "result-limit"))?;
                     proposal.data = Some(fixed);
@@ -1049,7 +1054,14 @@ impl<'a> Pull<'a> {
         let failure = raw.get("failure").is_some();
         let offered = projection.output.is_some();
         let existing = operation.output().is_some();
-        if let Some(map) = &data.output {
+        if own_response
+            && data
+                .response_media
+                .as_ref()
+                .is_some_and(|m| projected_response.is_some_and(|choice| choice != m.canonical()))
+        {
+            proposal.unassessed("output-adapted", "The binding selects a responseMedia other than the one pull projects, so pull leaves its output unjudged.");
+        } else if let Some(map) = &data.output {
             let side = through::output(map, projection, &self.offered, index, &self.sides)?;
             match side {
                 Ok(side) if failure => {
@@ -1079,11 +1091,11 @@ impl<'a> Pull<'a> {
                 (false, false) => {}
                 (false, true) => {
                     proposal.output = projection.output.clone();
-                    proposal.change(Change::NonBreaking);
+                    proposal.change(Change::Dangerous);
                 }
                 (true, false) => {
                     proposal.remove_output = true;
-                    proposal.change(Change::Breaking);
+                    proposal.change(Change::Dangerous);
                 }
                 (true, true) => {
                     if proposal.change.is_none()
@@ -1232,12 +1244,12 @@ impl<'a> Pull<'a> {
             Some(self.around(operation, output, side)?)
         };
         let notes = unjudged_notes(&side.unjudged, output);
-        let (text, value, refs) = match around {
+        let (text, refs) = match around {
             None => {
                 let value = renamed_value.unwrap_or_else(|| side.value.clone());
                 let mut refs = through::refs(value.view(), &self.relocated);
                 refs.retain(|key| !renamed_targets.contains(key));
-                (value.text().to_owned(), value, refs)
+                (value.text().to_owned(), refs)
             }
             Some(Around::Agrees(kept)) => {
                 for (_, message) in notes {
@@ -1270,27 +1282,19 @@ impl<'a> Pull<'a> {
             }
             Some(Around::Unjudged(_)) => (
                 side.text.to_string(),
-                side.value.clone(),
                 through::refs(side.value.view(), &self.relocated),
             ),
-            Some(Around::Differs(text, value, refs)) => {
+            Some(Around::Differs(text, refs)) => {
                 for (reason, message) in notes {
                     proposal.unassessed(reason, message);
                 }
-                (text, value, refs)
+                (text, refs)
             }
         };
+        proposal.change(self.classify_slot(operation, output, side)?);
         if output {
-            // An output where the operation declares none adds to what callers receive.
-            proposal.change(if operation.output().is_some() {
-                Change::Dangerous
-            } else {
-                Change::NonBreaking
-            });
             proposal.output = Some(text);
         } else {
-            let skip = side.unjudged.keys().map(String::as_str).collect();
-            proposal.change(self.classify(operation, value.view(), &text, &skip));
             proposal.input = Some(text);
         }
         // A proposed side relies on every schema it reaches.
@@ -1314,11 +1318,7 @@ impl<'a> Pull<'a> {
         };
         let Some(existing) = existing.map(|s| s.json()) else {
             let refs = through::refs(side.value.view(), &self.relocated);
-            return Ok(Around::Differs(
-                side.text.to_string(),
-                side.value.clone(),
-                refs,
-            ));
+            return Ok(Around::Differs(side.text.to_string(), refs));
         };
         let existing = existing.view();
         let members: BTreeSet<&str> = side.unjudged.keys().map(String::as_str).collect();
@@ -1379,164 +1379,81 @@ impl<'a> Pull<'a> {
                         refs.extend(through::refs(kept, &self.relocated));
                     }
                 }
-                let value = parse(&text)?;
-                Ok(Around::Differs(text, value, refs))
+                Ok(Around::Differs(text, refs))
             }
         }
     }
 
-    /// The change a new input schema makes for callers of the old one, as the source-puller
-    /// interface defines `change`: adding optional members only is non-breaking; leaving
-    /// out a member, or requiring a new one at any depth, is breaking, since a caller that
-    /// satisfied the old input may fail; anything else is dangerous. `new` is the input
-    /// pull would write, as JSON text `text`, whose references resolve in the offered
-    /// document; the members in `skip` keep the operation's own schema and are not
-    /// compared. Once per operation and new input.
-    fn classify(
+    /// The old operation is the target contract, the projection its candidate
+    /// realization. The SDK chooses the inclusion direction for the slot.
+    fn schema_change(
+        &self,
+        direction: Direction,
+        held: &SchemaInput,
+        offered: &SchemaInput,
+    ) -> Result<Change, Error> {
+        #[cfg(test)]
+        self.compared.set(self.compared.get() + 1);
+        let mut limits = ComparisonLimits::default();
+        limits.max_work = Some(1_000_000_000);
+        let result = compare_with_control(direction, held, offered, &limits, self.control);
+        check(self.control)?;
+        Ok(
+            if result.is_ok_and(|answer| answer.verdict() == Compatibility::Incompatible) {
+                Change::Breaking
+            } else {
+                Change::Dangerous
+            },
+        )
+    }
+
+    fn classify_slot(
         &self,
         operation: &openbindings::Operation,
-        new: JsonRef<'_>,
-        text: &str,
-        skip: &BTreeSet<&str>,
-    ) -> Change {
-        let pair = (
+        output: bool,
+        side: &through::Side<'_>,
+    ) -> Result<Change, Error> {
+        let key = (
             operation.key().to_owned(),
-            text.to_owned(),
-            skip.iter().map(|m| (*m).to_owned()).collect(),
+            output,
+            side.text.to_string(),
+            side.unjudged.keys().cloned().collect(),
         );
-        if let Some(change) = self.classified.borrow().get(&pair) {
-            return *change;
+        if let Some(change) = self.classified.borrow().get(&key) {
+            return Ok(*change);
         }
-        let change = self.classify_input(operation, new, skip);
-        self.classified.borrow_mut().insert(pair, change);
-        change
-    }
-    fn classify_input(
-        &self,
-        operation: &openbindings::Operation,
-        new: JsonRef<'_>,
-        skip: &BTreeSet<&str>,
-    ) -> Change {
-        let Some(old) = operation.input().map(|s| s.json()) else {
-            return Change::Dangerous;
+        let Some(held) = self.existing_slot(operation, output) else {
+            return Ok(Change::Dangerous);
         };
-        let closed = |schema: JsonRef<'_>| {
-            schema.get("type").and_then(|t| t.as_str()) == Some("object")
-                && schema.get("additionalProperties").and_then(|a| a.as_bool()) == Some(false)
-        };
-        if !closed(old.view()) || !closed(new) {
-            return Change::Dangerous;
-        }
-        let names = |schema: JsonRef<'_>, member: &str| -> BTreeSet<String> {
-            match schema.get(member) {
-                Some(value) if value.kind() == JsonKind::Object => value
-                    .members()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|m| m.name.as_str().map(str::to_owned))
-                    .collect(),
-                Some(value) => value
-                    .elements()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|e| e.as_str().map(str::to_owned))
-                    .collect(),
-                None => BTreeSet::new(),
-            }
-        };
-        let (old_members, new_members) =
-            (names(old.view(), "properties"), names(new, "properties"));
-        let (old_required, new_required) = (names(old.view(), "required"), names(new, "required"));
-        if !old_members.is_subset(&new_members) || !new_required.is_subset(&old_required) {
-            return Change::Breaking;
-        }
-        let compared = || old_members.iter().filter(|m| !skip.contains(m.as_str()));
-        let same = compared().all(|member| {
-            let offered =
-                property(new, member).map(|node| self.offered_context.schema(node.to_owned()));
-            let existing =
-                property(old.view(), member).map(|node| self.original.schema(node.to_owned()));
-            self.compare(offered.as_ref(), existing.as_ref()).0 == Verdict::Same
-        });
-        if same {
-            return Change::NonBreaking;
-        }
-        let deeper = compared().any(|member| {
-            matches!(
-                (property(old.view(), member), property(new, member)),
-                (Some(old), Some(new)) if self.newly_required(old, new)
-            )
-        });
-        if deeper {
-            Change::Breaking
+        let (held, offered) = if side.whole {
+            return Ok(Change::Dangerous);
+        } else if side.unjudged.is_empty() {
+            (held, self.offered_context.schema(side.value.clone()))
         } else {
-            Change::Dangerous
-        }
-    }
-    /// Whether the new schema requires a member the old one did not, somewhere a value
-    /// both describe reaches: in an object schema's `required`, through `properties` and an
-    /// array's `items`. A reference spelled alike on both sides is a leaf, judged at the
-    /// schema's own entry, as the comparison judges it; one spelled differently is followed
-    /// into its side's `schemas`, each pair of spellings once, so a cycle ends. A
-    /// reference's sibling keywords, and every other keyword, prove nothing either way.
-    fn newly_required<'v>(&'v self, old: JsonRef<'v>, new: JsonRef<'v>) -> bool {
-        let original = self.interface.document().value();
-        let names = |schema: JsonRef<'_>| -> BTreeSet<String> {
-            schema
-                .get("required")
-                .and_then(|r| r.elements())
-                .into_iter()
-                .flatten()
-                .filter_map(|e| e.as_str().map(str::to_owned))
-                .collect()
+            // The proposal preserves these members. Compare only the evidence
+            // pull judged, in the two original reference contexts.
+            let skip = side.unjudged.keys().map(String::as_str).collect();
+            let blank = |v: &JsonValue| through::rewrite(v.view(), &skip, |_| Some("{}".into()));
+            let (Some(old), Some(new)) = (blank(held.schema()), blank(&side.value)) else {
+                return Ok(Change::Dangerous);
+            };
+            through::charge(&self.sides, old.len().saturating_add(new.len()))?;
+            let parse = |s: String| {
+                JsonValue::parse(s).map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))
+            };
+            (
+                self.original.schema(parse(old)?),
+                self.offered_context.schema(parse(new)?),
+            )
         };
-        let mut followed = BTreeSet::new();
-        let mut pending = vec![(old, new)];
-        while let Some((old, new)) = pending.pop() {
-            if check(self.control).is_err() {
-                return false;
-            }
-            match (reference(old), reference(new)) {
-                (Some(a), Some(b)) if a == b => {}
-                (None, None) => {
-                    if !names(new).is_subset(&names(old)) {
-                        return true;
-                    }
-                    for member in new
-                        .get("properties")
-                        .and_then(|p| p.members())
-                        .into_iter()
-                        .flatten()
-                    {
-                        if let Some(name) = member.name.as_str()
-                            && let Some(old) = property(old, name)
-                        {
-                            pending.push((old, member.value));
-                        }
-                    }
-                    if let (Some(old), Some(new)) = (old.get("items"), new.get("items")) {
-                        pending.push((old, new));
-                    }
-                }
-                (a, b) => {
-                    if !followed.insert((a.map(str::to_owned), b.map(str::to_owned))) {
-                        continue;
-                    }
-                    let old = match a {
-                        Some(a) => resolved(original, a),
-                        None => Some(old),
-                    };
-                    let new = match b {
-                        Some(b) => resolved(&self.offered, b),
-                        None => Some(new),
-                    };
-                    if let (Some(old), Some(new)) = (old, new) {
-                        pending.push((old, new));
-                    }
-                }
-            }
-        }
-        false
+        let direction = if output {
+            Direction::Output
+        } else {
+            Direction::Input
+        };
+        let change = self.schema_change(direction, &held, &offered)?;
+        self.classified.borrow_mut().insert(key, change);
+        Ok(change)
     }
 
     /// Offer one target no existing binding of the source binds.
@@ -1552,8 +1469,15 @@ impl<'a> Pull<'a> {
         let key = key.as_deref();
         let projection = match (&unit.profile, &self.projections[index]) {
             (Err(reason), _) | (Ok(_), Some(Err(reason))) => {
-                let message = self.explained(unit, reason)?;
-                return self.omit(key, reason, &message, unit);
+                let (message, needs) =
+                    explain_with_resources(self.prepared, unit, reason, self.control)?;
+                return self.omit_with_details(
+                    key,
+                    reason,
+                    &message,
+                    unit,
+                    resource_details(&needs),
+                );
             }
             (Ok(_), Some(Ok(projection))) => projection,
             (Ok(_), None) => {
@@ -1571,12 +1495,12 @@ impl<'a> Pull<'a> {
                 "The document already has binding {binding_key}, bound to source {}, under this target's generated key.",
                 holder.source_key()
             );
-            return self.omit_holding(
+            return self.omit_with_details(
                 Some(key),
                 "binding-key-occupied",
                 &message,
                 unit,
-                Some(&binding_key),
+                BTreeMap::from([("binding", text(&format!("bindings/{binding_key}"))?)]),
             );
         }
         let data = projection.data.text().to_owned();
@@ -1584,8 +1508,11 @@ impl<'a> Pull<'a> {
         let dropped = projection.dropped.clone();
         let unsent_constants = projection.unsent_constants.clone();
         let octets = projection.octets.clone();
+        let urlencoded = projection.urlencoded;
         let legacy_binary = projection.legacy_binary.clone();
         let schema_needs = projection.needs.clone();
+        let body_reason = projection.body_reason.clone();
+        let notes = projection.notes.clone();
         let reached = self.reach(index, true, true);
         let (realized, reused) = match self.interface.resolve_operation(key) {
             None => {
@@ -1650,7 +1577,11 @@ impl<'a> Pull<'a> {
         if reused {
             entry.insert("reused", Json::boolean(true));
         }
-        if !losses.is_empty() || !legacy_binary.is_empty() || unit.key_note.is_some() {
+        if !notes.is_empty()
+            || !losses.is_empty()
+            || !legacy_binary.is_empty()
+            || unit.key_note.is_some()
+        {
             let mut entries = Vec::new();
             // An `operationId` the key is not, and why.
             if let Some(note) = &unit.key_note {
@@ -1668,6 +1599,12 @@ impl<'a> Pull<'a> {
                         text(&crate::qualified("operation-id-not-used"))?,
                     ),
                     ("message", text(&note)?),
+                ]))?);
+            }
+            for (code, message) in &notes {
+                entries.push(object(BTreeMap::from([
+                    ("reasonCode", text(&crate::qualified(code))?),
+                    ("message", text(message)?),
                 ]))?);
             }
             for name in &legacy_binary {
@@ -1697,8 +1634,12 @@ impl<'a> Pull<'a> {
                         entries.push(object(BTreeMap::from([
                             ("reasonCode", text(&crate::qualified(code))?),
                             ("message", text(&format!(
-                                "The form member {} has no type in its property schema, so OAS's default sends it as application/octet-stream (OA31-078): its value is a Base64 string whose decoded octets are sent, and its schema's other constraints are not carried. A text value is given in Base64.",
-                                crate::stop::quoted(name)
+                                "The form member {} takes canonical Base64. {} Its other schema constraints are left out.",
+                                crate::stop::quoted(name), if urlencoded {
+                                    "The URL-encoded field sends the Base64 text (OA31-085, OA30-020)."
+                                } else {
+                                    "The multipart part sends the decoded octets (OA31-073)."
+                                }
                             ))?),
                             ("details", object(BTreeMap::from([("name", text(name)?)]))?),
                         ]))?);
@@ -1735,14 +1676,24 @@ impl<'a> Pull<'a> {
                     _ => None,
                 };
                 let mut message = projection::loss_message(code).to_owned();
-                if let Some(sentence) = needs.as_ref().and_then(|n| n.sentence()) {
-                    message.push(' ');
-                    message.push_str(&sentence);
+                if let Some(cause) = needs.as_ref().and_then(|n| n.sentence()) {
+                    message = cause;
+                } else if *code == projection::BODY_LOSS
+                    && let Some(reason) = &body_reason
+                {
+                    message = format!("{reason} The input leaves out the optional body.");
                 }
-                entries.push(object(BTreeMap::from([
+                let mut loss = BTreeMap::from([
                     ("reasonCode", text(&crate::qualified(code))?),
                     ("message", text(&message)?),
-                ]))?);
+                ]);
+                if let Some(needs) = needs {
+                    let details = resource_details(&needs);
+                    if !details.is_empty() {
+                        loss.insert("details", object(details)?);
+                    }
+                }
+                entries.push(object(loss)?);
             }
             entry.insert("lossy", array(entries)?);
         }
@@ -1839,27 +1790,23 @@ impl<'a> Pull<'a> {
         message: &str,
         unit: &analysis::Unit,
     ) -> Result<(), Error> {
-        self.omit_holding(key, reason, message, unit, None)
+        self.omit_with_details(key, reason, message, unit, BTreeMap::new())
     }
-    /// [`Self::omit`], with `details.binding` labelling the binding that holds the target's
-    /// binding key, when one does.
-    fn omit_holding(
+    /// An omission with the evidence for its cause alongside the target.
+    fn omit_with_details(
         &mut self,
         key: Option<&str>,
         reason: &str,
         message: &str,
         unit: &analysis::Unit,
-        holder: Option<&str>,
+        mut details: BTreeMap<&'static str, Json>,
     ) -> Result<(), Error> {
         // A reason several rules decide names the one that applies to this target.
         let excluded = match exclusion(reason) {
             Some((rule, _)) => Some(self.rule(unit, reason, rule)?),
             None => None,
         };
-        let mut details = BTreeMap::from([("target", text(&unit.source_ref)?)]);
-        if let Some(holder) = holder {
-            details.insert("binding", text(&format!("bindings/{holder}"))?);
-        }
+        details.insert("target", text(&unit.source_ref)?);
         let mut entry = BTreeMap::from([
             (
                 "status",
@@ -2020,6 +1967,21 @@ impl<'a> Pull<'a> {
             .map(|key| (key.clone(), key.clone()))
             .collect();
         work.extend(self.active_renames.borrow().iter().cloned());
+        // A shared named schema must satisfy substitution on every side it serves.
+        // Traverse each reference graph once per direction, including nested schemas.
+        let projections = || {
+            self.projections
+                .iter()
+                .filter_map(|p| p.as_ref()?.as_ref().ok())
+        };
+        let inputs = projection::closure(
+            projections().flat_map(|p| p.input_refs.iter().cloned()),
+            &self.relocated,
+        );
+        let outputs = projection::closure(
+            projections().flat_map(|p| p.output_refs.iter().cloned()),
+            &self.relocated,
+        );
         let mut listed = BTreeSet::new();
         let mut schemas = Vec::new();
         while let Some((from, to)) = work.pop() {
@@ -2076,6 +2038,20 @@ impl<'a> Pull<'a> {
                     } else {
                         (relocated.schema.as_str(), relocated.refs.clone())
                     };
+                    let before = held.schema().view();
+                    let after = renamed
+                        .as_ref()
+                        .map_or(offered.schema(), |side| &side.value)
+                        .view();
+                    let mut change = Change::Dangerous;
+                    for (direction, uses) in
+                        [(Direction::Input, &inputs), (Direction::Output, &outputs)]
+                    {
+                        if uses.contains(&from) {
+                            change = change.max(self.schema_change(direction, &held, &offered)?);
+                        }
+                    }
+                    let message = schema_differences("The proposed schema", before, after);
                     let refs = projection::closure(refs, &self.relocated);
                     self.room(schema.len())?;
                     let proposal = object(BTreeMap::from([("schema", Json(schema.to_owned()))]))?;
@@ -2083,9 +2059,9 @@ impl<'a> Pull<'a> {
                     self.needed.extend(refs);
                     BTreeMap::from([
                         ("status", text("stale")?),
-                        ("change", text(Change::Dangerous.label())?),
+                        ("change", text(change.label())?),
                         ("proposal", proposal),
-                        ("message", text(SCHEMA_STALE)?),
+                        ("message", text(&message)?),
                     ])
                 }
             };
@@ -2187,8 +2163,23 @@ pub(crate) fn explained(
     reason: &str,
     control: &dyn WorkControl,
 ) -> Result<String, Error> {
+    explain_with_resources(prepared, unit, reason, control).map(|(message, _)| message)
+}
+
+fn explain_with_resources(
+    prepared: &analysis::Prepared,
+    unit: &analysis::Unit,
+    reason: &str,
+    control: &dyn WorkControl,
+) -> Result<(String, crate::needs::Needs), Error> {
     let document = &prepared.document;
     let operation = &unit.operation;
+    let needs = crate::needs::of_target(document, operation, prepared.kind, control)?;
+    if reason == "operation-description-unavailable"
+        && let Some(cause) = needs.sentence()
+    {
+        return Ok((cause, needs));
+    }
     let mut message = profile_message(reason).to_owned();
     let mut add = |said: &str| {
         message.push(' ');
@@ -2207,6 +2198,47 @@ pub(crate) fn explained(
                 && let Some(said) = analysis::unmatched_template(operation.path(), &d.parameters)
             {
                 add(&said);
+            }
+        }
+        "cookie-array-unusable" => {
+            if let Ok(d) = operation.describe()
+                && let Some(param) = d
+                    .parameters
+                    .iter()
+                    .find(|p| p.required() && analysis::array_cookie(document, prepared.kind, p))
+            {
+                return Ok((
+                    format!(
+                        "The required cookie parameter {} is an array and cannot be sent as a single cookie pair (OA31-072).",
+                        crate::stop::quoted(param.name())
+                    ),
+                    Default::default(),
+                ));
+            }
+        }
+        "response-media-key-unusable" => {
+            if let Ok(description) = operation.describe() {
+                for response in &description.responses {
+                    if let Some(content) = response.declaration.target.get("content")
+                        && let Some((key, _)) =
+                            content.members().into_iter().flatten().find(|(key, _)| {
+                                crate::media::ResponseMedia::key(
+                                    key,
+                                    prepared.kind == crate::Kind::OpenApi31,
+                                )
+                                .is_none()
+                            })
+                    {
+                        return Ok((
+                            format!(
+                                "Response {} declares the unusable media key {} (OA31-105).",
+                                response.status,
+                                crate::stop::quoted(key)
+                            ),
+                            Default::default(),
+                        ));
+                    }
+                }
             }
         }
         "operation-description-unavailable" => {
@@ -2255,11 +2287,10 @@ pub(crate) fn explained(
             _ => {}
         }
     }
-    let needs = crate::needs::of_target(document, operation, prepared.kind, control)?;
     if let Some(sentence) = needs.sentence() {
         add(&sentence);
     }
-    Ok(message)
+    Ok((message, needs))
 }
 
 /// The rule of the kinds that leaves webhooks out of the targets; the 3.0 kind
@@ -2315,6 +2346,11 @@ fn stale_said(
         && let Ok(new) = JsonValue::parse(data.as_bytes())
     {
         said.push(data_changes(raw, new.view()));
+        if let Some(selected) = new.get("responseMedia").and_then(|s| s.as_str())
+            && raw.get("responseMedia").and_then(|s| s.as_str()) != Some(selected)
+        {
+            said.push(format!("The success responses declare several media types. Pull proposes responseMedia {} because it projected the output from that type.", crate::stop::quoted(selected)));
+        }
     }
     for (side, schema, existing) in [
         ("input", &proposal.input, operation.input()),
@@ -2371,7 +2407,7 @@ fn data_changes(old: JsonRef<'_>, new: JsonRef<'_>) -> String {
         _ => false,
     };
     let mut parts = Vec::new();
-    let members: Vec<String> = ["path", "method", "media"]
+    let members: Vec<String> = ["path", "method", "media", "responseMedia"]
         .into_iter()
         .filter(|m| !same(old.get(m), new.get(m)))
         .map(str::to_owned)
@@ -2444,93 +2480,123 @@ fn data_changes(old: JsonRef<'_>, new: JsonRef<'_>) -> String {
 
 /// What changes between an operation's input or output (`side`) and the schema a pull
 /// proposes: the members its object schema gains, loses or changes, and the members it now
-/// requires or no longer requires. A difference elsewhere is said without names.
+/// requires or no longer requires. Other differences name the changed keyword.
 fn schema_changes(side: &str, old: Option<JsonRef<'_>>, new: JsonRef<'_>) -> String {
     let Some(old) = old else {
         return format!("The operation gains an {side}.");
     };
-    // An object schema's members by name; one with no `properties` names none.
-    let properties = |schema: JsonRef<'_>| -> Option<Vec<(String, JsonValue)>> {
-        if schema.kind() != JsonKind::Object {
-            return None;
-        }
-        Some(match schema.get("properties") {
-            None => Vec::new(),
-            Some(properties) => properties
-                .members()?
-                .filter_map(|m| Some((m.name.as_str()?.to_owned(), m.value.to_owned())))
-                .collect(),
-        })
-    };
-    let required = |schema: JsonRef<'_>| -> BTreeSet<String> {
-        schema
-            .get("required")
-            .and_then(|r| r.elements())
-            .into_iter()
-            .flatten()
-            .filter_map(|n| n.as_str().map(str::to_owned))
-            .collect()
-    };
-    let unnamed = format!(
-        "The operation's {side} schema differs from the one the source now gives, beyond the names of its members."
-    );
-    let (Some(before), Some(after)) = (properties(old), properties(new)) else {
-        return unnamed;
-    };
-    let mut added = Vec::new();
-    let mut changed = Vec::new();
-    for (name, value) in &after {
-        match before.iter().find(|(n, _)| n == name) {
-            None => added.push(name.clone()),
-            Some((_, was)) if was.semantic_eq(value) != Some(true) => changed.push(name.clone()),
-            Some(_) => {}
-        }
-    }
-    let dropped: Vec<String> = before
-        .iter()
-        .filter(|(name, _)| !after.iter().any(|(n, _)| n == name))
-        .map(|(name, _)| name.clone())
-        .collect();
-    let (was, now) = (required(old), required(new));
-    let requires: Vec<String> = now.difference(&was).cloned().collect();
-    let releases: Vec<String> = was.difference(&now).cloned().collect();
-    let mut parts = Vec::new();
-    for (verb, names) in [
-        ("adds the member", &added),
-        ("drops the member", &dropped),
-        ("changes the member", &changed),
-        ("now requires", &requires),
-        ("no longer requires", &releases),
-    ] {
-        if !names.is_empty() {
-            let verb = if names.len() > 1 {
-                verb.replace("the member", "the members")
-            } else {
-                verb.to_owned()
-            };
-            parts.push(format!("{verb} {}", listed(names)));
-        }
-    }
-    if parts.is_empty() {
-        return unnamed;
-    }
-    format!("The operation's {side} {}.", parts.join(", "))
+    schema_differences(&format!("The operation's {side}"), old, new)
 }
 
-/// The `$ref` a schema holds, as written.
-fn reference(schema: JsonRef<'_>) -> Option<&str> {
-    schema.get("$ref").and_then(|r| r.as_str())
-}
-/// The `schemas` entry a reference `#/schemas/<key>` names in `document`.
-fn resolved<'d>(document: &'d JsonValue, spelled: &str) -> Option<JsonRef<'d>> {
-    spelled
-        .strip_prefix('#')
-        .filter(|at| at.starts_with("/schemas/"))
-        .and_then(|at| document.at(at))
-}
-/// A closed object schema's property schema.
-fn property<'v>(schema: JsonRef<'v>, member: &str) -> Option<JsonRef<'v>> {
-    schema.get("properties").and_then(|p| p.get(member))
+/// Report JSON Pointers relative to the two schemas. Keep the changed required
+/// names beside their keyword. The stack visits only corresponding objects.
+fn schema_differences(subject: &str, old: JsonRef<'_>, new: JsonRef<'_>) -> String {
+    let mut work = vec![(String::new(), Some(old), Some(new))];
+    let mut changes = Vec::new();
+    while let Some((path, old, new)) = work.pop() {
+        if changes.len() > 6 {
+            break;
+        }
+        match (old, new) {
+            (Some(a), Some(b)) if a.text() == b.text() => {}
+            (None, Some(b)) if path.ends_with("/properties") && b.kind() == JsonKind::Object => {
+                for m in b.members().into_iter().flatten().take(7) {
+                    if let Some(name) = m.name.as_str() {
+                        changes.push(format!(
+                            "adds {}",
+                            crate::stop::quoted(&format!(
+                                "{path}/{}",
+                                name.replace('~', "~0").replace('/', "~1")
+                            ))
+                        ));
+                    }
+                }
+            }
+            (Some(a), Some(b)) if a.kind() == JsonKind::Object && b.kind() == JsonKind::Object => {
+                let keys: BTreeSet<_> = [a, b]
+                    .into_iter()
+                    .flat_map(|v| v.members().into_iter().flatten())
+                    .filter_map(|m| m.name.as_str())
+                    .collect();
+                for key in keys.into_iter().rev() {
+                    let token = key.replace('~', "~0").replace('/', "~1");
+                    work.push((format!("{path}/{token}"), a.get(key), b.get(key)));
+                }
+            }
+            (a, b)
+                if path.ends_with("/required")
+                    && a.into_iter().chain(b).all(|v| v.kind() == JsonKind::Array) =>
+            {
+                let names = |v: Option<JsonRef<'_>>| {
+                    v.and_then(|r| r.elements())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|n| n.as_str().map(str::to_owned))
+                        .collect::<BTreeSet<_>>()
+                };
+                let (was, now) = (names(a), names(b));
+                for (verb, names) in [
+                    (
+                        "requires",
+                        now.difference(&was).cloned().collect::<Vec<_>>(),
+                    ),
+                    ("releases", was.difference(&now).cloned().collect()),
+                ] {
+                    if !names.is_empty() {
+                        changes.push(format!(
+                            "{verb} {} at {}",
+                            listed(&names),
+                            crate::stop::quoted(&path)
+                        ));
+                    }
+                }
+            }
+            (Some(a), Some(b))
+                if ["allOf", "oneOf", "anyOf", "prefixItems"]
+                    .contains(&path.rsplit('/').next().unwrap_or(""))
+                    && a.kind() == JsonKind::Array
+                    && b.kind() == JsonKind::Array =>
+            {
+                let before: Vec<_> = a.elements().into_iter().flatten().collect();
+                let after: Vec<_> = b.elements().into_iter().flatten().collect();
+                for i in (0..before.len().max(after.len())).rev() {
+                    work.push((
+                        format!("{path}/{i}"),
+                        before.get(i).copied(),
+                        after.get(i).copied(),
+                    ));
+                }
+            }
+            (Some(a), Some(b)) if a.to_owned().semantic_eq(&b.to_owned()) == Some(true) => {}
+            (a, b) => {
+                let verb = if a.is_none() {
+                    "adds"
+                } else if b.is_none() {
+                    "removes"
+                } else {
+                    "changes"
+                };
+                changes.push(format!(
+                    "{verb} {}",
+                    if path.is_empty() {
+                        "the root schema".into()
+                    } else {
+                        crate::stop::quoted(&path)
+                    }
+                ));
+            }
+        }
+    }
+    if changes.is_empty() {
+        return format!("{subject} differs from the existing schema.");
+    }
+    if changes.len() > 6 {
+        return format!(
+            "{subject} {} and has other differences.",
+            changes[..6].join(", ")
+        );
+    }
+    format!("{subject} {}.", changes.join(", "))
 }
 
 /// Whether a member map is one pull writes for some state of the target: `body` names
@@ -2633,7 +2699,7 @@ fn constants_changed(map: JsonRef<'_>, projected: Option<JsonRef<'_>>) -> bool {
 
 /// The binding data the kind reads, without `x-` members and without the response
 /// adaptation an author writes; without `media` too when `media` is the author's.
-fn meaningful(data: JsonRef<'_>, media: bool) -> Result<JsonValue, Error> {
+fn meaningful(data: JsonRef<'_>, media: bool, response_media: bool) -> Result<JsonValue, Error> {
     let mut out = String::from("{");
     let mut first = true;
     for member in data.members().into_iter().flatten() {
@@ -2643,6 +2709,7 @@ fn meaningful(data: JsonRef<'_>, media: bool) -> Result<JsonValue, Error> {
         if name.starts_with("x-")
             || matches!(name, "output" | "failure")
             || (media && name == "media")
+            || (response_media && name == "responseMedia")
         {
             continue;
         }
@@ -2659,12 +2726,18 @@ fn meaningful(data: JsonRef<'_>, media: bool) -> Result<JsonValue, Error> {
 }
 /// What pull would write, keeping the binding's response adaptation and `x-` members, and
 /// its `media` in place of pull's when `media` is the author's, as JSON text.
-fn with_authored(data: JsonRef<'_>, written: JsonRef<'_>, media: bool) -> Result<String, Error> {
+fn with_authored(
+    data: JsonRef<'_>,
+    written: JsonRef<'_>,
+    media: bool,
+    response_media: bool,
+) -> Result<String, Error> {
     let authored = data.members().into_iter().flatten().filter(|member| {
-        member
-            .name
-            .as_str()
-            .is_some_and(|name| name.starts_with("x-") || matches!(name, "output" | "failure"))
+        member.name.as_str().is_some_and(|name| {
+            name.starts_with("x-")
+                || matches!(name, "output" | "failure")
+                || response_media && name == "responseMedia"
+        })
     });
     let own_media = data
         .members()
@@ -2675,6 +2748,7 @@ fn with_authored(data: JsonRef<'_>, written: JsonRef<'_>, media: bool) -> Result
     for member in written.members().into_iter().flatten() {
         match member.name.as_str() {
             Some("media") if media => {}
+            Some("responseMedia") if response_media => {}
             Some("method") => {
                 members.push(member);
                 members.extend(own_media);
@@ -2796,6 +2870,17 @@ fn wire(
         }
         (media, _) => media,
     };
+    let keep_response = data
+        .response_media
+        .as_ref()
+        .is_some_and(|m| profile.responses.supports(m));
+    if !keep_response {
+        let selected = projection.data.get("responseMedia");
+        changed |= data.response_media.is_some() || selected.is_some();
+        if let Some(selected) = selected {
+            members.push(("responseMedia".into(), J::Raw(selected.text().to_owned())));
+        }
+    }
     if !changed {
         return None;
     }
@@ -2805,6 +2890,7 @@ fn wire(
         };
         match name {
             "media" => {}
+            "responseMedia" if !keep_response => {}
             "input" => {
                 if let Some(map) = &map_written {
                     members.push(("input".into(), map.clone()));
@@ -2827,11 +2913,11 @@ fn wire(
 /// Whether a call would admit binding data, given as JSON text, for the target: data the
 /// kind and this implementation act on, which the call then checks against the target as
 /// [`BindingData::unusable`] does, the one test both use, before it reads its input.
-fn usable(data: &str, profile: &analysis::Profile) -> bool {
+fn usable(data: &str, profile: &analysis::Profile, kind: crate::Kind) -> bool {
     let Ok(value) = JsonValue::parse(data) else {
         return false;
     };
-    BindingData::read(value.view()).is_ok_and(|data| data.unusable(profile).is_none())
+    BindingData::read(value.view(), kind).is_ok_and(|data| data.unusable(profile).is_none())
 }
 
 /// Whether the target requires a parameter of this name in `location`, a header's name
@@ -2848,6 +2934,20 @@ fn requires(profile: &analysis::Profile, location: &str, name: &str) -> bool {
         .and_then(|declared| declared.get(&compared))
         .copied()
         == Some(true)
+}
+
+/// Resource evidence uses the inventory limitation's shape on every report row.
+fn resource_details(needs: &crate::needs::Needs) -> BTreeMap<&'static str, Json> {
+    if needs.resources.is_empty() {
+        BTreeMap::new()
+    } else {
+        BTreeMap::from([(
+            "inventory",
+            Json::serde(&serde_json_compat::json!({
+                "requiredResources": needs.resources
+            })),
+        )])
+    }
 }
 
 /// Why the report is not exhaustive, naming the resources that would establish more.
@@ -3022,11 +3122,11 @@ mod tests {
         assert!(
             existing
                 .iter()
-                .all(|e| e["status"] == "stale" && e["change"] == "non-breaking"),
+                .all(|e| e["status"] == "stale" && e["change"] == "dangerous"),
             "{report}"
         );
-        // One comparison of the input slot, then one of each common property, once.
-        assert_eq!(provider.comparisons.load(Ordering::Relaxed), 1 + PROPERTIES);
+        // The forty bindings share one identity check and one directional comparison.
+        assert_eq!(provider.comparisons.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -3161,7 +3261,11 @@ mod tests {
                 false,
             ),
         ] {
-            assert_eq!(usable(data, profile(method)), admitted, "{data}");
+            assert_eq!(
+                usable(data, profile(method), crate::Kind::OpenApi31),
+                admitted,
+                "{data}"
+            );
         }
     }
 

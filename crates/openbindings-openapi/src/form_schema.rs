@@ -50,7 +50,7 @@ pub(crate) enum Schema {
         /// assertions when it projects Base64 fields specific to this media type.
         roots: Vec<Value>,
         conflicts: BTreeMap<String, Conflict>,
-        composed_30: bool,
+        adapter_framed: bool,
     },
     Unreadable,
     /// A 3.1 property belongs to a dialect outside OA31-079.
@@ -99,7 +99,7 @@ impl Reader<'_> {
                     wire: schema.value.clone(),
                     roots: Vec::new(),
                     conflicts: BTreeMap::new(),
-                    composed_30: false,
+                    adapter_framed: false,
                 });
             }
             self.resolve(&schema.value, budget)
@@ -156,7 +156,18 @@ impl Reader<'_> {
             }
             let resolve_facts = |schema: &Value| {
                 referenced(schema, self.openapi30)
-                    || (self.openapi30 && schema.get("allOf").is_some())
+                    || ["allOf", "oneOf", "anyOf"]
+                        .iter()
+                        .any(|key| schema.get(key).is_some())
+                    || (!self.openapi30
+                        && (schema.as_bool() == Some(false)
+                            || schema
+                                .get("contentEncoding")
+                                .as_ref()
+                                .is_some_and(crate::form::identity_coding)
+                            || schema
+                                .get("type")
+                                .is_some_and(|t| t.elements().is_some_and(|e| e.len() > 1))))
             };
             resolve |= resolve_facts(&property) || items.as_ref().is_some_and(resolve_facts);
         }
@@ -243,7 +254,7 @@ impl Reader<'_> {
                 wire: only.clone(),
                 roots,
                 conflicts: BTreeMap::new(),
-                composed_30: false,
+                adapter_framed: false,
             });
         }
         let mut remaining = *budget;
@@ -252,7 +263,7 @@ impl Reader<'_> {
             budget: &mut remaining,
             work,
             conflicts: BTreeMap::new(),
-            composed_30: false,
+            adapter_framed: false,
         };
         let text = view
             .object(&roots, Position::Body, &mut Conflict::default())?
@@ -260,7 +271,7 @@ impl Reader<'_> {
         let wire = Value::parse_with_cancellation(text, self.limits.clone(), self.cancellation)?;
         let View {
             conflicts,
-            composed_30,
+            adapter_framed,
             ..
         } = view;
         *budget = remaining;
@@ -268,7 +279,7 @@ impl Reader<'_> {
             wire,
             roots,
             conflicts,
-            composed_30,
+            adapter_framed,
         })
     }
 }
@@ -300,7 +311,7 @@ struct View<'a, 'd> {
     budget: &'a mut usize,
     work: usize,
     conflicts: BTreeMap<String, Conflict>,
-    composed_30: bool,
+    adapter_framed: bool,
 }
 impl View<'_, '_> {
     fn charge(&mut self, bytes: usize) -> Result<(), Issue> {
@@ -344,7 +355,7 @@ impl View<'_, '_> {
             for &key in KEYWORDS {
                 let Some(v) = part.get(key) else { continue };
                 match key {
-                    "allOf" if compose => {}
+                    "allOf" | "oneOf" | "anyOf" if compose => {}
                     "type" if compose && v.as_str().is_some() => {
                         let previous = facts.get(key).and_then(Value::as_str);
                         match (previous, v.as_str()) {
@@ -443,12 +454,161 @@ impl View<'_, '_> {
         Ok(J::Obj(members))
     }
 
+    /// Intersect the types of reference targets and allOf entries. Within each
+    /// anyOf or oneOf, union the types first. Items and coding annotations are
+    /// collected at the original locations before writing the compact wire view.
+    fn child31(&mut self, roots: &[Value], position: Position) -> Result<J, Issue> {
+        const TYPES: [&str; 6] = ["null", "string", "number", "boolean", "object", "array"];
+        const ALL: u8 = (1 << TYPES.len()) - 1;
+        fn bit(v: &Value) -> Result<u8, Issue> {
+            let name = v.as_str().ok_or(Issue::Unreadable)?;
+            TYPES
+                .iter()
+                .position(|&t| t == name || (t == "number" && name == "integer"))
+                .map(|i| 1 << i)
+                .ok_or(Issue::Unreadable)
+        }
+        enum Step {
+            Read(Value, usize),
+            Combine(usize, bool),
+        }
+        let mut pending = vec![Step::Combine(roots.len(), false)];
+        pending.extend(roots.iter().cloned().map(|v| Step::Read(v, 0)));
+        let mut scheduled = roots.len();
+        let mut composed = false;
+        let mut masks = Vec::new();
+        let mut items = Vec::new();
+        let mut members = BTreeMap::<String, J>::new();
+        while let Some(step) = pending.pop() {
+            match step {
+                Step::Combine(count, union) => {
+                    let group = masks.drain(masks.len() - count..);
+                    let mask = if union {
+                        group.fold(0, |a, b| a | b)
+                    } else {
+                        group.fold(ALL, |a, b| a & b)
+                    };
+                    masks.push(mask);
+                }
+                Step::Read(root, depth) => {
+                    scheduled -= 1;
+                    if depth > self.reader.limits.schema_fact_depth {
+                        return Err(Error::new(ErrorKind::Limit, "description-limit").into());
+                    }
+                    let chain = self.reader.chain(&root, position, &mut self.work)?;
+                    let mut direct = ALL;
+                    let mut groups = Vec::new();
+                    for part in chain {
+                        if let Some(b) = part.as_bool() {
+                            if !b {
+                                direct = 0;
+                            }
+                            continue;
+                        }
+                        if !crate::form::indexed(&part, false, part.location().pointer.is_empty()) {
+                            return Err(Issue::Unreadable);
+                        }
+                        if let Some(t) = part.get("type") {
+                            direct &= if let Some(mut names) = t.elements() {
+                                names
+                                    .try_fold(0, |bits, name| Ok::<_, Issue>(bits | bit(&name)?))?
+                            } else {
+                                bit(&t)?
+                            };
+                        }
+                        if let Some(coding) = part.get("contentEncoding") {
+                            if crate::form::identity_coding(&coding) {
+                                self.adapter_framed = true;
+                                members
+                                    .entry("contentEncoding".into())
+                                    .or_insert_with(|| J::Str("binary".into()));
+                            } else {
+                                // An excluded coding anywhere in the applicable schema wins.
+                                members.insert("contentEncoding".into(), J::Bool(true));
+                            }
+                        }
+                        if part
+                            .get("format")
+                            .is_some_and(|v| v.as_str() == Some("binary"))
+                        {
+                            members.insert("format".into(), J::Str("binary".into()));
+                        }
+                        for key in ["prefixItems", "not", "if", "then", "else"] {
+                            if part.get(key).is_some() {
+                                members.insert(key.into(), J::Bool(true));
+                            }
+                        }
+                        if position == Position::Property
+                            && let Some(v) = part.get("items")
+                        {
+                            items.push(v);
+                        }
+                        for key in ["allOf", "anyOf", "oneOf"] {
+                            if let Some(v) = part.get(key) {
+                                let count = v.elements().ok_or(Issue::Unreadable)?.len();
+                                scheduled = scheduled.saturating_add(count);
+                                if scheduled > self.work {
+                                    return Err(
+                                        Error::new(ErrorKind::Limit, "description-limit").into()
+                                    );
+                                }
+                                groups.push((key != "allOf", v));
+                                composed = true;
+                            }
+                        }
+                    }
+                    masks.push(direct);
+                    pending.push(Step::Combine(groups.len() + 1, false));
+                    for (union, group) in groups {
+                        let children = group.elements().ok_or(Issue::Unreadable)?;
+                        pending.push(Step::Combine(children.len(), union));
+                        pending.extend(children.map(|v| Step::Read(v, depth + 1)));
+                    }
+                }
+            }
+        }
+        if composed {
+            self.adapter_framed = true;
+            // These assertions do not narrow the wire facts in OA31-079.
+            // The adapter frames this member using the composed type below.
+            for key in ["not", "if", "then", "else", "prefixItems"] {
+                members.remove(key);
+            }
+        }
+        let mask = masks[0];
+        if mask == 0 {
+            return Err(Issue::Unreadable);
+        }
+        if mask != ALL {
+            let mut names: Vec<_> = TYPES
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| mask & (1 << i) != 0)
+                .map(|(_, name)| J::Str((*name).into()))
+                .collect();
+            let ty = if names.len() == 1 {
+                names.pop().unwrap()
+            } else {
+                J::Arr(names)
+            };
+            members.insert("type".into(), ty);
+        }
+        if !items.is_empty() {
+            members.insert("items".into(), self.child31(&items, Position::Items)?);
+        }
+        self.charge(256)?;
+        Ok(J::Obj(members.into_iter().collect()))
+    }
+
     fn child(
         &mut self,
         roots: &[Value],
         position: Position,
         conflict: &mut Conflict,
     ) -> Result<J, Issue> {
+        if !self.reader.openapi30 {
+            return self.child31(roots, position);
+        }
         let mut parts = Vec::new();
         let mut seen = BTreeSet::new();
         let mut pending: Vec<_> = roots
@@ -465,8 +625,10 @@ impl View<'_, '_> {
                             if !seen.insert((part.source_context().id, part.location().start)) {
                                 continue;
                             }
+                            self.adapter_framed |=
+                                part.get("anyOf").is_some() || part.get("oneOf").is_some();
                             if let Some(all_of) = part.get("allOf") {
-                                self.composed_30 = true;
+                                self.adapter_framed = true;
                                 let children = all_of.elements().ok_or(Issue::Unreadable)?;
                                 if depth >= self.reader.limits.schema_fact_depth
                                     || children.len() > self.work.saturating_sub(pending.len())

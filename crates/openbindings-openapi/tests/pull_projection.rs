@@ -254,11 +254,11 @@ async fn an_azure_style_description_offers_natural_operations_with_constant_slot
             "additionalProperties": false
         })
     );
-    // The success output, not the `default` error; the response side leaves `writeOnly`
+    // The exact and default shapes both cover successes. The response side leaves `writeOnly`
     // properties out and the request side `readOnly` ones, each under its own key.
     assert_eq!(
         get["output"],
-        json!({"$ref": "#/schemas/StorageAccount-Output"})
+        json!({"anyOf":[{"$ref":"#/schemas/StorageAccount-Output"},{"$ref":"#/schemas/ErrorResponse"}]})
     );
     let create = offer.operation("StorageAccounts_Create");
     assert_eq!(
@@ -267,11 +267,12 @@ async fn an_azure_style_description_offers_natural_operations_with_constant_slot
     );
     assert_eq!(
         create["output"],
-        json!({"$ref": "#/schemas/StorageAccount-Output"})
+        json!({"anyOf":[{"$ref":"#/schemas/StorageAccount-Output"},{"$ref":"#/schemas/ErrorResponse"}]})
     );
     assert_eq!(
         offer.schema_keys(),
         [
+            "ErrorResponse",
             "Resource",
             "Resource-Input",
             "Sku",
@@ -306,12 +307,18 @@ async fn an_azure_style_description_offers_natural_operations_with_constant_slot
     );
     let delete = offer.operation("StorageAccounts_Delete");
     assert_eq!(delete["deprecated"], true);
-    assert!(delete.get("output").is_none());
+    assert_eq!(delete["output"], json!({"$ref":"#/schemas/ErrorResponse"}));
     assert_eq!(
         offer.losses("StorageAccounts_Create"),
-        ["openbindings.openapi.response-headers-not-projected"]
+        [
+            "openbindings.openapi.default-success-response",
+            "openbindings.openapi.response-headers-not-projected"
+        ]
     );
-    assert!(offer.losses("StorageAccounts_GetProperties").is_empty());
+    assert_eq!(
+        offer.losses("StorageAccounts_GetProperties"),
+        ["openbindings.openapi.default-success-response"]
+    );
 
     // Each binding runs with natural input and no evaluator.
     let document = &pulled.document;
@@ -512,17 +519,17 @@ async fn servers_security_media_callbacks_and_webhooks_take_their_places() {
     );
     assert_eq!(
         offer.losses("startExport"),
-        ["openbindings.openapi.callbacks-not-represented"]
+        [
+            "openbindings.openapi.request-media-chosen",
+            "openbindings.openapi.callbacks-not-represented"
+        ]
     );
-    // JSON content gives its schema, text a string, other media Base64; `2XX` counts too.
+    assert_eq!(offer.data("getExport")["responseMedia"], "application/json");
     assert_eq!(
         offer.operation("getExport")["output"],
-        json!({"anyOf": [{"$ref": "#/schemas/Export"}, {"type": "string"}, {"type": "string", "contentEncoding": "base64"}]})
+        json!({"$ref": "#/schemas/Export"})
     );
-    assert_eq!(
-        offer.losses("getExport"),
-        ["openbindings.openapi.response-schema-not-projected"]
-    );
+    assert!(offer.losses("getExport").is_empty());
     assert_eq!(
         offer.operation("downloadExport")["output"],
         json!({"type": "string", "contentEncoding": "base64"})
@@ -582,13 +589,14 @@ async fn servers_security_media_callbacks_and_webhooks_take_their_places() {
         "getExport",
         r#"{"exportId":"e-1","session":"s-9"}"#,
         Some(global.clone()),
-        reply(200, Some("text/csv"), "id,status\ne-1,done\n"),
+        reply(200, Some("application/json"), export),
     )
     .await;
     assert_eq!(wire.target, "https://exports.example.test/v3/exports/e-1");
     assert_eq!(wire.header("cookie"), Some("session=s-9"));
     assert_eq!(wire.header("authorization"), Some("Bearer fixture-token"));
-    assert_eq!(values, [r#""id,status\ne-1,done\n""#]);
+    assert_eq!(wire.header("accept"), Some("application/json"));
+    assert_eq!(values, [export]);
     let (_, values) = run(
         document,
         "downloadExport",
@@ -972,6 +980,45 @@ async fn a_pull_offers_a_multipart_target_whose_every_member_can_be_sent() {
 }
 
 #[tokio::test]
+async fn a_discord_upload_projects_base64_and_sends_the_decoded_file() {
+    let api = json!({"openapi":"3.1.0","info":{"title":"Discord upload","version":"1"},
+        "servers":[{"url":"https://api.example.test"}],"paths":{"/messages":{"post":{
+        "operationId":"sendMessage","responses":{"204":{"description":"sent"}},
+        "requestBody":{"required":true,"content":{"multipart/form-data":{"schema":{
+            "type":"object","properties":{"files[0]":{"type":"string","contentEncoding":"binary"},
+            "payload_json":{"type":"string"}},"required":["files[0]"]}}}}
+    }}}});
+    let pulled = pulled(KIND_31, &api.to_string()).await;
+    let offer = Offer::new(&pulled);
+    let properties = &offer.operation("sendMessage")["input"]["properties"]["body"]["properties"];
+    assert_eq!(
+        properties["files[0]"],
+        json!({"type":"string","contentEncoding":"base64"})
+    );
+    let input = r#"{"body":{"files[0]":"AP8=","payload_json":"{\"content\":\"hello\"}"}}"#;
+    assert!(satisfies(&pulled.document, "sendMessage", false, input));
+    let (wire, _) = run(
+        &pulled.document,
+        "sendMessage",
+        input,
+        None,
+        reply(204, None, ""),
+    )
+    .await;
+    let body = wire.body.as_deref().unwrap();
+    let file = b"name=\"files[0]\"; filename=\"blob\"\r\nContent-Type: application/octet-stream\r\n\r\n\x00\xff\r\n";
+    assert!(body.windows(file.len()).any(|w| w == file));
+    let message =
+        b"name=\"payload_json\"\r\nContent-Type: text/plain\r\n\r\n{\"content\":\"hello\"}\r\n";
+    assert!(body.windows(message.len()).any(|w| w == message));
+    assert!(
+        !String::from_utf8_lossy(body)
+            .to_ascii_lowercase()
+            .contains("content-transfer-encoding")
+    );
+}
+
+#[tokio::test]
 async fn a_multipart_member_a_part_cannot_carry_keeps_its_target_from_being_offered() {
     // A member no part can carry, or one the client refuses whatever its value, is no body
     // a pull offers: a required one omits the target, and an optional one is left out.
@@ -1290,7 +1337,13 @@ async fn a_changed_schema_is_reported_once_at_its_entry_and_a_new_operation_need
     }
     let sku = entry(&result, "Sku");
     assert_eq!(sku["status"], "stale");
-    assert_eq!(sku["change"], "dangerous");
+    assert_eq!(sku["change"], "breaking");
+    assert!(
+        sku["message"]
+            .as_str()
+            .unwrap()
+            .contains("/properties/name/enum")
+    );
     assert_eq!(
         sku["proposal"]["schema"]["properties"]["name"]["enum"],
         json!(["Standard_LRS", "Premium_LRS", "Standard_ZRS"])
@@ -1488,7 +1541,7 @@ async fn a_constant_pull_would_not_write_is_kept_as_the_authors() {
     let (result, _) = report(described(&document, &moved)).await;
     let list = entry(&result, "list.api");
     assert_eq!(list["status"], "stale", "{result}");
-    assert_eq!(list["change"], "dangerous");
+    assert_eq!(list["change"], "breaking");
     assert_eq!(
         list["proposal"],
         json!({"input": {"type": "object", "properties": {"q": {"type": "string", "maxLength": 64}},
@@ -1689,7 +1742,7 @@ async fn authored_maps_are_judged_around_what_pull_cannot_carry() {
     let (result, pulled) = report(document(&api)).await;
     let upload = entry(&result, "upload.api");
     assert_eq!(upload["status"], "stale", "{result}");
-    assert_eq!(upload["change"], "dangerous");
+    assert_eq!(upload["change"], "breaking");
     assert_eq!(
         upload["proposal"],
         json!({"input": {"type": "object", "properties": {
@@ -1698,7 +1751,7 @@ async fn authored_maps_are_judged_around_what_pull_cannot_carry() {
     );
     assert_eq!(
         upload["message"],
-        format!("The operation's input changes the member \"title\". {unsent} {lossy}")
+        format!("The operation's input adds \"/properties/title/maxLength\". {unsent} {lossy}")
     );
     assert!(pulled.complete());
 }
@@ -1795,10 +1848,7 @@ async fn an_output_map_gives_an_object_of_the_content_and_header_fields() {
     };
     // An output where the operation declares none only adds to what callers receive.
     for key in ["named", "spread", "optional"] {
-        assert_eq!(
-            entry(&result, &format!("{key}.api"))["change"],
-            "non-breaking"
-        );
+        assert_eq!(entry(&result, &format!("{key}.api"))["change"], "dangerous");
     }
     let string = json!({"type": "string"});
     assert_eq!(
@@ -1856,7 +1906,7 @@ async fn an_output_map_gives_an_object_of_the_content_and_header_fields() {
     let (result, _) = report(described(&applied, &api)).await;
     let spread = entry(&result, "spread.api");
     assert_eq!(spread["status"], "stale", "{result}");
-    assert_eq!(spread["change"], "dangerous");
+    assert_eq!(spread["change"], "breaking");
     assert!(
         spread["proposal"]["output"]["allOf"][1]
             .get("required")
@@ -1992,7 +2042,7 @@ async fn adapted_responses_and_native_inputs_are_the_authors() {
     );
     let native = entry(&result, "native");
     assert_eq!(native["status"], "stale");
-    assert_eq!(native["change"], "breaking");
+    assert_eq!(native["change"], "dangerous");
     // The declarations choose the media themselves, so `media` goes.
     assert_eq!(
         native["proposal"]["data"],
@@ -2056,7 +2106,7 @@ async fn referenced_form_schemas_and_members_serialize_like_inline_declarations(
             )
             .await;
             if media == "application/x-www-form-urlencoded" {
-                assert_eq!(wire.text(), Some("file=A&names=a+b&names=c"));
+                assert_eq!(wire.text(), Some("file=QQ%3D%3D&names=a+b&names=c"));
             } else {
                 let boundary = wire
                     .header("content-type")
@@ -2068,5 +2118,173 @@ async fn referenced_form_schemas_and_members_serialize_like_inline_declarations(
                 ).as_str()));
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn stale_schemas_use_the_compatibility_direction_of_each_slot() {
+    let object = json!({"type":"object","additionalProperties":false,
+        "properties":{"n":{"type":"string"}}});
+    let mut required = object.clone();
+    required["required"] = json!(["n"]);
+    let mut typed = object.clone();
+    typed["properties"]["n"]["type"] = json!("integer");
+    let mut added = object.clone();
+    added["properties"]["lot"] = json!({"type":"integer"});
+    let mut annotated = object.clone();
+    annotated["description"] = json!("Warehouse lot.");
+    for named in [false, true] {
+        for (input, output) in [(true, false), (false, true), (true, true)] {
+            let description = |schema: &Value| {
+                let mut api = json!({"openapi":"3.1.0","info":{"title":"Lots","version":"1"},
+                    "servers":[{"url":"https://lots.example"}],
+                    "paths":{"/lots":{"post":{"operationId":"lots","responses":{"200":{"description":"ok"}}}}}});
+                let reference = json!({"$ref":"#/components/schemas/Lot"});
+                let slot = if named {
+                    api["components"]["schemas"]["Lot"] = schema.clone();
+                    &reference
+                } else {
+                    schema
+                };
+                let operation = &mut api["paths"]["/lots"]["post"];
+                if input {
+                    operation["requestBody"] =
+                        json!({"required":true,"content":{"application/json":{"schema":slot}}});
+                }
+                if output {
+                    operation["responses"]["200"]["content"] =
+                        json!({"application/json":{"schema":slot}});
+                }
+                api
+            };
+            let document = adopted(KIND_31, &description(&object).to_string()).await;
+            for (schema, change) in [
+                (&typed, Some("breaking")),
+                (
+                    &required,
+                    Some(if input { "breaking" } else { "dangerous" }),
+                ),
+                (&added, Some("dangerous")),
+                (&annotated, None),
+            ] {
+                let (result, _) = report(described(&document, &description(schema))).await;
+                let row = entry(&result, if named { "Lot" } else { "lots.api" });
+                assert_eq!(
+                    row["change"].as_str(),
+                    change,
+                    "input {input} output {output} named {named}: {row}"
+                );
+                assert_eq!(
+                    row["status"],
+                    if change.is_some() { "stale" } else { "current" }
+                );
+                if named {
+                    assert_eq!(entry(&result, "lots.api")["status"], "current");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn requiring_or_removing_a_nested_named_schema_member_is_breaking() {
+    let mut api = parse(STORAGE);
+    api["components"]["schemas"]["Sku"]["properties"]["lot"] =
+        json!({"type":"object","properties":{"n":{"type":"integer"}}});
+    let document = adopted(KIND_31, &api.to_string()).await;
+    for (next, keyword) in [
+        (
+            json!({"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}),
+            "required",
+        ),
+        (json!({"type":"object","properties":{}}), "properties/n"),
+    ] {
+        api["components"]["schemas"]["Sku"]["properties"]["lot"] = next;
+        let (result, _) = report(described(&document, &api)).await;
+        let row = entry(&result, "Sku");
+        assert_eq!(row["change"], "breaking", "{row}");
+        assert!(
+            row["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("/properties/lot/{keyword}")),
+            "{row}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_first_optional_property_of_a_closed_named_schema_is_dangerous() {
+    let mut api = parse(STORAGE);
+    api["components"]["schemas"]["Sku"] = json!({"type":"object","additionalProperties":false});
+    let document = adopted(KIND_31, &api.to_string()).await;
+    api["components"]["schemas"]["Sku"]["properties"] = json!({"lot":{"type":"integer"}});
+    let (result, _) = report(described(&document, &api)).await;
+    let row = entry(&result, "Sku");
+    assert_eq!(row["change"], "dangerous", "{row}");
+    assert!(row["message"].as_str().unwrap().contains("/properties/lot"));
+}
+
+#[tokio::test]
+async fn wild31_selects_json_and_refuses_an_ndjson_success() {
+    let api = json!({"openapi":"3.1.0","info":{"title":"wild31","version":"1"},
+    "servers":[{"url":"https://wild.example"}],"paths":{"/items":{"get":{"operationId":"items","responses":{
+        "200":{"description":"ok","content":{"application/x-ndjson":{},"application/json":{"schema":{"type":"object"}}}},
+        "404":{"description":"missing","content":{"application/problem+json":{}}}
+    }}}}});
+    let pulled = pulled(KIND_31, &api.to_string()).await;
+    let offer = Offer::new(&pulled);
+    assert_eq!(offer.data("items")["responseMedia"], "application/json");
+    assert_eq!(offer.operation("items")["output"], json!({"type":"object"}));
+    let binding = "items.api";
+    let before = edit(
+        &pulled.document,
+        &[Edit::remove(&[
+            "bindings",
+            binding,
+            "data",
+            "responseMedia",
+        ])],
+    );
+    let (report, _) = report(before).await;
+    let row = entry(&report, binding);
+    assert_eq!(row["status"], "stale");
+    assert_eq!(row["change"], "dangerous");
+    assert_eq!(row["proposal"]["data"]["responseMedia"], "application/json");
+    assert!(
+        row["message"]
+            .as_str()
+            .unwrap()
+            .contains("projected the output from that type")
+    );
+    for failure in [false, true] {
+        let doc = if failure {
+            edit(
+                &pulled.document,
+                &[Edit::set(
+                    &["bindings", binding, "data", "failure"],
+                    value(&json!(["404"])),
+                )],
+            )
+        } else {
+            pulled.document.clone()
+        };
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(
+            seen.clone(),
+            reply(200, Some("application/x-ndjson"), "{}\n"),
+        ));
+        let error = sdk::values(&provider, BindingRequest::new(doc, binding), &["{}"])
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), openbindings_openapi::CODE_RESPONSE);
+        assert_eq!(
+            seen.borrow()[0].header("accept"),
+            Some(if failure {
+                "application/json, application/problem+json"
+            } else {
+                "application/json"
+            })
+        );
     }
 }

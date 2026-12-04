@@ -31,7 +31,7 @@ pub(crate) enum Content {
     Labelled(Vec<u8>),
     /// `multipart/form-data` fields, which the client frames.
     Multipart(Vec<crate::form::Field>),
-    /// A checked OA30-017 multipart body framed from composed schema facts.
+    /// A checked OA30-017 or OA31-079 multipart body framed from composed schema facts.
     FramedMultipart(Vec<u8>, String),
 }
 
@@ -164,8 +164,8 @@ pub(crate) fn content(
                 .into(),
         )),
         Row::Multipart => crate::form::multipart(body, form, limits).map(|(fields, attempt)| {
-            if form.composed_30 {
-                let (bytes, boundary) = crate::form::frame_composed_30(fields, attempt);
+            if form.adapter_framed {
+                let (bytes, boundary) = crate::form::frame_parts(fields, attempt);
                 Content::FramedMultipart(bytes, boundary)
             } else {
                 Content::Multipart(fields)

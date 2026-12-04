@@ -68,6 +68,21 @@ struct Variable {
     used: bool,
 }
 impl Server {
+    /// A dotted host in the first path segment is a common missing scheme.
+    pub fn relative_host(&self) -> bool {
+        let first = self.url.split(['/', '?', '#']).next().unwrap_or_default();
+        first.contains('.')
+            && first.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+    }
+
     /// Whether the URL as written names a scheme other than `http` or `https`, a server the
     /// kinds exclude (OA31-093, OA31-132).
     pub(crate) fn excluded(&self) -> bool {

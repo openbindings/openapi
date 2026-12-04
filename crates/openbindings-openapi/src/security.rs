@@ -43,7 +43,7 @@ pub(crate) enum Family {
 }
 impl Family {
     /// What a challenge says the credential is.
-    fn description(self) -> &'static str {
+    pub(crate) fn description(self) -> &'static str {
         match self {
             Self::Bearer => "A bearer token, sent in the Authorization header.",
             Self::Basic => {
@@ -184,6 +184,7 @@ pub(crate) struct Alternative {
     pub fields: BTreeSet<(&'static str, String)>,
     /// Each OAuth 2.0 or OpenID Connect scheme's `oauth2` annotation, as JSON text.
     pub oauth2: BTreeMap<String, String>,
+    pub descriptions: BTreeMap<String, String>,
     pub defective: bool,
     /// Whether it names a scheme the kinds exclude, which makes it unusable (OA31-098).
     pub excluded: bool,
@@ -206,7 +207,7 @@ pub(crate) struct Selection<'a> {
     pub totals: Totals,
 }
 
-/// The target's alternatives, ordered by their scheme names: each distinct scheme set
+/// The target's alternatives, in document order: each distinct scheme set
 /// once, at its first index, and the anonymous alternative when the target declares no
 /// security. `None` as the index means no alternative is elected in the client. The
 /// distinct sets were found once when the source was analyzed, so a call reads each once.
@@ -229,15 +230,18 @@ fn alternatives(profile: &Profile) -> Vec<(Vec<&str>, Option<usize>)> {
         })
         .collect()
 }
-/// Each distinct scheme set's first alternative, ordered by the set's scheme names
+/// Each distinct scheme set's first alternative, in document order
 /// (OA31-097: alternatives with the same set of names are one).
 pub(crate) fn distinct(security: &[Alternative]) -> Vec<usize> {
-    let mut first = BTreeMap::new();
-    for (index, alternative) in security.iter().enumerate() {
-        let names: Vec<&str> = alternative.schemes.keys().map(String::as_str).collect();
-        first.entry(names).or_insert(index);
-    }
-    first.into_values().collect()
+    let mut seen = BTreeSet::new();
+    security
+        .iter()
+        .enumerate()
+        .filter_map(|(index, alternative)| {
+            let names: Vec<_> = alternative.schemes.keys().collect();
+            seen.insert(names).then_some(index)
+        })
+        .collect()
 }
 /// The query name a credential of the alternative at `index` would share with a name only
 /// the input's values emit, when one would: a query API key named like an exploded object's
@@ -614,7 +618,10 @@ fn challenge(
                     .iter()
                     .map(|(name, family)| {
                         let secret = Secret {
-                            description: family.description(),
+                            description: profile.security[i]
+                                .descriptions
+                                .get(name)
+                                .map_or(family.description(), String::as_str),
                             basic: *family == Family::Basic,
                             oauth2: profile.security[i].oauth2.get(name).map(String::as_str),
                         };

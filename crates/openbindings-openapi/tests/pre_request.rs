@@ -248,6 +248,24 @@ async fn preflight_predicts_from_the_binding_and_context_alone() {
             .unwrap()
             .is_none()
     );
+    let bad_destination = request(
+        items.clone(),
+        Some(json!({"server":{"baseUrl":"ftp://invalid.test"}})),
+        KIND_31,
+    );
+    assert!(matches!(
+        provider.preflight_details(&bad_destination, &CancellationToken::new()),
+        Ok(PreRequest::Refused(_))
+    ));
+    let bad_token = request(
+        secured.clone(),
+        Some(json!({"credentials":{ORIGIN:{"Token":"bad token"}}})),
+        KIND_31,
+    );
+    assert!(
+        matches!(provider.preflight_details(&bad_token, &CancellationToken::new()),
+        Ok(PreRequest::Refused(r)) if r.code() == "credential-unsendable")
+    );
     // Refusals that hold whatever the input.
     for (binding, context) in [
         (
@@ -495,7 +513,7 @@ fn three_refusals_name_what_failed_and_never_a_supplied_value() {
         assert_eq!(
             message,
             format!(
-                "The body member at {at} cannot be sent as application/x-www-form-urlencoded: this media type sends the octets a string in canonical Base64 encodes, and the value is not one (OA31-073)."
+                "The body member at {at} cannot be sent as application/x-www-form-urlencoded: a URL-encoded binary field requires a canonical Base64 string (OA31-085, OA30-020)."
             )
         );
         assert!(!message.contains("not base64!"));

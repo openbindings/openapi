@@ -72,7 +72,8 @@ response's. To tell concurrent calls apart, bind a recording transport to each w
 **Diagnostics.** When a call ends with `openbindings.openapi.status`, or with
 `openbindings.openapi.response` after a final response, the adapter lends the host that
 response's diagnostics (OA31-134) through its transport's `Transport::diagnose`, once,
-just before the call ends, and in no other ending. Its default ignores them, so a closure
+just before the call ends. A complete redirect response that exceeds the redirect limit
+also reaches the hook with the limit as its reason. Its default ignores them, so a closure
 transport never sees them; a host that wants them implements the method on its transport
 type. `ResponseDiagnostics` gives:
 
@@ -93,7 +94,8 @@ type. `ResponseDiagnostics` gives:
   JSON under a JSON media type, with the line and byte column where it fails, text in a
   charset the kind does not read (OA31-074), or more than one `Content-Type`; for
   `openbindings.openapi.status`, that the status is not a 2xx the binding's `failure`
-  maps. It names the response's own media type and codings, never its content.
+  maps. For a stopped redirect it gives the destination origin that would receive the query
+  credential, or the number of redirects allowed by the limit.
 
 Diagnostics are the host's alone: they enter no value and no outcome, never change how the
 call ends, and the error carries none of them. They hold the responder's words, which can
@@ -113,6 +115,8 @@ input and sends nothing: from the binding and the context alone it returns the s
 credential challenge a call would meet, `None` when the call needs neither, or
 `ERR_REFUSED` when every call of the binding with that context is refused. A call may
 still refuse its input before any challenge, and only the call meets a 401.
+A host can call `OpenApi::preflight_details(&request, &cancellation)` for the same
+input-independent decision and inspect a refusal's code and message.
 
 **Refusals.** A call refused before any request ends with `ERR_REFUSED` and no data, the
 portable record (K5). The reason stays outside that record: `OpenApi::pre_request(&request,
@@ -162,6 +166,7 @@ with: A refusal can also provide its OA31-135 class through `class()`.
 | `path-dot-segment` | The path whose expansion holds a `.` or `..` segment (OA31-068) |
 | `path-segment-empty` | The path parameter whose expansion is an empty segment (OA31-068) |
 | `request-body-dialect-unusable` | The media type whose form has a property schema of another dialect (OA31-079) |
+| `response-media-unmatched` | The selected `responseMedia` matches no applicable 2xx content key (OA31-105) |
 | `request-media-unchosen` | The binding's `media` or the declarations, and the declared keys (OA31-033, OA31-035) |
 | `request-media-unimplemented` | The media type the client cannot read |
 | `request-unbuildable` | What the client reports, and the setting that would admit the request |
@@ -282,8 +287,8 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus runs beside
 it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 430 vectors give 360 passes and 67 refusals, with 3 known differences,
-and the 3.0 delta corpus's 60 vectors give 56 passes and 3 refusals, with 1 known difference. Every vector that does not pass is listed with its reason in
+the 3.1 corpus's 451 vectors give 383 passes and 67 refusals, with 1 known difference,
+and the 3.0 delta corpus's 60 vectors give 57 passes and 3 refusals. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` or `tests/fixtures/conformance-30/COVERAGE.txt`.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
 the challenge's schema requires, proceeds: it is not refused, and its request goes to the
@@ -370,6 +375,7 @@ add the request media, member maps and response keys:
 | `path` | A string starting with `/` | An exact key of the entry document's Paths Object |
 | `method` | `get`, `put`, `post`, `delete`, `options`, `head`, `patch` or `trace` | The Path Item field holding the target |
 | `media` | A concrete media type, not a range, with no CR, LF or `boundary` parameter | The request content's media type, when the declarations do not decide it ([request media](#request-media)) |
+| `responseMedia` (3.1) | A concrete media type with no `*`, CR, LF or `q` parameter | Selects the representation of final 2xx content (OA31-024, OA31-105, OA31-117) |
 | `input` | A member map, or a JSONata string | How the operation's input becomes the native request ([the native request](#the-native-request)) |
 | `output` | A member map, or a JSONata string | How a final 2xx becomes the output value ([outcomes](#outcomes)) |
 | `failure` | Distinct response keys for 3xx, 4xx or 5xx (`"404"`, `"4XX"`), or a JSONata string | Which final non-2xx responses become output values ([outcomes](#outcomes)) |
@@ -711,8 +717,11 @@ With `media`, a concrete media type, the applicable declared key is the most spe
 matching it (RFC 9110 section 12.5.1), and `Content-Type` is `media` as written, but for
 the UTF-8 label some text types take (below). A key
 matches when its type and subtype equal `media`'s or are wildcards, and `media` carries
-each of the key's parameters with an equal value. `type/subtype` ranks before `type/*`,
-which ranks before `*/*`; within a rank, a key with more parameters is more specific, and
+each of the key's parameters with an equal value. Under 3.1, `type/*+suffix` also matches
+a subtype ending in that suffix including the plus sign, within the same top-level type.
+The client uses the same ranking during request preparation (Q340 and Q341).
+An exact subtype ranks before a suffix match, then `type/*`, then `*/*`.
+Within a rank, a key with more parameters is more specific, and
 two equally specific keys tie, so no body is sent. Types, subtypes, parameter names and a
 `charset` value compare ignoring ASCII case, other values exactly, and a quoted value
 equals the same unquoted one. So `"media": "application/ld+json; profile=\"p\""` applies
@@ -771,7 +780,7 @@ and values percent-encoded as in a query (a space `%20`, `*` `%2A`, `~` as writt
 under `allowReserved` its values as a query parameter's are. Any
 other member is its value under its Encoding Object's `contentType`, or OAS's default for
 its property schema (`object` JSON, `string`, `number`, `integer` or `boolean` text, any
-other schema without `type` Base64 octets, none by the value's JSON type), with JSON
+schema admitting every type Base64, several types or no schema by the value's JSON type), with JSON
 compact and its members sorted. A member whose schema declares `contentEncoding`, whatever
 its `type`, is its own text and is never decoded, even beside a `contentType`, so a list or
 range there changes nothing (OA31-085, rulings R3-10 and R3-13), and so is each item of an
@@ -779,8 +788,7 @@ array value whose `items` declares `contentEncoding`, whatever the property's `t
 (ruling R3-12). An array value takes its coding from `items` alone: under a property schema
 that declares `contentEncoding` and `items` that do not, or no `items`, its items take the
 member's media type, so beside an octet `contentType`, or under the default for a `string`
-with `contentEncoding` or a schema without `type`, each is the octets its Base64 encodes
-(Q299). A member's name and value
+with `contentEncoding` or a schema admitting every type, each URL-encoded field carries its canonical Base64 text (Q299). A member's name and value
 take the URL Standard's `application/x-www-form-urlencoded` serializer: a space `+`, ASCII
 alphanumerics and `*-._` as themselves, every other octet `%HH`, and a line break in text
 `%0D%0A` (ruling R3-5). An array member is one field per item under its media type,
@@ -817,7 +825,8 @@ member's part carries `Content-Disposition: form-data; name="<name>"`, with
 `filename="blob"` when its media type falls in the content table's last row, and
 `Content-Type` with that media type; its content is the value's octets under it, text as
 written. The adapter gives the client each part's name, media type and octets, or under
-OAS's default its value, and the client frames them and chooses a boundary that occurs in
+OAS's default its value, and the client frames them. For composed members the adapter frames the parts itself.
+Both choose a boundary that occurs in
 none of them, trying `openapi-boundary-` and 16 hexadecimal digits counting up. The adapter
 charges the body as the client does before any challenge: its framing against
 `limits.body_bytes`, its copied names against `limits.form_metadata_bytes`, the client's
@@ -834,12 +843,10 @@ member or its member name holding `[` or `]`, cannot be sent, with or without
 `allowReserved`; a percent-encoded triple is data. The adapter checks and charges the
 pairs, and gives the client the member's value to serialize. A part name that is not
 ASCII or holds `"`, `\` or a control
-character, a part whose schema declares `contentEncoding`, the member's property schema or,
-for a member whose value is an array, its `items` alone, whatever `type` they declare, in
-either branch (OA31-084, rulings R3-10 to R3-12), text in a
+character, a part declaring a coding other than `7bit`, `8bit` or `binary`, text in a
 charset other than UTF-8 or US-ASCII, and non-ASCII text under `charset=us-ascii` cannot be sent; text with no
 `charset`, a style-branch part's included, is sent as its UTF-8 octets, which RFC 7578
-reads in the form's charset. A property `type` that includes
+reads in the form's charset. Under OA31-084 either branch reads an identity coding on the member or, for an array value, its item schema. The three coding names compare ignoring ASCII case. Pull projects canonical Base64 text. Each non-null value sends its decoded octets in one part under the member name, with the usual branch headers and no `Content-Transfer-Encoding`. A property `type` that includes
 `"null"` chooses by its other type. A required Encoding header other than `Content-Type`
 makes the request body unusable, and so, in either form, does a `contentType` that is not
 a media type, even for a member not sent. A member whose media type OAS's defaults take
@@ -851,10 +858,9 @@ part's value, its text as a JSON string or its compact JSON, so that it chooses 
 adapter's; where it would choose another, the part is refused before any challenge (see
 [what waits on the client](#what-waits-on-the-client)). Refused for now: an Encoding
 header reached through `$ref`, which may be required, and the same schema forms as
-form-urlencoded, in either branch. The client reads a schema of the body
-for every media-branch member, and of the part, and reads no fact of one holding `allOf`,
-`anyOf`, `oneOf`, `not`, `if`, `then` or `else`, or of a `false` schema; such a member is
-refused before any challenge (see [what waits on the client](#what-waits-on-the-client)).
+form-urlencoded, in either branch. For a 3.1 property or item, the adapter reads type constraints through
+`$ref`, `allOf`, `oneOf` and `anyOf` (OA31-079). A single non-null type chooses
+the same row as its inline declaration. The adapter frames composed parts directly.
 
 For 3.0, OA30-017 reads a form property or item’s type and format through `allOf` and
 Reference Objects. Conflicts that give no default refuse a supplied member without an
@@ -889,7 +895,13 @@ part as in 3.1.
 
 ### Fields the kinds set
 
-- **`Accept`** lists the distinct media ranges of the target's Response Objects, every
+- With the 3.1 binding member `responseMedia`, **`Accept`** lists the selected type and
+  media for statuses selected by an array `failure`. Exact status declarations take
+  precedence over a range and then `default`. At least one effective 2xx content key
+  must match the selection. A final 2xx with content must match its type, subtype and
+  selected parameters or the call ends with `openbindings.openapi.response`. A missing
+  Content-Type means `application/octet-stream`.
+- Without a selection, **`Accept`** lists the distinct media ranges of the target's Response Objects, every
   status and `default`, references resolved, each in one spelling: lowercase type,
   subtype and parameter names, a lowercase `charset` value, parameters in ascending order
   of name, `; ` between, and a value quoted only when a token cannot hold it. Equal
@@ -1122,9 +1134,9 @@ credential it names under the destination's canonical origin, whether or not som
 supplied already; the anonymous alternative requires `security: []` alone. Alternatives
 are titled `oneOf` branches, told apart by their sets, so an answer to one never satisfies
 another; the server fields are required once, beside the `oneOf`, so a caller answers with
-them and one branch. A single alternative is the schema itself. Credentials are
-`writeOnly` strings whose `description` says whether a bearer token or an API key is
-meant. A declared server's branch is titled by its URL and carries the document's own
+them and one branch. A single alternative is the schema itself. Bearer tokens and API
+keys are `writeOnly` strings with a description of the credential. Basic asks for a
+plain string user name and a `writeOnly` string password. A declared server's branch is titled by its URL and carries the document's own
 `description` of it. Messages and other titles are fixed text whose only variable parts
 are canonical origins and scheme names; no response text and no secret appears. Every challenge is written
 incrementally within `Options.result_bytes`; one that would not fit refuses with
@@ -1270,13 +1282,15 @@ nor a pull needs or stores secrets.
   to loopback addresses. `DirectLoopback::None` is the default and leaves HTTP bearer
   alternatives unusable. API keys and Basic can travel in clear over HTTP.
 - **Challenges.** A challenge asks for each credential under the destination origin, as
-  a `writeOnly` string, or for Basic as an object of two `writeOnly` strings. For an
+  a `writeOnly` string, or for Basic as an object with a plain string `username`
+  and a `writeOnly` string `password`. For an
   `oauth2` or `openIdConnect` scheme the property carries the context interface's
   `oauth2` annotation with the document's facts: the authorization code flow's endpoints,
   else the implicit flow's `authorizationUrl` and the client credentials or password
   flow's `tokenUrl`; OpenID Connect's discovery document as `metadataUrl`; and the scopes
   the alternative names, with the descriptions a flow gives them. These URLs are the
-  document's claims, so only absolute `https` URLs are carried, and a scheme declared in a
+  document's claims. A credential challenge carries absolute HTTPS URLs and HTTP
+  URLs on `localhost`, `127.0.0.0/8` or `::1` (OA31-102). A scheme declared in a
   resource obtained by reference, which is live input, gets no annotation.
 - **`security`** is an exact set of source-declared names with no duplicates and no
   ordering requirement, and it is optional: without it the alternative is chosen by the
@@ -1349,8 +1363,8 @@ serialization, without the fragment, as the kinds do (OA31-114).
   whenever no `contentType` is declared. It also reads a fact of the body schema for
   every media-branch member, and of each part's schema whatever its media type, and
   reads none of a schema holding `allOf`, `anyOf`, `oneOf`, `not`, `if`, `then` or `else`
-  or of a `false` schema. The adapter frames composed 3.0 property and item schemas
-  under OA30-017. The client
+  or of a `false` schema. The adapter frames composed property and item schemas
+  under OA30-017 and OA31-079. The client
   follows a 3.1 `$dynamicRef`, which the adapter does not read. Its schema index refuses
   each such schema, the body schema included, that is not a schema node (an object, or in
   3.1 a boolean) and, in 3.1, one holding `$schema` where no resource begins, or where one
@@ -1404,7 +1418,7 @@ caller can choose the host ([destinations](#embedding)). The source data schema 
 `openapi` names the kind's minor version, or a string of JSON or YAML text) and
 `location` (an absolute URI with no fragment), at least one of them, as an `anyOf` of
 `required` clauses. The binding data schema describes `path`, a lowercase `method`,
-`media`, `input` and `output` each as a member map or a JSONata string, and `failure` as
+request `media`, success `responseMedia` under 3.1, `input` and `output` each as a member map or a JSONata string, and `failure` as
 distinct 3xx, 4xx or 5xx response keys or a JSONata string. Both schemas are closed but for members
 beginning `x-`, matching what the kinds admit. The binding schema includes the kinds'
 JSONata expressions, which this adapter refuses until it has an evaluator.
@@ -1512,8 +1526,8 @@ form-urlencoded body is offered unless this implementation sends nothing under i
 its members, for example when the Media Type schema reference cannot be resolved, or
 in 3.1 when a referenced property has an unsupported dialect or conflicting types. A `multipart/form-data`
 body is offered only when every member its schema declares can be sent as a part: one in
-a part it cannot carry (one not typed `array` whose schema declares `contentEncoding` in
-3.1, or an array-typed one whose `items` declares it, in either branch, or likewise
+a part it cannot carry (one not typed `array` with an excluded `contentEncoding` in
+3.1, or an array-typed one whose `items` declares an excluded coding, in either branch, or likewise
 `format: byte` in 3.0, a name outside
 printable ASCII, a style combination OAS does not define) or one the client
 refuses whatever its value ([what waits on the client](#what-waits-on-the-client)), such
@@ -1551,8 +1565,13 @@ array of such strings, since its value is the canonical Base64 of the octets sen
 
 ### Output
 
+For a 3.1 target that offers multiple success representations, pull writes a concrete
+`responseMedia` and projects the matching success schemas. It prefers application/json,
+then other JSON, text, then bytes, breaking ties by canonical spelling. It leaves the
+selector absent for a single representation or when every key is a range.
+
 The output comes from the documented success responses: each exact 2xx code in
-ascending order, then `2XX`, and `default` only when no 2xx is declared. Each response's
+ascending order, then `2XX` or a `default` that can cover a remaining 2xx status. Each response's
 media keys give what the kinds' response reading (OA31-121) yields for content of that
 type: a JSON type, `application/json`, `text/json` or any `+json` subtype, its schema
 (any value without one); `text/*`, or any other type with a `charset` parameter, a form or multipart
@@ -1587,7 +1606,9 @@ gains a meaning it did not have. What cannot be carried is left out and the addi
 discloses it as `openbindings.openapi.schema-not-projected`: a reference that does not
 resolve here, a dynamic reference that needs runtime scope, a schema in a dialect other
 than OAS 3.1's or JSON Schema 2020-12 (written as `{}`), or a keyword value JSON Schema
-2020-12's meta-schemas reject. A schema whose only content is such a reference is written
+2020-12's meta-schemas reject. Pull translates legacy pattern escapes such as `\_` to
+`_` when they mean the same thing in Unicode mode. When it cannot preserve the
+pattern it leaves it out and names the `pattern` pointer. A schema whose only content is such a reference is written
 as `{}`, which every value satisfies, so the projection claims nothing the source does not:
 the kinds read the request by each value's own JSON type and a response by its media
 (OA31-121), and a response schema is not among a target's dependencies (OA31-023).
@@ -1600,9 +1621,8 @@ or under a media range;
 parameter left out because its value could not be sent, naming it, with `details` holding
 its `in`, `name` and rule; `parameter-constant-unsendable` for each required parameter whose
 one admitted value a call would refuse, such as `null` or an empty path segment, kept as a
-member rather than a constant; `form-member-octets` for each form member whose property
-schema has no `type`, which OAS's default sends as `application/octet-stream` (OA31-078), so
-its value is a Base64 string whose decoded octets are sent; `schema-not-projected` also for
+member rather than a constant; `form-member-octets` for each form member that takes Base64,
+with the Base64 text in a URL-encoded field and the decoded bytes in a multipart part; `schema-not-projected` also for
 a text request body whose schema says more than that it is a string; `request-body-not-sendable` for an
 optional request body left out because no body could be sent under its form, or under any
 media it declares; and `server-base-url-required` for a target whose every effective server
@@ -1660,7 +1680,7 @@ declare `required: true`, `request-charset-unsendable` (`OA31-074`) for a requir
 every key of which is text in another charset than UTF-8 or US-ASCII, the form rules
 naming the member or Encoding Object at fault, `form-content-type-unusable` (`OA31-078`),
 `form-header-unusable` (`OA31-083`) and `form-part-unsendable` for a member the body
-requires whose part declares a content coding (`OA31-084`, or `OA30-019` under the 3.0
+requires whose part declares an excluded content coding (`OA31-084`, or `OA30-019` under the 3.0
 kind), and `security-header-unusable` (`OA31-098`), naming each alternative's schemes and
 the scheme, header or field at fault. Under the 3.0 kind a `mutualTLS` scheme is
 malformed (`OA30-024`) and disables only the alternatives naming it. A reason several rules decide names the rule that
@@ -1693,8 +1713,10 @@ schemas, its request body and its media's schemas, its Response Objects and the 
 schemes its requirements name. A `schema-not-projected` disclosure names what the schemas
 it left out need, and a `request-body-not-sendable` one what the request body needs. Each
 resource is named by its absolute URI, resolved against the base of the document or
-schema holding the reference (OA31-019), without its fragment or any userinfo; each
-reference with no base is named as written, and so is each relative `$id` with no base,
+schema holding the reference (OA31-019), with its fragment and without userinfo. The report gives the source pointer. Each loss or omission that names missing files also lists
+their fragment-free URIs in `details.inventory.requiredResources`. A relative file with no
+base uses its relative spelling. When an offered input lacks an external schema, the warning explains how to bundle the description and pull it again to check the input. Each
+reference with no base is named as written, as is each relative `$id` with no base,
 in place of the reference that reaches its schema. The classification and code stay what they
 were: the target is still omitted, or the schema still left out. A report is exhaustive when the
 supplied resources establish every interaction; otherwise its limitation is
@@ -1766,19 +1788,19 @@ can see. The report stays incomplete and blocks `--prune`.
 | --- | --- |
 | Member map, data and schemas as pull would write them now, `x-` members, the author's response adaptation and an author's `media` for pull's key aside | `current` |
 | A side pull writes that differs | `stale`, proposing that side's binding data and schemas whole |
-| An author's member map whose slots name a parameter the target no longer declares, or lack a newly required parameter or body, or whose `media` the declarations now reject or need | `stale`, proposing that change to the data, `change: breaking`, and the input the repaired map gives where the operation's differs; a `media` goes with the request body |
+| An author's member map whose slots name a parameter the target no longer declares, or lack a newly required parameter or body, or whose `media` the declarations now reject or need | `stale`, proposing that change to the data and the input the repaired map gives where the operation's differs; a `media` goes with the request body |
 | An author's member map that such a change would still leave unusable, as a call admits a binding | `unassessed`, `binding-repair-unavailable` |
 | An author's member map giving the operation's input | `current` |
 | An author's member map giving another input | `stale`, proposing that input |
 | An author's member map with `"*"` beside members the body's schema may not admit, or gathering a body pull has no schema for | `unassessed`, `input-map-not-assessed`, saying which |
 | Input passed as the native request | `unassessed`, `input-not-mapped` |
 | An author's output member map giving the operation's output | `current` |
-| An author's output member map giving another output | `stale`, proposing that output; `non-breaking` where the operation declares none, `dangerous` otherwise |
+| An author's output member map giving another output | `stale`, proposing that output with its directional change class |
 | An author's output member map with `"*"` where not every success response declares content, or beside header members the content's schema may not admit; or `failure`, with an operation output other than the 2xx's | `unassessed`, `output-adapted`, saying which |
 | A side differing only in members pull cannot judge | `unassessed`, `only-unjudged-members`, naming each member |
 | A matching whole-output external reference with current binding data and input, as described above | `unassessed`, `only-unjudged-members`, naming the absolute URI |
 | A side differing in other parts too | `stale`, proposing the side with the operation's own schema for each such member; the message names them |
-| Any stale binding | Its message names what differs: the binding data's members and member map slots, the members the operation's input or output gains, loses or changes, and what it now requires or no longer requires |
+| Any stale binding | Its message names what differs: the binding data's members and member map slots, the members the operation's input or output gains, loses or changes, and the nested keyword pointers and required names that differ |
 | A pull-written output that differs where the projection leaves part of a source schema out, or a side that differs where no member can be told apart | `unassessed`, `schema-contract-not-projected` |
 | A target this implementation cannot represent | `unassessed`, with its reason |
 | Data carrying a JSONata expression | `unassessed`, `adaptation-unimplemented` |
@@ -1786,18 +1808,22 @@ can see. The report stays incomplete and blocks `--prune`.
 | A `path` and `method` naming no target the source enumerates | `unmatched`, `target-absent` |
 | Any other data | `unmatched`, `binding-data-unrecognized` |
 
-A proposal's `change` is `non-breaking` when the new input only adds optional members, or
-an output appears where none was declared; `breaking` when it leaves out a member,
-requires a new one at any depth (a top-level member, or a member of an object schema the
-input reaches through `properties` and `items`, where a reference spelled alike on both
-sides is judged at the schema's own entry), removes the output, or changes an author's
-data, since a caller that satisfied the old input may fail (the source-puller
-interface's `breaking`); `dangerous` otherwise. A proposal that changes a constant every request carries, adding, removing or
-changing one, is `dangerous` at least, whatever the input's change. A proposal never carries the operation's `description`, the binding's
+Pull uses the SDK's directional schema comparison to classify an established difference.
+The existing operation is the target contract and the proposed realization is the candidate.
+The proposed input must accept every input the old contract accepted. The existing output
+must admit every output the proposal can produce. An incompatible verdict is `breaking`.
+Other differences are `dangerous`, including a compatible change, a data-only repair and
+a slot present on only one side. An indeterminate or failed directional comparison gives
+`dangerous` because incompatibility has not been established. If the earlier identity
+comparison cannot establish a difference, the existing row remains `unassessed`.
+A proposal never carries the operation's `description`, the binding's
 `preference` or `idempotent`, or the author's `x-` members, response adaptation and
-`media` for pull's key, which it keeps. Each `schemas` entry the document already holds under a key a report entry
-relies on is listed too: `current`, or `stale` with the schema pull would write
-(`dangerous`). Comparisons follow the comparison profile's identical mode with the source
+`media` for pull's key, which it keeps. Each `schemas` entry the document already holds
+under a key a report entry relies on is listed too. A `stale` named schema includes the
+proposed schema and the JSON Pointers that differ. A named schema uses the directions of
+the projected slots that reach it, including through another named schema. An incompatible
+verdict in either applicable direction is `breaking`. Identity comparisons follow the
+comparison profile's identical mode with the source
 puller's reference rule: a reference to a relocated key, spelled the same at the same
 place on both sides, is a leaf, so a change behind it is reported once, at the schema's
 own entry; every other reference is followed. When corresponding references show that a

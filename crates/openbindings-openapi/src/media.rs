@@ -134,7 +134,7 @@ impl Media {
     pub fn concrete(&self) -> bool {
         !self.kind.contains('*') && !self.subtype.contains('*')
     }
-    /// Whether the client's media parser reads this media type or range too. RFC 9110 admits
+    /// Whether the client reads this media type or ordinary wildcard range. RFC 9110 admits
     /// a parameter named twice, and a `*` inside a type or subtype token other than a range's
     /// own `*`, as in `application/x*y`, both of which the client refuses. Such a media type
     /// is one the kinds send, so a part, a binding `media` or a declared key holding one is
@@ -142,6 +142,19 @@ impl Media {
     pub fn client_reads(&self) -> bool {
         let inside = |token: &str| token != "*" && token.contains('*');
         !self.repeated && !inside(&self.kind) && !inside(&self.subtype)
+    }
+    /// The pinned client also reads structured-suffix keys in a declaration. Only
+    /// the 3.1 kind currently uses them for media selection.
+    fn readable_key(&self, openapi31: bool) -> bool {
+        self.client_reads() || openapi31 && self.suffix_key() && !self.repeated
+    }
+    fn suffix_key(&self) -> bool {
+        self.kind != "*"
+            && !self.kind.contains('*')
+            && self
+                .subtype
+                .strip_prefix("*+")
+                .is_some_and(|suffix| !suffix.is_empty() && !suffix.contains(['*', '+']))
     }
     /// The lowercase top-level type.
     pub fn kind(&self) -> &str {
@@ -166,6 +179,15 @@ impl Media {
     /// content, and represents no `content` parameter, under `text/json`.
     pub fn client_json(&self) -> bool {
         self.json() && !self.is("text", "json")
+    }
+    pub fn same_type(&self, kind: &[u8], subtype: &[u8]) -> bool {
+        self.kind.as_bytes().eq_ignore_ascii_case(kind)
+            && self.subtype.as_bytes().eq_ignore_ascii_case(subtype)
+    }
+    pub fn parameters(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.parameters
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
     }
     /// The first value of the parameter `name`, which is lowercase.
     pub fn parameter(&self, name: &str) -> Option<&str> {
@@ -201,21 +223,26 @@ impl Media {
     }
     /// How specifically this declared key matches the concrete `media`: its rank, a range
     /// below a concrete type, then its number of parameters. `None` when it does not match.
-    fn rank(&self, media: &Self) -> Option<(u8, usize)> {
+    pub fn rank(&self, media: &Self, suffix_keys: bool) -> Option<(u8, usize)> {
         #[cfg(test)]
         KEYS.with(|c| c.set(c.get() + 1));
-        let matches = (self.kind == "*" || self.kind == media.kind)
-            && (self.subtype == "*" || self.subtype == media.subtype)
-            && self
-                .parameters
-                .iter()
-                .all(|(n, v)| media.parameter(n) == Some(v.as_str()));
-        matches.then(|| {
-            (
-                u8::from(self.kind != "*") + u8::from(self.subtype != "*"),
-                self.parameters.len(),
-            )
-        })
+        let rank = if self.kind == "*" {
+            0
+        } else if self.kind != media.kind {
+            return None;
+        } else if self.subtype == media.subtype {
+            3
+        } else if self.subtype == "*" {
+            1
+        } else if suffix_keys && self.suffix_key() && media.subtype.ends_with(&self.subtype[1..]) {
+            2
+        } else {
+            return None;
+        };
+        self.parameters
+            .iter()
+            .all(|(n, v)| media.parameter(n) == Some(v.as_str()))
+            .then_some((rank, self.parameters.len()))
     }
     /// The one spelling `Accept` uses: lowercase type, subtype and parameter names, a
     /// lowercase `charset` value, parameters in ascending order of name, `; ` between, and a
@@ -280,20 +307,99 @@ pub(crate) fn valid(media: &str) -> bool {
     !media.contains('*') && Media::parse(media).is_some_and(|m| m.concrete() && !m.defective())
 }
 
-/// The `Accept` field from the target's response media keys, `Ok(None)` when none are
-/// declared: each key in its canonical spelling, equal spellings once, in ascending order of
-/// that spelling, joined by `, ` without weights. A key that is not a media range, or that
-/// carries `q`, makes the target unusable.
-pub(crate) fn accept<'k>(keys: impl Iterator<Item = &'k str>) -> Result<Option<String>, ()> {
-    let mut ranges = std::collections::BTreeSet::new();
-    for key in keys {
-        let media = Media::parse(key).ok_or(())?;
-        if media.parameter("q").is_some() {
-            return Err(());
+fn accept_field(ranges: std::collections::BTreeSet<String>) -> Option<String> {
+    (!ranges.is_empty()).then(|| ranges.into_iter().collect::<Vec<_>>().join(", "))
+}
+
+/// Canonical response media by Responses Object key. Empty content is kept so an
+/// exact response with no media still takes precedence over a range or default.
+pub(crate) struct ResponseMedia {
+    all: Option<String>,
+    keys: std::collections::BTreeMap<String, Vec<String>>,
+}
+impl ResponseMedia {
+    pub fn read(
+        d: &dynamic_openapi_client::inspect::EffectiveOperationDescription,
+        openapi31: bool,
+    ) -> Result<Self, ()> {
+        let mut keys = std::collections::BTreeMap::new();
+        let mut all = std::collections::BTreeSet::new();
+        for response in &d.responses {
+            let mut ranges = Vec::new();
+            let content = response.declaration.target.get("content");
+            for (key, _) in content
+                .iter()
+                .flat_map(|v| v.members().into_iter().flatten())
+            {
+                let canonical = Self::key(key, openapi31).ok_or(())?;
+                all.insert(canonical.clone());
+                ranges.push(canonical);
+            }
+            keys.insert(response.status.clone(), ranges);
         }
-        ranges.insert(media.canonical());
+        let all = accept_field(all);
+        Ok(Self { all, keys })
     }
-    Ok((!ranges.is_empty()).then(|| ranges.into_iter().collect::<Vec<_>>().join(", ")))
+    pub fn key(key: &str, openapi31: bool) -> Option<String> {
+        let media = Media::parse(key)?;
+        if media.parameter("q").is_some() || !media.readable_key(openapi31) {
+            return None;
+        }
+        let canonical = media.canonical();
+        crate::analysis::field_value(&canonical).then_some(canonical)
+    }
+    fn covering(&self, statuses: impl Iterator<Item = u16>) -> std::collections::BTreeSet<&str> {
+        let mut declarations = std::collections::BTreeSet::new();
+        for code in statuses {
+            let exact = code.to_string();
+            let class = format!("{}XX", code / 100);
+            if let Some((key, _)) = [exact.as_str(), &class, "default"]
+                .into_iter()
+                .find_map(|key| self.keys.get_key_value(key))
+            {
+                declarations.insert(key);
+            }
+        }
+        declarations
+            .into_iter()
+            .flat_map(|key| self.keys[key].iter().map(String::as_str))
+            .collect()
+    }
+    pub fn supports(&self, selected: &Media) -> bool {
+        self.covering(200..300)
+            .iter()
+            .any(|key| Media::parse(key).is_some_and(|m| m.rank(selected, true).is_some()))
+    }
+    pub fn accept(
+        &self,
+        data: &crate::binding::BindingData<'_>,
+    ) -> Option<std::borrow::Cow<'_, str>> {
+        let Some(selected) = &data.response_media else {
+            return self.all.as_deref().map(std::borrow::Cow::Borrowed);
+        };
+        let mut ranges = if data.failure.is_empty() {
+            std::collections::BTreeSet::new()
+        } else {
+            self.covering((300..600).filter(|&code| data.failure.iter().any(|f| f.matches(code))))
+        };
+        let chosen = selected.canonical();
+        ranges.insert(&chosen);
+        Some(std::borrow::Cow::Owned(
+            ranges.into_iter().collect::<Vec<_>>().join(", "),
+        ))
+    }
+    pub fn retained_bytes(&self) -> usize {
+        self.keys.iter().fold(
+            self.all.as_ref().map_or(0, String::len),
+            |n, (key, ranges)| {
+                ranges
+                    .iter()
+                    .fold(n.saturating_add(key.len() + 64), |n, s| {
+                        n.saturating_add(s.len() + 24)
+                    })
+            },
+        )
+    }
 }
 
 /// One declared key: as written, and as read, with its Media Type Object's `schema` and
@@ -330,7 +436,7 @@ pub(crate) struct Form<'a> {
     /// on `format` and its Schema Object's one `type` name.
     pub openapi30: bool,
     pub conflicts: Option<&'a std::collections::BTreeMap<String, crate::form_schema::Conflict>>,
-    pub composed_30: bool,
+    pub adapter_framed: bool,
 }
 
 /// A declared request body's media keys.
@@ -378,7 +484,7 @@ impl RequestMedia {
             {
                 key.described = Some(next);
                 next += 1;
-            } else if key.media.client_reads() {
+            } else if key.media.readable_key(!openapi30) {
                 media.unusable = true;
             }
         }
@@ -467,7 +573,9 @@ impl RequestMedia {
     /// Whether a declared key is a media type the client cannot read, such as
     /// `application/x*y`: a call that chooses it refuses, and a pull never writes it.
     pub fn unreadable(&self) -> bool {
-        self.keys.iter().any(|key| !key.media.client_reads())
+        self.keys
+            .iter()
+            .any(|key| !key.media.readable_key(!self.openapi30))
     }
     /// Whether a form body under the key at `index` is unusable because a member's property
     /// schema is of another dialect than OAS's own or JSON Schema 2020-12 (OA31-079).
@@ -509,7 +617,7 @@ impl RequestMedia {
             .keys
             .iter()
             .filter(|key| {
-                key.media.client_reads()
+                key.media.readable_key(!self.openapi30)
                     && !(key.media.concrete()
                         && key.media.kind == "multipart"
                         && key.media.subtype != "form-data")
@@ -559,23 +667,6 @@ impl RequestMedia {
         }
         crate::form::unprojected(self.form(index), multipart)
     }
-    /// The members of the form the media `media` elects whose property schema has no `type`,
-    /// each sent as the octets of a Base64 string ([`crate::form::untyped_octets`]).
-    pub fn untyped_octets(&self, media: Option<&str>) -> Vec<String> {
-        let Some((sent, index)) = self.elect_key(media) else {
-            return Vec::new();
-        };
-        let Some(parsed) = Media::parse(sent) else {
-            return Vec::new();
-        };
-        match parsed.row() {
-            Row::Form => crate::form::untyped_octets(self.form(index), false),
-            Row::Multipart if parsed.is("multipart", "form-data") => {
-                crate::form::untyped_octets(self.form(index), true)
-            }
-            _ => Vec::new(),
-        }
-    }
     /// Whether every declared key that could carry the body is text in a charset other than
     /// UTF-8 or US-ASCII, which cannot be sent (OA31-074), and there is one: every key the
     /// client reads, but a `multipart` type other than `multipart/form-data`, which the kinds
@@ -585,12 +676,38 @@ impl RequestMedia {
             .keys
             .iter()
             .filter(|key| {
-                key.media.client_reads()
+                key.media.readable_key(!self.openapi30)
                     && !(key.media.kind == "multipart" && key.media.subtype != "form-data")
             })
             .peekable();
         carriers.peek().is_some() && carriers.all(|key| key.media.charset_unsendable())
     }
+    /// The concrete media a pull elected and the other declarations in document order.
+    pub fn election_note(&self, media: Option<&str>, index: usize) -> Option<String> {
+        if self.keys.len() < 2 {
+            return None;
+        }
+        let (sent, _) = self.elect_key(media)?;
+        let others = self
+            .keys
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != index)
+            .map(|(_, k)| crate::stop::quoted(&k.written))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let key = self.keys.get(index)?.written.trim();
+        let via = if key == sent {
+            String::new()
+        } else {
+            format!(" under the declared key {}", crate::stop::quoted(key))
+        };
+        Some(format!(
+            "Pull chose {}{via} for the request body. The other declared media are {others}.",
+            crate::stop::quoted(sent)
+        ))
+    }
+
     /// The declared keys as written, each quoted, joined by `, `, as a refusal lists them.
     pub fn keys(&self) -> String {
         self.keys
@@ -629,7 +746,7 @@ impl RequestMedia {
         let mut best: Option<((u8, usize), usize)> = None;
         let mut tied = false;
         for (index, key) in self.keys.iter().enumerate() {
-            let Some(rank) = key.media.rank(media) else {
+            let Some(rank) = key.media.rank(media, !self.openapi30) else {
                 continue;
             };
             match &best {
@@ -713,14 +830,14 @@ impl RequestMedia {
     /// The key at `index` as a form body reads it.
     fn form(&self, index: usize) -> Form<'_> {
         let key = &self.keys[index];
-        let (schema, unreadable, dialect, conflicts, composed_30) = match &key.schema {
+        let (schema, unreadable, dialect, conflicts, adapter_framed) = match &key.schema {
             Schema::Absent => (None, false, false, None, false),
             Schema::Readable {
                 wire,
                 conflicts,
-                composed_30,
+                adapter_framed,
                 ..
-            } => (Some(wire), false, false, Some(conflicts), *composed_30),
+            } => (Some(wire), false, false, Some(conflicts), *adapter_framed),
             Schema::Unreadable => (None, true, false, None, false),
             Schema::Dialect => (None, true, true, None, false),
         };
@@ -731,7 +848,7 @@ impl RequestMedia {
             encoding: key.encoding.as_ref(),
             openapi30: self.openapi30,
             conflicts,
-            composed_30,
+            adapter_framed,
         }
     }
     /// How a pull projects each member a form body's schema declares, under the media
@@ -897,7 +1014,7 @@ thread_local! {
 
 #[cfg(test)]
 mod tests {
-    use super::{COMPARED, KEYS, Media, RequestMedia, accept, valid};
+    use super::{COMPARED, KEYS, Media, RequestMedia, ResponseMedia, accept_field, valid};
 
     #[test]
     fn many_parameters_are_read_and_matched_in_linear_work() {
@@ -971,6 +1088,31 @@ mod tests {
         fn sent<'a>(&'a self, media: Option<&'a str>) -> Option<&'a str> {
             self.elect(media).map(|(sent, _)| sent)
         }
+    }
+
+    #[test]
+    fn explicit_media_ranks_suffix_keys_in_openapi_31() {
+        let mut body = RequestMedia::from_keys(
+            [
+                "*/*",
+                "application/*; v=1",
+                "application/*+json",
+                "application/vnd.lot+json",
+            ]
+            .into_iter(),
+            &Running,
+        )
+        .unwrap();
+        let selected =
+            |body: &RequestMedia, sent: &str| body.elect_key(Some(sent)).map(|(_, index)| index);
+        assert!(!body.unreadable());
+        assert_eq!(selected(&body, "application/vnd.lot+json; v=1"), Some(3));
+        assert_eq!(selected(&body, "application/other+json; v=1"), Some(2));
+        assert_eq!(selected(&body, "application/json; v=1"), Some(1));
+        assert_eq!(selected(&body, "text/other+json"), Some(0));
+        body.openapi30 = true;
+        assert!(body.unreadable());
+        assert_eq!(selected(&body, "application/other+json; v=1"), Some(1));
     }
 
     #[test]
@@ -1100,7 +1242,12 @@ mod tests {
 
     #[test]
     fn accept_lists_canonical_ranges_in_ascending_order() {
-        let accept = |keys: &[&str]| accept(keys.iter().copied());
+        let accept = |keys: &[&str]| {
+            keys.iter()
+                .map(|key| ResponseMedia::key(key, true).ok_or(()))
+                .collect::<Result<_, _>>()
+                .map(accept_field)
+        };
         assert_eq!(
             accept(&[
                 "text/plain",

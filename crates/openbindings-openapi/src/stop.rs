@@ -101,6 +101,7 @@ pub(crate) fn refused_because(reason: &'static str, message: String) -> Stop {
         | "target-absent"
         | "member-map-unusable"
         | "media-unmatched"
+        | "response-media-unmatched"
         | "security-unusable"
         | "server-unusable"
         | crate::pull::BODY_DIALECT => Some(Unusable),

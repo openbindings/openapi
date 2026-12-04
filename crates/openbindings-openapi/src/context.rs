@@ -170,6 +170,15 @@ pub(crate) fn is_canonical_origin(key: &str) -> bool {
     })
 }
 
+/// Loopback hosts admitted by OA31-102.
+pub(crate) fn loopback_host(host: url::Host<&str>) -> bool {
+    match host {
+        url::Host::Domain(domain) => domain == "localhost",
+        url::Host::Ipv4(address) => address.octets()[0] == 127,
+        url::Host::Ipv6(address) => address == Ipv6Addr::LOCALHOST,
+    }
+}
+
 /// Where an invocation's first request goes, from the server URL it starts with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Destination {
@@ -195,15 +204,10 @@ impl Destination {
         if !origin.is_tuple() {
             return None;
         }
-        let loopback = match url.host()? {
-            url::Host::Domain(domain) => domain == "localhost",
-            url::Host::Ipv4(address) => address.octets()[0] == 127,
-            url::Host::Ipv6(address) => address == Ipv6Addr::LOCALHOST,
-        };
         Some(Self {
             canonical: origin.ascii_serialization(),
             client,
-            secure: url.scheme() == "https" || loopback,
+            secure: url.scheme() == "https" || loopback_host(url.host()?),
         })
     }
 }

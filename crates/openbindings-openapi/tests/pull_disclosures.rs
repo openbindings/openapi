@@ -599,10 +599,7 @@ async fn the_kind_descriptor_labels_what_this_implementation_refuses() {
 }
 
 #[tokio::test]
-async fn a_form_member_the_client_refuses_and_an_untyped_member_are_named() {
-    // FastAPI's generated forms: a multipart body whose optional member is `anyOf [string,
-    // null]`, which the pinned client does not compose for a part's media type, and a login
-    // form whose `grant_type` has no `type`, which OAS's default sends as octets (OA31-078).
+async fn fastapi_form_members_keep_their_declared_constraints() {
     let nullable = json!({"anyOf": [{"type": "string"}, {"type": "null"}]});
     let document = description(
         "3.1.2",
@@ -629,51 +626,18 @@ async fn a_form_member_the_client_refuses_and_an_untyped_member_are_named() {
         }),
         json!({}),
     );
-    let report = report(KIND_31, &document).await;
-    let upload = omitted(&report, "/paths/~1upload/post");
-    assert_eq!(upload["status"], "implementation-unsupported");
-    assert!(
-        upload["message"].as_str().unwrap().contains(
-            r#"The multipart member "alt_text" cannot be sent here: its property schema holds allOf, anyOf, oneOf, not, if, then or else, whose facts the client does not compose for a part's media type."#
-        ),
-        "{upload}"
-    );
-    let token = added(&report, "post_token");
-    let loss = &token["lossy"][0];
-    assert_eq!(
-        loss["reasonCode"],
-        "openbindings.openapi.form-member-octets"
-    );
-    assert_eq!(loss["details"]["name"], "grant_type");
-    assert!(
-        loss["message"]
-            .as_str()
-            .unwrap()
-            .contains("its value is a Base64 string whose decoded octets are sent"),
-        "{loss}"
-    );
-    // A call through a hand-written binding names the same member and cause.
     let data = sdk::source_data(&document, None);
-    let request = sdk::request(
-        KIND_31,
-        &data,
-        &json!({"path": "/upload", "method": "post"}),
-        None,
+    let result = sdk::result_json(&sdk::pulled(&OpenApi::default(), KIND_31, &data).await);
+    let report = &result["report"];
+    added(report, "post_upload");
+    let token = added(report, "post_token");
+    assert!(token.get("lossy").is_none(), "{token}");
+    let input = &result["additions"]["operations"]["post_token"]["input"];
+    assert_eq!(
+        input["properties"]["body"]["properties"]["grant_type"],
+        json!({"anyOf":[{"type":"string","pattern":"^password$"},{"type":"null"}]}),
+        "{result}"
     );
-    let value =
-        openbindings::JsonValue::parse(r#"{"body":{"file":"QUJD","alt_text":"QUJD"}}"#).unwrap();
-    match OpenApi::default().pre_request(&request, Some(&value)) {
-        Ok(openbindings_openapi::PreRequest::Refused(refusal)) => {
-            assert_eq!(refusal.code(), "body-unsendable");
-            assert_eq!(
-                refusal.message(),
-                Some(
-                    "The body member at /body/alt_text cannot be sent as multipart/form-data: its property schema holds allOf, anyOf, oneOf, not, if, then or else, whose facts the client does not compose for a part's media type."
-                )
-            );
-        }
-        other => panic!("{other:?}"),
-    }
 }
 
 #[tokio::test]
@@ -778,6 +742,133 @@ async fn a_stale_binding_says_what_changed() {
     assert_eq!(entry["status"], "stale", "{report}");
     assert_eq!(
         entry["message"],
-        r#"The binding's data drops the member map slot "query page". The operation's input drops the member "page", now requires "q"."#
+        r#"The binding's data drops the member map slot "query page". The operation's input removes "/properties/page", requires "q" at "/required"."#
+    );
+}
+
+#[tokio::test]
+async fn nullable_binary_multipart_members_keep_null_in_openapi_30() {
+    let doc = description(
+        "3.0.4",
+        json!({"/upload":{"post":{"operationId":"upload","requestBody":{"content":{
+        "multipart/form-data":{"schema":{"type":"object","properties":{"file":{"type":"string","format":"binary","nullable":true}}}}
+    }},"responses":empty()}}}),
+        json!({}),
+    );
+    let result = sdk::result_json(
+        &sdk::pulled(&OpenApi::default(), KIND_30, &sdk::source_data(&doc, None)).await,
+    );
+    assert_eq!(
+        result["additions"]["operations"]["upload"]["input"]["properties"]["body"]["properties"]["file"],
+        json!({"type":["string","null"],"contentEncoding":"base64"})
+    );
+}
+
+#[tokio::test]
+async fn legacy_identity_escapes_keep_their_literal_meaning() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let doc = description(
+            version,
+            json!({"/filter":{"get":{"operationId":"filter","parameters":[
+            {"in":"query","name":"fastapi","schema":{"type":"string","pattern":r"^([A-Z0-9\_]+)$"}},
+            {"in":"query","name":"aws","schema":{"type":"string","pattern":r"^arn[\/\:\-\_\.a-zA-Z0-9]+$"}},
+            {"in":"query","name":"invalid","schema":{"type":"string","pattern":"["}}
+        ],"responses":empty()}}}),
+            json!({}),
+        );
+        let result = sdk::result_json(
+            &sdk::pulled(&OpenApi::default(), kind, &sdk::source_data(&doc, None)).await,
+        );
+        let props = &result["additions"]["operations"]["filter"]["input"]["properties"];
+        assert_eq!(props["fastapi"]["pattern"], "^([A-Z0-9_]+)$");
+        assert_eq!(props["aws"]["pattern"], r"^arn[\/:\-_\.a-zA-Z0-9]+$");
+        assert!(props["invalid"].get("pattern").is_none());
+        assert!(
+            added(&result["report"], "filter")["lossy"]
+                .to_string()
+                .contains("/paths/~1filter/get/parameters/2/schema/pattern")
+        );
+        assert!(
+            added(&result["report"], "filter")["lossy"]
+                .to_string()
+                .contains("schema-not-projected")
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_response_media_exclusion_names_its_key() {
+    let doc = description(
+        "3.1.0",
+        json!({"/gz":{"get":{"responses":{"200":{"description":"ok","content":{"gzip":{}}}}}}}),
+        json!({}),
+    );
+    let row = omitted(&report(KIND_31, &doc).await, "/paths/~1gz/get");
+    assert_eq!(
+        row["message"],
+        r#"Response 200 declares the unusable media key "gzip" (OA31-105)."#
+    );
+}
+
+#[tokio::test]
+async fn array_cookies_are_excluded_or_disclosed_on_pull() {
+    let op = |required| json!({"get":{"parameters":[{"in":"cookie","name":"ids","required":required,"schema":{"$ref":"#/components/schemas/Ids"}}],"responses":empty()}});
+    let doc = description(
+        "3.1.0",
+        json!({"/required":op(true),"/optional":op(false)}),
+        json!({"schemas":{"Ids":{"type":"array","items":{"type":"integer"}}}}),
+    );
+    let report = report(KIND_31, &doc).await;
+    let row = omitted(&report, "/paths/~1required/get");
+    assert_eq!(row["rule"], "OA31-072");
+    assert!(row["message"].as_str().unwrap().contains("ids"));
+    let loss = &added(&report, "get_optional")["lossy"][0];
+    assert_eq!(
+        loss["details"],
+        json!({"rule":"OA31-072","in":"cookie","name":"ids"})
+    );
+}
+
+#[tokio::test]
+async fn a_request_media_note_names_the_implicit_choice_and_the_other_media() {
+    let doc = description(
+        "3.1.2",
+        json!({"/choice":{"post":{"requestBody":{"content":{"text/csv":{},"application/json":{}}},"responses":empty()}}}),
+        json!({}),
+    );
+    let row = added(&report(KIND_31, &doc).await, "post_choice");
+    let note = &row["lossy"][0];
+    assert_eq!(
+        note["reasonCode"],
+        "openbindings.openapi.request-media-chosen"
+    );
+    assert_eq!(
+        note["message"],
+        r#"Pull chose "application/json" for the request body. The other declared media are "text/csv"."#
+    );
+}
+
+#[tokio::test]
+async fn a_host_like_relative_server_is_named() {
+    let mut doc = description(
+        "3.1.0",
+        json!({"/items":{"get":{"responses":empty()}}}),
+        json!({}),
+    );
+    doc["servers"] =
+        json!([{"url":"api.example.test/api/v1"},{"url":"../v1"},{"url":"./api.test/v2"}]);
+    let row = added(&report(KIND_31, &doc).await, "get_items");
+    let notes: Vec<_> = row["lossy"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["reasonCode"] == "openbindings.openapi.relative-server-url")
+        .collect();
+    assert_eq!(notes.len(), 1);
+    assert!(
+        notes[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("api.example.test/api/v1")
     );
 }

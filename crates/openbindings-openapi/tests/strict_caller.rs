@@ -79,7 +79,10 @@ fn least(schema: &Value, name: &str) -> Value {
             Value::Object(object)
         }
         Some("string") => {
-            assert_eq!(schema["writeOnly"], true, "only secrets are free strings");
+            assert_eq!(
+                schema["writeOnly"], true,
+                "these fixtures ask for bearer tokens and API keys"
+            );
             json!(format!("fixture-{name}"))
         }
         Some("array") => schema["items"]["enum"].clone(),
@@ -282,8 +285,8 @@ async fn overlapping_alternatives_take_exactly_one_answer_each() {
         // one branch satisfies the challenge, so it satisfies no other branch.
         for start in [None, Some(both)] {
             for (pick, expected) in [
-                (0, (Some("fixture-Key"), None)),
-                (1, (Some("fixture-Key"), Some("fixture-Second"))),
+                (0, (Some("fixture-Key"), Some("fixture-Second"))),
+                (1, (Some("fixture-Key"), None)),
             ] {
                 let (wire, answered) =
                     strictly(&src, "/pair-or-key", "get", "{}", start.clone(), pick).await;
@@ -292,7 +295,7 @@ async fn overlapping_alternatives_take_exactly_one_answer_each() {
                     .iter()
                     .map(|a| a["title"].clone())
                     .collect();
-                assert_eq!(titles, [json!("Key"), json!("Key and Second")]);
+                assert_eq!(titles, [json!("Key and Second"), json!("Key")]);
                 assert_eq!(
                     (wire.header("x-key"), wire.header("x-second")),
                     expected,
@@ -309,7 +312,7 @@ async fn no_credentials_chosen_while_two_alternatives_are_satisfied() {
         let src = source(kind, &document(version, &[ONE]), None);
         let both = json!({"credentials": {ONE: {"Token": "fixture-Token", "Key": "fixture-Key"}}});
         let (wire, answered) =
-            strictly(&src, "/either-or-anonymous", "get", "{}", Some(both), 0).await;
+            strictly(&src, "/either-or-anonymous", "get", "{}", Some(both), 2).await;
         assert_eq!(answered.len(), 1, "{version}");
         let titles: Vec<_> = alternatives(&answered[0])
             .iter()
@@ -317,7 +320,7 @@ async fn no_credentials_chosen_while_two_alternatives_are_satisfied() {
             .collect();
         assert_eq!(
             titles,
-            [json!("No credentials"), json!("Key"), json!("Token")]
+            [json!("Token"), json!("Key"), json!("No credentials")]
         );
         assert_eq!(
             (wire.header("authorization"), wire.header("x-key")),
@@ -366,8 +369,8 @@ async fn a_templated_server_with_supplied_variables() {
         let src = source(kind, &document(version, &[TEMPLATED, ONE]), None);
         let start = json!({"server": {"url": TEMPLATED, "variables": {"region": "two"}}});
         for (pick, expected) in [
-            (0, (None, Some("fixture-Key"))),
-            (1, (Some("Bearer fixture-Token"), None)),
+            (0, (Some("Bearer fixture-Token"), None)),
+            (1, (None, Some("fixture-Key"))),
         ] {
             let (wire, answered) =
                 strictly(&src, "/either", "get", "{}", Some(start.clone()), pick).await;

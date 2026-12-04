@@ -1,4 +1,4 @@
-//! Binding data under the kinds: `{path, method, media?, input?, output?, failure?}`.
+//! Binding data under the kinds: `{path, method, media?, responseMedia?, input?, output?, failure?}`.
 //!
 //! The data is closed. Any other member makes it not valid under the kind, except members
 //! whose names begin with `x-`, which carry no meaning. `input` and `output` are each a
@@ -43,6 +43,8 @@ const METHOD: Unacted = Unacted::Invalid(
 );
 const MEDIA: Unacted =
     Unacted::Invalid("media is not a media type with no *, CR, LF or boundary parameter");
+const RESPONSE_MEDIA: Unacted =
+    Unacted::Invalid("responseMedia is not a media type with no *, CR, LF or q parameter");
 const INPUT: Unacted = Unacted::Invalid("input is neither a member map nor a JSONata expression");
 const OUTPUT: Unacted =
     Unacted::Invalid("output is neither an output member map nor a JSONata expression");
@@ -51,6 +53,9 @@ const FAILURE: Unacted = Unacted::Invalid(
 );
 const UNDEFINED: Unacted = Unacted::Invalid(
     "it holds a member the kind does not define; the members are path, method, media, input, output, failure and members beginning x-",
+);
+const UNDEFINED_31: Unacted = Unacted::Invalid(
+    "it holds a member the kind does not define; the members are path, method, media, responseMedia, input, output, failure and members beginning x-",
 );
 const TARGET: Unacted = Unacted::Invalid("it lacks path or method, which name the target");
 const MAP: Unacted = Unacted::Invalid(
@@ -66,6 +71,8 @@ pub(crate) struct BindingData<'a> {
     pub method: &'a str,
     /// The request content's media type, when the binding names one.
     pub media: Option<&'a str>,
+    /// The representation selected for final success content.
+    pub response_media: Option<crate::media::Media>,
     /// The member map, when `input` is one; without it the input is the native request.
     pub input: Option<JsonRef<'a>>,
     /// The response keys `failure` maps, empty without `failure`.
@@ -95,6 +102,17 @@ impl BindingData<'_> {
             .and_then(|map| crate::request::unusable(map, profile))
         {
             return Some(("member-map-unusable", said));
+        }
+        if let Some(selected) = &self.response_media
+            && !profile.responses.supports(selected)
+        {
+            return Some((
+                "response-media-unmatched",
+                format!(
+                    "The binding's responseMedia {} matches no content key for a 2xx response (OA31-105).",
+                    crate::stop::quoted(&selected.canonical())
+                ),
+            ));
         }
         let media = self.media?;
         let quoted = crate::stop::quoted(media);
@@ -176,11 +194,12 @@ fn token(name: &str) -> bool {
 }
 impl<'a> BindingData<'a> {
     /// Read binding data. An invalid member outranks an expression.
-    pub fn read(data: JsonRef<'a>) -> Result<Self, Unacted> {
+    pub fn read(data: JsonRef<'a>, kind: crate::Kind) -> Result<Self, Unacted> {
         let members = data.members().ok_or(NOT_OBJECT)?;
         let mut names = BTreeSet::new();
         let (mut path, mut method, mut media, mut input, mut failure, mut output) =
             (None, None, None, None, Vec::new(), None);
+        let mut response_media = None;
         let mut expression = false;
         for member in members {
             let name = member.name.as_str().ok_or(NAME)?;
@@ -206,6 +225,16 @@ impl<'a> BindingData<'a> {
                             .as_str()
                             .filter(|m| crate::media::valid(m))
                             .ok_or(MEDIA)?,
+                    );
+                }
+                "responseMedia" if kind == crate::Kind::OpenApi31 => {
+                    response_media = Some(
+                        value
+                            .as_str()
+                            .filter(|s| !s.contains('*'))
+                            .and_then(crate::media::Media::parse)
+                            .filter(|m| m.parameter("q").is_none())
+                            .ok_or(RESPONSE_MEDIA)?,
                     );
                 }
                 "input" => match value.kind() {
@@ -236,7 +265,13 @@ impl<'a> BindingData<'a> {
                     _ => return Err(FAILURE),
                 },
                 _ if name.starts_with("x-") => {}
-                _ => return Err(UNDEFINED),
+                _ => {
+                    return Err(if kind == crate::Kind::OpenApi31 {
+                        UNDEFINED_31
+                    } else {
+                        UNDEFINED
+                    });
+                }
             }
         }
         let (Some(path), Some(method)) = (path, method) else {
@@ -249,6 +284,7 @@ impl<'a> BindingData<'a> {
             path,
             method,
             media,
+            response_media,
             input,
             failure,
             output,
@@ -357,7 +393,7 @@ mod tests {
 
     fn read(text: &str) -> Result<(), Unacted> {
         let value = JsonValue::parse(text).unwrap();
-        BindingData::read(value.view()).map(|_| ())
+        BindingData::read(value.view(), crate::Kind::OpenApi31).map(|_| ())
     }
 
     #[test]
@@ -421,7 +457,7 @@ mod tests {
         // An invalid member outranks an expression.
         assert_eq!(
             read(r#"{"path":"/a","method":"get","output":"$","other":1}"#),
-            Err(UNDEFINED)
+            Err(UNDEFINED_31)
         );
     }
 
@@ -430,7 +466,7 @@ mod tests {
         let value =
             JsonValue::parse(r#"{"path":"/a","method":"get","failure":["404","5XX","3XX"]}"#)
                 .unwrap();
-        let data = BindingData::read(value.view()).unwrap();
+        let data = BindingData::read(value.view(), crate::Kind::OpenApi31).unwrap();
         for (status, mapped) in [
             (404, true),
             (403, false),

@@ -133,7 +133,7 @@ async fn a_supplied_security_set_wins() {
             let error = send(&src, "/either", Some(&both)).await.unwrap_err();
             assert_eq!(
                 offered(&error),
-                [vec!["Key"], vec!["Token"]],
+                [vec!["Token"], vec!["Key"]],
                 "{version} {set}"
             );
         }
@@ -230,7 +230,7 @@ async fn the_one_alternative_the_credentials_satisfy_is_used() {
             let error = send(&src, "/either", Some(&context)).await.unwrap_err();
             assert_eq!(
                 offered(&error),
-                [vec!["Key"], vec!["Token"]],
+                [vec!["Token"], vec!["Key"]],
                 "{convenience}"
             );
         }
@@ -279,9 +279,9 @@ async fn credentials_satisfying_several_alternatives_leave_the_choice_to_the_cal
     for (kind, version) in KINDS {
         let src = source(kind, &document(version), None);
         for (path, choices) in [
-            ("/either", json!([["Key"], ["Token"]])),
-            ("/either-or-anonymous", json!([[], ["Key"], ["Token"]])),
-            ("/pair-or-key", json!([["Key"], ["Key", "Second"]])),
+            ("/either", json!([["Token"], ["Key"]])),
+            ("/either-or-anonymous", json!([["Token"], ["Key"], []])),
+            ("/pair-or-key", json!([["Key", "Second"], ["Key"]])),
         ] {
             let names = if path == "/pair-or-key" {
                 vec!["Key", "Second"]
@@ -361,12 +361,12 @@ async fn with_nothing_satisfied_or_anonymous_the_missing_credentials_are_challen
             assert_eq!(
                 asked,
                 [
-                    (json!("Key"), vec!["Key".to_owned()]),
-                    (json!("Token"), vec!["Token".to_owned()])
+                    (json!("Token"), vec!["Token".to_owned()]),
+                    (json!("Key"), vec!["Key".to_owned()])
                 ]
             );
             let key =
-                &offered[0]["properties"]["credentials"]["properties"][ORIGIN]["properties"]["Key"];
+                &offered[1]["properties"]["credentials"]["properties"][ORIGIN]["properties"]["Key"];
             assert!(key["description"].as_str().unwrap().contains("API key"));
         }
         // Supplying one alternative's credentials then selects it.
@@ -664,13 +664,20 @@ async fn http_basic_takes_a_user_name_and_password_in_normalization_form_c() {
                 "{version} {value}"
             );
         }
-        // Without one, the challenge asks for both strings, as secrets.
+        // The challenge asks for the user-id and marks the password as secret.
         let schema = challenge(&send(&src, "/basic", None).await.unwrap_err())["schema"].clone();
         let credential = &schema["properties"]["credentials"]["properties"]["http://plain.example.test"]
             ["properties"]["Basic"];
         assert_eq!(credential["type"], "object");
         assert_eq!(credential["required"], json!(["username", "password"]));
-        assert_eq!(credential["properties"]["password"]["writeOnly"], true);
+        assert_eq!(
+            credential["properties"]["username"],
+            json!({"type":"string"})
+        );
+        assert_eq!(
+            credential["properties"]["password"],
+            json!({"type":"string","writeOnly":true})
+        );
     }
 }
 
@@ -737,9 +744,9 @@ async fn oauth2_and_openid_connect_send_bearer_tokens_and_annotate_their_challen
 }
 
 #[tokio::test]
-async fn a_challenge_carries_only_absolute_https_oauth_urls_from_the_entry_document() {
+async fn a_challenge_filters_flow_urls_and_only_annotates_entry_document_schemes() {
     // OAuth and OpenID Connect URLs are the description's claims. A challenge carries one
-    // only when it is an absolute `https` URL, and carries no annotation at all for a scheme
+    // for HTTPS or loopback HTTP endpoints, and carries no annotation at all for a scheme
     // declared in a resource obtained by reference, whose servers are live input too.
     use dynamic_openapi_client::{graph::ReferenceKind, inspect::Edition};
     use openbindings_openapi::{Options, ResourceInput, ResourceLayout};
@@ -821,6 +828,43 @@ async fn a_challenge_carries_only_absolute_https_oauth_urls_from_the_entry_docum
             ],
             "{version}"
         );
+    }
+}
+
+#[tokio::test]
+async fn oauth_and_discovery_annotations_recognize_only_loopback_http_hosts() {
+    for (kind, version) in KINDS {
+        for (host, carried) in [
+            ("localhost", true),
+            ("127.42.0.9", true),
+            ("[::1]", true),
+            ("example.com", false),
+            ("localhost.example.com", false),
+        ] {
+            let mut doc = document(version);
+            let auth = format!("http://{host}:8080/authorize");
+            let token = format!("http://{host}:8080/token");
+            let discovery = format!("http://{host}:8080/.well-known/openid-configuration");
+            doc["components"]["securitySchemes"]["OAuth"] = json!({"type":"oauth2","flows":{
+                "authorizationCode":{"authorizationUrl":auth,"tokenUrl":token,"scopes":{}}}});
+            doc["components"]["securitySchemes"]["Oidc"] =
+                json!({"type":"openIdConnect","openIdConnectUrl":discovery});
+            for (name, expected) in [
+                ("OAuth", json!({"authorizationUrl":auth,"tokenUrl":token})),
+                ("Oidc", json!({"metadataUrl":discovery})),
+            ] {
+                doc["paths"]["/flow"] = json!({"get":{"security":[{name:[]}],"responses":{"204":{"description":"empty"}}}});
+                let src = source(kind, &doc, None);
+                let prompt = challenge(&send(&src, "/flow", None).await.unwrap_err());
+                let offered = &alternatives(&prompt)[0]["properties"]["credentials"]["properties"]
+                    [ORIGIN]["properties"][name]["oauth2"];
+                assert_eq!(
+                    *offered,
+                    if carried { expected } else { json!({}) },
+                    "{version} {host} {name}"
+                );
+            }
+        }
     }
 }
 
@@ -1121,4 +1165,20 @@ async fn a_name_no_scheme_answers_to_disables_only_its_alternative() {
             "{version}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_credential_prompt_includes_the_scheme_description() {
+    let mut doc = document("3.1.2");
+    doc["components"]["securitySchemes"]["Token"]["description"] =
+        json!("Use the service account token.");
+    let src = source(KIND_31, &doc, None);
+    let error = send(&src, "/either", None).await.unwrap_err();
+    let value = challenge(&error).to_string();
+    assert!(
+        value.contains(
+            r"A bearer token, sent in the Authorization header.\n\nUse the service account token."
+        ),
+        "{value}"
+    );
 }

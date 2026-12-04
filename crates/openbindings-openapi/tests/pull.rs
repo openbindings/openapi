@@ -273,7 +273,7 @@ async fn response_profiles_and_ambiguous_mounts_have_truthful_reports() {
     assert_eq!(statuses(headers).await, ["represented", "lossy"]);
     let mut media = base.clone();
     media["paths"]["/x"]["get"]["responses"] = json!({"200":{"description":"image","content":{"image/png":{}}},"default":{"description":"problem","content":{"application/problem+json":{}}}});
-    assert_eq!(statuses(media).await, ["represented"]);
+    assert_eq!(statuses(media).await, ["represented", "lossy"]);
     let mut ambiguous = base.clone();
     ambiguous["components"] = json!({"pathItems":{"Shared":base["paths"]["/x"].clone()}});
     ambiguous["paths"]["/x"]["$ref"] = json!("#/components/pathItems/Shared");
@@ -816,7 +816,7 @@ async fn what_an_unresolved_reference_needs_is_named_by_its_absolute_uri() {
     // (OA31-016) does not resolve here. A target whose declarations depend on one is still
     // omitted as before, and a schema that needs one is still left out, but each warning
     // names every such resource by its absolute URI, resolved against the base of the
-    // document holding the reference (OA31-019), without its fragment. A relative
+    // document holding the reference (OA31-019), with its fragment and source pointer. A relative
     // reference in a document with no location cannot be resolved (OA31-020) and is named
     // as written.
     let empty = json!({"204": {"description": "empty"}});
@@ -914,56 +914,116 @@ async fn what_an_unresolved_reference_needs_is_named_by_its_absolute_uri() {
                 "{version}"
             );
         }
-        let search = message(&omitted, "/paths/~1search/get");
-        assert!(
-            search.ends_with(
-                "(OA31-016, OA31-020): https://specs.example.test/api/common/limits.json, https://specs.example.test/api/v1/shared.json."
-            ),
-            "{version}: {search}"
+        let files = |entry: &Value| entry["details"]["inventory"]["requiredResources"].clone();
+        let search_entry = omitted
+            .iter()
+            .find(|e| e["details"]["target"] == "/paths/~1search/get")
+            .unwrap();
+        assert_eq!(
+            files(search_entry),
+            json!([
+                "https://specs.example.test/api/common/limits.json",
+                "https://specs.example.test/api/v1/shared.json"
+            ])
         );
-        assert!(
-            !search.contains("not declared invalid"),
-            "{version}: {search}"
+        let draft_entry = sdk::added(&result)
+            .into_iter()
+            .find(|e| e["binding"] == "draft.api")
+            .unwrap();
+        let body_loss = draft_entry["lossy"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["reasonCode"] == "openbindings.openapi.request-body-not-sendable")
+            .unwrap();
+        assert_eq!(
+            files(body_loss),
+            json!(["https://specs.example.test/api/v1/note.json"])
+        );
+        let search = message(&omitted, "/paths/~1search/get");
+        let once = |message: &str, reference: &str, pointer: &str| {
+            assert_eq!(
+                message.matches(reference).count(),
+                1,
+                "{version}: {message}"
+            );
+            assert_eq!(message.matches(pointer).count(), 1, "{version}: {message}");
+        };
+        once(
+            &search,
+            "https://specs.example.test/api/common/limits.json#/components/parameters/Max",
+            "/paths/~1search/get/parameters/1/$ref",
+        );
+        once(
+            &search,
+            "https://specs.example.test/api/v1/shared.json#/components/parameters/Min",
+            "/paths/~1search/get/parameters/0/$ref",
         );
         let upload = message(&omitted, "/paths/~1upload/post");
-        assert!(
-            upload.ends_with(": https://specs.example.test/api/v1/components/upload.json."),
-            "{version}: {upload}"
+        once(
+            &upload,
+            "https://specs.example.test/api/v1/components/upload.json#/components/schemas/Upload",
+            "/paths/~1upload/post/requestBody/content/multipart~1form-data/schema/$ref",
         );
         let attach = message(&omitted, "/paths/~1attachments/post");
-        assert!(
-            attach.ends_with(": https://specs.example.test/api/v1/file.json."),
-            "{version}: {attach}"
+        once(
+            &attach,
+            "https://specs.example.test/api/v1/file.json",
+            "/paths/~1attachments/post/requestBody/content/multipart~1form-data/schema/properties/file/$ref",
         );
         let draft = lossy(&result, "draft.api", "request-body-not-sendable");
-        assert!(
-            draft.ends_with(": https://specs.example.test/api/v1/note.json."),
-            "{version}: {draft}"
+        once(
+            &draft,
+            "https://specs.example.test/api/v1/note.json",
+            "/paths/~1drafts/post/requestBody/content/multipart~1form-data/schema/properties/text/$ref",
         );
         let factions = lossy(&result, "factions.api", "schema-not-projected");
-        assert!(
-            factions.ends_with(
-                ": https://models.example.test/Meta.json, https://specs.example.test/api/models/Faction.json."
-            ),
-            "{version}: {factions}"
+        assert!(!factions.contains("Bundle the description"));
+        once(
+            &factions,
+            "https://models.example.test/Meta.json#/x",
+            "/paths/~1factions/get/responses/200/content/application~1json/schema/properties/meta/$ref",
+        );
+        once(
+            &factions,
+            "https://specs.example.test/api/models/Faction.json",
+            "/paths/~1factions/get/responses/200/content/application~1json/schema/properties/data/$ref",
         );
         // Without a location, a relative reference has no base and is named as written.
         let embedded = sdk::source_data(&document, None);
         let result = sdk::pulled(&OpenApi::default(), kind, &embedded).await;
         let json = sdk::result_json(&result);
         let omitted = json["report"]["omitted"].as_array().unwrap().clone();
+        let search_entry = omitted
+            .iter()
+            .find(|e| e["details"]["target"] == "/paths/~1search/get")
+            .unwrap();
+        assert_eq!(
+            files(search_entry),
+            json!(["../common/limits.json", "./shared.json"])
+        );
         let search = message(&omitted, "/paths/~1search/get");
-        assert!(
-            search.ends_with(
-                r#"cannot be resolved (OA31-020): "../common/limits.json#/components/parameters/Max", "./shared.json#/components/parameters/Min"."#
-            ),
-            "{version}: {search}"
+        once(
+            &search,
+            "../common/limits.json#/components/parameters/Max",
+            "/paths/~1search/get/parameters/1/$ref",
+        );
+        once(
+            &search,
+            "./shared.json#/components/parameters/Min",
+            "/paths/~1search/get/parameters/0/$ref",
         );
         let factions = lossy(&result, "factions.api", "schema-not-projected");
-        assert!(
-            factions.contains(": https://models.example.test/Meta.json.")
-                && factions.ends_with(r#"(OA31-020): "../models/Faction.json"."#),
-            "{version}: {factions}"
+        assert!(!factions.contains("Bundle the description"));
+        once(
+            &factions,
+            "https://models.example.test/Meta.json#/x",
+            "/paths/~1factions/get/responses/200/content/application~1json/schema/properties/meta/$ref",
+        );
+        once(
+            &factions,
+            "../models/Faction.json",
+            "/paths/~1factions/get/responses/200/content/application~1json/schema/properties/data/$ref",
         );
         // A resource the host supplies resolves, and nothing is named.
         let library = |name: &str| {
@@ -1038,7 +1098,7 @@ async fn a_relative_id_without_a_base_is_named_not_the_reference_that_reaches_it
         .unwrap_or_else(|| panic!("{added:?}"));
     assert!(
         message.ends_with(
-            r#"declare a relative $id, which has no base to resolve against in a source without a location (OA31-011), so this implementation does not resolve them: "/schemas/category"."#
+            r#"at "/components/schemas/Pet/properties/category/$ref" reaches a relative $id "/schemas/category" without a base (OA31-011)."#
         ),
         "{message}"
     );
@@ -1135,4 +1195,68 @@ async fn a_target_a_kind_rule_makes_unusable_is_excluded_under_the_rule_that_app
     assert!(sdk::binding_for(&result.result, "/ok", "get").is_some());
     // Excluded targets do not keep the pull from being complete.
     assert!(result.complete());
+}
+
+#[tokio::test]
+async fn bundling_a_missing_request_schema_restores_input_checking() {
+    let mut api = json!({"openapi":"3.1.0","info":{"title":"Lots","version":"1"},
+        "servers":[{"url":"https://lots.example"}],
+        "paths":{"/lots":{"post":{"operationId":"addLot","requestBody":{"required":true,"content":{
+            "application/json":{"schema":{"$ref":"parts.json#/Lot"}}}},"responses":{"204":{"description":"ok"}}}}}});
+    let adapter = OpenApi::default();
+    let split = pulled(&adapter, &api.to_string()).await;
+    let result = sdk::result_json(&split.result);
+    let input = &result["additions"]["operations"]["addLot"]["input"];
+    let accepts_text = |input: &Value| {
+        sdk::satisfies(
+            &JsonValue::parse(input.to_string()).unwrap(),
+            r#"{"body":"text"}"#,
+        )
+    };
+    assert!(accepts_text(input));
+    let warning = &sdk::added(&split.result)[0]["lossy"][0]["message"];
+    let warning = warning.as_str().unwrap();
+    assert!(
+        warning.contains("https://descriptions.example.invalid/parts.json#/Lot"),
+        "{warning}"
+    );
+    assert!(warning.ends_with("This part of the input is unchecked. Bundle the description with the referenced files and pull it again to check the input against the projected schema."), "{warning}");
+
+    // The bundle inlines the schema the external pointer identifies.
+    api["paths"]["/lots"]["post"]["requestBody"]["content"]["application/json"]["schema"] =
+        json!({"type":"integer"});
+    let bundled = pulled(&adapter, &api.to_string()).await;
+    assert!(bundled.lossless());
+    let result = sdk::result_json(&bundled.result);
+    assert!(!accepts_text(
+        &result["additions"]["operations"]["addLot"]["input"]
+    ));
+}
+
+#[tokio::test]
+async fn split_description_names_both_missing_files_in_structured_report_details() {
+    // Round 4: one missing file hides a path, the other hides an offered response schema.
+    let doc = json!({"openapi":"3.1.0","info":{"title":"Split","version":"1"},
+        "servers":[{"url":"http://127.0.0.1:19802"}],
+        "paths":{"/health":{"$ref":"paths.json#/health"},
+            "/docs":{"get":{"operationId":"listDocuments","responses":{"200":{"description":"ok",
+                "content":{"application/json":{"schema":{"$ref":"schemas/common.json#/Doc"}}}}}}}}});
+    let result = pulled(&OpenApi::default(), &doc.to_string()).await;
+    let report = &sdk::result_json(&result.result)["report"];
+    let files = |entry: &Value| entry["details"]["inventory"]["requiredResources"].clone();
+    assert_eq!(
+        files(&report["limitation"]),
+        json!(["https://descriptions.example.invalid/paths.json"])
+    );
+    let added = &report["added"][0];
+    assert_eq!(added["binding"], "listDocuments.api");
+    let loss = &added["lossy"][0];
+    assert_eq!(
+        loss["reasonCode"],
+        "openbindings.openapi.schema-not-projected"
+    );
+    assert_eq!(
+        files(loss),
+        json!(["https://descriptions.example.invalid/schemas/common.json"])
+    );
 }

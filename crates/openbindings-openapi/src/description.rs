@@ -95,7 +95,7 @@ impl Kind {
 
 /// The schema of both kinds' binding data: the target, the request media, and the value
 /// adaptation members. The data is closed but for members beginning `x-`.
-fn binding_data() -> Value {
+fn binding_data(kind: Kind) -> Value {
     let expression =
         |text: &str| json!({"title": "JSONata expression", "type": "string", "description": text});
     let slot = json!({
@@ -111,7 +111,7 @@ fn binding_data() -> Value {
         ]
     });
     let slots = json!({"type": "object", "additionalProperties": {"$ref": "#/$defs/slot"}});
-    json!({
+    let mut schema = json!({
         "type": "object",
         "properties": {
             "path": {
@@ -188,7 +188,16 @@ fn binding_data() -> Value {
         "patternProperties": {"^x-": true},
         "additionalProperties": false,
         "$defs": {"slot": slot}
-    })
+    });
+    if kind == Kind::OpenApi31 {
+        schema["properties"]["responseMedia"] = json!({
+            "title": "Response media",
+            "description": "The concrete media type for final 2xx content. It must match a success response declaration and contain no *, CR, LF or q parameter.",
+            "type": "string",
+            "pattern": "^[^*\\r\\n]*$"
+        });
+    }
+    schema
 }
 
 fn describe<T: Slot>(kind: Kind, caller_base_url: bool) -> Result<KindDescription, Error> {
@@ -198,7 +207,7 @@ fn describe<T: Slot>(kind: Kind, caller_base_url: bool) -> Result<KindDescriptio
         .check(CheckDescription::new("Reads the embedded or host-supplied entry document and the configured resources, and returns the source unchanged. It fetches nothing.", false).map_err(limit)?)
         .pull(PullDescription::new("Reads the embedded or host-supplied entry document and the configured resources, and proposes one operation and binding for each operation it can represent. It fetches nothing.", false).map_err(limit)?)
         .source_data(crate::json(&kind.source_data())?)
-        .binding_data(crate::json(&binding_data())?);
+        .binding_data(crate::json(&binding_data(kind))?);
     if T::INVOKES {
         let text = if caller_base_url {
             "Sends one HTTP request to a server the document declares, or to a base URL the caller's context supplies at server.baseUrl, through the host's transport, plus the redirects it follows, with credentials only for the destination's origin. A server variable the document declares without enum takes the value the caller's context supplies at server.variables, so the caller can choose the host."

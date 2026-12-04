@@ -359,6 +359,69 @@ pub(crate) fn declaration_defect(
     Ok(None)
 }
 
+/// A schema-style cookie whose only non-null declared type is array. Follow
+/// static references in the supplied graph, respecting 3.0 Reference Objects.
+pub(crate) fn array_cookie(
+    document: &Document,
+    kind: Kind,
+    param: &dynamic_openapi_client::inspect::Parameter,
+) -> bool {
+    if param.location() != ParameterLocation::Cookie {
+        return false;
+    }
+    let Some(schema) = param.schema_description() else {
+        return false;
+    };
+    let Some(mut handle) = document
+        .resources()
+        .find(|r| r.root().source_context().id == schema.value.source_context().id)
+        .and_then(|r| r.schema_at(&schema.value.location().pointer).ok())
+    else {
+        return false;
+    };
+    let mut seen = BTreeSet::new();
+    loop {
+        if !handle.keywords_supported() {
+            return false;
+        }
+        let value = handle.authored();
+        let reference = value.get("$ref").is_some();
+        if !(kind == Kind::OpenApi30 && reference)
+            && value.get("type").is_some_and(|t| {
+                t.as_str() == Some("array")
+                    || (kind == Kind::OpenApi31
+                        && t.elements().is_some_and(|mut names| {
+                            let mut array = false;
+                            names.all(|name| match name.as_str() {
+                                Some("array") => {
+                                    array = true;
+                                    true
+                                }
+                                Some("null") => true,
+                                _ => false,
+                            }) && array
+                        }))
+            })
+        {
+            return true;
+        }
+        if !reference || !seen.insert((value.source_context().id, value.location().start)) {
+            return false;
+        }
+        let Some(target) = handle
+            .references()
+            .ok()
+            .and_then(|mut edges| {
+                edges.find(|e| e.kind() == dynamic_openapi_client::schema::SchemaReferenceKind::Ref)
+            })
+            .and_then(|e| e.resolve_static().ok())
+        else {
+            return false;
+        };
+        handle = target.target().clone();
+    }
+}
+
 /// The first template expression of a described target's path that names no path
 /// parameter (OA31-031), with what a report says of it.
 pub(crate) fn unmatched_template(
@@ -509,12 +572,10 @@ pub(crate) struct Profile {
     pub body: Option<crate::media::RequestMedia>,
     /// Whether the declared request body is required.
     pub body_required: bool,
-    /// The `Accept` field: the distinct media ranges of the Response Objects in their one
-    /// canonical spelling, in ascending order, joined by `, `; `None` when none are declared.
-    pub accept: Option<String>,
+    /// Canonical response media by status, used for binding usability and `Accept`.
+    pub responses: crate::media::ResponseMedia,
     pub security: Vec<crate::security::Alternative>,
-    /// Each distinct scheme set's first alternative in `security`, ordered by the set's
-    /// scheme names, found once here so that a call reads each alternative once.
+    /// Each distinct scheme set's first alternative in `security`, in document order, found once here so that a call reads each alternative once.
     pub distinct: Vec<usize>,
 }
 impl Profile {
@@ -543,9 +604,18 @@ impl Profile {
             .body
             .as_ref()
             .map_or(0, crate::media::RequestMedia::retained_bytes)
-            .saturating_add(self.accept.as_ref().map_or(0, String::len));
+            .saturating_add(self.responses.retained_bytes());
         let security = self.security.iter().fold(media, |n, a| {
-            let annotations = a.oauth2.values().map(String::len).sum::<usize>();
+            let annotations = a
+                .oauth2
+                .values()
+                .map(String::len)
+                .chain(
+                    a.descriptions
+                        .iter()
+                        .map(|(name, text)| name.len() + text.len() + 64),
+                )
+                .sum::<usize>();
             a.schemes
                 .keys()
                 .fold(n.saturating_add(72 + annotations), |n, k| {
@@ -1373,36 +1443,15 @@ fn profile(
         .transpose()
         .map_err(NoProfile::Stopped)?
         .transpose()?;
-    // The received response alone decides how it is read, so response declarations only
-    // inform coverage and `Accept`. A media key that is not a media range, or that carries
-    // `q`, makes the target unusable, since `Accept` lists every declared key.
-    for response in &d.responses {
-        let declared_keys = response
-            .declaration
-            .target
-            .get("content")
-            .and_then(|content| content.members().map(|m| m.count()))
-            .unwrap_or(0);
-        if declared_keys != response.media.len() {
-            return Err("response-media-key-unusable".into());
-        }
-    }
-    let accept = crate::media::accept(
-        d.responses
-            .iter()
-            .flat_map(|r| r.media.iter().map(|m| m.media_type.as_str())),
-    )
-    .map_err(|()| "response-media-key-unusable")?;
-    if accept.as_deref().is_some_and(|a| !field_value(a)) {
-        return Err("response-media-key-unusable".into());
-    }
+    let responses = crate::media::ResponseMedia::read(&d, kind == Kind::OpenApi31)
+        .map_err(|()| "response-media-key-unusable")?;
     Ok(Profile {
         trace,
         distinct: crate::security::distinct(&security),
         security,
         body_required: request_body.is_some_and(|b| b.required),
         body,
-        accept,
+        responses,
         servers,
         parameters,
         unsendable,
@@ -1720,6 +1769,14 @@ fn alternatives(
             if !alternative.fields.insert((location, compared.clone())) {
                 defects.push(Defect::Shared(location, compared));
             }
+            if let Some(text) = r.declaration.target.get("description")
+                && let Some(text) = text.as_str().filter(|text| !text.trim().is_empty())
+            {
+                alternative.descriptions.insert(
+                    r.name.clone(),
+                    format!("{}\n\n{text}", family.description()),
+                );
+            }
             alternative.schemes.insert(r.name.clone(), family);
         }
         // A `mutualTLS` scheme alone leaves `certificate` to say so.
@@ -1854,23 +1911,31 @@ fn owned_header(name: &str) -> bool {
 /// client credentials or password flow's token endpoint), OpenID Connect's discovery
 /// document as `metadataUrl`, and the scopes the alternative names, each with the
 /// description a flow gives it. These are the document's facts, its claims; nothing is
-/// fetched. Only an absolute `https` URL is carried, so a relative, `http` or `javascript:`
-/// URL never reaches an application as a place to sign in.
+/// fetched. Carry absolute HTTPS URLs and absolute HTTP URLs whose host is localhost,
+/// an address in 127.0.0.0/8, or ::1 (OA31-102).
 fn oauth2(
     flows: &[dynamic_openapi_client::inspect::OAuthFlowDescription],
     metadata: Option<&str>,
     scopes: &[String],
 ) -> String {
-    let https = |url: &String| url::Url::parse(url).is_ok_and(|u| u.scheme() == "https");
+    let endpoint = |url: &String| {
+        url::Url::parse(url).is_ok_and(|u| {
+            u.scheme() == "https"
+                || (u.scheme() == "http"
+                    && fluent_uri::Uri::parse(url.as_str())
+                        .is_ok_and(|uri| uri.authority().is_some())
+                    && u.host().is_some_and(crate::context::loopback_host))
+        })
+    };
     let flow = |name: &str| flows.iter().find(|f| f.flow == name);
     let authorization = ["authorizationCode", "implicit"]
         .into_iter()
         .find_map(|name| flow(name)?.authorization_url.clone())
-        .filter(https);
+        .filter(endpoint);
     let token = ["authorizationCode", "clientCredentials", "password"]
         .into_iter()
         .find_map(|name| flow(name)?.token_url.clone())
-        .filter(https);
+        .filter(endpoint);
     let mut annotation = serde_json_compat::Map::new();
     if let Some(url) = authorization {
         annotation.insert("authorizationUrl".into(), url.into());
@@ -1878,7 +1943,7 @@ fn oauth2(
     if let Some(url) = token {
         annotation.insert("tokenUrl".into(), url.into());
     }
-    if let Some(url) = metadata.map(str::to_owned).filter(https) {
+    if let Some(url) = metadata.map(str::to_owned).filter(endpoint) {
         annotation.insert("metadataUrl".into(), url.into());
     }
     if !scopes.is_empty() {

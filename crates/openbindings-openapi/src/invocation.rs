@@ -106,8 +106,8 @@ pub trait Transport {
     /// Receive the diagnostics of the final response when the invocation completes with
     /// [`CODE_STATUS`](crate::CODE_STATUS), or with [`CODE_RESPONSE`](crate::CODE_RESPONSE)
     /// after a final response (OA31-134): its origin, status, `Retry-After` value and
-    /// content. It is called once, just before the invocation ends with that code, and in
-    /// no other ending. What the host does with them is its own; they enter no value and no
+    /// content. It is also called for a complete redirect response at the redirect limit.
+    /// It is called once, just before the invocation ends. What the host does with them is its own; they enter no value and no
     /// outcome. The default ignores them. A host that wants them, to log why a call
     /// failed for example, implements this and binds a transport per call with
     /// [`OpenApi::share`](crate::OpenApi::share) to tell concurrent calls apart.
@@ -157,6 +157,7 @@ enum Sent {
 struct Plan {
     /// The binding's `failure` response keys.
     failure: Vec<crate::binding::Selector>,
+    response_media: Option<crate::media::Media>,
     /// The binding's output member map, which shapes a complete final 2xx.
     output: Option<response::Output>,
     /// What a final 401 to the first request asks for, when the target has a usable
@@ -243,7 +244,15 @@ impl<T: Transport> InvocationFuture<'_, T> {
                 error
             })
         };
-        let content = || response::content(outcome, status, self.head, &options.limits);
+        let content = || {
+            response::content(
+                outcome,
+                status,
+                self.head,
+                plan.response_media.as_ref(),
+                &options.limits,
+            )
+        };
         if (200..300).contains(&status) {
             let value = read(content())?;
             return match &plan.output {
@@ -376,7 +385,7 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         InvocationError::execution_failed()
                     }));
                 }
-                match redirect::step(&sent, &outcome, &mut this.left_origin) {
+                let redirect_reason = match redirect::step(&sent, &outcome, &mut this.left_origin) {
                     Ok(next) => {
                         // Cancellation is checked between hops, before the transport is
                         // entered again.
@@ -387,11 +396,25 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         this.send(next);
                         continue;
                     }
-                    Err(redirect::End::Final) => {}
+                    Err(redirect::End::Final) => None,
+                    Err(redirect::End::CredentialOrigin(origin)) => Some(format!(
+                        "a redirect to {origin} would carry the query credential"
+                    )),
+                    Err(redirect::End::Limit(maximum)) => {
+                        if let Some(diagnostics) =
+                            response::ResponseDiagnostics::of(&sent, &outcome, this.head)
+                        {
+                            this.provider.transport.diagnose(
+                                &diagnostics
+                                    .with_reason(Some(format!("more than {maximum} redirects"))),
+                            );
+                        }
+                        break Poll::Ready(Err(InvocationError::execution_failed()));
+                    }
                     Err(redirect::End::Failed) => {
                         break Poll::Ready(Err(InvocationError::execution_failed()));
                     }
-                }
+                };
                 let concluded =
                     response::complete(&outcome).and_then(|status| this.conclude(&outcome, status));
                 match concluded {
@@ -407,9 +430,9 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                             && let Some(diagnostics) =
                                 response::ResponseDiagnostics::of(&sent, &outcome, this.head)
                         {
-                            this.provider
-                                .transport
-                                .diagnose(&diagnostics.with_reason(this.reason.take()));
+                            this.provider.transport.diagnose(
+                                &diagnostics.with_reason(redirect_reason.or(this.reason.take())),
+                            );
                         }
                         break Poll::Ready(Err(e));
                     }
@@ -472,7 +495,12 @@ impl<T: Transport> BindingInvoker for OpenApi<T> {
         request: BindingRequest,
         control: CancellationToken,
     ) -> Self::Preflight<'a> {
-        ready(preflight(self, &request, &control))
+        ready(match self.preflight_details(&request, &control) {
+            Ok(PreRequest::Ready) => Ok(None),
+            Ok(PreRequest::Challenge(challenge)) => Ok(Some(challenge)),
+            Ok(PreRequest::Refused(_)) => Err(InvocationError::refused()),
+            Err(error) => Err(error),
+        })
     }
 }
 impl<T: Slot> InvocationSupport for OpenApi<T> {
@@ -519,14 +547,29 @@ impl<T> OpenApi<T> {
         let decided = admit(request).and_then(|()| {
             prepare_request(self, request, input, &control, &Cancellation::default())
         });
-        match decided {
-            Ok(_) => Ok(PreRequest::Ready),
-            Err(Stop::Refused(reason)) => Ok(PreRequest::Refused(reason)),
-            Err(Stop::Ended(error)) => match error.context_required() {
-                Some(challenge) => Ok(PreRequest::Challenge(challenge)),
-                None => Err(error),
-            },
-        }
+        pre_request_result(decided)
+    }
+
+    /// Evaluate the same input-independent checks as the portable preflight.
+    /// A refusal retains its reason. Ready means the binding and context pass
+    /// those checks. An invocation still checks its input before dispatch.
+    pub fn preflight_details(
+        &self,
+        request: &BindingRequest,
+        control: &CancellationToken,
+    ) -> Result<PreRequest, InvocationError> {
+        pre_request_result(preflight(self, request, control))
+    }
+}
+
+fn pre_request_result<T>(result: Result<T, Stop>) -> Result<PreRequest, InvocationError> {
+    match result {
+        Ok(_) => Ok(PreRequest::Ready),
+        Err(Stop::Refused(reason)) => Ok(PreRequest::Refused(reason)),
+        Err(Stop::Ended(error)) => match error.context_required() {
+            Some(challenge) => Ok(PreRequest::Challenge(challenge)),
+            None => Err(error),
+        },
     }
 }
 
@@ -545,8 +588,8 @@ fn admit(request: &BindingRequest) -> Result<(), Stop> {
         .interface
         .binding(&request.binding)
         .ok_or_else(InvocationError::binding_not_found)?;
-    if Kind::from_label(binding.source().kind()).is_none() {
-        return Err(refused_because(
+    let kind = Kind::from_label(binding.source().kind()).ok_or_else(|| {
+        refused_because(
             "unsupported-kind",
             format!(
                 "The binding's source has the kind {}, which this provider does not implement; it implements {} and {}.",
@@ -554,10 +597,10 @@ fn admit(request: &BindingRequest) -> Result<(), Stop> {
                 crate::KIND_31,
                 crate::KIND_30
             ),
-        ));
-    }
+        )
+    })?;
     let data = binding.data().ok_or_else(data_absent)?;
-    BindingData::read(data.view())
+    BindingData::read(data.view(), kind)
         .map(|_| ())
         .map_err(|unacted| unacted_refusal(data.view(), unacted))
 }
@@ -732,8 +775,6 @@ fn bound<'d, T>(
         .interface
         .binding(&request.binding)
         .ok_or_else(InvocationError::binding_not_found)?;
-    let data =
-        BindingData::read(data.view()).map_err(|unacted| unacted_refusal(data.view(), unacted))?;
     let source = binding.source();
     // A source that cannot be prepared refuses with the source's own code, as a check
     // reports it.
@@ -746,6 +787,8 @@ fn bound<'d, T>(
                 refused_because(error.code(), crate::description::source_message(&error))
             }
         })?;
+    let data = BindingData::read(data.view(), p.kind)
+        .map_err(|unacted| unacted_refusal(data.view(), unacted))?;
     let (unit_index, unit) = p.unit(data.path, data.method).ok_or_else(|| {
         refused_because(
             "target-absent",
@@ -803,53 +846,43 @@ fn preflight<T>(
     provider: &OpenApi<T>,
     request: &BindingRequest,
     control: &CancellationToken,
-) -> Result<Option<ContextChallenge>, InvocationError> {
+) -> Result<(), Stop> {
     let options = &provider.options;
-    let decided = (|| {
-        admit(request)?;
-        let data = binding_data(request)?;
-        let (data, p, unit_index) = bound(provider, request, &data, control)?;
-        let unit = &p.units[unit_index];
-        let profile = unit
-            .profile
-            .as_ref()
-            .map_err(|code| unprofiled(&p, unit, code, control))?;
-        // A member map's constants are in every call, so one a call refuses at step 3
-        // refuses them all.
-        let (emitted, mut totals) = constant_defects(&data, &p, profile, options, control)?;
-        let supplied = Supplied::read(
-            request.context.as_ref().map(|c| c.value().value()),
-            options.context_bytes,
-        )?;
-        security::named_collides(profile, &supplied, &emitted)?;
-        let (base, destination, applied) = destination(&p, profile, &supplied, options)?;
-        // Every call counts the base URL with its values, as the constants are counted.
-        totals.text(base.len());
-        if !totals.within(&options.limits) {
-            return Err(request::input_limit(&options.limits));
-        }
-        security::select(
-            security::Selection {
-                profile,
-                supplied: &supplied,
-                destination: &destination,
-                server: applied.as_deref(),
-                emitted: &emitted,
-                totals,
-            },
-            options,
-            control,
-        )?;
-        Ok::<_, Stop>(())
-    })();
-    match decided {
-        Ok(()) => Ok(None),
-        Err(Stop::Refused(_)) => Err(InvocationError::refused()),
-        Err(Stop::Ended(error)) => match error.context_required() {
-            Some(challenge) => Ok(Some(challenge)),
-            None => Err(error),
-        },
+    admit(request)?;
+    let data = binding_data(request)?;
+    let (data, p, unit_index) = bound(provider, request, &data, control)?;
+    let unit = &p.units[unit_index];
+    let profile = unit
+        .profile
+        .as_ref()
+        .map_err(|code| unprofiled(&p, unit, code, control))?;
+    // A member map's constants are in every call, so one a call refuses at step 3
+    // refuses them all.
+    let (emitted, mut totals) = constant_defects(&data, &p, profile, options, control)?;
+    let supplied = Supplied::read(
+        request.context.as_ref().map(|c| c.value().value()),
+        options.context_bytes,
+    )?;
+    security::named_collides(profile, &supplied, &emitted)?;
+    let (base, destination, applied) = destination(&p, profile, &supplied, options)?;
+    // Every call counts the base URL with its values, as the constants are counted.
+    totals.text(base.len());
+    if !totals.within(&options.limits) {
+        return Err(request::input_limit(&options.limits));
     }
+    security::select(
+        security::Selection {
+            profile,
+            supplied: &supplied,
+            destination: &destination,
+            server: applied.as_deref(),
+            emitted: &emitted,
+            totals,
+        },
+        options,
+        control,
+    )?;
+    Ok(())
 }
 
 fn prepare_request<T>(
@@ -907,7 +940,8 @@ fn prepare_request<T>(
     if let Some((_, _, taken)) = &body {
         totals.add(*taken);
     }
-    if let Some(accept) = &profile.accept {
+    let accept = profile.responses.accept(&data);
+    if let Some(accept) = &accept {
         totals.text("Accept".len().saturating_add(accept.len()));
     }
     if !totals.within(&options.limits) {
@@ -947,8 +981,8 @@ fn prepare_request<T>(
         }
         None => {}
     }
-    if let Some(accept) = &profile.accept {
-        input = input.header(Header::new("Accept", accept));
+    if let Some(accept) = &accept {
+        input = input.header(Header::new("Accept", accept.as_ref()));
     }
     input = security::apply(
         security::Selection {
@@ -1005,6 +1039,7 @@ fn prepare_request<T>(
         prepared,
         Plan {
             failure: data.failure,
+            response_media: data.response_media,
             output: data.output.as_ref().map(response::Output::of),
             reauthentication,
         },
@@ -1129,6 +1164,9 @@ fn content<'p>(
                         }
                     }
                     crate::form::FieldContent::Styled(value) => totals.value(value),
+                    crate::form::FieldContent::FramedStyle(_) => {
+                        unreachable!("composed bodies are already framed")
+                    }
                 }
             }
             Sent::Multipart(fields)
@@ -1187,7 +1225,8 @@ fn constant_defects<'d>(
         }
         None => (BTreeSet::new(), request::Totals::default()),
     };
-    if let Some(accept) = &profile.accept {
+    let accept = profile.responses.accept(data);
+    if let Some(accept) = &accept {
         totals.text("Accept".len().saturating_add(accept.len()));
     }
     if !totals.within(&options.limits) {

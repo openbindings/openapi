@@ -457,11 +457,7 @@ async fn form_bodies_are_fields_in_name_order_and_media_values_form_serialized()
         // media-branch value takes the URL Standard's form serializer, so `*` stays and `~`
         // is `%7E`.
         let wire = send(&src, "/form", "post", None, body).await.unwrap();
-        let untyped = if version.starts_with("3.0") {
-            "b=AAE%3D"
-        } else {
-            "b=%00%01"
-        };
+        let untyped = "b=AAE%3D";
         assert_eq!(
             wire.body.as_deref(),
             Some(
@@ -1152,7 +1148,7 @@ async fn a_form_urlencoded_member_declaring_content_encoding_is_its_own_text() {
     .unwrap();
     assert_eq!(
         wire.body.as_deref(),
-        Some("c=AAE%3D&cs=AAE%3D&cs=AQ%3D%3D&raw=%00%01")
+        Some("c=AAE%3D&cs=AAE%3D&cs=AQ%3D%3D&raw=AAE%3D")
     );
 }
 
@@ -1366,35 +1362,35 @@ async fn an_array_value_takes_its_coding_from_items_alone() {
             KIND_31,
             json!({"contentEncoding": "base64"}),
             &octets,
-            "icon=%00%01%3E%FF",
+            "icon=AAE%2B%2Fw%3D%3D",
         ),
         (
             "3.1.2",
             KIND_31,
             json!({"type": "string", "contentEncoding": "base64"}),
             &octets,
-            "icon=%00%01%3E%FF",
+            "icon=AAE%2B%2Fw%3D%3D",
         ),
         (
             "3.1.2",
             KIND_31,
             json!({"type": "array", "contentEncoding": "base64", "items": {"type": "string"}}),
             &octets,
-            "icon=%00%01%3E%FF",
+            "icon=AAE%2B%2Fw%3D%3D",
         ),
         (
             "3.1.2",
             KIND_31,
             json!({"contentEncoding": "base64"}),
             &none,
-            "icon=%00%01%3E%FF",
+            "icon=AAE%2B%2Fw%3D%3D",
         ),
         (
             "3.1.2",
             KIND_31,
             json!({"type": "string", "contentEncoding": "base64"}),
             &none,
-            "icon=%00%01%3E%FF",
+            "icon=AAE%2B%2Fw%3D%3D",
         ),
         // Under an `array` property the items' own schema gives them text.
         (
@@ -1409,28 +1405,28 @@ async fn an_array_value_takes_its_coding_from_items_alone() {
             KIND_30,
             json!({"format": "byte"}),
             &octets,
-            "icon=%00%01%3E%FF",
+            "icon=AAE%2B%2Fw%3D%3D",
         ),
         (
             "3.0.4",
             KIND_30,
             json!({"type": "string", "format": "byte"}),
             &octets,
-            "icon=%00%01%3E%FF",
+            "icon=AAE%2B%2Fw%3D%3D",
         ),
         (
             "3.0.4",
             KIND_30,
             json!({"type": "array", "format": "byte", "items": {"type": "string"}}),
             &octets,
-            "icon=%00%01%3E%FF",
+            "icon=AAE%2B%2Fw%3D%3D",
         ),
         (
             "3.0.4",
             KIND_30,
             json!({"type": "string", "format": "byte"}),
             &none,
-            "icon=%00%01%3E%FF",
+            "icon=AAE%2B%2Fw%3D%3D",
         ),
         // A 3.0 schema without `type` follows the value: a string item is text.
         (
@@ -1803,4 +1799,72 @@ async fn empty_request_content_offers_only_a_bodyless_call_when_optional() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn fastapi_login_and_upload_send_text_parts_and_omit_nulls() {
+    let mut doc = document("3.1.0");
+    for (path, media, properties) in [
+        (
+            "/login",
+            "application/x-www-form-urlencoded",
+            json!({"grant_type": {"anyOf":[{"type":"string","pattern":"^password$"},{"type":"null"}]}}),
+        ),
+        (
+            "/photo",
+            "multipart/form-data",
+            json!({"file":{"type":"string","format":"binary"}, "caption":{"oneOf":[{"allOf":[{"$ref":"#/components/schemas/Text"}]},{"type":"null"}]}}),
+        ),
+    ] {
+        doc["paths"][path] = json!({"post":{"requestBody":{"content":{media:{"schema":{"type":"object","properties":properties}}}},"responses":{"204":{"description":"empty"}}}});
+    }
+    let photo =
+        &mut doc["paths"]["/photo"]["post"]["requestBody"]["content"]["multipart/form-data"];
+    photo["schema"]["properties"]["caption"]["not"] = json!({"type":"number"});
+    photo["schema"]["properties"]["tags"] = json!({"type":"array","items":{"type":"string"}});
+    photo["encoding"] = json!({"tags":{"style":"form","explode":false}});
+    doc["components"]["schemas"]["Text"] = json!({"type":"string"});
+    let pulled = openbindings_openapi::OpenApi::default();
+    let data = sdk::source_data(&doc, None);
+    let result = sdk::result_json(&sdk::pulled(&pulled, KIND_31, &data).await);
+    let grant = &result["additions"]["operations"]["post_login"]["input"]["properties"]["body"]["properties"]
+        ["grant_type"];
+    assert_eq!(
+        grant,
+        &doc["paths"]["/login"]["post"]["requestBody"]["content"]["application/x-www-form-urlencoded"]
+            ["schema"]["properties"]["grant_type"]
+    );
+    let src = source(KIND_31, &doc, None);
+    for (input, expected) in [
+        (
+            r#"{"body":{"grant_type":"password"}}"#,
+            "grant_type=password",
+        ),
+        (r#"{"body":{"grant_type":null}}"#, ""),
+    ] {
+        let wire = send(&src, "/login", "post", None, input).await.unwrap();
+        assert_eq!(wire.body.as_deref(), Some(expected));
+    }
+    let wire = send(
+        &src,
+        "/photo",
+        "post",
+        None,
+        r#"{"body":{"file":"CLAY","caption":"clay","tags":["red","blue"]}}"#,
+    )
+    .await
+    .unwrap();
+    let boundary = wire
+        .header("content-type")
+        .unwrap()
+        .split_once("boundary=")
+        .unwrap()
+        .1
+        .to_owned();
+    assert_eq!(
+        wire.body.unwrap(),
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\nContent-Type: text/plain\r\n\r\nclay\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"\r\nContent-Type: text/plain\r\n\r\nCLAY\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"tags\"\r\n\r\nred,blue\r\n--{boundary}--\r\n"
+        )
+    );
 }

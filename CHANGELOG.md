@@ -6,10 +6,40 @@
   authentication over HTTP wherever they guarantee a direct loopback route on every hop.
   Use `DirectLoopback::Origins` for the per-origin guarantee formerly set through
   `Options.direct_loopback_origins`. The default requires HTTPS for bearer authentication.
-- Pin openapi-client to `325f055`, which resolves `localhost` only to loopback addresses
-  for direct connections in the native reqwest client.
+- Pin openapi-client to `dd015b5` for structured-suffix request media keys
+  (openapi-client#104) and `Content-Length: 0` on empty native request bodies
+  (openapi-client#103).
+- The native reqwest client resolves `localhost` only to loopback addresses
+  for direct connections (openapi-client#102).
 
 ### Changed
+
+- OpenAPI 3.1 multipart members and array items with the identity coding `7bit`,
+  `8bit` or `binary` take canonical Base64. Both encoding branches send the decoded bytes (OA31-084).
+
+- OpenAPI 3.1 bindings can select final success content with `responseMedia`.
+  Pull selects a concrete representation for multi-media outputs. Invocation
+  advertises that type plus mapped failure media and checks the returned content.
+
+- OpenAPI 3.1 request media selection matches structured suffix keys between
+  exact subtypes and type wildcards when the binding specifies a media type.
+
+- Form fields carry canonical Base64 text in URL-encoded requests. Multipart
+  fields carry the decoded bytes. Form projection reads composed member types
+  and preserves nullable binary fields.
+- Pull includes `default` when it can cover a successful status, translates
+  legacy pattern escapes, and reports the location of omitted constraints.
+  Schema proposals identify nested differences and mark an incompatible
+  directional comparison as breaking. An unchecked request schema names the
+  bundling remedy when the description needs an external file. Losses and omissions
+  list their missing files in `details.inventory.requiredResources`.
+- Pull names its request media choice, unusable response keys, array cookies
+  and host-like relative server URLs. Credential challenges follow document
+  order and include the scheme description. OAuth and OpenID Connect annotations
+  also carry HTTP endpoints on loopback hosts. Basic prompts mark only the
+  password as `writeOnly`.
+- Hosts can use `OpenApi::preflight_details` to inspect an input-independent
+  refusal and `ResponseDiagnostics::reason` to explain a stopped redirect.
 
 - Pin the SDK to `c0256ae`, which applies the schema-comparison profile's structural
   identity rule for guarded reference cycles and normalizes a shared reference to a

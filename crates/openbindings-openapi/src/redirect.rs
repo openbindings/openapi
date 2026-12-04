@@ -13,7 +13,7 @@
 //! client's own reading of a URL changes the outcome.
 use dynamic_openapi_client::{
     Outcome,
-    diagnostics::{Code, DiagnosticReason, RedirectRefusal},
+    diagnostics::{Code, DiagnosticReason, LimitKind, RedirectRefusal},
     transport::{BodyState, DispatchEvidence, HeaderDelivery, PreparedRequest},
     uri,
 };
@@ -26,6 +26,8 @@ pub(crate) const MAX: usize = 20;
 pub(crate) enum End {
     /// The outcome is the final response, read under the response rules.
     Final,
+    CredentialOrigin(String),
+    Limit(usize),
     /// The invocation completes unsuccessfully with no value.
     Failed,
 }
@@ -55,9 +57,24 @@ pub(crate) fn step(
         Ok(None) => return Err(End::Final),
         // The client enforces the credential's origin grant. Its refusal leaves the
         // 3xx available as the final response (decision panel item 46).
-        Err(refusal) if refusal.code() == Code::CredentialOrigin => return Err(End::Final),
+        Err(refusal) if refusal.code() == Code::CredentialOrigin => {
+            let origin = outcome
+                .headers()
+                .into_iter()
+                .flatten()
+                .find(|h| h.name().eq_ignore_ascii_case("location"))
+                .and_then(|h| std::str::from_utf8(h.value()).ok())
+                .and_then(|reference| next_target(reference, sent.target()))
+                .map(|url| url.origin().ascii_serialization());
+            return Err(origin.map_or(End::Final, End::CredentialOrigin));
+        }
         Err(refusal) => {
             return Err(match refusal.reason() {
+                Some(DiagnosticReason::Limit {
+                    kind: LimitKind::Redirects,
+                    maximum,
+                    ..
+                }) => End::Limit(*maximum),
                 Some(DiagnosticReason::Redirect(
                     RedirectRefusal::Downgrade | RedirectRefusal::Location,
                 )) => End::Final,
@@ -184,8 +201,8 @@ mod tests {
     fn name(step: &Result<PreparedRequest, End>) -> &'static str {
         match step {
             Ok(_) => "follow",
-            Err(End::Final) => "final",
-            Err(End::Failed) => "failed",
+            Err(End::Final | End::CredentialOrigin(_)) => "final",
+            Err(End::Failed | End::Limit(_)) => "failed",
         }
     }
 
