@@ -780,3 +780,10 @@ async fn legacy_identity_escapes_keep_their_literal_meaning() {
         assert!(added(&result["report"],"filter")["lossy"].to_string().contains("schema-not-projected"));
     }
 }
+
+#[tokio::test]
+async fn a_response_media_exclusion_names_its_key() {
+    let doc = description("3.1.0",json!({"/gz":{"get":{"responses":{"200":{"description":"ok","content":{"gzip":{}}}}}}}),json!({}));
+    let row = omitted(&report(KIND_31,&doc).await, "/paths/~1gz/get");
+    assert_eq!(row["message"], r#"Response 200 declares the unusable media key "gzip" (OA31-105)."#);
+}

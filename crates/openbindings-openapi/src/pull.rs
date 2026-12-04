@@ -2231,6 +2231,19 @@ pub(crate) fn explained(
                 add(&said);
             }
         }
+        "response-media-key-unusable" => {
+            if let Ok(description) = operation.describe() {
+                for response in &description.responses {
+                    let keys: BTreeSet<_> = response.media.iter().map(|m| m.media_type.as_str()).collect();
+                    if let Some(content) = response.declaration.target.get("content")
+                        && let Some((key,_)) = content.members().into_iter().flatten().find(|(key, _)| {
+                            !keys.contains(key) || !matches!(crate::media::accept(std::iter::once(*key)), Ok(Some(field)) if analysis::field_value(&field))
+                        }) {
+                        return Ok(format!("Response {} declares the unusable media key {} (OA31-105).", response.status, crate::stop::quoted(key)));
+                    }
+                }
+            }
+        }
         "operation-description-unavailable" => {
             if let Some(said) = analysis::description_failure(operation) {
                 add(&said);
