@@ -57,6 +57,56 @@ fn existing(result: &Value) -> Vec<(String, String, Option<String>)> {
         .collect()
 }
 
+#[tokio::test]
+async fn source_deprecation_is_a_notice_on_each_matched_binding() {
+    let description = json!({"openapi":"3.1.0","info":{"title":"Reports","version":"1"},
+        "paths":{"/read":{"get":{"operationId":"read","responses":{"204":{"description":"Done"}}}}}});
+    let added = sdk::pull_new(
+        &OpenApi::default(),
+        KIND_31,
+        &json!({"document":description}).to_string(),
+    )
+    .await
+    .ok()
+    .unwrap();
+    let adopted: Value = serde_json_compat::from_str(&added.text()).unwrap();
+    for status in ["current", "stale", "unassessed"] {
+        let mut doc = adopted.clone();
+        if status == "stale" {
+            doc["operations"]["read"]["output"] = json!({"type":"string"});
+        } else if status == "unassessed" {
+            doc["sources"][sdk::SOURCE]["data"]["document"]["paths"]["/read"]["get"]["parameters"] =
+                json!([{"in":"header","name":"Host","required":true,"schema":{"type":"string"}}]);
+        }
+        // The authored recommendations are independent of the source's mark.
+        doc["operations"]["read"]["deprecated"] = json!(status == "current");
+        doc["bindings"]["read.api"]["deprecated"] = json!(status != "current");
+        let (baseline, before) = report(sdk::conformant(&doc.to_string())).await;
+        let row = &baseline["report"]["existing"][0];
+        assert_eq!(row["status"], status, "{baseline}");
+        assert!(row.get("notices").is_none());
+
+        doc["sources"][sdk::SOURCE]["data"]["document"]["paths"]["/read"]["get"]["deprecated"] =
+            json!(true);
+        let (mut marked, after) = report(sdk::conformant(&doc.to_string())).await;
+        let row = marked["report"]["existing"][0].as_object_mut().unwrap();
+        assert_eq!(
+            row.remove("notices"),
+            Some(json!([{
+                "code":"openbindings.openapi.deprecated-operation",
+                "message":"The source marks GET /read deprecated.",
+                "details":{"method":"get","path":"/read"}
+            }]))
+        );
+        assert_eq!(marked, baseline);
+        assert_eq!(after.complete(), before.complete());
+        assert_eq!(
+            serde_json_compat::from_str::<Value>(&after.text()).unwrap(),
+            doc
+        );
+    }
+}
+
 const HELD_TREE: &str = "#/schemas/Definitions/$defs/Tree";
 
 fn recursive_output(value_type: &str, closing: Value, bound: bool) -> ConformantDocument {

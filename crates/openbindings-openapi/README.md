@@ -1817,7 +1817,13 @@ can see. A binding reported with this reason carries `judgedPartsCurrent: true`.
 Every part pull judged is current. The entry stays unassessed and the report
 incomplete. Other reasons give no such assurance.
 
-| Existing binding | Status |
+When the source marks a bound operation deprecated, every pull reports a notice
+on its existing binding entry. The notice gives the source method and path in
+`details` on any status. It changes no status, proposal, or completeness.
+The author decides whether to mark an existing operation or binding deprecated
+(OpenBindings §5.1 and §5.3).
+
+| Existing binding | Pull report |
 | --- | --- |
 | Member map, data and schemas as pull would write them now, `x-` members, the author's response adaptation and an author's `media` for pull's key aside | `current` |
 | A side pull writes that differs | `stale`, proposing that side's binding data and schemas whole |
@@ -1840,6 +1846,7 @@ incomplete. Other reasons give no such assurance.
 | Data naming a target that is not valid under the kind, such as one with a member the kinds do not define | `unassessed`, `binding-data-invalid` |
 | A binding for which pull finds no matching target | `unmatched`, `target-absent` |
 | Any other data | `unmatched`, `binding-data-unrecognized` |
+| A target the source marks `deprecated: true` | `notices` includes `openbindings.openapi.deprecated-operation` |
 
 Pull uses the SDK's directional schema comparison to classify an established difference.
 The existing operation is the target contract and the proposed realization is the candidate.

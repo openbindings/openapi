@@ -876,7 +876,26 @@ impl<'a> Pull<'a> {
                     "The binding's data is not a target of this kind.",
                 )?,
                 targets::Bound::Absent => self.absent(&binding.operation())?,
-                targets::Bound::Target(index, identity) => self.judge(&binding, index, identity)?,
+                targets::Bound::Target(index, identity) => {
+                    let mut entry = self.judge(&binding, index, identity)?;
+                    let unit = &self.prepared.units[index];
+                    if unit.deprecated() {
+                        let (path, method) = unit.target();
+                        let notice = object(BTreeMap::from([
+                            ("code", text(&crate::qualified("deprecated-operation"))?),
+                            (
+                                "message",
+                                text(&format!(
+                                    "The source marks {} {path} deprecated.",
+                                    method.to_ascii_uppercase()
+                                ))?,
+                            ),
+                            ("details", Json(unit.binding.text().to_owned())),
+                        ]))?;
+                        entry.insert("notices", array(vec![notice])?);
+                    }
+                    entry
+                }
             };
             entry.insert("binding", text(binding.key())?);
             let entry = object(entry)?;
@@ -2061,7 +2080,7 @@ impl<'a> Pull<'a> {
         if let Some(description) = &metadata.description {
             fields.insert("description", text(description)?);
         }
-        if metadata.deprecated == Some(true) {
+        if unit.deprecated() {
             fields.insert("deprecated", Json::boolean(true));
         }
         if let Some(tags) = &metadata.tags {

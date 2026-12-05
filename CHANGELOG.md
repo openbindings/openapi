@@ -2,6 +2,10 @@
 
 ## Working draft
 
+- Pull reports a notice on each existing binding whose source operation is
+  marked deprecated. The author keeps control of deprecation on the operation
+  and binding (AL-074).
+
 - Pull reports `judgedPartsCurrent: true` on an unassessed binding when
   only parts it cannot judge remain uncertain (AL-041).
 
