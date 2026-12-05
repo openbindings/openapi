@@ -2,6 +2,10 @@
 
 ## Working draft
 
+- OpenAPI 3.0 now matches a binding's request `media` against `type/*+suffix`
+  keys. An exact subtype wins first, then a matching suffix, then `type/*`,
+  then `*/*` (OA30-003, OA31-033, AL-114).
+
 - Pull reports a notice on each existing binding whose source operation is
   marked deprecated. The author keeps control of deprecation on the operation
   and binding (AL-074).

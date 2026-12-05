@@ -5,12 +5,11 @@
 //! compare exactly, a quoted value equal to the same unquoted one.
 //!
 //! A binding's `media` names a concrete media type. The applicable declared key is the most
-//! specific one matching it (RFC 9110 section 12.5.1): a key matches when its type and
-//! subtype equal `media`'s or are wildcards, and `media` carries each of the key's
-//! parameters with an equal value. `type/subtype` ranks before `type/*`, which ranks before
-//! `*/*`; within a rank, a key with more parameters is more specific, and a tie makes the
-//! binding unusable for content. Without `media`, a single concrete declared key is used, a
-//! single `*/*` or `application/*` resolves to `application/json`, and among several keys
+//! specific one matching it (OA31-033). An exact subtype ranks before a matching
+//! `type/*+suffix`, then `type/*`, then `*/*`. The concrete media type must carry each
+//! of the key's parameters with an equal value. Within a rank, more parameters win.
+//! A tie makes the binding unusable for content. Without `media`, a single concrete key
+//! is used, a single `*/*` or `application/*` resolves to `application/json`, and among several keys
 //! exactly one concrete JSON type (`application/json`, `text/json` or any `+json` subtype)
 //! is used, a `text/json` key not counting beside an `application/json` key (OA31-033).
 //! Otherwise a body cannot be sent. Two declared keys equal under these comparisons, and a
@@ -143,10 +142,9 @@ impl Media {
         let inside = |token: &str| token != "*" && token.contains('*');
         !self.repeated && !inside(&self.kind) && !inside(&self.subtype)
     }
-    /// The pinned client also reads structured-suffix keys in a declaration. Only
-    /// request media selection under 3.0 omits that extension.
-    fn readable_key(&self, openapi31: bool) -> bool {
-        self.client_reads() || openapi31 && self.suffix_key() && !self.repeated
+    /// The pinned client also reads structured-suffix keys in a declaration.
+    fn readable_key(&self) -> bool {
+        self.client_reads() || self.suffix_key() && !self.repeated
     }
     fn suffix_key(&self) -> bool {
         self.kind != "*"
@@ -223,7 +221,7 @@ impl Media {
     }
     /// How specifically this declared key matches the concrete `media`: its rank, a range
     /// below a concrete type, then its number of parameters. `None` when it does not match.
-    pub fn rank(&self, media: &Self, suffix_keys: bool) -> Option<(u8, usize)> {
+    pub fn rank(&self, media: &Self) -> Option<(u8, usize)> {
         #[cfg(test)]
         KEYS.with(|c| c.set(c.get() + 1));
         let rank = if self.kind == "*" {
@@ -234,7 +232,7 @@ impl Media {
             3
         } else if self.subtype == "*" {
             1
-        } else if suffix_keys && self.suffix_key() && media.subtype.ends_with(&self.subtype[1..]) {
+        } else if self.suffix_key() && media.subtype.ends_with(&self.subtype[1..]) {
             2
         } else {
             return None;
@@ -341,7 +339,7 @@ impl ResponseMedia {
     }
     pub fn key(key: &str) -> Option<String> {
         let media = Media::parse(key)?;
-        if media.parameter("q").is_some() || !media.readable_key(true) {
+        if media.parameter("q").is_some() || !media.readable_key() {
             return None;
         }
         let canonical = media.canonical();
@@ -367,7 +365,7 @@ impl ResponseMedia {
     pub fn supports(&self, selected: &Media) -> bool {
         self.covering(200..300)
             .iter()
-            .any(|key| Media::parse(key).is_some_and(|m| m.rank(selected, true).is_some()))
+            .any(|key| Media::parse(key).is_some_and(|m| m.rank(selected).is_some()))
     }
     pub fn accept(
         &self,
@@ -454,7 +452,6 @@ impl RequestMedia {
         reader: &crate::form_schema::Reader<'_>,
         budget: &mut usize,
     ) -> Result<Result<Self, &'static str>, Error> {
-        let openapi30 = reader.openapi30;
         let control = reader.control;
         if body.media_unrestricted {
             return Ok(Err("request-media-unimplemented"));
@@ -467,7 +464,7 @@ impl RequestMedia {
             None => body.media.iter().map(|m| m.media_type.as_str()).collect(),
         };
         let mut media = Self::from_keys(written.into_iter(), control)?;
-        media.openapi30 = openapi30;
+        media.openapi30 = reader.openapi30;
         // Each key the client describes, in order. A key it leaves out is not a media type,
         // which makes the request body unusable (OA31-035), or one it cannot read, such as
         // `application/x*y` ([`Media::client_reads`]), which is kept for the kinds' choice
@@ -483,7 +480,7 @@ impl RequestMedia {
             {
                 key.described = Some(next);
                 next += 1;
-            } else if key.media.readable_key(!openapi30) {
+            } else if key.media.readable_key() {
                 media.unusable = true;
             }
         }
@@ -572,9 +569,7 @@ impl RequestMedia {
     /// Whether a declared key is a media type the client cannot read, such as
     /// `application/x*y`: a call that chooses it refuses, and a pull never writes it.
     pub fn unreadable(&self) -> bool {
-        self.keys
-            .iter()
-            .any(|key| !key.media.readable_key(!self.openapi30))
+        self.keys.iter().any(|key| !key.media.readable_key())
     }
     /// Whether a form body under the key at `index` is unusable because a member's property
     /// schema is of another dialect than OAS's own or JSON Schema 2020-12 (OA31-079).
@@ -616,7 +611,7 @@ impl RequestMedia {
             .keys
             .iter()
             .filter(|key| {
-                key.media.readable_key(!self.openapi30)
+                key.media.readable_key()
                     && !(key.media.concrete()
                         && key.media.kind == "multipart"
                         && key.media.subtype != "form-data")
@@ -684,7 +679,7 @@ impl RequestMedia {
             .keys
             .iter()
             .filter(|key| {
-                key.media.readable_key(!self.openapi30)
+                key.media.readable_key()
                     && !(key.media.kind == "multipart" && key.media.subtype != "form-data")
             })
             .peekable();
@@ -754,7 +749,7 @@ impl RequestMedia {
         let mut best: Option<((u8, usize), usize)> = None;
         let mut tied = false;
         for (index, key) in self.keys.iter().enumerate() {
-            let Some(rank) = key.media.rank(media, !self.openapi30) else {
+            let Some(rank) = key.media.rank(media) else {
                 continue;
             };
             match &best {
@@ -1099,28 +1094,22 @@ mod tests {
     }
 
     #[test]
-    fn explicit_media_ranks_suffix_keys_in_openapi_31() {
-        let mut body = RequestMedia::from_keys(
-            [
-                "*/*",
-                "application/*; v=1",
-                "application/*+json",
-                "application/vnd.lot+json",
-            ]
-            .into_iter(),
-            &Running,
-        )
-        .unwrap();
-        let selected =
-            |body: &RequestMedia, sent: &str| body.elect_key(Some(sent)).map(|(_, index)| index);
-        assert!(!body.unreadable());
-        assert_eq!(selected(&body, "application/vnd.lot+json; v=1"), Some(3));
-        assert_eq!(selected(&body, "application/other+json; v=1"), Some(2));
-        assert_eq!(selected(&body, "application/json; v=1"), Some(1));
-        assert_eq!(selected(&body, "text/other+json"), Some(0));
-        body.openapi30 = true;
-        assert!(body.unreadable());
-        assert_eq!(selected(&body, "application/other+json; v=1"), Some(1));
+    fn explicit_media_ranks_suffix_keys_in_both_kinds() {
+        let mut body = media(&[
+            "*/*",
+            "application/*; v=1",
+            "application/*+json",
+            "application/vnd.lot+json",
+        ]);
+        for openapi30 in [true, false] {
+            body.openapi30 = openapi30;
+            let selected = |sent: &str| body.elect_key(Some(sent)).map(|(_, index)| index);
+            assert!(!body.unreadable());
+            assert_eq!(selected("application/vnd.lot+json; v=1"), Some(3));
+            assert_eq!(selected("application/other+json; v=1"), Some(2));
+            assert_eq!(selected("application/json; v=1"), Some(1));
+            assert_eq!(selected("text/other+json"), Some(0));
+        }
     }
 
     #[test]

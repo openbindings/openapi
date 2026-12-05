@@ -2000,8 +2000,7 @@ impl<'a> Projector<'a> {
                     .iter()
                     .flat_map(|v| v.members().into_iter().flatten())
             };
-            let rank =
-                |key: &str| selected.and_then(|choice| Media::parse(key)?.rank(choice, true));
+            let rank = |key: &str| selected.and_then(|choice| Media::parse(key)?.rank(choice));
             let best = selected.and_then(|_| entries().filter_map(|(key, _)| rank(key)).max());
             for (key, object) in entries() {
                 if selected.is_some() && (best.is_none() || rank(key) != best) {
