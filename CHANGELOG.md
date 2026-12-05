@@ -14,6 +14,9 @@
 
 ### Changed
 
+- Pull follows a renamed path template parameter and proposes a member map that
+  keeps the caller's input names, including across a swap (item 66 A, AL-058).
+
 - OpenAPI 3.1 multipart members and array items with the identity coding `7bit`,
   `8bit` or `binary` take canonical Base64. Both encoding branches send the decoded bytes (OA31-084).
 

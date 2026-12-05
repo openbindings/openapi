@@ -4,11 +4,12 @@
 //! Each target this implementation can represent is offered as a natural operation (see
 //! [`crate::projection`]), a binding under `<operationKey>.<sourceKey>` whose member map
 //! runs it with no evaluator, and the schemas they refer to. Existing bindings of the source
-//! are matched to targets by their `{path, method}` data, never by position, and judged side
+//! are matched by path and method, including renamed template parameters, and judged side
 //! by side: a side pull would write is current or stale. An author's member map is judged
 //! through itself ([`through`]): pull proposes for it what the wire now requires, and the
 //! operation input that map gives the target now.
 mod renames;
+mod targets;
 mod through;
 
 use crate::{
@@ -357,29 +358,6 @@ impl Change {
         match self {
             Self::Dangerous => "dangerous",
             Self::Breaking => "breaking",
-        }
-    }
-}
-
-/// What one existing binding of the pulled source binds.
-enum Bound {
-    /// Its data is not this kind's target form.
-    Unrecognized,
-    /// A target form naming no operation the source enumerates.
-    Absent,
-    /// Data naming a target that is not valid under the kind.
-    Invalid(usize),
-    /// A target with a JSONata expression, which this implementation does not evaluate.
-    Adapted(usize),
-    /// Data this implementation can act on, for this target.
-    Target(usize),
-}
-impl Bound {
-    /// The enumerated target the binding binds, if any.
-    fn target(&self) -> Option<usize> {
-        match self {
-            Self::Unrecognized | Self::Absent => None,
-            Self::Invalid(index) | Self::Adapted(index) | Self::Target(index) => Some(*index),
         }
     }
 }
@@ -831,35 +809,30 @@ impl<'a> Pull<'a> {
 
     /// Report every binding of the pulled source, and return the targets they bind.
     fn account_existing(&mut self) -> Result<BTreeSet<usize>, Error> {
-        let (interface, source) = (self.interface, self.source);
+        let source = self.source;
+        let templates = targets::templates(self.prepared);
         let mut bound = BTreeSet::new();
-        for binding in interface
+        for binding in self
+            .interface
             .bindings()
             .into_iter()
             .flatten()
             .filter(|b| b.source_key() == source)
         {
             check(self.control)?;
-            let target = self.bound(&binding);
-            bound.extend(target.target());
-            let mut entry = match target {
-                Bound::Unrecognized => unmatched(
+            let mut entry = match targets::find(self.prepared, &templates, &binding) {
+                targets::Bound::Unrecognized => unmatched(
                     "binding-data-unrecognized",
                     "The binding's data is not a target of this kind.",
                 )?,
-                Bound::Absent => unmatched(
+                targets::Bound::Absent => unmatched(
                     "target-absent",
                     "The source has no operation at the binding's path and method.",
                 )?,
-                Bound::Invalid(_) => unassessed(
-                    "binding-data-invalid",
-                    "The binding's data is not valid under the kind.",
-                )?,
-                Bound::Adapted(_) => unassessed(
-                    "adaptation-unimplemented",
-                    "The binding carries a JSONata expression, which this implementation does not evaluate.",
-                )?,
-                Bound::Target(index) => self.judge(&binding, index)?,
+                targets::Bound::Target(index, identity) => {
+                    bound.insert(index);
+                    self.judge(&binding, index, identity)?
+                }
             };
             entry.insert("binding", text(binding.key())?);
             let entry = object(entry)?;
@@ -869,33 +842,30 @@ impl<'a> Pull<'a> {
         Ok(bound)
     }
 
-    fn bound(&self, binding: &openbindings::Binding) -> Bound {
-        let Some(data) = binding.data() else {
-            return Bound::Unrecognized;
-        };
-        let target = |name| data.get(name).and_then(|v| v.as_str());
-        let (Some(path), Some(method)) = (target("path"), target("method")) else {
-            return Bound::Unrecognized;
-        };
-        // The prepared source's index finds the target, so matching existing bindings
-        // stays linear in the bindings.
-        let Some((index, _)) = self.prepared.unit(path, method) else {
-            return Bound::Absent;
-        };
-        match BindingData::read(data.view(), self.prepared.kind) {
-            Err(Unacted::Invalid(_)) => Bound::Invalid(index),
-            Err(Unacted::Expression) => Bound::Adapted(index),
-            Ok(_) => Bound::Target(index),
-        }
-    }
-
     /// Judge one existing binding of target `index`, side by side.
     fn judge(
         &mut self,
         binding: &openbindings::Binding,
         index: usize,
+        identity: targets::Identity,
     ) -> Result<BTreeMap<&'static str, Json>, Error> {
         let unit = &self.prepared.units[index];
+        let original = binding.data().expect("matched binding has target data");
+        let data = match BindingData::read(original.view(), self.prepared.kind) {
+            Err(Unacted::Invalid(_)) => {
+                return unassessed(
+                    "binding-data-invalid",
+                    "The binding's data is not valid under the kind.",
+                );
+            }
+            Err(Unacted::Expression) => {
+                return unassessed(
+                    "adaptation-unimplemented",
+                    "The binding carries a JSONata expression, which this implementation does not evaluate.",
+                );
+            }
+            Ok(data) => data,
+        };
         let profile = match &unit.profile {
             Ok(profile) => profile,
             Err(reason) => return unassessed(reason, &self.explained(unit, reason)?),
@@ -905,21 +875,27 @@ impl<'a> Pull<'a> {
             Some(Err(reason)) => return unassessed(reason, &self.explained(unit, reason)?),
             None => return unassessed("profile-unsupported", PROFILE_UNSUPPORTED),
         };
-        // `bound` read this data as a target form this implementation acts on.
-        let invalid = || {
-            unassessed(
-                "binding-data-invalid",
-                "The binding's data is not valid under the kind.",
-            )
-        };
-        let Some(raw) = binding.data() else {
-            return invalid();
-        };
-        let Ok(data) = BindingData::read(raw.view(), self.prepared.kind) else {
-            return invalid();
+        let mut proposal = Proposal::default();
+        let retargeted;
+        let (raw, data) = match identity {
+            targets::Identity::Exact => (&original, data),
+            targets::Identity::Template => {
+                let Some(fixed) = targets::rename_slots(&original, &data, unit.operation.path())?
+                else {
+                    return unassessed(
+                        "binding-repair-unavailable",
+                        "Pull cannot preserve the input at every renamed path slot with a member map.",
+                    );
+                };
+                proposal.change(Change::Dangerous);
+                proposal.data = Some(fixed.text().to_owned());
+                retargeted = fixed;
+                let data = BindingData::read(retargeted.view(), self.prepared.kind)
+                    .expect("renaming path slots preserves valid binding data");
+                (&retargeted, data)
+            }
         };
         let operation = binding.operation();
-        let mut proposal = Proposal::default();
         // A `media` applying the declared key pull's projection sends the body under is an
         // author's spelling of pull's own choice, valid under OA31-033, and kept as written.
         // One applying another key sends a body pull did not project, so the input side is
@@ -1158,7 +1134,7 @@ impl<'a> Pull<'a> {
                 None => Ok(BTreeMap::from([("status", text("current")?)])),
             };
         };
-        let message = proposal.said(&stale_said(raw.view(), &operation, &proposal));
+        let message = proposal.said(&stale_said(original.view(), &operation, &proposal));
         let mut fields = BTreeMap::new();
         if let Some(data) = proposal.data {
             self.room(data.len())?;
@@ -2406,8 +2382,9 @@ fn data_changes(old: JsonRef<'_>, new: JsonRef<'_>) -> String {
         (Some(a), Some(b)) => a.to_owned().semantic_eq(&b.to_owned()) == Some(true),
         _ => false,
     };
+    let mut sentences: Vec<_> = targets::move_message(old, new).into_iter().collect();
     let mut parts = Vec::new();
-    let members: Vec<String> = ["path", "method", "media", "responseMedia"]
+    let members: Vec<String> = ["media", "responseMedia"]
         .into_iter()
         .filter(|m| !same(old.get(m), new.get(m)))
         .map(str::to_owned)
@@ -2463,7 +2440,10 @@ fn data_changes(old: JsonRef<'_>, new: JsonRef<'_>) -> String {
         }
     }
     if parts.is_empty() {
-        return "The binding's data differs from what pull now writes.".to_owned();
+        if sentences.is_empty() {
+            return "The binding's data differs from what pull now writes.".to_owned();
+        }
+        return sentences.join(" ");
     }
     let first = parts.remove(0);
     let lead = if first.starts_with("its ") {
@@ -2471,11 +2451,12 @@ fn data_changes(old: JsonRef<'_>, new: JsonRef<'_>) -> String {
     } else {
         format!("The binding's data {first}")
     };
-    if parts.is_empty() {
+    sentences.push(if parts.is_empty() {
         format!("{lead}.")
     } else {
         format!("{lead}, and {}.", parts.join(", and "))
-    }
+    });
+    sentences.join(" ")
 }
 
 /// What changes between an operation's input or output (`side`) and the schema a pull
@@ -2639,6 +2620,13 @@ fn generated_map(map: JsonRef<'_>, projection: &Projection, profile: &analysis::
                 let Some(member) = slot.value.as_str() else {
                     return false;
                 };
+                if location == "path"
+                    && let Some(current) =
+                        projected_slot(projected, location, name).and_then(|s| s.as_str())
+                    && member != current
+                {
+                    return false;
+                }
                 let qualified = format!("{location}_{name}");
                 member == name
                     || member == qualified

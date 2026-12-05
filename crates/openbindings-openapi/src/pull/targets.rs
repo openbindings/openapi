@@ -1,0 +1,138 @@
+//! The target named by an existing binding and its positional path-slot correspondence.
+use super::{Error, analysis, limit};
+use crate::binding::BindingData;
+use openbindings::{Binding, Document, Edit, JsonRef, JsonValue};
+use std::collections::BTreeMap;
+
+pub(super) enum Bound {
+    Unrecognized,
+    Absent,
+    Target(usize, Identity),
+}
+
+pub(super) enum Identity {
+    Exact,
+    Template,
+}
+
+type Templates<'a> = BTreeMap<(String, &'a str), usize>;
+
+pub(super) fn templates(prepared: &analysis::Prepared) -> Templates<'_> {
+    prepared
+        .units
+        .iter()
+        .enumerate()
+        .filter_map(|(index, unit)| {
+            let (path, method) = unit.target();
+            // OA31-027 excludes both Paths keys even when they declare different methods.
+            (path.contains('{') && unit.profile.as_ref().err() != Some(&"path-template-ambiguous"))
+                .then(|| ((analysis::hierarchy(path), method), index))
+        })
+        .collect()
+}
+
+pub(super) fn find(
+    prepared: &analysis::Prepared,
+    templates: &Templates<'_>,
+    binding: &Binding,
+) -> Bound {
+    let Some(data) = binding.data() else {
+        return Bound::Unrecognized;
+    };
+    let field = |name| data.get(name).and_then(|v| v.as_str());
+    let (Some(path), Some(method)) = (field("path"), field("method")) else {
+        return Bound::Unrecognized;
+    };
+    if let Some((index, _)) = prepared.unit(path, method) {
+        Bound::Target(index, Identity::Exact)
+    } else if path.contains('{')
+        && let Some(&index) = templates.get(&(analysis::hierarchy(path), method))
+    {
+        Bound::Target(index, Identity::Template)
+    } else {
+        Bound::Absent
+    }
+}
+
+/// Read every slot from the original map before applying the edits, including swaps.
+/// Two positions renamed to one slot must have had the same source of values.
+pub(super) fn rename_slots(
+    raw: &JsonValue,
+    data: &BindingData<'_>,
+    path: &str,
+) -> Result<Option<JsonValue>, Error> {
+    let Some(slots) = data.input.and_then(|map| map.get("path")) else {
+        return Ok(None);
+    };
+    let old = analysis::template_names(data.path);
+    let mut renamed: BTreeMap<&str, JsonRef<'_>> = BTreeMap::new();
+    for (before, after) in old.iter().zip(analysis::template_names(path)) {
+        let Some(slot) = slots.get(before) else {
+            return Ok(None);
+        };
+        if let Some(previous) = renamed.insert(after, slot)
+            && previous.to_owned().semantic_eq(&slot.to_owned()) != Some(true)
+        {
+            return Ok(None);
+        }
+    }
+    let mut edits = vec![Edit::set(
+        &["path"],
+        JsonValue::string(path).map_err(limit)?,
+    )];
+    for slot in slots.members().into_iter().flatten() {
+        let name = slot.name.as_str().expect("valid slot name");
+        if !renamed.contains_key(name) {
+            edits.push(Edit::remove(&["input", "path", name]));
+        }
+    }
+    for (name, slot) in renamed {
+        edits.push(Edit::set(&["input", "path", name], slot.to_owned()));
+    }
+    let edited = Document::from_json(raw.clone())
+        .edit(&edits)
+        .map_err(limit)?;
+    Ok(Some(edited.value().clone()))
+}
+
+/// The old and proposed targets, and the caller's members a template rename keeps.
+pub(super) fn move_message(old: JsonRef<'_>, new: JsonRef<'_>) -> Option<String> {
+    let (from, to) = (old.get("path")?.as_str()?, new.get("path")?.as_str()?);
+    let (was, now) = (old.get("method")?.as_str()?, new.get("method")?.as_str()?);
+    if (was, from) == (now, to) {
+        return None;
+    }
+    let mut message = format!(
+        "The source operation moved from {} {from} to {} {to}.",
+        was.to_ascii_uppercase(),
+        now.to_ascii_uppercase()
+    );
+    if was == now && analysis::hierarchy(from) == analysis::hierarchy(to) {
+        fn member<'a>(slots: Option<JsonRef<'a>>, name: &str) -> Option<&'a str> {
+            slots?.get(name)?.as_str()
+        }
+        let before = old.get("input").and_then(|m| m.get("path"));
+        let after = new.get("input").and_then(|m| m.get("path"));
+        let mut kept = Vec::new();
+        for (left, right) in analysis::template_names(from)
+            .into_iter()
+            .zip(analysis::template_names(to))
+        {
+            if left != right
+                && let Some(name) = member(before, left)
+                && member(after, right) == Some(name)
+                && !kept.iter().any(|n| n == name)
+            {
+                kept.push(name.to_owned());
+            }
+        }
+        if !kept.is_empty() {
+            message.push_str(&format!(
+                " The path member map keeps the input member{} {}.",
+                if kept.len() == 1 { "" } else { "s" },
+                super::listed(&kept)
+            ));
+        }
+    }
+    Some(message)
+}

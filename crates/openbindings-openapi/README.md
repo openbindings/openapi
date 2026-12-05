@@ -1723,9 +1723,16 @@ supplied resources establish every interaction; otherwise its limitation is
 `openbindings.openapi.inventory-incomplete`, with the resources that would establish
 more.
 
-The report accounts for every existing binding naming the pulled source, matched to a
-target by its `path` and `method`, never by position, and judges it side by side. The input
-side is pull's when its member map is one pull writes: `body` named `body`, and each
+Pull first matches an existing binding of the source by its exact `path` and `method`.
+If no operation is there, it checks for the same method at a path that differs only
+in its template names (OA31-027). A stale proposal takes the new path and maps each
+path parameter to the value that supplied its old position. Swapping two names keeps
+the two values in order. The other slots of the member map keep their values. A
+JSONata binding stays unassessed. If a member map cannot express the old inputs,
+as when two distinct inputs now share one path parameter, pull reports
+`binding-repair-unavailable`.
+
+Pull judges the matched binding side by side. The input side is pull's when its member map is one pull writes: `body` named `body`, and each
 parameter slot its parameter's own name, qualified by location or not, or a constant where
 pull now writes a constant for that parameter, of any value, or where the target no longer
 declares it. Any other constant may be an author's restriction of the request, such as one
@@ -1805,7 +1812,7 @@ can see. The report stays incomplete and blocks `--prune`.
 | A target this implementation cannot represent | `unassessed`, with its reason |
 | Data carrying a JSONata expression | `unassessed`, `adaptation-unimplemented` |
 | Data naming a target that is not valid under the kind, such as one with a member the kinds do not define | `unassessed`, `binding-data-invalid` |
-| A `path` and `method` naming no target the source enumerates | `unmatched`, `target-absent` |
+| A binding for which pull finds no matching target | `unmatched`, `target-absent` |
 | Any other data | `unmatched`, `binding-data-unrecognized` |
 
 Pull uses the SDK's directional schema comparison to classify an established difference.
