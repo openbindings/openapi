@@ -2330,6 +2330,15 @@ async fn springdoc_wildcards_elect_json_for_stations_and_leave_the_label_as_text
             .losses("getLabel")
             .contains(&"openbindings.openapi.response-schema-not-projected".into())
     );
+    let (_, label) = run(
+        &pulled.document,
+        "getLabel",
+        r#"{"id":7}"#,
+        None,
+        reply(200, Some("text/plain"), "North"),
+    )
+    .await;
+    assert_eq!(label, [r#""North""#]);
 }
 
 #[tokio::test]

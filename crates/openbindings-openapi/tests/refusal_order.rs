@@ -957,12 +957,14 @@ async fn a_multipart_schema_the_client_cannot_read_is_refused_first() {
                 every_input: false,
             })
             .await;
+            let reason = if media["schema"] == false {
+                "openbindings.openapi.form-body-non-object"
+            } else {
+                "openbindings.openapi.form-body-unimplemented"
+            };
             assert_eq!(
                 omitted(&target).await,
-                [(
-                    "/paths/~1upload/post".to_owned(),
-                    "openbindings.openapi.form-body-unimplemented".to_owned()
-                )],
+                [("/paths/~1upload/post".to_owned(), reason.to_owned())],
                 "{version} {media}"
             );
             target["paths"]["/upload"]["post"]["requestBody"]["required"] = json!(false);
