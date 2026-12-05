@@ -1,14 +1,14 @@
 //! Kind description and source checking for the two kinds.
 //!
 //! A provider lists both kinds. It claims pull and source checking for each, and
-//! invocation only once a transport is bound, exactly as [`InvocationSupport`] answers.
+//! invocation only once a transport is bound, exactly as [`CanActOnKind`] answers.
 //!
-//! [`InvocationSupport`]: openbindings_invocation::InvocationSupport
+//! [`CanActOnKind`]: openbindings_invocation::CanActOnKind
 use crate::{Error, ErrorKind, Kind, OpenApi, check, sealed::Slot};
 use openbindings_kind_description::{
     CHECK_SOURCE, CancellationToken, CheckDescription, CheckFailure, CheckRejection, CheckResult,
-    CheckSourceRequest, CheckedSource, DescribeKindRequest, InvokeDescription, KindDescription,
-    KindDescriptor, KindSummary, PullDescription, SourceChecker,
+    CheckSourceRequest, DescribeKindRequest, InvokeDescription, KindDescription, KindDescriptor,
+    KindSummary, PullDescription, SourceChecker, SourceEntry,
 };
 use serde_json_compat::{Value, json};
 use std::future::{Ready, ready};
@@ -280,7 +280,7 @@ impl<T> SourceChecker for OpenApi<T> {
         let kind = kind_ref.as_str().unwrap_or_default();
         let data = request.data();
         ready(match self.prepare(kind, data.as_ref(), &control) {
-            Ok(_) => CheckedSource::new(kind, data)
+            Ok(_) => SourceEntry::new(kind, data)
                 .map(CheckResult::Checked)
                 .map_err(limit),
             Err(error) => failure(error),

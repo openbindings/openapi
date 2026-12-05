@@ -1,7 +1,8 @@
 # OpenAPI adapter
 
-This optional crate implements the SDK's kind-description, source-checking, source-pull
-and binding-invocation roles for two private kinds in one `OpenApi<T>` provider:
+The OpenAPI kind adapter implements kind description, source pull and binding invocation
+for two private kinds. Its `OpenApi<T>` provider also implements the kind descriptor's
+`checkSource` operation.
 
 | Source kind | Documents | Exported constant | Main fixture version |
 | --- | --- | --- | --- |
@@ -241,15 +242,15 @@ or a pull fails with the native code `unsupported-kind`.
 | Role | Trait | What it does here |
 | --- | --- | --- |
 | Kind description | `KindDescriptor` | Lists both kinds and describes each: its overview, the schemas of its source data and binding data, and what its check, pull and call do. Nothing it describes executes anything the data names. |
-| Source checking | `SourceChecker` | Analyzes a proposed source as a pull or a call would and returns the entry unchanged, or rejects it with a code. Neither kind completes its data, so nothing is fetched or filled in. |
+| Kind description (`checkSource`) | `SourceChecker` | Analyzes a proposed source as a pull or a call would and returns the entry unchanged, or rejects it with a code. Neither kind completes its data, so nothing is fetched or filled in. |
 | Source pull | `SourcePuller` | Proposes one operation and one binding for each operation it can represent, and reports the source's existing bindings and what it left out. |
-| Binding invocation | `BindingInvoker`, `InvocationSupport` | Sends one HTTP request for one binding, plus the redirects it follows, through the host's transport. |
+| Binding invocation | `BindingInvoker`, `CanActOnKind` | Sends one HTTP request for one binding, plus the redirects it follows, through the host's transport. |
 
 `OpenApi::default()` describes, checks and pulls, and needs no transport. Bind
 application-owned execution with `OpenApi::with_transport` to invoke, or bind another
 transport over the same analysis with `OpenApi::share`. Listing and
 description claim `openbindings.binding-invoker.invokeBinding` exactly when a transport is
-bound, and `InvocationSupport::can_invoke` agrees: true for the two kinds only then.
+bound, and `CanActOnKind::can_act_on` agrees: true for the two kinds only then.
 Preflight runs admission, source preparation, the checks a call makes of a member map's
 constants, context reading, server election and security selection without input or a
 request, and predicts the challenge or refusal they give ([challenges](#embedding)).
@@ -257,7 +258,7 @@ request, and predicts the challenge or refusal they give ([challenges](#embeddin
 Call the roles through the SDK's checked extensions: `KindDescriptorExt`,
 `SourceCheckerExt`, `SourcePullerExt` and `BindingInvokerExt`. For operation-name
 selection and declared value contracts, use `DefaultOperationInvoker` with an explicit
-evaluator and `ExternalSchemas`; it needs `InvocationSupport`, which this provider
+evaluator and `ExternalSchemas`; it needs `CanActOnKind`, which this provider
 implements. Requests own a `ConformantDocument`; a document saved and reloaded must pass
 `Document::validate` again. The native error of description, checking and pull is
 `openbindings_openapi::Error`, whose `kind()` and `code()` name the refusal without

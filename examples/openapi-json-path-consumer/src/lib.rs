@@ -7,8 +7,8 @@ use dynamic_openapi_client::{
 };
 use openbindings::{ConformantDocument, Document, ExternalSchemas, JsonValue};
 use openbindings_invocation::{
-    BindingInvoker, BindingRequest, CancellationToken, Context, DefaultOperationInvoker,
-    Invocation, InvocationError, InvocationOutput, InvocationSupport, OperationRequest,
+    BindingInvoker, BindingRequest, CanActOnKind, CancellationToken, Context,
+    DefaultOperationInvoker, Invocation, InvocationError, InvocationOutput, OperationRequest,
     OutputEvent, WriteError,
 };
 use openbindings_json_schema_evaluator::DefaultEvaluator;
@@ -148,7 +148,7 @@ pub fn invoker<P: BindingInvoker>(saved: &str, provider: P) -> Invoker<P> {
 /// Caller policy for one call: send one input value, close input, and drain. A
 /// successful call emits at most one value. Preserve the authoritative terminal after a
 /// refused send; retain output until success.
-pub async fn call<P: BindingInvoker + InvocationSupport>(
+pub async fn call<P: BindingInvoker + CanActOnKind>(
     invoker: &Invoker<P>,
     request: OperationRequest,
     input: &str,

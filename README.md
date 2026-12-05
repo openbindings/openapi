@@ -1,9 +1,9 @@
-The OpenBindings implementation of the kind-description, source-checking, source-pull and binding-invocation roles for OpenAPI, built on [`openapi-client`](https://github.com/openbindings/openapi-client).
+The OpenAPI kind adapter describes kinds, checks sources, pulls sources and invokes bindings through the OpenBindings SDK. It uses [`openapi-client`](https://github.com/openbindings/openapi-client).
 
 The packages are unpublished. This repository depends on the SDK at
-`c0256ae723a8cca75675f3cf70e2cd36541b9226` and the independent client at
-`dd015b5ad1028c6c283e3ae9ebc83e16b519d7e6`. The SDK defines the roles and supplies
-no kind-specific instances. This project supplies the OpenAPI provider.
+`201018064553d1c994961bb7cda2584fbd37888f` and the independent client at
+`dd015b5ad1028c6c283e3ae9ebc83e16b519d7e6`. The SDK defines the traits.
+This project supplies the OpenAPI kind implementation.
 
 Use `OpenApi::default()` to describe the kinds, check a proposed source and pull a
 source, through the SDK's checked `KindDescriptorExt`, `SourceCheckerExt` and

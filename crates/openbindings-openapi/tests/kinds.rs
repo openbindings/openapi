@@ -10,7 +10,7 @@ use dynamic_openapi_client::{
     },
 };
 use openbindings_invocation::{
-    BindingInvoker, BindingInvokerExt, CancellationToken, InvocationSupport, OutputEvent,
+    BindingInvoker, BindingInvokerExt, CanActOnKind, CancellationToken, OutputEvent,
 };
 use openbindings_kind_description::{
     CHECK_SOURCE, CheckResult, CheckSourceRequest, DescribeKindRequest, KindDescriptorExt,
@@ -114,12 +114,12 @@ async fn the_labels_name_the_third_revision() {
         }
     }
     for kind in [KIND_31, KIND_30] {
-        assert!(!provider.can_invoke(kind));
-        assert!(invoker.can_invoke(kind));
+        assert!(!provider.can_act_on(kind));
+        assert!(invoker.can_act_on(kind));
     }
     for kind in RETIRED {
-        assert!(!provider.can_invoke(kind));
-        assert!(!invoker.can_invoke(kind));
+        assert!(!provider.can_act_on(kind));
+        assert!(!invoker.can_act_on(kind));
     }
 }
 
@@ -140,13 +140,13 @@ async fn routing_agrees_with_published_invocation_support() {
         .collect();
     for kind in &known {
         for (support, listing) in [
-            (&invoker as &dyn InvocationSupport, &invoker_listing),
+            (&invoker as &dyn CanActOnKind, &invoker_listing),
             (&provider, &provider_listing),
         ] {
             let in_listing = listing.iter().any(|summary| {
                 summary.kind().as_str() == Some(kind) && summary.supports().any(|s| s == call)
             });
-            assert_eq!(support.can_invoke(kind), in_listing, "{kind}");
+            assert_eq!(support.can_act_on(kind), in_listing, "{kind}");
         }
         let request = DescribeKindRequest::new(kind.as_str()).unwrap();
         let described = match invoker
@@ -155,12 +155,12 @@ async fn routing_agrees_with_published_invocation_support() {
         {
             Ok(description) => {
                 assert_eq!(description.kind().as_str(), Some(kind.as_str()));
-                assert_eq!(description.invoke().is_some(), invoker.can_invoke(kind));
+                assert_eq!(description.invoke().is_some(), invoker.can_act_on(kind));
                 description.supports().any(|s| s == call)
             }
             Err(_) => false,
         };
-        assert_eq!(invoker.can_invoke(kind), described, "{kind}");
+        assert_eq!(invoker.can_act_on(kind), described, "{kind}");
     }
     // Without a transport the description makes no invocation claim and no disclosure.
     for kind in [KIND_31, KIND_30] {
