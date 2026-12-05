@@ -588,7 +588,7 @@ fn admit(request: &BindingRequest) -> Result<(), Stop> {
         .interface
         .binding(&request.binding)
         .ok_or_else(InvocationError::binding_not_found)?;
-    let kind = Kind::from_label(binding.source().kind()).ok_or_else(|| {
+    Kind::from_label(binding.source().kind()).ok_or_else(|| {
         refused_because(
             "unsupported-kind",
             format!(
@@ -600,7 +600,7 @@ fn admit(request: &BindingRequest) -> Result<(), Stop> {
         )
     })?;
     let data = binding.data().ok_or_else(data_absent)?;
-    BindingData::read(data.view(), kind)
+    BindingData::read(data.view())
         .map(|_| ())
         .map_err(|unacted| unacted_refusal(data.view(), unacted))
 }
@@ -787,8 +787,8 @@ fn bound<'d, T>(
                 refused_because(error.code(), crate::description::source_message(&error))
             }
         })?;
-    let data = BindingData::read(data.view(), p.kind)
-        .map_err(|unacted| unacted_refusal(data.view(), unacted))?;
+    let data =
+        BindingData::read(data.view()).map_err(|unacted| unacted_refusal(data.view(), unacted))?;
     let (unit_index, unit) = p.unit(data.path, data.method).ok_or_else(|| {
         refused_because(
             "target-absent",

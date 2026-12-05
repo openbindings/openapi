@@ -1493,9 +1493,7 @@ impl<'a> Projector<'a> {
         if let Some(media) = &media {
             data.push(("media", J::str(media)));
         }
-        let selected = (self.kind == Kind::OpenApi31 && method != "head")
-            .then(|| response_choice(&d))
-            .flatten();
+        let selected = (method != "head").then(|| response_choice(&d)).flatten();
         if let Some(media) = &selected {
             data.push(("responseMedia", J::str(&media.canonical())));
         }

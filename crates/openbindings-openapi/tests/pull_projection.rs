@@ -2226,16 +2226,26 @@ async fn the_first_optional_property_of_a_closed_named_schema_is_dangerous() {
 }
 
 #[tokio::test]
-async fn wild31_selects_json_and_refuses_an_ndjson_success() {
-    let api = json!({"openapi":"3.1.0","info":{"title":"wild31","version":"1"},
+async fn both_kinds_select_json_and_refuse_an_ndjson_success() {
+    for (kind, version) in [(KIND_30, "3.0.3"), (KIND_31, "3.1.0")] {
+        check_selected_json(kind, version).await;
+    }
+}
+
+async fn check_selected_json(kind: &str, version: &str) {
+    let mut api = json!({"openapi":version,"info":{"title":"Media","version":"1"},
     "servers":[{"url":"https://wild.example"}],"paths":{"/items":{"get":{"operationId":"items","responses":{
         "200":{"description":"ok","content":{"application/x-ndjson":{},"application/json":{"schema":{"type":"object"}}}},
         "404":{"description":"missing","content":{"application/problem+json":{}}}
     }}}}});
-    let pulled = pulled(KIND_31, &api.to_string()).await;
+    api["paths"]["/items"]["head"] = api["paths"]["/items"]["get"].clone();
+    api["paths"]["/items"]["head"]["operationId"] = json!("itemsHead");
+    let pulled = pulled(kind, &api.to_string()).await;
     let offer = Offer::new(&pulled);
     assert_eq!(offer.data("items")["responseMedia"], "application/json");
     assert_eq!(offer.operation("items")["output"], json!({"type":"object"}));
+    assert!(offer.data("itemsHead").get("responseMedia").is_none());
+    assert!(offer.operation("itemsHead").get("output").is_none());
     let binding = "items.api";
     let before = edit(
         &pulled.document,

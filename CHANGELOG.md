@@ -2,6 +2,10 @@
 
 ## Working draft
 
+- OpenAPI 3.0 bindings can select final success content with `responseMedia`.
+  Pull elects a concrete representation for multi-media successes under both kinds
+  (OA30-003, OA31-105, AL-087).
+
 - Pull resolves a relative `$id` and references naming it in an embedded OpenAPI
   3.1 description without `location` (OA31-011, AL-025). An unmatched relative
   schema reference is reported at its source pointer.

@@ -930,7 +930,7 @@ impl<'a> Pull<'a> {
     ) -> Result<BTreeMap<&'static str, Json>, Error> {
         let unit = &self.prepared.units[index];
         let original = binding.data().expect("matched binding has target data");
-        let data = match BindingData::read(original.view(), self.prepared.kind) {
+        let data = match BindingData::read(original.view()) {
             Err(Unacted::Invalid(_)) => {
                 return unassessed(
                     "binding-data-invalid",
@@ -994,8 +994,7 @@ impl<'a> Pull<'a> {
             proposal.data = Some(fixed.text().to_owned());
             (
                 fixed,
-                BindingData::read(fixed.view(), self.prepared.kind)
-                    .expect("retarget preserves valid binding data"),
+                BindingData::read(fixed.view()).expect("retarget preserves valid binding data"),
             )
         } else {
             (&original, data)
@@ -1081,7 +1080,7 @@ impl<'a> Pull<'a> {
             // itself: the input it gives the target now is the input pull would write.
             let repaired = match wire(raw.view(), &data, profile, projection).map(|f| f.text()) {
                 // A repair is proposed only when a call would admit the binding it leaves.
-                Some(fixed) if !usable(&fixed, profile, self.prepared.kind) => {
+                Some(fixed) if !usable(&fixed, profile) => {
                     proposal.unassessed(
                         "binding-repair-unavailable",
                         "The binding no longer fits the target, and this implementation has no repair of its authored member map that a call would admit.",
@@ -2323,14 +2322,11 @@ fn explain_with_resources(
             if let Ok(description) = operation.describe() {
                 for response in &description.responses {
                     if let Some(content) = response.declaration.target.get("content")
-                        && let Some((key, _)) =
-                            content.members().into_iter().flatten().find(|(key, _)| {
-                                crate::media::ResponseMedia::key(
-                                    key,
-                                    prepared.kind == crate::Kind::OpenApi31,
-                                )
-                                .is_none()
-                            })
+                        && let Some((key, _)) = content
+                            .members()
+                            .into_iter()
+                            .flatten()
+                            .find(|(key, _)| crate::media::ResponseMedia::key(key).is_none())
                     {
                         return Ok((
                             format!(
@@ -3024,11 +3020,11 @@ fn wire(
 /// Whether a call would admit binding data, given as JSON text, for the target: data the
 /// kind and this implementation act on, which the call then checks against the target as
 /// [`BindingData::unusable`] does, the one test both use, before it reads its input.
-fn usable(data: &str, profile: &analysis::Profile, kind: crate::Kind) -> bool {
+fn usable(data: &str, profile: &analysis::Profile) -> bool {
     let Ok(value) = JsonValue::parse(data) else {
         return false;
     };
-    BindingData::read(value.view(), kind).is_ok_and(|data| data.unusable(profile).is_none())
+    BindingData::read(value.view()).is_ok_and(|data| data.unusable(profile).is_none())
 }
 
 /// Whether the target requires a parameter of this name in `location`, a header's name
@@ -3372,11 +3368,7 @@ mod tests {
                 false,
             ),
         ] {
-            assert_eq!(
-                usable(data, profile(method), crate::Kind::OpenApi31),
-                admitted,
-                "{data}"
-            );
+            assert_eq!(usable(data, profile(method)), admitted, "{data}");
         }
     }
 

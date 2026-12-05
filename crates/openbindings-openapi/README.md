@@ -376,7 +376,7 @@ add the request media, member maps and response keys:
 | `path` | A string starting with `/` | An exact key of the entry document's Paths Object |
 | `method` | `get`, `put`, `post`, `delete`, `options`, `head`, `patch` or `trace` | The Path Item field holding the target |
 | `media` | A concrete media type, not a range, with no CR, LF or `boundary` parameter | The request content's media type, when the declarations do not decide it ([request media](#request-media)) |
-| `responseMedia` (3.1) | A concrete media type with no `*`, CR, LF or `q` parameter | Selects the representation of final 2xx content (OA31-024, OA31-105, OA31-117) |
+| `responseMedia` | A concrete media type with no `*`, CR, LF or `q` parameter | Selects the representation of final 2xx content (OA31-024, OA31-105, OA31-117) |
 | `input` | A member map, or a JSONata string | How the operation's input becomes the native request ([the native request](#the-native-request)) |
 | `output` | A member map, or a JSONata string | How a final 2xx becomes the output value ([outcomes](#outcomes)) |
 | `failure` | Distinct response keys for 3xx, 4xx or 5xx (`"404"`, `"4XX"`), or a JSONata string | Which final non-2xx responses become output values ([outcomes](#outcomes)) |
@@ -896,7 +896,7 @@ part as in 3.1.
 
 ### Fields the kinds set
 
-- With the 3.1 binding member `responseMedia`, **`Accept`** lists the selected type and
+- With the binding member `responseMedia`, **`Accept`** lists the selected type and
   media for statuses selected by an array `failure`. Exact status declarations take
   precedence over a range and then `default`. At least one effective 2xx content key
   must match the selection. A final 2xx with content must match its type, subtype and
@@ -1417,7 +1417,7 @@ caller can choose the host ([destinations](#embedding)). The source data schema 
 `openapi` names the kind's minor version, or a string of JSON or YAML text) and
 `location` (an absolute URI with no fragment), at least one of them, as an `anyOf` of
 `required` clauses. The binding data schema describes `path`, a lowercase `method`,
-request `media`, success `responseMedia` under 3.1, `input` and `output` each as a member map or a JSONata string, and `failure` as
+request `media`, success `responseMedia`, `input` and `output` each as a member map or a JSONata string, and `failure` as
 distinct 3xx, 4xx or 5xx response keys or a JSONata string. Both schemas are closed but for members
 beginning `x-`, matching what the kinds admit. The binding schema includes the kinds'
 JSONata expressions, which this adapter refuses until it has an evaluator.
@@ -1564,7 +1564,7 @@ array of such strings, since its value is the canonical Base64 of the octets sen
 
 ### Output
 
-For a 3.1 target that offers multiple success representations, pull writes a concrete
+For a target that offers multiple success representations, pull writes a concrete
 `responseMedia` and projects the matching success schemas. It prefers application/json,
 then other JSON, text, then bytes, breaking ties by canonical spelling. It leaves the
 selector absent for a single representation or when every key is a range.
