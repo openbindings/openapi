@@ -63,8 +63,10 @@ fn the_package_guide_lists_every_refusal_code() {
     let mut codes = BTreeSet::new();
     for text in &sources {
         // `refused_because(<code>, ...)`, the code a literal or a constant.
-        for (at, _) in text.match_indices("refused_because(") {
-            let rest = &text[at + "refused_because(".len()..];
+        for rest in ["refused_because(", "Refusal::new("]
+            .into_iter()
+            .flat_map(|prefix| text.split(prefix).skip(1))
+        {
             match literal(rest) {
                 Some(value) if code(value) => {
                     codes.insert(value.to_owned());

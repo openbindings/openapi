@@ -3,10 +3,11 @@
 //! refused anywhere in the native request, whatever media type would carry it (OA31-053).
 #[path = "support/sdk.rs"]
 mod sdk;
+use sdk::{Call, TestCall};
 #[path = "support/wire.rs"]
 mod wire;
 use openbindings::JsonValue;
-use openbindings_openapi::{KIND_30, KIND_31, OpenApi, Options, PreRequest};
+use openbindings_openapi::{KIND_30, KIND_31, OpenApi, Options};
 use serde_json_compat::{Value, json};
 use wire::{Seen, host};
 
@@ -76,8 +77,8 @@ type Case = (
     &'static str,
 );
 
-#[test]
-fn every_refusal_carries_a_message_naming_what_was_refused() {
+#[tokio::test]
+async fn every_refusal_carries_a_message_naming_what_was_refused() {
     let at = |path: &str, method: &str| json!({"path": path, "method": method});
     let search = at("/search", "get");
     let token = json!({"credentials": {ORIGIN: {"Token": "secret-token"}}});
@@ -262,9 +263,11 @@ fn every_refusal_carries_a_message_naming_what_was_refused() {
             };
             let request = sdk::request(kind, &data, binding, context.as_ref());
             let value = value.map(|v| JsonValue::parse(v).unwrap());
-            let decided = OpenApi::default().pre_request(&request, value.as_ref());
+            let decided = OpenApi::default()
+                .call_result(&request, value.as_ref())
+                .await;
             let refusal = match decided {
-                Ok(PreRequest::Refused(refusal)) => refusal,
+                Ok(Call::Refused(refusal)) => refusal,
                 other => panic!("{code} {version}: {other:?}"),
             };
             assert_eq!(refusal.code(), *code, "{version} {refusal}");
@@ -275,8 +278,8 @@ fn every_refusal_carries_a_message_naming_what_was_refused() {
     }
 }
 
-#[test]
-fn a_host_setting_a_refusal_follows_is_named() {
+#[tokio::test]
+async fn a_host_setting_a_refusal_follows_is_named() {
     let data = sdk::source_data(&document("3.1.2"), None);
     let mut options = Options::default();
     options.caller_base_url = false;
@@ -286,8 +289,12 @@ fn a_host_setting_a_refusal_follows_is_named() {
         &json!({"path": "/nobody", "method": "get"}),
         Some(&json!({"server": {"baseUrl": "https://secret.example.test"}})),
     );
-    match OpenApi::new(options).unwrap().pre_request(&request, None) {
-        Ok(PreRequest::Refused(refusal)) => {
+    match OpenApi::new(options)
+        .unwrap()
+        .call_result(&request, None)
+        .await
+    {
+        Ok(Call::Refused(refusal)) => {
             assert_eq!(refusal.code(), "caller-base-url-refused");
             let message = refusal.message().unwrap();
             assert!(
@@ -300,8 +307,8 @@ fn a_host_setting_a_refusal_follows_is_named() {
     }
 }
 
-#[test]
-fn limits_name_the_setting_and_its_bound() {
+#[tokio::test]
+async fn limits_name_the_setting_and_its_bound() {
     let data = sdk::source_data(&document("3.1.2"), None);
     let mut options = Options::default();
     options.context_bytes = 8;
@@ -311,8 +318,12 @@ fn limits_name_the_setting_and_its_bound() {
         &json!({"path": "/nobody", "method": "get"}),
         Some(&json!({"security": []})),
     );
-    match OpenApi::new(options).unwrap().pre_request(&request, None) {
-        Ok(PreRequest::Refused(refusal)) => {
+    match OpenApi::new(options)
+        .unwrap()
+        .call_result(&request, None)
+        .await
+    {
+        Ok(Call::Refused(refusal)) => {
             assert_eq!(refusal.code(), "context-limit");
             assert_eq!(
                 refusal.message(),
@@ -348,8 +359,8 @@ async fn an_unpaired_surrogate_is_refused_under_every_media_type() {
                 None,
             );
             let value = JsonValue::parse(input).unwrap();
-            match OpenApi::default().pre_request(&request, Some(&value)) {
-                Ok(PreRequest::Refused(refusal)) => {
+            match OpenApi::default().call_result(&request, Some(&value)).await {
+                Ok(Call::Refused(refusal)) => {
                     assert_eq!(refusal.code(), "body-unsendable");
                     assert!(
                         refusal.message().unwrap().ends_with(

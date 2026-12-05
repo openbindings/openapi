@@ -6,6 +6,7 @@ use openbindings::JsonValue;
 use openbindings_openapi::{ErrorKind, KIND_31, OpenApi, Options, ResourceInput};
 use openbindings_source_pull::{PullError, PullRequest, SourcePullerExt};
 use sdk::Pulled;
+use sdk::{Call, TestCall};
 use serde_json_compat::{Value, json};
 
 const LOCATION: &str = "https://descriptions.example.invalid/root.json";
@@ -531,8 +532,8 @@ async fn a_body_only_multipart_types_the_kinds_exclude_can_carry_is_an_exclusion
         );
         let value = openbindings::JsonValue::parse(r#"{"body":"AAE="}"#).unwrap();
         assert!(matches!(
-            OpenApi::default().pre_request(&request, Some(&value)),
-            Ok(openbindings_openapi::PreRequest::Refused(ref refusal)) if refusal.code() == "request-media-excluded"
+            OpenApi::default().call_result(&request, Some(&value)).await,
+            Ok(Call::Refused(ref refusal)) if refusal.code() == "request-media-excluded"
         ));
     }
 }
@@ -599,13 +600,15 @@ async fn only_a_required_body_of_excluded_multipart_types_excludes_its_target() 
             )
         };
         assert!(matches!(
-            OpenApi::default().pre_request(&request(), None),
-            Ok(openbindings_openapi::PreRequest::Ready)
+            OpenApi::default().call_result(&request(), None).await,
+            Ok(Call::Sent)
         ));
         let value = openbindings::JsonValue::parse(r#"{"body":"AAE="}"#).unwrap();
         assert!(matches!(
-            OpenApi::default().pre_request(&request(), Some(&value)),
-            Ok(openbindings_openapi::PreRequest::Refused(_))
+            OpenApi::default()
+                .call_result(&request(), Some(&value))
+                .await,
+            Ok(Call::Refused(_))
         ));
     }
     // A key that is not a media type makes the body unusable beside a JSON key too, so no
@@ -628,8 +631,8 @@ async fn only_a_required_body_of_excluded_multipart_types_excludes_its_target() 
     );
     let value = openbindings::JsonValue::parse(r#"{"body":{"a":1}}"#).unwrap();
     assert!(matches!(
-        OpenApi::default().pre_request(&request, Some(&value)),
-        Ok(openbindings_openapi::PreRequest::Refused(ref refusal)) if refusal.code() == "request-media-unchosen"
+        OpenApi::default().call_result(&request, Some(&value)).await,
+        Ok(Call::Refused(ref refusal)) if refusal.code() == "request-media-unchosen"
     ));
 }
 
@@ -700,17 +703,17 @@ async fn a_body_whose_every_key_is_not_a_media_type_is_unusable() {
             );
             let provider = OpenApi::default();
             assert!(matches!(
-                provider.pre_request(&request, Some(&value)),
-                Ok(openbindings_openapi::PreRequest::Refused(ref refusal)) if refusal.code() == "request-media-unchosen"
+                provider.call_result(&request, Some(&value)).await,
+                Ok(Call::Refused(ref refusal)) if refusal.code() == "request-media-unchosen"
             ));
-            let decided = provider.pre_request(&request, None);
+            let decided = provider.call_result(&request, None).await;
             match without {
                 Some(reason) => assert!(
-                    matches!(decided, Ok(openbindings_openapi::PreRequest::Refused(ref r)) if r.code() == reason),
+                    matches!(decided, Ok(Call::Refused(ref r)) if r.code() == reason),
                     "{version} {path}: {decided:?}"
                 ),
                 None => assert!(
-                    matches!(decided, Ok(openbindings_openapi::PreRequest::Ready)),
+                    matches!(decided, Ok(Call::Sent)),
                     "{version} {path}: {decided:?}"
                 ),
             }
@@ -799,11 +802,11 @@ async fn a_parameter_list_holding_one_parameter_twice_is_unusable_and_named() {
             None,
         );
         let value = JsonValue::parse(r#"{"path":{"slug":"a"}}"#).unwrap();
-        let decided = OpenApi::default().pre_request(&request, Some(&value));
+        let decided = OpenApi::default().call_result(&request, Some(&value)).await;
         assert!(
             matches!(
                 decided,
-                Ok(openbindings_openapi::PreRequest::Refused(ref refusal)) if refusal.code() == "parameter-list-unusable"
+                Ok(Call::Refused(ref refusal)) if refusal.code() == "parameter-list-unusable"
             ),
             "{version}: {decided:?}"
         );

@@ -1,14 +1,12 @@
-//! A host-side reason for a refusal: `OpenApi::pre_request` runs every step a call takes
-//! before its first request and says what the call would do, sending nothing. A call
-//! refused before any request still completes with the portable record alone,
-//! `ERR_REFUSED` and no data; the reason is this implementation's static code.
+//! Host diagnostics of real binding invocations and input-independent preflight checks.
 #[path = "support/sdk.rs"]
 mod sdk;
+use sdk::{Call, TestCall};
 #[path = "support/wire.rs"]
 mod wire;
 use openbindings::JsonValue;
 use openbindings_invocation::{BindingInvokerExt, BindingRequest, CancellationToken};
-use openbindings_openapi::{KIND_31, OpenApi, Options, PreRequest};
+use openbindings_openapi::{KIND_31, OpenApi, Options};
 use serde_json_compat::{Value, json};
 use wire::{Seen, host};
 
@@ -147,53 +145,93 @@ async fn a_refusal_has_a_static_reason_outside_the_portable_record() {
     ];
     for (case, binding, context, value, reason) in cases {
         let request = request(binding, context, KIND_31);
-        let value = value.map(input);
-        assert!(
-            matches!(
-                OpenApi::default().pre_request(&request, value.as_ref()),
-                Ok(PreRequest::Refused(ref r)) if r.code() == reason
-            ),
-            "{case}: {:?}",
-            OpenApi::default().pre_request(&request, value.as_ref())
-        );
-        // The call itself completes with the portable record alone, and sends nothing.
         let seen = Seen::default();
         let provider = OpenApi::default().with_transport(host(seen.clone()));
-        let inputs: Vec<&str> = value.as_ref().map(|v| v.text()).into_iter().collect();
-        let (_, terminal) = sdk::drive(&provider, request, &inputs).await;
-        let error = terminal.unwrap_err();
-        assert_eq!(error.code(), "ERR_REFUSED", "{case}");
-        assert!(error.data().is_none(), "{case}");
+        let inputs: Vec<_> = value.into_iter().collect();
+        let (result, reported) = sdk::diagnosed(&provider, request, &inputs).await;
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.to_json().unwrap().bytes(),
+            br#"{"code":"ERR_REFUSED"}"#,
+            "{case}"
+        );
+        let why = reported.expect(case);
+        let refusal = sdk::openapi(&why).refusal().unwrap();
+        assert_eq!(refusal.code(), reason, "{case}");
+        assert_eq!(Some(why.to_string().as_str()), refusal.message(), "{case}");
+        assert!(!why.to_string().contains("not a token"));
         assert!(seen.borrow().is_empty(), "{case}");
     }
 }
 
-#[test]
-fn a_ready_call_a_challenge_and_other_endings_are_told_apart() {
+#[tokio::test]
+async fn a_second_input_leaves_exactly_one_portable_error_frame() {
+    use openbindings_invocation::OutputEvent;
+    let seen = Seen::default();
+    let provider = OpenApi::default().with_transport(host(seen.clone()));
+    let request = request(json!({"path":"/items/mine","method":"get"}), None, KIND_31);
+    let call = provider.invoke(request, CancellationToken::new()).unwrap();
+    let control = call.control();
+    let (mut sender, mut output) = call.split();
+    let sending = async {
+        for _ in 0..2 {
+            sender.send(input("{}")).await.unwrap();
+        }
+        sender.close();
+    };
+    let reading = async {
+        let frame = output.next_frame().await.unwrap();
+        assert!(frame.binding.is_none());
+        let OutputEvent::Error(error) = frame.event else {
+            panic!("expected an error frame")
+        };
+        assert_eq!(
+            error.to_json().unwrap().bytes(),
+            br#"{"code":"ERR_REFUSED"}"#
+        );
+        assert!(output.next_frame().await.is_none());
+    };
+    tokio::join!(sending, reading);
+    assert!(seen.borrow().is_empty());
+    let why = control.diagnostic().unwrap();
+    assert_eq!(
+        sdk::openapi(&why).class(),
+        Some(openbindings_openapi::RefusalClass::CannotBeSent)
+    );
+    assert!(why.to_string().contains("second input value"));
+}
+
+#[tokio::test]
+async fn a_ready_call_a_challenge_and_other_endings_are_told_apart() {
     let provider = OpenApi::default();
     let items = json!({"path": "/items/{id}", "method": "get"});
     let secured = json!({"path": "/secured", "method": "get"});
     let ready = input(r#"{"path":{"id":"a"},"query":{"q":"x"}}"#);
     assert!(matches!(
-        provider.pre_request(&request(items.clone(), None, KIND_31), Some(&ready)),
-        Ok(PreRequest::Ready)
+        provider
+            .call_result(&request(items.clone(), None, KIND_31), Some(&ready))
+            .await,
+        Ok(Call::Sent)
     ));
     let q = input(r#"{"query":{"q":"x"}}"#);
-    let Ok(PreRequest::Challenge(challenge)) =
-        provider.pre_request(&request(secured.clone(), None, KIND_31), Some(&q))
+    let Ok(Call::Challenge(challenge)) = provider
+        .call_result(&request(secured.clone(), None, KIND_31), Some(&q))
+        .await
     else {
         panic!("a secured target without credentials is challenged");
     };
     assert!(challenge.value().value().get("schema").is_some());
     let context = json!({"credentials": {ORIGIN: {"Token": "abc"}}});
     assert!(matches!(
-        provider.pre_request(&request(secured, Some(context), KIND_31), Some(&q)),
-        Ok(PreRequest::Ready)
+        provider
+            .call_result(&request(secured, Some(context), KIND_31), Some(&q))
+            .await,
+        Ok(Call::Sent)
     ));
     // A retired label is an unknown kind, refused before anything else.
     assert!(matches!(
-        provider.pre_request(&request(items.clone(), None, "local.openapi-3.1.r2"), None),
-        Ok(PreRequest::Refused(ref refusal)) if refusal.code() == "unsupported-kind"
+        provider.call_result(&request(items.clone(), None, "local.openapi-3.1.r2"), None).await,
+        Ok(Call::Refused(ref refusal)) if refusal.code() == "unsupported-kind"
     ));
     // A source the adapter cannot prepare gives its source check code.
     let mut options = Options::default();
@@ -201,13 +239,17 @@ fn a_ready_call_a_challenge_and_other_endings_are_told_apart() {
     assert!(matches!(
         OpenApi::new(options)
             .unwrap()
-            .pre_request(&request(items.clone(), None, KIND_31), Some(&ready)),
-        Ok(PreRequest::Refused(ref refusal)) if refusal.code() == "source-limit"
+            .call_result(&request(items.clone(), None, KIND_31), Some(&ready)).await,
+        Ok(Call::Refused(ref refusal)) if refusal.code() == "source-limit"
     ));
     // An absent binding is its own portable error, not a refusal.
     let absent = BindingRequest::new(request(items, None, KIND_31).interface, "absent");
     assert_eq!(
-        provider.pre_request(&absent, None).unwrap_err().code(),
+        provider
+            .call_result(&absent, None)
+            .await
+            .unwrap_err()
+            .code(),
         "ERR_BINDING_NOT_FOUND"
     );
 }
@@ -255,7 +297,7 @@ async fn preflight_predicts_from_the_binding_and_context_alone() {
     );
     assert!(matches!(
         provider.preflight_details(&bad_destination, &CancellationToken::new()),
-        Ok(PreRequest::Refused(_))
+        Ok(openbindings_openapi::Preflight::Refused(_))
     ));
     let bad_token = request(
         secured.clone(),
@@ -264,7 +306,7 @@ async fn preflight_predicts_from_the_binding_and_context_alone() {
     );
     assert!(
         matches!(provider.preflight_details(&bad_token, &CancellationToken::new()),
-        Ok(PreRequest::Refused(r)) if r.code() == "credential-unsendable")
+        Ok(openbindings_openapi::Preflight::Refused(r)) if r.code() == "credential-unsendable")
     );
     // Refusals that hold whatever the input.
     for (binding, context) in [
@@ -327,11 +369,11 @@ async fn preflight_asks_for_a_server_among_several() {
 
 /// The message a refusal carries, given that it refuses for `code`.
 fn refusal_message(
-    decided: Result<PreRequest, openbindings_invocation::InvocationError>,
+    decided: Result<Call, openbindings_invocation::InvocationError>,
     code: &str,
 ) -> String {
     match decided {
-        Ok(PreRequest::Refused(ref refusal)) if refusal.code() == code => {
+        Ok(Call::Refused(ref refusal)) if refusal.code() == code => {
             let message = refusal.message().expect("a message").to_owned();
             assert_eq!(refusal.to_string(), format!("{code}: {message}"));
             message
@@ -340,8 +382,8 @@ fn refusal_message(
     }
 }
 
-#[test]
-fn three_refusals_name_what_failed_and_never_a_supplied_value() {
+#[tokio::test]
+async fn three_refusals_name_what_failed_and_never_a_supplied_value() {
     // A server variable outside its enum, an undeclared one or one that is not a string
     // (OA31-089); a body that cannot be sent under its media type (OA31-073, OA31-074); and
     // more parameters than this implementation takes in one request (OA31-006). Each message
@@ -388,13 +430,15 @@ fn three_refusals_name_what_failed_and_never_a_supplied_value() {
         }
     });
     let data = sdk::source_data(&document, None);
-    let call = |binding: Value, context: Option<Value>, value: Option<&str>, options: Options| {
-        let request = sdk::request(KIND_31, &data, &binding, context.as_ref());
-        let value = value.map(input);
-        OpenApi::new(options)
-            .unwrap()
-            .pre_request(&request, value.as_ref())
-    };
+    let call =
+        async |binding: Value, context: Option<Value>, value: Option<&str>, options: Options| {
+            let request = sdk::request(KIND_31, &data, &binding, context.as_ref());
+            let value = value.map(input);
+            OpenApi::new(options)
+                .unwrap()
+                .call_result(&request, value.as_ref())
+                .await
+        };
     let plain = json!({"path": "/plain", "method": "get"});
     let variables = |v: Value| Some(json!({"server": {"variables": v}}));
     let unadmitted = "server-variables-unadmitted";
@@ -405,7 +449,8 @@ fn three_refusals_name_what_failed_and_never_a_supplied_value() {
             variables(json!({"stage": "nightly"})),
             None,
             Options::default(),
-        ),
+        )
+        .await,
         unadmitted,
     );
     assert_eq!(
@@ -420,7 +465,8 @@ fn three_refusals_name_what_failed_and_never_a_supplied_value() {
             variables(json!({"tenant-secret": "x"})),
             None,
             Options::default(),
-        ),
+        )
+        .await,
         unadmitted,
     );
     assert_eq!(
@@ -434,7 +480,8 @@ fn three_refusals_name_what_failed_and_never_a_supplied_value() {
             variables(json!({"stage": "nightly"})),
             None,
             Options::default(),
-        ),
+        )
+        .await,
         unadmitted,
     );
     assert_eq!(
@@ -449,7 +496,8 @@ fn three_refusals_name_what_failed_and_never_a_supplied_value() {
             None,
             Some(r#"{"body":"café"}"#),
             Options::default(),
-        ),
+        )
+        .await,
         "body-unsendable",
     );
     assert_eq!(
@@ -463,11 +511,12 @@ fn three_refusals_name_what_failed_and_never_a_supplied_value() {
             None,
             Some(r#"{"body":"café"}"#),
             Options::default()
-        ),
-        Ok(PreRequest::Ready)
+        )
+        .await,
+        Ok(Call::Sent)
     ));
     let message = refusal_message(
-        call(note, None, Some(r#"{"body":{"a":1}}"#), Options::default()),
+        call(note, None, Some(r#"{"body":{"a":1}}"#), Options::default()).await,
         "body-unsendable",
     );
     assert!(
@@ -482,7 +531,8 @@ fn three_refusals_name_what_failed_and_never_a_supplied_value() {
             None,
             Some(r#"{"body":"file=x"}"#),
             Options::default(),
-        ),
+        )
+        .await,
         "body-unsendable",
     );
     assert_eq!(
@@ -507,7 +557,7 @@ fn three_refusals_name_what_failed_and_never_a_supplied_value() {
             _ => r#"{"file":"not base64!"}"#,
         };
         let message = refusal_message(
-            call(binding, None, Some(value), Options::default()),
+            call(binding, None, Some(value), Options::default()).await,
             "body-unsendable",
         );
         assert_eq!(
@@ -527,7 +577,8 @@ fn three_refusals_name_what_failed_and_never_a_supplied_value() {
             None,
             Some(r#"{"query":{"a":"1","b":"2","c":"3"}}"#),
             options,
-        ),
+        )
+        .await,
         "parameter-limit",
     );
     assert_eq!(
@@ -547,8 +598,8 @@ type Named = (
     &'static str,
 );
 
-#[test]
-fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
+#[tokio::test]
+async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
     // Each of these reasons names the parameter, path, scheme or member at fault and the
     // rule, as `body-unsendable` does; none repeats an input value, a context member or a
     // credential.
@@ -595,10 +646,12 @@ fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
         }
     });
     let data = sdk::source_data(&document, None);
-    let call = |binding: Value, context: Option<Value>, value: Option<&str>| {
+    let call = async |binding: Value, context: Option<Value>, value: Option<&str>| {
         let request = sdk::request(KIND_31, &data, &binding, context.as_ref());
         let value = value.map(input);
-        OpenApi::default().pre_request(&request, value.as_ref())
+        OpenApi::default()
+            .call_result(&request, value.as_ref())
+            .await
     };
     let at = |path: &str, method: &str| json!({"path": path, "method": method});
     let search = at("/search", "get");
@@ -703,14 +756,14 @@ fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
         ),
     ];
     for (code, binding, context, value, expected, supplied) in cases {
-        let message = refusal_message(call(binding, context, value), code);
+        let message = refusal_message(call(binding, context, value).await, code);
         assert_eq!(message, expected, "{code}");
         assert!(!message.contains(supplied), "{code}: {message}");
     }
 }
 
-#[test]
-fn a_call_of_a_target_with_no_usable_security_alternative_says_why_each_is_unusable() {
+#[tokio::test]
+async fn a_call_of_a_target_with_no_usable_security_alternative_says_why_each_is_unusable() {
     // OA31-098: two credentials in one header, and a header API key at a field OA31-108
     // forbids. The refusal names each alternative and the field, as a pull does.
     let document = json!({
@@ -735,7 +788,9 @@ fn a_call_of_a_target_with_no_usable_security_alternative_says_why_each_is_unusa
         Some(&json!({"credentials": {ORIGIN: {"Token": "secret-token"}}})),
     );
     let message = refusal_message(
-        OpenApi::default().pre_request(&request, Some(&input("{}"))),
+        OpenApi::default()
+            .call_result(&request, Some(&input("{}")))
+            .await,
         "security-header-unusable",
     );
     assert_eq!(

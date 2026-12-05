@@ -13,9 +13,10 @@ use dynamic_openapi_client::{graph::ReferenceKind, inspect::Edition};
 use openbindings::JsonValue;
 use openbindings_invocation::{BindingInvoker, OperationRequest};
 use openbindings_openapi::{
-    ErrorKind, KIND_30, KIND_31, OpenApi, Options, PreRequest, RefusalClass, ResourceInput,
-    ResourceLayout, check_description_yaml,
+    ErrorKind, KIND_30, KIND_31, OpenApi, Options, RefusalClass, ResourceInput, ResourceLayout,
+    check_description_yaml,
 };
+use sdk::{Call, TestCall};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 const LOCATION: &str = "https://descriptions.example.invalid/catalog/root.json";
@@ -282,7 +283,7 @@ async fn plain_untagged_yaml_merge_key_reports_line_and_path_on_each_read() {
         ] {
             let binding = serde_json_compat::json!({"path":"/items","method":"get"});
             let request = sdk::request(kind, data, &binding, None);
-            let PreRequest::Refused(why) = provider.pre_request(&request, None).unwrap() else {
+            let Call::Refused(why) = provider.call_result(&request, None).await.unwrap() else {
                 panic!("expected a source refusal");
             };
             assert_eq!((why.code(), why.class()), (code, Some(class)));

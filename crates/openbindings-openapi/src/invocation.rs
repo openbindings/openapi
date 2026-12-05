@@ -1,5 +1,5 @@
 use crate::{
-    Kind, OpenApi, analysis,
+    Kind, OpenApi, OpenApiDiagnostic, analysis,
     binding::{BindingData, Unacted},
     challenge,
     content::Content,
@@ -103,17 +103,6 @@ pub trait Transport {
         Self: 'a;
     /// Execute once; ownership of the plan avoids self-referential futures.
     fn execute(&self, request: PreparedRequest, cancellation: Cancellation) -> Self::Execution<'_>;
-    /// Receive the diagnostics of the final response when the invocation completes with
-    /// [`CODE_STATUS`](crate::CODE_STATUS), or with [`CODE_RESPONSE`](crate::CODE_RESPONSE)
-    /// after a final response (OA31-134): its origin, status, `Retry-After` value and
-    /// content. It is also called for a complete redirect response at the redirect limit.
-    /// It is called once, just before the invocation ends. What the host does with them is its own; they enter no value and no
-    /// outcome. The default ignores them. A host that wants them, to log why a call
-    /// failed for example, implements this and binds a transport per call with
-    /// [`OpenApi::share`](crate::OpenApi::share) to tell concurrent calls apart.
-    fn diagnose(&self, response: &crate::ResponseDiagnostics<'_>) {
-        let _ = response;
-    }
 }
 impl<F, Fut> Transport for F
 where
@@ -186,7 +175,7 @@ pub struct InvocationFuture<'a, T: Transport> {
     request: BindingRequest,
     /// A refusal decided before any input is read: an unknown kind, retired labels
     /// included, or binding data the kinds or this implementation cannot act on.
-    refusal: Option<InvocationError>,
+    refusal: Option<Stop>,
     input: Option<ProviderInput>,
     value: Option<JsonValue>,
     output: Option<ProviderOutput>,
@@ -207,9 +196,6 @@ pub struct InvocationFuture<'a, T: Transport> {
     head: bool,
     /// Whether the request sent has a safe method (RFC 9110 section 9.2.1).
     safe: bool,
-    /// Why the final response could not become a value, or its status is not mapped, which
-    /// the host's diagnostics carry.
-    reason: Option<String>,
     done: bool,
 }
 impl<T: Transport> InvocationFuture<'_, T> {
@@ -228,22 +214,31 @@ impl<T: Transport> InvocationFuture<'_, T> {
                 .execute(request, self.cancellation.clone()),
         ));
     }
+    fn report(&self, diagnostic: OpenApiDiagnostic) {
+        self.output
+            .as_ref()
+            .expect("output before emission")
+            .report_diagnostic(Arc::new(diagnostic));
+    }
+
+    fn stop(&self, stop: Stop) -> InvocationError {
+        match stop {
+            Stop::Refused(reason) => {
+                self.report(reason.into());
+                InvocationError::refused()
+            }
+            Stop::Ended(error) => error,
+        }
+    }
+
     /// The outcome of a complete final response of `status`.
     fn conclude(
-        &mut self,
+        &self,
         outcome: &Outcome,
         status: u16,
-    ) -> Result<Option<JsonValue>, InvocationError> {
+    ) -> Result<Option<JsonValue>, response::Unread> {
         let plan = self.plan.as_ref().expect("a prepared request's plan");
         let options = &self.provider.options;
-        let reason = &mut self.reason;
-        let mut read = |read: Result<Option<JsonValue>, response::Unread>| {
-            read.map_err(|unread| {
-                let (error, why) = unread.split();
-                *reason = why;
-                error
-            })
-        };
         let content = || {
             response::content(
                 outcome,
@@ -254,13 +249,13 @@ impl<T: Transport> InvocationFuture<'_, T> {
             )
         };
         if (200..300).contains(&status) {
-            let value = read(content())?;
+            let value = content()?;
             return match &plan.output {
                 Some(output) => {
                     let headers = outcome
                         .headers()
                         .ok_or_else(InvocationError::execution_failed)?;
-                    read(output.shape(headers, value).map(Some))
+                    output.shape(headers, value).map(Some)
                 }
                 None => Ok(value),
             };
@@ -290,23 +285,16 @@ impl<T: Transport> InvocationFuture<'_, T> {
             // A request was sent, so a challenge that cannot be written within the budget
             // is no refusal: it ends the exchange unsuccessfully.
             return Err(if challenge.code() == "ERR_REFUSED" {
-                InvocationError::execution_failed()
+                response::Unread::ChallengeLimit
             } else {
-                challenge
+                challenge.into()
             });
         }
         // A 407 comes from a proxy, not the API, and is never mapped.
         if status != 407 && plan.maps(status) {
-            return read(content());
+            return content();
         }
-        *reason = Some(if status == 407 {
-            "the final status is 407, which comes from a proxy, not the API, and is never mapped (OA31-117)".to_owned()
-        } else {
-            format!(
-                "the final status {status} is not a 2xx, and the binding's failure lists no key for it (OA31-117)"
-            )
-        });
-        Err(unmapped())
+        Err(response::Unread::Status)
     }
 }
 impl<T: Transport> Unpin for InvocationFuture<'_, T> {}
@@ -328,7 +316,7 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
             // An unknown kind or unusable binding data refuses before any input is read.
             if let Some(refusal) = this.refusal.take() {
                 this.input = None;
-                break Poll::Ready(Err(refusal));
+                break Poll::Ready(Err(this.stop(refusal)));
             }
             if let Some(input) = &mut this.input {
                 let value = match Pin::new(input).poll_next(cx) {
@@ -338,7 +326,10 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                 if let Some(value) = value {
                     if this.value.is_some() {
                         this.input = None;
-                        break Poll::Ready(Err(InvocationError::refused()));
+                        break Poll::Ready(Err(this.stop(refused_because(
+                            "second-input",
+                            "The call received a second input value. Supply at most one value (OA31-037).".to_owned(),
+                        ))));
                     }
                     this.value = Some(value);
                     continue;
@@ -354,7 +345,7 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                     &this.cancellation,
                 ) {
                     Ok(prepared) => prepared,
-                    Err(stop) => break Poll::Ready(Err(stop.into())),
+                    Err(stop) => break Poll::Ready(Err(this.stop(stop))),
                 };
                 if this.work.is_cancelled() {
                     break Poll::Ready(Err(InvocationError::cancelled()));
@@ -379,13 +370,23 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                 // not sent: before the first request is sent the invocation is refused; after
                 // a redirect, the exchange fails.
                 if outcome.dispatch() == DispatchEvidence::NotDispatched {
-                    break Poll::Ready(Err(if this.hops == 0 {
+                    let first = this.hops == 0;
+                    this.report(OpenApiDiagnostic::not_dispatched(&outcome, first));
+                    break Poll::Ready(Err(if first {
                         InvocationError::refused()
                     } else {
                         InvocationError::execution_failed()
                     }));
                 }
-                let redirect_reason = match redirect::step(&sent, &outcome, &mut this.left_origin) {
+                let facts = || {
+                    response::ResponseDiagnostics::of(
+                        &sent,
+                        &outcome,
+                        this.head,
+                        this.provider.options.diagnostic_content_bytes,
+                    )
+                };
+                let redirect_origin = match redirect::step(&sent, &outcome, &mut this.left_origin) {
                     Ok(next) => {
                         // Cancellation is checked between hops, before the transport is
                         // entered again.
@@ -397,44 +398,52 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         continue;
                     }
                     Err(redirect::End::Final) => None,
-                    Err(redirect::End::CredentialOrigin(origin)) => Some(format!(
-                        "a redirect to {origin} would carry the query credential"
-                    )),
-                    Err(redirect::End::Limit(maximum)) => {
-                        if let Some(diagnostics) =
-                            response::ResponseDiagnostics::of(&sent, &outcome, this.head)
-                        {
-                            this.provider.transport.diagnose(
-                                &diagnostics
-                                    .with_reason(Some(format!("more than {maximum} redirects"))),
-                            );
+                    Err(redirect::End::CredentialOrigin(origin, cause)) => Some((origin, cause)),
+                    Err(redirect::End::Limit(maximum, cause)) => {
+                        let mut why = OpenApiDiagnostic::failure(format!(
+                            "The response would require following more than {maximum} redirects."
+                        ));
+                        why.limit = Some("limits.redirects");
+                        why.cause = Some(Box::new(cause));
+                        why.response = facts();
+                        this.report(why);
+                        break Poll::Ready(Err(InvocationError::execution_failed()));
+                    }
+                    Err(redirect::End::Failed(cause)) => {
+                        if let Some(why) = OpenApiDiagnostic::exchange(&outcome, cause) {
+                            this.report(why);
                         }
                         break Poll::Ready(Err(InvocationError::execution_failed()));
                     }
-                    Err(redirect::End::Failed) => {
+                };
+                let status = match response::complete(&outcome) {
+                    Ok(status) => status,
+                    Err(reason) => {
+                        this.report(OpenApiDiagnostic::failure(reason.to_owned()));
                         break Poll::Ready(Err(InvocationError::execution_failed()));
                     }
                 };
-                let concluded =
-                    response::complete(&outcome).and_then(|status| this.conclude(&outcome, status));
-                match concluded {
+                match this.conclude(&outcome, status) {
                     Ok(Some(value)) => {
                         this.emitting =
                             Some(emit(this.output.take().expect("one output owner"), value));
                     }
                     Ok(None) => break Poll::Ready(Ok(())),
-                    Err(e) => {
-                        // Both codes follow a complete final response, whose diagnostics
-                        // the host may have (OA31-134); the error carries none of them.
-                        if matches!(e.code(), crate::CODE_STATUS | crate::CODE_RESPONSE)
-                            && let Some(diagnostics) =
-                                response::ResponseDiagnostics::of(&sent, &outcome, this.head)
-                        {
-                            this.provider.transport.diagnose(
-                                &diagnostics.with_reason(redirect_reason.or(this.reason.take())),
-                            );
+                    Err(unread) => {
+                        let (error, why) = unread.completion(status);
+                        if let Some(mut why) = why {
+                            let mut response = facts();
+                            if let Some((origin, cause)) = redirect_origin {
+                                why.stopped_redirect();
+                                why.cause = cause;
+                                if let Some(response) = &mut response {
+                                    response.redirect_origin = Some(origin);
+                                }
+                            }
+                            why.response = response;
+                            this.report(why);
                         }
-                        break Poll::Ready(Err(e));
+                        break Poll::Ready(Err(error));
                     }
                 }
             }
@@ -466,7 +475,7 @@ impl<T: Transport> BindingInvoker for OpenApi<T> {
         let (input, output) = io.split();
         InvocationFuture {
             provider: self,
-            refusal: admit(&request).err().map(InvocationError::from),
+            refusal: admit(&request).err(),
             request,
             input: Some(input),
             value: None,
@@ -482,7 +491,6 @@ impl<T: Transport> BindingInvoker for OpenApi<T> {
             work,
             head: false,
             safe: false,
-            reason: None,
             done: false,
         }
     }
@@ -496,9 +504,9 @@ impl<T: Transport> BindingInvoker for OpenApi<T> {
         control: CancellationToken,
     ) -> Self::Preflight<'a> {
         ready(match self.preflight_details(&request, &control) {
-            Ok(PreRequest::Ready) => Ok(None),
-            Ok(PreRequest::Challenge(challenge)) => Ok(Some(challenge)),
-            Ok(PreRequest::Refused(_)) => Err(InvocationError::refused()),
+            Ok(Preflight::Ready) => Ok(None),
+            Ok(Preflight::Challenge(challenge)) => Ok(Some(challenge)),
+            Ok(Preflight::Refused(_)) => Err(InvocationError::refused()),
             Err(error) => Err(error),
         })
     }
@@ -509,47 +517,19 @@ impl<T: Slot> CanActOnKind for OpenApi<T> {
         T::INVOKES && Kind::from_label(kind).is_some()
     }
 }
-/// What a call of a binding would do before its first request, decided by
-/// [`OpenApi::pre_request`] without sending anything.
+/// The input-independent result of [`OpenApi::preflight_details`].
 #[derive(Debug)]
 #[non_exhaustive]
-pub enum PreRequest {
-    /// Every step before the first request passes: a call would send its request to the
-    /// host's transport.
+pub enum Preflight {
+    /// The binding and context pass the input-independent checks.
     Ready,
-    /// A call would be refused before any request. Its portable record is `ERR_REFUSED`
-    /// with no data; this is this implementation's reason, which that record never carries:
-    /// a static code, such as `parameter-required-absent` or `credentials-origin-invalid`,
-    /// and for some codes a message naming what failed ([`Refusal`]). A source the adapter
-    /// cannot prepare gives its source check code, such as `source-limit`.
+    /// Every input would meet a refusal with this binding and context.
     Refused(Refusal),
-    /// A call would complete with this context challenge (`CONTEXT_REQUIRED`).
+    /// The context challenge predicted for the binding and context.
     Challenge(ContextChallenge),
 }
 
 impl<T> OpenApi<T> {
-    /// What a call of `request`'s binding would do before its first request, with `input`
-    /// as the call's one input value (`None` for input that closes without one): every step
-    /// the call takes before entering the transport, in the call's order, sending nothing
-    /// and entering no transport. A host that receives `ERR_REFUSED` from a call can ask
-    /// this for the reason to show, outside the portable record.
-    ///
-    /// A call that would end otherwise before any request, such as one naming an absent
-    /// binding, gives that portable error. A call also ends before any request when its
-    /// input sends a second value or its transport refuses the request, as a host's
-    /// destination policy may; those only the call itself shows.
-    pub fn pre_request(
-        &self,
-        request: &BindingRequest,
-        input: Option<&JsonValue>,
-    ) -> Result<PreRequest, InvocationError> {
-        let control = CancellationToken::new();
-        let decided = admit(request).and_then(|()| {
-            prepare_request(self, request, input, &control, &Cancellation::default())
-        });
-        pre_request_result(decided)
-    }
-
     /// Evaluate the same input-independent checks as the portable preflight.
     /// A refusal retains its reason. Ready means the binding and context pass
     /// those checks. An invocation still checks its input before dispatch.
@@ -557,19 +537,15 @@ impl<T> OpenApi<T> {
         &self,
         request: &BindingRequest,
         control: &CancellationToken,
-    ) -> Result<PreRequest, InvocationError> {
-        pre_request_result(preflight(self, request, control))
-    }
-}
-
-fn pre_request_result<T>(result: Result<T, Stop>) -> Result<PreRequest, InvocationError> {
-    match result {
-        Ok(_) => Ok(PreRequest::Ready),
-        Err(Stop::Refused(reason)) => Ok(PreRequest::Refused(reason)),
-        Err(Stop::Ended(error)) => match error.context_required() {
-            Some(challenge) => Ok(PreRequest::Challenge(challenge)),
-            None => Err(error),
-        },
+    ) -> Result<Preflight, InvocationError> {
+        match preflight(self, request, control) {
+            Ok(()) => Ok(Preflight::Ready),
+            Err(Stop::Refused(reason)) => Ok(Preflight::Refused(reason)),
+            Err(Stop::Ended(error)) => match error.context_required() {
+                Some(challenge) => Ok(Preflight::Challenge(challenge)),
+                None => Err(error),
+            },
+        }
     }
 }
 
@@ -785,6 +761,7 @@ fn bound<'d, T>(
                 Stop::from(InvocationError::cancelled())
             } else {
                 refused_because(error.code(), crate::description::source_message(&error))
+                    .with_limit(error.limit)
             }
         })?;
     let data =
@@ -867,9 +844,7 @@ fn preflight<T>(
     let (base, destination, applied) = destination(&p, profile, &supplied, options)?;
     // Every call counts the base URL with its values, as the constants are counted.
     totals.text(base.len());
-    if !totals.within(&options.limits) {
-        return Err(request::input_limit(&options.limits));
-    }
+    totals.check(&options.limits)?;
     security::select(
         security::Selection {
             profile,
@@ -944,9 +919,7 @@ fn prepare_request<T>(
     if let Some(accept) = &accept {
         totals.text("Accept".len().saturating_add(accept.len()));
     }
-    if !totals.within(&options.limits) {
-        return Err(request::input_limit(&options.limits));
-    }
+    totals.check(&options.limits)?;
     // The context is admitted whole and checked before any member is used.
     let supplied = Supplied::read(
         request.context.as_ref().map(|c| c.value().value()),
@@ -963,9 +936,7 @@ fn prepare_request<T>(
     // not hold yet adds to the totals, and a refusal for it comes after the answer that
     // supplies it.
     totals.text(base.len());
-    if !totals.within(&options.limits) {
-        return Err(request::input_limit(&options.limits));
-    }
+    totals.check(&options.limits)?;
     input = input.base_url(&base);
     match body {
         Some((media, Sent::Json(body), _)) => input = input.media(media).json_exact(&body),
@@ -1119,10 +1090,11 @@ fn content<'p>(
     }
     let unsendable = |why: crate::content::Unsendable| {
         let message = unsendable_message(sent, at, &why);
-        match why.class {
+        let stop = match why.class {
             Some(class) => crate::stop::classified("body-unsendable", message, class),
             None => refused_because("body-unsendable", message),
-        }
+        };
+        stop.with_limit(why.reason.limit)
     };
     let content = crate::content::content(sent, body.view(), form, limits).map_err(unsendable)?;
     let sent = match &content {
@@ -1144,7 +1116,7 @@ fn content<'p>(
                     } else {
                         format!("the client cannot read it as JSON: {diagnostic}")
                     },
-                ))
+                )).with_limit(crate::diagnostic::client_limit(&diagnostic))
             })?;
             totals.value(&value);
             Sent::Json(value)
@@ -1192,7 +1164,7 @@ fn unsendable_message(sent: &str, at: Option<&str>, why: &crate::content::Unsend
         }
         (None, None) => "The binding's literal body".to_owned(),
     };
-    format!("{what} cannot be sent as {sent}: {}.", why.reason)
+    format!("{what} cannot be sent as {sent}: {}.", why.reason.message)
 }
 
 /// What every call of a binding meets at step 3, whatever its input: its member map's
@@ -1229,9 +1201,7 @@ pub(crate) fn constant_defects<'d>(
     if let Some(accept) = &accept {
         totals.text("Accept".len().saturating_add(accept.len()));
     }
-    if !totals.within(&options.limits) {
-        return Err(request::input_limit(&options.limits));
-    }
+    totals.check(&options.limits)?;
     Ok((emitted, totals))
 }
 
@@ -1247,7 +1217,7 @@ fn unbuildable(diagnostic: &dynamic_openapi_client::Diagnostic) -> Stop {
         format!(
             "The client cannot build the request from the values given: it reports \"{diagnostic}\".{setting}"
         ),
-    )
+    ).with_limit(crate::diagnostic::client_limit(diagnostic))
 }
 
 /// The Paths key without templates whose path, with the same base URL, is a target's path:

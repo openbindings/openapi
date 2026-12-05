@@ -24,9 +24,12 @@ pub(crate) fn check_keys(
     control: &dyn WorkControl,
 ) -> Result<(), Error> {
     check(control)?;
-    let limited = || Error::new(ErrorKind::Limit, "document-limit");
+    let limited = |name| Error {
+        limit: Some(name),
+        ..Error::new(ErrorKind::Limit, "document-limit")
+    };
     if bytes.len() > limits.document_bytes {
-        return Err(limited());
+        return Err(limited("limits.document_bytes"));
     }
     let Ok(text) = std::str::from_utf8(bytes) else {
         return Ok(());
@@ -63,7 +66,7 @@ pub(crate) fn check_keys(
         }
         nodes += 1;
         if nodes > limits.nodes {
-            return Err(limited());
+            return Err(limited("limits.nodes"));
         }
         if let Event::Scalar(value, _, anchor, _) = &event
             && *anchor != 0
@@ -84,7 +87,7 @@ pub(crate) fn check_keys(
                                 if pointer.len().saturating_add(segment.len())
                                     > limits.document_bytes
                                 {
-                                    return Err(limited());
+                                    return Err(limited("limits.document_bytes"));
                                 }
                                 pointer.push('/');
                                 pointer.push_str(&segment.replace('~', "~0").replace('/', "~1"));

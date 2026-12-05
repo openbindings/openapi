@@ -10,7 +10,7 @@
 //! `Content-Type`, a Base64 string of the octets. Nothing from a header reaches the value.
 use dynamic_openapi_client::{
     Header, Limits, Outcome,
-    transport::{BodyState, DispatchEvidence, HeaderDelivery, PreparedRequest, Provenance},
+    transport::{HeaderDelivery, PreparedRequest, Provenance},
 };
 use openbindings::{InputErrorKind, JsonKind, JsonLimits, JsonMember, JsonRef, JsonValue};
 use openbindings_invocation::InvocationError;
@@ -19,22 +19,20 @@ use std::{borrow::Cow, collections::BTreeSet};
 const BYTE_ORDER_MARK: &[u8] = b"\xEF\xBB\xBF";
 
 /// The status of a complete final response, or how the exchange failed.
-pub(crate) fn complete(outcome: &Outcome) -> Result<u16, InvocationError> {
-    let failed = InvocationError::execution_failed;
-    if outcome.cancelled() {
-        return Err(InvocationError::cancelled());
+pub(crate) fn complete(outcome: &Outcome) -> Result<u16, &'static str> {
+    // The invocation has already checked cancellation, dispatch and transport failures.
+    let status = outcome
+        .status()
+        .ok_or("The transport supplied no response status.")?;
+    if status == 101 {
+        return Err(
+            "The server answered with status 101, but the request did not ask to switch protocols (OA31-117).",
+        );
     }
-    // A host outcome is evidence, not permission to infer absence of effects.
-    if outcome.error().is_some() || outcome.dispatch() != DispatchEvidence::Dispatched {
-        return Err(failed());
-    }
-    let status = outcome.status().ok_or_else(failed)?;
-    if status == 101 // This kind never asks to switch protocols (OA31-117).
-        || outcome.body_state() != Some(BodyState::Complete)
-        || outcome.header_delivery() != Some(HeaderDelivery::Complete)
+    if outcome.header_delivery() != Some(HeaderDelivery::Complete)
         || outcome.omitted_header_lines() != Some(0)
     {
-        return Err(failed());
+        return Err("The transport did not deliver a complete response header section.");
     }
     Ok(status)
 }
@@ -42,58 +40,59 @@ pub(crate) fn complete(outcome: &Outcome) -> Result<u16, InvocationError> {
 /// Diagnostics of the final response of an invocation that completed with
 /// [`CODE_STATUS`](crate::CODE_STATUS), or with [`CODE_RESPONSE`](crate::CODE_RESPONSE)
 /// after a final response, or of the redirect response that exceeded the limit.
-/// The adapter lends these diagnostics to its host through
-/// [`Transport::diagnose`](crate::Transport::diagnose) (OA31-134). They are the host's
-/// alone: they enter no value and no outcome, the error carries none of them, and they
-/// never change how the invocation ends.
+/// The host reads these owned facts through [`crate::OpenApiDiagnostic::response`].
 ///
-/// They repeat what the responder chose to send. Content can echo the request, a credential
-/// or a header parameter included, or expose a server's internals, so a host redacts them
-/// before logging them or passing them on, and shows them as text, never instructions (the
-/// kinds' section 13). `Debug` shows the content's length, never its octets.
-pub struct ResponseDiagnostics<'a> {
+/// A responder can echo a credential or reveal its internals. Redact these
+/// fields before logging or sharing them (OpenAPI kind §13).
+pub struct ResponseDiagnostics {
     origin: String,
     status: u16,
     retry_after: Option<String>,
-    content: Option<&'a [u8]>,
-    reason: Option<String>,
+    content: Option<Vec<u8>>,
+    content_length: Option<usize>,
+    pub(crate) redirect_origin: Option<String>,
 }
-impl<'a> ResponseDiagnostics<'a> {
-    /// The diagnostics of `outcome`, the complete final response to `request`, which was a
-    /// HEAD request when `head` is set.
-    pub(crate) fn of(request: &PreparedRequest, outcome: &'a Outcome, head: bool) -> Option<Self> {
+impl ResponseDiagnostics {
+    pub(crate) fn of(
+        request: &PreparedRequest,
+        outcome: &Outcome,
+        head: bool,
+        bound: usize,
+    ) -> Option<Self> {
         let status = outcome.status()?;
         let headers = outcome.headers()?;
         let origin = url::Url::parse(request.target()).ok()?.origin();
-        // HTTP framing gives these no content (OA31-119), and content in a coding the host
-        // did not remove is not yet content: this implementation removes none.
         let framed = !(head || status == 204 || status == 304);
         let decoded = matches!(
             outcome.provenance(),
             Some(Provenance::Decoded | Provenance::HostDelivered)
         ) || !coded(headers);
+        let content = outcome.raw().filter(|_| framed && decoded);
+        let mut retry_after = None::<String>;
+        for field in headers
+            .iter()
+            .filter(|h| h.name().eq_ignore_ascii_case("retry-after"))
+        {
+            if let Some(previous) = &mut retry_after {
+                previous.push_str(", ");
+            }
+            retry_after
+                .get_or_insert_with(String::new)
+                .extend(field.value().iter().copied().map(char::from));
+        }
         Some(Self {
             origin: origin.ascii_serialization(),
             status,
-            retry_after: view(headers).remove("retry-after"),
-            content: outcome.raw().filter(|_| framed && decoded),
-            reason: None,
+            retry_after,
+            content_length: content.map(<[u8]>::len),
+            content: content.map(|bytes| bytes[..bytes.len().min(bound)].to_vec()),
+            redirect_origin: None,
         })
     }
-    /// These diagnostics, with why the invocation ended as it did.
-    pub(crate) fn with_reason(mut self, reason: Option<String>) -> Self {
-        self.reason = reason;
-        self
-    }
-    /// Why the invocation ended with this response, as this implementation says it: for
-    /// [`CODE_RESPONSE`](crate::CODE_RESPONSE), why the response could not become a value,
-    /// such as content in a coding the host did not remove, content that is not JSON under
-    /// a JSON media type, or text that does not decode; for
-    /// [`CODE_STATUS`](crate::CODE_STATUS), that the status is not mapped. It names the
-    /// response's own media type and codings, never its content, and is the host's alone, as
-    /// every diagnostic is.
-    pub fn reason(&self) -> Option<&str> {
-        self.reason.as_deref()
+
+    /// The origin the redirect would have sent a credential to, when this stopped it.
+    pub fn redirect_origin(&self) -> Option<&str> {
+        self.redirect_origin.as_deref()
     }
     /// The canonical origin (OA31-129) of the request the final response answered: after a
     /// redirect to another origin, that origin. A 407 comes from the proxy the host's
@@ -105,28 +104,30 @@ impl<'a> ResponseDiagnostics<'a> {
     pub fn status(&self) -> u16 {
         self.status
     }
-    /// The `Retry-After` field value, when the response has one, as the response view holds
-    /// it (OA31-123): repeated field lines joined with `, `, each octet the character of the
+    /// The received `Retry-After` field value. Repeated lines are joined with
+    /// `, ` in order. Each octet is preserved as the character of the
     /// same number. It is a request, not an obligation: a host bounds any wait it accepts.
     pub fn retry_after(&self) -> Option<&str> {
         self.retry_after.as_deref()
     }
-    /// The content, whole: the octets the host delivered, once their codings are removed.
+    /// Delivered content length before the diagnostic excerpt was bounded.
+    pub fn content_length(&self) -> Option<usize> {
+        self.content_length
+    }
+
+    /// The bounded prefix of the octets the host delivered, once their codings are removed.
     /// `None` for a response that carries none, a 204, a 304 or a response to HEAD, and for
     /// content still in a coding the host did not remove. A host keeps at most the bound it
     /// chooses (OA31-112).
-    pub fn content(&self) -> Option<&'a [u8]> {
-        self.content
+    pub fn content(&self) -> Option<&[u8]> {
+        self.content.as_deref()
     }
 }
-impl std::fmt::Debug for ResponseDiagnostics<'_> {
+impl std::fmt::Debug for ResponseDiagnostics {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ResponseDiagnostics")
-            .field("origin", &self.origin)
             .field("status", &self.status)
-            .field("retry_after", &self.retry_after)
-            .field("content_bytes", &self.content.map(<[u8]>::len))
-            .field("reason", &self.reason)
+            .field("content_bytes", &self.content.as_ref().map(Vec::len))
             .finish()
     }
 }
@@ -137,19 +138,63 @@ pub(crate) enum Unread {
     /// The kinds cannot read it: the response cannot become a value, for this reason.
     Unreadable(String),
     /// It exceeds a bound this implementation keeps, a host policy: an exchange failure.
-    Bound,
-    /// Another ending, such as evidence HTTP cannot produce.
+    Bound(&'static str),
+    /// A final status that the binding does not map.
+    Status,
+    /// Content contrary to HTTP framing.
+    Framing,
+    /// The first 401 required a challenge larger than the host allows.
+    ChallengeLimit,
+    /// Another portable ending.
     Ended(InvocationError),
 }
 impl Unread {
-    /// The invocation's ending, and why the response could not become a value when it could
-    /// not.
-    pub(crate) fn split(self) -> (InvocationError, Option<String>) {
-        match self {
-            Self::Unreadable(reason) => (crate::invocation::unreadable(), Some(reason)),
-            Self::Bound => (InvocationError::execution_failed(), None),
-            Self::Ended(error) => (error, None),
-        }
+    pub(crate) fn completion(
+        self,
+        status: u16,
+    ) -> (InvocationError, Option<crate::OpenApiDiagnostic>) {
+        let (error, sentence) = match self {
+            Self::Unreadable(reason) => (
+                crate::invocation::unreadable(),
+                format!(
+                    "The response with status {status} cannot become a value because {reason}."
+                ),
+            ),
+            Self::ChallengeLimit => {
+                let mut why = crate::OpenApiDiagnostic::failure(
+                    "The credential challenge required by the 401 response exceeds result_bytes."
+                        .to_owned(),
+                );
+                why.limit = Some("result_bytes");
+                return (InvocationError::execution_failed(), Some(why));
+            }
+            Self::Bound(limit) => {
+                let mut why = crate::OpenApiDiagnostic::failure(format!(
+                    "The response with status {status} exceeds {limit}."
+                ));
+                why.limit = Some(limit);
+                return (InvocationError::execution_failed(), Some(why));
+            }
+            Self::Status if status == 407 => (
+                crate::invocation::unmapped(),
+                "The final status is 407. It comes from a proxy and cannot be mapped (OA31-117)."
+                    .to_owned(),
+            ),
+            Self::Status => (
+                crate::invocation::unmapped(),
+                format!(
+                    "The final status {status} is not a 2xx, and the binding's failure lists no key for it (OA31-117)."
+                ),
+            ),
+            Self::Framing => (
+                InvocationError::execution_failed(),
+                format!(
+                    "The transport delivered content for a response with status {status} whose HTTP framing allows none."
+                ),
+            ),
+            Self::Ended(error) => return (error, None),
+        };
+        (error, Some(crate::OpenApiDiagnostic::failure(sentence)))
     }
 }
 impl From<InvocationError> for Unread {
@@ -181,7 +226,7 @@ pub(crate) fn content(
         return if content.is_empty() {
             Ok(None)
         } else {
-            Err(failed().into())
+            Err(Unread::Framing)
         };
     }
     // This implementation removes no content coding; a host that removed them says so.
@@ -190,10 +235,9 @@ pub(crate) fn content(
         Some(Provenance::Decoded | Provenance::HostDelivered)
     ) && coded(headers)
     {
-        return Err(unreadable(format!(
-            "the content is in the coding {} its Content-Encoding names, which the host did not remove, so it cannot be read (OA31-120)",
-            codings(headers)
-        )));
+        return Err(unreadable(
+            "the host did not remove the content coding (OA31-120)",
+        ));
     }
     if content.is_empty() {
         return Ok(None);
@@ -266,10 +310,9 @@ impl Output {
                     #[cfg(test)]
                     COMPARED.with(|c| c.set(c.get() + 1));
                     if self.held.contains(name) {
-                        return Err(unreadable(format!(
-                            "the content's value has the member {}, which the binding's output also gives a header field (OA31-045)",
-                            crate::stop::quoted(name)
-                        )));
+                        return Err(unreadable(
+                            "the binding's output gives a header field and a content member the same name (OA31-045)",
+                        ));
                     }
                     members.push((
                         member.name.text().to_owned(),
@@ -295,7 +338,15 @@ impl Output {
             text.push_str(value);
         }
         text.push('}');
-        Ok(JsonValue::parse(text).map_err(|_| InvocationError::execution_failed())?)
+        JsonValue::parse(text).map_err(sdk_value_error)
+    }
+}
+fn sdk_value_error(error: openbindings::InputError) -> Unread {
+    match error.code() {
+        "byte-limit" => Unread::Bound("JsonLimits.max_bytes"),
+        "depth-limit" => Unread::Bound("JsonLimits.max_depth"),
+        "node-limit" => Unread::Bound("JsonLimits.max_nodes"),
+        _ => InvocationError::execution_failed().into(),
     }
 }
 fn json_string(text: &str) -> Result<String, InvocationError> {
@@ -346,19 +397,6 @@ pub(crate) fn view(headers: &[Header]) -> std::collections::BTreeMap<String, Str
     view
 }
 
-/// The codings `Content-Encoding` lists, other than `identity`, quoted and joined, as a
-/// reason names them.
-fn codings(headers: &[Header]) -> String {
-    headers
-        .iter()
-        .filter(|h| h.name().eq_ignore_ascii_case("content-encoding"))
-        .flat_map(|h| h.value().split(|&b| b == b','))
-        .map(ows_trim)
-        .filter(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case(b"identity"))
-        .map(|coding| crate::stop::quoted(&String::from_utf8_lossy(coding)))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
 /// Whether `Content-Encoding` lists a coding other than `identity`. Its field lines form
 /// one comma-separated list of codings in the order applied (RFC 9110 section 8.4).
 fn coded(headers: &[Header]) -> bool {
@@ -391,7 +429,6 @@ fn value(
             "the response has more than one Content-Type field, so its media type is unknown (OA31-121)",
         ));
     }
-    let written = crate::stop::quoted(&String::from_utf8_lossy(received));
     // Compare the actual parameter octets. A lossy UTF-8 conversion could make two
     // different values equal. Extra received parameters need no storage.
     let mut needed = std::collections::BTreeMap::<_, BTreeSet<_>>::new();
@@ -416,34 +453,27 @@ fn value(
             }
         }
     })
-    .ok_or_else(|| {
-        unreadable(format!(
-            "its Content-Type {written} is not one media type (OA31-121)"
-        ))
-    })?;
+    .ok_or_else(|| unreadable("its Content-Type is not one media type (OA31-121)"))?;
     if let Some(selected) = selected
         && (!needed.is_empty() || !selected.same_type(media.kind, media.subtype))
     {
-        return Err(unreadable(format!(
-            "the response media type {written} does not match the binding's responseMedia {} (OA31-117)",
-            crate::stop::quoted(&selected.canonical())
-        )));
+        return Err(unreadable(
+            "its media type does not match the binding's responseMedia (OA31-117)",
+        ));
     }
     if media.is_json() {
         json(content, limits).map_err(|unread| match unread {
-            Unread::Unreadable(why) => unreadable(format!(
-                "the content under its Content-Type {written} {why}"
-            )),
+            Unread::Unreadable(why) => unreadable(format!("the JSON content {why}")),
             other => other,
         })
     } else if media.is_text() {
         let text = text(&media, content).ok_or_else(|| {
             unreadable(format!(
-                "the content under its Content-Type {written} is not text this implementation reads: {} (OA31-121)",
+                "the text cannot be decoded: {} (OA31-121)",
                 undecoded(&media, content)
             ))
         })?;
-        JsonValue::string(text).map_err(|_| Unread::Bound)
+        JsonValue::string(text).map_err(sdk_value_error)
     } else {
         base64(content)
     }
@@ -572,7 +602,15 @@ fn json(content: &[u8], limits: &Limits) -> Result<JsonValue, Unread> {
     json_limits.max_depth = limits.depth.min(sdk.max_depth);
     json_limits.max_nodes = limits.nodes.saturating_mul(2).min(sdk.max_nodes);
     let value = JsonValue::parse_with_limits(content, json_limits).map_err(|e| match e.kind() {
-        InputErrorKind::Limit => Unread::Bound,
+        InputErrorKind::Limit => Unread::Bound(match e.code() {
+            "byte-limit" if limits.body_bytes <= sdk.max_bytes => "limits.body_bytes",
+            "byte-limit" => "JsonLimits.max_bytes",
+            "depth-limit" if limits.depth <= sdk.max_depth => "limits.depth",
+            "depth-limit" => "JsonLimits.max_depth",
+            "node-limit" if json_limits.max_nodes < sdk.max_nodes => "limits.nodes",
+            "node-limit" => "JsonLimits.max_nodes",
+            _ => return InvocationError::execution_failed().into(),
+        }),
         _ => unreadable(format!(
             "is not well-formed JSON: it fails at line {}, byte column {} (OA31-121)",
             e.line(),
@@ -585,10 +623,11 @@ fn json(content: &[u8], limits: &Limits) -> Result<JsonValue, Unread> {
         ));
     }
     if !within_values(value.view(), values) {
-        return Err(Unread::Bound);
+        return Err(Unread::Bound("limits.nodes"));
     }
     if value.has_duplicate_names() {
-        last_occurrences(&value, json_limits).ok_or(Unread::Bound)
+        last_occurrences(&value, json_limits)
+            .ok_or_else(|| InvocationError::execution_failed().into())
     } else {
         Ok(value)
     }
@@ -726,15 +765,16 @@ fn base64(content: &[u8]) -> Result<JsonValue, Unread> {
         .div_ceil(3)
         .checked_mul(4)
         .and_then(|n| n.checked_add(2))
-        .ok_or(Unread::Bound)?;
+        .ok_or(Unread::Bound("JsonLimits.max_bytes"))?;
     if length > limits.max_bytes {
-        return Err(Unread::Bound);
+        return Err(Unread::Bound("JsonLimits.max_bytes"));
     }
     let mut out = Vec::with_capacity(length);
     out.push(b'"');
     base64_into(content, &mut out);
     out.push(b'"');
-    JsonValue::parse_owned_with_limits(out, limits).map_err(|_| Unread::Bound)
+    JsonValue::parse_owned_with_limits(out, limits)
+        .map_err(|_| Unread::Bound("JsonLimits.max_bytes"))
 }
 fn base64_into(content: &[u8], out: &mut Vec<u8>) {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -954,7 +994,7 @@ mod tests {
     async fn a_response_to_head_carries_no_content() {
         use dynamic_openapi_client::{
             Cancellation, Document,
-            transport::{HostCapabilities, ResponseInput, TransportResult, UploadState},
+            transport::{BodyState, HostCapabilities, ResponseInput, TransportResult, UploadState},
         };
         let document = Document::parse(
             r#"{"openapi":"3.1.2","info":{"title":"Head","version":"1"},"servers":[{"url":"https://head.example.test"}],"paths":{"/x":{"head":{"responses":{"200":{"description":"ok","content":{"application/json":{}}}}}}}}"#.as_bytes(),
@@ -1005,9 +1045,12 @@ mod tests {
                     },
                 )
                 .await;
-            let read = complete(&outcome).and_then(|status| {
-                content(&outcome, status, head, None, &Limits::default()).map_err(|u| u.split().0)
-            });
+            let read = complete(&outcome)
+                .map_err(|_| InvocationError::execution_failed())
+                .and_then(|status| {
+                    content(&outcome, status, head, None, &Limits::default())
+                        .map_err(|u| u.completion(status).0)
+                });
             assert_eq!(
                 read.as_ref()
                     .map(|v| v.as_ref().map(|v| v.text()))

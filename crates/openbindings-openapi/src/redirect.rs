@@ -26,10 +26,10 @@ pub(crate) const MAX: usize = 20;
 pub(crate) enum End {
     /// The outcome is the final response, read under the response rules.
     Final,
-    CredentialOrigin(String),
-    Limit(usize),
+    CredentialOrigin(String, Option<Box<dynamic_openapi_client::Diagnostic>>),
+    Limit(usize, dynamic_openapi_client::Diagnostic),
     /// The invocation completes unsuccessfully with no value.
-    Failed,
+    Failed(Option<dynamic_openapi_client::Diagnostic>),
 }
 
 /// The request that follows `outcome`, which `sent` produced, or how the chain ends.
@@ -45,7 +45,7 @@ pub(crate) fn step(
         || outcome.dispatch() != DispatchEvidence::Dispatched
         || outcome.body_state() != Some(BodyState::Complete)
     {
-        return Err(End::Failed);
+        return Err(End::Failed(None));
     }
     if unfollowable(sent, outcome) {
         return Err(End::Final);
@@ -66,7 +66,9 @@ pub(crate) fn step(
                 .and_then(|h| std::str::from_utf8(h.value()).ok())
                 .and_then(|reference| next_target(reference, sent.target()))
                 .map(|url| url.origin().ascii_serialization());
-            return Err(origin.map_or(End::Final, End::CredentialOrigin));
+            return Err(origin.map_or(End::Final, |origin| {
+                End::CredentialOrigin(origin, Some(Box::new(refusal)))
+            }));
         }
         Err(refusal) => {
             return Err(match refusal.reason() {
@@ -74,22 +76,26 @@ pub(crate) fn step(
                     kind: LimitKind::Redirects,
                     maximum,
                     ..
-                }) => End::Limit(*maximum),
+                }) => End::Limit(*maximum, refusal),
                 Some(DiagnosticReason::Redirect(
                     RedirectRefusal::Downgrade | RedirectRefusal::Location,
                 )) => End::Final,
                 // Beyond the limit, an opaque redirect, or unusable host evidence.
-                _ => End::Failed,
+                _ => End::Failed(Some(refusal)),
             });
         }
     };
-    let origin = |request: &PreparedRequest| uri::origin(request.target()).map_err(|_| End::Failed);
+    let origin =
+        |request: &PreparedRequest| uri::origin(request.target()).map_err(|_| End::Failed(None));
     *left_origin = *left_origin || origin(sent)? != origin(&next)?;
     // Under OA31-115 the invocation cannot resume carrying a credential once it has
     // left the destination origin. The client identifies the applied credentials that
     // Location repeats, including a query credential on a return to its allowed origin.
     if *left_origin && !next.credential_schemes().is_empty() {
-        return Err(End::Final);
+        let target = url::Url::parse(next.target()).ok();
+        return Err(target.map_or(End::Final, |u| {
+            End::CredentialOrigin(u.origin().ascii_serialization(), None)
+        }));
     }
     Ok(next)
 }
@@ -201,8 +207,8 @@ mod tests {
     fn name(step: &Result<PreparedRequest, End>) -> &'static str {
         match step {
             Ok(_) => "follow",
-            Err(End::Final | End::CredentialOrigin(_)) => "final",
-            Err(End::Failed | End::Limit(_)) => "failed",
+            Err(End::Final | End::CredentialOrigin(..)) => "final",
+            Err(End::Failed(_) | End::Limit(..)) => "failed",
         }
     }
 

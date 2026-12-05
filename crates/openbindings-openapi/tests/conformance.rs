@@ -50,7 +50,8 @@ use openbindings_invocation::{
     BindingInvokerExt, BindingRequest, CancellationToken, Context, InvocationError, OutputEvent,
 };
 use openbindings_openapi::{
-    DirectLoopback, KIND_30, KIND_31, OpenApi, Options, PreRequest, RefusalClass, ResourceInput,
+    DirectLoopback, KIND_30, KIND_31, OpenApi, OpenApiDiagnostic, Options, RefusalClass,
+    ResourceInput,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -225,8 +226,6 @@ struct Sent {
 struct Host {
     replies: RefCell<VecDeque<Reply>>,
     sent: RefCell<Vec<Sent>>,
-    /// Requests that reached the transport, whether or not the host sent them.
-    entered: Cell<usize>,
     closed: Cell<bool>,
     /// Targets the host's destination policy refuses before any I/O.
     denied: Vec<String>,
@@ -242,7 +241,6 @@ fn transport(
     move |request, cancellation| {
         let host = host.clone();
         Box::pin(async move {
-            host.entered.set(host.entered.get() + 1);
             if host.denied.iter().any(|url| url == request.target()) {
                 return Outcome::not_dispatched(
                     Diagnostic::new(Code::TransportFailure),
@@ -469,6 +467,7 @@ struct Run {
     sent: Vec<Sent>,
     values: Vec<JsonValue>,
     terminal: Result<(), InvocationError>,
+    refusal_class: Option<RefusalClass>,
     profile_refusal: Option<&'static str>,
 }
 
@@ -565,11 +564,10 @@ async fn invoke_with(vector: JsonRef<'_>, answer: Option<&JsonValue>) -> Result<
         .filter_map(|event| string(event, "valueJson"))
         .map(|text| JsonValue::parse(text).unwrap())
         .collect();
-    let first = inputs.first().cloned();
-    let predicted = (inputs.len() <= 1).then(|| provider.pre_request(&request, first.as_ref()));
     let call = provider
         .invoke(request, CancellationToken::new())
         .map_err(|_| "the request is not admitted".to_owned())?;
+    let control = call.control();
     let (mut input, mut output) = call.split();
     let sending = async {
         for value in inputs {
@@ -593,21 +591,24 @@ async fn invoke_with(vector: JsonRef<'_>, answer: Option<&JsonValue>) -> Result<
         (values, Err(InvocationError::transport_closed()))
     };
     let (values, terminal) = tokio::join!(sending, receiving).1;
-    // What the pre-request steps predicted, without sending, agrees with the call: it reached
-    // the transport exactly when they were ready, and otherwise ended as they said.
+    let mut refusal_class = None;
     let mut profile_refusal = None;
-    if let Some(predicted) = predicted {
-        if let Ok(PreRequest::Refused(refusal)) = &predicted
-            && let Some(class) = refusal.class()
+    if terminal.as_ref().is_err_and(|e| e.code() == "ERR_REFUSED") {
+        let diagnostic = control.diagnostic().ok_or("missing refusal diagnostic")?;
+        let why = diagnostic
+            .downcast_ref::<OpenApiDiagnostic>()
+            .ok_or("wrong diagnostic type")?;
+        let refusal = why.refusal().ok_or("missing refusal reason")?;
+        refusal_class = why.class();
+        if let Some(class) = refusal_class
             && let Some(expected) = vector
                 .get("expected")
-                .and_then(|expected| expected.get("terminal"))
-                .and_then(|terminal| terminal.get("refusal"))
-                .and_then(|class| class.as_str())
+                .and_then(|e| e.get("terminal"))
+                .and_then(|t| t.get("refusal"))
+                .and_then(|c| c.as_str())
             && class.as_str() != expected
         {
             if class == RefusalClass::NotSupported {
-                // A capability refusal can precede the condition the vector exercises.
                 profile_refusal = Some(refusal.code());
             } else {
                 return Err(format!(
@@ -616,32 +617,13 @@ async fn invoke_with(vector: JsonRef<'_>, answer: Option<&JsonValue>) -> Result<
                 ));
             }
         }
-        let entered = host.entered.get() > 0;
-        let agrees = match (&predicted, &terminal) {
-            (Ok(PreRequest::Ready), _) => entered,
-            (Ok(PreRequest::Refused(_)), Err(error)) => !entered && error.code() == "ERR_REFUSED",
-            (Ok(PreRequest::Challenge(challenge)), Err(error)) => {
-                !entered
-                    && error.context_required().is_some_and(|c| {
-                        c.value().value().text() == challenge.value().value().text()
-                    })
-            }
-            (Err(predicted), Err(error)) => !entered && predicted.code() == error.code(),
-            _ => false,
-        };
-        if !agrees {
-            return Err(format!(
-                "pre_request predicted {predicted:?}, where the call {} the transport and ended {:?}",
-                if entered { "entered" } else { "did not enter" },
-                terminal.as_ref().map_err(|e| e.code().to_owned())
-            ));
-        }
     }
     let sent = host.sent.borrow().clone();
     Ok(Run {
         sent,
         values,
         terminal,
+        refusal_class,
         profile_refusal,
     })
 }
@@ -1331,11 +1313,18 @@ fn response_class(vector: JsonRef<'_>, run: &Run) -> Result<(), String> {
 }
 
 /// Classify one vector.
-async fn classify(vector: JsonRef<'_>, requests: bool) -> Class {
+async fn classify(
+    vector: JsonRef<'_>,
+    requests: bool,
+    classes: &mut BTreeSet<&'static str>,
+) -> Class {
     let run = match invoke(vector).await {
         Ok(run) => run,
         Err(why) => return Class::Failed(why),
     };
+    if let Some(class) = run.refusal_class {
+        classes.insert(class.as_str());
+    }
     if let Some(code) = run.profile_refusal {
         return Class::Profile(code.into());
     }
@@ -1508,12 +1497,13 @@ async fn run(corpus: &Corpus) {
         .collect();
     let mut lines = Vec::new();
     let mut problems = Vec::new();
+    let mut classes = BTreeSet::new();
     let (mut passed, mut profile, mut known, mut failed) = (0, 0, 0, 0);
     for (file, requests) in [(corpus.requests, true), (corpus.responses, false)] {
         let vectors = JsonValue::parse(file).unwrap();
         for vector in vectors.view().elements().unwrap() {
             let id = string(vector, "id").unwrap().to_owned();
-            let class = classify(vector, requests).await;
+            let class = classify(vector, requests, &mut classes).await;
             let old = recorded.get(&id);
             let line = match &class {
                 Class::Passed => {
@@ -1579,6 +1569,18 @@ async fn run(corpus: &Corpus) {
             }
             lines.push(line);
         }
+    }
+    if corpus.name == CORPUS_31.name {
+        assert_eq!(
+            classes,
+            BTreeSet::from([
+                "notValid",
+                "unusable",
+                "excluded",
+                "cannotBeSent",
+                "notSupported"
+            ])
+        );
     }
     let seen: BTreeSet<&str> = lines.iter().map(|l| l.id.as_str()).collect();
     for id in recorded.keys() {

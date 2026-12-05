@@ -25,6 +25,7 @@ use serde_json_compat::{Value, json};
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
+    error::Error,
     future::Future,
     pin::Pin,
     rc::Rc,
@@ -171,7 +172,7 @@ impl Reply {
 /// reached the HTTP callback after the client's admission.
 #[derive(Default)]
 struct Log {
-    reasons: RefCell<Vec<String>>,
+    diagnostic: RefCell<Option<sdk::Diagnostic>>,
     executed: RefCell<Vec<Hop>>,
     dispatched: RefCell<Vec<Hop>>,
 }
@@ -210,19 +211,6 @@ fn host(log: &Rc<Log>, replies: Vec<Reply>) -> Host {
                 .await
         })
     })
-}
-
-struct Observed(Host, Rc<Log>);
-impl openbindings_openapi::Transport for Observed {
-    type Execution<'a> = Pin<Box<dyn Future<Output = Outcome>>>;
-    fn execute(&self, request: PreparedRequest, cancellation: Cancellation) -> Self::Execution<'_> {
-        self.0(request, cancellation)
-    }
-    fn diagnose(&self, diagnostics: &openbindings_openapi::ResponseDiagnostics<'_>) {
-        if let Some(reason) = diagnostics.reason() {
-            self.1.reasons.borrow_mut().push(reason.to_owned());
-        }
-    }
 }
 
 /// Invoke one binding with one input value and return its output text, if any.
@@ -275,10 +263,12 @@ async fn run_with(
     let log = Rc::new(Log::default());
     let provider = OpenApi::new(options)
         .unwrap()
-        .with_transport(Observed(host(&log, replies), log.clone()));
-    let control = CancellationToken::new();
-    let result = call(&provider, source, path, method, input, context, &control).await;
-    (result, log)
+        .with_transport(host(&log, replies));
+    let binding = json!({"path": path, "method": method});
+    let request = sdk::request(source.kind, &source.data, &binding, context);
+    let (result, diagnostic) = sdk::diagnosed(&provider, request, &[input]).await;
+    log.diagnostic.replace(diagnostic);
+    (result.map(|values| values.into_iter().next()), log)
 }
 
 fn failed(result: Result<Option<String>, InvocationError>) {
@@ -422,7 +412,19 @@ async fn twenty_redirects_are_followed_and_a_twenty_first_fails() {
         assert_eq!(log.dispatched().len(), 21);
         let (result, log) = run(&src, "/items", "get", "{}", None, chain(21)).await;
         failed(result);
-        assert_eq!(log.reasons.borrow().as_slice(), ["more than 20 redirects"]);
+        let reported = log.diagnostic.take();
+        let why = sdk::openapi(reported.as_ref().unwrap());
+        assert_eq!(why.limit(), Some("limits.redirects"));
+        assert_eq!(
+            why.source()
+                .unwrap()
+                .downcast_ref::<Diagnostic>()
+                .unwrap()
+                .code(),
+            Code::Limit
+        );
+        assert!(why.to_string().contains("more than 20 redirects"));
+        assert!(why.response().is_some());
         assert_eq!(
             log.executed(),
             21,
@@ -656,12 +658,16 @@ async fn a_redirect_that_would_carry_a_query_credential_after_leaving_its_origin
         ] {
             let (result, log) = run(&src, "/query", "get", "{}", Some(&context), replies).await;
             unmapped(result);
-            if dispatched == 1 {
-                assert_eq!(
-                    log.reasons.borrow().as_slice(),
-                    ["a redirect to https://other.example.test would carry the query credential"]
-                );
-            }
+            let reported = log.diagnostic.borrow();
+            let why = sdk::openapi(reported.as_ref().unwrap());
+            let expected = if dispatched == 1 {
+                "https://other.example.test"
+            } else {
+                ORIGIN
+            };
+            assert_eq!(why.response().unwrap().redirect_origin(), Some(expected));
+            assert!(why.to_string().contains("OA31-115"));
+            assert!(!why.to_string().contains("fixture-credential"));
             assert_eq!(log.executed(), dispatched, "{version}");
             assert_eq!(log.dispatched().len(), dispatched, "{version}");
         }

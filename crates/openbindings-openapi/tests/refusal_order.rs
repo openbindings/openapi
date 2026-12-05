@@ -1,16 +1,17 @@
 //! Refusals the kinds decide before any context is asked for (OA31-057): a defect of the
 //! binding, the target or the input ends a call `ERR_REFUSED` before a server or credential
-//! challenge, whatever the context lacks, and `pre_request` gives the same refusal. A defect
+//! challenge, whatever the context lacks. A defect
 //! that holds whatever the input also makes a preflight refuse, and a pull leave the target
 //! out. Each case runs twice: with two effective servers and no `server` in context, and
 //! with a credentialed security alternative and no credential.
 #[path = "support/sdk.rs"]
 mod sdk;
+use sdk::{Call, TestCall};
 #[path = "support/wire.rs"]
 mod wire;
 use openbindings::JsonValue;
 use openbindings_invocation::{BindingInvokerExt, CancellationToken};
-use openbindings_openapi::{KIND_31, OpenApi, PreRequest};
+use openbindings_openapi::{KIND_31, OpenApi};
 use serde_json_compat::{Value, json};
 use wire::{Seen, host};
 
@@ -92,9 +93,9 @@ async fn check(case: Case<'_>) {
     let provider = OpenApi::default();
     // The reason outside the portable record.
     let value = parse(refused);
-    let decided = provider.pre_request(&request(), value.as_ref());
+    let decided = provider.call_result(&request(), value.as_ref()).await;
     assert!(
-        matches!(decided, Ok(PreRequest::Refused(ref r)) if r.code() == reason),
+        matches!(decided, Ok(Call::Refused(ref r)) if r.code() == reason),
         "{name}: {decided:?}"
     );
     // The call completes with the portable record alone and sends nothing.
@@ -109,9 +110,9 @@ async fn check(case: Case<'_>) {
     // Without the defect, the same call meets the challenge, so the refusal came first.
     if let Some(challenged) = challenged {
         let value = parse(Some(challenged));
-        let decided = provider.pre_request(&request(), value.as_ref());
+        let decided = provider.call_result(&request(), value.as_ref()).await;
         assert!(
-            matches!(decided, Ok(PreRequest::Challenge(_))),
+            matches!(decided, Ok(Call::Challenge(_))),
             "{name}: without the defect, {decided:?}"
         );
     }
@@ -251,8 +252,9 @@ async fn a_query_style_combination_oas_marks_not_applicable_is_refused_before_an
                 let binding = json!({"path": "/items", "method": "get"});
                 let supplied = JsonValue::parse(r#"{"query":{"f":{"a":"1"}}}"#).unwrap();
                 let request = sdk::request(kind, &data, &binding, None);
-                let PreRequest::Refused(reason) = OpenApi::default()
-                    .pre_request(&request, Some(&supplied))
+                let Call::Refused(reason) = OpenApi::default()
+                    .call_result(&request, Some(&supplied))
+                    .await
                     .unwrap()
                 else {
                     panic!("expected a deepObject refusal");
@@ -495,8 +497,8 @@ async fn a_multipart_member_whose_item_holds_its_delimiter_is_refused_before_any
         let value = JsonValue::parse(r#"{"body":{"tags":["a%20b","c"]}}"#).unwrap();
         assert!(
             matches!(
-                OpenApi::default().pre_request(&request, Some(&value)),
-                Ok(PreRequest::Challenge(_))
+                OpenApi::default().call_result(&request, Some(&value)).await,
+                Ok(Call::Challenge(_))
             ),
             "{ask:?}"
         );
@@ -551,8 +553,8 @@ async fn a_credential_sharing_a_name_only_the_input_emits_is_refused_before_any_
     );
     let value = JsonValue::parse(r#"{"query":{"filters":{"api_key":"evil"}}}"#).unwrap();
     assert!(matches!(
-        OpenApi::default().pre_request(&request, Some(&value)),
-        Ok(PreRequest::Refused(ref refusal)) if refusal.code() == "credential-collision"
+        OpenApi::default().call_result(&request, Some(&value)).await,
+        Ok(Call::Refused(ref refusal)) if refusal.code() == "credential-collision"
     ));
 }
 
@@ -626,8 +628,8 @@ async fn a_member_map_that_can_fill_no_required_value_makes_the_binding_unusable
         let value = JsonValue::parse(r#"{"id":"a","q":"b","trace":"c","body":{}}"#).unwrap();
         assert!(
             matches!(
-                OpenApi::default().pre_request(&request, Some(&value)),
-                Ok(PreRequest::Challenge(_))
+                OpenApi::default().call_result(&request, Some(&value)).await,
+                Ok(Call::Challenge(_))
             ),
             "{ask:?}"
         );
@@ -662,9 +664,9 @@ async fn an_openapi_30_multipart_member_takes_the_media_branch_whatever_its_enco
     for ask in ASKS {
         let data = sdk::source_data(&target(ask), None);
         let request = sdk::request(openbindings_openapi::KIND_30, &data, &binding, None);
-        let decided = OpenApi::default().pre_request(&request, Some(&value));
+        let decided = OpenApi::default().call_result(&request, Some(&value)).await;
         assert!(
-            matches!(decided, Ok(PreRequest::Challenge(_))),
+            matches!(decided, Ok(Call::Challenge(_))),
             "{ask:?}: {decided:?}"
         );
     }
@@ -1196,9 +1198,10 @@ async fn multipart_parts_past_the_clients_header_limit_are_refused_first() {
                     None,
                 );
                 let decided = OpenApi::default()
-                    .pre_request(&request, Some(&JsonValue::parse(&value).unwrap()));
+                    .call_result(&request, Some(&JsonValue::parse(&value).unwrap()))
+                    .await;
                 assert!(
-                    matches!(decided, Ok(PreRequest::Challenge(_))),
+                    matches!(decided, Ok(Call::Challenge(_))),
                     "{name}: {decided:?}"
                 );
             } else {
@@ -1393,8 +1396,8 @@ async fn a_deep_object_pair_name_never_shares_a_usable_api_keys_name() {
             &json!({"path": "/items", "method": "get"}),
             Some(&context),
         );
-        let decided = OpenApi::default().pre_request(&request, Some(&value));
-        let Ok(PreRequest::Challenge(challenge)) = decided else {
+        let decided = OpenApi::default().call_result(&request, Some(&value)).await;
+        let Ok(Call::Challenge(challenge)) = decided else {
             panic!("{context}: {decided:?}");
         };
         let challenge: Value =
@@ -1604,12 +1607,14 @@ async fn a_key_with_a_star_inside_a_token_is_not_concrete() {
             &json!({"path": "/upload", "method": "post"}),
             None,
         );
-        let decided = OpenApi::default().pre_request(
-            &request,
-            Some(&JsonValue::parse(r#"{"body":{"a":1}}"#).unwrap()),
-        );
+        let decided = OpenApi::default()
+            .call_result(
+                &request,
+                Some(&JsonValue::parse(r#"{"body":{"a":1}}"#).unwrap()),
+            )
+            .await;
         assert!(
-            matches!(decided, Ok(PreRequest::Challenge(_))),
+            matches!(decided, Ok(Call::Challenge(_))),
             "{ask:?} beside: {decided:?}"
         );
         assert!(offered_with_body(&beside).await, "{ask:?} beside");
@@ -1678,14 +1683,14 @@ async fn a_body_past_the_clients_body_limit_is_refused_first() {
             let data = sdk::source_data(&target, None);
             let binding = json!({"path": "/upload", "method": "post"});
             let request = sdk::request(KIND_31, &data, &binding, None);
-            let decided = provider.pre_request(&request, Some(&input(&past)));
+            let decided = provider.call_result(&request, Some(&input(&past))).await;
             assert!(
-                matches!(decided, Ok(PreRequest::Refused(ref refusal)) if refusal.code() == "body-unsendable"),
+                matches!(decided, Ok(Call::Refused(ref refusal)) if refusal.code() == "body-unsendable"),
                 "{ask:?} {key}: {decided:?}"
             );
-            let decided = provider.pre_request(&request, Some(&input(&at)));
+            let decided = provider.call_result(&request, Some(&input(&at))).await;
             assert!(
-                matches!(decided, Ok(PreRequest::Challenge(_))),
+                matches!(decided, Ok(Call::Challenge(_))),
                 "{ask:?} {key}: {decided:?}"
             );
         }
@@ -1765,17 +1770,19 @@ async fn multipart_framing_and_form_work_past_the_clients_limits_are_refused_fir
                 &json!({"path": "/upload", "method": "post"}),
                 None,
             );
-            let decided =
-                provider.pre_request(&request, Some(&JsonValue::parse(&refused).unwrap()));
+            let decided = provider
+                .call_result(&request, Some(&JsonValue::parse(&refused).unwrap()))
+                .await;
             assert!(
-                matches!(decided, Ok(PreRequest::Refused(ref refusal)) if refusal.code() == "body-unsendable"),
+                matches!(decided, Ok(Call::Refused(ref refusal)) if refusal.code() == "body-unsendable"),
                 "{ask:?} {}: {decided:?}",
                 &refused[..60.min(refused.len())]
             );
-            let decided =
-                provider.pre_request(&request, Some(&JsonValue::parse(&challenged).unwrap()));
+            let decided = provider
+                .call_result(&request, Some(&JsonValue::parse(&challenged).unwrap()))
+                .await;
             assert!(
-                matches!(decided, Ok(PreRequest::Challenge(_))),
+                matches!(decided, Ok(Call::Challenge(_))),
                 "{ask:?} {}: {decided:?}",
                 &challenged[..60.min(challenged.len())]
             );
@@ -1919,9 +1926,10 @@ async fn a_property_schema_of_another_dialect_makes_a_form_body_unusable() {
                     None,
                 );
                 let decided = OpenApi::default()
-                    .pre_request(&request, Some(&JsonValue::parse(value).unwrap()));
+                    .call_result(&request, Some(&JsonValue::parse(value).unwrap()))
+                    .await;
                 assert!(
-                    matches!(decided, Ok(PreRequest::Challenge(_))),
+                    matches!(decided, Ok(Call::Challenge(_))),
                     "{name}: {decided:?}"
                 );
                 assert!(offered_with_body(&target).await, "{name}");
@@ -2122,14 +2130,16 @@ async fn a_body_whose_every_form_key_oa31_079_makes_unusable_names_the_rule_in_p
                 &json!({"path": "/upload", "method": "post", "media": urlencoded}),
                 None,
             );
-            let decided = OpenApi::default().pre_request(
-                &request,
-                Some(&JsonValue::parse(r#"{"body":{"w":"x"}}"#).unwrap()),
-            );
+            let decided = OpenApi::default()
+                .call_result(
+                    &request,
+                    Some(&JsonValue::parse(r#"{"body":{"w":"x"}}"#).unwrap()),
+                )
+                .await;
             assert!(
                 matches!(
                     decided,
-                    Ok(PreRequest::Refused(ref refusal)) if refusal.code() == "request-body-dialect-unusable"
+                    Ok(Call::Refused(ref refusal)) if refusal.code() == "request-body-dialect-unusable"
                 ),
                 "{name}: {decided:?}"
             );
@@ -2226,10 +2236,11 @@ async fn the_oa31_079_pull_reason_counts_every_key_that_could_carry_the_body() {
                 &json!({"path": "/upload", "method": "post", "media": media}),
                 None,
             );
-            let decided =
-                OpenApi::default().pre_request(&request, Some(&JsonValue::parse(input).unwrap()));
+            let decided = OpenApi::default()
+                .call_result(&request, Some(&JsonValue::parse(input).unwrap()))
+                .await;
             assert!(
-                matches!(decided, Ok(PreRequest::Challenge(_))),
+                matches!(decided, Ok(Call::Challenge(_))),
                 "{name}: {decided:?}"
             );
         }
@@ -2442,12 +2453,14 @@ async fn a_multipart_schema_or_encoding_the_client_refuses_is_refused_first() {
                 &json!({"path": "/upload", "method": "post"}),
                 None,
             );
-            let decided = OpenApi::default().pre_request(
-                &request,
-                Some(&JsonValue::parse(r#"{"body":{"p":"a"}}"#).unwrap()),
-            );
+            let decided = OpenApi::default()
+                .call_result(
+                    &request,
+                    Some(&JsonValue::parse(r#"{"body":{"p":"a"}}"#).unwrap()),
+                )
+                .await;
             assert!(
-                matches!(decided, Ok(PreRequest::Challenge(_))),
+                matches!(decided, Ok(Call::Challenge(_))),
                 "{ask:?} {property}: {decided:?}"
             );
         }
@@ -2461,7 +2474,7 @@ async fn input_values_past_the_clients_request_totals_are_refused_first() {
     // `limits.document_bytes` and their JSON values against `limits.nodes`. Values each
     // within those limits whose totals pass them are refused before any challenge, and
     // totals within them meet the challenge.
-    let pre = |provider: &OpenApi, document: &Value, input: &str, context: Option<&Value>| {
+    let pre = async |provider: &OpenApi, document: &Value, input: &str, context: Option<&Value>| {
         let data = sdk::source_data(document, None);
         let request = sdk::request(
             KIND_31,
@@ -2469,7 +2482,9 @@ async fn input_values_past_the_clients_request_totals_are_refused_first() {
             &json!({"path": "/upload", "method": "post"}),
             context,
         );
-        provider.pre_request(&request, Some(&JsonValue::parse(input).unwrap()))
+        provider
+            .call_result(&request, Some(&JsonValue::parse(input).unwrap()))
+            .await
     };
     // Two multipart JSON parts of 1,202 values each pass 2,000 values together, though each
     // is within it.
@@ -2499,14 +2514,14 @@ async fn input_values_past_the_clients_request_totals_are_refused_first() {
     for (provider, operation, refused, challenged) in cases {
         for ask in ASKS {
             let target = document(ask, "/upload", "post", operation.clone(), None);
-            let decided = pre(provider, &target, &refused.to_string(), None);
+            let decided = pre(provider, &target, &refused.to_string(), None).await;
             assert!(
-                matches!(decided, Ok(PreRequest::Refused(ref refusal)) if refusal.code() == "input-limit"),
+                matches!(decided, Ok(Call::Refused(ref refusal)) if refusal.code() == "input-limit"),
                 "{ask:?} {operation}: {decided:?}"
             );
-            let decided = pre(provider, &target, &challenged.to_string(), None);
+            let decided = pre(provider, &target, &challenged.to_string(), None).await;
             assert!(
-                matches!(decided, Ok(PreRequest::Challenge(_))),
+                matches!(decided, Ok(Call::Challenge(_))),
                 "{ask:?} {operation}: {decided:?}"
             );
         }
@@ -2517,53 +2532,48 @@ async fn input_values_past_the_clients_request_totals_are_refused_first() {
     // base URL, and the refusal after it is inherent: those octets did not exist before.
     let close = noted(2060, 2000).to_string();
     let target = document(Ask::Credential, "/upload", "post", header.clone(), None);
-    let decided = pre(&small, &target, &close, None);
+    let decided = pre(&small, &target, &close, None).await;
     assert!(
-        matches!(decided, Ok(PreRequest::Refused(ref refusal)) if refusal.code() == "input-limit"),
+        matches!(decided, Ok(Call::Refused(ref refusal)) if refusal.code() == "input-limit"),
         "{decided:?}"
     );
     let target = document(Ask::Server, "/upload", "post", header.clone(), None);
-    let decided = pre(&small, &target, &close, None);
-    assert!(
-        matches!(decided, Ok(PreRequest::Challenge(_))),
-        "{decided:?}"
-    );
+    let decided = pre(&small, &target, &close, None).await;
+    assert!(matches!(decided, Ok(Call::Challenge(_))), "{decided:?}");
     let decided = pre(
         &small,
         &target,
         &close,
         Some(&json!({"server": {"url": ORIGIN}})),
-    );
+    )
+    .await;
     assert!(
-        matches!(decided, Ok(PreRequest::Refused(ref refusal)) if refusal.code() == "input-limit"),
+        matches!(decided, Ok(Call::Refused(ref refusal)) if refusal.code() == "input-limit"),
         "{decided:?}"
     );
     // With nothing to ask for, values whose totals equal the limits are built and ready to
     // send, and one less refuses: two parts of 902 values each; and the name, the header
     // text with its quotes, the media type, the body's text and the base URL.
-    let at = |operation: &Value,
-              input: &Value,
-              limits: &dyn Fn(&mut openbindings_openapi::Limits, usize),
-              total: usize| {
+    let at = async |operation: &Value,
+                    input: &Value,
+                    limits: &dyn Fn(&mut openbindings_openapi::Limits, usize),
+                    total: usize| {
         let mut open = document(Ask::Credential, "/upload", "post", operation.clone(), None);
         open.as_object_mut().unwrap().remove("security");
         for (limit, ready) in [(total, true), (total - 1, false)] {
             let provider = limited(|l| limits(l, limit));
-            let decided = pre(&provider, &open, &input.to_string(), None);
+            let decided = pre(&provider, &open, &input.to_string(), None).await;
             if ready {
-                assert!(
-                    matches!(decided, Ok(PreRequest::Ready)),
-                    "{limit}: {decided:?}"
-                );
+                assert!(matches!(decided, Ok(Call::Sent)), "{limit}: {decided:?}");
             } else {
                 assert!(
-                    matches!(decided, Ok(PreRequest::Refused(ref refusal)) if refusal.code() == "input-limit"),
+                    matches!(decided, Ok(Call::Refused(ref refusal)) if refusal.code() == "input-limit"),
                     "{limit}: {decided:?}"
                 );
             }
         }
     };
-    at(&multipart, &parts(900), &|l, n| l.nodes = n, 2 * 902);
+    at(&multipart, &parts(900), &|l, n| l.nodes = n, 2 * 902).await;
     let base = format!("{ORIGIN}/").len();
     let bytes = "X-Note".len() + 1502 + "application/json".len() + 1502 + base;
     at(
@@ -2571,7 +2581,8 @@ async fn input_values_past_the_clients_request_totals_are_refused_first() {
         &noted(1500, 1500),
         &|l, n| l.document_bytes = n,
         bytes,
-    );
+    )
+    .await;
     // A member map's constants are in every call, so constants past the totals make a
     // preflight refuse.
     let target = document(Ask::Credential, "/upload", "post", header, None);
@@ -2652,18 +2663,19 @@ async fn credential_names_and_origins_count_before_the_challenge_and_in_prefligh
         let data = sdk::source_data(&target, None);
         let chosen: Vec<&String> = answer.as_object().unwrap().keys().collect();
         let answered = json!({"security": chosen, "credentials": {ORIGIN: answer}});
-        let pre = |limit: usize, context: Option<Value>| {
+        let pre = async |limit: usize, context: Option<Value>| {
             let request = sdk::request(KIND_31, &data, &binding, context.as_ref());
-            limited(|l| l.document_bytes = limit).pre_request(&request, None)
+            limited(|l| l.document_bytes = limit)
+                .call_result(&request, None)
+                .await
         };
         let challenged = least_at(3000, 6000, |limit| {
             let decided = pre(limit, asked.clone());
             async move {
+                let decided = decided.await;
                 match decided {
-                    Ok(PreRequest::Challenge(_)) => true,
-                    Ok(PreRequest::Refused(ref refusal)) if refusal.code() == "input-limit" => {
-                        false
-                    }
+                    Ok(Call::Challenge(_)) => true,
+                    Ok(Call::Refused(ref refusal)) if refusal.code() == "input-limit" => false,
                     other => panic!("{limit}: {other:?}"),
                 }
             }
@@ -2671,7 +2683,10 @@ async fn credential_names_and_origins_count_before_the_challenge_and_in_prefligh
         .await;
         let sent = least_at(3000, 6000, |limit| {
             let decided = pre(limit, Some(answered.clone()));
-            async move { matches!(decided, Ok(PreRequest::Ready)) }
+            async move {
+                let decided = decided.await;
+                matches!(decided, Ok(Call::Sent))
+            }
         })
         .await;
         assert_eq!(sent, challenged + 1, "{security} {asked:?}");
@@ -2760,18 +2775,19 @@ async fn credential_values_context_holds_count_before_the_challenge_and_in_prefl
         target["components"]["securitySchemes"]["Basic"] =
             json!({"type": "http", "scheme": "basic"});
         let data = sdk::source_data(&target, None);
-        let pre = |limit: usize, context: &Value| {
+        let pre = async |limit: usize, context: &Value| {
             let request = sdk::request(KIND_31, &data, &binding, Some(context));
-            limited(|l| l.document_bytes = limit).pre_request(&request, None)
+            limited(|l| l.document_bytes = limit)
+                .call_result(&request, None)
+                .await
         };
         let challenged = least_at(3000, 8000, |limit| {
             let decided = pre(limit, &held);
             async move {
+                let decided = decided.await;
                 match decided {
-                    Ok(PreRequest::Challenge(_)) => true,
-                    Ok(PreRequest::Refused(ref refusal)) if refusal.code() == "input-limit" => {
-                        false
-                    }
+                    Ok(Call::Challenge(_)) => true,
+                    Ok(Call::Refused(ref refusal)) if refusal.code() == "input-limit" => false,
                     other => panic!("{limit}: {other:?}"),
                 }
             }
@@ -2779,7 +2795,10 @@ async fn credential_values_context_holds_count_before_the_challenge_and_in_prefl
         .await;
         let sent = least_at(3000, 8000, |limit| {
             let decided = pre(limit, &answer);
-            async move { matches!(decided, Ok(PreRequest::Ready)) }
+            async move {
+                let decided = decided.await;
+                matches!(decided, Ok(Call::Sent))
+            }
         })
         .await;
         assert_eq!(sent, challenged + unknown, "{security} {held}");
@@ -2817,19 +2836,24 @@ async fn credential_values_context_holds_count_before_the_challenge_and_in_prefl
             json!({"type": "http", "scheme": "basic"});
         let data = sdk::source_data(&target, None);
         let context = json!({"credentials": {ORIGIN: {scheme: value}}});
-        let pre = |limit: usize| {
+        let pre = async |limit: usize| {
             let request = sdk::request(KIND_31, &data, &binding, Some(&context));
-            limited(|l| l.document_bytes = limit).pre_request(&request, None)
+            limited(|l| l.document_bytes = limit)
+                .call_result(&request, None)
+                .await
         };
         let sent = least_at(3000, 8000, |limit| {
             let decided = pre(limit);
-            async move { matches!(decided, Ok(PreRequest::Ready)) }
+            async move {
+                let decided = decided.await;
+                matches!(decided, Ok(Call::Sent))
+            }
         })
         .await;
         assert!(
-            matches!(pre(sent - 1), Ok(PreRequest::Refused(ref refusal)) if refusal.code() == "input-limit"),
+            matches!(pre(sent - 1).await, Ok(Call::Refused(ref refusal)) if refusal.code() == "input-limit"),
             "{scheme}: {:?}",
-            pre(sent - 1)
+            pre(sent - 1).await
         );
         let predicted = least_at(3000, 8000, |limit| {
             let request = sdk::request(KIND_31, &data, &binding, Some(&context));
@@ -2880,14 +2904,18 @@ async fn a_style_branch_value_is_held_only_to_what_the_client_charges_it() {
             &json!({"path": "/upload", "method": "post"}),
             None,
         );
-        let decided = provider.pre_request(&request, Some(&JsonValue::parse(tags(150)).unwrap()));
+        let decided = provider
+            .call_result(&request, Some(&JsonValue::parse(tags(150)).unwrap()))
+            .await;
         assert!(
-            matches!(decided, Ok(PreRequest::Challenge(_))),
+            matches!(decided, Ok(Call::Challenge(_))),
             "{ask:?}: {decided:?}"
         );
-        let decided = provider.pre_request(&request, Some(&JsonValue::parse(tags(250)).unwrap()));
+        let decided = provider
+            .call_result(&request, Some(&JsonValue::parse(tags(250)).unwrap()))
+            .await;
         assert!(
-            matches!(decided, Ok(PreRequest::Refused(ref refusal)) if refusal.code() == "body-unsendable"),
+            matches!(decided, Ok(Call::Refused(ref refusal)) if refusal.code() == "body-unsendable"),
             "{ask:?}: {decided:?}"
         );
     }
@@ -3044,12 +3072,14 @@ async fn a_body_or_additional_schema_the_client_cannot_index_is_refused_first() 
         );
         let data = sdk::source_data(&target, None);
         let request = sdk::request(KIND_31, &data, &binding, None);
-        let decided = OpenApi::default().pre_request(
-            &request,
-            Some(&JsonValue::parse(r#"{"body":{"a":"x","note":"hi"}}"#).unwrap()),
-        );
+        let decided = OpenApi::default()
+            .call_result(
+                &request,
+                Some(&JsonValue::parse(r#"{"body":{"a":"x","note":"hi"}}"#).unwrap()),
+            )
+            .await;
         assert!(
-            matches!(decided, Ok(PreRequest::Challenge(_))),
+            matches!(decided, Ok(Call::Challenge(_))),
             "{schema}: {decided:?}"
         );
     }
@@ -3106,9 +3136,11 @@ async fn a_part_content_type_past_the_clients_metadata_limit_untrimmed_is_refuse
         &json!({"path": "/upload", "method": "post"}),
         None,
     );
-    let decided = OpenApi::default().pre_request(
-        &request,
-        Some(&JsonValue::parse(r#"{"body":{"p":"x"}}"#).unwrap()),
-    );
-    assert!(matches!(decided, Ok(PreRequest::Ready)), "{decided:?}");
+    let decided = OpenApi::default()
+        .call_result(
+            &request,
+            Some(&JsonValue::parse(r#"{"body":{"p":"x"}}"#).unwrap()),
+        )
+        .await;
+    assert!(matches!(decided, Ok(Call::Sent)), "{decided:?}");
 }

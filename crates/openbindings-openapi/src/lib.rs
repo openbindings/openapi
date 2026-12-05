@@ -13,6 +13,7 @@ mod challenge;
 mod content;
 mod context;
 mod description;
+mod diagnostic;
 mod form;
 mod form_schema;
 mod invocation;
@@ -29,6 +30,7 @@ mod server;
 mod stop;
 mod yaml;
 
+pub use diagnostic::OpenApiDiagnostic;
 use dynamic_openapi_client::graph::DocumentBuilder;
 /// What a host names to implement [`Transport`] and to configure a provider, from the one
 /// client revision this adapter is built with, so a host depends on this crate alone. A
@@ -39,7 +41,7 @@ pub use dynamic_openapi_client::{
     graph::{GraphLimits, ResourceInput, ResourceLayout},
     transport,
 };
-pub use invocation::{InvocationFuture, PreRequest, Transport};
+pub use invocation::{InvocationFuture, Preflight, Transport};
 use openbindings::{JsonValue, WorkControl};
 use openbindings_invocation::CancellationToken;
 pub use response::ResponseDiagnostics;
@@ -58,12 +60,12 @@ pub const KIND_31: &str = "local.openapi-3.1.r3";
 pub const KIND_30: &str = "local.openapi-3.0.r3";
 /// The code of a call that completes unsuccessfully because the final response is a
 /// non-2xx that the binding's `failure` does not map. It carries no data; the response's
-/// diagnostics go to the host alone, through [`Transport::diagnose`].
+/// diagnostics go to the host alone, through [`OpenApiDiagnostic`].
 pub const CODE_STATUS: &str = "openbindings.openapi.status";
 /// The code of a call that completes unsuccessfully because the final response cannot
 /// become a value: content in a media or charset the kinds cannot read, malformed JSON, or
 /// content where none may be. It carries no data; the response's diagnostics go to the
-/// host alone, through [`Transport::diagnose`].
+/// host alone, through [`OpenApiDiagnostic`].
 pub const CODE_RESPONSE: &str = "openbindings.openapi.response";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -135,6 +137,8 @@ pub struct Options {
     /// Maximum encoded per-attempt context, admitted whole whenever an invocation reads the
     /// context, secured or not. No retained-arena/RSS guarantee.
     pub context_bytes: usize,
+    /// Maximum content bytes kept in a host diagnostic (OA31-134). Zero keeps no bytes.
+    pub diagnostic_content_bytes: usize,
     /// Whether a caller's context may name a base URL of its own (`server.baseUrl`), which
     /// replaces the effective servers of any binding. Allowed by default. With `false`, a
     /// context naming one is refused (`caller-base-url-refused`), no challenge offers one,
@@ -164,6 +168,7 @@ impl Default for Options {
             source_bytes: 16 << 20,
             result_bytes: 8 << 20,
             context_bytes: 64 << 10,
+            diagnostic_content_bytes: 1024,
             caller_base_url: true,
             direct_loopback: DirectLoopback::default(),
         }
@@ -217,6 +222,7 @@ pub struct Error {
     kind: ErrorKind,
     code: &'static str,
     message: Option<String>,
+    limit: Option<&'static str>,
 }
 impl Error {
     /// Typed admission category.
@@ -232,6 +238,7 @@ impl Error {
             kind,
             code,
             message: None,
+            limit: None,
         }
     }
     /// The namespaced code reports and rejections carry.

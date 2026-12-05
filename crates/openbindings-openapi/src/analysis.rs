@@ -729,7 +729,10 @@ fn extension_path_items(
                 break;
             }
             if pointers.len() >= options.graph_limits.layout_roots {
-                return Err(Error::new(ErrorKind::Limit, "document-limit"));
+                return Err(Error {
+                    limit: Some("graph_limits.layout_roots"),
+                    ..Error::new(ErrorKind::Limit, "document-limit")
+                });
             }
             pointers.insert(pointer.clone());
             layout = layout.protocol(pointer, ReferenceKind::PathItem, kind.edition());
@@ -1097,7 +1100,10 @@ pub(crate) fn uppercase_escapes(path: &str) -> String {
 /// caller's cancellation. `None` for any other.
 pub(crate) fn stopped(diagnostic: &Diagnostic, code: &'static str) -> Option<Error> {
     match diagnostic.code() {
-        Code::Limit => Some(Error::new(ErrorKind::Limit, code)),
+        Code::Limit => Some(Error {
+            limit: crate::diagnostic::client_limit(diagnostic),
+            ..Error::new(ErrorKind::Limit, code)
+        }),
         _ => cancelled(diagnostic),
     }
 }

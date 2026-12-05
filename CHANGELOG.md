@@ -2,6 +2,12 @@
 
 ## Working draft
 
+- The adapter uses SDK `6eae2f85`. Read a failed call's local reason from
+  `InvocationControl::diagnostic()`. `OpenApiDiagnostic` carries the sentence,
+  refusal class, limit, client cause and bounded response facts when known.
+  It replaces `OpenApi::pre_request` and `Transport::diagnose`. Input-independent
+  checks use `OpenApi::preflight_details` and its `Preflight` result.
+
 - Pull proposes moving an authored slot when one parameter of the same name
   moves location on its target and the binding remains usable (AL-068).
 

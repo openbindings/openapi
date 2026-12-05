@@ -3,7 +3,7 @@
 //! A call this implementation refuses before any request completes with the portable
 //! record `ERR_REFUSED` and no data (ruling K5). Inside the adapter the refusal carries a
 //! static reason code and a message naming what failed, the rule and what to change, which
-//! [`crate::OpenApi::pre_request`] gives a host outside that record. Every other early
+//! [`crate::OpenApiDiagnostic`] gives a host outside that record. Every other early
 //! completion, a context challenge, cancellation or an absent binding, is its portable
 //! error as it is.
 use openbindings_invocation::InvocationError;
@@ -48,6 +48,7 @@ pub struct Refusal {
     code: &'static str,
     class: Option<RefusalClass>,
     message: Option<String>,
+    pub(crate) limit: Option<&'static str>,
 }
 impl Refusal {
     /// The stable reason code, outside the portable record.
@@ -89,72 +90,89 @@ pub(crate) enum Stop {
 }
 /// A refusal before any request, for `reason`, with a message naming what failed.
 pub(crate) fn refused_because(reason: &'static str, message: String) -> Stop {
-    use RefusalClass::*;
-    let class = match reason {
-        "binding-data-invalid"
-        | "source-data-invalid"
-        | "document-required"
-        | "location-invalid"
-        | "yaml-merge-key"
-        | "document-admission" => Some(NotValid),
-        "location-document-unusable"
-        | "target-absent"
-        | "member-map-unusable"
-        | "media-unmatched"
-        | "response-media-unmatched"
-        | "security-unusable"
-        | "server-unusable"
-        | crate::pull::BODY_DIALECT => Some(Unusable),
-        "unqualified-description"
-        | "parameter-style-unusable"
-        | "security-scheme-excluded"
-        | "server-scheme-excluded"
-        | crate::pull::MEDIA_EXCLUDED => Some(Excluded),
-        "input-limit"
-        | "target-limit"
-        | "context-limit"
-        | "parameter-limit"
-        | "challenge-limit"
-        | "caller-base-url-refused"
-        | "adaptation-unimplemented"
-        | "request-media-unimplemented"
-        | "server-needs-base-url"
-        | "unsupported-kind"
-        | "document-retrieval-unimplemented"
-        | "location-unsupported"
-        | "source-limit"
-        | "document-limit"
-        | "description-limit" => Some(NotSupported),
-        "input-not-native"
-        | "input-duplicate-name"
-        | "parameter-required-absent"
-        | "body-required-absent"
-        | "body-undeclared"
-        | "parameter-undeclared"
-        | "header-parameter-repeated"
-        | "path-segment-empty"
-        | "path-dot-segment"
-        | "path-concrete-collision"
-        | "target-unserialized"
-        | "context-security-invalid"
-        | "context-credentials-invalid"
-        | "credentials-origin-invalid"
-        | "context-server-invalid"
-        | "base-url-invalid"
-        | "server-variables-unadmitted"
-        | "server-url-unsendable"
-        | "credential-collision"
-        | "credential-form-invalid"
-        | "credential-absent"
-        | "credential-unsendable" => Some(CannotBeSent),
-        // These and client diagnoses can summarize several different causes.
-        _ => None,
-    };
-    Stop::Refused(Refusal {
-        code: reason,
-        class,
-        message: Some(message),
-    })
+    Stop::Refused(Refusal::new(reason, message))
+}
+
+impl Refusal {
+    pub(crate) fn new(reason: &'static str, message: String) -> Self {
+        use RefusalClass::*;
+        let class = match reason {
+            "binding-data-invalid"
+            | "source-data-invalid"
+            | "document-required"
+            | "location-invalid"
+            | "yaml-merge-key"
+            | "document-admission" => Some(NotValid),
+            "location-document-unusable"
+            | "target-absent"
+            | "member-map-unusable"
+            | "media-unmatched"
+            | "response-media-unmatched"
+            | "security-unusable"
+            | "server-unusable"
+            | crate::pull::BODY_DIALECT => Some(Unusable),
+            "unqualified-description"
+            | "parameter-style-unusable"
+            | "security-scheme-excluded"
+            | "server-scheme-excluded"
+            | crate::pull::MEDIA_EXCLUDED => Some(Excluded),
+            "transport-refused"
+            | "result-limit"
+            | "input-limit"
+            | "target-limit"
+            | "context-limit"
+            | "parameter-limit"
+            | "challenge-limit"
+            | "caller-base-url-refused"
+            | "adaptation-unimplemented"
+            | "request-media-unimplemented"
+            | "server-needs-base-url"
+            | "unsupported-kind"
+            | "document-retrieval-unimplemented"
+            | "location-unsupported"
+            | "source-limit"
+            | "document-limit"
+            | "description-limit" => Some(NotSupported),
+            "second-input"
+            | "input-not-native"
+            | "input-duplicate-name"
+            | "parameter-required-absent"
+            | "body-required-absent"
+            | "body-undeclared"
+            | "parameter-undeclared"
+            | "header-parameter-repeated"
+            | "path-segment-empty"
+            | "path-dot-segment"
+            | "path-concrete-collision"
+            | "target-unserialized"
+            | "context-security-invalid"
+            | "context-credentials-invalid"
+            | "credentials-origin-invalid"
+            | "context-server-invalid"
+            | "base-url-invalid"
+            | "server-variables-unadmitted"
+            | "server-url-unsendable"
+            | "credential-collision"
+            | "credential-form-invalid"
+            | "credential-absent"
+            | "credential-unsendable" => Some(CannotBeSent),
+            // These and client diagnoses can summarize several different causes.
+            _ => None,
+        };
+        Self {
+            code: reason,
+            class,
+            message: Some(message),
+            limit: match reason {
+                "source-limit" => Some("source_bytes"),
+                "context-limit" => Some("context_bytes"),
+                "challenge-limit" | "result-limit" => Some("result_bytes"),
+                "parameter-limit" => Some("limits.reference_steps"),
+                "target-limit" => Some("limits.target_bytes"),
+                _ => None,
+            },
+        }
+    }
 }
 
 /// Record a class for a reason shared by refusals with different causes.
@@ -162,8 +180,20 @@ pub(crate) fn classified(reason: &'static str, message: String, class: RefusalCl
     Stop::Refused(Refusal {
         code: reason,
         class: Some(class),
+        limit: None,
         message: Some(message),
     })
+}
+impl Stop {
+    pub(crate) fn with_limit(mut self, limit: Option<&'static str>) -> Self {
+        if let Self::Refused(ref mut refusal) = self
+            && limit.is_some()
+        {
+            refusal.limit = limit;
+            refusal.class = Some(RefusalClass::NotSupported);
+        }
+        self
+    }
 }
 /// Text the document chooses, quoted as a JSON string, so any character in it is visible.
 pub(crate) fn quoted(text: &str) -> String {
@@ -179,6 +209,7 @@ impl From<InvocationError> for Stop {
         Self::Ended(error)
     }
 }
+#[cfg(test)]
 impl From<Stop> for InvocationError {
     fn from(stop: Stop) -> Self {
         match stop {
