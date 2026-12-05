@@ -2412,3 +2412,51 @@ async fn a_huma_read_only_schema_link_can_be_echoed_in_a_31_request() {
         }
     }
 }
+
+#[tokio::test]
+async fn forms_whose_schema_excludes_objects_are_reported_under_oa31_073() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let schema = json!({"$ref":"#/components/schemas/File"});
+        let form = "application/x-www-form-urlencoded";
+        let multipart = "multipart/form-data";
+        let post = |required, content| {
+            json!({"post":{"requestBody":{"required":required,"content":content},
+            "responses":{"204":{"description":"empty"}}}})
+        };
+        let api = json!({"openapi":version,"info":{"title":"Uploads","version":"1"},
+            "paths":{
+                "/url":post(true,json!({form:{"schema":schema}})),
+                "/file":post(true,json!({multipart:{"schema":schema}})),
+                "/both":post(true,json!({form:{"schema":schema},multipart:{"schema":schema}})),
+                "/choice":post(true,json!({form:{"schema":schema},"text/plain":{}})),
+                "/optional":post(false,json!({multipart:{"schema":schema}})),
+                "/unknown":post(true,json!({multipart:{"schema":{}}}))
+            }, "components":{"schemas":{"File":{"type":"string","format":"binary"}}}});
+        let first = pulled(kind, &api.to_string()).await;
+        let offer = Offer::new(&first);
+        let omissions = offer.result["report"]["omitted"].as_array().unwrap();
+        assert_eq!(omissions.len(), 3, "{omissions:?}");
+        for path in ["both", "file", "url"] {
+            let target = format!("/paths/~1{path}/post");
+            let row = omissions
+                .iter()
+                .find(|o| o["details"]["target"] == target)
+                .unwrap();
+            assert_eq!(row["status"], "excluded");
+            assert_eq!(row["rule"], "OA31-073");
+            assert_eq!(
+                row["reasonCode"],
+                "openbindings.openapi.form-body-non-object"
+            );
+            assert!(offer.operation(&format!("post_{path}")).is_null());
+        }
+        assert_eq!(offer.data("post_choice")["media"], "text/plain");
+        assert!(offer.data("post_optional")["input"].get("body").is_none());
+        assert!(
+            offer
+                .losses("post_optional")
+                .contains(&"openbindings.openapi.request-body-not-sendable".into())
+        );
+        assert_eq!(offer.data("post_unknown")["input"]["body"], "body");
+    }
+}

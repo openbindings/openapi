@@ -1550,7 +1550,8 @@ kinds' own choice is a form
 no body is offered under, the only key declared, a required body omits the target as
 `form-body-unimplemented`, or as `request-body-dialect-unusable`, naming OA31-079, when a
 property schema of another dialect makes the body unusable, or under the form rule that
-makes the body unusable (`form-content-type-unusable`, `form-header-unusable`,
+makes the body unusable (`form-body-non-object` under OA31-073 when the schema excludes
+objects, `form-content-type-unusable`, `form-header-unusable`,
 `form-part-unsendable`), and an optional one is left
 out of the input and the binding and disclosed as `request-body-not-sendable`. The pull's choice and its projection ask the
 one test the content writer answers, and a call and a pull's repair proposals check a

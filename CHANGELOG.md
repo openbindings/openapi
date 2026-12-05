@@ -2,6 +2,9 @@
 
 ## Working draft
 
+- Pull excludes a required form body whose schema admits no object (OA31-073,
+  AL-076). An optional body can be left out and another usable media key can be chosen.
+
 - OpenAPI 3.1 request schemas keep `readOnly` properties as optional members.
   OpenAPI 3.0 request schemas omit them (AL-077).
 

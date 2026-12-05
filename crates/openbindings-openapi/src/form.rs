@@ -1706,6 +1706,41 @@ pub(crate) enum Projected {
     },
 }
 
+/// Whether the resolved body schema rules out the object OA31-073 needs.
+pub(crate) fn excludes_object(form: Form<'_>) -> bool {
+    let Some(schema) = form.schema else {
+        return false;
+    };
+    if !form.openapi30
+        && (schema.as_bool() == Some(false)
+            || schema
+                .get("const")
+                .is_some_and(|v| v.kind() != ValueKind::Object))
+    {
+        return true;
+    }
+    if schema.get("enum").is_some_and(|v| {
+        v.elements().is_some_and(|mut items| {
+            items.len() > 0 && items.all(|v| v.kind() != ValueKind::Object)
+        })
+    }) {
+        return true;
+    }
+    let Some(ty) = schema.get("type") else {
+        return false;
+    };
+    let non_object = |v: &Value| {
+        matches!(
+            v.as_str(),
+            Some("string" | "array" | "integer" | "number" | "boolean" | "null")
+        )
+    };
+    non_object(&ty)
+        || !form.openapi30
+            && ty
+                .elements()
+                .is_some_and(|mut types| types.len() > 0 && types.all(|t| non_object(&t)))
+}
 /// How a pull projects each member a form body's schema declares, by name, or `None` when
 /// the body is not one a pull offers. In form-urlencoded content that is a body no value can
 /// be sent under ([`plan`] refuses every one), and each declared member is projected by how
@@ -1743,6 +1778,9 @@ fn projection(
     form: Form<'_>,
     multipart: bool,
 ) -> Result<Vec<(String, Projected)>, (Option<String>, &'static str)> {
+    if excludes_object(form) {
+        return Err((None, "its schema admits no object (OA31-073)"));
+    }
     let (rules, schema, properties) = readable(form, multipart).map_err(|why| (None, why))?;
     let declared = match properties.as_ref().map(Value::members) {
         Some(Some(declared)) if declared.len() > 0 => declared,

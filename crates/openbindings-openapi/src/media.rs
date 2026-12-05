@@ -624,6 +624,15 @@ impl RequestMedia {
             .peekable();
         carriers.peek().is_some() && carriers.all(|key| matches!(key.schema, Schema::Dialect))
     }
+    /// OA31-073 leaves no choice when every representation is a form whose
+    /// schema excludes objects. A range may still admit another representation.
+    pub fn only_non_object_forms(&self) -> bool {
+        !self.keys.is_empty()
+            && self.keys.iter().enumerate().all(|(index, key)| {
+                (key.media.row() == Row::Form || key.media.is("multipart", "form-data"))
+                    && crate::form::excludes_object(self.form(index))
+            })
+    }
     /// The position of the key at `index` among the keys the client describes, whose
     /// description holds its schema; `None` for a key the client cannot read.
     pub fn described(&self, index: usize) -> Option<usize> {

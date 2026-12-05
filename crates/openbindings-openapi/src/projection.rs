@@ -1389,6 +1389,10 @@ impl<'a> Projector<'a> {
             } else {
                 requested.choose(self.control)?
             };
+            let non_object_forms = !requested.unusable() && requested.only_non_object_forms();
+            if declared.required && non_object_forms {
+                return Ok(Err(crate::pull::FORM_NON_OBJECT));
+            }
             if chosen.is_none() && declared.required {
                 return Ok(Err(if requested.unusable() {
                     crate::pull::MEDIA_UNUSABLE
@@ -1457,7 +1461,11 @@ impl<'a> Projector<'a> {
             let member =
                 match (row, schema, projected) {
                     (_, _, None) => {
-                        body_reason = requested.form_unprojected(written.as_deref());
+                        body_reason = if non_object_forms {
+                            Some(crate::pull::NON_OBJECT_MESSAGE.to_owned())
+                        } else {
+                            requested.form_unprojected(written.as_deref())
+                        };
                         losses.insert(BODY_LOSS);
                         None
                     }

@@ -38,6 +38,9 @@ const PROFILE_UNSUPPORTED: &str =
 /// The reason a target is excluded when its request body declares only `multipart/*` types
 /// other than `multipart/form-data`, which the kinds exclude (OA31-132).
 pub(crate) const MEDIA_EXCLUDED: &str = "request-media-excluded";
+pub(crate) const FORM_NON_OBJECT: &str = "form-body-non-object";
+pub(crate) const NON_OBJECT_MESSAGE: &str =
+    "The form body must be an object, but its declared schema admits no object (OA31-073).";
 /// The reason a target is not offered when its required request body declares a key that is
 /// not a media type, carries `boundary`, holds CR or LF or repeats another, which makes the
 /// body unusable (OA31-035).
@@ -73,8 +76,9 @@ const MEDIA_EXCLUDED_MESSAGE: &str = "The request body is required and declares 
 /// kind incorporates each rule but OA30-009, its own. A reason several rules decide names
 /// the one that applies to the target ([`analysis::unusable_parameter`]); the rule here is
 /// the first of them. With what the report says.
-const EXCLUSIONS: [(&str, &str, &str); 26] = [
+const EXCLUSIONS: [(&str, &str, &str); 27] = [
     (MEDIA_EXCLUDED, "OA31-073", MEDIA_EXCLUDED_MESSAGE),
+    (FORM_NON_OBJECT, "OA31-073", NON_OBJECT_MESSAGE),
     (
         "security-scheme-excluded",
         "OA31-098",
