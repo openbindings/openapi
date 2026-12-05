@@ -2,7 +2,10 @@
 
 ## Working draft
 
-- The adapter uses SDK `6eae2f85`. Read a failed call's local reason from
+- Pull reports `judgedPartsCurrent: true` on an unassessed binding when
+  only parts it cannot judge remain uncertain (AL-041).
+
+- The adapter uses SDK `7e14e2e8`. Read a failed call's local reason from
   `InvocationControl::diagnostic()`. `OpenApiDiagnostic` carries the sentence,
   refusal class, limit, client cause and bounded response facts when known.
   It replaces `OpenApi::pre_request` and `Transport::diagnose`. Input-independent
