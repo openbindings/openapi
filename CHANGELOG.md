@@ -14,6 +14,9 @@
 
 ### Changed
 
+- For an unmatched target, pull lists new bindings with the same input and output
+  in `details.renameCandidates`. Adding a candidate's operation key as an alias
+  lets pull reuse the existing operation (item 66 C, AL-044).
 - Pull follows an `operationId` to a new path or method when its generated binding
   key identifies the existing binding. The proposal includes any input and output
   changes and their effect on callers (item 66 A, AL-016).

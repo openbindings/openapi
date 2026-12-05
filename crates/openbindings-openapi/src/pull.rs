@@ -313,7 +313,6 @@ impl<T> OpenApi<T> {
             relocated,
         )?;
         let matches = pull.match_targets()?;
-        pull.account_existing(matches.bindings)?;
         for index in 0..prepared.units.len() {
             check(control)?;
             if !matches.bound.contains(&index) {
@@ -321,6 +320,7 @@ impl<T> OpenApi<T> {
             }
             pull.unsent_parameters(index)?;
         }
+        pull.account_existing(matches.bindings)?;
         #[cfg(test)]
         self.comparisons
             .fetch_add(pull.compared.get(), std::sync::atomic::Ordering::Relaxed);
@@ -485,7 +485,8 @@ struct Pull<'a> {
     /// resolve in.
     offered: JsonValue,
     offered_context: ComparisonContext,
-    operations: BTreeMap<String, Json>,
+    /// Newly added operations and their source unit indices for rename comparisons.
+    operations: BTreeMap<String, (usize, Json)>,
     bindings: BTreeMap<String, Json>,
     added: Vec<Json>,
     existing: Vec<Json>,
@@ -868,10 +869,7 @@ impl<'a> Pull<'a> {
                     "binding-data-unrecognized",
                     "The binding's data is not a target of this kind.",
                 )?,
-                targets::Bound::Absent => unmatched(
-                    "target-absent",
-                    "The source has no operation at the binding's path and method.",
-                )?,
+                targets::Bound::Absent => self.absent(&binding.operation())?,
                 targets::Bound::Target(index, identity) => self.judge(&binding, index, identity)?,
             };
             entry.insert("binding", text(binding.key())?);
@@ -880,6 +878,47 @@ impl<'a> Pull<'a> {
             self.existing.push(entry);
         }
         Ok(())
+    }
+
+    /// The newly added bindings that an alias of this operation would let pull reuse.
+    fn absent(
+        &self,
+        operation: &openbindings::Operation,
+    ) -> Result<BTreeMap<&'static str, Json>, Error> {
+        let mut entry = unmatched(
+            "target-absent",
+            "The source has no operation at the binding's path and method.",
+        )?;
+        let mut candidates = Vec::new();
+        let mut bytes = 0usize;
+        for (key, (index, _)) in &self.operations {
+            check(self.control)?;
+            // Pull writes a closed object even for a target taking no inputs.
+            let offered = self
+                .offered
+                .at(&format!("/operations/u{index}"))
+                .expect("added operation");
+            let properties = offered
+                .get("input")
+                .and_then(|s| s.get("properties"))
+                .and_then(|p| p.members());
+            if offered.get("output").is_none() && properties.is_none_or(|p| p.len() == 0) {
+                continue;
+            }
+            if self.reuse(operation, *index).0 == Verdict::Same {
+                let label = text(&format!("bindings/{key}.{}", self.source))?;
+                bytes = bytes.saturating_add(label.0.len() + 1);
+                self.room(bytes)?;
+                candidates.push(label);
+            }
+        }
+        if !candidates.is_empty() {
+            entry.insert(
+                "details",
+                object(BTreeMap::from([("renameCandidates", array(candidates)?)]))?,
+            );
+        }
+        Ok(entry)
     }
 
     /// Judge one existing binding of target `index`, side by side.
@@ -1578,7 +1617,7 @@ impl<'a> Pull<'a> {
                     }
                 }
                 let operation = self.operation(index)?;
-                self.operations.insert(key.to_owned(), operation);
+                self.operations.insert(key.to_owned(), (index, operation));
                 self.needed.extend(reached.iter().cloned());
                 (key.to_owned(), false)
             }
@@ -2141,7 +2180,14 @@ impl<'a> Pull<'a> {
         }
         let mut additions = BTreeMap::new();
         if !self.operations.is_empty() {
-            additions.insert("operations", map(&self.operations)?);
+            additions.insert(
+                "operations",
+                members(
+                    self.operations
+                        .iter()
+                        .map(|(key, (_, value))| (key.as_str(), value)),
+                )?,
+            );
         }
         if !added_schemas.is_empty() {
             additions.insert("schemas", map(&added_schemas)?);
