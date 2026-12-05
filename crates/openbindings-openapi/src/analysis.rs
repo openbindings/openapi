@@ -1443,8 +1443,8 @@ fn profile(
         .transpose()
         .map_err(NoProfile::Stopped)?
         .transpose()?;
-    let responses = crate::media::ResponseMedia::read(&d, kind == Kind::OpenApi31)
-        .map_err(|()| "response-media-key-unusable")?;
+    let responses =
+        crate::media::ResponseMedia::read(&d).map_err(|()| "response-media-key-unusable")?;
     Ok(Profile {
         trace,
         distinct: crate::security::distinct(&security),

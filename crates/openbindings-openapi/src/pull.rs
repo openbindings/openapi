@@ -38,6 +38,9 @@ const PROFILE_UNSUPPORTED: &str =
 /// The reason a target is excluded when its request body declares only `multipart/*` types
 /// other than `multipart/form-data`, which the kinds exclude (OA31-132).
 pub(crate) const MEDIA_EXCLUDED: &str = "request-media-excluded";
+pub(crate) const FORM_NON_OBJECT: &str = "form-body-non-object";
+pub(crate) const NON_OBJECT_MESSAGE: &str =
+    "The form body must be an object, but its declared schema admits no object (OA31-073).";
 /// The reason a target is not offered when its required request body declares a key that is
 /// not a media type, carries `boundary`, holds CR or LF or repeats another, which makes the
 /// body unusable (OA31-035).
@@ -73,8 +76,9 @@ const MEDIA_EXCLUDED_MESSAGE: &str = "The request body is required and declares 
 /// kind incorporates each rule but OA30-009, its own. A reason several rules decide names
 /// the one that applies to the target ([`analysis::unusable_parameter`]); the rule here is
 /// the first of them. With what the report says.
-const EXCLUSIONS: [(&str, &str, &str); 26] = [
+const EXCLUSIONS: [(&str, &str, &str); 27] = [
     (MEDIA_EXCLUDED, "OA31-073", MEDIA_EXCLUDED_MESSAGE),
+    (FORM_NON_OBJECT, "OA31-073", NON_OBJECT_MESSAGE),
     (
         "security-scheme-excluded",
         "OA31-098",
@@ -308,7 +312,7 @@ impl<T> OpenApi<T> {
             key_prefix,
             &prepared,
             control,
-            self.options.result_bytes,
+            &self.options,
             projections,
             relocated,
         )?;
@@ -475,7 +479,8 @@ struct Pull<'a> {
     source: &'a str,
     key_prefix: &'a str,
     prepared: &'a analysis::Prepared,
-    control: &'a dyn WorkControl,
+    control: &'a CancellationToken,
+    options: &'a crate::Options,
     /// Each target's projection, by its position; `None` for an unsupported target.
     projections: Vec<Option<Result<Projection, &'static str>>>,
     relocated: BTreeMap<String, Relocated>,
@@ -531,8 +536,8 @@ impl<'a> Pull<'a> {
         request: &'a PullRequest,
         key_prefix: &'a str,
         prepared: &'a analysis::Prepared,
-        control: &'a dyn WorkControl,
-        report: usize,
+        control: &'a CancellationToken,
+        options: &'a crate::Options,
         projections: Vec<Option<Result<Projection, &'static str>>>,
         relocated: BTreeMap<String, Relocated>,
     ) -> Result<Self, Error> {
@@ -582,8 +587,9 @@ impl<'a> Pull<'a> {
             added: Vec::new(),
             existing: Vec::new(),
             omitted: Vec::new(),
-            report,
-            sides: std::cell::Cell::new(report),
+            options,
+            report: options.result_bytes,
+            sides: std::cell::Cell::new(options.result_bytes),
             judged: RefCell::default(),
             mapped: RefCell::default(),
             classified: RefCell::default(),
@@ -930,7 +936,7 @@ impl<'a> Pull<'a> {
     ) -> Result<BTreeMap<&'static str, Json>, Error> {
         let unit = &self.prepared.units[index];
         let original = binding.data().expect("matched binding has target data");
-        let data = match BindingData::read(original.view(), self.prepared.kind) {
+        let data = match BindingData::read(original.view()) {
             Err(Unacted::Invalid(_)) => {
                 return unassessed(
                     "binding-data-invalid",
@@ -994,8 +1000,7 @@ impl<'a> Pull<'a> {
             proposal.data = Some(fixed.text().to_owned());
             (
                 fixed,
-                BindingData::read(fixed.view(), self.prepared.kind)
-                    .expect("retarget preserves valid binding data"),
+                BindingData::read(fixed.view()).expect("retarget preserves valid binding data"),
             )
         } else {
             (&original, data)
@@ -1079,9 +1084,15 @@ impl<'a> Pull<'a> {
         } else {
             // The author's map, repaired where the wire now requires it, is judged through
             // itself: the input it gives the target now is the input pull would write.
-            let repaired = match wire(raw.view(), &data, profile, projection).map(|f| f.text()) {
+            let repaired = match self.repair_wire(
+                raw.view(),
+                &data,
+                profile,
+                projection,
+                matches!(identity, targets::Identity::Exact),
+            )? {
                 // A repair is proposed only when a call would admit the binding it leaves.
-                Some(fixed) if !usable(&fixed, profile, self.prepared.kind) => {
+                Some(fixed) if !usable(&fixed, profile) => {
                     proposal.unassessed(
                         "binding-repair-unavailable",
                         "The binding no longer fits the target, and this implementation has no repair of its authored member map that a call would admit.",
@@ -1275,6 +1286,47 @@ impl<'a> Pull<'a> {
             ("proposal", object(fields)?),
             ("message", text(&message)?),
         ]))
+    }
+
+    /// Try the location move with the same input-independent constant checks a call uses.
+    /// Fall back to the ordinary repair if the binding cannot be sent.
+    fn repair_wire(
+        &self,
+        raw: JsonRef<'_>,
+        data: &BindingData<'_>,
+        profile: &analysis::Profile,
+        projection: &Projection,
+        exact: bool,
+    ) -> Result<Option<String>, Error> {
+        let moves = data
+            .input
+            .filter(|_| exact)
+            .map(|map| moved_slots(map, profile))
+            .unwrap_or_default();
+        let repair =
+            |moves: &MovedSlots<'_>| wire(raw, data, profile, projection, moves).map(|f| f.text());
+        let moved = if moves.is_empty() {
+            None
+        } else {
+            repair(&moves).filter(|fixed| {
+                let Ok(value) = JsonValue::parse(fixed) else {
+                    return false;
+                };
+                BindingData::read(value.view()).is_ok_and(|data| {
+                    data.unusable(profile).is_none()
+                        && crate::invocation::constant_defects(
+                            &data,
+                            self.prepared,
+                            profile,
+                            self.options,
+                            self.control,
+                        )
+                        .is_ok()
+                })
+            })
+        };
+        check(self.control)?;
+        Ok(moved.or_else(|| repair(&MovedSlots::new())))
     }
 
     /// Judge one side pull writes for a binding, `side`, against the operation's input or
@@ -2323,14 +2375,11 @@ fn explain_with_resources(
             if let Ok(description) = operation.describe() {
                 for response in &description.responses {
                     if let Some(content) = response.declaration.target.get("content")
-                        && let Some((key, _)) =
-                            content.members().into_iter().flatten().find(|(key, _)| {
-                                crate::media::ResponseMedia::key(
-                                    key,
-                                    prepared.kind == crate::Kind::OpenApi31,
-                                )
-                                .is_none()
-                            })
+                        && let Some((key, _)) = content
+                            .members()
+                            .into_iter()
+                            .flatten()
+                            .find(|(key, _)| crate::media::ResponseMedia::key(key).is_none())
                     {
                         return Ok((
                             format!(
@@ -2453,7 +2502,10 @@ fn stale_said(
         if let Some(selected) = new.get("responseMedia").and_then(|s| s.as_str())
             && raw.get("responseMedia").and_then(|s| s.as_str()) != Some(selected)
         {
-            said.push(format!("The success responses declare several media types. Pull proposes responseMedia {} because it projected the output from that type.", crate::stop::quoted(selected)));
+            said.push(format!(
+                "Pull proposes responseMedia {} because it projected the output from that type.",
+                crate::stop::quoted(selected)
+            ));
         }
     }
     for (side, schema, existing) in [
@@ -2881,6 +2933,53 @@ fn with_authored(
     Ok(out)
 }
 
+/// The original slot for each unoccupied destination with exactly one source.
+type MovedSlots<'a> = BTreeMap<(&'static str, String), JsonRef<'a>>;
+
+fn slot_name(location: &str, name: &str) -> String {
+    if location == "header" {
+        name.to_ascii_lowercase()
+    } else {
+        name.to_owned()
+    }
+}
+
+fn moved_slots<'a>(map: JsonRef<'a>, profile: &analysis::Profile) -> MovedSlots<'a> {
+    let mut candidates = BTreeMap::new();
+    for from in LOCATIONS {
+        for slot in map
+            .get(from)
+            .and_then(|m| m.members())
+            .into_iter()
+            .flatten()
+        {
+            let Some(name) = slot.name.as_str() else {
+                continue;
+            };
+            if profile.declares(from, name) {
+                continue;
+            }
+            let mut destinations = LOCATIONS
+                .into_iter()
+                .filter(|to| profile.declares(to, name));
+            let Some(to) = destinations.next() else {
+                continue;
+            };
+            if destinations.next().is_some() || projected_slot(Some(map), to, name).is_some() {
+                continue;
+            }
+            candidates
+                .entry((to, slot_name(to, name)))
+                .and_modify(|value| *value = None)
+                .or_insert(Some(slot.value));
+        }
+    }
+    candidates
+        .into_iter()
+        .filter_map(|(key, slot)| Some((key, slot?)))
+        .collect()
+}
+
 /// The binding data an author's input side needs now that the wire requires it, or `None`
 /// when it needs nothing: slots naming parameters the target no longer declares, and a
 /// `body` slot without a request body, are removed; each required parameter without a slot,
@@ -2891,6 +2990,7 @@ fn wire(
     data: &BindingData<'_>,
     profile: &analysis::Profile,
     projection: &Projection,
+    moves: &MovedSlots<'_>,
 ) -> Option<J> {
     let mut changed = false;
     let mut members: Vec<(String, J)> = Vec::new();
@@ -2926,25 +3026,15 @@ fn wire(
                 let Some(name) = slot.name.as_str() else {
                     continue;
                 };
-                if !requires(profile, location, name) {
+                let moved = moves.get(&(location, slot_name(location, name)));
+                if moved.is_none() && !requires(profile, location, name) {
                     continue;
                 }
-                let present = map.get(location).is_some_and(|slots| {
-                    slots.members().into_iter().flatten().any(|s| {
-                        s.name.as_str().is_some_and(|n| {
-                            if location == "header" {
-                                n.eq_ignore_ascii_case(name)
-                            } else {
-                                n == name
-                            }
-                        })
-                    })
-                });
-                if present {
+                if projected_slot(Some(map), location, name).is_some() {
                     continue;
                 }
                 changed = true;
-                let value = J::Raw(slot.value.text().to_owned());
+                let value = J::Raw(moved.copied().unwrap_or(slot.value).text().to_owned());
                 match locations.iter_mut().find(|(l, _)| l == location) {
                     Some((_, J::Obj(slots))) => slots.push((name.to_owned(), value)),
                     _ => locations
@@ -3024,11 +3114,11 @@ fn wire(
 /// Whether a call would admit binding data, given as JSON text, for the target: data the
 /// kind and this implementation act on, which the call then checks against the target as
 /// [`BindingData::unusable`] does, the one test both use, before it reads its input.
-fn usable(data: &str, profile: &analysis::Profile, kind: crate::Kind) -> bool {
+fn usable(data: &str, profile: &analysis::Profile) -> bool {
     let Ok(value) = JsonValue::parse(data) else {
         return false;
     };
-    BindingData::read(value.view(), kind).is_ok_and(|data| data.unusable(profile).is_none())
+    BindingData::read(value.view()).is_ok_and(|data| data.unusable(profile).is_none())
 }
 
 /// Whether the target requires a parameter of this name in `location`, a header's name
@@ -3372,11 +3462,7 @@ mod tests {
                 false,
             ),
         ] {
-            assert_eq!(
-                usable(data, profile(method), crate::Kind::OpenApi31),
-                admitted,
-                "{data}"
-            );
+            assert_eq!(usable(data, profile(method)), admitted, "{data}");
         }
     }
 

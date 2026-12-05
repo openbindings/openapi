@@ -2,6 +2,25 @@
 
 ## Working draft
 
+- Pull proposes moving an authored slot when one parameter of the same name
+  moves location on its target and the binding remains usable (AL-068).
+
+- Pull excludes a required form body whose schema admits no object (OA31-073,
+  AL-076). An optional body can be left out and another usable media key can be chosen.
+
+- OpenAPI 3.1 request schemas keep `readOnly` properties as optional members.
+  OpenAPI 3.0 request schemas omit them (AL-077).
+
+- Pull writes a schema's `example` as a member of `examples` in JSON Schema
+  2020-12, including nested and referenced schemas (AL-073).
+
+- Pull selects JSON for a sole `*/*` or `application/*` success key when its
+  schema declares a non-string JSON type (AL-087).
+
+- OpenAPI 3.0 bindings can select final success content with `responseMedia`.
+  Pull elects a concrete representation for multi-media successes under both kinds
+  (OA30-003, OA31-105, AL-087).
+
 - Pull resolves a relative `$id` and references naming it in an embedded OpenAPI
   3.1 description without `location` (OA31-011, AL-025). An unmatched relative
   schema reference is reported at its source pointer.

@@ -834,9 +834,7 @@ mod tests {
             map.text()
         ))
         .unwrap();
-        let binding = crate::binding::BindingData::read(data.view(), crate::Kind::OpenApi31)
-            .ok()
-            .unwrap();
+        let binding = crate::binding::BindingData::read(data.view()).ok().unwrap();
         let output = Output::of(binding.output.as_ref().unwrap());
         let value = JsonValue::parse(format!(
             "{{{}}}",

@@ -144,7 +144,7 @@ impl Media {
         !self.repeated && !inside(&self.kind) && !inside(&self.subtype)
     }
     /// The pinned client also reads structured-suffix keys in a declaration. Only
-    /// the 3.1 kind currently uses them for media selection.
+    /// request media selection under 3.0 omits that extension.
     fn readable_key(&self, openapi31: bool) -> bool {
         self.client_reads() || openapi31 && self.suffix_key() && !self.repeated
     }
@@ -320,7 +320,6 @@ pub(crate) struct ResponseMedia {
 impl ResponseMedia {
     pub fn read(
         d: &dynamic_openapi_client::inspect::EffectiveOperationDescription,
-        openapi31: bool,
     ) -> Result<Self, ()> {
         let mut keys = std::collections::BTreeMap::new();
         let mut all = std::collections::BTreeSet::new();
@@ -331,7 +330,7 @@ impl ResponseMedia {
                 .iter()
                 .flat_map(|v| v.members().into_iter().flatten())
             {
-                let canonical = Self::key(key, openapi31).ok_or(())?;
+                let canonical = Self::key(key).ok_or(())?;
                 all.insert(canonical.clone());
                 ranges.push(canonical);
             }
@@ -340,9 +339,9 @@ impl ResponseMedia {
         let all = accept_field(all);
         Ok(Self { all, keys })
     }
-    pub fn key(key: &str, openapi31: bool) -> Option<String> {
+    pub fn key(key: &str) -> Option<String> {
         let media = Media::parse(key)?;
-        if media.parameter("q").is_some() || !media.readable_key(openapi31) {
+        if media.parameter("q").is_some() || !media.readable_key(true) {
             return None;
         }
         let canonical = media.canonical();
@@ -624,6 +623,15 @@ impl RequestMedia {
             })
             .peekable();
         carriers.peek().is_some() && carriers.all(|key| matches!(key.schema, Schema::Dialect))
+    }
+    /// OA31-073 leaves no choice when every representation is a form whose
+    /// schema excludes objects. A range may still admit another representation.
+    pub fn only_non_object_forms(&self) -> bool {
+        !self.keys.is_empty()
+            && self.keys.iter().enumerate().all(|(index, key)| {
+                (key.media.row() == Row::Form || key.media.is("multipart", "form-data"))
+                    && crate::form::excludes_object(self.form(index))
+            })
     }
     /// The position of the key at `index` among the keys the client describes, whose
     /// description holds its schema; `None` for a key the client cannot read.
@@ -1244,7 +1252,7 @@ mod tests {
     fn accept_lists_canonical_ranges_in_ascending_order() {
         let accept = |keys: &[&str]| {
             keys.iter()
-                .map(|key| ResponseMedia::key(key, true).ok_or(()))
+                .map(|key| ResponseMedia::key(key).ok_or(()))
                 .collect::<Result<_, _>>()
                 .map(accept_field)
         };

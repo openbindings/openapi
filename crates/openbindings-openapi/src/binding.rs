@@ -52,9 +52,6 @@ const FAILURE: Unacted = Unacted::Invalid(
     "failure is neither a JSONata expression nor an array of distinct non-2xx response keys other than default, such as 404 or 5XX",
 );
 const UNDEFINED: Unacted = Unacted::Invalid(
-    "it holds a member the kind does not define; the members are path, method, media, input, output, failure and members beginning x-",
-);
-const UNDEFINED_31: Unacted = Unacted::Invalid(
     "it holds a member the kind does not define; the members are path, method, media, responseMedia, input, output, failure and members beginning x-",
 );
 const TARGET: Unacted = Unacted::Invalid("it lacks path or method, which name the target");
@@ -194,7 +191,7 @@ fn token(name: &str) -> bool {
 }
 impl<'a> BindingData<'a> {
     /// Read binding data. An invalid member outranks an expression.
-    pub fn read(data: JsonRef<'a>, kind: crate::Kind) -> Result<Self, Unacted> {
+    pub fn read(data: JsonRef<'a>) -> Result<Self, Unacted> {
         let members = data.members().ok_or(NOT_OBJECT)?;
         let mut names = BTreeSet::new();
         let (mut path, mut method, mut media, mut input, mut failure, mut output) =
@@ -227,7 +224,7 @@ impl<'a> BindingData<'a> {
                             .ok_or(MEDIA)?,
                     );
                 }
-                "responseMedia" if kind == crate::Kind::OpenApi31 => {
+                "responseMedia" => {
                     response_media = Some(
                         value
                             .as_str()
@@ -265,13 +262,7 @@ impl<'a> BindingData<'a> {
                     _ => return Err(FAILURE),
                 },
                 _ if name.starts_with("x-") => {}
-                _ => {
-                    return Err(if kind == crate::Kind::OpenApi31 {
-                        UNDEFINED_31
-                    } else {
-                        UNDEFINED
-                    });
-                }
+                _ => return Err(UNDEFINED),
             }
         }
         let (Some(path), Some(method)) = (path, method) else {
@@ -393,7 +384,7 @@ mod tests {
 
     fn read(text: &str) -> Result<(), Unacted> {
         let value = JsonValue::parse(text).unwrap();
-        BindingData::read(value.view(), crate::Kind::OpenApi31).map(|_| ())
+        BindingData::read(value.view()).map(|_| ())
     }
 
     #[test]
@@ -457,7 +448,7 @@ mod tests {
         // An invalid member outranks an expression.
         assert_eq!(
             read(r#"{"path":"/a","method":"get","output":"$","other":1}"#),
-            Err(UNDEFINED_31)
+            Err(UNDEFINED)
         );
     }
 
@@ -466,7 +457,7 @@ mod tests {
         let value =
             JsonValue::parse(r#"{"path":"/a","method":"get","failure":["404","5XX","3XX"]}"#)
                 .unwrap();
-        let data = BindingData::read(value.view(), crate::Kind::OpenApi31).unwrap();
+        let data = BindingData::read(value.view()).unwrap();
         for (status, mapped) in [
             (404, true),
             (403, false),

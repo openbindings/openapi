@@ -676,3 +676,103 @@ async fn a_rename_cannot_turn_an_authored_subset_into_a_generated_map() {
         assert_unstable_repair(&result);
     }
 }
+
+fn stockroom(parameters: &[(&str, &str)]) -> Value {
+    let parameters: Vec<_> = parameters
+        .iter()
+        .map(|(location, name)| json!({"in":location,"name":name,"schema":{"type":"string"}}))
+        .collect();
+    json!({"/items":{"get":{"operationId":"browseLocation","parameters":parameters,
+        "responses":{"204":{"description":"empty"}}}}})
+}
+
+#[tokio::test]
+async fn an_authored_warehouse_slot_follows_its_parameter_to_a_header() {
+    for (kind, version) in KINDS {
+        for slot in [json!("location"), json!({"const":"east"})] {
+            let paths = stockroom(&[("query", "warehouse"), ("query", "limit")]);
+            let (_, mut doc, _) = pull(&document(kind, version, paths), None).await;
+            let binding = "browseLocation.api";
+            doc["bindings"][binding]["data"]["input"] =
+                json!({"query":{"limit":"max","warehouse":slot}});
+            let mut properties = json!({"max":{"type":"string"}});
+            if slot.is_string() {
+                properties["location"] = json!({"type":"string"});
+            }
+            doc["operations"]["browseLocation"]["input"]["properties"] = properties;
+            replace_paths(
+                &mut doc,
+                stockroom(&[("header", "warehouse"), ("query", "limit")]),
+            );
+            let (result, prospective, _) = pull(&doc, None).await;
+            let row = existing(&result, binding);
+            assert_eq!(row["status"], "stale");
+            assert_eq!(row["change"], "dangerous");
+            assert_eq!(
+                row["proposal"]["data"]["input"],
+                json!({"query":{"limit":"max"},"header":{"warehouse":slot}})
+            );
+            assert!(row["proposal"].get("input").is_none(), "{row}");
+            assert_eq!(prospective["bindings"], doc["bindings"]);
+            apply(&mut doc, row);
+            assert_eq!(
+                existing(&pull(&doc, None).await.0, binding)["status"],
+                "current"
+            );
+            let seen = wire::Seen::default();
+            let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+            let request = openbindings_invocation::BindingRequest::new(
+                sdk::conformant(&doc.to_string()),
+                binding,
+            );
+            sdk::values(&provider, request, &[r#"{"location":"east","max":"2"}"#])
+                .await
+                .unwrap();
+            assert_eq!(seen.borrow()[0].header("warehouse"), Some("east"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_or_unsendable_slot_moves_keep_the_ordinary_repair() {
+    let binding = "browseLocation.api";
+    for (map, destinations, expected_header) in [
+        // Two sources for the same destination.
+        (
+            json!({"query":{"warehouse":"location"},"cookie":{"warehouse":"area"}}),
+            vec![("header", "warehouse")],
+            json!(null),
+        ),
+        // Two possible destinations.
+        (
+            json!({"query":{"warehouse":"location"}}),
+            vec![("header", "warehouse"), ("cookie", "warehouse")],
+            json!(null),
+        ),
+        // An authored destination, including a differently cased header spelling.
+        (
+            json!({"query":{"warehouse":"location"},"header":{"Warehouse":"held"}}),
+            vec![("header", "warehouse")],
+            json!({"Warehouse":"held"}),
+        ),
+        // This constant was legal in a query but cannot become an HTTP field value.
+        (
+            json!({"query":{"warehouse":{"const":"two\nlines"}}}),
+            vec![("header", "warehouse")],
+            json!(null),
+        ),
+    ] {
+        let mut paths = destinations;
+        paths.push(("query", "limit"));
+        let (_, mut doc, _) = pull(&document(KIND_31, "3.1.2", stockroom(&paths)), None).await;
+        doc["bindings"][binding]["data"]["input"] = map;
+        doc["bindings"][binding]["data"]["input"]["query"]["limit"] = json!("max");
+        let (result, _, _) = pull(&doc, None).await;
+        let row = existing(&result, binding);
+        assert_eq!(row["status"], "stale", "{row}");
+        let repaired = &row["proposal"]["data"]["input"];
+        assert_eq!(repaired["query"], json!({"limit":"max"}));
+        assert_eq!(repaired["header"], expected_header, "{row}");
+        assert!(repaired["cookie"].get("warehouse").is_none());
+    }
+}

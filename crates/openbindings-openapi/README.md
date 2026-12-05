@@ -376,7 +376,7 @@ add the request media, member maps and response keys:
 | `path` | A string starting with `/` | An exact key of the entry document's Paths Object |
 | `method` | `get`, `put`, `post`, `delete`, `options`, `head`, `patch` or `trace` | The Path Item field holding the target |
 | `media` | A concrete media type, not a range, with no CR, LF or `boundary` parameter | The request content's media type, when the declarations do not decide it ([request media](#request-media)) |
-| `responseMedia` (3.1) | A concrete media type with no `*`, CR, LF or `q` parameter | Selects the representation of final 2xx content (OA31-024, OA31-105, OA31-117) |
+| `responseMedia` | A concrete media type with no `*`, CR, LF or `q` parameter | Selects the representation of final 2xx content (OA31-024, OA31-105, OA31-117) |
 | `input` | A member map, or a JSONata string | How the operation's input becomes the native request ([the native request](#the-native-request)) |
 | `output` | A member map, or a JSONata string | How a final 2xx becomes the output value ([outcomes](#outcomes)) |
 | `failure` | Distinct response keys for 3xx, 4xx or 5xx (`"404"`, `"4XX"`), or a JSONata string | Which final non-2xx responses become output values ([outcomes](#outcomes)) |
@@ -896,7 +896,7 @@ part as in 3.1.
 
 ### Fields the kinds set
 
-- With the 3.1 binding member `responseMedia`, **`Accept`** lists the selected type and
+- With the binding member `responseMedia`, **`Accept`** lists the selected type and
   media for statuses selected by an array `failure`. Exact status declarations take
   precedence over a range and then `default`. At least one effective 2xx content key
   must match the selection. A final 2xx with content must match its type, subtype and
@@ -1417,7 +1417,7 @@ caller can choose the host ([destinations](#embedding)). The source data schema 
 `openapi` names the kind's minor version, or a string of JSON or YAML text) and
 `location` (an absolute URI with no fragment), at least one of them, as an `anyOf` of
 `required` clauses. The binding data schema describes `path`, a lowercase `method`,
-request `media`, success `responseMedia` under 3.1, `input` and `output` each as a member map or a JSONata string, and `failure` as
+request `media`, success `responseMedia`, `input` and `output` each as a member map or a JSONata string, and `failure` as
 distinct 3xx, 4xx or 5xx response keys or a JSONata string. Both schemas are closed but for members
 beginning `x-`, matching what the kinds admit. The binding schema includes the kinds'
 JSONata expressions, which this adapter refuses until it has an evaluator.
@@ -1550,7 +1550,8 @@ kinds' own choice is a form
 no body is offered under, the only key declared, a required body omits the target as
 `form-body-unimplemented`, or as `request-body-dialect-unusable`, naming OA31-079, when a
 property schema of another dialect makes the body unusable, or under the form rule that
-makes the body unusable (`form-content-type-unusable`, `form-header-unusable`,
+makes the body unusable (`form-body-non-object` under OA31-073 when the schema excludes
+objects, `form-content-type-unusable`, `form-header-unusable`,
 `form-part-unsendable`), and an optional one is left
 out of the input and the binding and disclosed as `request-body-not-sendable`. The pull's choice and its projection ask the
 one test the content writer answers, and a call and a pull's repair proposals check a
@@ -1564,10 +1565,15 @@ array of such strings, since its value is the canonical Base64 of the octets sen
 
 ### Output
 
-For a 3.1 target that offers multiple success representations, pull writes a concrete
+For a target that offers multiple success representations, pull writes a concrete
 `responseMedia` and projects the matching success schemas. It prefers application/json,
 then other JSON, text, then bytes, breaking ties by canonical spelling. It leaves the
-selector absent for a single representation or when every key is a range.
+selector absent for a single concrete representation. If the only success content key
+is `*/*` or `application/*`, pull selects `application/json` when each schema under
+that key declares an object, array, number, integer or boolean type, including through
+a reference. The type may also admit null. A schema that admits a string, an empty
+schema or an absent schema leaves the output untyped, with a loss in the report.
+Other sets of ranges leave the selector absent.
 
 The output comes from the documented success responses: each exact 2xx code in
 ascending order, then `2XX` or a `default` that can cover a remaining 2xx status. Each response's
@@ -1575,7 +1581,7 @@ media keys give what the kinds' response reading (OA31-121) yields for content o
 type: a JSON type, `application/json`, `text/json` or any `+json` subtype, its schema
 (any value without one); `text/*`, or any other type with a `charset` parameter, a form or multipart
 type included, `{"type": "string"}`; and any other type
-`{"type": "string", "contentEncoding": "base64"}`. A media range gives any value, since
+`{"type": "string", "contentEncoding": "base64"}`. Without a selection, a media range gives any value, since
 the types it matches include a `+json` subtype and types with a `charset`, whose content
 is read differently. A 204 or 205, and every response to HEAD, contributes nothing, so an operation
 whose successes carry no content has no output. One schema is the output; several distinct
@@ -1590,15 +1596,16 @@ key grammar; a whole resource under its file name; anything else under the last 
 its pointer, `_2` and so on resolving a clash. The entry document's components claim their
 names first: each name already in the key grammar is its own key, then the others, made to
 fit, claim theirs in the order of their pointers, so neither depends on document order.
-Other schemas claim theirs as projection reaches them, which follows document order. `readOnly` properties are left out of request-side
-schemas and `writeOnly` properties out of response-side ones, with their entries in
-`required`; a schema whose request or response side differs from it, itself or through a
-schema it reaches, is relocated again under `<key>-Input` or `<key>-Output`, so
-`StorageAccount-Input` omits the server's `id` and `StorageAccount-Output` the client's
-secret, while a schema neither side changes is written once. No `$id`, `$anchor`,
+Other schemas claim theirs as projection reaches them, which follows document order.
+Under 3.1, request schemas keep `readOnly` properties with their annotation and remove
+their names from `required`. Under 3.0, request schemas omit those properties. Response
+schemas omit `writeOnly` properties and their requirements under both kinds. A schema
+that changes on either side, directly or through a reference, gets a `<key>-Input` or
+`<key>-Output` copy. Other references share the original key. No `$id`, `$anchor`,
 `$dynamicAnchor`, `$schema`, `$defs` or network reference is ever written, and OpenAPI's
-`discriminator`, whose mapping holds OpenAPI references, is left out. OpenAPI 3.0 schemas
-are written as JSON Schema 2020-12: `nullable: true` beside a `type` adds `"null"`,
+`discriminator`, whose mapping holds OpenAPI references, is left out. Pull writes a Schema Object's `example` in the 2020-12 `examples` array.
+If the array already exists, pull appends the sample only when it is new.
+OpenAPI 3.0 schemas are written as JSON Schema 2020-12: `nullable: true` beside a `type` adds `"null"`,
 boolean `exclusiveMinimum` and `exclusiveMaximum` take their numeric form, a Reference
 Object's siblings are dropped, and keywords 3.0 does not define are not written, so none
 gains a meaning it did not have. What cannot be carried is left out and the addition
@@ -1734,6 +1741,13 @@ as when two distinct inputs now share one path parameter, pull reports
 pull would treat the repaired map as generated and replace a name or slot it
 was meant to preserve. That can happen when the author gave a query input a
 location-qualified name or deliberately omitted an optional parameter.
+
+For an author's member map on the same path and method, pull also follows a
+parameter's name across locations. When one slot loses its parameter and exactly one
+parameter with that name is declared elsewhere, pull proposes moving the slot. The
+destination must be unoccupied and the resulting binding must be usable. The proposal
+keeps the author's input member or constant and carries the usual change classification.
+Ambiguous moves use the ordinary repair.
 
 When both path checks miss, pull looks for an unbound target whose `operationId` as
 written supplies its operation key. Its generated binding key, including the pull's

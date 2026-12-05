@@ -895,6 +895,8 @@ async fn a_parameter_schema_is_carried_whole_with_its_annotations_and_constraint
                 .unwrap();
             assert!(first.lossless(), "{version} {schema}");
             let mut expected = schema.clone();
+            expected.as_object_mut().unwrap().remove("example");
+            expected["examples"] = json!(["parcel"]);
             if let Some(dropped) = carried {
                 expected.as_object_mut().unwrap().remove(dropped);
             }
