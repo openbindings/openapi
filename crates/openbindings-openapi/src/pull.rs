@@ -1020,6 +1020,23 @@ impl<'a> Pull<'a> {
             .filter(|map| generated_map(*map, projection, profile));
         let generated = written.filter(|_| !other_key);
         if let Some(map) = generated {
+            // A path rename can erase the only evidence that the author chose
+            // these slots. An exact pull would then replace an otherwise usable
+            // map, adding optional inputs the author deliberately omitted.
+            if matches!(identity, targets::Identity::Template)
+                && projection.data.get("input").is_some_and(|written| {
+                    written.to_owned().semantic_eq(&map.to_owned()) != Some(true)
+                })
+                && original
+                    .get("input")
+                    .is_some_and(|old| !generated_map(old, projection, profile))
+                && wire(raw.view(), &data, profile, projection).is_none()
+            {
+                return unassessed(
+                    "binding-repair-unavailable",
+                    "After the path rename, pull would read the authored member map as generated and replace its slots on the next pull. It cannot propose a repair that preserves this map.",
+                );
+            }
             let current = meaningful(raw.view(), authored_media, own_response)?.semantic_eq(
                 &meaningful(projection.data.view(), authored_media, own_response)?,
             ) == Some(true);
@@ -2705,6 +2722,13 @@ fn generated_map(map: JsonRef<'_>, projection: &Projection, profile: &analysis::
     let Some(members) = map.members() else {
         return false;
     };
+    // A template rename keeps the caller's names in every location. Even a name
+    // like query_sort can be authored. Keep it when the present slot still uses
+    // it and the projection would bind that slot to another input member.
+    let has_path_slots = map
+        .get("path")
+        .and_then(|p| p.members())
+        .is_some_and(|p| p.len() > 0);
     members.into_iter().all(|member| {
         let Some(location) = member.name.as_str() else {
             return false;
@@ -2727,7 +2751,7 @@ fn generated_map(map: JsonRef<'_>, projection: &Projection, profile: &analysis::
                 let Some(member) = slot.value.as_str() else {
                     return false;
                 };
-                if location == "path"
+                if has_path_slots
                     && let Some(current) =
                         projected_slot(projected, location, name).and_then(|s| s.as_str())
                     && member != current

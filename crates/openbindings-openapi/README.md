@@ -1727,10 +1727,16 @@ Pull first matches an existing binding of the source by its exact `path` and `me
 If no operation is there, it checks for the same method at a path that differs only
 in its template names (OA31-027). A stale proposal takes the new path and maps each
 path parameter to the value that supplied its old position. Swapping two names keeps
-the two values in order. The other slots of the member map keep their values. A
+the two values in order. The other slots of the member map keep their values. For a map with path slots, pull
+keeps a parameter's existing input member if its current projection would give that
+slot a different member name, including a location-qualified name. A
 JSONata binding stays unassessed. If a member map cannot express the old inputs,
 as when two distinct inputs now share one path parameter, pull reports
-`binding-repair-unavailable`.
+`binding-repair-unavailable`. The same reason applies when the rename erases
+the distinction between an authored map and a generated one. For example, a map
+can deliberately omit an optional query parameter. If the next pull would read
+the repaired map as generated and add the omitted slot, it leaves the binding
+unassessed.
 
 When both path checks miss, pull looks for an unbound target whose `operationId` as
 written supplies its operation key. Its generated binding key, including the pull's

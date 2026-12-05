@@ -1,6 +1,8 @@
 //! Pull follows an upstream move and judges the proposed binding on the next pull.
 #[path = "support/sdk.rs"]
 mod sdk;
+#[path = "support/wire.rs"]
+mod wire;
 
 use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
 use openbindings_source_pull::{CancellationToken, PullRequest, SourcePullerExt};
@@ -491,5 +493,131 @@ async fn input_only_rename_evidence_follows_schema_references_and_the_prefix() {
         let (again, _, _) = pull(&doc, Some("stock_")).await;
         assert_eq!(again["report"]["added"][0]["reused"], true);
         assert_eq!(again["report"]["added"][0]["operation"], "stock_old");
+    }
+}
+
+#[tokio::test]
+async fn a_rename_preserves_a_generated_looking_query_member() {
+    for (kind, version) in KINDS {
+        let paths = |name| {
+            let mut op = target("read", &[name]);
+            op["parameters"].as_array_mut().unwrap().push(json!({
+                "in":"query", "name":"sort", "schema":{"type":"string"}
+            }));
+            json!({(format!("/pots/{{{name}}}")):{"get":op}})
+        };
+        let (_, mut doc, _) = pull(&document(kind, version, paths("pot")), None).await;
+        // The new path parameter already has the name this caller supplies. The
+        // unchanged query map happens to look like a generated, qualified name.
+        doc["bindings"]["read.api"]["data"]["input"] =
+            json!({"path":{"pot":"id"},"query":{"sort":"query_sort"}});
+        doc["operations"]["read"]["input"] = json!({"type":"object","properties":{
+            "id":{"type":"string"}, "query_sort":{"type":"string"}
+        },"required":["id"],"additionalProperties":false});
+        assert_eq!(
+            existing(&pull(&doc, None).await.0, "read.api")["status"],
+            "current"
+        );
+        replace_paths(&mut doc, paths("id"));
+        let (result, _, _) = pull(&doc, None).await;
+        let row = existing(&result, "read.api");
+        assert_eq!(
+            row["proposal"],
+            json!({"data":{
+                "path":"/pots/{id}","method":"get","input":{"path":{"id":"id"},"query":{"sort":"query_sort"}}
+            }})
+        );
+        apply(&mut doc, row);
+        assert_eq!(
+            existing(&pull(&doc, None).await.0, "read.api")["status"],
+            "current"
+        );
+        let seen = wire::Seen::default();
+        let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+        let request = openbindings_invocation::BindingRequest::new(
+            sdk::conformant(&doc.to_string()),
+            "read.api",
+        );
+        sdk::values(
+            &provider,
+            request,
+            &[r#"{"id":"ochre","query_sort":"asc"}"#],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            seen.borrow()[0].target,
+            "https://api.example.test/pots/ochre?sort=asc"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_rename_that_cannot_preserve_slot_values_has_no_repair() {
+    for (kind, version) in KINDS {
+        let original = json!({"/pots/{first}/{second}":{"get":target("read",&["first","second"])}});
+        let (_, mut doc, _) = pull(&document(kind, version, original), None).await;
+        // Distinct input members cannot both supply the same new parameter.
+        replace_paths(
+            &mut doc,
+            json!({"/pots/{id}/{id}":{"get":target("read",&["id"])}}),
+        );
+        for native in [false, true] {
+            if native {
+                // With native input the old values are nested below path. A member map
+                // can select only top-level members.
+                doc["bindings"]["read.api"]["data"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("input");
+                replace_paths(
+                    &mut doc,
+                    json!({"/pots/{a}/{b}":{"get":target("read",&["a","b"])}}),
+                );
+            }
+            let (result, _, _) = pull(&doc, None).await;
+            let row = existing(&result, "read.api");
+            assert_eq!(row["status"], "unassessed");
+            assert_eq!(
+                row["reasonCode"],
+                "openbindings.openapi.binding-repair-unavailable"
+            );
+            assert!(row.get("proposal").is_none());
+            assert_eq!(result["additions"], json!({}));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_rename_cannot_turn_an_authored_subset_into_a_generated_map() {
+    for (kind, version) in KINDS {
+        let paths = |name| {
+            let mut op = target("read", &[name]);
+            op["parameters"].as_array_mut().unwrap().push(json!({
+                "in":"query", "name":"sort", "schema":{"type":"string"}
+            }));
+            json!({(format!("/pots/{{{name}}}")):{"get":op}})
+        };
+        let (_, mut doc, _) = pull(&document(kind, version, paths("pot")), None).await;
+        // The new path parameter already has the name this caller supplies. The
+        // authored map deliberately omits an optional query parameter.
+        doc["bindings"]["read.api"]["data"]["input"] = json!({"path":{"pot":"id"}});
+        doc["operations"]["read"]["input"] = json!({"type":"object","properties":{
+            "id":{"type":"string"}
+        },"required":["id"],"additionalProperties":false});
+        assert_eq!(
+            existing(&pull(&doc, None).await.0, "read.api")["status"],
+            "current"
+        );
+        replace_paths(&mut doc, paths("id"));
+        let (result, _, _) = pull(&doc, None).await;
+        let row = existing(&result, "read.api");
+        assert_eq!(row["status"], "unassessed");
+        assert_eq!(
+            row["reasonCode"],
+            "openbindings.openapi.binding-repair-unavailable"
+        );
+        assert!(row.get("proposal").is_none());
+        assert_eq!(result["additions"], json!({}));
     }
 }
