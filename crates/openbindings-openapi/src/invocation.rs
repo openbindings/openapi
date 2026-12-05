@@ -1200,7 +1200,7 @@ fn unsendable_message(sent: &str, at: Option<&str>, why: &crate::content::Unsend
 /// expand to a concrete Paths key, a constant body's content, and the client's totals over
 /// the constants and the `Accept` line, which every call holds. The query names the
 /// constants emit, which a credential cannot share, are returned with those totals.
-fn constant_defects<'d>(
+pub(crate) fn constant_defects<'d>(
     data: &BindingData<'d>,
     p: &analysis::Prepared,
     profile: &analysis::Profile,

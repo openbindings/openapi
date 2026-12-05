@@ -312,7 +312,7 @@ impl<T> OpenApi<T> {
             key_prefix,
             &prepared,
             control,
-            self.options.result_bytes,
+            &self.options,
             projections,
             relocated,
         )?;
@@ -479,7 +479,8 @@ struct Pull<'a> {
     source: &'a str,
     key_prefix: &'a str,
     prepared: &'a analysis::Prepared,
-    control: &'a dyn WorkControl,
+    control: &'a CancellationToken,
+    options: &'a crate::Options,
     /// Each target's projection, by its position; `None` for an unsupported target.
     projections: Vec<Option<Result<Projection, &'static str>>>,
     relocated: BTreeMap<String, Relocated>,
@@ -535,8 +536,8 @@ impl<'a> Pull<'a> {
         request: &'a PullRequest,
         key_prefix: &'a str,
         prepared: &'a analysis::Prepared,
-        control: &'a dyn WorkControl,
-        report: usize,
+        control: &'a CancellationToken,
+        options: &'a crate::Options,
         projections: Vec<Option<Result<Projection, &'static str>>>,
         relocated: BTreeMap<String, Relocated>,
     ) -> Result<Self, Error> {
@@ -586,8 +587,9 @@ impl<'a> Pull<'a> {
             added: Vec::new(),
             existing: Vec::new(),
             omitted: Vec::new(),
-            report,
-            sides: std::cell::Cell::new(report),
+            options,
+            report: options.result_bytes,
+            sides: std::cell::Cell::new(options.result_bytes),
             judged: RefCell::default(),
             mapped: RefCell::default(),
             classified: RefCell::default(),
@@ -1082,7 +1084,13 @@ impl<'a> Pull<'a> {
         } else {
             // The author's map, repaired where the wire now requires it, is judged through
             // itself: the input it gives the target now is the input pull would write.
-            let repaired = match wire(raw.view(), &data, profile, projection).map(|f| f.text()) {
+            let repaired = match self.repair_wire(
+                raw.view(),
+                &data,
+                profile,
+                projection,
+                matches!(identity, targets::Identity::Exact),
+            )? {
                 // A repair is proposed only when a call would admit the binding it leaves.
                 Some(fixed) if !usable(&fixed, profile) => {
                     proposal.unassessed(
@@ -1278,6 +1286,47 @@ impl<'a> Pull<'a> {
             ("proposal", object(fields)?),
             ("message", text(&message)?),
         ]))
+    }
+
+    /// Try the location move with the same input-independent constant checks a call uses.
+    /// Fall back to the ordinary repair if the binding cannot be sent.
+    fn repair_wire(
+        &self,
+        raw: JsonRef<'_>,
+        data: &BindingData<'_>,
+        profile: &analysis::Profile,
+        projection: &Projection,
+        exact: bool,
+    ) -> Result<Option<String>, Error> {
+        let moves = data
+            .input
+            .filter(|_| exact)
+            .map(|map| moved_slots(map, profile))
+            .unwrap_or_default();
+        let repair =
+            |moves: &MovedSlots<'_>| wire(raw, data, profile, projection, moves).map(|f| f.text());
+        let moved = if moves.is_empty() {
+            None
+        } else {
+            repair(&moves).filter(|fixed| {
+                let Ok(value) = JsonValue::parse(fixed) else {
+                    return false;
+                };
+                BindingData::read(value.view()).is_ok_and(|data| {
+                    data.unusable(profile).is_none()
+                        && crate::invocation::constant_defects(
+                            &data,
+                            self.prepared,
+                            profile,
+                            self.options,
+                            self.control,
+                        )
+                        .is_ok()
+                })
+            })
+        };
+        check(self.control)?;
+        Ok(moved.or_else(|| repair(&MovedSlots::new())))
     }
 
     /// Judge one side pull writes for a binding, `side`, against the operation's input or
@@ -2884,6 +2933,53 @@ fn with_authored(
     Ok(out)
 }
 
+/// The original slot for each unoccupied destination with exactly one source.
+type MovedSlots<'a> = BTreeMap<(&'static str, String), JsonRef<'a>>;
+
+fn slot_name(location: &str, name: &str) -> String {
+    if location == "header" {
+        name.to_ascii_lowercase()
+    } else {
+        name.to_owned()
+    }
+}
+
+fn moved_slots<'a>(map: JsonRef<'a>, profile: &analysis::Profile) -> MovedSlots<'a> {
+    let mut candidates = BTreeMap::new();
+    for from in LOCATIONS {
+        for slot in map
+            .get(from)
+            .and_then(|m| m.members())
+            .into_iter()
+            .flatten()
+        {
+            let Some(name) = slot.name.as_str() else {
+                continue;
+            };
+            if profile.declares(from, name) {
+                continue;
+            }
+            let mut destinations = LOCATIONS
+                .into_iter()
+                .filter(|to| profile.declares(to, name));
+            let Some(to) = destinations.next() else {
+                continue;
+            };
+            if destinations.next().is_some() || projected_slot(Some(map), to, name).is_some() {
+                continue;
+            }
+            candidates
+                .entry((to, slot_name(to, name)))
+                .and_modify(|value| *value = None)
+                .or_insert(Some(slot.value));
+        }
+    }
+    candidates
+        .into_iter()
+        .filter_map(|(key, slot)| Some((key, slot?)))
+        .collect()
+}
+
 /// The binding data an author's input side needs now that the wire requires it, or `None`
 /// when it needs nothing: slots naming parameters the target no longer declares, and a
 /// `body` slot without a request body, are removed; each required parameter without a slot,
@@ -2894,6 +2990,7 @@ fn wire(
     data: &BindingData<'_>,
     profile: &analysis::Profile,
     projection: &Projection,
+    moves: &MovedSlots<'_>,
 ) -> Option<J> {
     let mut changed = false;
     let mut members: Vec<(String, J)> = Vec::new();
@@ -2929,25 +3026,15 @@ fn wire(
                 let Some(name) = slot.name.as_str() else {
                     continue;
                 };
-                if !requires(profile, location, name) {
+                let moved = moves.get(&(location, slot_name(location, name)));
+                if moved.is_none() && !requires(profile, location, name) {
                     continue;
                 }
-                let present = map.get(location).is_some_and(|slots| {
-                    slots.members().into_iter().flatten().any(|s| {
-                        s.name.as_str().is_some_and(|n| {
-                            if location == "header" {
-                                n.eq_ignore_ascii_case(name)
-                            } else {
-                                n == name
-                            }
-                        })
-                    })
-                });
-                if present {
+                if projected_slot(Some(map), location, name).is_some() {
                     continue;
                 }
                 changed = true;
-                let value = J::Raw(slot.value.text().to_owned());
+                let value = J::Raw(moved.copied().unwrap_or(slot.value).text().to_owned());
                 match locations.iter_mut().find(|(l, _)| l == location) {
                     Some((_, J::Obj(slots))) => slots.push((name.to_owned(), value)),
                     _ => locations

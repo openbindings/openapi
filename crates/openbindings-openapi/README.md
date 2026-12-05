@@ -1742,6 +1742,13 @@ pull would treat the repaired map as generated and replace a name or slot it
 was meant to preserve. That can happen when the author gave a query input a
 location-qualified name or deliberately omitted an optional parameter.
 
+For an author's member map on the same path and method, pull also follows a
+parameter's name across locations. When one slot loses its parameter and exactly one
+parameter with that name is declared elsewhere, pull proposes moving the slot. The
+destination must be unoccupied and the resulting binding must be usable. The proposal
+keeps the author's input member or constant and carries the usual change classification.
+Ambiguous moves use the ordinary repair.
+
 When both path checks miss, pull looks for an unbound target whose `operationId` as
 written supplies its operation key. Its generated binding key, including the pull's
 key prefix and source suffix, must equal the absent binding's key. Pull proposes the

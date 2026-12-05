@@ -2,6 +2,9 @@
 
 ## Working draft
 
+- Pull proposes moving an authored slot when one parameter of the same name
+  moves location on its target and the binding remains usable (AL-068).
+
 - Pull excludes a required form body whose schema admits no object (OA31-073,
   AL-076). An optional body can be left out and another usable media key can be chosen.
 
