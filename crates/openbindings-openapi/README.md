@@ -15,7 +15,7 @@ A host names this crate alone. It re-exports what a transport and the options ne
 the one client revision it is built with: `Cancellation`, `Diagnostic`, `Header`,
 `Outcome`, `Limits`, `GraphLimits`, `ResourceInput`, and the client's `transport` and
 `diagnostics` modules. A transport companion, the client's reqwest companion on a native
-host or its Fetch companion in a Worker, must come from that same revision (`b49a5b9`
+host or its Fetch companion in a Worker, must come from that same revision (`d58543d4`
 today), or its types are not these.
 
 **One source, one transport.** An `OpenApi` provider holds one source's analysis and, once
@@ -288,7 +288,7 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus runs beside
 it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 451 vectors give 383 passes and 67 refusals, with 1 known difference,
+the 3.1 corpus's 451 vectors give 384 passes and 66 refusals, with 1 known difference,
 and the 3.0 delta corpus's 60 vectors give 57 passes and 3 refusals. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` or `tests/fixtures/conformance-30/COVERAGE.txt`.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
@@ -1379,9 +1379,7 @@ serialization, without the fragment, as the kinds do (OA31-114).
   header for any member, and a pull does not offer a required body holding one and offers
   an optional one without its body; a member the schema does not declare, for which the
   client reads such a schema, is refused when sent, so a schema declaring no member then
-  offers no body. One index refusal is left to the
-  client, after any challenge: a relative `$id` with no base to resolve against, such as
-  one in a document embedded without `location`. It also takes
+  offers no body. The client takes
   a part, and frames a body, only in UTF-8, so a part whose media type names
   `charset=us-ascii`, which the kinds send when its text is ASCII, and a body whose
   `multipart/form-data` media type names any charset but UTF-8, refuse here before any
@@ -1702,24 +1700,25 @@ offer that a kind rule makes unsendable, which the operation's input leaves out:
 `excluded` omission with no `item`, `reasonCode` `openbindings.openapi.parameter-not-sendable`,
 the rule, and `details` holding the target's pointer, the parameter's `in` and `name`.
 
-The adapter fetches nothing, so a reference to a resource the host did not supply
-(`Options::resources`, OA31-016) does not resolve here, and a relative one in a source with
-no `location` has no base and cannot be resolved at all (OA31-020). A schema a reference
-reaches whose `$id` is relative has no base to resolve that `$id` against in such a source
-either (OA31-011), so this implementation does not resolve it, though the reference itself,
-a fragment alone for instance, would resolve; the kinds do not say whether such a schema is
-a defect. An omission names what
-the declarations its target depends on need: its parameters at both levels and their
-schemas, its request body and its media's schemas, its Response Objects and the security
-schemes its requirements name. A `schema-not-projected` disclosure names what the schemas
+An OpenAPI 3.1 description embedded without `location` has a private base for its
+Schema Objects (OA31-011). Pull can project a schema with a relative `$id` when a
+reference reaches it by that identifier or by its JSON Pointer. A relative OpenAPI
+reference that needs a document base still requires `location` (OA31-020). Relative
+server URLs still need a retrieval URI or a base URL supplied by the caller. The host
+supplies external resources through `Options::resources` (OA31-016).
+
+An omission names missing resources for the declarations its target depends on. These
+include its parameters at both levels and their schemas, its request body and its media's
+schemas, its Response Objects and the security schemes its requirements name.
+A `schema-not-projected` disclosure names what the schemas
 it left out need, and a `request-body-not-sendable` one what the request body needs. Each
 resource is named by its absolute URI, resolved against the base of the document or
 schema holding the reference (OA31-019), with its fragment and without userinfo. The report gives the source pointer. Each loss or omission that names missing files also lists
 their fragment-free URIs in `details.inventory.requiredResources`. A relative file with no
-base uses its relative spelling. When an offered input lacks an external schema, the warning explains how to bundle the description and pull it again to check the input. Each
-reference with no base is named as written, as is each relative `$id` with no base,
-in place of the reference that reaches its schema. The classification and code stay what they
-were: the target is still omitted, or the schema still left out. A report is exhaustive when the
+base uses its relative spelling. When an offered input lacks an external schema, the
+warning explains how to bundle the description and pull it again to check the input.
+For an unmatched relative schema reference under the private base, the report gives
+the authored reference and its pointer. A report is exhaustive when the
 supplied resources establish every interaction; otherwise its limitation is
 `openbindings.openapi.inventory-incomplete`, with the resources that would establish
 more.

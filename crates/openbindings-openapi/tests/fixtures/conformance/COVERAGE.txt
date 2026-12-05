@@ -26,7 +26,6 @@ Q235 profile document-retrieval-unimplemented
 Q248 profile literal-unicode-path-unimplemented
 Q254 profile document-retrieval-unimplemented
 Q275 profile adaptation-unimplemented
-Q316 profile needs client change: schema-only base -- An anonymous entry has no base to index a relative $id; a retrieval base also affects ordinary OpenAPI references and servers.
 Q327 profile adaptation-unimplemented
 Q328 profile adaptation-unimplemented
 Q329 profile adaptation-unimplemented

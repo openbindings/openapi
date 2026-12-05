@@ -1351,9 +1351,7 @@ const CLIENT_DIALECTS: [&str; 4] = [
 /// `$id`, when present, is a string naming a URI reference with no user information and no
 /// fragment, and whose `$anchor` and `$dynamicAnchor` are anchor names. `$schema` may stand
 /// only where a resource begins, at the Media Type schema or beside `$id`, and there names a
-/// dialect the client reads ([`CLIENT_DIALECTS`]). The index also resolves a relative `$id`
-/// against the schema's base, which this implementation does not track, so a relative one
-/// with no base is left to the client.
+/// dialect the client reads ([`CLIENT_DIALECTS`]). The client resolves relative identifiers.
 pub(super) fn indexed(schema: &Value, openapi30: bool, entry: bool) -> bool {
     match schema.kind() {
         ValueKind::Object => {}

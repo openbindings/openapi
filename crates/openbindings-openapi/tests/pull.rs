@@ -816,9 +816,8 @@ async fn what_an_unresolved_reference_needs_is_named_by_its_absolute_uri() {
     // (OA31-016) does not resolve here. A target whose declarations depend on one is still
     // omitted as before, and a schema that needs one is still left out, but each warning
     // names every such resource by its absolute URI, resolved against the base of the
-    // document holding the reference (OA31-019), with its fragment and source pointer. A relative
-    // reference in a document with no location cannot be resolved (OA31-020) and is named
-    // as written.
+    // document holding the reference (OA31-019), with its fragment and source pointer.
+    // An unresolved relative reference in an embedded document is named as written.
     let empty = json!({"204": {"description": "empty"}});
     let operations = json!({
         "/search": {"get": {
@@ -869,7 +868,7 @@ async fn what_an_unresolved_reference_needs_is_named_by_its_absolute_uri() {
             .unwrap()
             .to_owned()
     };
-    let lossy = |result: &openbindings_source_pull::PullResult, binding: &str, code: &str| {
+    let loss = |result: &openbindings_source_pull::PullResult, binding: &str, code: &str| {
         sdk::added(result)
             .iter()
             .find(|a| a["binding"] == binding)
@@ -877,7 +876,6 @@ async fn what_an_unresolved_reference_needs_is_named_by_its_absolute_uri() {
             .unwrap_or_default()
             .into_iter()
             .find(|l| l["reasonCode"] == format!("openbindings.openapi.{code}"))
-            .map(|l| l["message"].as_str().unwrap().to_owned())
             .unwrap_or_else(|| panic!("{binding} {code}: {:?}", sdk::added(result)))
     };
     for version in ["3.1.2", "3.0.4"] {
@@ -926,18 +924,9 @@ async fn what_an_unresolved_reference_needs_is_named_by_its_absolute_uri() {
                 "https://specs.example.test/api/v1/shared.json"
             ])
         );
-        let draft_entry = sdk::added(&result)
-            .into_iter()
-            .find(|e| e["binding"] == "draft.api")
-            .unwrap();
-        let body_loss = draft_entry["lossy"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|e| e["reasonCode"] == "openbindings.openapi.request-body-not-sendable")
-            .unwrap();
+        let draft = loss(&result, "draft.api", "request-body-not-sendable");
         assert_eq!(
-            files(body_loss),
+            files(&draft),
             json!(["https://specs.example.test/api/v1/note.json"])
         );
         let search = message(&omitted, "/paths/~1search/get");
@@ -971,25 +960,25 @@ async fn what_an_unresolved_reference_needs_is_named_by_its_absolute_uri() {
             "https://specs.example.test/api/v1/file.json",
             "/paths/~1attachments/post/requestBody/content/multipart~1form-data/schema/properties/file/$ref",
         );
-        let draft = lossy(&result, "draft.api", "request-body-not-sendable");
         once(
-            &draft,
+            draft["message"].as_str().unwrap(),
             "https://specs.example.test/api/v1/note.json",
             "/paths/~1drafts/post/requestBody/content/multipart~1form-data/schema/properties/text/$ref",
         );
-        let factions = lossy(&result, "factions.api", "schema-not-projected");
+        let faction_loss = loss(&result, "factions.api", "schema-not-projected");
+        let factions = faction_loss["message"].as_str().unwrap();
         assert!(!factions.contains("Bundle the description"));
         once(
-            &factions,
+            factions,
             "https://models.example.test/Meta.json#/x",
             "/paths/~1factions/get/responses/200/content/application~1json/schema/properties/meta/$ref",
         );
         once(
-            &factions,
+            factions,
             "https://specs.example.test/api/models/Faction.json",
             "/paths/~1factions/get/responses/200/content/application~1json/schema/properties/data/$ref",
         );
-        // Without a location, a relative reference has no base and is named as written.
+        // Without a location, these relative OpenAPI references have no base.
         let embedded = sdk::source_data(&document, None);
         let result = sdk::pulled(&OpenApi::default(), kind, &embedded).await;
         let json = sdk::result_json(&result);
@@ -1003,6 +992,9 @@ async fn what_an_unresolved_reference_needs_is_named_by_its_absolute_uri() {
             json!(["../common/limits.json", "./shared.json"])
         );
         let search = message(&omitted, "/paths/~1search/get");
+        assert!(search.contains(
+            r#"The relative reference "./shared.json#/components/parameters/Min" at "/paths/~1search/get/parameters/0/$ref" has no base (OA31-020)."#
+        ), "{search}");
         once(
             &search,
             "../common/limits.json#/components/parameters/Max",
@@ -1013,18 +1005,28 @@ async fn what_an_unresolved_reference_needs_is_named_by_its_absolute_uri() {
             "./shared.json#/components/parameters/Min",
             "/paths/~1search/get/parameters/0/$ref",
         );
-        let factions = lossy(&result, "factions.api", "schema-not-projected");
+        let faction_loss = loss(&result, "factions.api", "schema-not-projected");
+        let factions = faction_loss["message"].as_str().unwrap();
         assert!(!factions.contains("Bundle the description"));
         once(
-            &factions,
+            factions,
             "https://models.example.test/Meta.json#/x",
             "/paths/~1factions/get/responses/200/content/application~1json/schema/properties/meta/$ref",
         );
         once(
-            &factions,
+            factions,
             "../models/Faction.json",
             "/paths/~1factions/get/responses/200/content/application~1json/schema/properties/data/$ref",
         );
+        if kind == KIND_31 {
+            assert!(factions.contains(
+                r#"The reference "../models/Faction.json" at "/paths/~1factions/get/responses/200/content/application~1json/schema/properties/data/$ref" could not be resolved."#
+            ), "{factions}");
+            assert_eq!(
+                files(&faction_loss),
+                json!(["https://models.example.test/Meta.json"])
+            );
+        }
         // A resource the host supplies resolves, and nothing is named.
         let library = |name: &str| {
             json!({
@@ -1061,11 +1063,7 @@ async fn what_an_unresolved_reference_needs_is_named_by_its_absolute_uri() {
 }
 
 #[tokio::test]
-async fn a_relative_id_without_a_base_is_named_not_the_reference_that_reaches_it() {
-    // A same-document reference resolves without a base (OA31-020), but the schema it
-    // reaches declares a relative `$id`, which has no base in a source without a location
-    // (OA31-011). The schema is still left out; the disclosure names the `$id`, not the
-    // reference.
+async fn pull_projects_a_schema_with_a_relative_id_with_and_without_a_location() {
     let document = json!({
         "openapi": "3.1.0",
         "info": {"title": "Pets", "version": "1"},
@@ -1078,43 +1076,33 @@ async fn a_relative_id_without_a_base_is_named_not_the_reference_that_reaches_it
         }}},
         "components": {"schemas": {
             "Pet": {"type": "object", "properties": {
-                "category": {"$ref": "#/components/schemas/Category"}
+                "category": {"$ref": "#/components/schemas/Category"},
+                "byId": {"$ref": "/schemas/category"}
             }},
             "Category": {"$id": "/schemas/category", "type": "object"}
         }}
     });
-    let embedded = sdk::source_data(&document, None);
-    let result = sdk::pulled(&OpenApi::default(), KIND_31, &embedded).await;
-    let added = sdk::added(&result);
-    let lossy = added
-        .iter()
-        .find(|a| a["binding"] == "getPet.api")
-        .and_then(|a| a["lossy"].as_array().cloned())
-        .unwrap_or_default();
-    let message = lossy
-        .iter()
-        .find(|l| l["reasonCode"] == "openbindings.openapi.schema-not-projected")
-        .and_then(|l| l["message"].as_str())
-        .unwrap_or_else(|| panic!("{added:?}"));
-    assert!(
-        message.ends_with(
-            r#"at "/components/schemas/Pet/properties/category/$ref" reaches a relative $id "/schemas/category" without a base (OA31-011)."#
-        ),
-        "{message}"
-    );
-    assert!(!message.contains("OA31-020"), "{message}");
-    assert!(
-        !message.contains("#/components/schemas/Category"),
-        "{message}"
-    );
-    // At a location the `$id` resolves against it, and the schema is carried.
-    let at = sdk::source_data(&document, Some(LOCATION));
-    let result = sdk::pulled(&OpenApi::default(), KIND_31, &at).await;
-    let getpet = sdk::added(&result)
-        .into_iter()
-        .find(|a| a["binding"] == "getPet.api")
-        .unwrap();
-    assert!(getpet.get("lossy").is_none(), "{getpet}");
+    for location in [None, Some(LOCATION)] {
+        let source = sdk::source_data(&document, location);
+        let result = sdk::pulled(&OpenApi::default(), KIND_31, &source).await;
+        let additions = &sdk::result_json(&result)["additions"];
+        assert_eq!(
+            additions["operations"]["getPet"]["output"],
+            json!({"$ref": "#/schemas/Pet"})
+        );
+        assert_eq!(
+            additions["schemas"]["Pet"]["properties"],
+            json!({
+                "category": {"$ref": "#/schemas/Category"}, "byId": {"$ref": "#/schemas/Category"}
+            })
+        );
+        assert_eq!(additions["schemas"]["Category"], json!({"type": "object"}));
+        let getpet = sdk::added(&result)
+            .into_iter()
+            .find(|a| a["binding"] == "getPet.api")
+            .unwrap();
+        assert!(getpet.get("lossy").is_none(), "{getpet}");
+    }
 }
 
 #[tokio::test]

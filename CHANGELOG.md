@@ -2,6 +2,9 @@
 
 ## Working draft
 
+- Pull resolves a relative `$id` and references naming it in an embedded OpenAPI
+  3.1 description without `location` (OA31-011, AL-025). An unmatched relative
+  schema reference is reported at its source pointer.
 - The adapter uses SDK `20101806`. Use `CanActOnKind::can_act_on` to ask whether
   an `OpenApi` provider can invoke a binding of a kind. Its source check returns
   `CheckResult::Checked(SourceEntry)` on success.

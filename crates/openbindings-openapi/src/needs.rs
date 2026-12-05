@@ -2,18 +2,17 @@
 //!
 //! The adapter fetches nothing: an external reference resolves only to a representation the
 //! host supplied for its URI (OA31-016), and one to any other resource does not resolve
-//! here, though dereferencing its URI might obtain it (OA31-020). A reference that needs a
-//! base the document lacks, a relative one in a document embedded without `location`,
-//! cannot be resolved at all (OA31-020). A pull's report names both where they leave a
-//! target out or a schema unprojected. Each cause names the reference and its source
-//! pointer. Resolved URIs keep the fragment and omit userinfo. If the missing base
-//! belongs to the target schema's relative `$id`, report that identifier as written.
+//! here, though dereferencing its URI might obtain it (OA31-020). An embedded description
+//! without `location` has a private base for its 3.1 Schema Objects (OA31-011). A relative
+//! OpenAPI reference that needs a document base still lacks one. A pull's report names
+//! each unresolved reference and its source pointer where it leaves a target out or a
+//! schema unprojected. Resolved URIs keep the fragment and omit userinfo.
 use crate::{Error, Kind, analysis, check};
 use dynamic_openapi_client::{
     Diagnostic, Document, Operation,
     diagnostics::Code,
     exact::{Value, ValueKind},
-    graph::{ReferenceKind, ResourceHandle, ResourceNeedKind},
+    graph::{ReferenceKind, ResourceNeedKind},
 };
 use openbindings::WorkControl;
 use std::collections::BTreeSet;
@@ -27,17 +26,8 @@ pub(crate) struct Needs {
     pub(crate) resources: BTreeSet<String>,
 }
 impl Needs {
-    /// Record what a failed resolution names: the resource whose representation was not
-    /// supplied; when a base the document lacks is needed for the `$id` of the schema the
-    /// reference reaches, that `$id` as written, found among `resources`; or when the
-    /// reference itself needs one, the reference as written (`reference`, when the caller
-    /// holds it). Any other failure names nothing.
-    pub fn note(
-        &mut self,
-        diagnostic: &Diagnostic,
-        reference: Option<&Value>,
-        resources: impl IntoIterator<Item = ResourceHandle>,
-    ) {
+    /// Record the unresolved reference at its source pointer and any missing resource.
+    pub fn note(&mut self, diagnostic: &Diagnostic, reference: Option<&Value>) {
         // A protocol reference may lead through several Reference Objects.
         // Use the edge that actually needs the missing resource.
         let source = diagnostic.resource_need().map(|need| need.source());
@@ -70,21 +60,14 @@ impl Needs {
                 crate::stop::quoted(&full)
             )
         } else if diagnostic.code() == Code::MissingResourceBase {
-            if let Some(id) = relative_id(diagnostic, resources) {
-                format!(
-                    "The reference at {pointer} reaches a relative $id {} without a base (OA31-011).",
-                    crate::stop::quoted(&id)
-                )
-            } else {
-                let resource = spelling.split('#').next().unwrap_or_default();
-                if !resource.is_empty() {
-                    self.resources.insert(without_userinfo(resource));
-                }
-                format!(
-                    "The relative reference {} at {pointer} has no base (OA31-020).",
-                    crate::stop::quoted(&without_userinfo(spelling))
-                )
+            let resource = spelling.split('#').next().unwrap_or_default();
+            if !resource.is_empty() {
+                self.resources.insert(without_userinfo(resource));
             }
+            format!(
+                "The relative reference {} at {pointer} has no base (OA31-020).",
+                crate::stop::quoted(&without_userinfo(spelling))
+            )
         } else {
             format!(
                 "The reference {} at {pointer} could not be resolved.",
@@ -112,27 +95,6 @@ impl Needs {
     pub fn sentence(&self) -> Option<String> {
         (!self.facts.is_empty()).then(|| self.facts.iter().cloned().collect::<Vec<_>>().join(" "))
     }
-}
-
-/// The `$id` a failure to find a base names, as written, when the failure is at an `$id`
-/// of one of `resources`, not at the reference.
-fn relative_id(
-    diagnostic: &Diagnostic,
-    resources: impl IntoIterator<Item = ResourceHandle>,
-) -> Option<String> {
-    let location = diagnostic.location()?;
-    if !location.pointer.ends_with("/$id") {
-        return None;
-    }
-    let source = diagnostic.source_context()?.id;
-    let root = resources
-        .into_iter()
-        .map(|resource| resource.root())
-        .find(|root| root.source_context().id == source)?;
-    root.pointer(&location.pointer)
-        .ok()?
-        .as_str()
-        .map(str::to_owned)
 }
 
 /// A URI without its userinfo, which may hold a credential and which a reference that
@@ -244,8 +206,7 @@ impl<'a> Walk<'a> {
             Ok(target) => Ok(Some(target)),
             Err(diagnostic) => {
                 let reference = value.get("$ref");
-                self.needs
-                    .note(&diagnostic, reference.as_ref(), self.document.resources());
+                self.needs.note(&diagnostic, reference.as_ref());
                 Ok(None)
             }
         }
@@ -292,8 +253,7 @@ impl<'a> Walk<'a> {
                         Ok(resolved) => work.push(resolved.target().authored()),
                         Err(diagnostic) => {
                             let written = edge.authored();
-                            self.needs
-                                .note(&diagnostic, Some(&written), self.document.resources());
+                            self.needs.note(&diagnostic, Some(&written));
                         }
                     }
                 }
