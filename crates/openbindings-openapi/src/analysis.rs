@@ -56,6 +56,14 @@ pub(crate) struct Unit {
     pub metadata: Metadata,
 }
 impl Unit {
+    /// Whether the source marks this operation deprecated, including unsupported targets.
+    pub(crate) fn deprecated(&self) -> bool {
+        self.operation
+            .value()
+            .get("deprecated")
+            .is_some_and(|v| v.as_bool() == Some(true))
+    }
+
     /// The path and lowercase method its binding data names.
     pub(crate) fn target(&self) -> (&str, &str) {
         let member = |name| self.binding.get(name).and_then(|v| v.as_str());
@@ -66,13 +74,11 @@ impl Unit {
 #[derive(Default)]
 pub(crate) struct Metadata {
     pub description: Option<String>,
-    pub deprecated: Option<bool>,
     pub tags: Option<Vec<String>>,
 }
 impl Metadata {
     /// A non-empty `summary` and `description` join with a blank line; either alone
-    /// is used as is. `deprecated` is carried only when it is `true`. String `tags`
-    /// keep their order without duplicates. Nothing else is carried.
+    /// is used as is. String `tags` keep their order without duplicates.
     fn read(operation: &Value) -> Self {
         let text = |name| {
             operation
@@ -83,10 +89,6 @@ impl Metadata {
             (Some(summary), Some(description)) => Some(format!("{summary}\n\n{description}")),
             (summary, description) => summary.or(description),
         };
-        let deprecated = operation
-            .get("deprecated")
-            .is_some_and(|v| v.as_bool() == Some(true))
-            .then_some(true);
         let mut tags = Vec::new();
         let listed = operation.get("tags");
         if let Some(elements) = listed.as_ref().and_then(Value::elements) {
@@ -102,7 +104,6 @@ impl Metadata {
         }
         Self {
             description,
-            deprecated,
             tags: (!tags.is_empty()).then_some(tags),
         }
     }

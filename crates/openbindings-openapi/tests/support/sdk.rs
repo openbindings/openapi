@@ -179,7 +179,16 @@ pub fn empty(kind: &str, data: &str) -> ConformantDocument {
 
 /// A whole result's JSON, for assertions.
 pub fn result_json(result: &PullResult) -> Value {
-    serde_json_compat::from_str(result.value().value().text()).unwrap()
+    let value: Value = serde_json_compat::from_str(result.value().value().text()).unwrap();
+    for entry in value["report"]["existing"].as_array().into_iter().flatten() {
+        let assured = entry["reasonCode"] == "openbindings.openapi.only-unjudged-members";
+        assert_eq!(
+            entry.get("judgedPartsCurrent"),
+            assured.then_some(&Value::Bool(true)),
+            "{entry}"
+        );
+    }
+    value
 }
 
 /// The challenge carried by a `CONTEXT_REQUIRED` error, as plain JSON.

@@ -876,7 +876,26 @@ impl<'a> Pull<'a> {
                     "The binding's data is not a target of this kind.",
                 )?,
                 targets::Bound::Absent => self.absent(&binding.operation())?,
-                targets::Bound::Target(index, identity) => self.judge(&binding, index, identity)?,
+                targets::Bound::Target(index, identity) => {
+                    let mut entry = self.judge(&binding, index, identity)?;
+                    let unit = &self.prepared.units[index];
+                    if unit.deprecated() {
+                        let (path, method) = unit.target();
+                        let notice = object(BTreeMap::from([
+                            ("code", text(&crate::qualified("deprecated-operation"))?),
+                            (
+                                "message",
+                                text(&format!(
+                                    "The source marks {} {path} deprecated.",
+                                    method.to_ascii_uppercase()
+                                ))?,
+                            ),
+                            ("details", Json(unit.binding.text().to_owned())),
+                        ]))?;
+                        entry.insert("notices", array(vec![notice])?);
+                    }
+                    entry
+                }
             };
             entry.insert("binding", text(binding.key())?);
             let entry = object(entry)?;
@@ -1214,12 +1233,9 @@ impl<'a> Pull<'a> {
                         })
                     {
                         let uri = serde_json_compat::to_string(uri).unwrap_or_default();
-                        return unassessed(
-                            ONLY_UNJUDGED_MEMBERS,
-                            &format!(
-                                "The whole output refers to {uri}. Pull can see changes to the reference or the response around it. It cannot see changes inside the external file."
-                            ),
-                        );
+                        return judged_parts_current(&format!(
+                            "The whole output refers to {uri}. Pull can see changes to the reference or the response around it. It cannot see changes inside the external file."
+                        ));
                     }
                     let offered = self.offered_slot(index, true).expect("projected output");
                     let side = through::Side {
@@ -1252,8 +1268,7 @@ impl<'a> Pull<'a> {
                 .find(|(reason, _)| *reason != ONLY_UNJUDGED_MEMBERS)
                 .or_else(|| proposal.unjudged.first());
             return match decisive {
-                Some((ONLY_UNJUDGED_MEMBERS, _)) => unassessed(
-                    ONLY_UNJUDGED_MEMBERS,
+                Some((ONLY_UNJUDGED_MEMBERS, _)) => judged_parts_current(
                     &proposal.said("Pull found no difference outside the unjudged members."),
                 ),
                 Some((reason, message)) => unassessed(reason, &proposal.said(message)),
@@ -2057,7 +2072,7 @@ impl<'a> Pull<'a> {
         if let Some(description) = &metadata.description {
             fields.insert("description", text(description)?);
         }
-        if metadata.deprecated == Some(true) {
+        if unit.deprecated() {
             fields.insert("deprecated", Json::boolean(true));
         }
         if let Some(tags) = &metadata.tags {
@@ -3170,6 +3185,11 @@ fn limitation(prepared: &analysis::Prepared) -> Result<Json, Error> {
 }
 fn unmatched(reason: &str, message: &str) -> Result<BTreeMap<&'static str, Json>, Error> {
     labelled("unmatched", reason, message)
+}
+fn judged_parts_current(message: &str) -> Result<BTreeMap<&'static str, Json>, Error> {
+    let mut entry = unassessed(ONLY_UNJUDGED_MEMBERS, message)?;
+    entry.insert("judgedPartsCurrent", Json::boolean(true));
+    Ok(entry)
 }
 fn unassessed(reason: &str, message: &str) -> Result<BTreeMap<&'static str, Json>, Error> {
     labelled("unassessed", reason, message)
