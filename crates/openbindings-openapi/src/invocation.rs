@@ -18,8 +18,8 @@ use dynamic_openapi_client::{
 use futures_core::Stream;
 use openbindings::JsonValue;
 use openbindings_invocation::{
-    BindingInvoker, BindingRequest, CancellationToken, ContextChallenge, InvocationError,
-    InvocationSupport, ProviderInput, ProviderIo, ProviderOutput,
+    BindingInvoker, BindingRequest, CanActOnKind, CancellationToken, ContextChallenge,
+    InvocationError, ProviderInput, ProviderIo, ProviderOutput,
 };
 use std::{
     borrow::Cow,
@@ -503,9 +503,9 @@ impl<T: Transport> BindingInvoker for OpenApi<T> {
         })
     }
 }
-impl<T: Slot> InvocationSupport for OpenApi<T> {
+impl<T: Slot> CanActOnKind for OpenApi<T> {
     /// True exactly for the two kinds, and only once a transport is bound.
-    fn can_invoke(&self, kind: &str) -> bool {
+    fn can_act_on(&self, kind: &str) -> bool {
         T::INVOKES && Kind::from_label(kind).is_some()
     }
 }

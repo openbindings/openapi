@@ -1,9 +1,9 @@
-The OpenBindings implementation of the kind-description, source-checking, source-pull and binding-invocation roles for OpenAPI, built on [`openapi-client`](https://github.com/openbindings/openapi-client).
+The OpenAPI kind adapter describes kinds, checks sources, pulls sources and invokes bindings through the OpenBindings SDK. It uses [`openapi-client`](https://github.com/openbindings/openapi-client).
 
 The packages are unpublished. This repository depends on the SDK at
-`c0256ae723a8cca75675f3cf70e2cd36541b9226` and the independent client at
-`dd015b5ad1028c6c283e3ae9ebc83e16b519d7e6`. The SDK defines the roles and supplies
-no kind-specific instances. This project supplies the OpenAPI provider.
+`201018064553d1c994961bb7cda2584fbd37888f` and the independent client at
+`d58543d459ff613670064690e1b218d0a2702fd1`. The SDK defines the traits.
+This project supplies the OpenAPI kind implementation.
 
 Use `OpenApi::default()` to describe the kinds, check a proposed source and pull a
 source, through the SDK's checked `KindDescriptorExt`, `SourceCheckerExt` and
@@ -46,7 +46,7 @@ implements no published OpenAPI binding standard. The kinds follow the third rev
 the project's candidate `openbindings.openapi-3.1@1` text, and its conformance corpora run
 as tests, which keep these totals current. The coverage files record profile refusals and
 known differences.
-the 3.1 corpus's 451 vectors give 383 passes and 67 refusals, with 1 known difference,
+the 3.1 corpus's 451 vectors give 384 passes and 66 refusals, with 1 known difference,
 and the 3.0 delta corpus's 60 vectors give 57 passes and 3 refusals.
 
 The finite profile admits GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS and anonymous bodyless TRACE for OpenAPI 3.0

@@ -3,7 +3,7 @@ mod sdk;
 use dynamic_openapi_client::{Cancellation, transport::PreparedRequest};
 use openbindings::{ConformantDocument, JsonValue};
 use openbindings_invocation::{
-    BindingInvoker, CancellationToken, DefaultOperationInvoker, InvocationError, InvocationSupport,
+    BindingInvoker, CanActOnKind, CancellationToken, DefaultOperationInvoker, InvocationError,
     OperationRequest, OutputEvent,
 };
 use openbindings_json_schema_evaluator::DefaultEvaluator;
@@ -187,7 +187,7 @@ fn document(origin: &str) -> ConformantDocument {
     sdk::conformant(&text(origin))
 }
 type Invoker<P> = DefaultOperationInvoker<P, DefaultEvaluator>;
-async fn call<P: BindingInvoker + InvocationSupport>(
+async fn call<P: BindingInvoker + CanActOnKind>(
     invoker: &Invoker<P>,
     interface: &ConformantDocument,
     name: &str,

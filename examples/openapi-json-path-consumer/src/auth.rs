@@ -12,8 +12,8 @@ use dynamic_openapi_client::{
 };
 use openbindings::{Edit, JsonValue};
 use openbindings_invocation::{
-    BindingInvoker, BindingInvokerExt, CancellationToken, CarrierErrorKind, Context,
-    InvocationError, InvocationSupport, OutputEvent,
+    BindingInvoker, BindingInvokerExt, CanActOnKind, CancellationToken, CarrierErrorKind, Context,
+    InvocationError, OutputEvent,
 };
 use openbindings_openapi::{CODE_RESPONSE, CODE_STATUS, OpenApi, Options};
 use std::{
@@ -163,7 +163,7 @@ pub async fn binding_call<P: BindingInvoker>(
     }
     outcome.map(|()| values.iter().map(|v| v.text().to_owned()).collect())
 }
-pub async fn operation_call<P: BindingInvoker + InvocationSupport>(
+pub async fn operation_call<P: BindingInvoker + CanActOnKind>(
     p: P,
     saved: &str,
     key: &str,

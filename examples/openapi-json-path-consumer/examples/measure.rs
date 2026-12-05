@@ -343,7 +343,9 @@ fn main() {
                     .value()
                     .text(),
             );
-            let call = doc.resolve_operation("call").expect("declared operation");
+            let call = doc
+                .operation_identified_by("call")
+                .expect("declared operation");
             let contract = call
                 .input()
                 .expect("declared input")

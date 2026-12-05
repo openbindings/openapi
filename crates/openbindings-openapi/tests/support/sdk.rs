@@ -5,9 +5,8 @@ use openbindings::{
     ConformantDocument, Document, ExternalSchema, ExternalSchemas, JsonValue, ValueOutcome,
 };
 use openbindings_invocation::{
-    BindingInvoker, BindingInvokerExt, BindingRequest, CancellationToken, Context,
-    DefaultOperationInvoker, Invocation, InvocationError, InvocationSupport, OperationRequest,
-    OutputEvent,
+    BindingInvoker, BindingInvokerExt, BindingRequest, CanActOnKind, CancellationToken, Context,
+    DefaultOperationInvoker, Invocation, InvocationError, OperationRequest, OutputEvent,
 };
 use openbindings_json_schema_evaluator::DefaultEvaluator;
 use openbindings_source_pull::{PullError, PullRequest, PullResult, SourcePuller, SourcePullerExt};
@@ -137,7 +136,7 @@ pub fn operations<P: BindingInvoker>(
 }
 
 /// Invoke an operation of `document` by name, as [`drive`] does.
-pub async fn operate<P: BindingInvoker + InvocationSupport>(
+pub async fn operate<P: BindingInvoker + CanActOnKind>(
     invoker: &DefaultOperationInvoker<P, openbindings_json_schema_evaluator::DefaultEvaluator>,
     request: OperationRequest,
     inputs: &[&str],

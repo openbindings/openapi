@@ -1610,7 +1610,7 @@ impl<'a> Pull<'a> {
         let body_reason = projection.body_reason.clone();
         let notes = projection.notes.clone();
         let reached = self.reach(index, true, true);
-        let (realized, reused) = match self.interface.resolve_operation(key) {
+        let (realized, reused) = match self.interface.operation_identified_by(key) {
             None => {
                 // An addition never claims the author's shape: every schema it needs that
                 // the document holds must be the one relocated under that key.
@@ -1921,7 +1921,7 @@ impl<'a> Pull<'a> {
         }
         if let Some(key) = key {
             entry.insert("item", text(&format!("operations/{key}"))?);
-            if let Some(existing) = self.interface.resolve_operation(key) {
+            if let Some(existing) = self.interface.operation_identified_by(key) {
                 entry.insert("existing", text(&format!("operations/{}", existing.key()))?);
             }
         }
