@@ -4,11 +4,12 @@
 //! Each target this implementation can represent is offered as a natural operation (see
 //! [`crate::projection`]), a binding under `<operationKey>.<sourceKey>` whose member map
 //! runs it with no evaluator, and the schemas they refer to. Existing bindings of the source
-//! are matched to targets by their `{path, method}` data, never by position, and judged side
+//! are matched by path and method, including renamed template parameters, then by an operationId move, and judged side
 //! by side: a side pull would write is current or stale. An author's member map is judged
 //! through itself ([`through`]): pull proposes for it what the wire now requires, and the
 //! operation input that map gives the target now.
 mod renames;
+mod targets;
 mod through;
 
 use crate::{
@@ -311,14 +312,15 @@ impl<T> OpenApi<T> {
             projections,
             relocated,
         )?;
-        let bound = pull.account_existing()?;
+        let matches = pull.match_targets()?;
         for index in 0..prepared.units.len() {
             check(control)?;
-            if !bound.contains(&index) {
+            if !matches.bound.contains(&index) {
                 pull.offer(index)?;
             }
             pull.unsent_parameters(index)?;
         }
+        pull.account_existing(matches.bindings)?;
         #[cfg(test)]
         self.comparisons
             .fetch_add(pull.compared.get(), std::sync::atomic::Ordering::Relaxed);
@@ -357,29 +359,6 @@ impl Change {
         match self {
             Self::Dangerous => "dangerous",
             Self::Breaking => "breaking",
-        }
-    }
-}
-
-/// What one existing binding of the pulled source binds.
-enum Bound {
-    /// Its data is not this kind's target form.
-    Unrecognized,
-    /// A target form naming no operation the source enumerates.
-    Absent,
-    /// Data naming a target that is not valid under the kind.
-    Invalid(usize),
-    /// A target with a JSONata expression, which this implementation does not evaluate.
-    Adapted(usize),
-    /// Data this implementation can act on, for this target.
-    Target(usize),
-}
-impl Bound {
-    /// The enumerated target the binding binds, if any.
-    fn target(&self) -> Option<usize> {
-        match self {
-            Self::Unrecognized | Self::Absent => None,
-            Self::Invalid(index) | Self::Adapted(index) | Self::Target(index) => Some(*index),
         }
     }
 }
@@ -506,7 +485,8 @@ struct Pull<'a> {
     /// resolve in.
     offered: JsonValue,
     offered_context: ComparisonContext,
-    operations: BTreeMap<String, Json>,
+    /// Newly added operations and their source unit indices for rename comparisons.
+    operations: BTreeMap<String, (usize, Json)>,
     bindings: BTreeMap<String, Json>,
     added: Vec<Json>,
     existing: Vec<Json>,
@@ -829,64 +809,116 @@ impl<'a> Pull<'a> {
         projection::closure(keys, &self.relocated)
     }
 
-    /// Report every binding of the pulled source, and return the targets they bind.
-    fn account_existing(&mut self) -> Result<BTreeSet<usize>, Error> {
-        let (interface, source) = (self.interface, self.source);
-        let mut bound = BTreeSet::new();
-        for binding in interface
+    /// Reserve exact and template matches first. An operationId can claim only a
+    /// remaining target whose offer would use the absent binding's own key.
+    fn match_targets(&self) -> Result<targets::Matches, Error> {
+        let mut matches = targets::Matches::default();
+        let templates = targets::templates(self.prepared);
+        for binding in self
+            .interface
             .bindings()
             .into_iter()
             .flatten()
-            .filter(|b| b.source_key() == source)
+            .filter(|b| b.source_key() == self.source)
         {
             check(self.control)?;
-            let target = self.bound(&binding);
-            bound.extend(target.target());
+            let target = targets::find(self.prepared, &templates, &binding);
+            if let targets::Bound::Target(index, _) = target {
+                matches.bound.insert(index);
+            }
+            matches.bindings.push((binding, target));
+        }
+        let mut moved = BTreeMap::new();
+        let suffix = format!(".{}", self.source);
+        for (binding, target) in &mut matches.bindings {
+            if matches!(target, targets::Bound::Absent)
+                && let Some(id) = binding
+                    .key()
+                    .strip_suffix(&suffix)
+                    .and_then(|key| key.strip_prefix(self.key_prefix))
+            {
+                moved.insert(id, target);
+            }
+        }
+        if !moved.is_empty() {
+            for (index, unit) in self.prepared.units.iter().enumerate() {
+                check(self.control)?;
+                if !matches.bound.contains(&index)
+                    && matches!(self.projections[index], Some(Ok(_)))
+                    && unit.key_note.is_none()
+                    && let Some(id) = unit.key.as_deref()
+                    && let Some(target) = moved.get_mut(id)
+                    && unit.operation.id().as_deref() == Some(id)
+                {
+                    **target = targets::Bound::Target(index, targets::Identity::OperationId);
+                    matches.bound.insert(index);
+                }
+            }
+        }
+        Ok(matches)
+    }
+
+    fn account_existing(
+        &mut self,
+        bindings: Vec<(openbindings::Binding, targets::Bound)>,
+    ) -> Result<(), Error> {
+        for (binding, target) in bindings {
+            check(self.control)?;
             let mut entry = match target {
-                Bound::Unrecognized => unmatched(
+                targets::Bound::Unrecognized => unmatched(
                     "binding-data-unrecognized",
                     "The binding's data is not a target of this kind.",
                 )?,
-                Bound::Absent => unmatched(
-                    "target-absent",
-                    "The source has no operation at the binding's path and method.",
-                )?,
-                Bound::Invalid(_) => unassessed(
-                    "binding-data-invalid",
-                    "The binding's data is not valid under the kind.",
-                )?,
-                Bound::Adapted(_) => unassessed(
-                    "adaptation-unimplemented",
-                    "The binding carries a JSONata expression, which this implementation does not evaluate.",
-                )?,
-                Bound::Target(index) => self.judge(&binding, index)?,
+                targets::Bound::Absent => self.absent(&binding.operation())?,
+                targets::Bound::Target(index, identity) => self.judge(&binding, index, identity)?,
             };
             entry.insert("binding", text(binding.key())?);
             let entry = object(entry)?;
             self.charge(&entry)?;
             self.existing.push(entry);
         }
-        Ok(bound)
+        Ok(())
     }
 
-    fn bound(&self, binding: &openbindings::Binding) -> Bound {
-        let Some(data) = binding.data() else {
-            return Bound::Unrecognized;
-        };
-        let target = |name| data.get(name).and_then(|v| v.as_str());
-        let (Some(path), Some(method)) = (target("path"), target("method")) else {
-            return Bound::Unrecognized;
-        };
-        // The prepared source's index finds the target, so matching existing bindings
-        // stays linear in the bindings.
-        let Some((index, _)) = self.prepared.unit(path, method) else {
-            return Bound::Absent;
-        };
-        match BindingData::read(data.view(), self.prepared.kind) {
-            Err(Unacted::Invalid(_)) => Bound::Invalid(index),
-            Err(Unacted::Expression) => Bound::Adapted(index),
-            Ok(_) => Bound::Target(index),
+    /// The newly added bindings that an alias of this operation would let pull reuse.
+    fn absent(
+        &self,
+        operation: &openbindings::Operation,
+    ) -> Result<BTreeMap<&'static str, Json>, Error> {
+        let mut entry = unmatched(
+            "target-absent",
+            "The source has no operation at the binding's path and method.",
+        )?;
+        let mut candidates = Vec::new();
+        let mut bytes = 0usize;
+        for (key, (index, _)) in &self.operations {
+            check(self.control)?;
+            // Pull writes a closed object even for a target taking no inputs.
+            let offered = self
+                .offered
+                .at(&format!("/operations/u{index}"))
+                .expect("added operation");
+            let properties = offered
+                .get("input")
+                .and_then(|s| s.get("properties"))
+                .and_then(|p| p.members());
+            if offered.get("output").is_none() && properties.is_none_or(|p| p.len() == 0) {
+                continue;
+            }
+            if self.reuse(operation, *index).0 == Verdict::Same {
+                let label = text(&format!("bindings/{key}.{}", self.source))?;
+                bytes = bytes.saturating_add(label.0.len() + 1);
+                self.room(bytes)?;
+                candidates.push(label);
+            }
         }
+        if !candidates.is_empty() {
+            entry.insert(
+                "details",
+                object(BTreeMap::from([("renameCandidates", array(candidates)?)]))?,
+            );
+        }
+        Ok(entry)
     }
 
     /// Judge one existing binding of target `index`, side by side.
@@ -894,8 +926,25 @@ impl<'a> Pull<'a> {
         &mut self,
         binding: &openbindings::Binding,
         index: usize,
+        identity: targets::Identity,
     ) -> Result<BTreeMap<&'static str, Json>, Error> {
         let unit = &self.prepared.units[index];
+        let original = binding.data().expect("matched binding has target data");
+        let data = match BindingData::read(original.view(), self.prepared.kind) {
+            Err(Unacted::Invalid(_)) => {
+                return unassessed(
+                    "binding-data-invalid",
+                    "The binding's data is not valid under the kind.",
+                );
+            }
+            Err(Unacted::Expression) => {
+                return unassessed(
+                    "adaptation-unimplemented",
+                    "The binding carries a JSONata expression, which this implementation does not evaluate.",
+                );
+            }
+            Ok(data) => data,
+        };
         let profile = match &unit.profile {
             Ok(profile) => profile,
             Err(reason) => return unassessed(reason, &self.explained(unit, reason)?),
@@ -905,35 +954,62 @@ impl<'a> Pull<'a> {
             Some(Err(reason)) => return unassessed(reason, &self.explained(unit, reason)?),
             None => return unassessed("profile-unsupported", PROFILE_UNSUPPORTED),
         };
-        // `bound` read this data as a target form this implementation acts on.
-        let invalid = || {
-            unassessed(
-                "binding-data-invalid",
-                "The binding's data is not valid under the kind.",
+        let mut proposal = Proposal::default();
+        let chosen = projection.data.get("media").and_then(|m| m.as_str());
+        let keeps_media = |data: &BindingData<'_>| {
+            data.media
+                .zip(profile.body.as_ref())
+                .is_some_and(|(media, body)| body.applies_chosen(media, chosen))
+        };
+        let keeps_response = |data: &BindingData<'_>| {
+            data.response_media
+                .as_ref()
+                .is_some_and(|m| profile.responses.supports(m))
+        };
+        let retargeted = match identity {
+            targets::Identity::Exact => None,
+            targets::Identity::Template => {
+                let Some(fixed) = targets::rename_slots(&original, &data, unit.operation.path())?
+                else {
+                    return unassessed(
+                        "binding-repair-unavailable",
+                        "Pull cannot preserve the input at every renamed path slot with a member map.",
+                    );
+                };
+                Some(fixed)
+            }
+            targets::Identity::OperationId => {
+                let fixed = with_authored(
+                    original.view(),
+                    projection.data.view(),
+                    keeps_media(&data),
+                    keeps_response(&data),
+                )?;
+                Some(JsonValue::parse(fixed).map_err(limit)?)
+            }
+        };
+        let (raw, data) = if let Some(fixed) = &retargeted {
+            self.room(fixed.text().len())?;
+            proposal.change(Change::Dangerous);
+            proposal.data = Some(fixed.text().to_owned());
+            (
+                fixed,
+                BindingData::read(fixed.view(), self.prepared.kind)
+                    .expect("retarget preserves valid binding data"),
             )
-        };
-        let Some(raw) = binding.data() else {
-            return invalid();
-        };
-        let Ok(data) = BindingData::read(raw.view(), self.prepared.kind) else {
-            return invalid();
+        } else {
+            (&original, data)
         };
         let operation = binding.operation();
-        let mut proposal = Proposal::default();
-        // A `media` applying the declared key pull's projection sends the body under is an
-        // author's spelling of pull's own choice, valid under OA31-033, and kept as written.
-        // One applying another key sends a body pull did not project, so the input side is
-        // then the author's.
-        let chosen = projection.data.get("media").and_then(|m| m.as_str());
-        let (authored_media, other_key) = match (data.media, &profile.body) {
-            (Some(media), Some(body)) if body.applies_chosen(media, chosen) => (true, false),
-            (Some(media), Some(body)) => (false, body.matches(media)),
-            _ => (false, false),
-        };
-        let own_response = data
-            .response_media
-            .as_ref()
-            .is_some_and(|m| profile.responses.supports(m));
+        // Keep an author's spelling of pull's media choice. A different declared key
+        // sends a body pull did not project, so the input side then belongs to the author.
+        let authored_media = keeps_media(&data);
+        let other_key = !authored_media
+            && data
+                .media
+                .zip(profile.body.as_ref())
+                .is_some_and(|(media, body)| body.matches(media));
+        let own_response = keeps_response(&data);
         let projected_response = projection
             .data
             .get("responseMedia")
@@ -944,6 +1020,21 @@ impl<'a> Pull<'a> {
             .filter(|map| generated_map(*map, projection, profile));
         let generated = written.filter(|_| !other_key);
         if let Some(map) = generated {
+            // An exact pull would regenerate this map. Check that the positional
+            // repair survives that judgment before proposing it.
+            if matches!(identity, targets::Identity::Template)
+                && let Some(written) = projection.data.get("input")
+                && map.to_owned().semantic_eq(&written.to_owned()) != Some(true)
+                && (original
+                    .get("input")
+                    .is_some_and(|old| !generated_map(old, projection, profile))
+                    || targets::replaces_path_member(map, written))
+            {
+                return unassessed(
+                    "binding-repair-unavailable",
+                    "After the path rename, the next pull would treat the repaired member map as generated and change its input member names or slots.",
+                );
+            }
             let current = meaningful(raw.view(), authored_media, own_response)?.semantic_eq(
                 &meaningful(projection.data.view(), authored_media, own_response)?,
             ) == Some(true);
@@ -1158,7 +1249,12 @@ impl<'a> Pull<'a> {
                 None => Ok(BTreeMap::from([("status", text("current")?)])),
             };
         };
-        let message = proposal.said(&stale_said(raw.view(), &operation, &proposal));
+        let message = proposal.said(&stale_said(
+            original.view(),
+            &operation,
+            &proposal,
+            identity,
+        ));
         let mut fields = BTreeMap::new();
         if let Some(data) = proposal.data {
             self.room(data.len())?;
@@ -1541,7 +1637,7 @@ impl<'a> Pull<'a> {
                     }
                 }
                 let operation = self.operation(index)?;
-                self.operations.insert(key.to_owned(), operation);
+                self.operations.insert(key.to_owned(), (index, operation));
                 self.needed.extend(reached.iter().cloned());
                 (key.to_owned(), false)
             }
@@ -2104,7 +2200,14 @@ impl<'a> Pull<'a> {
         }
         let mut additions = BTreeMap::new();
         if !self.operations.is_empty() {
-            additions.insert("operations", map(&self.operations)?);
+            additions.insert(
+                "operations",
+                members(
+                    self.operations
+                        .iter()
+                        .map(|(key, (_, value))| (key.as_str(), value)),
+                )?,
+            );
         }
         if !added_schemas.is_empty() {
             additions.insert("schemas", map(&added_schemas)?);
@@ -2340,12 +2443,13 @@ fn stale_said(
     raw: JsonRef<'_>,
     operation: &openbindings::Operation,
     proposal: &Proposal,
+    identity: targets::Identity,
 ) -> String {
     let mut said = Vec::new();
     if let Some(data) = &proposal.data
         && let Ok(new) = JsonValue::parse(data.as_bytes())
     {
-        said.push(data_changes(raw, new.view()));
+        said.push(data_changes(raw, new.view(), identity));
         if let Some(selected) = new.get("responseMedia").and_then(|s| s.as_str())
             && raw.get("responseMedia").and_then(|s| s.as_str()) != Some(selected)
         {
@@ -2400,14 +2504,17 @@ fn listed(names: &[String]) -> String {
 
 /// What changes between a binding's data and the data a pull proposes: its members, and its
 /// member map's slots by location and parameter name.
-fn data_changes(old: JsonRef<'_>, new: JsonRef<'_>) -> String {
+fn data_changes(old: JsonRef<'_>, new: JsonRef<'_>, identity: targets::Identity) -> String {
     let same = |a: Option<JsonRef<'_>>, b: Option<JsonRef<'_>>| match (a, b) {
         (None, None) => true,
         (Some(a), Some(b)) => a.to_owned().semantic_eq(&b.to_owned()) == Some(true),
         _ => false,
     };
+    let mut sentences: Vec<_> = targets::move_message(old, new, identity)
+        .into_iter()
+        .collect();
     let mut parts = Vec::new();
-    let members: Vec<String> = ["path", "method", "media", "responseMedia"]
+    let members: Vec<String> = ["media", "responseMedia"]
         .into_iter()
         .filter(|m| !same(old.get(m), new.get(m)))
         .map(str::to_owned)
@@ -2463,7 +2570,10 @@ fn data_changes(old: JsonRef<'_>, new: JsonRef<'_>) -> String {
         }
     }
     if parts.is_empty() {
-        return "The binding's data differs from what pull now writes.".to_owned();
+        if sentences.is_empty() {
+            return "The binding's data differs from what pull now writes.".to_owned();
+        }
+        return sentences.join(" ");
     }
     let first = parts.remove(0);
     let lead = if first.starts_with("its ") {
@@ -2471,11 +2581,12 @@ fn data_changes(old: JsonRef<'_>, new: JsonRef<'_>) -> String {
     } else {
         format!("The binding's data {first}")
     };
-    if parts.is_empty() {
+    sentences.push(if parts.is_empty() {
         format!("{lead}.")
     } else {
         format!("{lead}, and {}.", parts.join(", and "))
-    }
+    });
+    sentences.join(" ")
 }
 
 /// What changes between an operation's input or output (`side`) and the schema a pull

@@ -57,7 +57,7 @@ pub(crate) struct Unit {
 }
 impl Unit {
     /// The path and lowercase method its binding data names.
-    fn target(&self) -> (&str, &str) {
+    pub(crate) fn target(&self) -> (&str, &str) {
         let member = |name| self.binding.get(name).and_then(|v| v.as_str());
         (member("path").unwrap_or(""), member("method").unwrap_or(""))
     }
@@ -1050,7 +1050,7 @@ const REQUEST_FIELDS: [&str; 10] = [
 ];
 /// A Paths key's template hierarchy: the key with each template expression's name left
 /// out, so `/pets/{petId}` and `/pets/{name}` have the same one.
-fn hierarchy(key: &str) -> String {
+pub(crate) fn hierarchy(key: &str) -> String {
     let mut out = String::with_capacity(key.len());
     let mut inside = false;
     for c in key.chars() {

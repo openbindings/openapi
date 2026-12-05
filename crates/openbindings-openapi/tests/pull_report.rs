@@ -813,10 +813,7 @@ async fn an_occupied_binding_key_is_disclosed_not_renamed() {
 }
 
 #[tokio::test]
-async fn a_replaced_source_s_own_unmatched_binding_holding_the_key_is_named() {
-    // After a source is replaced, its binding of a path the new description no longer has
-    // is unmatched, and still holds the key the moved target generates. The key is never
-    // changed; the omission names the binding that holds it.
+async fn a_replaced_source_proposes_the_moved_health_target_under_its_key() {
     let document = adopted().await;
     let mut api: Value = serde_json_compat::from_str(PARCELS).unwrap();
     let health = api["paths"]["/health"].take();
@@ -830,26 +827,23 @@ async fn a_replaced_source_s_own_unmatched_binding_holding_the_key_is_named() {
         )],
     );
     let (result, pulled) = report(replaced).await;
-    assert!(!pulled.complete());
-    assert!(existing(&result).contains(&(
-        "health.api".to_owned(),
-        "unmatched".to_owned(),
-        Some("openbindings.openapi.target-absent".to_owned())
-    )));
-    let omitted = &result["report"]["omitted"][0];
+    assert!(pulled.complete());
+    let row = result["report"]["existing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["binding"] == "health.api")
+        .unwrap();
+    assert_eq!(row["status"], "stale");
     assert_eq!(
-        omitted["reasonCode"],
-        "openbindings.openapi.binding-key-occupied"
+        row["proposal"],
+        json!({"data":{"method":"get","path":"/status","input":{}}})
     );
-    assert_eq!(omitted["details"]["target"], "/paths/~1status/get");
-    assert_eq!(omitted["details"]["binding"], "bindings/health.api");
     assert_eq!(
-        omitted["message"],
-        format!(
-            "The document already has binding health.api, bound to source {}, under this target's generated key.",
-            sdk::SOURCE
-        )
+        row["message"],
+        "The source operation moved from GET /health to GET /status."
     );
+    assert_eq!(result["report"]["omitted"], json!([]));
 }
 
 #[tokio::test]
