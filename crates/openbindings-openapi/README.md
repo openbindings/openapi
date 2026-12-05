@@ -1602,8 +1602,9 @@ schema it reaches, is relocated again under `<key>-Input` or `<key>-Output`, so
 `StorageAccount-Input` omits the server's `id` and `StorageAccount-Output` the client's
 secret, while a schema neither side changes is written once. No `$id`, `$anchor`,
 `$dynamicAnchor`, `$schema`, `$defs` or network reference is ever written, and OpenAPI's
-`discriminator`, whose mapping holds OpenAPI references, is left out. OpenAPI 3.0 schemas
-are written as JSON Schema 2020-12: `nullable: true` beside a `type` adds `"null"`,
+`discriminator`, whose mapping holds OpenAPI references, is left out. Pull writes a Schema Object's `example` in the 2020-12 `examples` array.
+If the array already exists, pull appends the sample only when it is new.
+OpenAPI 3.0 schemas are written as JSON Schema 2020-12: `nullable: true` beside a `type` adds `"null"`,
 boolean `exclusiveMinimum` and `exclusiveMaximum` take their numeric form, a Reference
 Object's siblings are dropped, and keywords 3.0 does not define are not written, so none
 gains a meaning it did not have. What cannot be carried is left out and the addition

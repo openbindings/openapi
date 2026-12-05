@@ -2332,3 +2332,33 @@ async fn springdoc_wildcards_elect_json_for_stations_and_leave_the_label_as_text
             .contains(&"openbindings.openapi.response-schema-not-projected".into())
     );
 }
+
+#[tokio::test]
+async fn a_move_from_30_example_to_31_examples_keeps_the_binding_current() {
+    let mut api = json!({"openapi":"3.0.3","info":{"title":"Stockroom","version":"1"},
+    "paths":{"/item":{"get":{"operationId":"item","responses":{"200":{
+        "description":"ok","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Item"}}}
+    }}}}},"components":{"schemas":{"Item":{"type":"object","properties":{
+        "id":{"type":"integer","example":4},
+        "sample":{"example":{"a":1,"b":2},"examples":[{"b":2,"a":1.0}]},
+        "label":{"examples":["one"],"example":"two"}
+    }}}}});
+    let first = pulled(KIND_30, &api.to_string()).await;
+    let offer = Offer::new(&first);
+    let members = &offer.schema("Item")["properties"];
+    assert_eq!(members["id"], json!({"type":"integer","examples":[4]}));
+    assert_eq!(members["sample"]["examples"].as_array().unwrap().len(), 1);
+    assert_eq!(members["label"]["examples"], json!(["one", "two"]));
+    api["openapi"] = json!("3.1.0");
+    api["components"]["schemas"]["Item"]["properties"] = members.clone();
+    let migrated = edit(
+        &described(&first.document, &api),
+        &[Edit::set(
+            &["sources", sdk::SOURCE, "kind"],
+            value(&json!(KIND_31)),
+        )],
+    );
+    let (result, _) = report(migrated).await;
+    assert_eq!(entry(&result, "item.api")["status"], "current");
+    assert_eq!(entry(&result, "Item")["status"], "current");
+}

@@ -1069,6 +1069,7 @@ impl<'a> Projector<'a> {
         let removed = self.removed(value, resource, side)?;
         let thirty = self.kind == Kind::OpenApi30;
         let nullable = thirty && value.get("nullable").and_then(|v| v.as_bool()) == Some(true);
+        let example = value.get("example");
         let mut members: Vec<(String, J)> = Vec::new();
         for (name, member) in value.members().into_iter().flatten() {
             self.charge(name.len())?;
@@ -1094,6 +1095,34 @@ impl<'a> Projector<'a> {
                     }
                 }
                 "dependencies" => emit.omit(&member),
+                "example" => {
+                    self.charge(member.raw().len())?;
+                    let mut samples = Vec::new();
+                    let mut present = false;
+                    if let Some(list) = value.get("examples") {
+                        if let Some(items) = list.elements() {
+                            self.charge(list.raw().len())?;
+                            let parse = |v: &Value| {
+                                JsonValue::parse_with_limits(v.raw(), crate::admitted_json_limits())
+                                    .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))
+                            };
+                            let sample = parse(&member)?;
+                            for item in items {
+                                if !present {
+                                    present = sample.semantic_eq(&parse(&item)?) == Some(true);
+                                }
+                                samples.push(J::copy(&item));
+                            }
+                        } else {
+                            emit.omit(&list);
+                        }
+                    }
+                    if !present {
+                        samples.push(J::copy(&member));
+                    }
+                    members.push(("examples".into(), J::Arr(samples)));
+                }
+                "examples" if example.is_some() => {}
                 "nullable" if thirty => {}
                 "type" => match type_value(&member, nullable) {
                     Some(written) => members.push((name.into(), written)),

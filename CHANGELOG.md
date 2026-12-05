@@ -2,6 +2,9 @@
 
 ## Working draft
 
+- Pull writes a schema's `example` as a member of `examples` in JSON Schema
+  2020-12, including nested and referenced schemas (AL-073).
+
 - Pull selects JSON for a sole `*/*` or `application/*` success key when its
   schema declares a non-string JSON type (AL-087).
 
