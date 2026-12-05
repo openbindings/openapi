@@ -102,44 +102,71 @@ pub(super) fn rename_slots(
     Ok(Some(edited.value().clone()))
 }
 
+/// Even a previously generated input member can be lost in a rename. For example,
+/// path_id supplying {path_id} also looks generated for {id}, where pull would write id.
+pub(super) fn replaces_path_member(repaired: JsonRef<'_>, written: JsonRef<'_>) -> bool {
+    let Some(mut slots) = repaired.get("path").and_then(|p| p.members()) else {
+        return false;
+    };
+    let path = written.get("path");
+    slots.any(|slot| {
+        let projected = slot
+            .name
+            .as_str()
+            .and_then(|name| path?.get(name)?.as_str());
+        slot.value
+            .as_str()
+            .is_some_and(|member| projected != Some(member))
+    })
+}
+
 /// The old and proposed targets, and the caller's members a template rename keeps.
-pub(super) fn move_message(old: JsonRef<'_>, new: JsonRef<'_>) -> Option<String> {
+pub(super) fn move_message(
+    old: JsonRef<'_>,
+    new: JsonRef<'_>,
+    identity: Identity,
+) -> Option<String> {
     let (from, to) = (old.get("path")?.as_str()?, new.get("path")?.as_str()?);
     let (was, now) = (old.get("method")?.as_str()?, new.get("method")?.as_str()?);
-    if (was, from) == (now, to) {
-        return None;
-    }
-    let mut message = format!(
-        "The source operation moved from {} {from} to {} {to}.",
-        was.to_ascii_uppercase(),
-        now.to_ascii_uppercase()
-    );
-    if was == now && analysis::hierarchy(from) == analysis::hierarchy(to) {
-        fn member<'a>(slots: Option<JsonRef<'a>>, name: &str) -> Option<&'a str> {
-            slots?.get(name)?.as_str()
-        }
-        let before = old.get("input").and_then(|m| m.get("path"));
-        let after = new.get("input").and_then(|m| m.get("path"));
-        let mut kept = Vec::new();
-        for (left, right) in analysis::template_names(from)
-            .into_iter()
-            .zip(analysis::template_names(to))
-        {
-            if left != right
-                && let Some(name) = member(before, left)
-                && member(after, right) == Some(name)
-                && !kept.iter().any(|n| n == name)
-            {
-                kept.push(name.to_owned());
-            }
-        }
-        if !kept.is_empty() {
-            message.push_str(&format!(
-                " The path member map keeps the input member{} {}.",
-                if kept.len() == 1 { "" } else { "s" },
-                super::listed(&kept)
+    let mut message = match identity {
+        Identity::Exact => return None,
+        Identity::OperationId => {
+            return Some(format!(
+                "The source operation moved from {} {from} to {} {to}.",
+                was.to_ascii_uppercase(),
+                now.to_ascii_uppercase()
             ));
         }
+        Identity::Template => format!(
+            "The source renamed this operation's path parameters. {} {from} is now {} {to}.",
+            was.to_ascii_uppercase(),
+            now.to_ascii_uppercase()
+        ),
+    };
+    fn member<'a>(slots: Option<JsonRef<'a>>, name: &str) -> Option<&'a str> {
+        slots?.get(name)?.as_str()
+    }
+    let before = old.get("input").and_then(|m| m.get("path"));
+    let after = new.get("input").and_then(|m| m.get("path"));
+    let mut kept = Vec::new();
+    for (left, right) in analysis::template_names(from)
+        .into_iter()
+        .zip(analysis::template_names(to))
+    {
+        if left != right
+            && let Some(name) = member(before, left)
+            && member(after, right) == Some(name)
+            && !kept.iter().any(|n| n == name)
+        {
+            kept.push(name.to_owned());
+        }
+    }
+    if !kept.is_empty() {
+        message.push_str(&format!(
+            " The path member map keeps the input member{} {}.",
+            if kept.len() == 1 { "" } else { "s" },
+            super::listed(&kept)
+        ));
     }
     Some(message)
 }

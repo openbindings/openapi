@@ -77,40 +77,98 @@ fn apply(document: &mut Value, entry: &Value) {
 }
 
 #[tokio::test]
-async fn a_path_rename_keeps_the_callers_input() {
+async fn an_exact_match_updates_generated_slots_when_optional_query_names_collide() {
     for (kind, version) in KINDS {
-        for name in ["pot", "path_id"] {
-            let old = format!("/pots/{{{name}}}");
-            let paths = json!({(&old): {"get": target("read", &[name])}});
-            let (_, mut doc, _) = pull(&document(kind, version, paths), None).await;
-            let operations = doc["operations"].clone();
-            replace_paths(
-                &mut doc,
-                json!({"/pots/{id}": {"get": target("read", &["id"])}}),
-            );
+        let path = "/pots/{id}";
+        let mut op = target("read", &["id"]);
+        let (_, mut doc, _) =
+            pull(&document(kind, version, json!({(path): {"get": op}})), None).await;
+        assert_eq!(
+            doc["bindings"]["read.api"]["data"]["input"],
+            json!({"path": {"id": "id"}})
+        );
+
+        // The path keeps the plain name. The first query parameter therefore takes
+        // query_id, until a second parameter needs that name for its own plain slot.
+        for (added, query_slots) in [
+            ("id", json!({"id": "query_id"})),
+            (
+                "query_id",
+                json!({"id": "query_id_2", "query_id": "query_id"}),
+            ),
+        ] {
+            op["parameters"].as_array_mut().unwrap().push(json!({
+                "in": "query", "name": added, "schema": {"type": "string"}
+            }));
+            replace_paths(&mut doc, json!({(path): {"get": op}}));
             let (result, _, complete) = pull(&doc, None).await;
             assert!(complete, "{result}");
-            assert_eq!(result["additions"], json!({}));
             let row = existing(&result, "read.api");
-            assert_eq!(row["status"], "stale");
+            assert_eq!(row["status"], "stale", "{version}, adding {added}: {row}");
+            assert_eq!(row["change"], "dangerous");
             assert_eq!(
-                row["proposal"],
-                json!({"data":{"path":"/pots/{id}","method":"get","input":{"path":{"id":name}}}})
+                row["proposal"]["data"]["input"],
+                json!({
+                    "path": {"id": "id"}, "query": query_slots
+                })
             );
-            let said = row["message"].as_str().unwrap();
-            assert!(
-                said.contains(&format!("from GET {old} to GET /pots/{{id}}")),
-                "{said}"
-            );
-            assert!(
-                said.contains(&format!("keeps the input member \"{name}\"")),
-                "{said}"
-            );
+            let input = &row["proposal"]["input"];
+            assert_eq!(input["required"], json!(["id"]));
+            for member in query_slots.as_object().unwrap().values() {
+                assert_eq!(
+                    input["properties"][member.as_str().unwrap()],
+                    json!({"type": "string"})
+                );
+            }
             apply(&mut doc, row);
-            assert_eq!(doc["operations"], operations);
-            let (again, _, _) = pull(&doc, None).await;
-            assert_eq!(existing(&again, "read.api")["status"], "current", "{again}");
+            assert_eq!(
+                existing(&pull(&doc, None).await.0, "read.api")["status"],
+                "current"
+            );
         }
+    }
+}
+
+#[tokio::test]
+async fn a_path_rename_keeps_the_callers_input() {
+    for (kind, version) in KINDS {
+        let paths = json!({"/pots/{pot}": {"get": target("read", &["pot"])}});
+        let (_, mut doc, _) = pull(&document(kind, version, paths), None).await;
+        let operations = doc["operations"].clone();
+        replace_paths(
+            &mut doc,
+            json!({"/pots/{id}": {"get": target("read", &["id"])}}),
+        );
+        let (result, _, complete) = pull(&doc, None).await;
+        assert!(complete, "{result}");
+        assert_eq!(result["additions"], json!({}));
+        let row = existing(&result, "read.api");
+        assert_eq!(row["status"], "stale");
+        assert_eq!(
+            row["proposal"],
+            json!({"data":{
+                "path":"/pots/{id}","method":"get","input":{"path":{"id":"pot"}}
+            }})
+        );
+        let said = row["message"].as_str().unwrap();
+        assert!(said.starts_with("The source renamed this operation's path parameters. GET /pots/{pot} is now GET /pots/{id}. The path member map keeps the input member \"pot\"."), "{said}");
+        apply(&mut doc, row);
+        assert_eq!(doc["operations"], operations);
+        let (again, _, _) = pull(&doc, None).await;
+        assert_eq!(existing(&again, "read.api")["status"], "current", "{again}");
+        let seen = wire::Seen::default();
+        let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+        let request = openbindings_invocation::BindingRequest::new(
+            sdk::conformant(&doc.to_string()),
+            "read.api",
+        );
+        sdk::values(&provider, request, &[r#"{"pot":"ochre"}"#])
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.borrow()[0].target,
+            "https://api.example.test/pots/ochre"
+        );
     }
 }
 
@@ -233,14 +291,14 @@ async fn the_three_stockroom_bindings_follow_the_renamed_item_parameter() {
         }
         assert_eq!(doc["operations"], operations);
         let (again, _, complete) = pull(&doc, None).await;
-        assert!(complete);
-        assert!(
-            again["report"]["existing"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|r| r["status"] == "current")
-        );
+        assert!(complete, "{again}");
+        for binding in [
+            "getProduct.api",
+            "productHistory.api",
+            "recordAdjustment.api",
+        ] {
+            assert_eq!(existing(&again, binding)["status"], "current", "{again}");
+        }
     }
 }
 
@@ -496,8 +554,40 @@ async fn input_only_rename_evidence_follows_schema_references_and_the_prefix() {
     }
 }
 
+fn assert_unstable_repair(result: &Value) {
+    let row = existing(result, "read.api");
+    assert_eq!(row["status"], "unassessed", "{result}");
+    assert_eq!(
+        row["reasonCode"],
+        "openbindings.openapi.binding-repair-unavailable"
+    );
+    assert_eq!(
+        row["message"],
+        "After the path rename, the next pull would treat the repaired member map as generated and change its input member names or slots."
+    );
+    assert!(row.get("proposal").is_none());
+    assert_eq!(result["additions"], json!({}));
+    assert_eq!(result["report"]["omitted"], json!([]));
+}
+
 #[tokio::test]
-async fn a_rename_preserves_a_generated_looking_query_member() {
+async fn a_rename_that_would_replace_the_original_path_member_has_no_proposal() {
+    for (kind, version) in KINDS {
+        let paths = json!({"/pots/{path_id}": {"get": target("read", &["path_id"])}});
+        let (_, mut doc, _) = pull(&document(kind, version, paths), None).await;
+        // The positional repair would keep path_id. Its spelling also fits a
+        // generated name for id, so the next exact pull would replace it with id.
+        replace_paths(
+            &mut doc,
+            json!({"/pots/{id}": {"get": target("read", &["id"])}}),
+        );
+        let (result, _, _) = pull(&doc, None).await;
+        assert_unstable_repair(&result);
+    }
+}
+
+#[tokio::test]
+async fn a_rename_that_would_replace_an_authored_query_member_has_no_proposal() {
     for (kind, version) in KINDS {
         let paths = |name| {
             let mut op = target("read", &[name]);
@@ -520,35 +610,7 @@ async fn a_rename_preserves_a_generated_looking_query_member() {
         );
         replace_paths(&mut doc, paths("id"));
         let (result, _, _) = pull(&doc, None).await;
-        let row = existing(&result, "read.api");
-        assert_eq!(
-            row["proposal"],
-            json!({"data":{
-                "path":"/pots/{id}","method":"get","input":{"path":{"id":"id"},"query":{"sort":"query_sort"}}
-            }})
-        );
-        apply(&mut doc, row);
-        assert_eq!(
-            existing(&pull(&doc, None).await.0, "read.api")["status"],
-            "current"
-        );
-        let seen = wire::Seen::default();
-        let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
-        let request = openbindings_invocation::BindingRequest::new(
-            sdk::conformant(&doc.to_string()),
-            "read.api",
-        );
-        sdk::values(
-            &provider,
-            request,
-            &[r#"{"id":"ochre","query_sort":"asc"}"#],
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            seen.borrow()[0].target,
-            "https://api.example.test/pots/ochre?sort=asc"
-        );
+        assert_unstable_repair(&result);
     }
 }
 
@@ -611,13 +673,6 @@ async fn a_rename_cannot_turn_an_authored_subset_into_a_generated_map() {
         );
         replace_paths(&mut doc, paths("id"));
         let (result, _, _) = pull(&doc, None).await;
-        let row = existing(&result, "read.api");
-        assert_eq!(row["status"], "unassessed");
-        assert_eq!(
-            row["reasonCode"],
-            "openbindings.openapi.binding-repair-unavailable"
-        );
-        assert!(row.get("proposal").is_none());
-        assert_eq!(result["additions"], json!({}));
+        assert_unstable_repair(&result);
     }
 }

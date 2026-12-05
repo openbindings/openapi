@@ -1727,16 +1727,13 @@ Pull first matches an existing binding of the source by its exact `path` and `me
 If no operation is there, it checks for the same method at a path that differs only
 in its template names (OA31-027). A stale proposal takes the new path and maps each
 path parameter to the value that supplied its old position. Swapping two names keeps
-the two values in order. The other slots of the member map keep their values. For a map with path slots, pull
-keeps a parameter's existing input member if its current projection would give that
-slot a different member name, including a location-qualified name. A
-JSONata binding stays unassessed. If a member map cannot express the old inputs,
+the two values in order. The other slots of the member map keep their values.
+A JSONata binding stays unassessed. If a member map cannot express the old inputs,
 as when two distinct inputs now share one path parameter, pull reports
-`binding-repair-unavailable`. The same reason applies when the rename erases
-the distinction between an authored map and a generated one. For example, a map
-can deliberately omit an optional query parameter. If the next pull would read
-the repaired map as generated and add the omitted slot, it leaves the binding
-unassessed.
+`binding-repair-unavailable`. Pull also reports this reason when the next exact
+pull would treat the repaired map as generated and replace a name or slot it
+was meant to preserve. That can happen when the author gave a query input a
+location-qualified name or deliberately omitted an optional parameter.
 
 When both path checks miss, pull looks for an unbound target whose `operationId` as
 written supplies its operation key. Its generated binding key, including the pull's
@@ -1752,8 +1749,9 @@ Adding the candidate's operation key to the existing operation's aliases lets th
 next pull reuse it. An operation with no input members and no output gives no rename
 evidence. Pull omits the detail when there are no candidates.
 
-Pull judges the matched binding side by side. The input side is pull's when its member map is one pull writes: `body` named `body`, and each
-parameter slot its parameter's own name, qualified by location or not, or a constant where
+Pull judges the matched binding side by side. The input side is pull's when its
+member map is one pull writes: `body` named `body`, and each parameter slot its
+parameter's own name, qualified by location or not, or a constant where
 pull now writes a constant for that parameter, of any value, or where the target no longer
 declares it. Any other constant may be an author's restriction of the request, such as one
 fixing an optional `tenant`, so its member map is the author's and kept. A `media` that

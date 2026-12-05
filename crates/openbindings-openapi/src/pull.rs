@@ -1020,21 +1020,19 @@ impl<'a> Pull<'a> {
             .filter(|map| generated_map(*map, projection, profile));
         let generated = written.filter(|_| !other_key);
         if let Some(map) = generated {
-            // A path rename can erase the only evidence that the author chose
-            // these slots. An exact pull would then replace an otherwise usable
-            // map, adding optional inputs the author deliberately omitted.
+            // An exact pull would regenerate this map. Check that the positional
+            // repair survives that judgment before proposing it.
             if matches!(identity, targets::Identity::Template)
-                && projection.data.get("input").is_some_and(|written| {
-                    written.to_owned().semantic_eq(&map.to_owned()) != Some(true)
-                })
-                && original
+                && let Some(written) = projection.data.get("input")
+                && map.to_owned().semantic_eq(&written.to_owned()) != Some(true)
+                && (original
                     .get("input")
                     .is_some_and(|old| !generated_map(old, projection, profile))
-                && wire(raw.view(), &data, profile, projection).is_none()
+                    || targets::replaces_path_member(map, written))
             {
                 return unassessed(
                     "binding-repair-unavailable",
-                    "After the path rename, pull would read the authored member map as generated and replace its slots on the next pull. It cannot propose a repair that preserves this map.",
+                    "After the path rename, the next pull would treat the repaired member map as generated and change its input member names or slots.",
                 );
             }
             let current = meaningful(raw.view(), authored_media, own_response)?.semantic_eq(
@@ -1251,7 +1249,12 @@ impl<'a> Pull<'a> {
                 None => Ok(BTreeMap::from([("status", text("current")?)])),
             };
         };
-        let message = proposal.said(&stale_said(original.view(), &operation, &proposal));
+        let message = proposal.said(&stale_said(
+            original.view(),
+            &operation,
+            &proposal,
+            identity,
+        ));
         let mut fields = BTreeMap::new();
         if let Some(data) = proposal.data {
             self.room(data.len())?;
@@ -2440,12 +2443,13 @@ fn stale_said(
     raw: JsonRef<'_>,
     operation: &openbindings::Operation,
     proposal: &Proposal,
+    identity: targets::Identity,
 ) -> String {
     let mut said = Vec::new();
     if let Some(data) = &proposal.data
         && let Ok(new) = JsonValue::parse(data.as_bytes())
     {
-        said.push(data_changes(raw, new.view()));
+        said.push(data_changes(raw, new.view(), identity));
         if let Some(selected) = new.get("responseMedia").and_then(|s| s.as_str())
             && raw.get("responseMedia").and_then(|s| s.as_str()) != Some(selected)
         {
@@ -2500,13 +2504,15 @@ fn listed(names: &[String]) -> String {
 
 /// What changes between a binding's data and the data a pull proposes: its members, and its
 /// member map's slots by location and parameter name.
-fn data_changes(old: JsonRef<'_>, new: JsonRef<'_>) -> String {
+fn data_changes(old: JsonRef<'_>, new: JsonRef<'_>, identity: targets::Identity) -> String {
     let same = |a: Option<JsonRef<'_>>, b: Option<JsonRef<'_>>| match (a, b) {
         (None, None) => true,
         (Some(a), Some(b)) => a.to_owned().semantic_eq(&b.to_owned()) == Some(true),
         _ => false,
     };
-    let mut sentences: Vec<_> = targets::move_message(old, new).into_iter().collect();
+    let mut sentences: Vec<_> = targets::move_message(old, new, identity)
+        .into_iter()
+        .collect();
     let mut parts = Vec::new();
     let members: Vec<String> = ["media", "responseMedia"]
         .into_iter()
@@ -2722,13 +2728,6 @@ fn generated_map(map: JsonRef<'_>, projection: &Projection, profile: &analysis::
     let Some(members) = map.members() else {
         return false;
     };
-    // A template rename keeps the caller's names in every location. Even a name
-    // like query_sort can be authored. Keep it when the present slot still uses
-    // it and the projection would bind that slot to another input member.
-    let has_path_slots = map
-        .get("path")
-        .and_then(|p| p.members())
-        .is_some_and(|p| p.len() > 0);
     members.into_iter().all(|member| {
         let Some(location) = member.name.as_str() else {
             return false;
@@ -2751,13 +2750,6 @@ fn generated_map(map: JsonRef<'_>, projection: &Projection, profile: &analysis::
                 let Some(member) = slot.value.as_str() else {
                     return false;
                 };
-                if has_path_slots
-                    && let Some(current) =
-                        projected_slot(projected, location, name).and_then(|s| s.as_str())
-                    && member != current
-                {
-                    return false;
-                }
                 let qualified = format!("{location}_{name}");
                 member == name
                     || member == qualified
