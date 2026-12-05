@@ -1233,12 +1233,9 @@ impl<'a> Pull<'a> {
                         })
                     {
                         let uri = serde_json_compat::to_string(uri).unwrap_or_default();
-                        return unassessed(
-                            ONLY_UNJUDGED_MEMBERS,
-                            &format!(
-                                "The whole output refers to {uri}. Pull can see changes to the reference or the response around it. It cannot see changes inside the external file."
-                            ),
-                        );
+                        return judged_parts_current(&format!(
+                            "The whole output refers to {uri}. Pull can see changes to the reference or the response around it. It cannot see changes inside the external file."
+                        ));
                     }
                     let offered = self.offered_slot(index, true).expect("projected output");
                     let side = through::Side {
@@ -1271,14 +1268,9 @@ impl<'a> Pull<'a> {
                 .find(|(reason, _)| *reason != ONLY_UNJUDGED_MEMBERS)
                 .or_else(|| proposal.unjudged.first());
             return match decisive {
-                Some((ONLY_UNJUDGED_MEMBERS, _)) => {
-                    let mut entry = unassessed(
-                        ONLY_UNJUDGED_MEMBERS,
-                        &proposal.said("Pull found no difference outside the unjudged members."),
-                    )?;
-                    entry.insert("judgedPartsCurrent", Json::boolean(true));
-                    Ok(entry)
-                }
+                Some((ONLY_UNJUDGED_MEMBERS, _)) => judged_parts_current(
+                    &proposal.said("Pull found no difference outside the unjudged members."),
+                ),
                 Some((reason, message)) => unassessed(reason, &proposal.said(message)),
                 None => Ok(BTreeMap::from([("status", text("current")?)])),
             };
@@ -3193,6 +3185,11 @@ fn limitation(prepared: &analysis::Prepared) -> Result<Json, Error> {
 }
 fn unmatched(reason: &str, message: &str) -> Result<BTreeMap<&'static str, Json>, Error> {
     labelled("unmatched", reason, message)
+}
+fn judged_parts_current(message: &str) -> Result<BTreeMap<&'static str, Json>, Error> {
+    let mut entry = unassessed(ONLY_UNJUDGED_MEMBERS, message)?;
+    entry.insert("judgedPartsCurrent", Json::boolean(true));
+    Ok(entry)
 }
 fn unassessed(reason: &str, message: &str) -> Result<BTreeMap<&'static str, Json>, Error> {
     labelled("unassessed", reason, message)
