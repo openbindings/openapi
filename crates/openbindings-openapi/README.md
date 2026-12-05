@@ -1732,6 +1732,13 @@ JSONata binding stays unassessed. If a member map cannot express the old inputs,
 as when two distinct inputs now share one path parameter, pull reports
 `binding-repair-unavailable`.
 
+When both path checks miss, pull looks for an unbound target whose `operationId` as
+written supplies its operation key. Its generated binding key, including the pull's
+key prefix and source suffix, must equal the absent binding's key. Pull proposes the
+target's generated binding data, keeps authored response adaptations, applicable media
+choices and `x-` members, and judges the operation's input and output for changes.
+An exact or template match held by any binding of this source takes precedence.
+
 Pull judges the matched binding side by side. The input side is pull's when its member map is one pull writes: `body` named `body`, and each
 parameter slot its parameter's own name, qualified by location or not, or a constant where
 pull now writes a constant for that parameter, of any value, or where the target no longer

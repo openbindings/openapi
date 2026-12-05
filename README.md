@@ -36,7 +36,9 @@ input of the parameters' own names and `body`, a binding under `<operation>.<sou
 whose member map places those members, an output from the success responses, and the
 schemas they refer to, relocated. Pull first matches an existing binding by path and
 method. If only the path template names changed, it proposes the new path and keeps
-the input member at each position.
+the input member at each position. If the target moved elsewhere, the generated
+binding key can identify it by its `operationId`. Pull proposes the new path and method
+and reports any changes to the operation's input and output.
 Reloaded documents must pass SDK validation before invocation. It
 implements no published OpenAPI binding standard. The kinds follow the third revision of
 the project's candidate `openbindings.openapi-3.1@1` text, and its conformance corpora run

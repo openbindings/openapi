@@ -2,7 +2,13 @@
 use super::{Error, analysis, limit};
 use crate::binding::BindingData;
 use openbindings::{Binding, Document, Edit, JsonRef, JsonValue};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Default)]
+pub(super) struct Matches {
+    pub bindings: Vec<(Binding, Bound)>,
+    pub bound: BTreeSet<usize>,
+}
 
 pub(super) enum Bound {
     Unrecognized,
@@ -13,6 +19,7 @@ pub(super) enum Bound {
 pub(super) enum Identity {
     Exact,
     Template,
+    OperationId,
 }
 
 type Templates<'a> = BTreeMap<(String, &'a str), usize>;

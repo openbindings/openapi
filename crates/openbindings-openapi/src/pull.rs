@@ -4,7 +4,7 @@
 //! Each target this implementation can represent is offered as a natural operation (see
 //! [`crate::projection`]), a binding under `<operationKey>.<sourceKey>` whose member map
 //! runs it with no evaluator, and the schemas they refer to. Existing bindings of the source
-//! are matched by path and method, including renamed template parameters, and judged side
+//! are matched by path and method, including renamed template parameters, then by an operationId move, and judged side
 //! by side: a side pull would write is current or stale. An author's member map is judged
 //! through itself ([`through`]): pull proposes for it what the wire now requires, and the
 //! operation input that map gives the target now.
@@ -312,10 +312,11 @@ impl<T> OpenApi<T> {
             projections,
             relocated,
         )?;
-        let bound = pull.account_existing()?;
+        let matches = pull.match_targets()?;
+        pull.account_existing(matches.bindings)?;
         for index in 0..prepared.units.len() {
             check(control)?;
-            if !bound.contains(&index) {
+            if !matches.bound.contains(&index) {
                 pull.offer(index)?;
             }
             pull.unsent_parameters(index)?;
@@ -807,20 +808,62 @@ impl<'a> Pull<'a> {
         projection::closure(keys, &self.relocated)
     }
 
-    /// Report every binding of the pulled source, and return the targets they bind.
-    fn account_existing(&mut self) -> Result<BTreeSet<usize>, Error> {
-        let source = self.source;
+    /// Reserve exact and template matches first. An operationId can claim only a
+    /// remaining target whose offer would use the absent binding's own key.
+    fn match_targets(&self) -> Result<targets::Matches, Error> {
+        let mut matches = targets::Matches::default();
         let templates = targets::templates(self.prepared);
-        let mut bound = BTreeSet::new();
         for binding in self
             .interface
             .bindings()
             .into_iter()
             .flatten()
-            .filter(|b| b.source_key() == source)
+            .filter(|b| b.source_key() == self.source)
         {
             check(self.control)?;
-            let mut entry = match targets::find(self.prepared, &templates, &binding) {
+            let target = targets::find(self.prepared, &templates, &binding);
+            if let targets::Bound::Target(index, _) = target {
+                matches.bound.insert(index);
+            }
+            matches.bindings.push((binding, target));
+        }
+        let mut moved = BTreeMap::new();
+        let suffix = format!(".{}", self.source);
+        for (binding, target) in &mut matches.bindings {
+            if matches!(target, targets::Bound::Absent)
+                && let Some(id) = binding
+                    .key()
+                    .strip_suffix(&suffix)
+                    .and_then(|key| key.strip_prefix(self.key_prefix))
+            {
+                moved.insert(id, target);
+            }
+        }
+        if !moved.is_empty() {
+            for (index, unit) in self.prepared.units.iter().enumerate() {
+                check(self.control)?;
+                if !matches.bound.contains(&index)
+                    && matches!(self.projections[index], Some(Ok(_)))
+                    && unit.key_note.is_none()
+                    && let Some(id) = unit.key.as_deref()
+                    && let Some(target) = moved.get_mut(id)
+                    && unit.operation.id().as_deref() == Some(id)
+                {
+                    **target = targets::Bound::Target(index, targets::Identity::OperationId);
+                    matches.bound.insert(index);
+                }
+            }
+        }
+        Ok(matches)
+    }
+
+    fn account_existing(
+        &mut self,
+        bindings: Vec<(openbindings::Binding, targets::Bound)>,
+    ) -> Result<(), Error> {
+        for (binding, target) in bindings {
+            check(self.control)?;
+            let mut entry = match target {
                 targets::Bound::Unrecognized => unmatched(
                     "binding-data-unrecognized",
                     "The binding's data is not a target of this kind.",
@@ -829,17 +872,14 @@ impl<'a> Pull<'a> {
                     "target-absent",
                     "The source has no operation at the binding's path and method.",
                 )?,
-                targets::Bound::Target(index, identity) => {
-                    bound.insert(index);
-                    self.judge(&binding, index, identity)?
-                }
+                targets::Bound::Target(index, identity) => self.judge(&binding, index, identity)?,
             };
             entry.insert("binding", text(binding.key())?);
             let entry = object(entry)?;
             self.charge(&entry)?;
             self.existing.push(entry);
         }
-        Ok(bound)
+        Ok(())
     }
 
     /// Judge one existing binding of target `index`, side by side.
@@ -876,9 +916,19 @@ impl<'a> Pull<'a> {
             None => return unassessed("profile-unsupported", PROFILE_UNSUPPORTED),
         };
         let mut proposal = Proposal::default();
-        let retargeted;
-        let (raw, data) = match identity {
-            targets::Identity::Exact => (&original, data),
+        let chosen = projection.data.get("media").and_then(|m| m.as_str());
+        let keeps_media = |data: &BindingData<'_>| {
+            data.media
+                .zip(profile.body.as_ref())
+                .is_some_and(|(media, body)| body.applies_chosen(media, chosen))
+        };
+        let keeps_response = |data: &BindingData<'_>| {
+            data.response_media
+                .as_ref()
+                .is_some_and(|m| profile.responses.supports(m))
+        };
+        let retargeted = match identity {
+            targets::Identity::Exact => None,
             targets::Identity::Template => {
                 let Some(fixed) = targets::rename_slots(&original, &data, unit.operation.path())?
                 else {
@@ -887,29 +937,40 @@ impl<'a> Pull<'a> {
                         "Pull cannot preserve the input at every renamed path slot with a member map.",
                     );
                 };
-                proposal.change(Change::Dangerous);
-                proposal.data = Some(fixed.text().to_owned());
-                retargeted = fixed;
-                let data = BindingData::read(retargeted.view(), self.prepared.kind)
-                    .expect("renaming path slots preserves valid binding data");
-                (&retargeted, data)
+                Some(fixed)
+            }
+            targets::Identity::OperationId => {
+                let fixed = with_authored(
+                    original.view(),
+                    projection.data.view(),
+                    keeps_media(&data),
+                    keeps_response(&data),
+                )?;
+                Some(JsonValue::parse(fixed).map_err(limit)?)
             }
         };
-        let operation = binding.operation();
-        // A `media` applying the declared key pull's projection sends the body under is an
-        // author's spelling of pull's own choice, valid under OA31-033, and kept as written.
-        // One applying another key sends a body pull did not project, so the input side is
-        // then the author's.
-        let chosen = projection.data.get("media").and_then(|m| m.as_str());
-        let (authored_media, other_key) = match (data.media, &profile.body) {
-            (Some(media), Some(body)) if body.applies_chosen(media, chosen) => (true, false),
-            (Some(media), Some(body)) => (false, body.matches(media)),
-            _ => (false, false),
+        let (raw, data) = if let Some(fixed) = &retargeted {
+            self.room(fixed.text().len())?;
+            proposal.change(Change::Dangerous);
+            proposal.data = Some(fixed.text().to_owned());
+            (
+                fixed,
+                BindingData::read(fixed.view(), self.prepared.kind)
+                    .expect("retarget preserves valid binding data"),
+            )
+        } else {
+            (&original, data)
         };
-        let own_response = data
-            .response_media
-            .as_ref()
-            .is_some_and(|m| profile.responses.supports(m));
+        let operation = binding.operation();
+        // Keep an author's spelling of pull's media choice. A different declared key
+        // sends a body pull did not project, so the input side then belongs to the author.
+        let authored_media = keeps_media(&data);
+        let other_key = !authored_media
+            && data
+                .media
+                .zip(profile.body.as_ref())
+                .is_some_and(|(media, body)| body.matches(media));
+        let own_response = keeps_response(&data);
         let projected_response = projection
             .data
             .get("responseMedia")

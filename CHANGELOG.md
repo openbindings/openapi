@@ -14,6 +14,9 @@
 
 ### Changed
 
+- Pull follows an `operationId` to a new path or method when its generated binding
+  key identifies the existing binding. The proposal includes any input and output
+  changes and their effect on callers (item 66 A, AL-016).
 - Pull follows a renamed path template parameter and proposes a member map that
   keeps the caller's input names, including across a swap (item 66 A, AL-058).
 

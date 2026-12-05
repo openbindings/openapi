@@ -241,3 +241,150 @@ async fn the_three_stockroom_bindings_follow_the_renamed_item_parameter() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_generated_operation_id_follows_path_and_method_moves() {
+    for (kind, version) in KINDS {
+        for (path, method, prefix) in [
+            ("/inventory/count", "get", None),
+            ("/pots", "post", None),
+            ("/inventory/count", "post", Some("stock_")),
+        ] {
+            let op = target("count", &[]);
+            let (_, mut doc, _) = pull(
+                &document(kind, version, json!({"/pots":{"get":op}})),
+                prefix,
+            )
+            .await;
+            let key = format!("{}count.api", prefix.unwrap_or(""));
+            doc["bindings"][&key]["data"]["x-source-note"] = json!({"retain":true});
+            replace_paths(&mut doc, json!({(path):{(method):op}}));
+            let (result, _, complete) = pull(&doc, prefix).await;
+            assert!(complete, "{result}");
+            assert_eq!(result["additions"], json!({}));
+            assert_eq!(result["report"]["omitted"], json!([]));
+            let row = existing(&result, &key);
+            assert_eq!(row["status"], "stale");
+            assert_eq!(row["change"], "dangerous");
+            assert_eq!(
+                row["proposal"],
+                json!({"data":{"method":method,"path":path,"input":{},"x-source-note":{"retain":true}}})
+            );
+            assert_eq!(
+                row["message"],
+                format!(
+                    "The source operation moved from GET /pots to {} {path}.",
+                    method.to_ascii_uppercase()
+                )
+            );
+            apply(&mut doc, row);
+            assert_eq!(
+                existing(&pull(&doc, prefix).await.0, &key)["status"],
+                "current"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn retargeting_judges_the_new_wire_data_against_the_held_operation() {
+    for (kind, version) in KINDS {
+        let mut op = target("count", &[]);
+        op["responses"] = json!({"200":{"description":"Count","content":{"application/json":{"schema":{"type":"integer"}}}}});
+        let (_, mut doc, _) =
+            pull(&document(kind, version, json!({"/pots":{"get":op}})), None).await;
+        doc["bindings"]["count.api"]["data"]["x-note"] = json!("keep");
+        op["parameters"] =
+            json!([{"name":"warehouse","in":"query","required":true,"schema":{"type":"string"}}]);
+        op["responses"]["200"]["content"]["application/json"]["schema"] = json!({"type":"string"});
+        replace_paths(&mut doc, json!({"/inventory/count":{"post":op}}));
+        let (result, _, complete) = pull(&doc, None).await;
+        assert!(complete, "{result}");
+        let row = existing(&result, "count.api");
+        assert_eq!(row["status"], "stale");
+        assert_eq!(row["change"], "breaking");
+        assert_eq!(
+            row["proposal"]["data"],
+            json!({"method":"post","path":"/inventory/count","input":{"query":{"warehouse":"warehouse"}},"x-note":"keep"})
+        );
+        assert_eq!(row["proposal"]["input"]["required"], json!(["warehouse"]));
+        assert_eq!(row["proposal"]["output"], json!({"type":"string"}));
+        apply(&mut doc, row);
+        assert_eq!(
+            existing(&pull(&doc, None).await.0, "count.api")["status"],
+            "current"
+        );
+    }
+}
+
+#[tokio::test]
+async fn fallback_keys_do_not_establish_a_move() {
+    for (kind, version) in KINDS {
+        for (key, id) in [("get_inventory", None), ("count_pots", Some("count pots"))] {
+            let (_, mut doc, _) = pull(
+                &document(kind, version, json!({"/old":{"get":target(key,&[])}})),
+                None,
+            )
+            .await;
+            let mut op = target(key, &[]);
+            match id {
+                Some(id) => op["operationId"] = json!(id),
+                None => {
+                    op.as_object_mut().unwrap().remove("operationId");
+                }
+            }
+            replace_paths(&mut doc, json!({"/inventory":{"get":op}}));
+            let (result, _, complete) = pull(&doc, None).await;
+            assert!(!complete);
+            let binding = format!("{key}.api");
+            assert_eq!(
+                existing(&result, &binding)["reasonCode"],
+                "openbindings.openapi.target-absent"
+            );
+            let omitted = &result["report"]["omitted"][0];
+            assert_eq!(
+                omitted["reasonCode"],
+                "openbindings.openapi.binding-key-occupied"
+            );
+            assert_eq!(omitted["details"]["binding"], format!("bindings/{binding}"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_move_cannot_claim_another_sources_binding_key_or_an_already_bound_target() {
+    for (kind, version) in KINDS {
+        let (_, mut doc, _) = pull(
+            &document(kind, version, json!({"/pots":{"get":target("count",&[])}})),
+            None,
+        )
+        .await;
+        doc["sources"]["other"] = json!({"kind":"example.other@1"});
+        doc["bindings"]["count.api"]["source"] = json!("other");
+        replace_paths(
+            &mut doc,
+            json!({"/inventory/{id}":{"get":target("count",&["id"])}}),
+        );
+        let (result, _, complete) = pull(&doc, None).await;
+        assert!(!complete);
+        assert_eq!(result["report"]["existing"], json!([]));
+        assert_eq!(
+            result["report"]["omitted"][0]["reasonCode"],
+            "openbindings.openapi.binding-key-occupied"
+        );
+        doc["bindings"]["count.api"]["source"] = json!("api");
+        for name in ["id", "itemId"] {
+            doc["bindings"]["zOther"] = json!({"source":"api","operation":"count","data":{
+                "method":"get","path":format!("/inventory/{{{name}}}"),"input":{"path":{(name):name}}
+            }});
+            let (result, _, _) = pull(&doc, None).await;
+            assert_eq!(
+                existing(&result, "count.api")["reasonCode"],
+                "openbindings.openapi.target-absent"
+            );
+            assert_eq!(existing(&result, "zOther")["status"], "stale");
+            assert_eq!(result["report"]["omitted"], json!([]));
+            assert_eq!(result["additions"], json!({}));
+        }
+    }
+}
