@@ -1567,7 +1567,12 @@ array of such strings, since its value is the canonical Base64 of the octets sen
 For a target that offers multiple success representations, pull writes a concrete
 `responseMedia` and projects the matching success schemas. It prefers application/json,
 then other JSON, text, then bytes, breaking ties by canonical spelling. It leaves the
-selector absent for a single representation or when every key is a range.
+selector absent for a single concrete representation. If the only success content key
+is `*/*` or `application/*`, pull selects `application/json` when each schema under
+that key declares an object, array, number, integer or boolean type, including through
+a reference. The type may also admit null. A schema that admits a string, an empty
+schema or an absent schema leaves the output untyped, with a loss in the report.
+Other sets of ranges leave the selector absent.
 
 The output comes from the documented success responses: each exact 2xx code in
 ascending order, then `2XX` or a `default` that can cover a remaining 2xx status. Each response's
@@ -1575,7 +1580,7 @@ media keys give what the kinds' response reading (OA31-121) yields for content o
 type: a JSON type, `application/json`, `text/json` or any `+json` subtype, its schema
 (any value without one); `text/*`, or any other type with a `charset` parameter, a form or multipart
 type included, `{"type": "string"}`; and any other type
-`{"type": "string", "contentEncoding": "base64"}`. A media range gives any value, since
+`{"type": "string", "contentEncoding": "base64"}`. Without a selection, a media range gives any value, since
 the types it matches include a `+json` subtype and types with a `charset`, whose content
 is read differently. A 204 or 205, and every response to HEAD, contributes nothing, so an operation
 whose successes carry no content has no output. One schema is the output; several distinct

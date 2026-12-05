@@ -2449,7 +2449,10 @@ fn stale_said(
         if let Some(selected) = new.get("responseMedia").and_then(|s| s.as_str())
             && raw.get("responseMedia").and_then(|s| s.as_str()) != Some(selected)
         {
-            said.push(format!("The success responses declare several media types. Pull proposes responseMedia {} because it projected the output from that type.", crate::stop::quoted(selected)));
+            said.push(format!(
+                "Pull proposes responseMedia {} because it projected the output from that type.",
+                crate::stop::quoted(selected)
+            ));
         }
     }
     for (side, schema, existing) in [

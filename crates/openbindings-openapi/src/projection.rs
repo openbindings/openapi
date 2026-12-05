@@ -14,7 +14,7 @@
 //! - **Output.** What the kinds' response reading yields for the documented 2xx responses,
 //!   by exact code, then `2XX`, then `default` when no 2xx is declared: one schema, or an
 //!   `anyOf` of the distinct ones. A media range, whose content may be read in more than
-//!   one way, gives any value.
+//!   one way, gives any value unless pull selects a concrete representation.
 //! - **Schemas.** Every schema a reference reaches is relocated under the OBI's `schemas`,
 //!   each reference rewritten to `#/schemas/<key>`. `readOnly` properties are left out of
 //!   request-side schemas and `writeOnly` properties out of response-side ones; a schema
@@ -196,7 +196,7 @@ pub(crate) fn loss_message(code: &str) -> &'static str {
             "The success responses declare headers, which the operation's output does not carry."
         }
         MEDIA_LOSS => {
-            "A success response declares a schema the operation's output does not carry: its content reaches the caller as a string, or its media range admits content read in more than one way."
+            "The success response reaches the caller as a string, or its media range admits content read in more than one way. Pull cannot project a more specific output for it."
         }
         CALLBACKS_LOSS => {
             "The operation declares callbacks, requests the API makes, which no operation here represents."
@@ -1493,7 +1493,11 @@ impl<'a> Projector<'a> {
         if let Some(media) = &media {
             data.push(("media", J::str(media)));
         }
-        let selected = (method != "head").then(|| response_choice(&d)).flatten();
+        let selected = if method == "head" {
+            None
+        } else {
+            self.response_choice(&d)?
+        };
         if let Some(media) = &selected {
             data.push(("responseMedia", J::str(&media.canonical())));
         }
@@ -1973,7 +1977,10 @@ impl<'a> Projector<'a> {
     ) -> Result<J, Error> {
         let declared = Media::parse(key);
         let Some(parsed) = selected.or(declared.as_ref().filter(|m| m.concrete())) else {
-            if schema.is_some() {
+            if schema.is_some()
+                || declared
+                    .is_some_and(|m| matches!(m.canonical().as_str(), "*/*" | "application/*"))
+            {
                 losses.insert(MEDIA_LOSS);
             }
             return Ok(J::any());
@@ -1994,43 +2001,107 @@ impl<'a> Projector<'a> {
         let text = parsed.kind() == "text" || parsed.parameter("charset").is_some();
         Ok(J::string(!text))
     }
-}
-
-/// A concrete representation for a multi-media success output. Prefer ordinary JSON,
-/// other JSON, text, then bytes. Use canonical spelling to break ties deterministically.
-fn response_choice(d: &EffectiveOperationDescription) -> Option<Media> {
-    let mut keys = BTreeMap::new();
-    for response in successes(d) {
-        if matches!(response.status.as_str(), "204" | "205") {
-            continue;
-        }
-        for (key, _) in response
-            .declaration
-            .target
-            .get("content")
-            .iter()
-            .flat_map(|v| v.members().into_iter().flatten())
-        {
-            let media = Media::parse(key)?;
-            keys.insert(media.canonical(), media);
-        }
-    }
-    if keys.len() < 2 {
-        return None;
-    }
-    keys.into_values()
-        .filter(|m| m.concrete() && !m.canonical().contains('*'))
-        .min_by_key(|m| {
-            if m.is("application", "json") {
-                0
-            } else if m.json() {
-                1
-            } else if m.kind() == "text" || m.parameter("charset").is_some() {
-                2
-            } else {
-                3
+    /// Whether the declared type at this schema or its static reference target
+    /// requires a JSON representation for a wildcard success. A nullable type
+    /// can still qualify. An unknown type gives no basis for choosing JSON.
+    fn json_wildcard_schema(&self, schema: &Value) -> Result<bool, Error> {
+        let Some(mut handle) = self.handle(schema) else {
+            return Ok(false);
+        };
+        let mut seen = BTreeSet::new();
+        while handle.keywords_supported() {
+            check(self.control)?;
+            let value = handle.authored();
+            let reference = value.get("$ref").is_some();
+            if !(reference && self.kind == Kind::OpenApi30)
+                && let Some(ty) = value.get("type")
+            {
+                let json_type = |name: &str| {
+                    matches!(name, "object" | "array" | "number" | "integer" | "boolean")
+                };
+                if ty.as_str().is_some_and(json_type) {
+                    return Ok(true);
+                }
+                if self.kind == Kind::OpenApi31
+                    && let Some(mut types) = ty.elements()
+                {
+                    let mut typed = false;
+                    if types.all(|item| match item.as_str() {
+                        Some("null") => true,
+                        Some(name) if json_type(name) => {
+                            typed = true;
+                            true
+                        }
+                        _ => false,
+                    }) && typed
+                    {
+                        return Ok(true);
+                    }
+                }
             }
-        })
+            if !reference || !seen.insert(self.identity(&handle)) {
+                break;
+            }
+            let Some(target) = self.target(&handle)? else {
+                break;
+            };
+            handle = target;
+        }
+        Ok(false)
+    }
+
+    /// Prefer ordinary JSON, other JSON, text, then bytes for multiple media.
+    /// A sole wildcard can elect JSON only if every schema under it calls for JSON.
+    fn response_choice(&self, d: &EffectiveOperationDescription) -> Result<Option<Media>, Error> {
+        let mut keys = BTreeMap::new();
+        let mut typed_wildcard = true;
+        for response in successes(d) {
+            if matches!(response.status.as_str(), "204" | "205") {
+                continue;
+            }
+            for (key, object) in response
+                .declaration
+                .target
+                .get("content")
+                .iter()
+                .flat_map(|v| v.members().into_iter().flatten())
+            {
+                let Some(media) = Media::parse(key) else {
+                    return Ok(None);
+                };
+                let key = media.canonical();
+                if typed_wildcard {
+                    typed_wildcard = matches!(key.as_str(), "*/*" | "application/*")
+                        && match object.get("schema") {
+                            Some(schema) => self.json_wildcard_schema(&schema)?,
+                            None => false,
+                        };
+                }
+                keys.insert(key, media);
+            }
+        }
+        if keys.len() <= 1 {
+            return Ok(if keys.len() == 1 && typed_wildcard {
+                Media::parse("application/json")
+            } else {
+                None
+            });
+        }
+        Ok(keys
+            .into_values()
+            .filter(|m| m.concrete() && !m.canonical().contains('*'))
+            .min_by_key(|m| {
+                if m.is("application", "json") {
+                    0
+                } else if m.json() {
+                    1
+                } else if m.kind() == "text" || m.parameter("charset").is_some() {
+                    2
+                } else {
+                    3
+                }
+            }))
+    }
 }
 
 /// Whether a response declares headers, which the operation's output does not carry.
@@ -2415,6 +2486,18 @@ mod tests {
         for (content, output, lossy) in [
             // A range admits a `+json` subtype and any type with a `charset`, whose content
             // is read as JSON or as text, so it says nothing of the value.
+            (
+                json!({"application/*": {"schema":{"type":["integer","null"]}}}),
+                json!({"type":["integer","null"]}),
+                false,
+            ),
+            (
+                json!({"application/*": {"schema":{"type":["integer","string"]}}}),
+                json!({}),
+                true,
+            ),
+            (json!({"*/*": {"schema":{}}}), json!({}), true),
+            (json!({"*/*": {}}), json!({}), true),
             (json!({"image/*": {}}), json!({}), false),
             (json!({"text/*": {}}), json!({}), false),
             (

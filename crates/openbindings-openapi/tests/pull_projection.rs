@@ -2298,3 +2298,37 @@ async fn check_selected_json(kind: &str, version: &str) {
         );
     }
 }
+
+#[tokio::test]
+async fn springdoc_wildcards_elect_json_for_stations_and_leave_the_label_as_text() {
+    let api = include_str!("fixtures/pull/springdoc-3.0.json");
+    let pulled = pulled(KIND_30, api).await;
+    let offer = Offer::new(&pulled);
+    let station = json!({"$ref":"#/schemas/Station"});
+    for (key, output) in [
+        ("listStations", json!({"type":"array","items":station})),
+        ("registerStation", station.clone()),
+        ("getStation", station),
+    ] {
+        assert_eq!(offer.data(key)["responseMedia"], "application/json");
+        assert_eq!(offer.operation(key)["output"], output);
+        assert!(
+            !offer
+                .losses(key)
+                .contains(&"openbindings.openapi.response-schema-not-projected".into())
+        );
+    }
+    assert!(!satisfies(
+        &pulled.document,
+        "getStation",
+        true,
+        r#"{"id":null}"#
+    ));
+    assert!(offer.data("getLabel").get("responseMedia").is_none());
+    assert_eq!(offer.operation("getLabel")["output"], json!({}));
+    assert!(
+        offer
+            .losses("getLabel")
+            .contains(&"openbindings.openapi.response-schema-not-projected".into())
+    );
+}

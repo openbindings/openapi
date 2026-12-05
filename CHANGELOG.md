@@ -2,6 +2,9 @@
 
 ## Working draft
 
+- Pull selects JSON for a sole `*/*` or `application/*` success key when its
+  schema declares a non-string JSON type (AL-087).
+
 - OpenAPI 3.0 bindings can select final success content with `responseMedia`.
   Pull elects a concrete representation for multi-media successes under both kinds
   (OA30-003, OA31-105, AL-087).
