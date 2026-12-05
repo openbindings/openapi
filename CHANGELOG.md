@@ -2,6 +2,9 @@
 
 ## Working draft
 
+- OpenAPI 3.1 request schemas keep `readOnly` properties as optional members.
+  OpenAPI 3.0 request schemas omit them (AL-077).
+
 - Pull writes a schema's `example` as a member of `examples` in JSON Schema
   2020-12, including nested and referenced schemas (AL-073).
 

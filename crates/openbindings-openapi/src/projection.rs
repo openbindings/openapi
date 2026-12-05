@@ -16,8 +16,8 @@
 //!   `anyOf` of the distinct ones. A media range, whose content may be read in more than
 //!   one way, gives any value unless pull selects a concrete representation.
 //! - **Schemas.** Every schema a reference reaches is relocated under the OBI's `schemas`,
-//!   each reference rewritten to `#/schemas/<key>`. `readOnly` properties are left out of
-//!   request-side schemas and `writeOnly` properties out of response-side ones; a schema
+//!   each reference rewritten to `#/schemas/<key>`. Requests keep `readOnly` properties
+//!   as optional under 3.1 and omit them under 3.0. Responses omit `writeOnly` properties. A schema
 //!   whose request or response side differs from it is relocated a second time under
 //!   `<key>-Input` or `<key>-Output`. OpenAPI 3.0 schemas are written as JSON Schema
 //!   2020-12. No `$id`, anchor or network reference is ever written: what cannot be carried
@@ -150,12 +150,15 @@ pub(crate) enum Side {
     Response,
 }
 impl Side {
-    /// The property flag this side leaves out.
+    /// The property flag that changes a schema on this side.
     fn flag(self) -> &'static str {
         match self {
             Self::Request => "readOnly",
             Self::Response => "writeOnly",
         }
+    }
+    fn keeps_flagged(self, kind: Kind) -> bool {
+        self == Self::Request && kind != Kind::OpenApi30
     }
     fn index(self) -> usize {
         self as usize
@@ -310,8 +313,8 @@ type Identity = (usize, String);
 
 /// What a pull needs to know about one relocated schema before writing it.
 struct Facts {
-    /// Whether it leaves out a property on each side, itself rather than through a reference.
-    removes: [bool; 2],
+    /// Whether a property or its requirement changes locally on each side.
+    changes: [bool; 2],
     /// The schemas its references reach.
     edges: Vec<Identity>,
 }
@@ -527,6 +530,7 @@ impl<'a> Projector<'a> {
     fn as_base64(
         &mut self,
         root: &mut J,
+        source: &Value,
         members: &[(String, crate::form::Projected)],
     ) -> Result<(), Error> {
         use crate::form::Projected;
@@ -545,11 +549,12 @@ impl<'a> Projector<'a> {
         else {
             return Ok(());
         };
+        let source_properties = source.get("properties");
         for (name, slot) in properties.iter_mut() {
             check(self.control)?;
             #[cfg(test)]
             BASE64_EXAMINED.with(|e| e.set(e.get() + 1));
-            let schema = match rewritten.get(name.as_str()) {
+            let mut schema = match rewritten.get(name.as_str()) {
                 Some(Projected::Base64 { nullable }) => binary_schema(*nullable),
                 Some(Projected::Base64Items {
                     nullable,
@@ -560,6 +565,14 @@ impl<'a> Projector<'a> {
                 ]),
                 Some(Projected::AsDeclared) | None => continue,
             };
+            if Side::Request.keeps_flagged(self.kind)
+                && let Some(property) = source_properties.as_ref().and_then(|p| p.get(name))
+                && let Some(handle) = self.handle(&property)
+                && self.flagged(&property, self.resource(&handle), Side::Request)?
+                && let J::Obj(fields) = &mut schema
+            {
+                fields.push(("readOnly".into(), J::Bool(true)));
+            }
             self.charge(schema.text().len())?;
             *slot = schema;
         }
@@ -698,29 +711,39 @@ impl<'a> Projector<'a> {
         }
         Ok(false)
     }
-    /// The names of the properties a schema object leaves out on `side`.
-    fn removed(
+    /// Flagged properties whose declaration or requirement changes on this side.
+    fn changed_properties(
         &self,
         value: &Value,
         resource: usize,
         side: Side,
     ) -> Result<BTreeSet<String>, Error> {
-        let mut removed = BTreeSet::new();
+        let mut changed = BTreeSet::new();
         if self.kind == Kind::OpenApi30 && value.get("$ref").is_some() {
-            return Ok(removed);
+            return Ok(changed);
         }
+        // A 3.1 request changes only required readOnly properties.
+        let required = side.keeps_flagged(self.kind).then(|| {
+            value
+                .get("required")
+                .iter()
+                .flat_map(|v| v.elements().into_iter().flatten())
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect::<BTreeSet<_>>()
+        });
         if let Some(properties) = value.get("properties")
             && let Some(members) = properties.members()
         {
             for (name, property) in members {
-                if property.kind() == ValueKind::Object
+                if required.as_ref().is_none_or(|r| r.contains(name))
+                    && property.kind() == ValueKind::Object
                     && self.flagged(&property, resource, side)?
                 {
-                    removed.insert(name.to_owned());
+                    changed.insert(name.to_owned());
                 }
             }
         }
-        Ok(removed)
+        Ok(changed)
     }
 
     /// The facts of a relocated schema, and of every schema it reaches.
@@ -731,7 +754,7 @@ impl<'a> Projector<'a> {
                 continue;
             }
             let mut facts = Facts {
-                removes: [false; 2],
+                changes: [false; 2],
                 edges: Vec::new(),
             };
             let mut found = Vec::new();
@@ -770,7 +793,8 @@ impl<'a> Projector<'a> {
             return Ok(());
         }
         for side in [Side::Request, Side::Response] {
-            facts.removes[side.index()] |= !self.removed(value, resource, side)?.is_empty();
+            facts.changes[side.index()] |=
+                !self.changed_properties(value, resource, side)?.is_empty();
         }
         for (_, sub) in self.subschemas(value) {
             self.walk(&sub, resource, facts, found, depth + 1)?;
@@ -783,8 +807,8 @@ impl<'a> Projector<'a> {
     }
 
     /// Whether a relocated schema's `side` differs from it: it, or a schema it reaches,
-    /// leaves a property out on that side. Every schema it reaches is settled at once: the
-    /// flag spreads from each schema that leaves a property out itself back along the
+    /// changes a property or its requirement on that side. Every schema it reaches is settled at once: the
+    /// flag spreads from each schema that changes a property or its requirement itself back along the
     /// references that reach it, and a schema settled before is not entered again, so each
     /// schema and reference is visited once however the schemas are named or ordered.
     fn differs(&mut self, identity: &Identity, side: Side) -> Result<bool, Error> {
@@ -815,7 +839,7 @@ impl<'a> Projector<'a> {
             }
             check(self.control)?;
             let facts = facts.get(at);
-            if facts.is_some_and(|f| f.removes[side.index()]) {
+            if facts.is_some_and(|f| f.changes[side.index()]) {
                 spread.push(at);
             }
             for edge in facts.into_iter().flat_map(|f| &f.edges) {
@@ -993,7 +1017,7 @@ impl<'a> Projector<'a> {
                 };
                 let mut schema =
                     self.emit(root, self.resource(&handle), Side::Request, emit, 0, false)?;
-                self.as_base64(&mut schema, members)?;
+                self.as_base64(&mut schema, root, members)?;
                 if schema != J::any() {
                     schemas.push(schema);
                 }
@@ -1006,7 +1030,7 @@ impl<'a> Projector<'a> {
             });
         }
         let mut schema = self.root(value, Side::Request, emit)?;
-        self.as_base64(&mut schema, members)?;
+        self.as_base64(&mut schema, value, members)?;
         Ok(schema)
     }
 
@@ -1066,7 +1090,7 @@ impl<'a> Projector<'a> {
                 None => J::any(),
             });
         }
-        let removed = self.removed(value, resource, side)?;
+        let removed = self.changed_properties(value, resource, side)?;
         let thirty = self.kind == Kind::OpenApi30;
         let nullable = thirty && value.get("nullable").and_then(|v| v.as_bool()) == Some(true);
         let example = value.get("example");
@@ -1173,7 +1197,10 @@ impl<'a> Projector<'a> {
                     };
                     let mut written = Vec::new();
                     for (property, sub) in entries {
-                        if name == "properties" && removed.contains(property) {
+                        if name == "properties"
+                            && !side.keeps_flagged(self.kind)
+                            && removed.contains(property)
+                        {
                             continue;
                         }
                         self.charge(property.len())?;
@@ -2580,7 +2607,7 @@ mod tests {
 
     #[test]
     fn a_request_side_reaching_down_a_long_chain_is_settled_in_linear_steps() {
-        // `A0000` refers to `A0001`, and so on; only the last leaves a property out of
+        // `A0000` refers to `A0001`, and so on; only the last makes a required property optional in
         // request-side schemas, so every schema of the chain differs on that side.
         const CHAIN: usize = 2000;
         let mut schemas = serde_json_compat::Map::new();
@@ -2588,7 +2615,7 @@ mod tests {
             let schema = if n + 1 < CHAIN {
                 json!({"type": "object", "properties": {"next": {"$ref": format!("#/components/schemas/A{:04}", n + 1)}}})
             } else {
-                json!({"type": "object", "properties": {"id": {"type": "string", "readOnly": true}}})
+                json!({"type":"object","required":["id"],"properties":{"id":{"type":"string","readOnly":true}}})
             };
             schemas.insert(format!("A{n:04}"), schema);
         }
@@ -2607,7 +2634,7 @@ mod tests {
     }
 
     #[test]
-    fn a_wide_schema_leaves_out_its_flagged_properties_and_repeated_requirements() {
+    fn a_wide_request_schema_leaves_out_read_only_and_repeated_requirements() {
         // Twenty thousand properties, every other one read-only, each required twice.
         const WIDE: usize = 20_000;
         let properties: serde_json_compat::Map<_, _> = (0..WIDE)
@@ -2630,7 +2657,7 @@ mod tests {
             .filter(|n| n % 2 == 1)
             .map(|n| format!("f{n}"))
             .collect();
-        assert_eq!(body["properties"].as_object().unwrap().len(), kept.len());
+        assert_eq!(body["properties"].as_object().unwrap().len(), WIDE);
         assert_eq!(body["required"], json!(kept));
     }
 
@@ -2715,15 +2742,20 @@ mod tests {
         )];
         let object = || J::obj(vec![("properties", J::obj(vec![("m", J::any())]))]);
         let mut root = object();
+        let source = prepared.document.entry_resource().root();
         let mut cancelled =
             Projector::new(&prepared, &CANCELLED, &cancellation, usize::MAX, &limits);
-        let error = cancelled.as_base64(&mut root, &members).unwrap_err();
+        let error = cancelled
+            .as_base64(&mut root, &source, &members)
+            .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Cancelled);
         let written = J::string(true).text().len();
         let mut short = Projector::new(&prepared, &NEVER, &cancellation, written - 1, &limits);
-        let error = short.as_base64(&mut object(), &members).unwrap_err();
+        let error = short
+            .as_base64(&mut object(), &source, &members)
+            .unwrap_err();
         assert_eq!(error.code(), "pull-result-limit");
         let mut enough = Projector::new(&prepared, &NEVER, &cancellation, written, &limits);
-        assert!(enough.as_base64(&mut object(), &members).is_ok());
+        assert!(enough.as_base64(&mut object(), &source, &members).is_ok());
     }
 }

@@ -255,7 +255,7 @@ async fn an_azure_style_description_offers_natural_operations_with_constant_slot
         })
     );
     // The exact and default shapes both cover successes. The response side leaves `writeOnly`
-    // properties out and the request side `readOnly` ones, each under its own key.
+    // properties out and the request side makes required `readOnly` properties optional, each under its own key.
     assert_eq!(
         get["output"],
         json!({"anyOf":[{"$ref":"#/schemas/StorageAccount-Output"},{"$ref":"#/schemas/ErrorResponse"}]})
@@ -274,23 +274,21 @@ async fn an_azure_style_description_offers_natural_operations_with_constant_slot
         [
             "ErrorResponse",
             "Resource",
-            "Resource-Input",
             "Sku",
             "StorageAccount-Input",
             "StorageAccount-Output",
             "StorageAccountProperties-Input",
             "StorageAccountProperties-Output",
-            "TrackedResource",
-            "TrackedResource-Input"
+            "TrackedResource"
         ]
     );
     assert_eq!(
-        offer.schema("Resource-Input"),
-        &json!({"type": "object", "properties": {}})
+        offer.schema("Resource")["properties"]["id"],
+        json!({"type":"string","readOnly":true})
     );
     assert_eq!(
         offer.schema("StorageAccountProperties-Input")["properties"],
-        json!({"accessTier": {"type": "string", "enum": ["Hot", "Cool"]}, "customerKey": {"type": "string", "writeOnly": true}})
+        json!({"provisioningState":{"type":"string","readOnly":true}, "accessTier": {"type": "string", "enum": ["Hot", "Cool"]}, "customerKey": {"type": "string", "writeOnly": true}})
     );
     assert_eq!(
         offer.schema("StorageAccountProperties-Output"),
@@ -1185,6 +1183,7 @@ const FIXTURE_PULLS: &[(&str, &str)] = &[
     ("pull/inventory-3.0.json", "pulled"),
     ("pull/issues-3.1.json", "pulled"),
     ("pull/regional-3.1.json", "pulled"),
+    ("pull/springdoc-3.0.json", "pulled"),
     ("pull/storage-3.1.json", "pulled"),
     ("schema-boundary-31.json", "pulled"),
     ("subordinate-defects.json", "pulled"),
@@ -2361,4 +2360,55 @@ async fn a_move_from_30_example_to_31_examples_keeps_the_binding_current() {
     let (result, _) = report(migrated).await;
     assert_eq!(entry(&result, "item.api")["status"], "current");
     assert_eq!(entry(&result, "Item")["status"], "current");
+}
+
+#[tokio::test]
+async fn a_huma_read_only_schema_link_can_be_echoed_in_a_31_request() {
+    for (kind, version) in [(KIND_31, "3.1.0"), (KIND_30, "3.0.3")] {
+        let media = json!({"application/json":{"schema":{"$ref":"#/components/schemas/Item"}}});
+        let api = json!({"openapi":version,"info":{"title":"Huma","version":"1"},
+            "servers":[{"url":"https://huma.example"}],
+            "paths":{"/item":{"put":{"operationId":"putItem",
+                "requestBody":{"required":true,"content":media},
+                "responses":{"200":{"description":"ok","content":media}}}}},
+            "components":{"schemas":{"Item":{"type":"object","additionalProperties":false,
+                "properties":{"$schema":{"readOnly":true,"type":"string"},"id":{"type":"integer"}},
+                "required":["id","$schema"]}}}});
+        let first = pulled(kind, &api.to_string()).await;
+        let offer = Offer::new(&first);
+        let input = offer.schema("Item-Input");
+        assert_eq!(input["required"], json!(["id"]));
+        assert_eq!(
+            input["properties"].get("$schema").is_some(),
+            kind == KIND_31
+        );
+        let fetched = json!({"id":7,"$schema":"https://huma.example/schemas/Item.json"});
+        assert!(satisfies(
+            &first.document,
+            "putItem",
+            true,
+            &fetched.to_string()
+        ));
+        let body = json!({"body":fetched});
+        assert_eq!(
+            satisfies(&first.document, "putItem", false, &body.to_string()),
+            kind == KIND_31
+        );
+        if kind == KIND_31 {
+            assert_eq!(input["properties"]["$schema"]["readOnly"], true);
+            let (wire, _) = run(
+                &first.document,
+                "putItem",
+                &body.to_string(),
+                None,
+                reply(
+                    200,
+                    Some("application/json"),
+                    r#"{"id":7,"$schema":"schema"}"#,
+                ),
+            )
+            .await;
+            assert_eq!(parse(wire.text().unwrap()), fetched);
+        }
+    }
 }
