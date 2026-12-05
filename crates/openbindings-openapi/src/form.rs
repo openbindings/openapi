@@ -72,7 +72,7 @@
 //! value's items again taking their coding from `items` alone; and `contentEncoding`,
 //! `jsonSchemaDialect` and `$schema` carry no meaning.
 use crate::{
-    content::{Unsendable, past},
+    content::{Unsendable, ValueProblem, past},
     media::{Form, Media},
 };
 use dynamic_openapi_client::{
@@ -258,7 +258,7 @@ impl<'l> Budget<'l> {
         )
     }
     /// The reason the limit a charge passed gives, once one has.
-    fn passed(&self) -> Option<String> {
+    fn passed(&self) -> Option<ValueProblem> {
         self.failed.map(|(setting, bound)| past(setting, bound))
     }
 }
@@ -364,10 +364,7 @@ pub(crate) fn urlencoded(
     };
     for (name, value, plan) in plan(body, form, limits, false)? {
         let failed = |out: &Urlencoded<'_>, reason: &str| {
-            Unsendable::member(
-                name,
-                out.budget.passed().unwrap_or_else(|| reason.to_owned()),
-            )
+            Unsendable::member(name, out.budget.passed().unwrap_or_else(|| reason.into()))
         };
         match plan {
             Plan::Styled(encoding) => {
@@ -435,7 +432,7 @@ pub(crate) fn multipart(
                 budget
                     .passed()
                     .or_else(|| charges.exceeded(limits))
-                    .unwrap_or_else(|| reason.to_owned()),
+                    .unwrap_or_else(|| reason.into()),
             )
         };
         // Each plan of one of the member's parts reads its Encoding `headers`.
@@ -557,27 +554,32 @@ pub(crate) fn multipart(
                 charges.collide(media.as_bytes(), limits.boundary_attempts);
             }
             charges.collide(&piece.octets, limits.boundary_attempts);
-            let taken = || {
+            let taken = |cause: Option<&dynamic_openapi_client::Diagnostic>| {
                 Unsendable::member(
                     name,
-                    format!(
-                        "the client takes its value only within limits.depth, {}, and limits.nodes, {}",
-                        limits.depth, limits.nodes
-                    ),
+                    ValueProblem {
+                        message: format!(
+                            "the client takes its value only within limits.depth, {}, and limits.nodes, {}",
+                            limits.depth, limits.nodes
+                        ),
+                        limit: cause.and_then(crate::diagnostic::client_limit),
+                    },
                 )
             };
             let payload = match (form.adapter_framed || declared.is_some(), piece.kind) {
                 (true, _) | (false, Kind::Octets) => Payload::Octets(piece.octets),
                 (false, Kind::Json) => Payload::Value(
-                    Value::parse(&piece.octets, limits.clone()).map_err(|_| taken())?,
+                    Value::parse(&piece.octets, limits.clone())
+                        .map_err(|cause| taken(Some(&cause)))?,
                 ),
                 (false, _) => {
                     let json = std::str::from_utf8(&piece.octets)
                         .ok()
                         .and_then(|text| serde_json_compat::to_string(text).ok())
-                        .ok_or_else(taken)?;
+                        .ok_or_else(|| taken(None))?;
                     Payload::Value(
-                        Value::parse(json.as_bytes(), limits.clone()).map_err(|_| taken())?,
+                        Value::parse(json.as_bytes(), limits.clone())
+                            .map_err(|cause| taken(Some(&cause)))?,
                     )
                 }
             };
@@ -655,7 +657,7 @@ pub(crate) fn multipart(
                 budget
                     .passed()
                     .or_else(|| charges.exceeded(limits))
-                    .unwrap_or_else(|| LIMITS.to_owned()),
+                    .unwrap_or_else(|| LIMITS.into()),
             )
         })?;
     Ok((fields, boundary))
@@ -850,7 +852,7 @@ impl Charges {
     /// The reason the first of the client's limits the charges so far pass gives, if one
     /// is passed: the names, filenames and media types taken, the form work, the Encoding
     /// headers resolved, and the boundaries tried.
-    fn exceeded(&self, limits: &Limits) -> Option<String> {
+    fn exceeded(&self, limits: &Limits) -> Option<ValueProblem> {
         let compared = self.fields.saturating_mul(self.fields.saturating_sub(1)) / 2;
         let taken = self
             .fields
@@ -865,11 +867,10 @@ impl Charges {
                 "limits.form_metadata_bytes",
                 limits.form_metadata_bytes,
             ))
-        } else if self.resolutions > limits.descriptor_work.min(limits.nodes) {
-            Some(past(
-                "limits.descriptor_work",
-                limits.descriptor_work.min(limits.nodes),
-            ))
+        } else if self.resolutions > limits.nodes && limits.nodes < limits.descriptor_work {
+            Some(past("limits.nodes", limits.nodes))
+        } else if self.resolutions > limits.descriptor_work {
+            Some(past("limits.descriptor_work", limits.descriptor_work))
         } else if failed >= limits.boundary_attempts {
             Some(past("limits.boundary_attempts", limits.boundary_attempts))
         } else if taken > limits.form_work
@@ -2187,7 +2188,7 @@ fn piece(
     limits: &Limits,
     remaining: usize,
     urlencoded: bool,
-) -> Result<Piece, String> {
+) -> Result<Piece, ValueProblem> {
     let kind = match kind {
         Kind::ByValue => match value.kind() {
             JsonKind::Object | JsonKind::Array => Kind::Json,
@@ -2271,22 +2272,22 @@ fn member_octets(
     limits: &Limits,
     remaining: usize,
     urlencoded: bool,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, ValueProblem> {
     let chars = limits.number_conversion_chars;
     match kind {
         Kind::Json => compact(value, chars, limits.depth, remaining)
             .map(String::into_bytes)
             .map_err(|stopped| match stopped {
-                Unwritten::Depth => format!(
+                Unwritten::Depth => ValueProblem::limited("limits.depth", format!(
                     "its JSON text is nested deeper than the client's limits.depth, {}",
                     limits.depth
-                ),
+                )),
                 Unwritten::Length => past("limits.body_bytes", limits.body_bytes),
-                Unwritten::Numeral => format!(
+                Unwritten::Numeral => ValueProblem::limited("limits.number_conversion_chars", format!(
                     "a number's numeral is longer than the client's limits.number_conversion_chars, {}",
                     limits.number_conversion_chars
-                ),
-                Unwritten::Undecoded => crate::request::SURROGATE.to_owned(),
+                )),
+                Unwritten::Undecoded => crate::request::SURROGATE.into(),
             }),
         Kind::Text => {
             let text = match value.kind() {
@@ -2297,9 +2298,9 @@ fn member_octets(
                     );
                 }
                 _ => scalar(value, chars).ok_or_else(|| {
-                    format!(
+                    ValueProblem::limited("limits.number_conversion_chars", format!(
                         "its number has more than the client's limits.number_conversion_chars, {chars}, characters"
-                    )
+                    ))
                 })?,
             };
             let text = if urlencoded && text.contains(['\r', '\n']) {
@@ -2850,7 +2851,7 @@ mod tests {
             .unwrap();
         assert_eq!(error.member.as_deref(), Some("note"));
         assert_eq!(error.class, Some(crate::RefusalClass::CannotBeSent));
-        assert!(error.reason.contains("_charset_"));
+        assert!(error.reason.message.contains("_charset_"));
         assert!(urlencoded(body.view(), form(Some(&schema), None), &limits).is_ok());
     }
 

@@ -7,6 +7,7 @@
 //! slot whose member is absent is omitted, a member present as `null` supplies `null`, and
 //! members the map does not name never reach the request. No schema of the description is
 //! evaluated either: the value's own JSON type selects how it is written.
+use crate::content::ValueProblem;
 use crate::{
     analysis::{PathStyle, Profile, QueryKind, QueryStyle, Representation, Style},
     binding::{NATIVE, Slot},
@@ -65,8 +66,15 @@ impl Totals {
         self.nodes = self.nodes.saturating_add(other.nodes);
     }
     /// Whether the client takes values of these totals.
-    pub fn within(&self, limits: &Limits) -> bool {
-        self.bytes <= limits.document_bytes && self.nodes <= limits.nodes
+    pub fn check(&self, limits: &Limits) -> Result<(), Stop> {
+        let setting = if self.bytes > limits.document_bytes {
+            "limits.document_bytes"
+        } else if self.nodes > limits.nodes {
+            "limits.nodes"
+        } else {
+            return Ok(());
+        };
+        Err(input_limit(limits).with_limit(Some(setting)))
     }
 }
 
@@ -475,7 +483,7 @@ impl serde::Serialize for HeaderParameter<'_> {
 
 /// The refusal of a call whose values, with context's, pass what the client takes in one
 /// request ([`Totals`]).
-pub(crate) fn input_limit(limits: &Limits) -> Stop {
+fn input_limit(limits: &Limits) -> Stop {
     refused_because(
         "input-limit",
         format!(
@@ -684,7 +692,8 @@ fn checked<'n>(
         if let Some(Some(content)) = content {
             let represented = represented(*value, content, location, limits, budget, limit)
                 .and_then(|text| client_value(&text, limits));
-            let value = represented.map_err(|why| unsendable(&why))?;
+            let value =
+                represented.map_err(|why| unsendable(&why.message).with_limit(why.limit))?;
             totals.text(name.len());
             totals.value(&value);
             place(parameter_location, name, &value);
@@ -729,7 +738,7 @@ fn checked<'n>(
             limit,
         )
         .and_then(|text| client_value(&text, limits))
-        .map_err(|why| unsendable(&why))?;
+        .map_err(|why| unsendable(&why.message).with_limit(why.limit))?;
         totals.text(name.len());
         totals.value(&value);
         place(parameter_location, name, &value);
@@ -783,24 +792,25 @@ const HEADER_DELIMITER: &str =
 /// Why a header value that is not a field value cannot be sent.
 const FIELD_VALUE: &str = "a header carries only a field value: visible US-ASCII characters, space and tab, not beginning or ending with space or tab (OA31-071)";
 /// Why a number whose numeral is too long cannot be sent.
-fn numeral(limits: &Limits) -> String {
-    format!(
-        "a number's numeral is longer than limits.number_conversion_chars, {}",
-        limits.number_conversion_chars
+fn numeral(limits: &Limits) -> ValueProblem {
+    ValueProblem::limited(
+        "limits.number_conversion_chars",
+        format!(
+            "a number's numeral is longer than limits.number_conversion_chars, {}",
+            limits.number_conversion_chars
+        ),
     )
 }
 /// Why a value past `limit` cannot be sent.
-fn past((setting, bound): (&str, usize)) -> String {
-    format!("it passes the client's {setting}, {bound}")
-}
 /// The exact value the client takes for a parameter's JSON text, or why it does not take
 /// it: JSON deeper or larger than its limits.
-fn client_value(text: &str, limits: &Limits) -> Result<Value, String> {
-    Value::parse(text.as_bytes(), limits.clone()).map_err(|_| {
-        format!(
+fn client_value(text: &str, limits: &Limits) -> Result<Value, ValueProblem> {
+    Value::parse(text.as_bytes(), limits.clone()).map_err(|cause| ValueProblem {
+        limit: crate::diagnostic::client_limit(&cause),
+        message: format!(
             "the client takes JSON only within limits.depth, {}, and limits.nodes, {}",
             limits.depth, limits.nodes
-        )
+        ),
     })
 }
 /// Why a query value may be one its style cannot carry ([`query_sendable`]).
@@ -1216,22 +1226,24 @@ fn canonical<'v>(
     reserved: bool,
     limits: &Limits,
     budget: &mut usize,
-    limit: (&str, usize),
-) -> Result<String, String> {
+    limit: (&'static str, usize),
+) -> Result<String, ValueProblem> {
     let chars = limits.number_conversion_chars;
     let delimited = |text: &str| header && text.contains([',', '=']);
-    let mut charge = |text: &str| -> Result<(), String> {
-        *budget = budget.checked_sub(text.len()).ok_or_else(|| past(limit))?;
+    let mut charge = |text: &str| -> Result<(), ValueProblem> {
+        *budget = budget
+            .checked_sub(text.len())
+            .ok_or_else(|| crate::content::past(limit.0, limit.1))?;
         Ok(())
     };
     // A scalar's text, escaped under `allowReserved` when it is a string that holds a kept
     // character, and the JSON text the client reads for it: a string's own token unless
     // escaping changed it, then the escaped string's.
-    let scalar_of = |value: JsonRef<'v>| -> Result<(Cow<'v, str>, Option<String>), String> {
+    let scalar_of = |value: JsonRef<'v>| -> Result<(Cow<'v, str>, Option<String>), ValueProblem> {
         let scalar = self::text(value, chars).ok_or_else(|| match value.kind() {
             JsonKind::Number => numeral(limits),
-            JsonKind::String => SURROGATE.to_owned(),
-            _ => NESTED.to_owned(),
+            JsonKind::String => SURROGATE.into(),
+            _ => NESTED.into(),
         })?;
         if reserved
             && value.kind() == JsonKind::String
@@ -1258,7 +1270,7 @@ fn canonical<'v>(
                     text.push(',');
                 }
                 if item.as_str().is_some_and(delimited) {
-                    return Err(HEADER_DELIMITER.to_owned());
+                    return Err(HEADER_DELIMITER.into());
                 }
                 let (scalar, json) = scalar_of(item)?;
                 charge(&scalar)?;
@@ -1275,7 +1287,7 @@ fn canonical<'v>(
             for member in &members {
                 let name = member.name.as_str().ok_or_else(|| SURROGATE.to_owned())?;
                 if delimited(name) || member.value.as_str().is_some_and(delimited) {
-                    return Err(HEADER_DELIMITER.to_owned());
+                    return Err(HEADER_DELIMITER.into());
                 }
             }
             members.sort_by(|a, b| {
@@ -1315,7 +1327,7 @@ fn canonical<'v>(
         }
     };
     if header && !field_pieces(&pieces) {
-        return Err(FIELD_VALUE.to_owned());
+        return Err(FIELD_VALUE.into());
     }
     Ok(text)
 }
@@ -1355,8 +1367,8 @@ fn represented(
     location: &str,
     limits: &Limits,
     budget: &mut usize,
-    limit: (&str, usize),
-) -> Result<String, String> {
+    limit: (&'static str, usize),
+) -> Result<String, ValueProblem> {
     let (representation, json) = representation(value, content, location, limits, budget, limit)?;
     Ok(if json {
         representation.into_owned()
@@ -1380,21 +1392,24 @@ fn representation<'v>(
     location: &str,
     limits: &Limits,
     budget: &mut usize,
-    limit: (&str, usize),
-) -> Result<(Cow<'v, str>, bool), String> {
+    limit: (&'static str, usize),
+) -> Result<(Cow<'v, str>, bool), ValueProblem> {
     let chars = limits.number_conversion_chars;
     let (representation, json) = match content {
         Representation::Json => {
             let text =
                 crate::form::compact(value, chars, limits.depth, *budget).map_err(|stopped| {
                     match stopped {
-                        crate::form::Unwritten::Depth => format!(
-                            "its JSON representation is deeper than limits.depth, {}",
-                            limits.depth
+                        crate::form::Unwritten::Depth => ValueProblem::limited(
+                            "limits.depth",
+                            format!(
+                                "its JSON representation is deeper than limits.depth, {}",
+                                limits.depth
+                            ),
                         ),
-                        crate::form::Unwritten::Length => past(limit),
+                        crate::form::Unwritten::Length => crate::content::past(limit.0, limit.1),
                         crate::form::Unwritten::Numeral => numeral(limits),
-                        crate::form::Unwritten::Undecoded => SURROGATE.to_owned(),
+                        crate::form::Unwritten::Undecoded => SURROGATE.into(),
                     }
                 })?;
             (Cow::Owned(text), true)
@@ -1402,11 +1417,11 @@ fn representation<'v>(
         Representation::Text { utf8 } => {
             let text = text(value, chars).ok_or_else(|| match value.kind() {
                 JsonKind::Number => numeral(limits),
-                JsonKind::String => SURROGATE.to_owned(),
-                _ => "its content media type is text, which represents a string, a number or a boolean, and the value is an array or object (OA31-063)".to_owned(),
+                JsonKind::String => SURROGATE.into(),
+                _ => "its content media type is text, which represents a string, a number or a boolean, and the value is an array or object (OA31-063)".into(),
             })?;
             if !utf8 && !text.is_ascii() && matches!(location, "header" | "cookie") {
-                return Err("it holds non-ASCII text, which a header or cookie carries only under a content media type with charset=utf-8 (OA31-074)".to_owned());
+                return Err("it holds non-ASCII text, which a header or cookie carries only under a content media type with charset=utf-8 (OA31-074)".into());
             }
             let text = if location == "query" && text.contains(['\r', '\n']) {
                 Cow::Owned(
@@ -1422,14 +1437,14 @@ fn representation<'v>(
     };
     *budget = budget
         .checked_sub(representation.len())
-        .ok_or_else(|| past(limit))?;
+        .ok_or_else(|| crate::content::past(limit.0, limit.1))?;
     match location {
         "path" if matches!(representation.as_ref(), "" | "." | "..") => Err(
-            "its representation is empty, . or .., which is no path segment (OA31-068)".to_owned(),
+            "its representation is empty, . or .., which is no path segment (OA31-068)".into(),
         ),
-        "header" if !ascii_field_value(representation.as_bytes()) => Err(FIELD_VALUE.to_owned()),
+        "header" if !ascii_field_value(representation.as_bytes()) => Err(FIELD_VALUE.into()),
         "cookie" if !crate::analysis::cookie_octets(&representation) => Err(
-            "a cookie carries only cookie-octets: US-ASCII characters other than controls, whitespace, the double quote, comma, semicolon and backslash (OA31-072)".to_owned(),
+            "a cookie carries only cookie-octets: US-ASCII characters other than controls, whitespace, the double quote, comma, semicolon and backslash (OA31-072)".into(),
         ),
         _ => Ok((representation, json)),
     }
@@ -1793,8 +1808,8 @@ mod tests {
         let mut short = 100 * 201 - 1;
         assert_eq!(
             canonical(value.view(), false, false, &limits, &mut short, limit),
-            Err(format!(
-                "it passes the client's limits.target_bytes, {}",
+            Err(crate::content::past(
+                "limits.target_bytes",
                 limits.target_bytes
             ))
         );

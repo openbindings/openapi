@@ -442,3 +442,88 @@ pub fn satisfies(schema: &JsonValue, value: &str) -> bool {
         _ => panic!("no verdict for {value}"),
     }
 }
+
+pub type Diagnostic = std::sync::Arc<dyn std::error::Error + Send + Sync>;
+pub fn openapi(diagnostic: &Diagnostic) -> &openbindings_openapi::OpenApiDiagnostic {
+    diagnostic.downcast_ref().expect("OpenAPI diagnostic")
+}
+
+/// Drive the call to its terminal and read the diagnostic from that attempt.
+pub async fn diagnosed<P: BindingInvoker>(
+    provider: &P,
+    request: BindingRequest,
+    inputs: &[&str],
+) -> (Result<Vec<String>, InvocationError>, Option<Diagnostic>) {
+    let call = provider.invoke(request, CancellationToken::new()).unwrap();
+    let control = call.control();
+    let (values, terminal) = run(call, inputs).await;
+    let why = control.diagnostic();
+    (terminal.map(|()| values), why)
+}
+
+#[derive(Debug)]
+pub enum Call {
+    Sent,
+    Refused(openbindings_openapi::Refusal),
+    Challenge(openbindings_invocation::ContextChallenge),
+}
+
+/// Observe a real invocation with a transport that answers every dispatched request with 204.
+pub trait TestCall {
+    async fn call_result(
+        &self,
+        request: &BindingRequest,
+        input: Option<&JsonValue>,
+    ) -> Result<Call, InvocationError>;
+}
+impl<T> TestCall for openbindings_openapi::OpenApi<T> {
+    async fn call_result(
+        &self,
+        request: &BindingRequest,
+        input: Option<&JsonValue>,
+    ) -> Result<Call, InvocationError> {
+        use openbindings_openapi::transport::*;
+        let provider = self.share(|request: PreparedRequest, cancellation| async move {
+            request
+                .invoke(
+                    cancellation,
+                    &HostCapabilities::programmable(),
+                    |_, _| async {
+                        let mut response = ResponseInput::new(
+                            204,
+                            vec![],
+                            [].into(),
+                            BodyState::Complete,
+                            Provenance::Wire,
+                        );
+                        response.header_delivery = HeaderDelivery::Complete;
+                        TransportResult {
+                            response: Some(response),
+                            upload: UploadState::Complete,
+                            error_detail: None,
+                        }
+                    },
+                )
+                .await
+        });
+        let inputs: Vec<_> = input.into_iter().map(JsonValue::text).collect();
+        let (result, why) = diagnosed(&provider, request.clone(), &inputs).await;
+        match result {
+            Ok(_) => {
+                assert!(why.is_none());
+                Ok(Call::Sent)
+            }
+            Err(error) if error.code() == "ERR_REFUSED" => {
+                assert!(error.data().is_none());
+                let why = why.expect("the invocation reported its refusal");
+                let refusal = openapi(&why).refusal().unwrap();
+                assert_eq!(Some(why.to_string().as_str()), refusal.message());
+                Ok(Call::Refused(refusal.clone()))
+            }
+            Err(error) => {
+                assert!(why.is_none());
+                error.context_required().map(Call::Challenge).ok_or(error)
+            }
+        }
+    }
+}

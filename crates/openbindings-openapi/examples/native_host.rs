@@ -8,8 +8,9 @@ use openbindings_invocation::{
     BindingInvokerExt, BindingRequest, CancellationToken, Context, InvocationError, OutputEvent,
 };
 use openbindings_openapi::{
-    CODE_STATUS, Cancellation, Diagnostic, OpenApi, Outcome, ResponseDiagnostics, Transport,
-    diagnostics::Code, kind_for, transport::PreparedRequest,
+    CODE_STATUS, Cancellation, Diagnostic, DirectLoopback, OpenApi, OpenApiDiagnostic, Options,
+    Outcome, ResponseDiagnostics, Transport, diagnostics::Code, kind_for,
+    transport::PreparedRequest,
 };
 use serde_json_compat::{Value, json};
 use std::{cell::RefCell, future::Future, io::prelude::*, pin::Pin, rc::Rc};
@@ -51,21 +52,17 @@ impl Transport for Host {
             outcome
         })
     }
-    /// The responder's own words, for this host's log alone: never a value or an outcome.
-    /// A host logging them for others redacts them first, since content can echo what the
-    /// request carried.
-    fn diagnose(&self, response: &ResponseDiagnostics<'_>) {
-        let content = response.content().unwrap_or_default();
-        let kept = String::from_utf8_lossy(&content[..content.len().min(CONTENT_BOUND)]);
-        let retry = response.retry_after().map(|r| format!(", retry after {r}"));
-        let line = format!(
-            "{} answered {}{}: {kept}",
-            response.origin(),
-            response.status(),
-            retry.unwrap_or_default()
-        );
-        self.record.borrow_mut().diagnosed = Some(line);
-    }
+}
+/// This example's server sends a fixed public maintenance message.
+fn response_line(response: &ResponseDiagnostics) -> String {
+    let kept = String::from_utf8_lossy(response.content().unwrap_or_default());
+    let retry = response.retry_after().map(|r| format!(", retry after {r}"));
+    format!(
+        "{} answered {}{}: {kept}",
+        response.origin(),
+        response.status(),
+        retry.unwrap_or_default()
+    )
 }
 
 /// One call of the binding `item` through a copy of `host` with its own record, bound for
@@ -100,6 +97,12 @@ async fn call(
             _ => {}
         }
     }
+    if let Some(diagnostic) = output.control().diagnostic()
+        && let Some(why) = diagnostic.downcast_ref::<OpenApiDiagnostic>()
+        && let Some(response) = why.response()
+    {
+        record.borrow_mut().diagnosed = Some(response_line(response));
+    }
     (end, record)
 }
 
@@ -130,7 +133,11 @@ async fn main() {
         record: Record::default(),
     };
     // One provider for the source, whose analysis every call's transport shares.
-    let shared = OpenApi::default();
+    let mut options = Options::default();
+    // This host checks each hop against its literal loopback origin and uses no proxy.
+    options.direct_loopback = DirectLoopback::Origins([host.origin.clone()].into());
+    options.diagnostic_content_bytes = CONTENT_BOUND;
+    let shared = OpenApi::new(options).unwrap();
     // Without credentials the call asks for them, and sends nothing.
     let (end, sent) = call(&shared, &host, &document, None, r#"{"id":"7"}"#).await;
     let error = end.unwrap_err();
@@ -166,7 +173,7 @@ async fn main() {
     );
     // A caller's base URL replaces the document's servers; the destination check refuses it
     // before any I/O, so the call is refused.
-    let away = "http://192.0.2.1";
+    let away = "https://192.0.2.1";
     let elsewhere = json!({"server": {"baseUrl": away}, "security": [scheme],
         "credentials": {away: {scheme: "example-token"}}});
     let (end, sent) = call(&shared, &host, &document, Some(&elsewhere), r#"{"id":"7"}"#).await;

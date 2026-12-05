@@ -1,0 +1,184 @@
+//! Local evidence from a failed invocation.
+use crate::{Diagnostic, Refusal, RefusalClass, ResponseDiagnostics};
+use std::{error::Error, fmt};
+
+/// Why this invocation failed, reported through the SDK's invocation control.
+/// Display gives the sentence a host can show. Only the kind-specific host reads
+/// the response fields, which can contain credentials and need redaction.
+#[derive(Debug)]
+pub struct OpenApiDiagnostic {
+    reason: Reason,
+    pub(crate) response: Option<ResponseDiagnostics>,
+    pub(crate) cause: Option<Box<Diagnostic>>,
+    pub(crate) limit: Option<&'static str>,
+}
+
+#[derive(Debug)]
+enum Reason {
+    Refusal(Refusal),
+    Failure(String),
+}
+
+impl OpenApiDiagnostic {
+    pub(crate) fn failure(sentence: String) -> Self {
+        Self {
+            reason: Reason::Failure(sentence),
+            cause: None,
+            response: None,
+            limit: None,
+        }
+    }
+
+    pub(crate) fn not_dispatched(outcome: &crate::Outcome, first_request: bool) -> Self {
+        let sentence = match outcome.error() {
+            Some(cause) => {
+                let cause = cause.to_string();
+                let cause = cause.trim_end_matches([':', ' ']);
+                format!("The transport did not send the request. The client reports {cause}.")
+            }
+            None => "The transport did not send the request.".to_owned(),
+        };
+        let mut why = if first_request {
+            Refusal::new("transport-refused", sentence).into()
+        } else {
+            Self::failure(sentence)
+        };
+        why.limit = outcome.error().and_then(client_limit);
+        why.cause = outcome.error().cloned().map(Box::new);
+        why
+    }
+
+    pub(crate) fn exchange(outcome: &crate::Outcome, redirect: Option<Diagnostic>) -> Option<Self> {
+        use crate::transport::BodyState;
+        let cause = redirect.or_else(|| outcome.error().cloned()).or_else(|| {
+            // This read returns the client's incomplete-body reason before any parsing.
+            if matches!(
+                outcome.body_state(),
+                Some(BodyState::Truncated | BodyState::Failed)
+            ) {
+                outcome.body_json().err()
+            } else {
+                None
+            }
+        })?;
+        // Native transport details are untrusted text. Only its fixed categories
+        // identify a cause we can describe to a person.
+        let sentence = match outcome.host_error_detail() {
+            Some("connection or TLS establishment failed") => {
+                "The transport could not establish the connection or TLS session.".to_owned()
+            }
+            Some("request deadline exceeded") => {
+                "The transport reached its request deadline.".to_owned()
+            }
+            Some("response body deadline exceeded") => {
+                "The transport reached its response body deadline.".to_owned()
+            }
+            Some("response body delivery failed") => {
+                "The transport could not deliver the response body.".to_owned()
+            }
+            _ => {
+                let detail = cause.to_string();
+                let detail = detail.trim_end_matches([':', ' ']);
+                format!("The HTTP exchange failed. The client reports {detail}.")
+            }
+        };
+        let mut why = Self::failure(sentence);
+        why.limit = client_limit(&cause);
+        why.cause = Some(Box::new(cause));
+        Some(why)
+    }
+
+    pub(crate) fn stopped_redirect(&mut self) {
+        self.reason = Reason::Failure(format!(
+            "{self} Following the redirect would carry a credential after leaving the destination origin (OA31-115)."
+        ));
+    }
+
+    /// The refusal, with its stable reason code, when the call was refused.
+    pub fn refusal(&self) -> Option<&Refusal> {
+        match &self.reason {
+            Reason::Refusal(reason) => Some(reason),
+            Reason::Failure(_) => None,
+        }
+    }
+
+    /// The refusal's OA31-135 class when known.
+    pub fn class(&self) -> Option<RefusalClass> {
+        self.refusal().and_then(Refusal::class)
+    }
+
+    /// The setting whose bound stopped the call, when known.
+    pub fn limit(&self) -> Option<&str> {
+        self.limit
+    }
+
+    /// Facts about the response that ended the call (OA31-134).
+    pub fn response(&self) -> Option<&ResponseDiagnostics> {
+        self.response.as_ref()
+    }
+}
+
+impl From<Refusal> for OpenApiDiagnostic {
+    fn from(refusal: Refusal) -> Self {
+        Self {
+            limit: refusal.limit,
+            reason: Reason::Refusal(refusal),
+            response: None,
+            cause: None,
+        }
+    }
+}
+
+impl fmt::Display for OpenApiDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.reason {
+            Reason::Refusal(r) => f.write_str(r.message().unwrap_or(r.code())),
+            Reason::Failure(sentence) => f.write_str(sentence),
+        }
+    }
+}
+
+impl Error for OpenApiDiagnostic {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.cause.as_deref().map(|cause| cause as _)
+    }
+}
+
+/// The client reports the dimension even when it supplies no setting hint.
+pub(crate) fn client_limit(error: &Diagnostic) -> Option<&'static str> {
+    use crate::diagnostics::{Code, DiagnosticReason, LimitKind::*};
+    if error.code() == Code::Limit && error.setting() == Some("source_identities") {
+        return Some("source_identities");
+    }
+    let DiagnosticReason::Limit { kind, .. } = error.reason()? else {
+        return None;
+    };
+    Some(match kind {
+        GraphResources => "graph_limits.resources",
+        GraphOriginalBytes => "graph_limits.original_bytes",
+        GraphRetainedBytes => "graph_limits.retained_bytes",
+        GraphNodes => "graph_limits.nodes",
+        GraphReferenceEdges => "graph_limits.reference_edges",
+        GraphIdentities => "graph_limits.identities",
+        GraphLayouts => "graph_limits.layout_roots",
+        GraphMetadataBytes => "graph_limits.metadata_bytes",
+        SchemaFactWork => "limits.schema_fact_work",
+        SchemaFactDepth => "limits.schema_fact_depth",
+        ReferenceDepth | AliasSteps | InputCount => "limits.reference_steps",
+        DocumentBytes | NormalizedBytes | DescriptorBytes | InputBytes => "limits.document_bytes",
+        DescriptorNodes | Nodes => "limits.nodes",
+        DescriptorWork => "limits.descriptor_work",
+        Depth => "limits.depth",
+        TargetBytes => "limits.target_bytes",
+        HeaderCount => "limits.headers",
+        BodyBytes => "limits.body_bytes",
+        FormFields => "limits.form_fields",
+        FormParts => "limits.form_parts",
+        FormMetadataBytes => "limits.form_metadata_bytes",
+        FormWork => "limits.form_work",
+        BoundaryAttempts => "limits.boundary_attempts",
+        NumberCharacters => "limits.number_conversion_chars",
+        Redirects => "limits.redirects",
+        _ => return None,
+    })
+}

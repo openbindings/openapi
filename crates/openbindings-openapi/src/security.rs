@@ -399,10 +399,10 @@ pub(crate) fn select<'p>(
                 })
         })
     };
-    let fits = |added: usize| {
+    let check_totals = |added: usize| {
         let mut totals = totals;
         totals.text(added);
-        totals.within(&options.limits)
+        totals.check(&options.limits)
     };
     // A credential for the destination that is not in its scheme's form refuses, rather
     // than counting as absent and letting another alternative run.
@@ -433,14 +433,14 @@ pub(crate) fn select<'p>(
         if usable.is_empty() {
             return refused_because("security-unusable", UNUSABLE.to_owned());
         }
-        if !fits(
+        if let Err(stop) = check_totals(
             usable
                 .iter()
                 .map(|(_, index)| adds(*index))
                 .min()
                 .unwrap_or(0),
         ) {
-            return crate::request::input_limit(&options.limits);
+            return stop;
         }
         offered(challenge(
             message,
@@ -507,9 +507,7 @@ pub(crate) fn select<'p>(
         return Err(credential_collision(name));
     }
     if !names.iter().all(|name| credential(name).is_some()) {
-        if !fits(adds(Some(index))) {
-            return Err(crate::request::input_limit(&options.limits));
-        }
+        check_totals(adds(Some(index)))?;
         let one = [chosen];
         return Err(offered(challenge(
             CHOSEN,
@@ -523,9 +521,7 @@ pub(crate) fn select<'p>(
     }
     // Every value is in context, so the totals are known before the client is given them,
     // and a preflight predicts the refusal every call meets.
-    if !fits(adds(Some(index))) {
-        return Err(crate::request::input_limit(&options.limits));
-    }
+    check_totals(adds(Some(index)))?;
     for (name, family) in alternative {
         let value = credential(name).ok_or_else(|| {
             refused_because(

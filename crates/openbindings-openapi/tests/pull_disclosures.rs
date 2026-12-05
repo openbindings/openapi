@@ -4,6 +4,7 @@
 #[path = "support/sdk.rs"]
 mod sdk;
 use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
+use sdk::{Call, TestCall};
 use serde_json_compat::{Value, json};
 
 const EMPTY: &str = r#"{"204": {"description": "empty"}}"#;
@@ -137,8 +138,8 @@ async fn a_path_template_and_its_parameters_must_correspond() {
             &json!({"path": "/users/{userId}/repos", "method": "get"}),
             None,
         );
-        match OpenApi::default().pre_request(&request, None) {
-            Ok(openbindings_openapi::PreRequest::Refused(refusal)) => {
+        match OpenApi::default().call_result(&request, None).await {
+            Ok(Call::Refused(refusal)) => {
                 assert_eq!(refusal.code(), "path-template-unmatched");
                 assert!(refusal.message().unwrap().contains("OA31-031"));
             }
@@ -659,8 +660,8 @@ async fn a_binding_media_holding_a_wildcard_is_not_valid() {
         &json!({"path": "/todo", "method": "post", "media": "application/*+json"}),
         None,
     );
-    match OpenApi::default().pre_request(&request, None) {
-        Ok(openbindings_openapi::PreRequest::Refused(refusal)) => {
+    match OpenApi::default().call_result(&request, None).await {
+        Ok(Call::Refused(refusal)) => {
             assert_eq!(refusal.code(), "binding-data-invalid");
             assert!(
                 refusal

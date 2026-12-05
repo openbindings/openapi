@@ -70,40 +70,36 @@ once for the first request and once for each redirect followed, and each `Outcom
 response's. To tell concurrent calls apart, bind a recording transport to each with
 `share`.
 
-**Diagnostics.** When a call ends with `openbindings.openapi.status`, or with
-`openbindings.openapi.response` after a final response, the adapter lends the host that
-response's diagnostics (OA31-134) through its transport's `Transport::diagnose`, once,
-just before the call ends. A complete redirect response that exceeds the redirect limit
-also reaches the hook with the limit as its reason. Its default ignores them, so a closure
-transport never sees them; a host that wants them implements the method on its transport
-type. `ResponseDiagnostics` gives:
+**Diagnostics.** Keep `call.control()` and read `control.diagnostic()` after the terminal.
+When the adapter has a reason for failure, the returned error's `Display` gives the full
+sentence for people. A context challenge carries its own portable data. Cancellation and
+an absent binding have no adapter diagnostic.
 
-- `origin()`: the canonical origin (OA31-129) of the request the final response
-  answered. After a redirect to another origin it is that origin, not the first
-  request's. A 407 comes from the proxy the transport used to reach that origin, so its
-  content is the proxy's; the transport knows which proxy it used.
-- `status()`: the final status.
-- `retry_after()`: the `Retry-After` field value when the response has one, as the
-  response view joins repeated lines. It is a request, not an obligation: a host bounds
-  any wait it accepts.
-- `content()`: the whole content the host delivered, its codings removed, which the host
-  cuts to a bound of its own choosing (OA31-112). It is `None` for a 204, a 304, a
-  response to HEAD, and content still in a coding the host did not remove.
-- `reason()`: why the call ended with this response, as this implementation says it: for
-  `openbindings.openapi.response`, why the response could not become a value, such as
-  content in a coding the host did not remove (OA31-120), content that is not well-formed
-  JSON under a JSON media type, with the line and byte column where it fails, text in a
-  charset the kind does not read (OA31-074), or more than one `Content-Type`; for
-  `openbindings.openapi.status`, that the status is not a 2xx the binding's `failure`
-  maps. For a stopped redirect it gives the destination origin that would receive the query
-  credential, or the number of redirects allowed by the limit.
+A host's OpenAPI module can downcast the error to `OpenApiDiagnostic`. Its `refusal()`
+gives the refusal code, `class()` gives the OA31-135 class when known, and `limit()`
+names a bound that stopped the call. The error's `source()` gives the structured client
+diagnostic when the transport or redirect step supplied one. The native client groups
+connection and TLS establishment failures together.
 
-Diagnostics are the host's alone: they enter no value and no outcome, never change how the
-call ends, and the error carries none of them. They hold the responder's words, which can
-echo what the request carried, a credential included, so a host redacts them before
-logging them or passing them on, and shows them as text, never instructions. Their `Debug`
-shows the content's length, never its octets. The origin is never a URL, so no path or
-query carrying a key reaches them. A `CONTEXT_REQUIRED` after credentials were supplied means the server rejected
+For an unmapped status or an unreadable final response, `response()` gives the
+OA31-134 facts. A complete redirect at the redirect limit also supplies its response.
+
+- `status()` gives the final status. `origin()` names the canonical origin the
+  request reached, including after a redirect. A 407 comes from the proxy.
+- `retry_after()` keeps the field value as received, joining repeated lines with
+  `, ` in delivery order.
+- `content()` gives the first `Options.diagnostic_content_bytes` bytes of delivered
+  content, up to 1,024 bytes by default. `content_length()` gives its size before
+  truncation. A 204, a 304, a response to HEAD or content still in a coding the
+  host did not remove gives `None`.
+- `redirect_origin()` identifies the origin that would have received a query
+  credential when that stopped a redirect.
+
+A response can echo a request credential in its headers or body. Redact the typed facts
+before logging or sharing them (§13). The diagnostic sentence omits received field values
+and content (§14).
+
+A `CONTEXT_REQUIRED` after credentials were supplied means the server rejected
 them only when the transport was entered and the first request met a 401; with no request
 recorded, nothing was sent and the challenge comes from selection, such as two satisfied
 alternatives.
@@ -120,18 +116,13 @@ A host can call `OpenApi::preflight_details(&request, &cancellation)` for the sa
 input-independent decision and inspect a refusal's code and message.
 
 **Refusals.** A call refused before any request ends with `ERR_REFUSED` and no data, the
-portable record (K5). The reason stays outside that record: `OpenApi::pre_request(&request,
-input)` runs every step a call takes before its first request, in the call's order, sends
-nothing and enters no transport, and returns `PreRequest::Ready`,
-`PreRequest::Refused(refusal)`, or `PreRequest::Challenge` with the challenge the call would
-complete with. A `Refusal`'s `code()` is a static reason, and every refusal's `message()`
-names what was refused (the parameter, member, slot, media key, scheme or JSON Pointer),
-the rule and what to change; its `Display` is the code, then `: ` and the message. A target
-this implementation has no profile for refuses with the reason a pull gives for leaving it
+portable record (K5). Read the reason from the invocation's diagnostic. Its sentence
+is the message held by `Refusal`. The refusal's `code()` gives the specific reason.
+A target this implementation has no profile for refuses with the reason a pull gives for leaving it
 out, and says what the pull's report says ([reports](#reports)); a source the adapter cannot
 prepare refuses with its source check code, such as `source-limit`, and the check's message.
-The test `tests/readme_codes.rs` keeps this table listing every code the source refuses
-with: A refusal can also provide its OA31-135 class through `class()`.
+The table lists the refusal codes and the facts each message explains.
+`class()` gives the OA31-135 class when known.
 
 | Code | What the message names |
 | --- | --- |
@@ -172,6 +163,7 @@ with: A refusal can also provide its OA31-135 class through `class()`.
 | `request-media-unimplemented` | The media type the client cannot read |
 | `request-unbuildable` | What the client reports, and the setting that would admit the request |
 | `security-unusable` | Why no alternative is usable at the destination (OA31-098, OA31-102) |
+| `second-input` | The call received a second input value (OA31-037) |
 | `server-needs-base-url` | That the server has no base a request can be sent from, and this host accepts no base URL (OA31-130) |
 | `server-scheme-excluded` | That every effective server's scheme is neither `http` nor `https` (OA31-093) |
 | `server-unusable` | The server context names and why it cannot be used |
@@ -181,12 +173,12 @@ with: A refusal can also provide its OA31-135 class through `class()`.
 | `target-limit` | The client's `limits.target_bytes` |
 | `target-unserialized` | That the target the client built is one the URL parser would change (OA31-091) |
 | `trace-unsendable` | That a TRACE request carries no content or credential, with the alternative elected (OA31-109) |
+| `transport-refused` | The transport declined the first request and the client's diagnostic when available |
 | `unsupported-kind` | The binding's source kind and the kinds this provider implements |
 
 A message names only what the document or binding declares, bounds and counts, and JSON
 Pointers into the input value: never a value the caller supplied as input, context or
-credentials. A host that gets `ERR_REFUSED` asks `pre_request` with the same request and
-input value for a reason to show. Only the call shows a second input value or a transport's own refusal. A source
+credentials. The diagnostic also explains a second input or a transport refusal. A source
 check (`SourceCheckerExt`) reports why a source is refused, and a pull why each target is
 not offered, with `openbindings.openapi.*` codes.
 
@@ -293,9 +285,9 @@ and the 3.0 delta corpus's 60 vectors give 57 passes and 3 refusals. Every vecto
 `tests/fixtures/conformance/COVERAGE.txt` or `tests/fixtures/conformance-30/COVERAGE.txt`.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
 the challenge's schema requires, proceeds: it is not refused, and its request goes to the
-destination the answer names, carrying the credentials it supplies. For every vector with
-at most one input value, `OpenApi::pre_request` must agree with the call: ready exactly
-when the call reached the transport, and otherwise the same refusal or challenge.
+destination the answer names, carrying the credentials it supplies. The replay reads each refusal diagnostic from the call that
+produced the frames. It checks the OA31-135 class against the vector when the adapter
+can identify it. All five classes reach the host.
 
 ### Source data
 

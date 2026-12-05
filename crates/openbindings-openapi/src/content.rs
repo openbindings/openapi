@@ -35,18 +35,45 @@ pub(crate) enum Content {
     FramedMultipart(Vec<u8>, String),
 }
 
+/// The reason a request value cannot be sent, with the setting if a bound stopped it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ValueProblem {
+    pub message: String,
+    pub limit: Option<&'static str>,
+}
+impl From<String> for ValueProblem {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            limit: None,
+        }
+    }
+}
+impl From<&str> for ValueProblem {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+impl ValueProblem {
+    pub fn limited(limit: &'static str, message: String) -> Self {
+        Self {
+            limit: Some(limit),
+            message,
+        }
+    }
+}
 /// Why a body cannot be sent under the media type chosen, as a refusal says it: the name of
 /// the body member that caused it, when one did, and the reason, which names what the
 /// document or binding declares and the client's bounds, never a value of the body.
 #[derive(Debug)]
 pub(crate) struct Unsendable {
     pub member: Option<String>,
-    pub reason: String,
+    pub reason: ValueProblem,
     pub class: Option<crate::RefusalClass>,
 }
 impl Unsendable {
     /// The body as a whole cannot be sent.
-    pub fn body(reason: impl Into<String>) -> Self {
+    pub fn body(reason: impl Into<ValueProblem>) -> Self {
         Self {
             member: None,
             reason: reason.into(),
@@ -58,7 +85,7 @@ impl Unsendable {
         self
     }
     /// The body member `name` cannot be sent.
-    pub fn member(name: &str, reason: impl Into<String>) -> Self {
+    pub fn member(name: &str, reason: impl Into<ValueProblem>) -> Self {
         Self {
             member: Some(name.to_owned()),
             reason: reason.into(),
@@ -67,8 +94,11 @@ impl Unsendable {
     }
 }
 /// The reason content past one of the client's limits gives: the setting and its bound.
-pub(crate) fn past(setting: &str, bound: usize) -> String {
-    format!("it passes the client's {setting}, {bound}")
+pub(crate) fn past(setting: &'static str, bound: usize) -> ValueProblem {
+    ValueProblem::limited(
+        setting,
+        format!("it passes the client's {setting}, {bound}"),
+    )
 }
 /// The reason text under a `charset` the kinds do not send, or non-ASCII text the media
 /// type does not let through, gives (OA31-074); `None` for text that can be sent.
@@ -133,7 +163,7 @@ pub(crate) fn content(
     let media = Media::parse(sent)
         .ok_or_else(|| Unsendable::body("this implementation does not read its media type"))?;
     let limit = limits.body_bytes;
-    let whole = |reason: String| Unsendable::body(reason);
+    let whole = |reason: ValueProblem| Unsendable::body(reason);
     match row(&media) {
         Row::Json if body.text().len() > limit => Err(whole(past("limits.body_bytes", limit))),
         Row::Json if media.client_json() => Ok(Content::Json),
@@ -184,7 +214,7 @@ fn unlabelled_utf8(media: &Media) -> bool {
 
 /// A string's UTF-8 octets under a text media type, at most `limit` of them, or why they
 /// cannot be sent.
-fn text(media: &Media, body: JsonRef<'_>, limit: usize) -> Result<Vec<u8>, String> {
+fn text(media: &Media, body: JsonRef<'_>, limit: usize) -> Result<Vec<u8>, ValueProblem> {
     let text = body.as_str().ok_or_else(|| {
         "a text media type sends a string, and the body is not one (OA31-073)".to_owned()
     })?;
@@ -193,7 +223,7 @@ fn text(media: &Media, body: JsonRef<'_>, limit: usize) -> Result<Vec<u8>, Strin
     }
     let utf8_by_default = unlabelled_utf8(media);
     if let Some(reason) = charset(media.parameter("charset"), text.is_ascii(), utf8_by_default) {
-        return Err(reason);
+        return Err(reason.into());
     }
     if utf8_by_default
         && !text.is_ascii()
@@ -239,7 +269,7 @@ pub(crate) fn decoded(
     body: JsonRef<'_>,
     limit: usize,
     body_bytes: usize,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, ValueProblem> {
     let base64 = || {
         "this media type sends the octets a string in canonical Base64 encodes, and the value is not one (OA31-073)".to_owned()
     };

@@ -15,9 +15,7 @@ use dynamic_openapi_client::{
     },
 };
 use openbindings_invocation::InvocationError;
-use openbindings_openapi::{
-    CODE_RESPONSE, CODE_STATUS, KIND_30, KIND_31, OpenApi, ResponseDiagnostics, Transport,
-};
+use openbindings_openapi::{CODE_RESPONSE, CODE_STATUS, KIND_30, KIND_31, OpenApi, Options};
 use serde_json_compat::{Value, json};
 use std::{cell::RefCell, collections::VecDeque, pin::Pin, rc::Rc, sync::Arc};
 
@@ -55,9 +53,10 @@ fn document(version: &str) -> Value {
 struct Reply {
     status: u16,
     headers: Vec<(&'static str, String)>,
-    body: &'static str,
+    body: std::borrow::Cow<'static, str>,
 }
-fn reply(status: u16, body: &'static str) -> Reply {
+fn reply(status: u16, body: impl Into<std::borrow::Cow<'static, str>>) -> Reply {
+    let body = body.into();
     let headers = if body.is_empty() {
         vec![]
     } else {
@@ -73,7 +72,7 @@ fn redirect(status: u16, location: &str) -> Reply {
     Reply {
         status,
         headers: vec![("location", location.to_owned())],
-        body: "",
+        body: "".into(),
     }
 }
 
@@ -394,7 +393,14 @@ async fn a_401_challenge_beyond_the_budget_ends_the_exchange_without_a_refusal()
                 .unwrap()
                 .with_transport(host(vec![reply(401, "")], seen.clone()));
             let request = sdk::request(kind, &data, &binding, Some(&supplied));
-            let result = sdk::values(&provider, request, &["{}"]).await;
+            let (result, diagnostic) = sdk::diagnosed(&provider, request, &["{}"]).await;
+            if expected == "ERR_EXECUTION_FAILED" {
+                let why = diagnostic.unwrap();
+                assert_eq!(sdk::openapi(&why).limit(), Some("result_bytes"));
+                assert!(why.to_string().contains("credential challenge"));
+            } else {
+                assert!(diagnostic.is_none());
+            }
             // The request was sent either way.
             assert_eq!(seen.borrow().len(), 1, "{version} {limit}");
             assert_eq!(code(&result), expected, "{version} {limit}");
@@ -487,13 +493,30 @@ async fn a_request_the_host_never_dispatched_was_not_sent() {
         let data = json!({"document": document(version).to_string()}).to_string();
         let provider =
             OpenApi::default().with_transport(|_: PreparedRequest, _: Cancellation| async {
-                Outcome::not_dispatched(Diagnostic::new(Code::TransportFailure), false, None)
+                Outcome::not_dispatched(
+                    Diagnostic::new(Code::TransportFailure),
+                    false,
+                    Some("fixture-secret".into()),
+                )
             });
         let binding = json!({"path": "/open", "method": "get"});
-        let error = sdk::values(&provider, sdk::request(kind, &data, &binding, None), &[])
-            .await
-            .unwrap_err();
-        assert_eq!(error.code(), "ERR_REFUSED", "{version}");
+        let (result, why) =
+            sdk::diagnosed(&provider, sdk::request(kind, &data, &binding, None), &[]).await;
+        assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{version}");
+        let why = why.unwrap();
+        assert_eq!(
+            sdk::openapi(&why).class(),
+            Some(openbindings_openapi::RefusalClass::NotSupported)
+        );
+        assert_eq!(
+            why.source()
+                .unwrap()
+                .downcast_ref::<Diagnostic>()
+                .unwrap()
+                .code(),
+            Code::TransportFailure
+        );
+        assert!(!why.to_string().contains("fixture-secret"));
         // After a redirect has been followed, the same refusal ends the exchange.
         let seen = Seen::default();
         let first = host(vec![redirect(302, "/elsewhere")], seen.clone());
@@ -516,10 +539,16 @@ async fn a_request_the_host_never_dispatched_was_not_sent() {
                 }) as Pin<Box<dyn Future<Output = Outcome>>>
             },
         );
-        let error = sdk::values(&provider, sdk::request(kind, &data, &binding, None), &[])
-            .await
-            .unwrap_err();
-        assert_eq!(error.code(), "ERR_EXECUTION_FAILED", "{version}");
+        let (result, why) =
+            sdk::diagnosed(&provider, sdk::request(kind, &data, &binding, None), &[]).await;
+        assert_eq!(
+            result.unwrap_err().code(),
+            "ERR_EXECUTION_FAILED",
+            "{version}"
+        );
+        let why = why.unwrap();
+        assert!(sdk::openapi(&why).class().is_none());
+        assert!(why.source().unwrap().is::<Diagnostic>());
         assert_eq!(seen.borrow().len(), 1);
     }
 }
@@ -541,7 +570,7 @@ async fn a_304_has_no_content_whatever_its_coding() {
             let not_modified = Reply {
                 status: 304,
                 headers: headers.clone(),
-                body: "",
+                body: "".into(),
             };
             let (result, seen) = run(
                 kind,
@@ -613,36 +642,6 @@ async fn a_redirect_that_cannot_be_followed_is_final_whatever_the_ceiling() {
 /// What a host was given as one invocation's diagnostics (OA31-134): the origin, status,
 /// `Retry-After` value and content.
 type Given = (String, u16, Option<String>, Option<Vec<u8>>);
-/// A host that keeps the diagnostics it is given, its replies coming from `host`.
-struct Diagnosed<H> {
-    replies: H,
-    given: Rc<RefCell<Vec<Given>>>,
-}
-impl<H: Transport> Transport for Diagnosed<H> {
-    type Execution<'a>
-        = H::Execution<'a>
-    where
-        Self: 'a;
-    fn execute(&self, request: PreparedRequest, cancellation: Cancellation) -> Self::Execution<'_> {
-        self.replies.execute(request, cancellation)
-    }
-    fn diagnose(&self, response: &ResponseDiagnostics<'_>) {
-        // `Debug` shows how much content there is, never the content.
-        let debug = format!("{response:?}");
-        assert!(
-            debug.contains("content_bytes") && !debug.contains("busy"),
-            "{debug}"
-        );
-        self.given.borrow_mut().push((
-            response.origin().to_owned(),
-            response.status(),
-            response.retry_after().map(str::to_owned),
-            response.content().map(<[u8]>::to_vec),
-        ));
-    }
-}
-/// [`run`] through a host that keeps its diagnostics: the codes or values, and what it was
-/// given.
 async fn diagnosed(
     kind: &str,
     version: &str,
@@ -656,18 +655,31 @@ async fn diagnosed(
         binding["failure"] = failure;
     }
     let data = json!({"document": document(version)}).to_string();
-    let given = Rc::default();
-    let provider = OpenApi::default().with_transport(Diagnosed {
-        replies: host(replies, Seen::default()),
-        given: Rc::clone(&given),
-    });
+    let mut options = Options::default();
+    options.diagnostic_content_bytes = 8;
+    let provider = OpenApi::new(options)
+        .unwrap()
+        .with_transport(host(replies, Seen::default()));
     let request = sdk::request(kind, &data, &binding, context);
-    let result = sdk::values(&provider, request, &["{}"]).await;
+    let (result, diagnostic) = sdk::diagnosed(&provider, request, &["{}"]).await;
     if let Err(error) = &result {
         // The error never carries them.
         assert!(error.data().is_none() || error.code() == "CONTEXT_REQUIRED");
     }
-    let given = given.borrow().clone();
+    let given = diagnostic
+        .map(|d| {
+            let response = sdk::openapi(&d).response().unwrap_or_else(|| panic!("{d}"));
+            assert!(!d.to_string().contains("fixture-secret"));
+            assert!(!format!("{response:?}").contains("fixture-secret"));
+            (
+                response.origin().to_owned(),
+                response.status(),
+                response.retry_after().map(str::to_owned),
+                response.content().map(<[u8]>::to_vec),
+            )
+        })
+        .into_iter()
+        .collect();
     (result.map_err(|e| e.code().to_owned()), given)
 }
 fn with(mut reply: Reply, name: &'static str, value: &str) -> Reply {
@@ -678,7 +690,7 @@ fn with(mut reply: Reply, name: &'static str, value: &str) -> Reply {
 #[tokio::test]
 async fn the_host_gets_diagnostics_of_the_response_behind_either_code() {
     for (kind, version) in KINDS {
-        let problem = r#"{"problem":"busy"}"#;
+        let problem = r#"{"problem":"fixture-secret"}"#;
         // An unmapped status: its status, `Retry-After` and content, never in the error.
         let (result, given) = diagnosed(
             kind,
@@ -690,7 +702,7 @@ async fn the_host_gets_diagnostics_of_the_response_behind_either_code() {
         )
         .await;
         assert_eq!(result, Err(CODE_STATUS.to_owned()), "{version}");
-        let busy = Some(problem.as_bytes().to_vec());
+        let busy = Some(problem.as_bytes()[..8].to_vec());
         assert_eq!(
             given,
             [(ORIGIN.to_owned(), 503, Some("120".to_owned()), busy.clone())]
@@ -715,13 +727,18 @@ async fn the_host_gets_diagnostics_of_the_response_behind_either_code() {
                 "/open",
                 failure,
                 None,
-                vec![reply(status, "{")],
+                vec![with(reply(status, "{fixture-secret"), "Retry-After", "007")],
             )
             .await;
             assert_eq!(result, Err(CODE_RESPONSE.to_owned()), "{version} {status}");
             assert_eq!(
                 given,
-                [(ORIGIN.to_owned(), status, None, Some(b"{".to_vec()))]
+                [(
+                    ORIGIN.to_owned(),
+                    status,
+                    Some("007".to_owned()),
+                    Some(b"{fixture".to_vec())
+                )]
             );
         }
         // After a redirect to another origin, the response and its content are that origin's.
@@ -796,34 +813,13 @@ async fn no_other_ending_gives_diagnostics() {
     }
 }
 
-/// A host that keeps the reason each diagnostic gives, its replies coming from `host`.
-struct Reasoned<H> {
-    replies: H,
-    reasons: Rc<RefCell<Vec<Option<String>>>>,
-}
-impl<H: Transport> Transport for Reasoned<H> {
-    type Execution<'a>
-        = H::Execution<'a>
-    where
-        Self: 'a;
-    fn execute(&self, request: PreparedRequest, cancellation: Cancellation) -> Self::Execution<'_> {
-        self.replies.execute(request, cancellation)
-    }
-    fn diagnose(&self, response: &ResponseDiagnostics<'_>) {
-        self.reasons
-            .borrow_mut()
-            .push(response.reason().map(str::to_owned));
-    }
-}
-
 #[tokio::test]
 async fn diagnostics_say_why_a_response_could_not_become_a_value() {
-    // The outcome stays the bare code; the host's diagnostics carry the specific cause, with
-    // the response's own media type and codings, never its content.
+    // The sentence explains the cause without quoting untrusted fields or content.
     let json = |body: &'static str, headers: Vec<(&'static str, String)>| Reply {
         status: 200,
         headers,
-        body,
+        body: body.into(),
     };
     let cases: Vec<(&str, Reply, &str)> = vec![
         (
@@ -835,7 +831,7 @@ async fn diagnostics_say_why_a_response_could_not_become_a_value() {
                     ("content-encoding", "gzip".to_owned()),
                 ],
             ),
-            r#"the content is in the coding "gzip" its Content-Encoding names, which the host did not remove, so it cannot be read (OA31-120)"#,
+            "the host did not remove the content coding (OA31-120)",
         ),
         (
             "broken JSON",
@@ -843,7 +839,7 @@ async fn diagnostics_say_why_a_response_could_not_become_a_value() {
                 r#"{"secret": "#,
                 vec![("content-type", "application/json".to_owned())],
             ),
-            r#"the content under its Content-Type "application/json" is not well-formed JSON"#,
+            "the JSON content is not well-formed JSON",
         ),
         (
             "Latin-1 text",
@@ -867,11 +863,8 @@ async fn diagnostics_say_why_a_response_could_not_become_a_value() {
     ];
     for (kind, version) in KINDS {
         for (case, reply, expected) in &cases {
-            let reasons = Rc::default();
-            let provider = OpenApi::default().with_transport(Reasoned {
-                replies: host(vec![reply.clone()], Seen::default()),
-                reasons: Rc::clone(&reasons),
-            });
+            let provider =
+                OpenApi::default().with_transport(host(vec![reply.clone()], Seen::default()));
             let data = json!({"document": document(version)}).to_string();
             let request = sdk::request(
                 kind,
@@ -879,21 +872,17 @@ async fn diagnostics_say_why_a_response_could_not_become_a_value() {
                 &json!({"path": "/open", "method": "get"}),
                 None,
             );
-            let result = sdk::values(&provider, request, &["{}"]).await;
+            let (result, diagnostic) = sdk::diagnosed(&provider, request, &["{}"]).await;
             let error = result.unwrap_err();
             assert_eq!(error.code(), CODE_RESPONSE, "{case}");
             assert!(error.data().is_none(), "{case}");
-            let reasons = reasons.borrow();
-            let reason = reasons[0].as_deref().unwrap_or_else(|| panic!("{case}"));
+            let reason = diagnostic.unwrap().to_string();
             assert!(reason.contains(expected), "{case}: {reason}");
             assert!(!reason.contains("secret"), "{case}: {reason}");
         }
         // An unmapped status says so.
-        let reasons = Rc::default();
-        let provider = OpenApi::default().with_transport(Reasoned {
-            replies: host(vec![reply(503, "")], Seen::default()),
-            reasons: Rc::clone(&reasons),
-        });
+        let provider =
+            OpenApi::default().with_transport(host(vec![reply(503, "")], Seen::default()));
         let data = json!({"document": document(version)}).to_string();
         let request = sdk::request(
             kind,
@@ -901,18 +890,72 @@ async fn diagnostics_say_why_a_response_could_not_become_a_value() {
             &json!({"path": "/open", "method": "get"}),
             None,
         );
+        let (result, diagnostic) = sdk::diagnosed(&provider, request, &["{}"]).await;
+        assert_eq!(result.unwrap_err().code(), CODE_STATUS);
         assert_eq!(
-            sdk::values(&provider, request, &["{}"])
-                .await
-                .unwrap_err()
-                .code(),
-            CODE_STATUS
-        );
-        assert_eq!(
-            reasons.borrow()[0].as_deref(),
-            Some(
-                "the final status 503 is not a 2xx, and the binding's failure lists no key for it (OA31-117)"
-            )
+            diagnostic.unwrap().to_string(),
+            "The final status 503 is not a 2xx, and the binding's failure lists no key for it (OA31-117)."
         );
     }
+}
+
+#[tokio::test]
+async fn the_value_limit_names_the_dimension_that_stopped_the_call() {
+    let data = json!({"document": document("3.1.2")}).to_string();
+    let binding = json!({"path":"/open", "method":"get"});
+    for (body, limit) in [
+        (
+            format!("[{}0{}]", "[".repeat(32), "]".repeat(32)),
+            "limits.depth",
+        ),
+        (format!("[{}]", vec!["0"; 2048].join(",")), "limits.nodes"),
+    ] {
+        let mut options = Options::default();
+        options.limits.depth = 24;
+        options.limits.nodes = 1024;
+        let provider = OpenApi::new(options)
+            .unwrap()
+            .with_transport(host(vec![reply(200, body)], Seen::default()));
+        let (result, why) =
+            sdk::diagnosed(&provider, sdk::request(KIND_31, &data, &binding, None), &[]).await;
+        assert_eq!(
+            result.unwrap_err().to_json().unwrap().bytes(),
+            br#"{"code":"ERR_EXECUTION_FAILED"}"#
+        );
+        let why = why.unwrap();
+        assert_eq!(sdk::openapi(&why).limit(), Some(limit));
+        assert!(why.to_string().contains(limit));
+        assert_eq!(sdk::openapi(&why).response().unwrap().status(), 200);
+    }
+}
+
+#[tokio::test]
+async fn a_credential_echoed_in_headers_and_content_is_only_in_typed_fields() {
+    let secret = "fixture-secret";
+    let data = json!({"document": document("3.1.2")}).to_string();
+    let binding = json!({"path":"/secured", "method":"get"});
+    let context = json!({"credentials":{ORIGIN:{"Token":secret}}});
+    let response = Reply {
+        status: 200,
+        headers: vec![
+            ("retry-after", secret.into()),
+            ("content-type", format!("application/json; token={secret}")),
+        ],
+        body: secret.into(),
+    };
+    let seen = Seen::default();
+    let provider = OpenApi::default().with_transport(host(vec![response], seen.clone()));
+    let (result, why) = sdk::diagnosed(
+        &provider,
+        sdk::request(KIND_31, &data, &binding, Some(&context)),
+        &[],
+    )
+    .await;
+    assert_eq!(result.unwrap_err().code(), CODE_RESPONSE);
+    assert_eq!(seen.borrow()[0].1.as_deref(), Some("Bearer fixture-secret"));
+    let why = why.unwrap();
+    assert!(!why.to_string().contains(secret));
+    let response = sdk::openapi(&why).response().unwrap();
+    assert_eq!(response.retry_after(), Some(secret));
+    assert_eq!(response.content(), Some(secret.as_bytes()));
 }

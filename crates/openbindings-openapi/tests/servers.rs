@@ -5,6 +5,7 @@
 //! resolution, is the canonical origin that keys the request's credentials.
 #[path = "support/sdk.rs"]
 mod sdk;
+use sdk::{Call, TestCall};
 #[path = "support/wire.rs"]
 mod wire;
 use openbindings_openapi::{DirectLoopback, KIND_30, KIND_31, OpenApi};
@@ -877,8 +878,8 @@ async fn a_target_whose_every_server_is_another_protocols_needs_a_callers_base_u
                 );
                 assert!(
                     matches!(
-                        OpenApi::default().pre_request(&request, None),
-                        Ok(openbindings_openapi::PreRequest::Refused(ref refusal)) if refusal.code() == "server-scheme-excluded"
+                        OpenApi::default().call_result(&request, None).await,
+                        Ok(Call::Refused(ref refusal)) if refusal.code() == "server-scheme-excluded"
                     ),
                     "{version} {servers} {context:?}"
                 );
@@ -906,8 +907,8 @@ async fn a_target_whose_every_server_is_another_protocols_needs_a_callers_base_u
             );
             assert!(
                 matches!(
-                    strict.pre_request(&request, None),
-                    Ok(openbindings_openapi::PreRequest::Refused(ref refusal)) if refusal.code() == "server-scheme-excluded"
+                    strict.call_result(&request, None).await,
+                    Ok(Call::Refused(ref refusal)) if refusal.code() == "server-scheme-excluded"
                 ),
                 "{version} {servers}"
             );
@@ -1530,8 +1531,8 @@ async fn a_host_can_refuse_a_callers_base_url_and_never_offer_one() {
         );
         assert!(
             matches!(
-                strict().pre_request(&request, None),
-                Ok(openbindings_openapi::PreRequest::Refused(ref refusal)) if refusal.code() == "caller-base-url-refused"
+                strict().call_result(&request, None).await,
+                Ok(Call::Refused(ref refusal)) if refusal.code() == "caller-base-url-refused"
             ),
             "{version}"
         );
@@ -1561,8 +1562,8 @@ async fn a_host_can_refuse_a_callers_base_url_and_never_offer_one() {
         );
         assert!(
             matches!(
-                strict().pre_request(&request, None),
-                Ok(openbindings_openapi::PreRequest::Refused(ref refusal)) if refusal.code() == "server-needs-base-url"
+                strict().call_result(&request, None).await,
+                Ok(Call::Refused(ref refusal)) if refusal.code() == "server-needs-base-url"
             ),
             "{version}"
         );
