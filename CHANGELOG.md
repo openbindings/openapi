@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- A parameter refusal names the nested member to leave out when the operation's input allows it (panel 9 row 13b, A12, AL-135).
+
 - Pull explains when a sole wildcard success media selects JSON for the output and Accept (panel 9 row 13a, A10, AL-087).
 
 - Pull and check name the sole effective loopback server when the description's recorded location has a non-loopback host (panel 9 row 6, O40).
