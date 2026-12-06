@@ -1779,6 +1779,7 @@ pub(crate) fn projected(form: Form<'_>, multipart: bool) -> Option<FormProjectio
 #[derive(Default)]
 pub(crate) struct FormProjection {
     pub members: Vec<(String, Projected)>,
+    pub optional_deep_objects: Vec<usize>,
     pub choices: Vec<PartChoice>,
 }
 
@@ -1872,17 +1873,15 @@ fn projection(
             || selected(schema, Some(&property), rules),
         );
         let projected = match plan {
-            Ok(Plan::Styled(encoding))
-                if array
-                    && deep_object(&encoding)
+            Ok(Plan::Styled(encoding)) => {
+                if deep_object(&encoding)
                     && !schema.and_then(|s| s.get("required")).is_some_and(|r| {
                         r.elements()
                             .is_some_and(|mut names| names.any(|n| n.as_str() == Some(name)))
-                    }) =>
-            {
-                Projected::Omitted
-            }
-            Ok(Plan::Styled(encoding)) => {
+                    })
+                {
+                    out.optional_deep_objects.push(out.members.len());
+                }
                 if multipart && !part_name(name) {
                     return Err(fault(PART_NAME));
                 }

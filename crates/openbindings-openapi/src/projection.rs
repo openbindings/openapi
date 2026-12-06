@@ -1545,7 +1545,21 @@ impl<'a> Projector<'a> {
                 (Row::Json, Some(schema), _) => {
                     Some(self.root(&schema.value, Side::Request, &mut own)?)
                 }
-                (Row::Form | Row::Multipart, Some(schema), Some(form)) => {
+                (Row::Form | Row::Multipart, Some(schema), Some(mut form)) => {
+                    let roots = requested
+                        .roots(index)
+                        .unwrap_or(std::slice::from_ref(&schema.value));
+                    for i in form.optional_deep_objects {
+                        let (name, kind) = &mut form.members[i];
+                        for root in roots {
+                            if let Some(property) = root.get("properties").and_then(|p| p.get(name))
+                                && self.excludes_type(&property, "object", ValueKind::Object)?
+                            {
+                                *kind = crate::form::Projected::Omitted;
+                                break;
+                            }
+                        }
+                    }
                     let mut projected = self.form_root(
                         &schema.value,
                         requested.roots(index),
@@ -1556,7 +1570,7 @@ impl<'a> Projector<'a> {
                     for (name, kind) in &form.members {
                         if *kind == crate::form::Projected::Omitted {
                             let why = format!(
-                                "The optional form member {} declares an array. Its deepObject style takes an object, so the input leaves it out (OA31-059).",
+                                "The optional form member {} admits no object. Its deepObject style requires one, so the input leaves it out (OA31-059).",
                                 crate::stop::quoted(name)
                             );
                             self.charge(why.len())?;

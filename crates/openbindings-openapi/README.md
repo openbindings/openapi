@@ -1710,8 +1710,8 @@ alternative naming an http scheme other than basic or bearer under `OA31-098`
 combination OAS marks `n/a` under `OA31-059` (`parameter-style-unusable`). A required
 `deepObject` parameter whose schema excludes every object is excluded under the same
 rule (`deep-object-shape-unusable`). When such a parameter is optional, pull leaves
-it out. A form's optional array member with a deepObject style that cannot
-carry its declared type is left out with `form-member-not-sendable`. Every other
+it out. An optional deepObject form member whose schema excludes every object,
+including a union of arrays and strings, is left out with `form-member-not-sendable`. Every other
 target a kind rule makes unusable, by a "cannot be sent" pin or an unusable declaration,
 is left out by that rule too, and reported `excluded` under it, since the source-puller
 interface keeps `implementation-unsupported` for what the kind admits and this

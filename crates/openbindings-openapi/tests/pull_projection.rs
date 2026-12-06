@@ -2862,27 +2862,54 @@ async fn a_success_response_losing_its_body_can_be_repaired() {
 }
 
 #[tokio::test]
-async fn an_optional_form_array_with_deep_object_style_is_left_out() {
-    let api = json!({"openapi":"3.0.4","info":{"title":"Form","version":"1"},"paths":{"/cancel":{"post":{"operationId":"cancel","requestBody":{"content":{"application/x-www-form-urlencoded":{"schema":{"type":"object","properties":{"expand":{"type":"array","items":{"type":"string"}},"note":{"type":"string"}}},"encoding":{"expand":{"style":"deepObject","explode":true}}}}},"responses":{"204":{"description":"ok"}}}}}});
-    let held = pulled(KIND_30, &api.to_string()).await;
-    let offer = Offer::new(&held);
-    let body = &offer.operation("cancel")["input"]["properties"]["body"];
-    assert!(body["properties"].get("expand").is_none());
-    assert!(satisfies(
-        &held.document,
-        "cancel",
-        false,
-        r#"{"body":{"note":"ok"}}"#
-    ));
-    assert!(!satisfies(
-        &held.document,
-        "cancel",
-        false,
-        r#"{"body":{"expand":["a"]}}"#
-    ));
-    assert!(
-        offer
-            .losses("cancel")
-            .contains(&"openbindings.openapi.form-member-not-sendable".to_string())
-    );
+async fn optional_deep_object_form_members_must_admit_an_object() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let style = json!({"style":"deepObject","explode":true});
+        let array = json!({"type":"array","items":{"type":"object"}});
+        let api = json!({"openapi":version,"info":{"title":"Form","version":"1"},"paths":{"/cancel":{"post":{
+            "operationId":"cancel","requestBody":{"content":{"application/x-www-form-urlencoded":{
+                "schema":{"type":"object","properties":{"expand":array,"discounts":{"anyOf":[array,{"type":"string","enum":[""]}]},
+                    "filter":{"oneOf":[array,{"type":"object"}]},"note":{"type":"string"}}},
+                "encoding":{"expand":style,"discounts":style,"filter":style}}}},
+            "responses":{"204":{"description":"ok"}}}}}});
+        let held = pulled(kind, &api.to_string()).await;
+        let offer = Offer::new(&held);
+        let properties = &offer.operation("cancel")["input"]["properties"]["body"]["properties"];
+        assert!(properties.get("expand").is_none() && properties.get("discounts").is_none());
+        assert!(properties.get("filter").is_some());
+        assert!(satisfies(
+            &held.document,
+            "cancel",
+            false,
+            r#"{"body":{"filter":{},"note":"ok"}}"#
+        ));
+        for body in [
+            json!({"expand":[]}),
+            json!({"discounts":[]}),
+            json!({"discounts":""}),
+        ] {
+            assert!(!satisfies(
+                &held.document,
+                "cancel",
+                false,
+                &json!({"body":body}).to_string()
+            ));
+        }
+        let added = &offer.result["report"]["added"][0]["lossy"];
+        for name in ["expand", "discounts"] {
+            assert!(
+                added
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|note| note["reasonCode"]
+                        == "openbindings.openapi.form-member-not-sendable"
+                        && note["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains(&format!("\"{name}\" admits no object"))),
+                "{added}"
+            );
+        }
+    }
 }
