@@ -1178,10 +1178,17 @@ async fn a_target_a_kind_rule_makes_unusable_is_excluded_under_the_rule_that_app
         );
         assert_eq!(entry["rule"], rule, "{path}");
         let message = entry["message"].as_str().unwrap();
+        assert!(message.contains(named), "{path}: {message}");
         assert!(
-            message.ends_with(&format!("The {named} makes it unusable ({rule}).")),
+            message.ends_with(&format!("({rule}).")),
             "{path}: {message}"
         );
+        if reason == "header-parameter-unusable" {
+            assert!(
+                message.starts_with("No binding can call this target"),
+                "{path}: {message}"
+            );
+        }
     }
     assert!(sdk::binding_for(&result.result, "/ok", "get").is_some());
     // Excluded targets do not keep the pull from being complete.
