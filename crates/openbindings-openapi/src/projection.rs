@@ -1464,39 +1464,50 @@ impl<'a> Projector<'a> {
                 .and_then(|at| declared.media.get(at))
                 .and_then(|m| m.schema.as_ref());
             let mut own = Emit::default();
-            let member =
-                match (row, schema, projected) {
-                    (_, _, None) => {
-                        body_reason = if non_object_forms {
-                            Some(crate::pull::NON_OBJECT_MESSAGE.to_owned())
-                        } else {
-                            requested.form_unprojected(written.as_deref())
-                        };
-                        losses.insert(BODY_LOSS);
-                        None
-                    }
-                    (Row::Json, Some(schema), _) => {
-                        Some(self.root(&schema.value, Side::Request, &mut own)?)
-                    }
-                    (Row::Form | Row::Multipart, Some(schema), Some(members)) => Some(
-                        self.form_root(&schema.value, requested.roots(index), &members, &mut own)?,
-                    ),
-                    (Row::Json, None, _) => Some(J::any()),
-                    (Row::Form | Row::Multipart, None, _) => {
-                        Some(J::obj(vec![("type", J::str("object"))]))
-                    }
-                    // Text is sent as a string, whatever its schema says: a schema constraining
-                    // more than that is left out, and disclosed.
-                    (Row::Text, schema, _) => {
-                        if let Some(schema) = schema
-                            && let Some(keyword) = self.non_string_constraint(&schema.value)?
-                        {
-                            own.omit(&keyword);
+            let member = match (row, schema, projected) {
+                (_, _, None) => {
+                    body_reason = if non_object_forms {
+                        Some(crate::pull::NON_OBJECT_MESSAGE.to_owned())
+                    } else {
+                        requested.form_unprojected(written.as_deref())
+                    };
+                    losses.insert(BODY_LOSS);
+                    None
+                }
+                (Row::Json, Some(schema), _) => {
+                    Some(self.root(&schema.value, Side::Request, &mut own)?)
+                }
+                (Row::Form | Row::Multipart, Some(schema), Some(members)) => {
+                    let mut projected =
+                        self.form_root(&schema.value, requested.roots(index), &members, &mut own)?;
+                    if requested.form_all_types(index) {
+                        match &mut projected {
+                            J::Bool(true) => projected = J::obj(vec![("type", J::str("object"))]),
+                            J::Obj(keywords) => {
+                                keywords.retain(|(name, _)| name != "type");
+                                keywords.push(("type".into(), J::str("object")));
+                            }
+                            _ => {}
                         }
-                        Some(J::string(false))
                     }
-                    _ => Some(J::string(true)),
-                };
+                    Some(projected)
+                }
+                (Row::Json, None, _) => Some(J::any()),
+                (Row::Form | Row::Multipart, None, _) => {
+                    Some(J::obj(vec![("type", J::str("object"))]))
+                }
+                // Text is sent as a string, whatever its schema says: a schema constraining
+                // more than that is left out, and disclosed.
+                (Row::Text, schema, _) => {
+                    if let Some(schema) = schema
+                        && let Some(keyword) = self.non_string_constraint(&schema.value)?
+                    {
+                        own.omit(&keyword);
+                    }
+                    Some(J::string(false))
+                }
+                _ => Some(J::string(true)),
+            };
             let own = input_emit.fold(own);
             if let Some(member) = member {
                 media = written;

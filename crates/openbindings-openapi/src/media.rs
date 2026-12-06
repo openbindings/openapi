@@ -578,6 +578,20 @@ impl RequestMedia {
             .get(index)
             .is_some_and(|key| matches!(key.schema, Schema::Dialect))
     }
+    /// Whether the form's root leaves every JSON type available under its type declaration.
+    pub fn form_all_types(&self, index: usize) -> bool {
+        let Some(ty) = self.form(index).schema.and_then(|s| s.get("type")) else {
+            return true;
+        };
+        ty.elements().is_some_and(|names| {
+            let names: std::collections::BTreeSet<_> = names
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            ["object", "array", "string", "number", "boolean", "null"]
+                .iter()
+                .all(|name| names.contains(*name))
+        })
+    }
     /// Form members carrying the OpenAPI 3.0 binary spelling in a 3.1 description.
     pub fn legacy_binary_members(&self, index: usize) -> Vec<String> {
         let form = self.form(index);

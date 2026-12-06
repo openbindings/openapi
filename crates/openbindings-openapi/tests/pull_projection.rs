@@ -2557,3 +2557,23 @@ async fn a_deep_object_array_is_disclosed_and_an_object_keeps_its_slot() {
         );
     }
 }
+
+#[tokio::test]
+async fn an_untyped_form_body_takes_only_objects_and_keeps_its_properties() {
+    for (kind, version) in [(KIND_30, "3.0.3"), (KIND_31, "3.1.0")] {
+        for media in ["multipart/form-data", "application/x-www-form-urlencoded"] {
+            for schema in [json!({}), json!({"properties":{"name":{"type":"string"}}})] {
+                let api = json!({"openapi":version,"info":{"title":"Forms","version":"1"},
+                    "paths":{"/upload":{"post":{"operationId":"uploadAny","requestBody":{"required":true,"content":{(media):{"schema":schema}}},
+                    "responses":{"204":{"description":"empty"}}}}}});
+                let offer = Offer::new(&pulled(kind, &api.to_string()).await);
+                let mut expected = schema;
+                expected["type"] = json!("object");
+                assert_eq!(
+                    offer.operation("uploadAny")["input"]["properties"]["body"],
+                    expected
+                );
+            }
+        }
+    }
+}
