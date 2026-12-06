@@ -1398,7 +1398,11 @@ impl<'a> Projector<'a> {
         let mut notes = Vec::new();
         for &index in &profile.distinct {
             let alternative = &profile.security[index];
-            if !alternative.defects.is_empty() {
+            if alternative
+                .defects
+                .iter()
+                .any(|defect| matches!(defect, analysis::Defect::Undefined30(_)))
+            {
                 let names = alternative
                     .schemes
                     .keys()
