@@ -880,6 +880,7 @@ impl<'a> Pull<'a> {
         for (binding, target) in bindings {
             check(self.control)?;
             let mut notices = Vec::new();
+            let mut cookie_context = None;
             let mut entry = match target {
                 targets::Bound::Unrecognized => unmatched(
                     "binding-data-unrecognized",
@@ -914,22 +915,20 @@ impl<'a> Pull<'a> {
                         {
                             notices.push(notice);
                         }
-                        if let Some(message) = projection.cookie_notice {
-                            notices.push(object(BTreeMap::from([
-                                (
-                                    "code",
-                                    text(&crate::qualified("response-cookie-not-projected"))?,
-                                ),
-                                ("message", text(message)?),
-                            ]))?);
-                        }
+                        cookie_context = projection.cookie_context;
                     }
                     entry
                 }
             };
             if let Some(data) = binding.data() {
-                for (name, message) in crate::unexposed_output_headers(data.view()) {
+                for (name, mut message) in crate::unexposed_output_headers(data.view()) {
                     check(self.control)?;
+                    if name.eq_ignore_ascii_case("Set-Cookie")
+                        && let Some(context) = cookie_context.take()
+                    {
+                        message.push(' ');
+                        message.push_str(context);
+                    }
                     notices.push(object(BTreeMap::from([
                         ("code", text(&crate::qualified("output-header-unexposed"))?),
                         ("message", text(&message)?),
@@ -939,6 +938,18 @@ impl<'a> Pull<'a> {
                         ),
                     ]))?);
                 }
+            }
+            if let Some(context) = cookie_context {
+                notices.push(object(BTreeMap::from([
+                    (
+                        "code",
+                        text(&crate::qualified("response-cookie-not-projected"))?,
+                    ),
+                    (
+                        "message",
+                        text(&format!("{} {context}", projection::COOKIE_NOT_PROJECTED))?,
+                    ),
+                ]))?);
             }
             if !notices.is_empty() {
                 entry.insert("notices", array(notices)?);
@@ -1789,7 +1800,7 @@ impl<'a> Pull<'a> {
         let schema_needs = projection.needs.clone();
         let body_reason = projection.body_reason.clone();
         let notes = projection.notes.clone();
-        let cookie_notice = projection.cookie_notice;
+        let cookie_context = projection.cookie_context;
         let other_success_headers = projection.other_success_headers;
         let reached = self.reach(index, true, true);
         let (realized, reused) = match self.interface.operation_identified_by(key) {
@@ -1961,9 +1972,9 @@ impl<'a> Pull<'a> {
                 {
                     message = format!("{reason} The input leaves out the optional body.");
                 } else if *code == projection::HEADERS_LOSS
-                    && let Some(cookie) = cookie_notice
+                    && let Some(context) = cookie_context
                 {
-                    message = cookie.to_owned();
+                    message = format!("{} {context}", projection::COOKIE_NOT_PROJECTED);
                     if other_success_headers {
                         message.push_str(" The operation's output also leaves out the other declared success response headers.");
                     }

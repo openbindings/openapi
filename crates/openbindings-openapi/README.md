@@ -1859,7 +1859,7 @@ The author decides whether to mark an existing operation or binding deprecated
 | Any other data | `unmatched`, `binding-data-unrecognized` |
 | A target the source marks `deprecated: true` | `notices` includes `openbindings.openapi.deprecated-operation` |
 | An authored member map that leaves out declared parameters | `notices` includes one `openbindings.openapi.parameters-not-mapped` notice listing the parameters by location and name |
-| A target whose success response declares `Set-Cookie` | `notices` includes `openbindings.openapi.response-cookie-not-projected` |
+| A target whose success response declares `Set-Cookie` | `notices` includes `openbindings.openapi.response-cookie-not-projected`. If the output map already names `Set-Cookie`, `openbindings.openapi.output-header-unexposed` carries the context guidance. |
 
 Pull uses the SDK's directional schema comparison to classify an established difference.
 The existing operation is the target contract and the proposed realization is the candidate.

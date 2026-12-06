@@ -190,6 +190,9 @@ pub(crate) const OCTETS_LOSS: &str = "form-member-octets";
 pub(crate) const SERVER_LOSS: &str = "server-base-url-required";
 /// Why a target whose required form body nothing can be sent under is not offered.
 pub(crate) const FORM_UNIMPLEMENTED: &str = "form-body-unimplemented";
+/// The response view's cookie rule in the success header disclosure.
+pub(crate) const COOKIE_NOT_PROJECTED: &str =
+    "The operation's output never carries the cookie declared by Set-Cookie (OA31-123).";
 /// The message of each disclosure.
 pub(crate) fn loss_message(code: &str) -> &'static str {
     match code {
@@ -301,7 +304,8 @@ pub(crate) struct Projection {
     pub legacy_binary: Vec<String>,
     pub body_reason: Option<String>,
     pub notes: Vec<(&'static str, String)>,
-    pub cookie_notice: Option<&'static str>,
+    /// The context guidance when a success response declares `Set-Cookie`.
+    pub cookie_context: Option<&'static str>,
     pub other_success_headers: bool,
     /// Whether every documented success response the output is read from declares content,
     /// so that an output member map's body member is always present.
@@ -1617,11 +1621,11 @@ impl<'a> Projector<'a> {
             set_cookie,
             other_headers: other_success_headers,
         } = self.success_view(&d, method == "head")?;
-        let cookie_notice = if set_cookie {
+        let cookie_context = if set_cookie {
             Some(if self.has_cookie_api_key()? {
-                "The operation's output never carries the cookie declared by Set-Cookie (OA31-123). A cookie API key declared in this description takes the cookie as context."
+                "A cookie API key declared in this description takes the cookie as context."
             } else {
-                "The operation's output never carries the cookie declared by Set-Cookie (OA31-123). The description declares no cookie API key, so it gives the cookie no place in ob."
+                "The description declares no cookie API key, so it gives the cookie no place in ob."
             })
         } else {
             None
@@ -1689,7 +1693,7 @@ impl<'a> Projector<'a> {
             legacy_binary,
             body_reason,
             notes,
-            cookie_notice,
+            cookie_context,
             other_success_headers,
             needs,
             content,
