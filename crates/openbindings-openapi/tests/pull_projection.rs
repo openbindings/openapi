@@ -2321,9 +2321,18 @@ async fn media_must_agree_on_the_projected_schema_and_its_reading() {
     ] {
         api["paths"][format!("/{path}")] = json!({"get":{"operationId":path,"responses":{"200":{"description":"file","content":content}}}});
     }
+    api["paths"]["/suffix"] = json!({"get":{"operationId":"suffix","responses":{
+        "200":{"description":"json","content":{"application/json":{},"application/*+json":{}}}
+    }}});
+    api["paths"]["/separate"] = json!({"get":{"operationId":"separate","responses":{
+        "200":{"description":"jpeg","content":{"image/jpeg":{}}},
+        "201":{"description":"png","content":{"image/png":{}}}
+    }}});
     let result = pulled(KIND_31, &api.to_string()).await;
     let offer = Offer::new(&result);
+    assert_eq!(offer.data("separate")["responseMedia"], "image/jpeg");
     assert!(offer.data("same").get("responseMedia").is_none());
+    assert!(offer.data("suffix").get("responseMedia").is_none());
     for key in ["schema", "reader"] {
         assert_eq!(offer.data(key)["responseMedia"], "application/json");
     }

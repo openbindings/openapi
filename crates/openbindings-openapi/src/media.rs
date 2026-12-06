@@ -177,11 +177,17 @@ impl Media {
     }
     /// Whether content has the same OA31-121 reading under both declared media.
     pub fn same_response_reading(&self, other: &Self) -> bool {
-        if !self.concrete() || !other.concrete() {
+        // A type/* range admits both JSON and non-JSON subtypes. A suffix
+        // range constrains the reading just as a concrete subtype does.
+        if [self, other]
+            .iter()
+            .any(|m| !m.concrete() && !m.suffix_key())
+        {
             return false;
         }
-        if self.json() || other.json() {
-            return self.json() && other.json();
+        let json = |m: &Self| m.json() || m.subtype == "*+json";
+        if json(self) || json(other) {
+            return json(self) && json(other);
         }
         let charset = |m: &Self| m.parameter("charset").is_some() || m.kind() == "text";
         match (charset(self), charset(other)) {

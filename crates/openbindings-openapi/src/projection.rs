@@ -2516,6 +2516,7 @@ impl<'a> Projector<'a> {
     ) -> Result<(Option<Media>, Option<J>), Error> {
         let mut keys = BTreeMap::new();
         let mut typed_wildcard = true;
+        let mut has_alternatives = false;
         for response in successes(d) {
             // successes visits default last. It elects a media only when no other
             // success declares content the binding can return.
@@ -2525,13 +2526,14 @@ impl<'a> Projector<'a> {
             if matches!(response.status.as_str(), "204" | "205") {
                 continue;
             }
-            for (key, object) in response
-                .declaration
-                .target
-                .get("content")
-                .iter()
-                .flat_map(|v| v.members().into_iter().flatten())
-            {
+            let Some(content) = response.declaration.target.get("content") else {
+                continue;
+            };
+            let Some(entries) = content.members() else {
+                continue;
+            };
+            has_alternatives |= entries.len() > 1;
+            for (key, object) in entries {
                 let Some(media) = Media::parse(key) else {
                     return Ok((None, self.output(d, OutputMedia::All, emit, losses)?));
                 };
@@ -2570,12 +2572,15 @@ impl<'a> Projector<'a> {
         {
             let mut common_emit = Emit::default();
             let mut common_losses = BTreeSet::new();
-            if let Some(schema) = self.output(
-                d,
-                OutputMedia::Common(chosen),
-                &mut common_emit,
-                &mut common_losses,
-            )? {
+            if has_alternatives
+                && keys.values().all(|key| chosen.same_response_reading(key))
+                && let Some(schema) = self.output(
+                    d,
+                    OutputMedia::Common(chosen),
+                    &mut common_emit,
+                    &mut common_losses,
+                )?
+            {
                 *emit = common_emit;
                 losses.extend(common_losses);
                 return Ok((None, Some(schema)));
