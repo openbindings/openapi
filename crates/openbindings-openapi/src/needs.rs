@@ -89,12 +89,11 @@ impl Needs {
         let root = schema.schema_resource_root();
         let pointer = crate::stop::quoted(&reference.location().pointer);
         if kind == Kind::OpenApi31
-            && let Some(fragment) = spelling.strip_prefix('#')
+            && spelling.starts_with('#')
             && let Some(fragment) = fluent_uri::UriRef::parse(spelling)
                 .ok()
                 .and_then(|uri| uri.fragment())
                 .and_then(|f| f.decode().to_string().ok())
-                .filter(|_| !fragment.is_empty())
             && root.pointer(&fragment).is_ok()
             && fragment.match_indices("/definitions/").any(|(at, _)| {
                 let parent = format!("{}{}", root.location().pointer, &fragment[..at]);
