@@ -1,5 +1,5 @@
 //! The target named by an existing binding and its positional path-slot correspondence.
-use super::{Error, analysis, limit};
+use super::{CancellationToken, Error, Projection, PullRequest, analysis, check, limit};
 use crate::binding::BindingData;
 use openbindings::{Binding, Document, Edit, JsonRef, JsonValue};
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,9 +22,72 @@ pub(super) enum Identity {
     OperationId,
 }
 
+/// Reserve exact and template matches first. An operationId can claim only a
+/// remaining target whose offer would use the absent binding's own key.
+pub(super) fn match_bindings(
+    request: &PullRequest,
+    key_prefix: &str,
+    prepared: &analysis::Prepared,
+    projections: &[Option<Result<Projection, &'static str>>],
+    control: &CancellationToken,
+) -> Result<Matches, Error> {
+    let mut matches = Matches::default();
+    let templates = templates(prepared);
+    for binding in request
+        .interface()
+        .bindings()
+        .into_iter()
+        .flatten()
+        .filter(|b| b.source_key() == request.source())
+    {
+        check(control)?;
+        let target = find(prepared, &templates, &binding);
+        if let Bound::Target(index, _) = target {
+            matches.bound.insert(index);
+        }
+        matches.bindings.push((binding, target));
+    }
+    let mut moved = BTreeMap::new();
+    let suffix = format!(".{}", request.source());
+    for (binding, target) in &mut matches.bindings {
+        if matches!(target, Bound::Absent)
+            && let Some(id) = binding
+                .key()
+                .strip_suffix(&suffix)
+                .and_then(|key| key.strip_prefix(key_prefix))
+        {
+            moved.insert(
+                id,
+                (
+                    target,
+                    binding.data().is_some_and(|d| d.get("partMedia").is_some()),
+                ),
+            );
+        }
+    }
+    if !moved.is_empty() {
+        for (index, unit) in prepared.units.iter().enumerate() {
+            check(control)?;
+            if !matches.bound.contains(&index)
+                && unit.key_note.is_none()
+                && let Some(id) = unit.key.as_deref()
+                && let Some((target, has_parts)) = moved.get_mut(id)
+                && (matches!(projections[index], Some(Ok(_)))
+                    || *has_parts
+                        && matches!(projections[index], Some(Err(super::FORM_CONTENT_TYPE))))
+                && unit.operation.id().as_deref() == Some(id)
+            {
+                **target = Bound::Target(index, Identity::OperationId);
+                matches.bound.insert(index);
+            }
+        }
+    }
+    Ok(matches)
+}
+
 type Templates<'a> = BTreeMap<(String, &'a str), usize>;
 
-pub(super) fn templates(prepared: &analysis::Prepared) -> Templates<'_> {
+fn templates(prepared: &analysis::Prepared) -> Templates<'_> {
     prepared
         .units
         .iter()
@@ -38,11 +101,7 @@ pub(super) fn templates(prepared: &analysis::Prepared) -> Templates<'_> {
         .collect()
 }
 
-pub(super) fn find(
-    prepared: &analysis::Prepared,
-    templates: &Templates<'_>,
-    binding: &Binding,
-) -> Bound {
+fn find(prepared: &analysis::Prepared, templates: &Templates<'_>, binding: &Binding) -> Bound {
     let Some(data) = binding.data() else {
         return Bound::Unrecognized;
     };

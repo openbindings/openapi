@@ -182,6 +182,8 @@ pub(crate) fn loopback_host(host: url::Host<&str>) -> bool {
 /// Where an invocation's first request goes, from the server URL it starts with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Destination {
+    /// The elected server URL, including its path and trailing slash, for API URL resolution.
+    pub base: String,
     /// The canonical origin, which keys the credentials the request may carry.
     pub canonical: String,
     /// The same origin as the client spells it (`scheme://host:port`), which the origins a
@@ -194,9 +196,9 @@ impl Destination {
     /// The destination of a resolved absolute server URL, or `None` when it cannot be sent:
     /// the URL Standard's parser rejects it, or it is not `http` or `https`, or the client
     /// cannot read it.
-    pub fn of(resolved: &str) -> Option<Self> {
-        let client = dynamic_openapi_client::uri::origin(resolved).ok()?;
-        let url = url::Url::parse(resolved).ok()?;
+    pub fn of(resolved: String) -> Option<Self> {
+        let client = dynamic_openapi_client::uri::origin(&resolved).ok()?;
+        let url = url::Url::parse(&resolved).ok()?;
         if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() {
             return None;
         }
@@ -205,6 +207,7 @@ impl Destination {
             return None;
         }
         Some(Self {
+            base: resolved,
             canonical: origin.ascii_serialization(),
             client,
             secure: url.scheme() == "https" || loopback_host(url.host()?),
@@ -249,7 +252,8 @@ mod tests {
 
     #[test]
     fn a_destination_is_its_canonical_origin_and_whether_a_bearer_token_may_go_there() {
-        let of = |url: &str| Destination::of(url).map(|d| (d.canonical, d.client, d.secure));
+        let of =
+            |url: &str| Destination::of(url.to_owned()).map(|d| (d.canonical, d.client, d.secure));
         let owned = |canonical: &str, client: &str, secure| {
             Some((canonical.to_owned(), client.to_owned(), secure))
         };

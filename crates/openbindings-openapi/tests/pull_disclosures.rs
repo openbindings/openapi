@@ -213,20 +213,82 @@ async fn a_malformed_parameter_declaration_is_excluded_naming_it() {
 }
 
 #[tokio::test]
-async fn a_description_the_client_cannot_read_says_where() {
-    // A Response Object that is not an object: the client describes nothing, and the report
-    // carries its diagnostic and the declaration's pointer.
-    let document = description(
+async fn malformed_response_media_dependencies_are_excluded_at_their_declarations() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let document = description(
+            version,
+            json!({
+                "/scalar":{"get":{"responses":{"200":7}}},
+                "/content":{"get":{"responses":{"200":{"description":"ok","content":"oops"}}}},
+                "/media":{"get":{"responses":{"200":{"description":"ok","content":{"application/json":"oops"}}}}},
+                "/ref":{"get":{"responses":{"200":{"$ref":"#/components/responses/Bad"}}}}
+            }),
+            json!({"responses":{"Bad":{"description":"bad","content":"oops"}}}),
+        );
+        let pulled = sdk::pull_new(
+            &OpenApi::default(),
+            kind,
+            &sdk::source_data(&document, None),
+        )
+        .await
+        .ok()
+        .unwrap();
+        assert!(pulled.complete());
+        let report = &sdk::result_json(&pulled.result)["report"];
+        for (target, pointer, phrase) in [
+            (
+                "scalar",
+                "/paths/~1scalar/get/responses/200",
+                "Response Object",
+            ),
+            (
+                "content",
+                "/paths/~1content/get/responses/200/content",
+                "content field",
+            ),
+            (
+                "media",
+                "/paths/~1media/get/responses/200/content/application~1json",
+                "Media Type Object",
+            ),
+            ("ref", "/components/responses/Bad/content", "content field"),
+        ] {
+            let entry = omitted(report, &format!("/paths/~1{target}/get"));
+            assert_eq!(entry["status"], "excluded", "{entry}");
+            assert_eq!(entry["rule"], "OA31-023");
+            assert_eq!(
+                entry["reasonCode"],
+                "openbindings.openapi.response-declaration-unusable"
+            );
+            assert_eq!(entry["details"]["declaration"], pointer);
+            let message = entry["message"].as_str().unwrap();
+            assert!(
+                message.contains(phrase) && message.contains("OA31-023"),
+                "{message}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unrecognized_description_failure_reports_an_implementation_limit() {
+    let doc = description(
         "3.1.2",
-        json!({"/c": {"get": {"responses": {"200": 7}}}}),
+        json!({"/input":{"post":{"requestBody":"oops","responses":empty()}}}),
         json!({}),
     );
-    let report = report(KIND_31, &document).await;
-    let entry = omitted(&report, "/paths/~1c/get");
-    assert_eq!(entry["status"], "implementation-unsupported");
-    let message = entry["message"].as_str().unwrap();
-    assert!(message.contains("The client reports"), "{message}");
-    assert!(message.contains("/paths/~1c/get/responses"), "{message}");
+    let result = report(KIND_31, &doc).await;
+    let row = omitted(&result, "/paths/~1input/post");
+    assert_eq!(row["status"], "implementation-unsupported", "{row}");
+    assert!(row.get("rule").is_none());
+    assert_eq!(
+        row["message"],
+        "This implementation could not read a declaration the operation depends on."
+    );
+    assert_eq!(
+        row["details"]["declaration"],
+        "/paths/~1input/post/requestBody"
+    );
 }
 
 #[tokio::test]
@@ -252,7 +314,17 @@ async fn a_30_mutual_tls_scheme_is_malformed_and_disables_only_its_alternative()
         "{message}"
     );
     assert!(!message.contains("not declared invalid"), "{message}");
-    added(&report, "get_mixed");
+    let mixed = added(&report, "get_mixed");
+    assert!(
+        mixed["lossy"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(
+                |n| n["reasonCode"] == "openbindings.openapi.security-alternative-unavailable"
+                    && n["message"].as_str().unwrap().contains("OA30-024")
+            )
+    );
 }
 
 #[tokio::test]
@@ -623,6 +695,55 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
             json!({"photo":"IMAGE/JPEG"})
         );
 
+        let mut renamed = obi.clone();
+        let media = &mut renamed["sources"][sdk::SOURCE]["data"]["document"]["paths"]["/upload"]["post"]
+            ["requestBody"]["content"]["multipart/form-data"];
+        media["schema"]["properties"] = json!({"file":photo});
+        media["schema"]["required"] = json!(["file"]);
+        let encoding = media["encoding"]
+            .as_object_mut()
+            .unwrap()
+            .remove("photo")
+            .unwrap();
+        media["encoding"]["file"] = encoding;
+        let refreshed = sdk::pull_document(
+            &OpenApi::default(),
+            sdk::conformant(&renamed.to_string()),
+            sdk::SOURCE,
+        )
+        .await
+        .ok()
+        .unwrap();
+        let result = sdk::result_json(&refreshed.result);
+        let row = &result["report"]["existing"][0];
+        assert_eq!(
+            row["proposal"]["data"]["partMedia"],
+            json!({"file":"IMAGE/JPEG"}),
+            "{row}"
+        );
+        assert!(row["message"].as_str().unwrap().contains("IMAGE/JPEG"));
+
+        let media = &mut renamed["sources"][sdk::SOURCE]["data"]["document"]["paths"]["/upload"]["post"]
+            ["requestBody"]["content"]["multipart/form-data"];
+        media["schema"]["properties"]["second"] = photo.clone();
+        media["encoding"]["second"] = media["encoding"]["file"].clone();
+        let refreshed = sdk::pull_document(
+            &OpenApi::default(),
+            sdk::conformant(&renamed.to_string()),
+            sdk::SOURCE,
+        )
+        .await
+        .ok()
+        .unwrap();
+        let result = sdk::result_json(&refreshed.result);
+        let row = &result["report"]["existing"][0];
+        assert_eq!(
+            row["proposal"]["data"]["partMedia"],
+            json!({"file":"image/png","second":"image/png"}),
+            "{row}"
+        );
+        assert!(row["message"].as_str().unwrap().contains("IMAGE/JPEG"));
+
         api["paths"]["/upload"] = upload("image/*, application/*+json");
         let omitted = report(kind, &api).await["omitted"][0].clone();
         assert_eq!(omitted["status"], "excluded", "{omitted}");
@@ -632,6 +753,19 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
         ), "{omitted}");
 
         obi["sources"][sdk::SOURCE]["data"]["document"] = api;
+        obi["bindings"]["upload.api"]["data"]
+            .as_object_mut()
+            .unwrap()
+            .remove("input");
+        obi["operations"]["upload"]
+            .as_object_mut()
+            .unwrap()
+            .remove("input");
+        obi["operations"]["jsonUpload"] = obi["operations"]["upload"].clone();
+        obi["bindings"]["jsonUpload.api"] = obi["bindings"]["upload.api"].clone();
+        obi["bindings"]["jsonUpload.api"]["operation"] = json!("jsonUpload");
+        obi["bindings"]["jsonUpload.api"]["data"]["partMedia"]["photo"] =
+            json!("application/sample+json");
         let recheck = sdk::pull_document(
             &OpenApi::default(),
             sdk::conformant(&obi.to_string()),
@@ -641,10 +775,83 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
         .ok()
         .unwrap();
         let result = sdk::result_json(&recheck.result);
+        let rows = result["report"]["existing"].as_array().unwrap();
+        let proposal =
+            |binding: &str| &rows.iter().find(|row| row["binding"] == binding).unwrap()["proposal"];
+        let json_proposal = proposal("jsonUpload.api");
+        assert_eq!(
+            json_proposal["data"]["partMedia"]["photo"],
+            "application/sample+json"
+        );
         assert!(
-            result["report"]["existing"][0].get("proposal").is_none(),
+            json_proposal["input"]["properties"]["body"]["properties"]["photo"]
+                .get("contentEncoding")
+                .is_none()
+        );
+        let proposal = proposal("upload.api");
+        assert_eq!(
+            proposal["data"]["partMedia"],
+            json!({"photo":"IMAGE/JPEG"}),
             "{result}"
         );
+        assert_eq!(proposal["data"]["input"]["body"], "body");
+        assert_eq!(
+            proposal["input"]["properties"]["body"]["properties"]["photo"]["contentEncoding"],
+            "base64"
+        );
+    }
+}
+
+#[tokio::test]
+async fn renamed_multipart_targets_project_authored_choices_and_explain_remaining_failures() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let operation = json!({"post":{"operationId":"upload","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"string"}}],
+            "requestBody":{"required":true,"content":{"multipart/form-data":{
+                "schema":{"type":"object","properties":{"photo":{"type":"string"}}},
+                "encoding":{"photo":{"contentType":"image/*"}}
+            }}},"responses":empty()}});
+        let doc = description(version, json!({"/new/{id}":operation}), json!({}));
+        for (old, slot) in [("/new/{old}", "old"), ("/old/{id}", "id")] {
+            let mut obi = json!({"openbindings":"0.2.0","operations":{"upload":{}},
+                "bindings":{"upload.api":{"operation":"upload","source":"api","data":{"path":old,"method":"post",
+                    "partMedia":{"photo":"image/png"},"input":{"path":{slot:"id"},"body":"body"}}}},
+                "sources":{"api":{"kind":kind,"data":{"document":doc}}}});
+            let refresh = |doc: Value| async move {
+                let run = sdk::pull_document(
+                    &OpenApi::default(),
+                    sdk::conformant(&doc.to_string()),
+                    sdk::SOURCE,
+                )
+                .await
+                .ok()
+                .unwrap();
+                sdk::result_json(&run.result)["report"]["existing"][0].clone()
+            };
+            let row = refresh(obi.clone()).await;
+            assert_eq!(row["status"], "stale", "{row}");
+            assert_eq!(row["proposal"]["data"]["path"], "/new/{id}");
+            assert_eq!(
+                row["proposal"]["input"]["properties"]["body"]["properties"]["photo"]["contentEncoding"],
+                "base64"
+            );
+            let media = &mut obi["sources"]["api"]["data"]["document"]["paths"]["/new/{id}"]["post"]
+                ["requestBody"]["content"]["multipart/form-data"];
+            media["schema"]["properties"]["cover"] = json!({"type":"string"});
+            media["encoding"]["cover"] = json!({"contentType":"image/*"});
+            let row = refresh(obi.clone()).await;
+            assert_eq!(row["status"], "unassessed", "{row}");
+            let message = row["message"].as_str().unwrap();
+            assert!(
+                message.contains("\"cover\"") && !message.contains("\"photo\""),
+                "{message}"
+            );
+            obi["bindings"]["upload.api"]["data"]["partMedia"]["photo"] = json!("text/plain");
+            let row = refresh(obi).await;
+            assert!(
+                row["message"].as_str().unwrap().contains("matches no type"),
+                "{row}"
+            );
+        }
     }
 }
 
@@ -695,6 +902,12 @@ async fn optional_kind_owned_headers_are_disclosed_and_required_ones_exclude_the
             assert_eq!(refusal["status"], "excluded", "{refusal}");
             assert_eq!(refusal["rule"], "OA31-104");
             assert!(
+                refusal["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("the kind owns that field")
+            );
+            assert!(
                 refusal["message"].as_str().unwrap().contains(name),
                 "{refusal}"
             );
@@ -742,29 +955,16 @@ async fn a_parameter_pull_leaves_out_is_named_on_every_pull() {
             .starts_with(r#"The optional header parameter "Connection" cannot be sent:"#),
         "{loss}"
     );
-    for report in [
-        wire["report"].clone(),
-        sdk::result_json(
-            &sdk::pull_document(&OpenApi::default(), first.document, sdk::SOURCE)
-                .await
-                .ok()
-                .unwrap()
-                .result,
-        )["report"]
-            .clone(),
-    ] {
-        let dropped: Vec<&Value> = report["omitted"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|e| e["details"]["name"] == "Connection")
-            .collect();
-        assert_eq!(dropped.len(), 1, "{report}");
-        assert_eq!(dropped[0]["status"], "excluded");
-        assert_eq!(dropped[0]["rule"], "OA31-108");
-        assert_eq!(dropped[0]["details"]["in"], "header");
-        assert_eq!(dropped[0]["details"]["target"], "/paths/~1items/get");
-    }
+    assert!(wire["report"]["omitted"].as_array().unwrap().is_empty());
+    let checked = sdk::pull_document(&OpenApi::default(), first.document, sdk::SOURCE)
+        .await
+        .ok()
+        .unwrap();
+    let report = &sdk::result_json(&checked.result)["report"];
+    assert!(report["omitted"].as_array().unwrap().is_empty());
+    let notice = &report["existing"][0]["notices"][0];
+    assert_eq!(notice["code"], loss["reasonCode"]);
+    assert_eq!(notice["details"], loss["details"]);
 }
 
 #[tokio::test]
@@ -1140,4 +1340,174 @@ async fn a_host_like_relative_server_is_named() {
             .unwrap()
             .contains("api.example.test/api/v1")
     );
+}
+
+#[tokio::test]
+async fn a_parameter_without_schema_or_content_is_a_groupable_exclusion() {
+    let item = json!({"get":{"parameters":[{"in":"query","name":"yesterday","type":"string"}],"responses":empty()}});
+    let doc = description("3.0.4", json!({"/a":item,"/b":item}), json!({}));
+    let rows = report(KIND_30, &doc).await;
+    let a = omitted(&rows, "/paths/~1a/get");
+    let b = omitted(&rows, "/paths/~1b/get");
+    assert_eq!(a["status"], "excluded");
+    assert_eq!(a["rule"], "OA31-023");
+    assert_eq!(a["message"], b["message"]);
+    assert!(
+        a["message"]
+            .as_str()
+            .unwrap()
+            .contains("neither schema nor content")
+    );
+}
+
+#[tokio::test]
+async fn a_response_media_choice_names_the_other_success_media() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let doc = description(
+            version,
+            json!({"/image":{"get":{"responses":{"200":{"description":"image","content":{"image/png":{},"image/jpeg":{}}}}}}}),
+            json!({}),
+        );
+        let run = sdk::pull_new(&OpenApi::default(), kind, &sdk::source_data(&doc, None))
+            .await
+            .ok()
+            .unwrap();
+        let mut obi: Value = serde_json_compat::from_str(&run.text()).unwrap();
+        obi["bindings"]["get_image.api"]["data"]
+            .as_object_mut()
+            .unwrap()
+            .remove("responseMedia");
+        let refreshed = sdk::pull_document(
+            &OpenApi::default(),
+            sdk::conformant(&obi.to_string()),
+            sdk::SOURCE,
+        )
+        .await
+        .ok()
+        .unwrap();
+        let result = sdk::result_json(&refreshed.result);
+        let row = &result["report"]["existing"][0];
+        assert_eq!(
+            row["notices"][0]["code"],
+            "openbindings.openapi.response-media-chosen"
+        );
+        assert!(
+            row["notices"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("image/png")
+        );
+        let entry = added(&sdk::result_json(&run.result)["report"], "get_image");
+        assert!(entry["lossy"].as_array().unwrap().iter().any(|n| n["reasonCode"] == "openbindings.openapi.response-media-chosen" &&
+            n["message"].as_str().unwrap().contains(r#"chose "image/jpeg" for successful response content. The other declared media are "image/png""#)));
+    }
+}
+
+#[tokio::test]
+async fn malformed_request_media_are_listed_beside_valid_keys() {
+    let doc = description(
+        "3.1.0",
+        json!({"/a":{"post":{"requestBody":{"required":true,"content":{"audio/ogg":{},"codecs=opus":{},"text/plain; utf-8":{},"video/mp4":{}}},"responses":empty()}}}),
+        json!({}),
+    );
+    let row = omitted(&report(KIND_31, &doc).await, "/paths/~1a/post");
+    assert_eq!(row["rule"], "OA31-035");
+    assert!(row["message"].as_str().unwrap().ends_with(
+        r#"The declared keys are "audio/ogg", "codecs=opus", "text/plain; utf-8", "video/mp4"."#
+    ));
+    for key in ["codecs=opus", "text/plain; utf-8", "audio/ogg"] {
+        assert!(row["message"].as_str().unwrap().contains(key));
+    }
+}
+
+#[tokio::test]
+async fn a_required_constant_header_names_its_value() {
+    let mut doc = description(
+        "3.1.0",
+        json!({"/a":{"get":{"parameters":[{"in":"header","name":"X-Api-Version","required":true,"schema":{"enum":["2"]}}],"responses":empty()}}}),
+        json!({}),
+    );
+    let row = added(&report(KIND_31, &doc).await, "get_a");
+    assert!(row["lossy"].as_array().unwrap().iter().any(|n| {
+        n["reasonCode"] == "openbindings.openapi.parameter-bound-as-constant"
+            && n["message"]
+                .as_str()
+                .unwrap()
+                .contains(r#""X-Api-Version" as the constant "2""#)
+    }));
+    let long = "A".repeat(512);
+    doc["paths"]["/a"]["get"]["parameters"][0]["schema"]["enum"] = json!([long]);
+    let held = sdk::pull_new(&OpenApi::default(), KIND_31, &sdk::source_data(&doc, None))
+        .await
+        .ok()
+        .unwrap();
+    let result = sdk::result_json(&held.result);
+    let row = added(&result["report"], "get_a");
+    let note = row["lossy"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["reasonCode"] == "openbindings.openapi.parameter-bound-as-constant")
+        .unwrap();
+    assert!(
+        note["message"]
+            .as_str()
+            .unwrap()
+            .contains("514 bytes of JSON")
+    );
+    assert_eq!(
+        result["additions"]["bindings"]["get_a.api"]["data"]["input"]["header"]["X-Api-Version"]["const"],
+        long
+    );
+}
+
+#[tokio::test]
+async fn unresolved_schema_references_explain_the_schema_location_and_base() {
+    let result = |schema: Value| json!({"get":{"responses":{"200":{"description":"ok","content":{"application/json":{"schema":schema}}}}}});
+    let doc = description(
+        "3.1.2",
+        json!({
+            "/legacy":result(json!({"$ref":"#/components/schemas/A/definitions/value"})),
+            "/relative":result(json!({"$id":"https://example.test/schemas/A","$ref":"#/components/schemas/A"}))
+        }),
+        json!({"schemas":{"A":{"definitions":{"value":{"type":"string"}}}}}),
+    );
+    let rows = report(KIND_31, &doc).await;
+    let legacy = added(&rows, "get_legacy");
+    assert!(
+        legacy
+            .to_string()
+            .contains("2020-12 reads schemas under $defs"),
+        "{legacy}"
+    );
+    let relative = added(&rows, "get_relative");
+    assert!(
+        relative
+            .to_string()
+            .contains("https://example.test/schemas/A#/components/schemas/A"),
+        "{relative}"
+    );
+}
+
+#[tokio::test]
+async fn colliding_paths_name_their_counterpart() {
+    let doc = description(
+        "3.1.2",
+        json!({"/pets/{a}":{"get":{"responses":empty()}},"/pets/{b}":{"post":{"responses":empty()}},"/pets/{c}":{"get":{"responses":empty()}},"/literal/%2e/foo":{"get":{"responses":empty()}}}),
+        json!({}),
+    );
+    let rows = report(KIND_31, &doc).await;
+    for row in rows["omitted"].as_array().unwrap() {
+        let msg = row["message"].as_str().unwrap();
+        if msg.contains("dot segment") {
+            assert!(msg.contains("%2e"));
+        } else {
+            assert!(
+                ["/pets/{a}", "/pets/{b}", "/pets/{c}"]
+                    .iter()
+                    .all(|path| msg.contains(path)),
+                "{msg}"
+            );
+        }
+    }
 }

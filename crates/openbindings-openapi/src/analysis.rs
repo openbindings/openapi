@@ -14,8 +14,10 @@ use std::{
 
 pub(crate) struct Prepared {
     pub kind: Kind,
-    /// The source data, holding its own exact text alone: see [`detached`].
-    pub data: JsonValue,
+    /// Exact cache key, detached from the rest of the caller's document.
+    pub source_text: Box<str>,
+    pub location_origin: Option<String>,
+    pub retrieved: bool,
     pub document: Document,
     pub units: Vec<Unit>,
     /// Each unit's position, ordered by its binding data's path and method, so a target
@@ -28,7 +30,7 @@ pub(crate) struct Prepared {
     /// before any templated key: a templated target whose path expands to one of them
     /// cannot be sent. Kept as the URL Standard serializes a path, with each
     /// percent-encoded triple's digits in uppercase, as the target's path is compared.
-    pub concrete: BTreeSet<String>,
+    concrete: std::sync::OnceLock<BTreeSet<String>>,
     /// Server declarations examined while preparing.
     #[cfg(test)]
     pub servers_examined: usize,
@@ -45,6 +47,8 @@ pub(crate) struct Unit {
     pub source_ref: String,
     /// The binding data that targets this operation: `{path, method}`.
     pub binding: JsonValue,
+    /// The quoted Paths keys sharing this template hierarchy, in declaration order.
+    pub conflicting_paths: Option<Arc<str>>,
     pub profile: Result<Profile, &'static str>,
     /// Generated operation and binding key. `None` only for a suffixed key that
     /// still collides; see [`crate::naming::operation_keys`].
@@ -337,6 +341,15 @@ pub(crate) fn declaration_defect(
             if !of_operation && overridden.contains(&(location.clone(), compared)) {
                 continue;
             }
+            if parameter.get("schema").is_none() && parameter.get("content").is_none() {
+                return defect(
+                    "OA31-023",
+                    format!(
+                        "The {location} parameter {} declares neither schema nor content, so the target is unusable (OA31-023).",
+                        quoted(&name)
+                    ),
+                );
+            }
             if location != "path" {
                 continue;
             }
@@ -372,20 +385,6 @@ pub(crate) fn array_cookie(
     param: &dynamic_openapi_client::inspect::Parameter,
 ) -> bool {
     param.location() == ParameterLocation::Cookie && array_parameter(document, kind, param)
-}
-
-pub(crate) fn deep_object_array(
-    document: &Document,
-    kind: Kind,
-    param: &dynamic_openapi_client::inspect::Parameter,
-) -> bool {
-    param.location() == ParameterLocation::Query
-        && param
-            .resolved()
-            .target
-            .get("style")
-            .is_some_and(|s| s.as_str() == Some("deepObject"))
-        && array_parameter(document, kind, param)
 }
 
 fn array_parameter(
@@ -469,18 +468,46 @@ pub(crate) fn unmatched_template(
         })
 }
 
-/// What a report says of a target the client cannot describe for no reason a kind rule
-/// decides: the client's own diagnostic and the JSON Pointer of the declaration it names,
-/// when it names one. `None` when the target can be described.
-pub(crate) fn description_failure(operation: &Operation) -> Option<String> {
-    let diagnostic = operation.describe().err()?;
-    Some(match diagnostic.location() {
-        Some(location) => format!(
-            "The client reports \"{diagnostic}\" at {}.",
-            crate::stop::quoted(&location.pointer)
-        ),
-        None => format!("The client reports \"{diagnostic}\"."),
-    })
+/// Identify a malformed dependency at the client's diagnostic location, including
+/// a Response Object reached through a reference.
+pub(crate) fn response_defect(
+    document: &Document,
+    operation: &Operation,
+    diagnostic: &Diagnostic,
+) -> Option<&'static str> {
+    let at = diagnostic.location()?;
+    let source = diagnostic.source_context()?.id;
+    let invalid = |v: &Value| {
+        v.kind() != ValueKind::Object
+            && v.source_context().id == source
+            && v.location().pointer == at.pointer
+    };
+    let responses = operation.value().get("responses")?;
+    for (_, declaration) in responses.members()? {
+        let Ok(response) = resolved(document, &declaration, ReferenceKind::Response) else {
+            continue;
+        };
+        if invalid(&response) {
+            return Some(
+                "The response declaration must be a Response Object or a Reference Object (OA31-023).",
+            );
+        }
+        let Some(content) = response.get("content") else {
+            continue;
+        };
+        if invalid(&content) {
+            return Some(
+                "The response content field must be an object holding its media declarations (OA31-023).",
+            );
+        }
+        if content
+            .members()
+            .is_some_and(|mut entries| entries.any(|(_, media)| invalid(&media)))
+        {
+            return Some("A response content entry must be a Media Type Object (OA31-023).");
+        }
+    }
+    None
 }
 
 /// A parameter one list of a target holds twice (OA31-029).
@@ -580,6 +607,8 @@ pub(crate) struct Profile {
     /// Each location's declared parameters by name, with whether each is required. Header
     /// names are kept in lowercase, as they compare ignoring ASCII case.
     pub parameters: BTreeMap<&'static str, BTreeMap<String, bool>>,
+    /// Header names as declared when their case differs from their comparison key.
+    header_names: BTreeMap<String, String>,
     /// The optional parameters, by location and compared name, a value for which cannot be
     /// sent, with why.
     pub unsendable: BTreeMap<(&'static str, String), Unsent>,
@@ -613,6 +642,15 @@ impl Profile {
             }
         })
     }
+    pub fn declared_name<'a>(&'a self, location: &str, compared: &'a str) -> &'a str {
+        if location == "header" {
+            self.header_names
+                .get(compared)
+                .map_or(compared, String::as_str)
+        } else {
+            compared
+        }
+    }
     /// The required parameters, by location and name.
     pub fn required(&self) -> impl Iterator<Item = (&'static str, &str)> {
         self.parameters.iter().flat_map(|(location, declared)| {
@@ -633,7 +671,7 @@ impl Profile {
             let annotations = a
                 .oauth2
                 .values()
-                .map(String::len)
+                .map(crate::security::OAuth2::retained_bytes)
                 .chain(
                     a.descriptions
                         .iter()
@@ -646,15 +684,32 @@ impl Profile {
                     n.saturating_add(k.len()).saturating_add(64)
                 })
         });
+        let retained = self.header_names.iter().fold(security, |n, (key, name)| {
+            n.saturating_add(key.len() + name.len() + 64)
+        });
         self.parameters
             .values()
             .flat_map(|p| p.keys())
-            .fold(security, |n, name| {
+            .fold(retained, |n, name| {
                 n.saturating_add(name.len()).saturating_add(128)
             })
     }
 }
 impl Prepared {
+    /// Only expansion of a templated target needs the normalized concrete Paths keys.
+    pub(crate) fn concrete_paths(&self) -> &BTreeSet<String> {
+        self.concrete.get_or_init(|| {
+            let paths = self.document.root().get("paths");
+            paths
+                .iter()
+                .flat_map(|p| p.members().into_iter().flatten())
+                .filter(|(key, _)| !key.contains('{'))
+                .filter_map(|(key, _)| url::Url::parse(&format!("http://paths.invalid{key}")).ok())
+                .map(|url| uppercase_escapes(url.path()))
+                .collect()
+        })
+    }
+
     /// The target a binding names by its exact Paths key and lowercase method. A method
     /// with an uppercase letter names none.
     pub fn unit(&self, path: &str, method: &str) -> Option<(usize, &Unit)> {
@@ -993,6 +1048,7 @@ pub(crate) fn prepare(
             source_ref,
             binding,
             profile,
+            conflicting_paths: None,
             key: None,
             key_note: None,
             metadata,
@@ -1024,20 +1080,34 @@ pub(crate) fn prepare(
     }
     // Two Paths keys with the same template hierarchy are the same path to a server, so
     // neither can be told apart from the other; their targets are unusable.
-    let mut hierarchies = BTreeMap::<String, usize>::new();
-    let mut concrete = BTreeSet::new();
+    let mut hierarchies = BTreeMap::<String, Vec<&str>>::new();
     let paths = root.get("paths");
     for (key, _) in paths.iter().flat_map(|p| p.members().into_iter().flatten()) {
         if key.contains('{') {
-            *hierarchies.entry(hierarchy(key)).or_default() += 1;
-        } else if let Ok(url) = url::Url::parse(&format!("http://paths.invalid{key}")) {
-            // The key as the URL Standard serializes a path, as the target's path is.
-            concrete.insert(uppercase_escapes(url.path()));
+            hierarchies.entry(hierarchy(key)).or_default().push(key);
+        }
+    }
+    let mut conflicts = BTreeMap::<String, Arc<str>>::new();
+    for (template, paths) in hierarchies {
+        if paths.len() > 1 {
+            check(control)?;
+            let names = paths
+                .into_iter()
+                .map(crate::stop::quoted)
+                .collect::<Vec<_>>()
+                .join(", ");
+            remaining = remaining
+                .checked_sub(names.len())
+                .ok_or_else(|| Error::new(ErrorKind::Limit, "result-limit"))?;
+            conflicts.insert(template, names.into());
         }
     }
     for unit in &mut units {
         let path = unit.operation.path();
-        if path.contains('{') && hierarchies.get(&hierarchy(path)).is_some_and(|n| *n > 1) {
+        if path.contains('{')
+            && let Some(paths) = conflicts.get(&hierarchy(path))
+        {
+            unit.conflicting_paths = Some(paths.clone());
             unit.profile = Err("path-template-ambiguous");
         }
     }
@@ -1046,13 +1116,17 @@ pub(crate) fn prepare(
     index.sort_unstable_by(|&a, &b| units[a].target().cmp(&units[b].target()));
     Ok(Prepared {
         kind,
-        data: detached(data)?,
+        source_text: data.text().into(),
+        location_origin: location
+            .and_then(|l| url::Url::parse(l).ok())
+            .map(|l| l.origin().ascii_serialization()),
+        retrieved: embedded.is_none(),
         document,
         units,
         index,
         exhaustive,
         webhooks,
-        concrete,
+        concrete: Default::default(),
         #[cfg(test)]
         servers_examined: servers.examined,
         #[cfg(test)]
@@ -1134,19 +1208,6 @@ pub(crate) fn stopped(diagnostic: &Diagnostic, code: &'static str) -> Option<Err
 /// A client diagnostic of the caller's cancellation, as this adapter's.
 fn cancelled(diagnostic: &Diagnostic) -> Option<Error> {
     (diagnostic.code() == Code::Cancelled).then(|| Error::new(ErrorKind::Cancelled, "cancelled"))
-}
-/// The source data as the prepared source keeps it: a value holding its own exact text
-/// alone. Data taken from a larger value shares that value's storage (a source check
-/// request's data shares it with the request's context, a source with its whole
-/// document), and a cached analysis must not keep the rest alive, so it is copied out.
-/// The text was admitted already, so it is parsed again without further limits.
-fn detached(data: &JsonValue) -> Result<JsonValue, Error> {
-    if data.original_source().len() == data.bytes().len() {
-        return Ok(data.clone());
-    }
-    let unbounded = crate::admitted_json_limits();
-    JsonValue::parse_with_limits(data.bytes(), unbounded)
-        .map_err(|_| Error::new(ErrorKind::Limit, "source-limit"))
 }
 /// The caller's cancellation in the two forms an analysis observes: checked between the
 /// adapter's own steps, and the client token that follows it into the client's stages.
@@ -1238,6 +1299,9 @@ fn profile(
                 {
                     Some(defect) if defect.rule == "OA31-031" => TEMPLATE_UNMATCHED.into(),
                     Some(_) => DECLARATION_UNUSABLE.into(),
+                    None if response_defect(document, operation, &diagnostic).is_some() => {
+                        "response-declaration-unusable".into()
+                    }
                     None => "operation-description-unavailable".into(),
                 },
             );
@@ -1260,6 +1324,7 @@ fn profile(
         )
         .map_err(NoProfile::Stopped)??;
     let mut parameters: BTreeMap<&'static str, BTreeMap<String, bool>> = BTreeMap::new();
+    let mut header_names = BTreeMap::new();
     let trace = operation.method() == Method::Trace;
     let mut unsendable = BTreeMap::new();
     let mut unsent = |at: (&'static str, String), why: Unsent| {
@@ -1305,6 +1370,9 @@ fn profile(
             let lower = param.name().to_ascii_lowercase();
             if header_rule(&lower, param.required()).is_some() {
                 return Err("header-parameter-unusable".into());
+            }
+            if lower != param.name() {
+                header_names.insert(lower.clone(), param.name().to_owned());
             }
             if coding_header(&lower) {
                 unsent(("header", lower.clone()), UNSENT_CODING_HEADER);
@@ -1425,9 +1493,15 @@ fn profile(
     // alternative unusable; with every alternative unusable, no call can be made.
     let mut security = security;
     collide(&mut security, |location, name| {
-        parameters
-            .get(location)
-            .is_some_and(|p| p.contains_key(name))
+        parameters.get(location)?.get(name)?;
+        Some(if location == "header" {
+            header_names
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| name.to_owned())
+        } else {
+            name.to_owned()
+        })
     });
     if let Some(reason) = unusable(&security) {
         return Err(reason.into());
@@ -1484,6 +1558,7 @@ fn profile(
         responses,
         servers,
         parameters,
+        header_names,
         unsendable,
         content,
         path_styles,
@@ -1528,15 +1603,15 @@ fn representation(
 /// The rule that makes a header parameter of this name, in lowercase, make its target
 /// unusable when required: a kind-owned field (OA31-104), a field a header parameter
 /// cannot be sent as (OA31-108), or a name that is not a token (OA31-071).
-fn header_rule(lower: &str, required: bool) -> Option<&'static str> {
+fn header_rule(lower: &str, required: bool) -> Option<Unsent> {
     if !required {
         None
     } else if coding_header(lower) {
-        Some("OA31-104")
+        Some(UNSENT_CODING_HEADER)
     } else if unsendable_header(lower) {
-        Some("OA31-108")
+        Some(UNSENT_HEADER_FIELD)
     } else if !token(lower) {
-        Some("OA31-071")
+        Some(UNSENT_HEADER_TOKEN)
     } else {
         None
     }
@@ -1601,7 +1676,15 @@ pub(crate) fn unusable_parameter(
             if location != "header" {
                 continue;
             }
-            header_rule(&param.name().to_ascii_lowercase(), param.required())
+            if let Some(why) = header_rule(&param.name().to_ascii_lowercase(), param.required()) {
+                let said = format!(
+                    "No binding can call this target because the required header parameter {} cannot be sent: {}.",
+                    quoted(param.name()),
+                    why.why
+                );
+                return Ok(Some((why.rule, said)));
+            }
+            None
         } else {
             match param.resolved().target.get("content") {
                 Some(declared) if param.required() => {
@@ -1626,7 +1709,7 @@ pub(crate) fn unusable_parameter(
 pub(crate) enum Defect {
     /// An `http` scheme other than `basic` and `bearer`, which the kinds exclude
     /// (OA31-132).
-    Excluded(String),
+    Excluded(String, String),
     /// A `mutualTLS` scheme, for which this implementation holds no client certificate.
     Certificate(String),
     /// A `mutualTLS` scheme under OpenAPI 3.0, which OAS 3.0.4 does not define, so it is
@@ -1648,9 +1731,10 @@ impl Defect {
     pub(crate) fn phrase(&self) -> String {
         use crate::stop::quoted;
         match self {
-            Self::Excluded(scheme) => format!(
-                "{} is an http scheme other than basic or bearer, which the kind excludes (OA31-132)",
-                quoted(scheme)
+            Self::Excluded(scheme, value) => format!(
+                "{} declares the http scheme {}, which the kind excludes (OA31-132)",
+                quoted(scheme),
+                quoted(value)
             ),
             Self::Certificate(scheme) => format!(
                 "{} is a mutualTLS scheme, which needs HTTPS and a client certificate (OA31-098), and this implementation holds no client certificate",
@@ -1697,7 +1781,6 @@ fn alternatives(
 ) -> Result<Vec<(crate::security::Alternative, Vec<Defect>)>, &'static str> {
     use crate::security::{Alternative, Family};
     use dynamic_openapi_client::inspect::SecurityScheme;
-    let entry = document.entry_resource();
     let source_id = document.root().source_context().id;
     let mut security = Vec::with_capacity(d.security.len());
     for a in &d.security {
@@ -1716,10 +1799,9 @@ fn alternatives(
                 SecurityScheme::Bearer { .. } => (Family::Bearer, "header", "authorization"),
                 SecurityScheme::OAuth2 { flows } => {
                     if declared_here {
-                        alternative.oauth2.insert(
-                            r.name.clone(),
-                            oauth2(flows, None, &r.scopes, entry.retrieval_uri()),
-                        );
+                        alternative
+                            .oauth2
+                            .insert(r.name.clone(), oauth2(flows, None, &r.scopes));
                     }
                     (Family::Bearer, "header", "authorization")
                 }
@@ -1727,7 +1809,7 @@ fn alternatives(
                     if declared_here {
                         alternative
                             .oauth2
-                            .insert(r.name.clone(), oauth2(&[], Some(url), &r.scopes, None));
+                            .insert(r.name.clone(), oauth2(&[], Some(url), &r.scopes));
                     }
                     (Family::Bearer, "header", "authorization")
                 }
@@ -1755,7 +1837,14 @@ fn alternatives(
                     alternative.defective = true;
                     alternative.excluded = true;
                     alternative.schemes.insert(r.name.clone(), Family::Excluded);
-                    defects.push(Defect::Excluded(r.name.clone()));
+                    defects.push(Defect::Excluded(
+                        r.name.clone(),
+                        r.declaration
+                            .target
+                            .get("scheme")
+                            .and_then(|v| v.as_str().map(str::to_owned))
+                            .unwrap_or_default(),
+                    ));
                     continue;
                 }
                 // OAS 3.0.4 defines no `mutualTLS` scheme, so under the 3.0 kind one is
@@ -1804,16 +1893,33 @@ fn alternatives(
                     defects.push(Defect::KeyHeader(r.name.clone(), name.to_owned()));
                 }
             }
-            if !alternative.fields.insert((location, compared.clone())) {
-                defects.push(Defect::Shared(location, compared));
+            if !alternative.fields.insert((location, compared)) {
+                defects.push(Defect::Shared(location, name.to_owned()));
             }
-            if let Some(text) = r.declaration.target.get("description")
-                && let Some(text) = text.as_str().filter(|text| !text.trim().is_empty())
-            {
-                alternative.descriptions.insert(
-                    r.name.clone(),
-                    format!("{}\n\n{text}", family.description()),
-                );
+            let described = r.declaration.target.get("description");
+            let extra = described
+                .as_ref()
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty());
+            if matches!(family, Family::Key(_)) || extra.is_some() {
+                let mut text = if let Family::Key(location) = family {
+                    let label = if location == "query" {
+                        "query parameter"
+                    } else {
+                        location
+                    };
+                    format!(
+                        "An API key, sent in the {label} {}.",
+                        crate::stop::quoted(name)
+                    )
+                } else {
+                    family.description().to_owned()
+                };
+                if let Some(extra) = extra {
+                    text.push_str("\n\n");
+                    text.push_str(extra);
+                }
+                alternative.descriptions.insert(r.name.clone(), text);
             }
             alternative.schemes.insert(r.name.clone(), family);
         }
@@ -1831,13 +1937,13 @@ fn alternatives(
 /// name, a header's in lowercase, is declared.
 fn collide(
     security: &mut [(crate::security::Alternative, Vec<Defect>)],
-    declared: impl Fn(&str, &str) -> bool,
+    declared: impl Fn(&str, &str) -> Option<String>,
 ) {
     for (alternative, defects) in security {
         for (location, name) in &alternative.fields {
-            if declared(location, name) {
+            if let Some(spelling) = declared(location, name) {
                 alternative.defective = true;
-                defects.push(Defect::Parameter(location, name.clone()));
+                defects.push(Defect::Parameter(location, spelling));
             }
         }
     }
@@ -1878,18 +1984,23 @@ pub(crate) fn unusable_security(
     let Ok(mut security) = alternatives(&d, document) else {
         return Ok(None);
     };
-    let declared: BTreeSet<(&str, String)> = d
+    let declared: BTreeMap<_, _> = d
         .parameters
         .iter()
-        .map(|p| match p.location() {
-            ParameterLocation::Path => ("path", p.name().to_owned()),
-            ParameterLocation::Query => ("query", p.name().to_owned()),
-            ParameterLocation::Header => ("header", p.name().to_ascii_lowercase()),
-            ParameterLocation::Cookie => ("cookie", p.name().to_owned()),
+        .map(|p| {
+            let key = match p.location() {
+                ParameterLocation::Path => ("path", p.name().to_owned()),
+                ParameterLocation::Query => ("query", p.name().to_owned()),
+                ParameterLocation::Header => ("header", p.name().to_ascii_lowercase()),
+                ParameterLocation::Cookie => ("cookie", p.name().to_owned()),
+            };
+            (key, p.name())
         })
         .collect();
     collide(&mut security, |location, name| {
-        declared.contains(&(location, name.to_owned()))
+        declared
+            .get(&(location, name.to_owned()))
+            .map(|s| (*s).to_owned())
     });
     if unusable(&security) != Some(reason) {
         return Ok(None);
@@ -1942,56 +2053,38 @@ fn owned_header(name: &str) -> bool {
     ];
     NAMES.contains(&name.to_ascii_lowercase().as_str())
 }
-/// The context interface's `oauth2` annotation for an OAuth 2.0 or OpenID Connect scheme,
-/// as JSON text: the authorization server's endpoints from the scheme's flows (the
-/// authorization code flow's, else the implicit flow's authorization endpoint and the
-/// client credentials or password flow's token endpoint), OpenID Connect's discovery
-/// document as `metadataUrl`, and the scopes the alternative names, each with the
-/// description a flow gives it. These are the document's facts, its claims; nothing is
-/// fetched. Carry absolute HTTPS URLs and absolute HTTP URLs whose host is localhost,
-/// an address in 127.0.0.0/8, or ::1 (OA31-102).
+/// Read the entry document's OAuth facts once. Endpoint references retain their
+/// spelling until a credential challenge knows which API server was elected.
 fn oauth2(
     flows: &[dynamic_openapi_client::inspect::OAuthFlowDescription],
     metadata: Option<&str>,
     scopes: &[String],
-    base: Option<&str>,
-) -> String {
-    let endpoint = |url: &String| {
-        url::Url::parse(url).is_ok_and(|u| {
-            u.scheme() == "https"
-                || (u.scheme() == "http"
-                    && fluent_uri::Uri::parse(url.as_str())
-                        .is_ok_and(|uri| uri.authority().is_some())
-                    && u.host().is_some_and(crate::context::loopback_host))
-        })
-    };
+) -> crate::security::OAuth2 {
     let flow = |name: &str| flows.iter().find(|f| f.flow == name);
     let authorization = ["authorizationCode", "implicit"]
         .into_iter()
-        .find_map(|name| flow(name)?.authorization_url.clone())
-        .filter(endpoint);
+        .find_map(|name| flow(name)?.authorization_url.as_deref());
     let token = ["authorizationCode", "clientCredentials", "password"]
         .into_iter()
-        .find_map(|name| flow(name)?.token_url.clone())
-        .and_then(|url| {
-            if url::Url::parse(&url).is_ok() {
-                Some(url)
-            } else {
-                dynamic_openapi_client::uri::resolve(&url, base?).ok()
-            }
-        })
-        .filter(endpoint);
-    let mut annotation = serde_json_compat::Map::new();
-    if let Some(url) = authorization {
-        annotation.insert("authorizationUrl".into(), url.into());
-    }
-    if let Some(url) = token {
-        annotation.insert("tokenUrl".into(), url.into());
-    }
-    if let Some(url) = metadata.map(str::to_owned).filter(endpoint) {
-        annotation.insert("metadataUrl".into(), url.into());
-    }
-    if !scopes.is_empty() {
+        .find_map(|name| flow(name)?.token_url.as_deref());
+    let refresh = [
+        "authorizationCode",
+        "clientCredentials",
+        "password",
+        "implicit",
+    ]
+    .into_iter()
+    .find_map(|name| flow(name)?.refresh_url.as_deref());
+    let endpoints = [
+        ("authorizationUrl", authorization),
+        ("tokenUrl", token),
+        ("refreshUrl", refresh),
+        ("metadataUrl", metadata),
+    ]
+    .into_iter()
+    .filter_map(|(key, url)| Some((key, url?.to_owned())))
+    .collect();
+    let scopes = (!scopes.is_empty()).then(|| {
         let described: serde_json_compat::Map<_, _> = scopes
             .iter()
             .map(|scope| {
@@ -2003,9 +2096,9 @@ fn oauth2(
                 (scope.clone(), description.into())
             })
             .collect();
-        annotation.insert("scopes".into(), described.into());
-    }
-    serde_json_compat::Value::Object(annotation).to_string()
+        serde_json_compat::Value::Object(described).to_string()
+    });
+    crate::security::OAuth2 { endpoints, scopes }
 }
 /// Whether a Paths key's literal text, outside its template expressions, is what an RFC 3986
 /// path holds and the URL Standard's parser leaves unchanged: `/`, RFC 3986's unreserved and
@@ -2108,5 +2201,7 @@ mod tests {
         assert!(prepared.unit("/p0", "GET").is_none());
         assert!(prepared.unit("/p0", "put").is_none());
         assert!(prepared.unit("/absent", "get").is_none());
+        assert!(prepared.concrete.get().is_none());
+        assert_eq!(prepared.concrete_paths().len(), OPERATIONS);
     }
 }

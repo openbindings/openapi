@@ -93,6 +93,13 @@ impl BindingData<'_> {
     pub fn unusable(&self, profile: &crate::analysis::Profile) -> Option<&'static str> {
         self.unusable_because(profile).map(|(reason, _)| reason)
     }
+    pub(crate) fn unmatched_response(&self, profile: &crate::analysis::Profile) -> Option<String> {
+        let selected = self.response_media.as_ref()?;
+        (!profile.responses.supports(selected)).then(|| format!(
+            "The binding's responseMedia {} matches no content key for a 2xx response (OA31-105).",
+            crate::stop::quoted(&selected.canonical())
+        ))
+    }
     /// [`Self::unusable`], with what a refusal says: the slot or `media` at fault, the rule,
     /// and what to change.
     pub fn unusable_because(
@@ -105,16 +112,8 @@ impl BindingData<'_> {
         {
             return Some(("member-map-unusable", said));
         }
-        if let Some(selected) = &self.response_media
-            && !profile.responses.supports(selected)
-        {
-            return Some((
-                "response-media-unmatched",
-                format!(
-                    "The binding's responseMedia {} matches no content key for a 2xx response (OA31-105).",
-                    crate::stop::quoted(&selected.canonical())
-                ),
-            ));
+        if let Some(said) = self.unmatched_response(profile) {
+            return Some(("response-media-unmatched", said));
         }
         let media = self.media?;
         let quoted = crate::stop::quoted(media);

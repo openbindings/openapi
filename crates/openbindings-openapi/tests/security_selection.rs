@@ -108,6 +108,44 @@ fn offered(error: &openbindings_invocation::InvocationError) -> Vec<Vec<String>>
 }
 
 #[tokio::test]
+async fn openapi_30_scoped_requirements_keep_each_alternative_on_pulled_bindings() {
+    let mut api = document("3.0.4");
+    let alternatives = json!([{"Token": ["account:read"]}, {"Key": ["project:read"]}, {}]);
+    api["security"] = alternatives.clone();
+    api["paths"] = json!({
+        "/accounts": {"get": {"operationId": "accounts", "responses": {"204": {"description": "empty"}}}},
+        "/projects": {"get": {"operationId": "projects", "security": alternatives, "responses": {"204": {"description": "empty"}}}}
+    });
+    let seen = Seen::default();
+    let provider = OpenApi::default().with_transport(host(seen.clone()));
+    let pulled = sdk::pull_new(&provider, KIND_30, &sdk::source_data(&api, None))
+        .await
+        .ok()
+        .unwrap();
+    assert!(pulled.complete());
+    assert_eq!(sdk::added(&pulled.result).len(), 2);
+    for binding in ["accounts.api", "projects.api"] {
+        for (selection, expected) in [
+            (
+                json!(["Token"]),
+                vec![("authorization", "Bearer fixture-Token")],
+            ),
+            (json!(["Key"]), vec![("x-key", "fixture-Key")]),
+            (json!([]), vec![]),
+        ] {
+            let mut supplied = context(&["Token", "Key"]);
+            supplied["security"] = selection;
+            let request =
+                openbindings_invocation::BindingRequest::new(pulled.document.clone(), binding)
+                    .with_context(sdk::context(&supplied));
+            sdk::values(&provider, request, &["{}"]).await.unwrap();
+            let wire = seen.borrow_mut().pop().unwrap();
+            assert_eq!(credentials(&wire), expected, "{binding} {supplied}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_supplied_security_set_wins() {
     for (kind, version) in KINDS {
         let src = source(kind, &document(version), None);
@@ -822,7 +860,7 @@ async fn a_challenge_filters_flow_urls_and_only_annotates_entry_document_schemes
                 Some(
                     json!({"tokenUrl": "https://auth.example.test/token", "scopes": {"read": "Read things"}})
                 ),
-                Some(json!({})),
+                Some(json!({"tokenUrl": format!("{ORIGIN}/token")})),
                 Some(json!({})),
                 None,
             ],
@@ -1064,7 +1102,7 @@ async fn a_target_oa31_098_leaves_no_usable_alternative_is_excluded_naming_each_
         paths.insert("/cookie".into(), get(json!([{"CookieKey": []}])));
         let mut collide = get(json!([{"Key": []}, {"Digest": []}]));
         collide["get"]["parameters"] =
-            json!([{"name": "x-key", "in": "header", "schema": {"type": "string"}}]);
+            json!([{"name": "X-KEY", "in": "header", "schema": {"type": "string"}}]);
         paths.insert("/collide".into(), collide);
         let mut query = get(json!([{"QueryKey": []}]));
         query["get"]["parameters"] =
@@ -1093,7 +1131,7 @@ async fn a_target_oa31_098_leaves_no_usable_alternative_is_excluded_naming_each_
             ),
             (
                 "collide",
-                r#""Key": a credential goes in the header "x-key", which a declared parameter names; "Digest": "Digest" is an http scheme other than basic or bearer, which the kind excludes (OA31-132)."#,
+                r#""Key": a credential goes in the header "X-KEY", which a declared parameter names; "Digest": "Digest" declares the http scheme "digest", which the kind excludes (OA31-132)."#,
             ),
         ] {
             let entry = omitted
@@ -1198,7 +1236,9 @@ async fn a_credential_prompt_includes_the_scheme_description() {
         json!("Use the service account token.");
     let src = source(KIND_31, &doc, None);
     let error = send(&src, "/either", None).await.unwrap_err();
-    let value = challenge(&error).to_string();
+    let prompt = challenge(&error);
+    assert!(alternatives(&prompt).iter().any(|a| a["properties"]["credentials"]["properties"][ORIGIN]["properties"]["Key"]["description"] == r#"An API key, sent in the header "X-Key"."#));
+    let value = prompt.to_string();
     assert!(
         value.contains(
             r"A bearer token, sent in the Authorization header.\n\nUse the service account token."
@@ -1208,30 +1248,96 @@ async fn a_credential_prompt_includes_the_scheme_description() {
 }
 
 #[tokio::test]
-async fn a_relative_token_endpoint_uses_the_descriptions_location() {
+async fn relative_credential_endpoints_follow_each_calls_server_election() {
+    use sdk::TestCall;
+    const LOCATION: &str = "https://docs.example.test/spec/openapi.json";
+    const TEMPLATE: &str = "https://{region}.example.test/{version}/";
     for (kind, version) in KINDS {
         let mut doc = document(version);
-        doc["components"]["securitySchemes"]["OAuth"] =
-            json!({"type":"oauth2","flows":{"password":{"tokenUrl":"token","scopes":{}}}});
-        doc["paths"]["/oauth"] =
-            json!({"get":{"security":[{"OAuth":[]}],"responses":{"204":{"description":"empty"}}}});
-        for (location, token) in [
+        doc["components"]["securitySchemes"]["OAuth"] = json!({"type":"oauth2","flows":{"authorizationCode":{
+            "authorizationUrl":"authorize","tokenUrl":"tokens/access","refreshUrl":"tokens/refresh","scopes":{}}}});
+        doc["components"]["securitySchemes"]["Metadata"] =
+            json!({"type":"openIdConnect","openIdConnectUrl":"discovery"});
+        doc["paths"]["/one"]["get"]["security"] = json!([{"OAuth":[]},{"Metadata":[]}]);
+        doc["servers"] = json!([
+            {"url": TEMPLATE, "variables":{"region":{"default":"us"},"version":{"default":"v1"}}},
+            {"url": "../api/"}
+        ]);
+        let src = Source {
+            kind: kind.to_owned(),
+            data: json!({"location":LOCATION}).to_string(),
+        };
+        let mut options = Options::default();
+        options
+            .location_documents
+            .insert(LOCATION.into(), doc.to_string().into_bytes().into());
+        let seen = Seen::default();
+        let provider = OpenApi::new(options)
+            .unwrap()
+            .with_transport(host(seen.clone()));
+        for (server, origin, base) in [
             (
-                Some("http://127.0.0.1:19840/api.json"),
-                Some("http://127.0.0.1:19840/token"),
+                json!({"url": TEMPLATE, "variables":{"region":"eu","version":"v2"}}),
+                "https://eu.example.test",
+                "https://eu.example.test/v2/",
             ),
             (
-                Some("https://auth.example/docs/api.json"),
-                Some("https://auth.example/docs/token"),
+                json!({"baseUrl":"https://override.example.test/calls/v3/"}),
+                "https://override.example.test",
+                "https://override.example.test/calls/v3/",
             ),
-            (Some("http://remote.example/api.json"), None),
-            (None, None),
+            (
+                json!({"url":"../api/"}),
+                "https://docs.example.test",
+                "https://docs.example.test/api/",
+            ),
         ] {
-            let src = source(kind, &doc, location);
-            let prompt = challenge(&send(&src, "/oauth", None).await.unwrap_err());
-            let annotated = &alternatives(&prompt)[0]["properties"]["credentials"]["properties"]
-                [ORIGIN]["properties"]["OAuth"]["oauth2"];
-            assert_eq!(annotated["tokenUrl"].as_str(), token, "{prompt}");
+            let mut context = json!({"server":server});
+            let error = call(&provider, &src, "/one", "get", &["{}"], Some(&context))
+                .await
+                .unwrap_err();
+            let prompt = challenge(&error);
+            let branches = alternatives(&prompt);
+            let details = |i: usize, scheme: &str| {
+                &branches[i]["properties"]["credentials"]["properties"][origin]["properties"]
+                    [scheme]["oauth2"]
+            };
+            assert_eq!(
+                details(0, "OAuth"),
+                &json!({
+                    "authorizationUrl":format!("{base}authorize"), "tokenUrl":format!("{base}tokens/access"),
+                    "refreshUrl":format!("{base}tokens/refresh")
+                }),
+                "{prompt}"
+            );
+            assert_eq!(
+                details(1, "Metadata"),
+                &json!({"metadataUrl":format!("{base}discovery")})
+            );
+            context["credentials"] = keyed(origin, &["OAuth"])["credentials"].clone();
+            call(&provider, &src, "/one", "get", &["{}"], Some(&context))
+                .await
+                .unwrap();
+            let wire = seen.borrow_mut().pop().unwrap();
+            assert_eq!(wire.target, format!("{base}one"));
+            assert_eq!(wire.header("authorization"), Some("Bearer fixture-OAuth"));
         }
+
+        doc["servers"] = json!([{"url":"../api/"}]);
+        let src = source(kind, &doc, None);
+        let prompt = challenge(&send(&src, "/one", None).await.unwrap_err());
+        assert!(sdk::base_url_offered(&prompt));
+        assert!(!prompt.to_string().contains("tokenUrl"));
+        let mut options = Options::default();
+        options.caller_base_url = false;
+        let provider = OpenApi::new(options).unwrap();
+        let request = sdk::request(
+            kind,
+            &src.data,
+            &json!({"path":"/one","method":"get"}),
+            None,
+        );
+        assert!(matches!(provider.call_result(&request, None).await,
+            Ok(sdk::Call::Refused(ref why)) if why.code() == "server-needs-base-url"));
     }
 }

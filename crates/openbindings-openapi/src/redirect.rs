@@ -26,7 +26,11 @@ pub(crate) const MAX: usize = 20;
 pub(crate) enum End {
     /// The outcome is the final response, read under the response rules.
     Final,
-    CredentialOrigin(String, Option<Box<dynamic_openapi_client::Diagnostic>>),
+    Stopped {
+        origin: Option<String>,
+        reason: String,
+        cause: Option<Box<dynamic_openapi_client::Diagnostic>>,
+    },
     Limit(usize, dynamic_openapi_client::Diagnostic),
     /// The invocation completes unsuccessfully with no value.
     Failed(Option<dynamic_openapi_client::Diagnostic>),
@@ -47,8 +51,8 @@ pub(crate) fn step(
     {
         return Err(End::Failed(None));
     }
-    if unfollowable(sent, outcome) {
-        return Err(End::Final);
+    if let Some(stop) = unfollowable(sent, outcome) {
+        return Err(stop);
     }
     let next = match sent.follow_redirect(outcome) {
         Ok(Some(next)) => next,
@@ -67,7 +71,7 @@ pub(crate) fn step(
                 .and_then(|reference| next_target(reference, sent.target()))
                 .map(|url| url.origin().ascii_serialization());
             return Err(origin.map_or(End::Final, |origin| {
-                End::CredentialOrigin(origin, Some(Box::new(refusal)))
+                credential_stop(origin, Some(Box::new(refusal)))
             }));
         }
         Err(refusal) => {
@@ -94,7 +98,7 @@ pub(crate) fn step(
     if *left_origin && !next.credential_schemes().is_empty() {
         let target = url::Url::parse(next.target()).ok();
         return Err(target.map_or(End::Final, |u| {
-            End::CredentialOrigin(u.origin().ascii_serialization(), None)
+            credential_stop(u.origin().ascii_serialization(), None)
         }));
     }
     Ok(next)
@@ -104,29 +108,58 @@ pub(crate) fn step(
 /// `Location` field that is not a URI reference or resolves to a URL that cannot be sent,
 /// or a redirect from `https` to `http`. The client handles status eligibility, incomplete
 /// header evidence, and absent or repeated `Location` fields.
-fn unfollowable(sent: &PreparedRequest, outcome: &Outcome) -> bool {
+fn unfollowable(sent: &PreparedRequest, outcome: &Outcome) -> Option<End> {
     let (Some(status), Some(headers)) = (outcome.status(), outcome.headers()) else {
-        return false;
+        return None;
     };
     if !matches!(status, 301 | 302 | 303 | 307 | 308)
         || outcome.header_delivery() != Some(HeaderDelivery::Complete)
         || outcome.omitted_header_lines() != Some(0)
     {
-        return false;
+        return None;
     }
     let mut locations = headers
         .iter()
         .filter(|h| h.name().eq_ignore_ascii_case("location"));
     let (Some(location), None) = (locations.next(), locations.next()) else {
-        return false;
+        return None;
     };
-    let Some(next) = std::str::from_utf8(location.value())
-        .ok()
-        .and_then(|reference| next_target(reference, sent.target()))
-    else {
-        return true;
+    let reference = std::str::from_utf8(location.value()).ok();
+    if let Some(next) = reference.and_then(|r| next_target(r, sent.target()))
+        && !(sent.target().starts_with("https:") && next.scheme() == "http")
+    {
+        return None;
+    }
+    // The URL parser is used only to describe the stop. Only a tuple origin can be shown.
+    let target = reference.and_then(|r| url::Url::parse(sent.target()).ok()?.join(r).ok());
+    let origin = target.as_ref().and_then(|u| match u.origin() {
+        origin @ url::Origin::Tuple(..) => Some(origin.ascii_serialization()),
+        _ => None,
+    });
+    let reason = match target.as_ref() {
+        _ if reference.is_some_and(|s| s.contains('\\')) => {
+            "Location contains a backslash".to_owned()
+        }
+        Some(u) if !matches!(u.scheme(), "http" | "https") => {
+            format!("Location uses the {} scheme", u.scheme())
+        }
+        Some(u) if !u.username().is_empty() || u.password().is_some() => {
+            "Location contains userinfo".to_owned()
+        }
+        Some(u) if sent.target().starts_with("https:") && u.scheme() == "http" => {
+            "Location changes HTTPS to HTTP".to_owned()
+        }
+        _ => "Location does not resolve to a sendable URI".to_owned(),
     };
-    sent.target().starts_with("https:") && next.scheme() == "http"
+    Some(End::Stopped {
+        origin,
+        reason: format!("The redirect was not followed because {reason} (OA31-113)."),
+        cause: None,
+    })
+}
+
+fn credential_stop(origin: String, cause: Option<Box<dynamic_openapi_client::Diagnostic>>) -> End {
+    End::Stopped { origin: Some(origin), cause, reason: "Following the redirect would carry a credential after leaving the destination origin (OA31-115).".into() }
 }
 
 /// The URL a `Location` reference leads to: resolved against the target URL of the request
@@ -207,7 +240,7 @@ mod tests {
     fn name(step: &Result<PreparedRequest, End>) -> &'static str {
         match step {
             Ok(_) => "follow",
-            Err(End::Final | End::CredentialOrigin(..)) => "final",
+            Err(End::Final | End::Stopped { .. }) => "final",
             Err(End::Failed(_) | End::Limit(..)) => "failed",
         }
     }
