@@ -761,6 +761,12 @@ async fn optional_kind_owned_headers_are_disclosed_and_required_ones_exclude_the
             assert_eq!(refusal["status"], "excluded", "{refusal}");
             assert_eq!(refusal["rule"], "OA31-104");
             assert!(
+                refusal["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("the kind owns that field")
+            );
+            assert!(
                 refusal["message"].as_str().unwrap().contains(name),
                 "{refusal}"
             );

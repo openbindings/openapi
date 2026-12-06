@@ -1616,15 +1616,15 @@ fn representation(
 /// The rule that makes a header parameter of this name, in lowercase, make its target
 /// unusable when required: a kind-owned field (OA31-104), a field a header parameter
 /// cannot be sent as (OA31-108), or a name that is not a token (OA31-071).
-fn header_rule(lower: &str, required: bool) -> Option<&'static str> {
+fn header_rule(lower: &str, required: bool) -> Option<Unsent> {
     if !required {
         None
     } else if coding_header(lower) {
-        Some("OA31-104")
+        Some(UNSENT_CODING_HEADER)
     } else if unsendable_header(lower) {
-        Some("OA31-108")
+        Some(UNSENT_HEADER_FIELD)
     } else if !token(lower) {
-        Some("OA31-071")
+        Some(UNSENT_HEADER_TOKEN)
     } else {
         None
     }
@@ -1689,7 +1689,15 @@ pub(crate) fn unusable_parameter(
             if location != "header" {
                 continue;
             }
-            header_rule(&param.name().to_ascii_lowercase(), param.required())
+            if let Some(why) = header_rule(&param.name().to_ascii_lowercase(), param.required()) {
+                let said = format!(
+                    "No binding can call this target because the required header parameter {} cannot be sent: {}.",
+                    quoted(param.name()),
+                    why.why
+                );
+                return Ok(Some((why.rule, said)));
+            }
+            None
         } else {
             match param.resolved().target.get("content") {
                 Some(declared) if param.required() => {
