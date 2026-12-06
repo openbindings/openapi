@@ -1840,6 +1840,15 @@ async fn an_output_map_gives_an_object_of_the_content_and_header_fields() {
     };
     let original = document(&api);
     let (result, _) = report(original.clone()).await;
+    let notices = &entry(&result, "named.api")["notices"];
+    assert_eq!(notices.as_array().unwrap().len(), 1);
+    assert_eq!(
+        notices[0]["code"],
+        "openbindings.openapi.output-header-unexposed"
+    );
+    assert_eq!(notices[0]["details"]["header"], "Set-Cookie");
+    assert!(notices[0]["message"].as_str().unwrap().contains("OA31-123"));
+    assert!(entry(&result, "spread.api").get("notices").is_none());
     let output = |key: &str| {
         let entry = entry(&result, &format!("{key}.api"));
         assert_eq!(entry["status"], "stale", "{key}: {result}");

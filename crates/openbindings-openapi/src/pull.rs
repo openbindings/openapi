@@ -879,6 +879,7 @@ impl<'a> Pull<'a> {
     ) -> Result<(), Error> {
         for (binding, target) in bindings {
             check(self.control)?;
+            let mut notices = Vec::new();
             let mut entry = match target {
                 targets::Bound::Unrecognized => unmatched(
                     "binding-data-unrecognized",
@@ -886,7 +887,7 @@ impl<'a> Pull<'a> {
                 )?,
                 targets::Bound::Absent => self.absent(&binding.operation())?,
                 targets::Bound::Target(index, identity) => {
-                    let mut entry = self.judge(&binding, index, identity)?;
+                    let entry = self.judge(&binding, index, identity)?;
                     let unit = &self.prepared.units[index];
                     if unit.deprecated() {
                         let (path, method) = unit.target();
@@ -901,11 +902,27 @@ impl<'a> Pull<'a> {
                             ),
                             ("details", Json(unit.binding.text().to_owned())),
                         ]))?;
-                        entry.insert("notices", array(vec![notice])?);
+                        notices.push(notice);
                     }
                     entry
                 }
             };
+            if let Some(data) = binding.data() {
+                for (name, message) in crate::unexposed_output_headers(data.view()) {
+                    check(self.control)?;
+                    notices.push(object(BTreeMap::from([
+                        ("code", text(&crate::qualified("output-header-unexposed"))?),
+                        ("message", text(&message)?),
+                        (
+                            "details",
+                            object(BTreeMap::from([("header", text(name)?)]))?,
+                        ),
+                    ]))?);
+                }
+            }
+            if !notices.is_empty() {
+                entry.insert("notices", array(notices)?);
+            }
             entry.insert("binding", text(binding.key())?);
             let entry = object(entry)?;
             self.charge(&entry)?;
