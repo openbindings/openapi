@@ -2,6 +2,23 @@
 
 ## Working draft
 
+- Pull names success media choices, constant parameters, malformed media keys,
+  conflicting paths and unavailable security alternatives. OA31-023 document
+  defects have stable explanations and declaration pointers (A3, A4, A9, A11-A13).
+- Pull explains unresolved references under `definitions` and a changed `$id`
+  base. Missing files appear on existing bindings and in the inventory (A6, A7, O11).
+- Pull leaves unsendable optional deepObject query and form members out of input.
+  Optional parameter disclosures belong to their binding. A success media selector
+  with no match receives the invocation refusal reason on check (A8, unclaimed).
+- Pull preserves a compatible authored multipart choice on an unambiguous member
+  rename and projects range-only parts with an authored choice (A14, A15).
+- Redirect diagnostics identify the stopped destination and cause. Successful
+  responses with malformed JSON or unexpected media carry typed reasons. Auth
+  annotations resolve relative authorization and discovery URLs, API key prompts
+  name the field, and refusals keep declared header case (O20, O24, O29, O47, O48).
+- Source preparation avoids reparsing embedded JSON for its cache key and builds
+  the concrete path index on the first templated expansion (O50).
+
 - Both OpenAPI kinds accept a binding's `partMedia` choices for multipart members
   that declare a media list or range. Pull writes the first concrete choice and
   discloses the alternatives (panel 7 row 8, A19, AL-137).
@@ -125,7 +142,8 @@
   also carry HTTP endpoints on loopback hosts. Basic prompts mark only the
   password as `writeOnly`.
 - Hosts can use `OpenApi::preflight_details` to inspect an input-independent
-  refusal and `ResponseDiagnostics::reason` to explain a stopped redirect.
+  refusal. A stopped redirect's diagnostic explains its cause, and
+  `ResponseDiagnostics::redirect_origin` gives its destination origin when known.
 
 - Pin the SDK to `c0256ae`, which applies the schema-comparison profile's structural
   identity rule for guarded reference cycles and normalizes a shared reference to a
