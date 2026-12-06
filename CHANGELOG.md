@@ -20,9 +20,13 @@
   defects have stable explanations and declaration pointers (A3, A4, A9, A11-A13).
 - Pull explains unresolved references under `definitions` and a changed `$id`
   base. Missing files appear on existing bindings and in the inventory (A6, A7, O11).
-- Pull leaves unsendable optional deepObject query and form members out of input.
-  Optional parameter disclosures belong to their binding. A success media selector
-  with no match leaves the binding stale with a repair proposal and a refusal notice (A8, unclaimed).
+- Rename `deep-object-array-unusable` to `deep-object-shape-unusable` for required
+  deepObject parameters whose schemas admit no object. Pull omits unsendable
+  optional query and form members, including array-or-string unions (A8).
+- Optional parameter disclosures belong to their binding. A success media selector
+  with no match leaves the binding stale with a repair proposal and the
+  `openbindings.openapi.response-media-unmatched` notice. Removing a former
+  success body proposes removal of the output as a breaking change (unclaimed).
 - Pull preserves a compatible authored multipart choice on an unambiguous member
   rename and projects range-only parts with an authored choice (A14, A15).
 - Redirect diagnostics identify the stopped destination and cause. Successful
