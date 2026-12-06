@@ -796,7 +796,7 @@ async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
             search.clone(),
             None,
             Some(r#"{"query":{"q":"x"},"header":{"x-tenant":["secret,two"]}}"#),
-            "The header parameter \"x-tenant\" holds a value that cannot be sent: an item or member holding , or = reads as a delimiter of the header's value (OA31-067).",
+            "The header parameter \"X-Tenant\" holds a value that cannot be sent: an item or member holding , or = reads as a delimiter of the header's value (OA31-067).",
             "secret,two",
         ),
         (

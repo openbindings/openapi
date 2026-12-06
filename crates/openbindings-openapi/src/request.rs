@@ -389,7 +389,7 @@ pub(crate) fn unusable(map: JsonRef<'_>, profile: &Profile) -> Option<String> {
         .map(|(location, name)| {
             format!(
                 "The {location} parameter {} is required, and the binding's member map has no slot for it, so no call could send it (OA31-055); add a slot.",
-                quoted(name)
+                quoted(profile.declared_name(location, name))
             )
         })
 }
@@ -450,7 +450,7 @@ pub(crate) fn parameters(
             "parameter-required-absent",
             format!(
                 "The {location} parameter {} is required, and {cause} (OA31-055, OA31-061).",
-                quoted(name)
+                quoted(profile.declared_name(location, name))
             ),
         ));
     }
@@ -546,7 +546,7 @@ pub(crate) fn constants(
             "parameter-required-absent",
             format!(
                 "The binding's member map gives the required {location} parameter {} {cause} (OA31-055, OA31-061).",
-                quoted(&slot.1)
+                quoted(profile.declared_name(location, &slot.1))
             ),
         ));
     }
@@ -626,7 +626,7 @@ fn checked<'n>(
                 "header-parameter-repeated",
                 format!(
                     "The request gives the header parameter {} twice, under names equal ignoring case, so it cannot be sent (OA31-053).",
-                    quoted(&name.to_ascii_lowercase())
+                    quoted(profile.declared_name(location, &name.to_ascii_lowercase()))
                 ),
             ));
         }
@@ -657,7 +657,7 @@ fn checked<'n>(
                     "parameter-unsendable",
                     format!(
                         "The {location} parameter {} cannot be sent because {}.",
-                        quoted(&compared),
+                        quoted(profile.declared_name(location, &compared)),
                         unsent.why
                     ),
                     crate::RefusalClass::Excluded,
@@ -665,7 +665,7 @@ fn checked<'n>(
             }
             let reason = format!(
                 "The {location} parameter {} is declared, but a value for it cannot be sent: {}. Leave it out of the request.",
-                quoted(&compared),
+                quoted(profile.declared_name(location, &compared)),
                 unsent.why
             );
             if *unsent == crate::analysis::UNSENT_CODING_HEADER {
@@ -701,14 +701,13 @@ fn checked<'n>(
         } else {
             &mut fields
         };
-        // A header is named as it compares, in lowercase.
         let unsendable = |why: &str| {
-            let shown = if *location == "header" {
+            let key = if *location == "header" {
                 Cow::Owned(name.to_ascii_lowercase())
             } else {
                 Cow::Borrowed(*name)
             };
-            value_unsendable(location, &shown, why)
+            value_unsendable(location, profile.declared_name(location, &key), why)
         };
         if !decodes(*value) {
             return Err(unsendable(SURROGATE));
@@ -787,7 +786,11 @@ fn declared_names(profile: &Profile, location: &str) -> String {
     match declared.len() {
         0 => format!("; it declares no {location} parameter"),
         n => {
-            let shown: Vec<String> = declared.iter().take(SHOWN).map(|n| quoted(n)).collect();
+            let shown: Vec<String> = declared
+                .iter()
+                .take(SHOWN)
+                .map(|n| quoted(profile.declared_name(location, n)))
+                .collect();
             let more = if n > SHOWN {
                 format!(" and {} more", n - SHOWN)
             } else {
@@ -799,7 +802,7 @@ fn declared_names(profile: &Profile, location: &str) -> String {
 }
 
 /// A `parameter-value-unsendable` refusal for the parameter `name` in `location`, saying
-/// `why` its value cannot be sent. It names the parameter, a header by its name in lowercase,
+/// `why` its value cannot be sent. It names the parameter, a header by its declared spelling,
 /// and the rules, never the value.
 pub(crate) fn value_unsendable(location: &str, name: &str, why: &str) -> Stop {
     refused_because(

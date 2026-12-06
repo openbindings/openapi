@@ -1198,7 +1198,9 @@ async fn a_credential_prompt_includes_the_scheme_description() {
         json!("Use the service account token.");
     let src = source(KIND_31, &doc, None);
     let error = send(&src, "/either", None).await.unwrap_err();
-    let value = challenge(&error).to_string();
+    let prompt = challenge(&error);
+    assert!(alternatives(&prompt).iter().any(|a| a["properties"]["credentials"]["properties"][ORIGIN]["properties"]["Key"]["description"] == r#"An API key, sent in the header "X-Key"."#));
+    let value = prompt.to_string();
     assert!(
         value.contains(
             r"A bearer token, sent in the Authorization header.\n\nUse the service account token."

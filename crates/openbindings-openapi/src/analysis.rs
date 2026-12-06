@@ -611,6 +611,8 @@ pub(crate) struct Profile {
     /// Each location's declared parameters by name, with whether each is required. Header
     /// names are kept in lowercase, as they compare ignoring ASCII case.
     pub parameters: BTreeMap<&'static str, BTreeMap<String, bool>>,
+    /// Header names as declared when their case differs from their comparison key.
+    header_names: BTreeMap<String, String>,
     /// The optional parameters, by location and compared name, a value for which cannot be
     /// sent, with why.
     pub unsendable: BTreeMap<(&'static str, String), Unsent>,
@@ -643,6 +645,15 @@ impl Profile {
                 declared.contains_key(name)
             }
         })
+    }
+    pub fn declared_name<'a>(&'a self, location: &str, compared: &'a str) -> &'a str {
+        if location == "header" {
+            self.header_names
+                .get(compared)
+                .map_or(compared, String::as_str)
+        } else {
+            compared
+        }
     }
     /// The required parameters, by location and name.
     pub fn required(&self) -> impl Iterator<Item = (&'static str, &str)> {
@@ -677,10 +688,13 @@ impl Profile {
                     n.saturating_add(k.len()).saturating_add(64)
                 })
         });
+        let retained = self.header_names.iter().fold(security, |n, (key, name)| {
+            n.saturating_add(key.len() + name.len() + 64)
+        });
         self.parameters
             .values()
             .flat_map(|p| p.keys())
-            .fold(security, |n, name| {
+            .fold(retained, |n, name| {
                 n.saturating_add(name.len()).saturating_add(128)
             })
     }
@@ -1290,6 +1304,7 @@ fn profile(
         )
         .map_err(NoProfile::Stopped)??;
     let mut parameters: BTreeMap<&'static str, BTreeMap<String, bool>> = BTreeMap::new();
+    let mut header_names = BTreeMap::new();
     let trace = operation.method() == Method::Trace;
     let mut unsendable = BTreeMap::new();
     let mut unsent = |at: (&'static str, String), why: Unsent| {
@@ -1335,6 +1350,9 @@ fn profile(
             let lower = param.name().to_ascii_lowercase();
             if header_rule(&lower, param.required()).is_some() {
                 return Err("header-parameter-unusable".into());
+            }
+            if lower != param.name() {
+                header_names.insert(lower.clone(), param.name().to_owned());
             }
             if coding_header(&lower) {
                 unsent(("header", lower.clone()), UNSENT_CODING_HEADER);
@@ -1514,6 +1532,7 @@ fn profile(
         responses,
         servers,
         parameters,
+        header_names,
         unsendable,
         content,
         path_styles,
@@ -1846,13 +1865,30 @@ fn alternatives(
             if !alternative.fields.insert((location, compared.clone())) {
                 defects.push(Defect::Shared(location, compared));
             }
-            if let Some(text) = r.declaration.target.get("description")
-                && let Some(text) = text.as_str().filter(|text| !text.trim().is_empty())
-            {
-                alternative.descriptions.insert(
-                    r.name.clone(),
-                    format!("{}\n\n{text}", family.description()),
-                );
+            let described = r.declaration.target.get("description");
+            let extra = described
+                .as_ref()
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty());
+            if matches!(family, Family::Key(_)) || extra.is_some() {
+                let mut text = if let Family::Key(location) = family {
+                    let label = if location == "query" {
+                        "query parameter"
+                    } else {
+                        location
+                    };
+                    format!(
+                        "An API key, sent in the {label} {}.",
+                        crate::stop::quoted(name)
+                    )
+                } else {
+                    family.description().to_owned()
+                };
+                if let Some(extra) = extra {
+                    text.push_str("\n\n");
+                    text.push_str(extra);
+                }
+                alternative.descriptions.insert(r.name.clone(), text);
             }
             alternative.schemes.insert(r.name.clone(), family);
         }

@@ -1027,6 +1027,7 @@ impl<'a> Pull<'a> {
                 .filter(|name| !slots.contains(name.as_str()))
             {
                 check(self.control)?;
+                let name = profile.declared_name(location, name);
                 let label = format!("{location} {}", crate::stop::quoted(name));
                 let parameter = object(BTreeMap::from([
                     ("in", text(location)?),
