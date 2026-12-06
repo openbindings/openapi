@@ -172,6 +172,22 @@ impl Family {
         })
     }
 }
+/// OAuth endpoint references are relative to the server elected for this call.
+pub(crate) struct OAuth2 {
+    pub endpoints: Vec<(&'static str, String)>,
+    /// The requested scopes and their descriptions, already encoded as a JSON object.
+    pub scopes: Option<String>,
+}
+
+impl OAuth2 {
+    pub fn retained_bytes(&self) -> usize {
+        self.endpoints.iter().fold(
+            self.scopes.as_ref().map_or(0, String::len),
+            |n, (_, url)| n.saturating_add(url.len() + 48),
+        )
+    }
+}
+
 /// One security alternative: each scheme name with its credential's family, and whether a
 /// kind rule makes the alternative unusable (an API key at a header name that cannot be
 /// sent or that the kinds own, or two credentials in one header). A defect disables only
@@ -182,8 +198,8 @@ pub(crate) struct Alternative {
     /// Where its credentials go: each location and the name compared there (a header name
     /// in lowercase).
     pub fields: BTreeSet<(&'static str, String)>,
-    /// Each OAuth 2.0 or OpenID Connect scheme's `oauth2` annotation, as JSON text.
-    pub oauth2: BTreeMap<String, String>,
+    /// Facts for each OAuth or OpenID Connect credential, before server election.
+    pub oauth2: BTreeMap<String, OAuth2>,
     pub descriptions: BTreeMap<String, String>,
     pub defective: bool,
     pub defects: Vec<crate::analysis::Defect>,
@@ -638,7 +654,10 @@ fn challenge(
                                 .get(name)
                                 .map_or(family.description(), String::as_str),
                             basic: *family == Family::Basic,
-                            oauth2: profile.security[i].oauth2.get(name).map(String::as_str),
+                            oauth2: profile.security[i]
+                                .oauth2
+                                .get(name)
+                                .map(|facts| (facts, destination.base.as_str())),
                         };
                         (name.as_str(), secret)
                     })

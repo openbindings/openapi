@@ -117,3 +117,63 @@ async fn authenticated_wire_and_status_effects() {
         assert_eq!(server.join().unwrap(), 6);
     }
 }
+
+#[test]
+fn the_hosts_token_request_goes_to_the_elected_server() {
+    use serde_json_compat::json;
+    const LOCATION: &str = "https://docs.example.test/spec/openapi.json";
+    for (kind, version) in [
+        (openbindings_openapi::KIND_30, "3.0.4"),
+        (openbindings_openapi::KIND_31, "3.1.2"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let origin = format!("http://{address}");
+        let server = format!("{origin}/api/");
+        let doc = json!({
+            "openapi":version,"info":{"title":"Relative flow URLs","version":"1"},"servers":[{"url":server}],
+            "components":{"securitySchemes":{"OAuth":{"type":"oauth2","flows":{"authorizationCode":{
+                "authorizationUrl":"authorize","tokenUrl":"token","scopes":{}}}}}},
+            "paths":{"/items":{"get":{"security":[{"OAuth":[]}],"responses":{"204":{"description":"empty"}}}}}
+        });
+        let mut options = openbindings_openapi::Options::default();
+        options.direct_loopback = DirectLoopback::Origins([origin.clone()].into());
+        options
+            .location_documents
+            .insert(LOCATION.into(), doc.to_string().into_bytes().into());
+        let provider = OpenApi::new(options).unwrap();
+        let call = sdk::request(
+            kind,
+            &json!({"location": LOCATION}).to_string(),
+            &json!({"path":"/items","method":"get"}),
+            Some(&json!({"server":{"url": server}})),
+        );
+        let openbindings_openapi::Preflight::Challenge(prompt) = provider
+            .preflight_details(&call, &openbindings_invocation::CancellationToken::new())
+            .unwrap()
+        else {
+            panic!("expected a credential challenge");
+        };
+        let challenge: serde_json_compat::Value =
+            serde_json_compat::from_str(prompt.value().value().text()).unwrap();
+        let facts = &challenge["schema"]["properties"]["credentials"]["properties"][&origin]["properties"]
+            ["OAuth"]["oauth2"];
+        assert_eq!(facts["authorizationUrl"], format!("{server}authorize"));
+        let token = url::Url::parse(facts["tokenUrl"].as_str().unwrap()).unwrap();
+        assert_eq!(token.origin().ascii_serialization(), origin);
+        // Token acquisition belongs to the host. Follow the advertised endpoint for
+        // its POST and inspect what arrived at the API server's loopback listener.
+        let mut host =
+            std::net::TcpStream::connect((token.host_str().unwrap(), token.port().unwrap()))
+                .unwrap();
+        write!(
+            host,
+            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\n\r\n",
+            token.path(),
+            token.authority()
+        )
+        .unwrap();
+        let (_connection, head, _) = request(&listener);
+        assert!(head.starts_with(&format!("POST /api/token HTTP/1.1\r\nHost: {address}\r\n")));
+    }
+}

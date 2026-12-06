@@ -352,7 +352,7 @@ async fn a_whole_external_output_with_the_same_reference_is_unjudged_and_blocks_
         )
     );
     assert!(entry.get("proposal").is_none());
-    assert!(pulled.exhaustive());
+    assert!(!pulled.exhaustive());
     assert!(!pulled.complete());
     assert!(sdk::added(&pulled.result).is_empty());
 }
@@ -437,6 +437,13 @@ async fn a_whole_external_output_cannot_hide_response_input_or_binding_changes()
                 "application/vnd.catalog+json"
             );
             assert!(entry["proposal"].get("output").is_none());
+            assert!(
+                entry["notices"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|n| n["code"] == "openbindings.openapi.response-media-unmatched")
+            );
         } else {
             assert_eq!(entry["status"], "unassessed");
             assert_eq!(
@@ -1412,10 +1419,8 @@ async fn a_change_below_a_renamed_schema_is_proposed_at_the_nested_target() {
 }
 
 #[tokio::test]
-async fn an_author_s_media_for_the_key_pull_projects_is_kept() {
-    // OA31-033: a `media` matching a declared key is valid binding data. One applying the
-    // key pull's projection sends the body under is the author's spelling of pull's own
-    // choice; one applying another key sends a body pull did not project.
+async fn the_binding_s_selected_media_determines_its_projected_input() {
+    // OA31-033 selects the request representation by the binding's authored media.
     let mut api = json!({
         "openapi": "3.1.0",
         "info": {"title": "Notes", "version": "1"},
@@ -1493,22 +1498,22 @@ async fn an_author_s_media_for_the_key_pull_projects_is_kept() {
         json!({"path": "/notes/{id}/text", "method": "put", "media": "text/plain; charset=utf-8",
             "input": {"path": {"id": "id"}, "query": {"draft": "draft"}, "body": "body"}})
     );
-    // A `media` applying another declared key sends a body pull has no schema for: the
-    // input is judged around the member it fills.
     let other = edit(&document, &[media("createNote.api", "text/plain")]);
     let (result, _) = report(other.clone()).await;
     let create = entry(&result, "createNote.api");
-    assert_eq!(create["status"], "unassessed");
-    assert_eq!(
-        create["reasonCode"],
-        "openbindings.openapi.only-unjudged-members"
+    assert_eq!(create["status"], "stale", "{create}");
+    let input = &create["proposal"]["input"];
+    assert_eq!(input["properties"]["body"], json!({"type":"string"}));
+    let applied = edit(
+        &other,
+        &[Edit::set(
+            &["operations", "createNote", "input"],
+            value(input),
+        )],
     );
-    assert_eq!(
-        create["message"],
-        "Pull found no difference outside the unjudged members. The binding's media applies a declared key other than the one this implementation projects the body under, so it leaves the operation's input member body unjudged."
-    );
-    // A change beside it is proposed, keeping the operation's own schema for the body:
-    // here a newly required parameter, which the map needs a slot for.
+    let (checked, _) = report(applied).await;
+    assert_eq!(entry(&checked, "createNote.api")["status"], "current");
+    // A newly required parameter and the selected text body can be adopted together.
     api["paths"]["/notes"]["post"]["parameters"] =
         json!([{"name": "version", "in": "query", "required": true, "schema": {"type": "string"}}]);
     let moved = edit(
@@ -1522,21 +1527,15 @@ async fn an_author_s_media_for_the_key_pull_projects_is_kept() {
     let create = entry(&result, "createNote.api");
     assert_eq!(create["status"], "stale", "{result}");
     assert_eq!(create["change"], "breaking");
+    assert_eq!(create["proposal"]["data"]["media"], "text/plain");
     assert_eq!(
         create["proposal"]["data"]["input"],
         json!({"query": {"version": "version"}, "body": "body"})
     );
     assert_eq!(
         create["proposal"]["input"],
-        json!({"type": "object", "properties": {"body": {"type": "object"}, "version": {"type": "string"}},
-            "required": ["body", "version"], "additionalProperties": false})
-    );
-    assert!(
-        create["message"]
-            .as_str()
-            .unwrap()
-            .ends_with("so it leaves the operation's input member body unjudged."),
-        "{create}"
+        json!({"type": "object", "properties": {"body": {"type": "string"}, "version": {"type": "string"}},
+            "required": ["version", "body"], "additionalProperties": false})
     );
     // A `media` no declared key matches makes the binding unusable, so pull's data
     // replaces it.
@@ -1545,6 +1544,123 @@ async fn an_author_s_media_for_the_key_pull_projects_is_kept() {
     let put = entry(&result, "putNoteText.api");
     assert_eq!(put["status"], "stale");
     assert!(put["proposal"]["data"].get("media").is_none());
+}
+
+#[tokio::test]
+async fn bindings_to_one_target_judge_each_authored_body_slot_under_its_selected_key() {
+    for (kind, version) in [(KIND_31, "3.1.0"), (openbindings_openapi::KIND_30, "3.0.3")] {
+        let selected = "application/vnd.notes+json; version=2";
+        let description = json!({
+            "openapi": version, "info": {"title": "Notes", "version": "1"},
+            "paths": {"/notes": {"post": {
+                "operationId": "create",
+                "requestBody": {"required": true, "content": {
+                    "application/json": {"schema": {"type": "integer"}},
+                    "application/vnd.notes+json": {"schema": {"type": "boolean"}},
+                    "application/*": {"schema": {"type": "number"}}
+                }},
+                "responses": {"204": {"description": "ok"}}
+            }}}
+        });
+        let mut doc = json!({
+            "openbindings": "0.2.0",
+            "sources": {sdk::SOURCE: {"kind": kind, "data": {"document": description}}},
+            "bindings": {}, "operations": {}
+        });
+        for (name, media) in [("standard", "application/json"), ("vendor", selected)] {
+            doc["operations"][name] = json!({"input": {"type":"object", "properties":{"payload":{}},
+                "required":["payload"], "additionalProperties":false}});
+            doc["bindings"][format!("{name}.api")] = json!({"operation":name,"source":sdk::SOURCE,
+                "data":{"path":"/notes","method":"post","media":media,"input":{"body":"payload"}}});
+        }
+        let (result, _) = report(sdk::conformant(&doc.to_string())).await;
+        let rows = result["report"]["existing"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for (name, schema) in [("standard", "integer"), ("vendor", "boolean")] {
+            let row = rows
+                .iter()
+                .find(|r| r["binding"] == format!("{name}.api"))
+                .unwrap();
+            assert_eq!(row["status"], "stale", "{row}");
+            let input = &row["proposal"]["input"];
+            assert_eq!(
+                input["properties"],
+                json!({"payload":{"type":schema}}),
+                "{row}"
+            );
+            assert!(row["proposal"].get("data").is_none(), "{row}");
+            doc["operations"][name]["input"] = input.clone();
+        }
+        let (after, _) = report(sdk::conformant(&doc.to_string())).await;
+        assert!(
+            existing(&after)
+                .iter()
+                .all(|(_, status, _)| status == "current"),
+            "{after}"
+        );
+        doc["sources"][sdk::SOURCE]["data"]["document"]["paths"]["/notes"]["post"]["requestBody"]
+            ["content"]["application/json"]["schema"] = json!({"type":"string"});
+        let (changed, _) = report(sdk::conformant(&doc.to_string())).await;
+        let rows = changed["report"]["existing"].as_array().unwrap();
+        assert_eq!(
+            rows.iter().find(|r| r["binding"] == "vendor.api").unwrap()["status"],
+            "current"
+        );
+        assert_eq!(
+            rows.iter()
+                .find(|r| r["binding"] == "standard.api")
+                .unwrap()["status"],
+            "stale"
+        );
+    }
+}
+
+#[tokio::test]
+async fn one_wildcard_key_can_send_json_or_octets() {
+    let description = json!({"openapi":"3.1.0","info":{"title":"Files","version":"1"},"paths":{
+        "/file":{"post":{"operationId":"upload","requestBody":{"required":true,"content":{
+            "*/*":{"schema":{"type":"integer"}}}},"responses":{"204":{"description":"ok"}}}}
+    }});
+    let pulled = sdk::pull_new(
+        &OpenApi::default(),
+        KIND_31,
+        &data(&description.to_string()),
+    )
+    .await
+    .ok()
+    .unwrap();
+    let mut doc: Value = serde_json_compat::from_str(&pulled.text()).unwrap();
+    assert_eq!(
+        doc["operations"]["upload"]["input"]["properties"]["body"],
+        json!({"type":"integer"})
+    );
+    doc["bindings"]["upload.api"]["data"]["media"] = json!("application/octet-stream");
+    let (result, _) = report(sdk::conformant(&doc.to_string())).await;
+    let row = &result["report"]["existing"][0];
+    assert_eq!(row["status"], "stale", "{row}");
+    let input = &row["proposal"]["input"];
+    assert_eq!(
+        input["properties"]["body"],
+        json!({"type":"string","contentEncoding":"base64"})
+    );
+    doc["operations"]["upload"]["input"] = input.clone();
+    let (after, _) = report(sdk::conformant(&doc.to_string())).await;
+    assert_eq!(
+        after["report"]["existing"][0]["status"], "current",
+        "{after}"
+    );
+    // An existing operation passing its native request has no body slot to judge.
+    doc["bindings"]["upload.api"]["data"]
+        .as_object_mut()
+        .unwrap()
+        .remove("input");
+    let (native, _) = report(sdk::conformant(&doc.to_string())).await;
+    let row = &native["report"]["existing"][0];
+    assert_eq!(
+        row["reasonCode"], "openbindings.openapi.input-not-mapped",
+        "{row}"
+    );
+    assert!(row.get("proposal").is_none(), "{row}");
 }
 
 #[tokio::test]

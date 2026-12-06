@@ -995,3 +995,42 @@ async fn truncated_text_reports_the_body_limit_only_when_the_bound_was_reached()
         }
     }
 }
+
+#[tokio::test]
+async fn a_stopped_redirect_reports_the_cause_and_only_the_origin() {
+    let src = source(KIND_31, "3.1.2");
+    for (location, cause, origin) in [
+        (
+            "https://secret@other.example.test/p?q=secret",
+            "userinfo",
+            Some("https://other.example.test"),
+        ),
+        (
+            r"https://other.example.test\@secret/p",
+            "backslash",
+            Some("https://other.example.test"),
+        ),
+        (
+            "ftp://other.example.test/p",
+            "ftp scheme",
+            Some("ftp://other.example.test"),
+        ),
+        ("file:///secret", "file scheme", None),
+    ] {
+        let (result, log) = run(
+            &src,
+            "/items",
+            "get",
+            "{}",
+            None,
+            vec![Reply::to(307, location)],
+        )
+        .await;
+        unmapped(result);
+        let reported = log.diagnostic.borrow();
+        let why = sdk::openapi(reported.as_ref().unwrap());
+        assert!(why.to_string().contains(cause) && !why.to_string().contains("secret"));
+        assert_eq!(why.response().unwrap().redirect_origin(), origin);
+        assert_eq!(log.executed(), 1);
+    }
+}

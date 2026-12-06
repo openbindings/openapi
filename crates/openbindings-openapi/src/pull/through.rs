@@ -49,7 +49,7 @@ pub(super) struct Side<'a> {
 
 /// What a report says of a member map this implementation does not project the input
 /// through.
-const MEDIA: &str = "The binding's media applies a declared key other than the one this implementation projects the body under, and its body slot gathers members with \"*\", so it does not judge the operation's input.";
+const MEDIA: &str = "Pull cannot project a body under the binding's selected media, and its body slot gathers members with \"*\", so it does not judge the operation's input.";
 const PART_MEDIA: &str = "The binding's partMedia choices change the body projection. Its body slot gathers members with \"*\", so pull leaves the operation's input unjudged.";
 const BODY: &str = "The binding's body slot gathers members with \"*\" into a request body this implementation leaves out of its projection, as it cannot send it under its declared media, so it does not judge the operation's input.";
 const SPREAD: &str = "The binding's output places the content's members with \"*\" beside header members, and this implementation cannot establish that the content's schema admits those members and declares none of them, so it does not judge the operation's output.";
@@ -227,8 +227,7 @@ pub(super) fn input(
                 continue;
             };
             // Pull projects the body under `body`, or leaves an optional body it cannot
-            // send out; a body sent under another key's media it does not project. A member
-            // it supplies is then any value, left unjudged.
+            // send out. A member supplied by an unprojectable body stays unjudged.
             let body = schema("body").filter(|_| body_unjudged.is_none());
             match (slot, body) {
                 (Slot::Member(member), Some(body)) => {

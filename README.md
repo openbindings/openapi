@@ -1,8 +1,8 @@
 The OpenAPI kind adapter describes kinds, checks sources, pulls sources and invokes bindings through the OpenBindings SDK. It uses [`openapi-client`](https://github.com/openbindings/openapi-client).
 
 The packages are unpublished. This repository depends on the SDK at
-`7e14e2e821d0a694b399b554d8c6b05dce99c5a3` and the independent client at
-`50049a5c9bb94aa733fccc866bd374a82d2ec861`. The SDK defines the traits.
+`d5d6d1cabdfa6698d29c9300d9178790849123fa` and the independent client at
+`e64dddf47ec8d5f8192df59ce50acc268012a50a`. The SDK defines the traits.
 This project supplies the OpenAPI kind implementation.
 
 Use `OpenApi::default()` to describe the kinds, check a proposed source and pull a
@@ -21,7 +21,9 @@ kinds; the earlier `local.openapi-json-probe.r1`, `local.openapi30-json-probe.r1
 `local.openapi-3.1.r2` and `local.openapi-3.0.r2` labels are retired and refused. Source
 data carries the entry `document`, embedded as a JSON object or as JSON text, and an
 optional `location`; binding data carries `path`, lowercase `method` and, where the
-declarations do not decide it, the request `media`. Both are closed but for `x-` members.
+declarations do not decide it, the request `media`. When a binding names a request
+media type, pull judges its body against the selected representation. Both source
+and binding data are closed but for `x-` members.
 An operation's input is the native request, or a member map in the binding names the
 input member that fills each slot; an output member map can likewise place a 2xx's
 content and header fields in one object. A call reads context `server` and `security`,
@@ -47,7 +49,7 @@ the project's candidate `openbindings.openapi-3.1@1` text, and its conformance c
 as tests, which keep these totals current. The coverage files record profile refusals and
 known differences.
 the 3.1 corpus's 461 vectors give 394 passes and 66 refusals, with 1 known difference,
-and the 3.0 delta corpus's 76 vectors give 73 passes and 3 refusals.
+and the 3.0 delta corpus's 76 vectors give 74 passes and 2 refusals.
 
 The finite profile admits GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS and anonymous bodyless TRACE for OpenAPI 3.0
 and 3.1, supplied references, declared servers with variables or a caller's base URL,

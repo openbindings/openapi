@@ -37,7 +37,7 @@ pub(crate) struct Server {
     /// expansion may be relative.
     base: Option<Arc<str>>,
     /// The base URL sent and its destination, computed once when the URL has no variables.
-    target: Option<(String, Destination)>,
+    target: Option<Destination>,
     /// Whether this implementation can send to this declaration at all.
     usable: bool,
     /// Why it cannot, as a refusal says it, when it cannot.
@@ -106,7 +106,7 @@ impl Server {
             + self
                 .target
                 .as_ref()
-                .map_or(0, |(url, d)| url.len() + d.canonical.len() + d.client.len())
+                .map_or(0, |d| d.base.len() + d.canonical.len() + d.client.len())
             + 64;
         variables(&self.variables, duplicates.saturating_add(own))
     }
@@ -160,16 +160,12 @@ impl Server {
     /// The base URL this choice sends to, as the URL Standard serializes it, and its
     /// destination, in one pass over the URL. A choice whose expansion would be longer than
     /// `target_bytes`, or that resolves to a URL that cannot be sent, names neither.
-    pub fn target(
-        &self,
-        choice: &Choice<'_>,
-        target_bytes: usize,
-    ) -> Result<(String, Destination), Stop> {
+    pub fn target(&self, choice: &Choice<'_>, target_bytes: usize) -> Result<Destination, Stop> {
         if let Some(target) = &self.target {
             return Ok(target.clone());
         }
         self.url(choice, target_bytes)
-            .and_then(|url| Destination::of(&url).map(|d| (url, d)))
+            .and_then(Destination::of)
             .ok_or_else(|| self.unsendable(target_bytes))
     }
     /// The refusal of a choice of this server whose URL cannot be sent.
@@ -780,7 +776,7 @@ fn declare(
     let Some(target) = absolute
         .as_deref()
         .and_then(normalized)
-        .and_then(|url| Destination::of(&url).map(|d| (url, d)))
+        .and_then(Destination::of)
     else {
         // A relative URL with no base, or one resolving to another scheme, needs a base URL.
         server.needs_base = relative
@@ -1241,7 +1237,6 @@ mod tests {
         let origin = |url: &str, base: Option<&str>| {
             resolved(url, base)
                 .and_then(|url| normalized(&url))
-                .as_deref()
                 .and_then(Destination::of)
                 .map(|d| d.canonical)
         };
@@ -1486,7 +1481,7 @@ mod tests {
             variables: None,
         };
         assert_eq!(
-            server.target(&none, unbounded).unwrap().1.canonical,
+            server.target(&none, unbounded).unwrap().canonical,
             "https://d.example.test"
         );
         let point = JsonValue::parse(json!({"variables": supplied}).to_string()).unwrap();
@@ -1495,7 +1490,7 @@ mod tests {
             panic!("the one server is chosen");
         };
         assert_eq!(
-            chosen.target(&choice, unbounded).unwrap().1.canonical,
+            chosen.target(&choice, unbounded).unwrap().canonical,
             "https://s0.example.test"
         );
     }

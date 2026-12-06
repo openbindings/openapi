@@ -2,6 +2,43 @@
 
 ## Working draft
 
+- Pin openapi-client to `e64dddf4` and the SDK to `d5d6d1ca`. The client
+  preserves non-OAuth scope lists and distinguishes empty input from YAML syntax
+  errors. The SDK retains a bounded prefix of each failing anyOf or oneOf branch's
+  problems in schema explanations.
+
+- OpenAPI 3.0 operations with nonempty bearer and API key scope lists now pull
+  and can use their declared security alternatives, including root security and
+  anonymous access (A2, OA30-023).
+
+- Pull judges each binding's body under its selected request media. Applying the
+  proposal writes the input for that representation and keeps the binding's
+  media spelling and authored body member name (A20, OA31-033).
+
+- Pull names success media choices, constant parameters, malformed media keys,
+  conflicting paths and unavailable security alternatives. OA31-023 document
+  defects have stable explanations and declaration pointers (A3, A4, A9, A11-A13).
+- Pull explains unresolved references under `definitions` and a changed `$id`
+  base. Missing files appear on existing bindings and in the inventory (A6, A7, O11).
+- Rename `deep-object-array-unusable` to `deep-object-shape-unusable` for required
+  deepObject parameters whose schemas admit no object. Pull omits unsendable
+  optional query and form members, including array-or-string unions (A8).
+- Optional parameter disclosures belong to their binding. A success media selector
+  with no match leaves the binding stale with a repair proposal and the
+  `openbindings.openapi.response-media-unmatched` notice. Removing a former
+  success body proposes removal of the output as a breaking change (unclaimed).
+- Pull preserves a compatible authored multipart choice on an unambiguous member
+  rename and projects range-only parts with an authored choice (A14, A15).
+- Redirect diagnostics identify the stopped destination and cause. Successful
+  responses with malformed JSON or unexpected media carry typed reasons. API key
+  prompts name the field, and refusals keep declared header case (O20, O24, O47, O48).
+- Credential challenges resolve relative OAuth authorization, token and refresh URLs
+  and OpenID Connect discovery URLs against the elected API server, including
+  `server.baseUrl`. This changes `tokenUrl`, which previously used the description's
+  retrieval URI. Server election precedes credential discovery (O29).
+- Source preparation avoids reparsing embedded JSON for its cache key and builds
+  the concrete path index on the first templated expansion (O50).
+
 - Both OpenAPI kinds accept a binding's `partMedia` choices for multipart members
   that declare a media list or range. Pull writes the first concrete choice and
   discloses the alternatives (panel 7 row 8, A19, AL-137).
@@ -33,8 +70,7 @@
   with the author's carried annotations in place, and names both remedies for a binding
   key collision. A YAML merge-key refusal gives the count and the first location.
 - The OA31-098 reason code is now `security-alternative-unusable`. A challenge
-  explains a named alternative's defect. A relative OAuth token URL uses the description
-  location. Hosts can use `OpenApiDiagnostic::client_message` for a client cause
+  explains a named alternative's defect. Hosts can use `OpenApiDiagnostic::client_message` for a client cause
   with observed and maximum limits.
 
 - OpenAPI 3.0 now matches a binding's request `media` against `type/*+suffix`
@@ -125,7 +161,8 @@
   also carry HTTP endpoints on loopback hosts. Basic prompts mark only the
   password as `writeOnly`.
 - Hosts can use `OpenApi::preflight_details` to inspect an input-independent
-  refusal and `ResponseDiagnostics::reason` to explain a stopped redirect.
+  refusal. A stopped redirect's diagnostic explains its cause, and
+  `ResponseDiagnostics::redirect_origin` gives its destination origin when known.
 
 - Pin the SDK to `c0256ae`, which applies the schema-comparison profile's structural
   identity rule for guarded reference cycles and normalizes a shared reference to a

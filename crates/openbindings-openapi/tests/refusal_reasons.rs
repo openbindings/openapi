@@ -105,7 +105,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             search.clone(),
             None,
             Some(r#"{"query":{"q":"x"},"header":{"X-Tenant":"secret-2","x-tenant":"b"}}"#),
-            r#"The request gives the header parameter "x-tenant" twice"#,
+            r#"The request gives the header parameter "X-Tenant" twice"#,
             "secret-2",
         ),
         (
@@ -113,7 +113,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             search.clone(),
             None,
             Some(r#"{"query":{"q":"x"},"header":{"Connection":"secret-3"}}"#),
-            r#"The header parameter "connection" is declared, but a value for it cannot be sent: it names a field a header parameter cannot be sent as (OA31-108). Leave it out of the request."#,
+            r#"The header parameter "Connection" is declared, but a value for it cannot be sent: it names a field a header parameter cannot be sent as (OA31-108). Leave it out of the request."#,
             "secret-3",
         ),
         (

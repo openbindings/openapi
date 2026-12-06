@@ -311,13 +311,17 @@ async fn an_azure_style_description_offers_natural_operations_with_constant_slot
     assert_eq!(
         offer.losses("StorageAccounts_Create"),
         [
+            "openbindings.openapi.parameter-bound-as-constant",
             "openbindings.openapi.default-success-response",
             "openbindings.openapi.response-headers-not-projected"
         ]
     );
     assert_eq!(
         offer.losses("StorageAccounts_GetProperties"),
-        ["openbindings.openapi.default-success-response"]
+        [
+            "openbindings.openapi.parameter-bound-as-constant",
+            "openbindings.openapi.default-success-response"
+        ]
     );
 
     // Each binding runs with natural input and no evaluator.
@@ -521,6 +525,7 @@ async fn servers_security_media_callbacks_and_webhooks_take_their_places() {
         offer.losses("startExport"),
         [
             "openbindings.openapi.request-media-chosen",
+            "openbindings.openapi.parameter-bound-as-constant",
             "openbindings.openapi.callbacks-not-represented"
         ]
     );
@@ -529,7 +534,10 @@ async fn servers_security_media_callbacks_and_webhooks_take_their_places() {
         offer.operation("getExport")["output"],
         json!({"$ref": "#/schemas/Export"})
     );
-    assert!(offer.losses("getExport").is_empty());
+    assert_eq!(
+        offer.losses("getExport"),
+        ["openbindings.openapi.response-media-chosen"]
+    );
     assert_eq!(
         offer.operation("downloadExport")["output"],
         json!({"type": "string", "contentEncoding": "base64"})
@@ -640,8 +648,11 @@ async fn servers_security_media_callbacks_and_webhooks_take_their_places() {
 async fn an_openapi_30_description_is_written_as_json_schema_2020_12() {
     let pulled = pulled(KIND_30, INVENTORY).await;
     assert!(pulled.complete());
-    assert!(pulled.lossless());
     let offer = Offer::new(&pulled);
+    assert_eq!(
+        offer.losses("updateItem"),
+        ["openbindings.openapi.parameter-bound-as-constant"]
+    );
     let update = offer.operation("updateItem");
     assert_eq!(
         update["input"]["properties"],
@@ -2280,7 +2291,7 @@ async fn check_selected_json(kind: &str, version: &str) {
         row["message"]
             .as_str()
             .unwrap()
-            .contains("projected the output from that type")
+            .contains("to select that media type")
     );
     for failure in [false, true] {
         let doc = if failure {
@@ -2608,7 +2619,8 @@ async fn a_deep_object_array_is_disclosed_and_an_object_keeps_its_slot() {
         let api = json!({"openapi":version,"info":{"title":"Charges","version":"1"},
             "paths":{"/charges":{"get":{"operationId":"listCharges","parameters":[
                 {"in":"query","name":"expand","style":"deepObject","explode":true,"schema":{"type":"array","items":{"type":"string"}}},
-                {"in":"query","name":"filter","style":"deepObject","explode":true,"schema":{"type":"object"}}
+                {"in":"query","name":"discounts","style":"deepObject","explode":true,"schema":{"anyOf":[{"type":"array"},{"type":"string"}]}},
+                {"in":"query","name":"filter","style":"deepObject","explode":true,"schema":{"anyOf":[{"type":"array"},{"type":"object"}]}}
             ],"responses":{"204":{"description":"empty"}}}}}});
         let offer = Offer::new(&pulled(kind, &api.to_string()).await);
         assert_eq!(
@@ -2622,7 +2634,10 @@ async fn a_deep_object_array_is_disclosed_and_an_object_keeps_its_slot() {
         );
         assert_eq!(
             offer.losses("listCharges"),
-            ["openbindings.openapi.parameter-not-sendable"]
+            [
+                "openbindings.openapi.parameter-not-sendable",
+                "openbindings.openapi.parameter-not-sendable"
+            ]
         );
     }
 }
@@ -2753,13 +2768,148 @@ async fn a_single_json_success_refuses_html_and_proposes_the_selector_on_refresh
         let seen = Seen::default();
         let host = OpenApi::default()
             .with_transport(host(seen.clone(), reply(200, Some("text/html"), "<html/>")));
-        let (result, why) =
-            sdk::diagnosed(&host, BindingRequest::new(pulled.document, key), &["{}"]).await;
+        let (result, why) = sdk::diagnosed(
+            &host,
+            BindingRequest::new(pulled.document.clone(), key),
+            &["{}"],
+        )
+        .await;
         assert_eq!(seen.borrow()[0].header("accept"), Some("application/json"));
         assert_eq!(
             result.unwrap_err().code(),
             openbindings_openapi::CODE_RESPONSE
         );
-        assert!(why.unwrap().to_string().contains(r#"media type "text/html" does not match the binding's responseMedia "application/json""#));
+        let why = why.unwrap();
+        assert_eq!(
+            sdk::openapi(&why).response_reason().unwrap().code(),
+            "response-media-mismatch"
+        );
+        let broken = OpenApi::default().with_transport(self::host(
+            Seen::default(),
+            reply(200, Some("application/json"), "{"),
+        ));
+        let (_, bad_json) =
+            sdk::diagnosed(&broken, BindingRequest::new(pulled.document, key), &["{}"]).await;
+        assert_eq!(
+            sdk::openapi(&bad_json.unwrap())
+                .response_reason()
+                .unwrap()
+                .code(),
+            "malformed-json"
+        );
+
+        assert!(why.to_string().contains(r#"media type "text/html" does not match the binding's responseMedia "application/json""#));
+    }
+}
+
+#[tokio::test]
+async fn an_unmatched_response_media_has_a_repair_and_a_refusal_notice() {
+    let api = json!({"openapi":"3.1.2","info":{"title":"Books","version":"1"},"paths":{"/book":{"get":{"operationId":"book","responses":{"200":{"description":"ok","content":{"application/json; profile=v1":{}}}}}}}});
+    let held = pulled(KIND_31, &api.to_string()).await;
+    let held = edit(
+        &held.document,
+        &[Edit::set(
+            &["bindings", "book.api", "data", "responseMedia"],
+            value(&json!("application/json")),
+        )],
+    );
+    let (refresh, _) = report(held).await;
+    let row = entry(&refresh, "book.api");
+    assert_eq!(row["status"], "stale", "{row}");
+    assert_eq!(
+        row["proposal"]["data"]["responseMedia"],
+        "application/json; profile=v1"
+    );
+    assert_eq!(
+        row["notices"][0]["code"],
+        "openbindings.openapi.response-media-unmatched"
+    );
+}
+
+#[tokio::test]
+async fn a_success_response_losing_its_body_can_be_repaired() {
+    let mut api = json!({"openapi":"3.1.2","info":{"title":"Books","version":"1"},"paths":{"/book":{"get":{"operationId":"book",
+        "responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"type":"object"}}}}}}}}});
+    let initial = pulled(KIND_31, &api.to_string()).await;
+    api["paths"]["/book"]["get"]["responses"] = json!({"204":{"description":"empty"}});
+    let mut obi: Value = serde_json_compat::from_str(&initial.text()).unwrap();
+    obi["sources"][sdk::SOURCE]["data"]["document"] = api;
+    let (result, _) = report(sdk::conformant(&obi.to_string())).await;
+    let row = entry(&result, "book.api");
+    assert_eq!(row["status"], "stale", "{row}");
+    assert_eq!(row["change"], "breaking");
+    assert_eq!(row["proposal"]["remove"], json!(["output"]));
+    let data = &row["proposal"]["data"];
+    assert!(data.is_object() && data.get("responseMedia").is_none());
+    assert_eq!(
+        row["notices"][0]["code"],
+        "openbindings.openapi.response-media-unmatched"
+    );
+    let message = row["notices"][0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("OA31-105") && message.contains("Every call"),
+        "{message}"
+    );
+    obi["bindings"]["book.api"]["data"] = data.clone();
+    obi["operations"]["book"]
+        .as_object_mut()
+        .unwrap()
+        .remove("output");
+    let (repaired, _) = report(sdk::conformant(&obi.to_string())).await;
+    let row = entry(&repaired, "book.api");
+    assert_eq!(row["status"], "current");
+    assert!(row.get("notices").is_none());
+}
+
+#[tokio::test]
+async fn optional_deep_object_form_members_must_admit_an_object() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let style = json!({"style":"deepObject","explode":true});
+        let array = json!({"type":"array","items":{"type":"object"}});
+        let api = json!({"openapi":version,"info":{"title":"Form","version":"1"},"paths":{"/cancel":{"post":{
+            "operationId":"cancel","requestBody":{"content":{"application/x-www-form-urlencoded":{
+                "schema":{"type":"object","properties":{"expand":array,"discounts":{"anyOf":[array,{"type":"string","enum":[""]}]},
+                    "filter":{"oneOf":[array,{"type":"object"}]},"note":{"type":"string"}}},
+                "encoding":{"expand":style,"discounts":style,"filter":style}}}},
+            "responses":{"204":{"description":"ok"}}}}}});
+        let held = pulled(kind, &api.to_string()).await;
+        let offer = Offer::new(&held);
+        let properties = &offer.operation("cancel")["input"]["properties"]["body"]["properties"];
+        assert!(properties.get("expand").is_none() && properties.get("discounts").is_none());
+        assert!(properties.get("filter").is_some());
+        assert!(satisfies(
+            &held.document,
+            "cancel",
+            false,
+            r#"{"body":{"filter":{},"note":"ok"}}"#
+        ));
+        for body in [
+            json!({"expand":[]}),
+            json!({"discounts":[]}),
+            json!({"discounts":""}),
+        ] {
+            assert!(!satisfies(
+                &held.document,
+                "cancel",
+                false,
+                &json!({"body":body}).to_string()
+            ));
+        }
+        let added = &offer.result["report"]["added"][0]["lossy"];
+        for name in ["expand", "discounts"] {
+            assert!(
+                added
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|note| note["reasonCode"]
+                        == "openbindings.openapi.form-member-not-sendable"
+                        && note["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains(&format!("\"{name}\" admits no object"))),
+                "{added}"
+            );
+        }
     }
 }

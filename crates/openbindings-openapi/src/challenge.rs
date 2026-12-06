@@ -44,8 +44,26 @@ pub(crate) struct Secret<'a> {
     pub description: &'a str,
     /// Whether the credential is `{username, password}` rather than a string.
     pub basic: bool,
-    /// The context interface's `oauth2` annotation, as JSON text, for an access token.
-    pub oauth2: Option<&'a str>,
+    /// The access token's OAuth facts and the effective API server URL.
+    pub oauth2: Option<(&'a crate::security::OAuth2, &'a str)>,
+}
+
+/// Resolve an API endpoint after server election and apply the challenge's transport policy.
+fn oauth_endpoint(reference: &str, base: &str) -> Option<String> {
+    let (endpoint, parsed) = match url::Url::parse(reference) {
+        Ok(parsed) => (std::borrow::Cow::Borrowed(reference), parsed),
+        Err(_) => {
+            let uri = dynamic_openapi_client::uri::resolve(reference, base).ok()?;
+            let parsed = url::Url::parse(&uri).ok()?;
+            (std::borrow::Cow::Owned(uri), parsed)
+        }
+    };
+    let allowed = parsed.scheme() == "https"
+        || (parsed.scheme() == "http"
+            && fluent_uri::Uri::parse(endpoint.as_ref())
+                .is_ok_and(|uri| uri.authority().is_some())
+            && parsed.host().is_some_and(crate::context::loopback_host));
+    allowed.then(|| endpoint.into_owned())
 }
 
 /// A challenge under construction: one titled branch per security alternative.
@@ -372,6 +390,31 @@ impl Bounded {
         self.list(names.iter().copied())?;
         self.raw("}}")
     }
+    fn oauth2(
+        &mut self,
+        facts: &crate::security::OAuth2,
+        base: &str,
+    ) -> Result<(), InvocationError> {
+        self.raw(",\"oauth2\":{")?;
+        let mut separator = "";
+        for (key, reference) in &facts.endpoints {
+            let Some(url) = oauth_endpoint(reference, base) else {
+                continue;
+            };
+            self.raw(separator)?;
+            self.string(key)?;
+            self.raw(":")?;
+            self.string(&url)?;
+            separator = ",";
+        }
+        if let Some(scopes) = &facts.scopes {
+            self.raw(separator)?;
+            self.raw("\"scopes\":")?;
+            self.raw(scopes)?;
+        }
+        self.raw("}")
+    }
+
     /// `"credentials"`: under the destination origin, each named secret string, all required.
     fn credentials(&mut self, credentials: &Credentials<'_>) -> Result<(), InvocationError> {
         self.raw("\"credentials\":{\"type\":\"object\",\"properties\":{")?;
@@ -388,9 +431,8 @@ impl Bounded {
                 self.raw(":{\"type\":\"string\",\"writeOnly\":true,\"description\":")?;
             }
             self.string(secret.description)?;
-            if let Some(annotation) = secret.oauth2 {
-                self.raw(",\"oauth2\":")?;
-                self.raw(annotation)?;
+            if let Some((facts, base)) = secret.oauth2 {
+                self.oauth2(facts, base)?;
             }
             self.raw("}")?;
         }

@@ -386,7 +386,7 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         this.provider.options.diagnostic_content_bytes,
                     )
                 };
-                let redirect_origin = match redirect::step(&sent, &outcome, &mut this.left_origin) {
+                let redirect_stop = match redirect::step(&sent, &outcome, &mut this.left_origin) {
                     Ok(next) => {
                         // Cancellation is checked between hops, before the transport is
                         // entered again.
@@ -398,7 +398,11 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         continue;
                     }
                     Err(redirect::End::Final) => None,
-                    Err(redirect::End::CredentialOrigin(origin, cause)) => Some((origin, cause)),
+                    Err(redirect::End::Stopped {
+                        origin,
+                        reason,
+                        cause,
+                    }) => Some((origin, reason, cause)),
                     Err(redirect::End::Limit(maximum, cause)) => {
                         let mut why = OpenApiDiagnostic::failure(format!(
                             "The response would require following more than {maximum} redirects."
@@ -433,11 +437,11 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         let (error, why) = unread.completion(status);
                         if let Some(mut why) = why {
                             let mut response = facts();
-                            if let Some((origin, cause)) = redirect_origin {
-                                why.stopped_redirect();
+                            if let Some((origin, reason, cause)) = redirect_stop {
+                                why.stopped_redirect(&reason);
                                 why.cause = cause;
                                 if let Some(response) = &mut response {
-                                    response.redirect_origin = Some(origin);
+                                    response.redirect_origin = origin;
                                 }
                             }
                             why.response = response;
@@ -630,7 +634,7 @@ fn elect(
     profile: &analysis::Profile,
     supplied: &Supplied<'_>,
     options: &crate::Options,
-) -> Result<(String, Destination, Option<String>), Stop> {
+) -> Result<(Destination, Option<String>), Stop> {
     // A host that refuses a caller's base URL has no challenge offer one, and refuses a
     // server only one could stand for.
     let base_url = options.caller_base_url;
@@ -673,20 +677,14 @@ fn elect(
     // The destination keys the credentials: the origin of the server URL after election,
     // variable substitution and relative resolution. The client builds the target from the
     // URL Standard's serialization of that server URL.
-    let (base, destination) = server.target(&choice, options.limits.target_bytes)?;
+    let destination = server.target(&choice, options.limits.target_bytes)?;
     // A server from a retrieved entry or a referenced resource goes only to the origin
     // of `location` as written unless context names the destination (OA31-094/095).
-    let location = p
-        .data
-        .get("location")
-        .and_then(|l| l.as_str())
-        .and_then(|l| url::Url::parse(l).ok())
-        .map(|l| l.origin().ascii_serialization());
     if !server.admits_live(
         &choice,
         &destination,
-        location.as_deref(),
-        p.data.get("document").is_none(),
+        p.location_origin.as_deref(),
+        p.retrieved,
     ) {
         // An origin a relative server takes from its document's base is named only by a
         // base URL of the caller's own.
@@ -708,7 +706,7 @@ fn elect(
             options.result_bytes,
         ));
     }
-    Ok((base, destination, choice.applied(server)))
+    Ok((destination, choice.applied(server)))
 }
 
 /// The refusal of a target this implementation has no profile for, by its reason, saying
@@ -796,21 +794,21 @@ fn destination(
     profile: &analysis::Profile,
     supplied: &Supplied<'_>,
     options: &crate::Options,
-) -> Result<(String, Destination, Option<String>), Stop> {
+) -> Result<(Destination, Option<String>), Stop> {
     match &supplied.base_url {
         Some(_) if !options.caller_base_url => Err(refused_because(
             "caller-base-url-refused",
             "Context gives server.baseUrl, and this host accepts no base URL of the caller's own; name a declared server with server.url instead.".to_owned(),
         )),
         Some((base, written)) => {
-            let destination = Destination::of(base).ok_or_else(|| {
+            let destination = Destination::of(base.clone()).ok_or_else(|| {
                 refused_because(
                     "base-url-invalid",
                     crate::context::BASE_URL_INVALID.to_owned(),
                 )
             })?;
             let applied = format!("{{\"baseUrl\":{written}}}");
-            Ok((base.clone(), destination, Some(applied)))
+            Ok((destination, Some(applied)))
         }
         None => elect(p, profile, supplied, options),
     }
@@ -841,9 +839,9 @@ fn preflight<T>(
         options.context_bytes,
     )?;
     security::named_collides(profile, &supplied, &emitted)?;
-    let (base, destination, applied) = destination(&p, profile, &supplied, options)?;
+    let (destination, applied) = destination(&p, profile, &supplied, options)?;
     // Every call counts the base URL with its values, as the constants are counted.
-    totals.text(base.len());
+    totals.text(destination.base.len());
     totals.check(&options.limits)?;
     security::select(
         security::Selection {
@@ -891,7 +889,7 @@ fn prepare_request<T>(
     let templated = data.path.contains('{');
     if templated
         && let Some(key) = request::expanded_path(data.path, &native, profile, &options.limits)?
-            .and_then(|path| p.concrete.get(&path))
+            .and_then(|path| p.concrete_paths().get(&path))
     {
         return Err(collision(data.path, "the input's values", key));
     }
@@ -929,15 +927,15 @@ fn prepare_request<T>(
     // before its server or credential is asked for: election never depends on the input.
     let emitted = request::emitted(&native, profile);
     security::named_collides(profile, &supplied, &emitted)?;
-    let (base, destination, applied) = destination(&p, profile, &supplied, options)?;
+    let (destination, applied) = destination(&p, profile, &supplied, options)?;
     // The base URL counts too, and is known before any credential is asked for, as are the
     // scheme names and origin each credential adds and the values context already holds,
     // which the security selection counts. Past that only a credential value context does
     // not hold yet adds to the totals, and a refusal for it comes after the answer that
     // supplies it.
-    totals.text(base.len());
+    totals.text(destination.base.len());
     totals.check(&options.limits)?;
-    input = input.base_url(&base);
+    input = input.base_url(&destination.base);
     match body {
         Some((media, Sent::Json(body), _)) => input = input.media(media).json_exact(&body),
         Some((media, Sent::Octets(octets), _)) => input = input.media(media).raw_body(octets),
@@ -974,7 +972,9 @@ fn prepare_request<T>(
         .0
         .map_err(|diagnostic| unbuildable(&diagnostic))?;
     // The checks made before context was read, on what the client built.
-    if templated && let Some(key) = concrete_target(prepared.target(), &base, &p.concrete) {
+    if templated
+        && let Some(key) = concrete_target(prepared.target(), &destination.base, p.concrete_paths())
+    {
         return Err(collision(data.path, "the values given", key));
     }
     // A header parameter is one field line whose value is visible US-ASCII, space and tab,
@@ -986,7 +986,7 @@ fn prepare_request<T>(
     {
         return Err(request::value_unsendable(
             "header",
-            &header.name().to_ascii_lowercase(),
+            profile.declared_name("header", &header.name().to_ascii_lowercase()),
             "a header carries only a field value: visible US-ASCII characters, space and tab, not beginning or ending with space or tab (OA31-071)",
         ));
     }
@@ -1211,7 +1211,7 @@ pub(crate) fn constant_defects<'d>(
             if data.path.contains('{')
                 && let Some(key) =
                     request::expanded_path(data.path, &constants, profile, &options.limits)?
-                        .and_then(|path| p.concrete.get(&path))
+                        .and_then(|path| p.concrete_paths().get(&path))
             {
                 return Err(collision(data.path, "its member map's constants", key));
             }

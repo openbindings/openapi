@@ -371,7 +371,7 @@ pub(crate) fn urlencoded(
         match plan {
             Plan::Styled(encoding) => {
                 if styled_fields(name, value, &encoding, limits, &mut out).is_none() {
-                    return Err(failed(&out, STYLED));
+                    return Err(failed(&out, style_failure(&encoding, value)));
                 }
             }
             Plan::Media { declared, kind, .. } => {
@@ -399,6 +399,19 @@ pub(crate) fn urlencoded(
         }
     }
     Ok(out.text)
+}
+
+fn deep_object(encoding: &Value) -> bool {
+    encoding
+        .get("style")
+        .is_some_and(|s| s.as_str() == Some("deepObject"))
+}
+fn style_failure(encoding: &Value, value: JsonRef<'_>) -> &'static str {
+    if deep_object(encoding) && value.kind() != JsonKind::Object {
+        "deepObject takes an object (OA31-059)"
+    } else {
+        STYLED
+    }
 }
 
 /// Why a style-branch member cannot be written, when no limit says more.
@@ -461,7 +474,7 @@ pub(crate) fn multipart(
                 .map_err(|reason| match reason {
                     Some(reason) => Unsendable::member(name, reason)
                         .classified(crate::RefusalClass::CannotBeSent),
-                    None => failed(&budget, &charges, STYLED),
+                    None => failed(&budget, &charges, style_failure(&encoding, value)),
                 })?;
                 if let Some(exact) = styled {
                     // The field and its one plan, which reads the headers once.
@@ -1703,6 +1716,7 @@ fn client_media(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Projected {
     AsDeclared,
+    Omitted,
     Base64 {
         nullable: bool,
     },
@@ -1765,6 +1779,7 @@ pub(crate) fn projected(form: Form<'_>, multipart: bool) -> Option<FormProjectio
 #[derive(Default)]
 pub(crate) struct FormProjection {
     pub members: Vec<(String, Projected)>,
+    pub optional_deep_objects: Vec<usize>,
     pub choices: Vec<PartChoice>,
 }
 
@@ -1859,6 +1874,14 @@ fn projection(
         );
         let projected = match plan {
             Ok(Plan::Styled(encoding)) => {
+                if deep_object(&encoding)
+                    && !schema.and_then(|s| s.get("required")).is_some_and(|r| {
+                        r.elements()
+                            .is_some_and(|mut names| names.any(|n| n.as_str() == Some(name)))
+                    })
+                {
+                    out.optional_deep_objects.push(out.members.len());
+                }
                 if multipart && !part_name(name) {
                     return Err(fault(PART_NAME));
                 }
@@ -2148,6 +2171,9 @@ pub(crate) fn range_only_part(form: Form<'_>) -> Option<Defect> {
     };
     form.encoding.and_then(Value::members)?.find_map(|(name, entry)| {
         let declared = entry.get("contentType").filter(|_| !rules.styled(Some(&entry)))?;
+        if form.part_media.and_then(|parts| parts.get(name)).is_some() {
+            return None;
+        }
         let types = media::list(declared.as_str()?);
         (needs_part_media(&types) && types.iter().all(|text| Media::parse(text).is_some())
             && first_part_media(name, Some(&entry), rules).is_none()).then(|| Defect {

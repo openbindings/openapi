@@ -311,9 +311,8 @@ pub async fn suite(v30: bool) {
         }
     }
     let variants: Value = crate::wire_json::from_str(variants).unwrap();
-    // Role names (OpenAPI 3.1 only; 3.0 allows them for OAuth and OpenID Connect alone),
-    // cookie and query API keys and oauth2 and openIdConnect tokens are sent. A query API
-    // key is a pair in the target, which the row checks in place of a header.
+    // Both kinds send bearer tokens with listed roles, cookie and query API keys,
+    // and oauth2 and openIdConnect tokens. A query API key is a pair in the target.
     for (n, names, field, sent) in [
         (
             "roles",
@@ -331,9 +330,6 @@ pub async fn suite(v30: bool) {
             "https://api.example.test/items?key=fixture-key-A",
         ),
     ] {
-        if n == "roles" && v30 {
-            continue;
-        }
         let s = source(kind, &variants[n].to_string());
         let seen = Rc::new(Seen::default());
         let p = OpenApi::default().with_transport(host(seen.clone(), 200, OUTPUT));
@@ -368,7 +364,6 @@ pub async fn suite(v30: bool) {
     // in one header leave no alternative OA31-098 allows, so a kind rule excludes the target.
     // OpenAPI 3.0 defines no mutualTLS scheme, so there one is malformed and a kind rule
     // excludes the target its sole alternative names (OA30-024).
-    let roles_in_30 = v30.then_some(("roles", "implementation-unsupported"));
     let mtls = if v30 {
         "excluded"
     } else {
@@ -379,10 +374,7 @@ pub async fn suite(v30: bool) {
         ("mtls", mtls),
         ("collision", "excluded"),
         ("key-collision", "excluded"),
-    ]
-    .into_iter()
-    .chain(roles_in_30)
-    {
+    ] {
         let s = source(kind, &variants[n].to_string());
         let seen = Rc::new(Seen::default());
         let p = OpenApi::default().with_transport(host(seen.clone(), 200, OUTPUT));
