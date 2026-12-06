@@ -64,6 +64,12 @@ impl Offer {
     }
     /// The loss codes the added binding of `key` discloses.
     fn losses(&self, key: &str) -> Vec<String> {
+        self.loss_entries(key)
+            .iter()
+            .map(|loss| loss["reasonCode"].as_str().unwrap().to_owned())
+            .collect()
+    }
+    fn loss_entries(&self, key: &str) -> &[Value] {
         let binding = format!("{key}.{}", sdk::SOURCE);
         self.result["report"]["added"]
             .as_array()
@@ -73,11 +79,7 @@ impl Offer {
             .unwrap()
             .get("lossy")
             .and_then(Value::as_array)
-            .map(|l| {
-                l.iter()
-                    .map(|l| l["reasonCode"].as_str().unwrap().to_owned())
-                    .collect()
-            })
+            .map(Vec::as_slice)
             .unwrap_or_default()
     }
 }
@@ -2542,6 +2544,55 @@ async fn exact_and_range_success_media_take_precedence_over_default_in_both_kind
                 );
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn default_is_disclosed_separately_when_it_supplies_the_entire_output() {
+    let default = json!({"description":"other","content":{"application/json":{
+        "schema":{"$ref":"#/components/schemas/Error"}
+    }}});
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let api = json!({"openapi":version,"info":{"title":"Notes","version":"1"},
+        "components":{"schemas":{"Error":{"type":"object"}}},
+        "paths":{
+            "/json/notes/{id}":{"delete":{"operationId":"deleteNote","parameters":[
+                {"in":"path","name":"id","required":true,"schema":{"type":"string"}}
+            ],"responses":{"204":{"description":"gone"},"default":default}}},
+            "/json/notes":{"get":{"operationId":"listNotes","responses":{
+                "200":{"description":"list","content":{"application/json":{
+                    "schema":{"type":"array","items":{"type":"string"}}
+                }}},"default":default
+            }}},
+            "/pdf":{"get":{"operationId":"getPdf","responses":{
+                "200":{"description":"pdf","content":{"application/pdf":{}}},"default":default
+            }}}
+        }});
+        let offer = Offer::new(&pulled(kind, &api.to_string()).await);
+        let error = json!({"$ref":"#/schemas/Error"});
+        assert_eq!(offer.operation("deleteNote")["output"], error);
+        assert_eq!(
+            offer.loss_entries("deleteNote"),
+            [json!({
+                "reasonCode":"openbindings.openapi.default-only-success-response",
+                "message":"The output comes only from the default response, which can describe an undeclared 2xx status."
+            })]
+        );
+        assert_eq!(
+            offer.operation("listNotes")["output"],
+            json!({"anyOf":[
+                {"type":"array","items":{"type":"string"}}, error
+            ]})
+        );
+        assert_eq!(
+            offer.loss_entries("listNotes"),
+            [json!({
+                "reasonCode":"openbindings.openapi.default-success-response",
+                "message":"The output includes content from declared 2xx responses and from the default response, which can describe an undeclared 2xx status."
+            })]
+        );
+        assert_eq!(offer.data("getPdf")["responseMedia"], "application/pdf");
+        assert!(offer.loss_entries("getPdf").is_empty());
     }
 }
 

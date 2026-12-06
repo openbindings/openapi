@@ -174,6 +174,8 @@ impl Side {
 /// A loss of fidelity a pull discloses, by reason code.
 pub(crate) const SCHEMA_LOSS: &str = "schema-not-projected";
 pub(crate) const HEADERS_LOSS: &str = "response-headers-not-projected";
+const DEFAULT_RESPONSE: &str = "default-success-response";
+const DEFAULT_ONLY: &str = "default-only-success-response";
 pub(crate) const MEDIA_LOSS: &str = "response-schema-not-projected";
 pub(crate) const CALLBACKS_LOSS: &str = "callbacks-not-represented";
 pub(crate) const PARAMETER_LOSS: &str = "parameter-not-sendable";
@@ -192,8 +194,11 @@ pub(crate) const FORM_UNIMPLEMENTED: &str = "form-body-unimplemented";
 pub(crate) fn loss_message(code: &str) -> &'static str {
     match code {
         SCHEMA_LOSS => "Part of the source schema could not be projected.",
-        "default-success-response" => {
-            "The output includes the default response because it can describe a 2xx status with no exact response."
+        DEFAULT_RESPONSE => {
+            "The output includes content from declared 2xx responses and from the default response, which can describe an undeclared 2xx status."
+        }
+        DEFAULT_ONLY => {
+            "The output comes only from the default response, which can describe an undeclared 2xx status."
         }
         HEADERS_LOSS => {
             "The success responses declare headers, which the operation's output does not carry."
@@ -2163,6 +2168,8 @@ impl<'a> Projector<'a> {
     ) -> Result<Option<J>, Error> {
         let chosen = successes(d);
         let several = chosen.len() > 1;
+        let mut declared_content = false;
+        let mut default_content = false;
         // The distinct schemas, told apart by their text.
         let mut schemas: Vec<J> = Vec::new();
         let mut distinct = BTreeSet::new();
@@ -2183,8 +2190,10 @@ impl<'a> Projector<'a> {
                 if selected.is_some() && (best.is_none() || rank(key) != best) {
                     continue;
                 }
-                if several && response.status == "default" {
-                    losses.insert("default-success-response");
+                if response.status == "default" {
+                    default_content = true;
+                } else {
+                    declared_content = true;
                 }
                 let schema = self.response_media(
                     key,
@@ -2197,6 +2206,13 @@ impl<'a> Projector<'a> {
                     schemas.push(schema);
                 }
             }
+        }
+        if several && default_content {
+            losses.insert(if declared_content {
+                DEFAULT_RESPONSE
+            } else {
+                DEFAULT_ONLY
+            });
         }
         Ok(match schemas.len() {
             0 => None,

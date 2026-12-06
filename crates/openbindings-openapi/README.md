@@ -1580,6 +1580,9 @@ is read differently. A 204 or 205, and every response to HEAD, contributes nothi
 whose successes carry no content has no output. One schema is the output; several distinct
 ones are an `anyOf`. No `failure` mapping is written: a declared error response is an
 outcome a binding may later map, not part of the output, and is not reported as a loss.
+When `default` contributes alongside declared 2xx responses, pull reports
+`default-success-response`. If `default` supplies the entire output beside a declared 2xx
+response, pull reports `default-only-success-response`.
 
 ### Schemas
 
