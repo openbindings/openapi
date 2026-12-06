@@ -108,6 +108,44 @@ fn offered(error: &openbindings_invocation::InvocationError) -> Vec<Vec<String>>
 }
 
 #[tokio::test]
+async fn openapi_30_scoped_requirements_keep_each_alternative_on_pulled_bindings() {
+    let mut api = document("3.0.4");
+    let alternatives = json!([{"Token": ["account:read"]}, {"Key": ["project:read"]}, {}]);
+    api["security"] = alternatives.clone();
+    api["paths"] = json!({
+        "/accounts": {"get": {"operationId": "accounts", "responses": {"204": {"description": "empty"}}}},
+        "/projects": {"get": {"operationId": "projects", "security": alternatives, "responses": {"204": {"description": "empty"}}}}
+    });
+    let seen = Seen::default();
+    let provider = OpenApi::default().with_transport(host(seen.clone()));
+    let pulled = sdk::pull_new(&provider, KIND_30, &sdk::source_data(&api, None))
+        .await
+        .ok()
+        .unwrap();
+    assert!(pulled.complete());
+    assert_eq!(sdk::added(&pulled.result).len(), 2);
+    for binding in ["accounts.api", "projects.api"] {
+        for (selection, expected) in [
+            (
+                json!(["Token"]),
+                vec![("authorization", "Bearer fixture-Token")],
+            ),
+            (json!(["Key"]), vec![("x-key", "fixture-Key")]),
+            (json!([]), vec![]),
+        ] {
+            let mut supplied = context(&["Token", "Key"]);
+            supplied["security"] = selection;
+            let request =
+                openbindings_invocation::BindingRequest::new(pulled.document.clone(), binding)
+                    .with_context(sdk::context(&supplied));
+            sdk::values(&provider, request, &["{}"]).await.unwrap();
+            let wire = seen.borrow_mut().pop().unwrap();
+            assert_eq!(credentials(&wire), expected, "{binding} {supplied}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_supplied_security_set_wins() {
     for (kind, version) in KINDS {
         let src = source(kind, &document(version), None);

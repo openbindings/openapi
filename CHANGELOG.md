@@ -7,6 +7,10 @@
   errors. The SDK retains a bounded prefix of each failing anyOf or oneOf branch's
   problems in schema explanations.
 
+- OpenAPI 3.0 operations with nonempty bearer and API key scope lists now pull
+  and can use their declared security alternatives, including root security and
+  anonymous access (A2, OA30-023).
+
 - Pull names success media choices, constant parameters, malformed media keys,
   conflicting paths and unavailable security alternatives. OA31-023 document
   defects have stable explanations and declaration pointers (A3, A4, A9, A11-A13).

@@ -487,47 +487,8 @@ fn malformed_response(operation: &Operation, diagnostic: &Diagnostic) -> bool {
 }
 
 /// Explain a client description failure without including source identities or byte ranges.
-pub(crate) fn description_failure(document: &Document, operation: &Operation) -> Option<String> {
+pub(crate) fn description_failure(operation: &Operation) -> Option<String> {
     let diagnostic = operation.describe().err()?;
-    let at = diagnostic
-        .location()
-        .map(|l| l.pointer.as_str())
-        .unwrap_or("");
-    let scopes = diagnostic
-        .source_context()
-        .and_then(|source| {
-            document
-                .resources()
-                .find(|r| r.root().source_context().id == source.id)
-        })
-        .and_then(|resource| resource.root().pointer(at).ok());
-    if diagnostic.code() == Code::InvalidDeclaration
-        && document.edition().ok() == Some(Kind::OpenApi30.edition())
-        && at.rsplit('/').nth(2) == Some("security")
-        && at
-            .rsplit('/')
-            .next()
-            .and_then(|key| {
-                let name = key.replace("~1", "/").replace("~0", "~");
-                let scheme = document
-                    .root()
-                    .get("components")?
-                    .get("securitySchemes")?
-                    .get(&name)?;
-                resolved(document, &scheme, ReferenceKind::SecurityScheme)
-                    .ok()?
-                    .get("type")
-            })
-            .is_some_and(|ty| matches!(ty.as_str(), Some("apiKey" | "http")))
-        && scopes
-            .and_then(|v| {
-                v.elements()
-                    .map(|mut e| e.len() > 0 && e.all(|s| s.as_str().is_some()))
-            })
-            .unwrap_or(false)
-    {
-        return Some("The client cannot describe the scoped security requirement under OpenAPI 3.0 (OA30-023).".into());
-    }
     Some(format!(
         "The client could not describe a declaration the operation depends on (OA31-023). Its diagnostic code is {:?}.",
         diagnostic.code()

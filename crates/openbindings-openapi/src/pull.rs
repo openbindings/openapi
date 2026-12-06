@@ -2858,7 +2858,7 @@ fn explain_with_resources(
             }
         }
         "operation-description-unavailable" => {
-            if let Some(said) = analysis::description_failure(document, operation) {
+            if let Some(said) = analysis::description_failure(operation) {
                 return Ok((said, needs));
             }
         }
