@@ -78,8 +78,9 @@ an absent binding have no adapter diagnostic.
 A host's OpenAPI module can downcast the error to `OpenApiDiagnostic`. Its `refusal()`
 gives the refusal code, `class()` gives the OA31-135 class when known, and `limit()`
 names a bound that stopped the call. The error's `source()` gives the structured client
-diagnostic when the transport or redirect step supplied one. The native client groups
-connection and TLS establishment failures together.
+diagnostic when the transport or redirect step supplied one. The diagnostic names DNS
+resolution failure, connection refusal or TLS establishment failure when the native
+client identifies the cause. Other connect-stage failures share one sentence.
 
 For an unmapped status or an unreadable final response, `response()` gives the
 OA31-134 facts. A complete redirect at the redirect limit also supplies its response.
@@ -150,10 +151,10 @@ The table lists the refusal codes and the facts each message explains.
 | `media-unmatched` | The binding's `media` and the declared keys it matches none of (OA31-033), or that no request body is declared |
 | `member-map-unusable` | The member map slot naming an undeclared parameter, a `body` slot without a request body (OA31-054), or the required parameter or body it has no slot for (OA31-055) |
 | `parameter-limit` | How many parameters the request names, and `limits.reference_steps` |
-| `parameter-required-absent` | The required parameter given no value (OA31-055, OA31-061) |
+| `parameter-required-absent` | The required parameter given no value, including why an empty object sends nothing under a style (OA31-055, OA31-061) |
 | `parameter-undeclared` | The parameter the operation does not declare in that location, and the ones it declares (OA31-053) |
 | `parameter-unsendable` | The optional parameter a value for which cannot be sent, and the rule (OA31-059, OA31-063, OA31-067, OA31-071, OA31-072, OA31-074, OA31-108, OA31-109) |
-| `parameter-value-unsendable` | The parameter, by `in` and name (a header's in lowercase), and the one cause its value cannot be sent: the rule or the limit and its bound |
+| `parameter-value-unsendable` | The parameter by `in` and name, with header names in lowercase, and the rule or limit and its bound. For a nested object member with no serialization under a style, the message names that member (OA31-059) |
 | `path-concrete-collision` | The binding's path and the Paths key without templates its expansion reaches (OA31-092) |
 | `path-dot-segment` | The path whose expansion holds a `.` or `..` segment (OA31-068) |
 | `path-segment-empty` | The path parameter whose expansion is an empty segment (OA31-068) |
@@ -1580,6 +1581,9 @@ is read differently. A 204 or 205, and every response to HEAD, contributes nothi
 whose successes carry no content has no output. One schema is the output; several distinct
 ones are an `anyOf`. No `failure` mapping is written: a declared error response is an
 outcome a binding may later map, not part of the output, and is not reported as a loss.
+When `default` contributes alongside declared 2xx responses, pull reports
+`default-success-response`. If `default` supplies the entire output beside a declared 2xx
+response, pull reports `default-only-success-response`.
 
 ### Schemas
 
@@ -1627,6 +1631,10 @@ optional request body left out because no body could be sent under its form, or 
 media it declares; and `server-base-url-required` for a target whose every effective server
 names a scheme the kinds exclude (OA31-093), offered because a base URL of the caller's own
 (`server.baseUrl`) reaches it, which a call without one refuses rather than asks for.
+
+When a success response declares `Set-Cookie`, `response-headers-not-projected` explains
+that the cookie never reaches the operation's output (OA31-123) and says whether the
+description declares a cookie API key that takes it as context.
 
 The client resolves protocol references for parameters, request bodies, responses and
 supplied Path Items using the source edition, and each schema's lexical context decides
@@ -1850,6 +1858,8 @@ The author decides whether to mark an existing operation or binding deprecated
 | A binding for which pull finds no matching target | `unmatched`, `target-absent` |
 | Any other data | `unmatched`, `binding-data-unrecognized` |
 | A target the source marks `deprecated: true` | `notices` includes `openbindings.openapi.deprecated-operation` |
+| An authored member map that leaves out declared parameters | `notices` includes one `openbindings.openapi.parameters-not-mapped` notice listing the parameters by location and name |
+| A target whose success response declares `Set-Cookie` | `notices` includes `openbindings.openapi.response-cookie-not-projected`. If the output map already names `Set-Cookie`, `openbindings.openapi.output-header-unexposed` carries the context guidance. |
 
 Pull uses the SDK's directional schema comparison to classify an established difference.
 The existing operation is the target contract and the proposed realization is the candidate.

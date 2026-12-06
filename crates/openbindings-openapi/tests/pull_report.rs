@@ -107,6 +107,81 @@ async fn source_deprecation_is_a_notice_on_each_matched_binding() {
     }
 }
 
+#[tokio::test]
+async fn only_authored_maps_get_one_notice_for_unmapped_parameters() {
+    let region = json!({"in":"header","name":"Region","schema":{"type":"string"}});
+    let q = json!({"in":"query","name":"q","schema":{"type":"string"}});
+    let tag = json!({"in":"query","name":"tag","schema":{"type":"string"}});
+    let description = json!({"openapi":"3.1.2","info":{"title":"Stock","version":"1"},
+    "paths":{
+        "/json/items/search":{"get":{"operationId":"searchStock","parameters":[region,q],
+            "responses":{"204":{"description":"Done"}}}},
+        "/json/items":{"get":{"operationId":"listItems","parameters":[q],
+            "responses":{"204":{"description":"Done"}}}}
+    }});
+    let pulled = sdk::pull_new(
+        &OpenApi::default(),
+        KIND_31,
+        &sdk::source_data(&description, None),
+    )
+    .await
+    .ok()
+    .unwrap();
+    let mut obi: Value = serde_json_compat::from_str(&pulled.text()).unwrap();
+    // As in the refresh repro, the author renamed the header member and left out `q`.
+    obi["bindings"]["searchStock.api"]["data"]["input"] = json!({"header":{"REGION":"area"}});
+    obi["operations"]["searchStock"]["input"]["properties"] = json!({"area":{"type":"string"}});
+    obi["sources"][sdk::SOURCE]["data"]["document"] = description;
+    let paths = &mut obi["sources"][sdk::SOURCE]["data"]["document"]["paths"];
+    paths["/json/items/search"]["get"]["parameters"] = json!([region, q, tag]);
+    let (result, pulled) = report(sdk::conformant(&obi.to_string())).await;
+    let entries = result["report"]["existing"].as_array().unwrap();
+    let search = entries
+        .iter()
+        .find(|row| row["binding"] == "searchStock.api")
+        .unwrap();
+    assert_eq!(
+        search,
+        &json!({
+            "binding":"searchStock.api", "status":"current", "notices":[{
+                "code":"openbindings.openapi.parameters-not-mapped",
+                "message":"The member map leaves out the declared parameters query \"q\", query \"tag\".",
+                "details":{"parameters":[{"in":"query","name":"q"},{"in":"query","name":"tag"}]}
+            }]
+        })
+    );
+    assert!(pulled.complete(), "{result}");
+    assert_eq!(
+        serde_json_compat::from_str::<Value>(&pulled.text()).unwrap(),
+        obi
+    );
+
+    // Refresh the generated map's target too. Give the authored map a slot for each
+    // declared parameter, including a constant for `tag`.
+    obi["sources"][sdk::SOURCE]["data"]["document"]["paths"]["/json/items"]["get"]["parameters"] =
+        json!([q, tag]);
+    obi["bindings"]["searchStock.api"]["data"]["input"]["query"] =
+        json!({"q":"keywords","tag":{"const":"active"}});
+    obi["operations"]["searchStock"]["input"]["properties"]["keywords"] = json!({"type":"string"});
+    let (result, _) = report(sdk::conformant(&obi.to_string())).await;
+    let entries = result["report"]["existing"].as_array().unwrap();
+    let search = entries
+        .iter()
+        .find(|row| row["binding"] == "searchStock.api")
+        .unwrap();
+    assert_eq!(
+        search,
+        &json!({"binding":"searchStock.api","status":"current"})
+    );
+    let list = entries
+        .iter()
+        .find(|row| row["binding"] == "listItems.api")
+        .unwrap();
+    assert_eq!(list["status"], "stale");
+    assert_eq!(list["proposal"]["data"]["input"]["query"]["tag"], "tag");
+    assert!(list.get("notices").is_none());
+}
+
 const HELD_TREE: &str = "#/schemas/Definitions/$defs/Tree";
 
 fn recursive_output(value_type: &str, closing: Value, bound: bool) -> ConformantDocument {

@@ -452,6 +452,85 @@ async fn schemas_and_headers_pull_does_not_carry_are_disclosed() {
 }
 
 #[tokio::test]
+async fn a_success_cookie_has_one_disclosure_with_or_without_a_cookie_api_key() {
+    let header = json!({"schema":{"type":"string"}});
+    let omitted =
+        "The operation's output never carries the cookie declared by Set-Cookie (OA31-123).";
+    for (kind, version, schemes, context) in [
+        (
+            KIND_30,
+            "3.0.4",
+            json!({"SessionCookie":{"type":"apiKey","in":"cookie","name":"session"}}),
+            "A cookie API key declared in this description takes the cookie as context.",
+        ),
+        (
+            KIND_31,
+            "3.1.2",
+            json!({"HeaderKey":{"type":"apiKey","in":"header","name":"X-Key"}}),
+            "The description declares no cookie API key, so a call has no way to send the cookie back.",
+        ),
+    ] {
+        let mut document = description(
+            version,
+            json!({
+                "/setcookie/session":{"post":{"operationId":"signIn","security":[],"responses":{
+                    "200":{"description":"Signed in","headers":{"sEt-CoOkIe":header,"X-Trace":header},
+                        "content":{"application/json":{"schema":{"type":"object"}}}}
+                }}},
+                "/failure":{"get":{"operationId":"failure","responses":{
+                    "204":{"description":"Done"},"401":{"description":"Failed","headers":{"Set-Cookie":header}}
+                }}}
+            }),
+            json!({"securitySchemes":schemes}),
+        );
+        let report_with_trace = report(kind, &document).await;
+        assert_eq!(
+            added(&report_with_trace, "signIn")["lossy"],
+            json!([{
+                "reasonCode":"openbindings.openapi.response-headers-not-projected",
+                "message":format!("{omitted} {context} The operation's output also leaves out the other declared success response headers.")
+            }])
+        );
+        assert!(added(&report_with_trace, "failure").get("lossy").is_none());
+        document["paths"]["/setcookie/session"]["post"]["responses"]["200"]["headers"] =
+            json!({"Set-Cookie":header});
+        let data = sdk::source_data(&document, None);
+        let first = sdk::pull_new(&OpenApi::default(), kind, &data)
+            .await
+            .ok()
+            .unwrap();
+        let first_report = sdk::result_json(&first.result);
+        assert_eq!(
+            added(&first_report["report"], "signIn")["lossy"],
+            json!([{
+                "reasonCode":"openbindings.openapi.response-headers-not-projected",
+                "message":format!("{omitted} {context}")
+            }])
+        );
+        let second = sdk::pull_document(&OpenApi::default(), first.document, sdk::SOURCE)
+            .await
+            .ok()
+            .unwrap();
+        let second_report = sdk::result_json(&second.result);
+        let sign_in = second_report["report"]["existing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["binding"] == "signIn.api")
+            .unwrap();
+        assert_eq!(sign_in["status"], "current");
+        assert_eq!(
+            sign_in["notices"],
+            json!([{
+                "code":"openbindings.openapi.response-cookie-not-projected",
+                "message":format!("{omitted} {context}")
+            }])
+        );
+        assert!(second.complete());
+    }
+}
+
+#[tokio::test]
 async fn a_parameter_pull_leaves_out_is_named_on_every_pull() {
     // An optional header parameter naming a field a header parameter cannot be sent as
     // (OA31-108) is left out of the input: the addition names it, and every pull, the

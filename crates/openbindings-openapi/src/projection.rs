@@ -174,6 +174,8 @@ impl Side {
 /// A loss of fidelity a pull discloses, by reason code.
 pub(crate) const SCHEMA_LOSS: &str = "schema-not-projected";
 pub(crate) const HEADERS_LOSS: &str = "response-headers-not-projected";
+const DEFAULT_RESPONSE: &str = "default-success-response";
+const DEFAULT_ONLY: &str = "default-only-success-response";
 pub(crate) const MEDIA_LOSS: &str = "response-schema-not-projected";
 pub(crate) const CALLBACKS_LOSS: &str = "callbacks-not-represented";
 pub(crate) const PARAMETER_LOSS: &str = "parameter-not-sendable";
@@ -188,12 +190,18 @@ pub(crate) const OCTETS_LOSS: &str = "form-member-octets";
 pub(crate) const SERVER_LOSS: &str = "server-base-url-required";
 /// Why a target whose required form body nothing can be sent under is not offered.
 pub(crate) const FORM_UNIMPLEMENTED: &str = "form-body-unimplemented";
+/// The response view's cookie rule in the success header disclosure.
+pub(crate) const COOKIE_NOT_PROJECTED: &str =
+    "The operation's output never carries the cookie declared by Set-Cookie (OA31-123).";
 /// The message of each disclosure.
 pub(crate) fn loss_message(code: &str) -> &'static str {
     match code {
         SCHEMA_LOSS => "Part of the source schema could not be projected.",
-        "default-success-response" => {
-            "The output includes the default response because it can describe a 2xx status with no exact response."
+        DEFAULT_RESPONSE => {
+            "The output includes content from declared 2xx responses and from the default response, which can describe an undeclared 2xx status."
+        }
+        DEFAULT_ONLY => {
+            "The output comes only from the default response, which can describe an undeclared 2xx status."
         }
         HEADERS_LOSS => {
             "The success responses declare headers, which the operation's output does not carry."
@@ -296,6 +304,9 @@ pub(crate) struct Projection {
     pub legacy_binary: Vec<String>,
     pub body_reason: Option<String>,
     pub notes: Vec<(&'static str, String)>,
+    /// The context guidance when a success response declares `Set-Cookie`.
+    pub cookie_context: Option<&'static str>,
+    pub other_success_headers: bool,
     /// Whether every documented success response the output is read from declares content,
     /// so that an output member map's body member is always present.
     pub content: bool,
@@ -306,6 +317,13 @@ pub(crate) struct Projection {
     /// What the references the input, the output and the schemas they reach leave out
     /// because they do not resolve here need.
     pub needs: Needs,
+}
+
+struct SuccessView {
+    content: bool,
+    required_headers: BTreeSet<String>,
+    set_cookie: bool,
+    other_headers: bool,
 }
 
 /// A schema's identity in the resource graph: its resource's position and its pointer.
@@ -446,6 +464,7 @@ pub(crate) struct Projector<'a> {
     /// Each constant a member map's slot carries, by the identity of the value, written
     /// and charged once however many bindings carry it.
     constants: BTreeMap<Identity, Rc<str>>,
+    cookie_api_key: Option<bool>,
     /// Steps taken by the loops whose work grows with the schemas: key claims and side
     /// propagation.
     #[cfg(test)]
@@ -484,6 +503,7 @@ impl<'a> Projector<'a> {
             pending: Vec::new(),
             relocated: BTreeMap::new(),
             constants: BTreeMap::new(),
+            cookie_api_key: None,
             #[cfg(test)]
             steps: 0,
         };
@@ -1591,16 +1611,28 @@ impl<'a> Projector<'a> {
                 .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))?;
         let mut output_emit = Emit::default();
         let output = if method == "head" {
-            // A HEAD response carries no content, so there is no output; the headers its
-            // success responses declare are discarded as any other operation's are.
-            if successes(&d).iter().any(|r| declares_headers(r)) {
-                losses.insert(HEADERS_LOSS);
-            }
             None
         } else {
             self.output(&d, selected.as_ref(), &mut output_emit, &mut losses)?
         };
-        let (content, headers) = self.guaranteed(&d, method == "head")?;
+        let SuccessView {
+            content,
+            required_headers: headers,
+            set_cookie,
+            other_headers: other_success_headers,
+        } = self.success_view(&d, method == "head")?;
+        let cookie_context = if set_cookie {
+            Some(if self.has_cookie_api_key()? {
+                "A cookie API key declared in this description takes the cookie as context."
+            } else {
+                "The description declares no cookie API key, so a call has no way to send the cookie back."
+            })
+        } else {
+            None
+        };
+        if set_cookie || other_success_headers {
+            losses.insert(HEADERS_LOSS);
+        }
         // Losses of the relocated schemas each side reaches count for that side.
         let reach_lossy = |refs: &BTreeSet<String>, relocated: &BTreeMap<String, Relocated>| {
             closure(refs.iter().cloned(), relocated)
@@ -1661,6 +1693,8 @@ impl<'a> Projector<'a> {
             legacy_binary,
             body_reason,
             notes,
+            cookie_context,
+            other_success_headers,
             needs,
             content,
             headers,
@@ -1986,16 +2020,18 @@ impl<'a> Projector<'a> {
 
     /// What every documented success response guarantees an output member map: whether
     /// each declares content, never under HEAD, and the lowercase names of the header fields
-    /// each declares required that the response view exposes. A Header Object reference
-    /// that does not resolve here guarantees nothing.
-    fn guaranteed(
+    /// each declares required that the response view exposes. Also records whether any
+    /// success declares `Set-Cookie` or another header, for the pull report.
+    fn success_view(
         &self,
         d: &EffectiveOperationDescription,
         head: bool,
-    ) -> Result<(bool, BTreeSet<String>), Error> {
+    ) -> Result<SuccessView, Error> {
         let chosen = successes(d);
         let mut content = !head && !chosen.is_empty();
         let mut headers: Option<BTreeSet<String>> = None;
+        let mut set_cookie = false;
+        let mut other_headers = false;
         for response in chosen {
             check(self.control)?;
             if matches!(response.status.as_str(), "204" | "205") || response.media.is_empty() {
@@ -2003,11 +2039,18 @@ impl<'a> Projector<'a> {
             }
             let mut required = BTreeSet::new();
             let declared = response.declaration.target.get("headers");
+            // Preserve the header disclosure if a malformed declaration has no members.
+            other_headers |= declared.as_ref().is_some_and(|h| h.members().is_none());
             for (name, header) in declared
                 .iter()
                 .flat_map(|h| h.members().into_iter().flatten())
             {
                 check(self.control)?;
+                if name.eq_ignore_ascii_case("Set-Cookie") {
+                    set_cookie = true;
+                    continue;
+                }
+                other_headers = true;
                 let name = name.to_ascii_lowercase();
                 if crate::response::ABSENT.contains(&name.as_str()) {
                     continue;
@@ -2024,7 +2067,44 @@ impl<'a> Projector<'a> {
                 None => required,
             });
         }
-        Ok((content, headers.unwrap_or_default()))
+        Ok(SuccessView {
+            content,
+            required_headers: headers.unwrap_or_default(),
+            set_cookie,
+            other_headers,
+        })
+    }
+
+    /// Whether the entry description declares a cookie API key, even if this target
+    /// does not require one. Resolve scheme references as for a security requirement.
+    fn has_cookie_api_key(&mut self) -> Result<bool, Error> {
+        if let Some(found) = self.cookie_api_key {
+            return Ok(found);
+        }
+        let schemes = self
+            .document
+            .root()
+            .get("components")
+            .and_then(|c| c.get("securitySchemes"));
+        for (_, scheme) in schemes
+            .iter()
+            .flat_map(|s| s.members().into_iter().flatten())
+        {
+            check(self.control)?;
+            if let Ok(scheme) =
+                analysis::resolved(&self.document, &scheme, ReferenceKind::SecurityScheme)
+                && scheme.get("type").as_ref().and_then(Value::as_str) == Some("apiKey")
+                && scheme.get("in").as_ref().and_then(Value::as_str) == Some("cookie")
+                && scheme
+                    .get("name")
+                    .is_some_and(|v| v.as_str().is_some_and(|name| !name.is_empty()))
+            {
+                self.cookie_api_key = Some(true);
+                return Ok(true);
+            }
+        }
+        self.cookie_api_key = Some(false);
+        Ok(false)
     }
 
     /// Row 64w. The binding carries no response status or media baseline. Only a single
@@ -2092,13 +2172,12 @@ impl<'a> Projector<'a> {
     ) -> Result<Option<J>, Error> {
         let chosen = successes(d);
         let several = chosen.len() > 1;
+        let mut declared_content = false;
+        let mut default_content = false;
         // The distinct schemas, told apart by their text.
         let mut schemas: Vec<J> = Vec::new();
         let mut distinct = BTreeSet::new();
         for response in chosen {
-            if declares_headers(response) {
-                losses.insert(HEADERS_LOSS);
-            }
             // A 204 or 205 carries no content that is read.
             if matches!(response.status.as_str(), "204" | "205") {
                 continue;
@@ -2115,8 +2194,10 @@ impl<'a> Projector<'a> {
                 if selected.is_some() && (best.is_none() || rank(key) != best) {
                     continue;
                 }
-                if several && response.status == "default" {
-                    losses.insert("default-success-response");
+                if response.status == "default" {
+                    default_content = true;
+                } else {
+                    declared_content = true;
                 }
                 let schema = self.response_media(
                     key,
@@ -2129,6 +2210,13 @@ impl<'a> Projector<'a> {
                     schemas.push(schema);
                 }
             }
+        }
+        if several && default_content {
+            losses.insert(if declared_content {
+                DEFAULT_RESPONSE
+            } else {
+                DEFAULT_ONLY
+            });
         }
         Ok(match schemas.len() {
             0 => None,
@@ -2278,15 +2366,6 @@ impl<'a> Projector<'a> {
                 }
             }))
     }
-}
-
-/// Whether a response declares headers, which the operation's output does not carry.
-fn declares_headers(response: &ResponseDescription) -> bool {
-    response
-        .declaration
-        .target
-        .get("headers")
-        .is_some_and(|h| h.members().is_none_or(|mut m| m.next().is_some()))
 }
 
 /// The documented success responses the output is read from: by exact code, then `2XX`,

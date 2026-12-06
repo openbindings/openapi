@@ -63,6 +63,16 @@ impl OpenApiDiagnostic {
         // Native transport details are untrusted text. Only its fixed categories
         // identify a cause we can describe to a person.
         let sentence = match outcome.host_error_detail() {
+            Some("DNS resolution failed") => {
+                "DNS resolution failed before the transport sent the request.".to_owned()
+            }
+            Some("connection refused") => {
+                "The connection was refused before the transport sent the request.".to_owned()
+            }
+            Some("TLS establishment failed") => {
+                "The transport could not establish a TLS session before sending the request."
+                    .to_owned()
+            }
             Some("connection or TLS establishment failed") => {
                 "The transport could not establish the connection or TLS session.".to_owned()
             }
