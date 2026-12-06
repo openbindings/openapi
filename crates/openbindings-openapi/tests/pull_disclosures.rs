@@ -1222,3 +1222,31 @@ async fn a_required_constant_header_names_its_value() {
                 .contains(r#""X-Api-Version" as the constant "2""#)
     }));
 }
+
+#[tokio::test]
+async fn unresolved_schema_references_explain_the_schema_location_and_base() {
+    let result = |schema: Value| json!({"get":{"responses":{"200":{"description":"ok","content":{"application/json":{"schema":schema}}}}}});
+    let doc = description(
+        "3.1.2",
+        json!({
+            "/legacy":result(json!({"$ref":"#/components/schemas/A/definitions/value"})),
+            "/relative":result(json!({"$id":"https://example.test/schemas/A","$ref":"#/components/schemas/A"}))
+        }),
+        json!({"schemas":{"A":{"definitions":{"value":{"type":"string"}}}}}),
+    );
+    let rows = report(KIND_31, &doc).await;
+    let legacy = added(&rows, "get_legacy");
+    assert!(
+        legacy
+            .to_string()
+            .contains("2020-12 reads schemas under $defs"),
+        "{legacy}"
+    );
+    let relative = added(&rows, "get_relative");
+    assert!(
+        relative
+            .to_string()
+            .contains("https://example.test/schemas/A#/components/schemas/A"),
+        "{relative}"
+    );
+}

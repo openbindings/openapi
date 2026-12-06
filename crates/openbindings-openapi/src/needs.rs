@@ -76,6 +76,44 @@ impl Needs {
         };
         self.facts.insert(reason);
     }
+    /// Explain a failed schema edge in its lexical resource, which may start at an enclosing $id.
+    pub fn schema_edge(
+        &mut self,
+        diagnostic: &Diagnostic,
+        edge: &dynamic_openapi_client::schema::SchemaReference,
+        kind: Kind,
+    ) {
+        let reference = edge.authored();
+        let schema = edge.source();
+        let spelling = reference.as_str().unwrap_or_default();
+        let root = schema.schema_resource_root();
+        let pointer = crate::stop::quoted(&reference.location().pointer);
+        if kind == Kind::OpenApi31
+            && let Some(fragment) = spelling.strip_prefix('#')
+            && let Some(fragment) = fluent_uri::UriRef::parse(spelling)
+                .ok()
+                .and_then(|uri| uri.fragment())
+                .and_then(|f| f.decode().to_string().ok())
+                .filter(|_| !fragment.is_empty())
+            && root.pointer(&fragment).is_ok()
+            && fragment.match_indices("/definitions/").any(|(at, _)| {
+                let parent = format!("{}{}", root.location().pointer, &fragment[..at]);
+                schema.resource().schema_at(&parent).is_ok()
+            })
+        {
+            self.facts.insert(format!("The reference {} at {pointer} points under definitions. JSON Schema 2020-12 reads schemas under $defs instead. This schema is unchecked (OA31-019).", crate::stop::quoted(spelling)));
+        } else if kind == Kind::OpenApi31
+            && spelling.starts_with('#')
+            && root.get("$id").is_some()
+            && let Some(base) = schema.effective_base()
+            && let Ok(full) = dynamic_openapi_client::uri::resolve(spelling, base)
+        {
+            self.facts.insert(format!("The enclosing $id sets the reference base to {}. The reference at {pointer} resolves to {}, where no schema was found (OA31-019).",crate::stop::quoted(&without_userinfo(base)),crate::stop::quoted(&without_userinfo(&full))));
+        } else {
+            self.note(diagnostic, Some(&reference));
+        }
+    }
+
     pub fn text_parameter(&mut self, pointer: &str) {
         self.facts.insert(format!(
             "Pull left out the text parameter's schema at {} because its declared values exclude strings (OA31-063).",
@@ -258,8 +296,7 @@ impl<'a> Walk<'a> {
                     match edge.resolve_static() {
                         Ok(resolved) => work.push(resolved.target().authored()),
                         Err(diagnostic) => {
-                            let written = edge.authored();
-                            self.needs.note(&diagnostic, Some(&written));
+                            self.needs.schema_edge(&diagnostic, &edge, self.kind);
                         }
                     }
                 }
