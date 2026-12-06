@@ -2418,6 +2418,61 @@ async fn check_selected_json(kind: &str, version: &str) {
 }
 
 #[tokio::test]
+async fn only_wildcards_elected_as_json_have_the_same_groupable_notice_on_pull_and_check() {
+    let code = "openbindings.openapi.wildcard-response-json";
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let path = |range: &str, ty: &str| {
+            json!({"get":{"responses":{"200":{"description":"ok",
+            "content":{(range):{"schema":{"type":ty}}}}}}})
+        };
+        let api = json!({"openapi":version,"info":{"title":"Media","version":"1"},
+            "paths":{"/a":path("*/*", "object"),"/b":path("application/*", "array"),
+                     "/c":path("*/*", "string"),"/d":path("application/json", "object")}});
+        let pulled = pulled(kind, &api.to_string()).await;
+        let offer = Offer::new(&pulled);
+        let (check, _) = report(pulled.document.clone()).await;
+        for (key, range) in [
+            ("get_a", Some("*/*")),
+            ("get_b", Some("application/*")),
+            ("get_c", None),
+            ("get_d", None),
+        ] {
+            let current = entry(&check, &format!("{key}.api"));
+            let expected = range.map(|r| format!(r#"The only success media is "{r}". Pull reads the output as application/json and names application/json in Accept."#));
+            for (notes, field) in [
+                (offer.loss_entries(key), "reasonCode"),
+                (
+                    current["notices"].as_array().map_or(&[][..], Vec::as_slice),
+                    "code",
+                ),
+            ] {
+                assert_eq!(
+                    notes
+                        .iter()
+                        .filter(|n| n[field] == code)
+                        .map(|n| n["message"].as_str().unwrap())
+                        .collect::<Vec<_>>(),
+                    expected.as_deref().into_iter().collect::<Vec<_>>()
+                );
+            }
+        }
+        let held = edit(
+            &pulled.document,
+            &[Edit::set(
+                &["bindings", "get_a.api", "data", "responseMedia"],
+                value(&json!("text/plain")),
+            )],
+        );
+        let (check, _) = report(held).await;
+        assert!(
+            !entry(&check, "get_a.api")["notices"]
+                .to_string()
+                .contains(code)
+        );
+    }
+}
+
+#[tokio::test]
 async fn springdoc_wildcards_elect_json_for_stations_and_leave_the_label_as_text() {
     let api = include_str!("fixtures/pull/springdoc-3.0.json");
     let pulled = pulled(KIND_30, api).await;

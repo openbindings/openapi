@@ -2729,7 +2729,14 @@ impl<'a> Projector<'a> {
                 keys.insert(key, media);
             }
         }
-        if keys.len() == 1 && typed_wildcard {
+        if typed_wildcard && keys.len() == 1 {
+            let range = keys.first_key_value().unwrap().0;
+            let message = format!(
+                "The only success media is {}. Pull reads the output as application/json and names application/json in Accept.",
+                crate::stop::quoted(range)
+            );
+            self.charge(message.len())?;
+            notes.push(("wildcard-response-json", message));
             let json = Media::parse("application/json").unwrap();
             let output = self.output(d, OutputMedia::Selected(&json), emit, losses)?;
             return Ok((Some(json), output));

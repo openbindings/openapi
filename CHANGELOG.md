@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- Pull explains when a sole wildcard success media selects JSON for the output and Accept (panel 9 row 13a, A10, AL-087).
+
 - Pull and check name the sole effective loopback server when the description's recorded location has a non-loopback host (panel 9 row 6, O40).
 
 - Pull reports undefined Responses Object keys as notes (A13, OA31-023).

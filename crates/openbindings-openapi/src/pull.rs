@@ -1139,15 +1139,28 @@ impl<'a> Pull<'a> {
                             ]))?);
                         }
                         for (code, message) in &projection.notes {
-                            if matches!(
-                                *code,
-                                "security-alternative-unavailable"
-                                    | "loopback-server"
-                                    | "response-key-ignored"
-                                    | "text-body-type"
-                                    | "style-member-not-sendable"
-                                    | "form-member-not-sendable"
-                            ) {
+                            // A kept selector can read a different type under the same wildcard.
+                            let wildcard_json = *code == "wildcard-response-json"
+                                && binding
+                                    .data()
+                                    .as_ref()
+                                    .and_then(|data| data.get("responseMedia"))
+                                    .is_none_or(|m| {
+                                        m.as_str()
+                                            .and_then(crate::media::Media::parse)
+                                            .is_some_and(|m| m.is("application", "json"))
+                                    });
+                            if wildcard_json
+                                || matches!(
+                                    *code,
+                                    "security-alternative-unavailable"
+                                        | "loopback-server"
+                                        | "response-key-ignored"
+                                        | "text-body-type"
+                                        | "style-member-not-sendable"
+                                        | "form-member-not-sendable"
+                                )
+                            {
                                 notices.push(object(BTreeMap::from([
                                     ("code", text(&crate::qualified(code))?),
                                     ("message", text(message)?),
