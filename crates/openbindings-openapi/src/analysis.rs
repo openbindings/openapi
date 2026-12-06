@@ -467,6 +467,25 @@ pub(crate) fn unmatched_template(
         })
 }
 
+/// Whether the client failed at a response whose declaration is not a Response Object.
+fn malformed_response(operation: &Operation, diagnostic: &Diagnostic) -> bool {
+    let Some(at) = diagnostic.location() else {
+        return false;
+    };
+    operation
+        .value()
+        .get("responses")
+        .iter()
+        .flat_map(|responses| responses.members().into_iter().flatten())
+        .any(|(_, response)| {
+            response.kind() != ValueKind::Object
+                && response.location().pointer == at.pointer
+                && diagnostic
+                    .source_context()
+                    .is_some_and(|s| s.id == response.source_context().id)
+        })
+}
+
 /// Explain a client description failure without including source identities or byte ranges.
 pub(crate) fn description_failure(document: &Document, operation: &Operation) -> Option<String> {
     let diagnostic = operation.describe().err()?;
@@ -485,6 +504,21 @@ pub(crate) fn description_failure(document: &Document, operation: &Operation) ->
     if diagnostic.code() == Code::InvalidDeclaration
         && document.edition().ok() == Some(Kind::OpenApi30.edition())
         && at.rsplitn(4, '/').nth(2) == Some("security")
+        && at
+            .rsplit('/')
+            .next()
+            .and_then(|key| {
+                let name = key.replace("~1", "/").replace("~0", "~");
+                let scheme = document
+                    .root()
+                    .get("components")?
+                    .get("securitySchemes")?
+                    .get(&name)?;
+                resolved(document, &scheme, ReferenceKind::SecurityScheme)
+                    .ok()?
+                    .get("type")
+            })
+            .is_some_and(|ty| matches!(ty.as_str(), Some("apiKey" | "http")))
         && scopes
             .and_then(|v| {
                 v.elements()
@@ -1278,6 +1312,9 @@ fn profile(
                 {
                     Some(defect) if defect.rule == "OA31-031" => TEMPLATE_UNMATCHED.into(),
                     Some(_) => DECLARATION_UNUSABLE.into(),
+                    None if malformed_response(operation, &diagnostic) => {
+                        "response-declaration-unusable".into()
+                    }
                     None => "operation-description-unavailable".into(),
                 },
             );

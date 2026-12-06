@@ -76,7 +76,7 @@ const MEDIA_EXCLUDED_MESSAGE: &str = "The request body is required and declares 
 /// kind incorporates each rule but OA30-009, its own. A reason several rules decide names
 /// the one that applies to the target ([`analysis::unusable_parameter`]); the rule here is
 /// the first of them. With what the report says.
-const EXCLUSIONS: [(&str, &str, &str); 28] = [
+const EXCLUSIONS: [(&str, &str, &str); 29] = [
     (
         "deep-object-shape-unusable",
         "OA31-059",
@@ -188,6 +188,11 @@ const EXCLUSIONS: [(&str, &str, &str); 28] = [
         analysis::TEMPLATE_UNMATCHED,
         "OA31-031",
         "A template expression of the path corresponds to no path parameter, or a path parameter to no template expression, which makes the target unusable (OA31-031).",
+    ),
+    (
+        "response-declaration-unusable",
+        "OA31-023",
+        "The response declaration must be a Response Object or a Reference Object. Its media keys cannot be read, so the target is unusable (OA31-023).",
     ),
     (
         analysis::DECLARATION_UNUSABLE,
@@ -2367,8 +2372,12 @@ impl<'a> Pull<'a> {
             Some((rule, _)) => Some(self.rule(unit, reason, rule)?),
             None => None,
         };
-        if reason == "operation-description-unavailable"
-            && let Err(cause) = unit.operation.describe()
+        if matches!(
+            reason,
+            "operation-description-unavailable"
+                | "response-declaration-unusable"
+                | analysis::DECLARATION_UNUSABLE
+        ) && let Err(cause) = unit.operation.describe()
             && let Some(at) = cause.location()
         {
             details.insert("declaration", text(&at.pointer)?);

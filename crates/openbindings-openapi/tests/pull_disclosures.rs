@@ -223,7 +223,12 @@ async fn a_description_the_client_cannot_read_says_where() {
     );
     let report = report(KIND_31, &document).await;
     let entry = omitted(&report, "/paths/~1c/get");
-    assert_eq!(entry["status"], "implementation-unsupported");
+    assert_eq!(entry["status"], "excluded");
+    assert_eq!(entry["rule"], "OA31-023");
+    assert_eq!(
+        entry["reasonCode"],
+        "openbindings.openapi.response-declaration-unusable"
+    );
     let message = entry["message"].as_str().unwrap();
     assert!(message.contains("OA31-023"), "{message}");
     assert!(
