@@ -186,6 +186,7 @@ pub(crate) struct Alternative {
     pub oauth2: BTreeMap<String, String>,
     pub descriptions: BTreeMap<String, String>,
     pub defective: bool,
+    pub defects: Vec<crate::analysis::Defect>,
     /// Whether it names a scheme the kinds exclude, which makes it unusable (OA31-098).
     pub excluded: bool,
     /// Whether it names a `mutualTLS` scheme, which makes it unusable here, since this
@@ -454,14 +455,29 @@ pub(crate) fn select<'p>(
     };
     let chosen = match &supplied.security {
         // A supplied set wins when it names a usable alternative.
-        Some(set) => alternatives
-            .iter()
-            .find(|(names, index)| {
-                names.len() == set.len()
-                    && names.iter().eq(set.iter())
-                    && usable(profile, *index, destination, options)
-            })
-            .ok_or_else(|| offer(UNMATCHED))?,
+        Some(set) => {
+            let chosen = alternatives
+                .iter()
+                .find(|(names, _)| names.iter().eq(set.iter()))
+                .ok_or_else(|| offer(UNMATCHED))?;
+            if !usable(profile, chosen.1, destination, options) {
+                let alternative = &profile.security[chosen.1.expect("anonymous is usable")];
+                let reason = if alternative.defects.is_empty() {
+                    "its bearer token requires HTTPS or a guaranteed direct loopback connection (OA31-102)".into()
+                } else {
+                    alternative
+                        .defects
+                        .iter()
+                        .map(crate::analysis::Defect::phrase)
+                        .collect::<Vec<_>>()
+                        .join(", and ")
+                };
+                return Err(offer(&format!(
+                    "The chosen security alternative is unusable because {reason}. Choose a usable alternative for "
+                )));
+            }
+            chosen
+        }
         None => {
             let mut satisfied = alternatives.iter().filter(|(names, index)| {
                 !names.is_empty()

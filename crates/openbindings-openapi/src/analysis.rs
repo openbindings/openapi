@@ -1431,8 +1431,9 @@ fn profile(
     }
     let security: Vec<_> = security
         .into_iter()
-        .map(|(mut alternative, _)| {
+        .map(|(mut alternative, defects)| {
             alternative.defective |= alternative.certificate;
+            alternative.defects = defects;
             alternative
         })
         .collect();
@@ -1636,7 +1637,7 @@ pub(crate) enum Defect {
 }
 impl Defect {
     /// What a report says of it.
-    fn phrase(&self) -> String {
+    pub(crate) fn phrase(&self) -> String {
         use crate::stop::quoted;
         match self {
             Self::Excluded(scheme) => format!(
@@ -1644,7 +1645,7 @@ impl Defect {
                 quoted(scheme)
             ),
             Self::Certificate(scheme) => format!(
-                "{} is a mutualTLS scheme, and this implementation holds no client certificate",
+                "{} is a mutualTLS scheme, which needs HTTPS and a client certificate (OA31-098), and this implementation holds no client certificate",
                 quoted(scheme)
             ),
             Self::Undefined30(scheme) => format!(

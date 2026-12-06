@@ -966,6 +966,20 @@ async fn a_mutual_tls_scheme_disables_its_alternative_only() {
     let named = json!({"security": ["Mtls"]});
     let error = send(&src, "/mtls-or-key", Some(&named)).await.unwrap_err();
     assert_eq!(offered(&error), [vec!["Key".to_owned()]]);
+    let message = challenge(&error)["message"].as_str().unwrap().to_owned();
+    assert!(
+        message.contains("HTTPS and a client certificate (OA31-098)"),
+        "{message}"
+    );
+    let unknown = send(&src, "/mtls-or-key", Some(&json!({"security":["unknown"]})))
+        .await
+        .unwrap_err();
+    assert!(
+        challenge(&unknown)["message"]
+            .as_str()
+            .unwrap()
+            .contains("names none")
+    );
     // Nothing satisfied, the anonymous alternative is used.
     let wire = send(&src, "/mtls-or-anonymous", None).await.unwrap();
     assert!(credentials(&wire).is_empty());
