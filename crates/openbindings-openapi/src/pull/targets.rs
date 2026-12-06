@@ -67,14 +67,35 @@ pub(super) fn rename_slots(
     raw: &JsonValue,
     data: &BindingData<'_>,
     path: &str,
+    method: &str,
+    template_only: bool,
 ) -> Result<Option<JsonValue>, Error> {
-    let Some(slots) = data.input.and_then(|map| map.get("path")) else {
-        return Ok(None);
-    };
-    let old = analysis::template_names(data.path);
+    let slots = data.input.and_then(|map| map.get("path"));
+    let mut old = analysis::template_names(data.path);
+    let mut new = analysis::template_names(path);
     let mut renamed: BTreeMap<&str, JsonRef<'_>> = BTreeMap::new();
-    for (before, after) in old.iter().zip(analysis::template_names(path)) {
-        let Some(slot) = slots.get(before) else {
+    if !template_only {
+        // A route move can reorder or add variables. Preserve each surviving name
+        // first. Only pair renamed variables when the remaining positions correspond.
+        let new_names: BTreeSet<_> = new.iter().copied().collect();
+        let unchanged: BTreeSet<_> = old
+            .iter()
+            .copied()
+            .filter(|name| new_names.contains(name))
+            .collect();
+        for &name in &unchanged {
+            if let Some(slot) = slots.and_then(|s| s.get(name)) {
+                renamed.insert(name, slot);
+            }
+        }
+        old.retain(|name| !unchanged.contains(name));
+        new.retain(|name| !unchanged.contains(name));
+        if old.len() != new.len() && !old.is_empty() && !new.is_empty() {
+            return Ok(None);
+        }
+    }
+    for (before, after) in old.iter().zip(new) {
+        let Some(slot) = slots.and_then(|s| s.get(before)) else {
             return Ok(None);
         };
         if let Some(previous) = renamed.insert(after, slot)
@@ -83,11 +104,11 @@ pub(super) fn rename_slots(
             return Ok(None);
         }
     }
-    let mut edits = vec![Edit::set(
-        &["path"],
-        JsonValue::string(path).map_err(limit)?,
-    )];
-    for slot in slots.members().into_iter().flatten() {
+    let mut edits = vec![
+        Edit::set(&["path"], JsonValue::string(path).map_err(limit)?),
+        Edit::set(&["method"], JsonValue::string(method).map_err(limit)?),
+    ];
+    for slot in slots.and_then(|s| s.members()).into_iter().flatten() {
         let name = slot.name.as_str().expect("valid slot name");
         if !renamed.contains_key(name) {
             edits.push(Edit::remove(&["input", "path", name]));
@@ -130,13 +151,11 @@ pub(super) fn move_message(
     let (was, now) = (old.get("method")?.as_str()?, new.get("method")?.as_str()?);
     let mut message = match identity {
         Identity::Exact => return None,
-        Identity::OperationId => {
-            return Some(format!(
-                "The source operation moved from {} {from} to {} {to}.",
-                was.to_ascii_uppercase(),
-                now.to_ascii_uppercase()
-            ));
-        }
+        Identity::OperationId => format!(
+            "The source operation moved from {} {from} to {} {to}.",
+            was.to_ascii_uppercase(),
+            now.to_ascii_uppercase()
+        ),
         Identity::Template => format!(
             "The source renamed this operation's path parameters. {} {from} is now {} {to}.",
             was.to_ascii_uppercase(),

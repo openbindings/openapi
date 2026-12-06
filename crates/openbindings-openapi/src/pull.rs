@@ -1019,8 +1019,17 @@ impl<'a> Pull<'a> {
         };
         let retargeted = match identity {
             targets::Identity::Exact => None,
-            targets::Identity::Template => {
-                let Some(fixed) = targets::rename_slots(&original, &data, unit.operation.path())?
+            targets::Identity::Template | targets::Identity::OperationId
+                if data.input.is_some() || matches!(identity, targets::Identity::Template) =>
+            {
+                let (path, method) = unit.target();
+                let Some(fixed) = targets::rename_slots(
+                    &original,
+                    &data,
+                    path,
+                    method,
+                    matches!(identity, targets::Identity::Template),
+                )?
                 else {
                     return unassessed(
                         "binding-repair-unavailable",
@@ -1029,7 +1038,7 @@ impl<'a> Pull<'a> {
                 };
                 Some(fixed)
             }
-            targets::Identity::OperationId => {
+            targets::Identity::OperationId | targets::Identity::Template => {
                 let fixed = with_authored(
                     original.view(),
                     projection.data.view(),
@@ -1072,7 +1081,7 @@ impl<'a> Pull<'a> {
         if let Some(map) = generated {
             // An exact pull would regenerate this map. Check that the positional
             // repair survives that judgment before proposing it.
-            if matches!(identity, targets::Identity::Template)
+            if retargeted.is_some()
                 && let Some(written) = projection.data.get("input")
                 && map.to_owned().semantic_eq(&written.to_owned()) != Some(true)
                 && (original
@@ -1134,7 +1143,7 @@ impl<'a> Pull<'a> {
                 &data,
                 profile,
                 projection,
-                matches!(identity, targets::Identity::Exact),
+                !matches!(identity, targets::Identity::Template),
             )? {
                 // A repair is proposed only when a call would admit the binding it leaves.
                 Some(fixed) if !usable(&fixed, profile) => {
