@@ -1,4 +1,4 @@
-//! Binding data under the kinds: `{path, method, media?, responseMedia?, input?, output?, failure?}`.
+//! Binding data under the kinds: `{path, method, media?, partMedia?, responseMedia?, input?, output?, failure?}`.
 //!
 //! The data is closed. Any other member makes it not valid under the kind, except members
 //! whose names begin with `x-`, which carry no meaning. `input` and `output` are each a
@@ -43,6 +43,9 @@ const METHOD: Unacted = Unacted::Invalid(
 );
 const MEDIA: Unacted =
     Unacted::Invalid("media is not a media type with no *, CR, LF or boundary parameter");
+const PART_MEDIA: Unacted = Unacted::Invalid(
+    "partMedia must be an object of concrete media types with no *, CR or LF, keyed by distinct form member names",
+);
 const RESPONSE_MEDIA: Unacted =
     Unacted::Invalid("responseMedia is not a media type with no *, CR, LF or q parameter");
 const INPUT: Unacted = Unacted::Invalid("input is neither a member map nor a JSONata expression");
@@ -52,7 +55,7 @@ const FAILURE: Unacted = Unacted::Invalid(
     "failure is neither a JSONata expression nor an array of distinct non-2xx response keys other than default, such as 404 or 5XX",
 );
 const UNDEFINED: Unacted = Unacted::Invalid(
-    "it holds a member the kind does not define; the members are path, method, media, responseMedia, input, output, failure and members beginning x-",
+    "it holds a member the kind does not define. The members are path, method, media, partMedia, responseMedia, input, output, failure and members beginning x-",
 );
 const TARGET: Unacted = Unacted::Invalid("it lacks path or method, which name the target");
 const MAP: Unacted = Unacted::Invalid(
@@ -68,6 +71,8 @@ pub(crate) struct BindingData<'a> {
     pub method: &'a str,
     /// The request content's media type, when the binding names one.
     pub media: Option<&'a str>,
+    /// The media type selected for each named multipart member.
+    pub part_media: Option<JsonRef<'a>>,
     /// The representation selected for final success content.
     pub response_media: Option<crate::media::Media>,
     /// The member map, when `input` is one; without it the input is the native request.
@@ -211,6 +216,7 @@ impl<'a> BindingData<'a> {
         let (mut path, mut method, mut media, mut input, mut failure, mut output) =
             (None, None, None, None, Vec::new(), None);
         let mut response_media = None;
+        let mut part_media = None;
         let mut expression = false;
         for member in members {
             let name = member.name.as_str().ok_or(NAME)?;
@@ -237,6 +243,20 @@ impl<'a> BindingData<'a> {
                             .filter(|m| crate::media::valid(m))
                             .ok_or(MEDIA)?,
                     );
+                }
+                "partMedia" => {
+                    let mut members = BTreeSet::new();
+                    for choice in value.members().ok_or(PART_MEDIA)? {
+                        let name = choice.name.as_str().ok_or(PART_MEDIA)?;
+                        if !members.insert(name)
+                            || !choice.value.as_str().is_some_and(|media| {
+                                !media.contains('*') && crate::media::Media::parse(media).is_some()
+                            })
+                        {
+                            return Err(PART_MEDIA);
+                        }
+                    }
+                    part_media = Some(value);
                 }
                 "responseMedia" => {
                     response_media = Some(
@@ -289,6 +309,7 @@ impl<'a> BindingData<'a> {
             path,
             method,
             media,
+            part_media,
             response_media,
             input,
             failure,

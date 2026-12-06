@@ -5,8 +5,9 @@
 //! order. A member whose Encoding Object sets `style`, `explode` or `allowReserved` takes
 //! the style branch: it is serialized as a `query` parameter with those fields would be.
 //! Each other member takes the media branch: its media type is its Encoding Object's
-//! `contentType`, else OAS's default for its property schema, and its content is its value
-//! under that media type by the content table. An array member is one field or part per
+//! `contentType`, a binding's `partMedia` choice for a multipart list or range, or OAS's
+//! default for its property schema. Its content is the value under the chosen type by the
+//! content table. An array member is one field or part per
 //! item, and a null member or item contributes nothing, whatever its media type.
 //!
 //! Content is written within the client's request limits as it is built: its octets within
@@ -73,7 +74,8 @@
 //! `jsonSchemaDialect` and `$schema` carry no meaning.
 use crate::{
     content::{Unsendable, ValueProblem, past},
-    media::{Form, Media},
+    media::{self, Form, Media},
+    stop::quoted,
 };
 use dynamic_openapi_client::{
     Limits,
@@ -1211,14 +1213,15 @@ fn plan<'a>(
             value.kind() == JsonKind::Array,
             rules,
             form.conflicts.and_then(|conflicts| conflicts.get(name)),
+            form.part_media.and_then(|parts| parts.get(name)?.as_str()),
             || selected(schema, property.as_ref(), rules),
         )
         .map_err(|why| {
             let unsendable = Unsendable::member(name, why);
-            if why == CONFLICTED_DEFAULT {
-                unsendable.classified(crate::RefusalClass::CannotBeSent)
-            } else {
-                unsendable
+            match why {
+                CONFLICTED_DEFAULT => unsendable.classified(crate::RefusalClass::CannotBeSent),
+                PART_MEDIA_REQUIRED => unsendable.classified(crate::RefusalClass::Excluded),
+                _ => unsendable,
             }
         })?;
         out.push((name, value, plan));
@@ -1264,6 +1267,7 @@ const PART_SCHEMA: &str = "the client does not read the schema of each part it m
 const PART_TYPE: &str =
     "the type of each part's schema is one the client does not read to choose a part's media type";
 const CONTENT_TYPE: &str = "its Encoding Object's contentType is not one concrete media type, or names a form or multipart type (OA31-078)";
+const PART_MEDIA_REQUIRED: &str = "its Encoding Object declares a contentType list or range. Supply a matching partMedia entry for this member (OA31-078, OA31-132)";
 const CLIENT_MEDIA: &str =
     "its Encoding Object's contentType is one the client cannot read as a media type";
 const STYLE: &str = "its Encoding Object names a style and explode OAS marks n/a, which a part cannot carry (OA31-059)";
@@ -1419,6 +1423,7 @@ fn member(
     array: bool,
     rules: Rules,
     conflict: Option<&crate::form_schema::Conflict>,
+    chosen_media: Option<&str>,
     selected: impl FnOnce() -> Result<Option<Value>, &'static str>,
 ) -> Result<Plan, &'static str> {
     let Rules {
@@ -1501,18 +1506,18 @@ fn member(
     } else {
         let declared = match encoding.as_ref().and_then(|e| e.get("contentType")) {
             Some(declared) => {
-                let text = declared
-                    .as_str()
-                    .ok_or(CONTENT_TYPE)?
-                    .trim_matches([' ', '\t'])
-                    .to_owned();
-                let kind = content_type(&text).ok_or(CONTENT_TYPE)?;
+                let declared = declared.as_str().ok_or(CONTENT_TYPE)?;
+                if multipart && chosen_media.is_none() && needs_part_media(&media::list(declared)) {
+                    return Err(PART_MEDIA_REQUIRED);
+                }
+                let text = chosen_media.unwrap_or_else(|| declared.trim_matches([' ', '\t']));
+                let kind = content_type(text).ok_or(CONTENT_TYPE)?;
                 // The client parses a part's declared media type more strictly than the
                 // kinds read it, and refuses the part after any challenge.
-                if multipart && !Media::parse(&text).is_some_and(|m| m.client_reads()) {
+                if multipart && !Media::parse(text).is_some_and(|m| m.client_reads()) {
                     return Err(CLIENT_MEDIA);
                 }
-                Some((text, kind))
+                Some((text.to_owned(), kind))
             }
             None => None,
         };
@@ -1753,8 +1758,37 @@ pub(crate) fn excludes_object(form: Form<'_>) -> bool {
 /// a part can carry. A multipart schema that declares no member, with no `properties` or
 /// an empty one, holds only members whose values choose their media types, so the client
 /// must select for them a schema it reads ([`selected`]), or every member is refused.
-pub(crate) fn projected<'f>(form: Form<'f>, multipart: bool) -> Option<Vec<(String, Projected)>> {
+pub(crate) fn projected(form: Form<'_>, multipart: bool) -> Option<FormProjection> {
     projection(form, multipart).ok()
+}
+
+#[derive(Default)]
+pub(crate) struct FormProjection {
+    pub members: Vec<(String, Projected)>,
+    pub choices: Vec<PartChoice>,
+}
+
+#[derive(Clone)]
+pub(crate) struct PartChoice {
+    pub name: String,
+    pub media: String,
+    pub other: Vec<String>,
+}
+
+impl PartChoice {
+    pub fn message(&self) -> String {
+        let other = self
+            .other
+            .iter()
+            .map(|media| quoted(media))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "Pull chose {} for the multipart member {}. The other declared types are {other}. You can change the binding's partMedia choice (OA31-078).",
+            quoted(&self.media),
+            quoted(&self.name)
+        )
+    }
 }
 
 /// Why no body is offered under a form ([`projected`]), as a pull's report says it: the
@@ -1778,7 +1812,7 @@ pub(crate) fn unprojected(form: Form<'_>, multipart: bool) -> Option<String> {
 fn projection(
     form: Form<'_>,
     multipart: bool,
-) -> Result<Vec<(String, Projected)>, (Option<String>, &'static str)> {
+) -> Result<FormProjection, (Option<String>, &'static str)> {
     if excludes_object(form) {
         return Err((None, "its schema admits no object (OA31-073)"));
     }
@@ -1788,28 +1822,41 @@ fn projection(
         Some(None) if multipart => {
             return Err((None, "its schema's properties is not an object"));
         }
-        Some(None) => return Ok(Vec::new()),
+        Some(None) => return Ok(FormProjection::default()),
         // With no member declared, every member a body holds is one whose value chooses its
         // media type, so in multipart the client must select a schema it reads for it.
         _ => {
             if multipart {
                 let additional = selected(schema, None, rules).map_err(|why| (None, why))?;
                 let array = rules.property_type(additional.as_ref()) == Some("array");
-                member(None, None, array, rules, None, || Ok(additional))
+                member(None, None, array, rules, None, None, || Ok(additional))
                     .map_err(|why| (None, why))?;
             }
-            return Ok(Vec::new());
+            return Ok(FormProjection::default());
         }
     };
-    let mut out = Vec::new();
+    let mut out = FormProjection::default();
     for (name, property) in declared {
         let fault = |why| (Some(name.to_owned()), why);
         let encoding = form.encoding.and_then(|e| e.get(name));
         let array = rules.property_type(Some(&property)) == Some("array");
         let conflict = form.conflicts.and_then(|conflicts| conflicts.get(name));
-        let plan = member(Some(&property), encoding, array, rules, conflict, || {
-            selected(schema, Some(&property), rules)
-        });
+        let authored = form.part_media.and_then(|parts| parts.get(name)?.as_str());
+        let choice = if authored.is_none() && multipart {
+            first_part_media(name, encoding.as_ref(), rules)
+        } else {
+            None
+        };
+        let chosen = authored.or(choice.as_ref().map(|part| part.media.as_str()));
+        let plan = member(
+            Some(&property),
+            encoding,
+            array,
+            rules,
+            conflict,
+            chosen,
+            || selected(schema, Some(&property), rules),
+        );
         let projected = match plan {
             Ok(Plan::Styled(encoding)) => {
                 if multipart && !part_name(name) {
@@ -1846,9 +1893,98 @@ fn projection(
             Err(why) if multipart => return Err(fault(why)),
             Err(_) => Projected::AsDeclared,
         };
-        out.push((name.to_owned(), projected));
+        out.members.push((name.to_owned(), projected));
+        out.choices.extend(choice);
     }
     Ok(out)
+}
+
+fn needs_part_media(types: &[&str]) -> bool {
+    types.len() > 1
+        || types
+            .first()
+            .is_some_and(|text| Media::parse(text).is_some_and(|m| m.range()))
+}
+
+fn first_part_media(name: &str, encoding: Option<&Value>, rules: Rules) -> Option<PartChoice> {
+    if rules.styled(encoding) {
+        return None;
+    }
+    let declared = encoding?.get("contentType")?;
+    let types = media::list(declared.as_str()?);
+    if !needs_part_media(&types) {
+        return None;
+    }
+    let (chosen, media) = types.iter().enumerate().find(|(_, text)| {
+        Media::parse(text).is_some_and(|m| m.concrete() && !text.contains('*'))
+    })?;
+    let other = types
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != chosen)
+        .map(|(_, text)| text.trim_matches([' ', '\t']).to_owned())
+        .collect();
+    Some(PartChoice {
+        name: name.to_owned(),
+        media: media.trim_matches([' ', '\t']).to_owned(),
+        other,
+    })
+}
+
+/// The first malformed media-branch contentType makes the request body unusable.
+pub(crate) fn malformed_content_type(form: Form<'_>, multipart: bool) -> Option<String> {
+    let rules = Rules {
+        multipart,
+        openapi30: form.openapi30,
+    };
+    form.encoding.and_then(Value::members)?.find_map(|(name, entry)| {
+        let declared = entry.get("contentType").filter(|_| !rules.styled(Some(&entry)))?;
+        (!declared.as_str().is_some_and(|text| media::list(text).iter().all(|m| Media::parse(m).is_some())))
+            .then(|| format!("The Encoding Object of the form member {} has a contentType that is not a media type or holds CR or LF, which makes the request body unusable (OA31-078).", quoted(name)))
+    })
+}
+
+/// Check a well-formed binding choice against the selected Media Type Object, including
+/// when that member is absent from the request's value.
+pub(crate) fn check_part_media(
+    form: Form<'_>,
+    multipart: bool,
+    name: &str,
+    choice: &str,
+) -> Result<(), String> {
+    let rules = Rules {
+        multipart,
+        openapi30: form.openapi30,
+    };
+    let encoding = form.encoding.and_then(|e| e.get(name));
+    let declared = encoding
+        .as_ref()
+        .filter(|e| multipart && !rules.styled(Some(e)))
+        .and_then(|e| e.get("contentType"));
+    let types = declared
+        .as_ref()
+        .and_then(Value::as_str)
+        .map(media::list)
+        .unwrap_or_default();
+    if !needs_part_media(&types) {
+        return Err(format!(
+            "The binding's partMedia entry for {} names no media-branch multipart member with a contentType list or range under the selected request media (OA31-078).",
+            quoted(name)
+        ));
+    }
+    let chosen = Media::parse(choice).expect("validated partMedia");
+    if types
+        .iter()
+        .filter_map(|text| Media::parse(text))
+        .any(|declared| declared.matches_part(&chosen))
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "The binding's partMedia choice {} for {} matches no type in its declared contentType (OA31-078).",
+        quoted(choice),
+        quoted(name)
+    ))
 }
 
 /// Whether a style-branch member's Encoding Object names a combination OAS defines for it
@@ -2004,6 +2140,24 @@ pub(crate) struct Defect {
     pub body_unusable: bool,
 }
 
+/// A multipart declaration for which pull cannot supply a concrete choice.
+pub(crate) fn range_only_part(form: Form<'_>) -> Option<Defect> {
+    let rules = Rules {
+        multipart: true,
+        openapi30: form.openapi30,
+    };
+    form.encoding.and_then(Value::members)?.find_map(|(name, entry)| {
+        let declared = entry.get("contentType").filter(|_| !rules.styled(Some(&entry)))?;
+        let types = media::list(declared.as_str()?);
+        (needs_part_media(&types) && types.iter().all(|text| Media::parse(text).is_some())
+            && first_part_media(name, Some(&entry), rules).is_none()).then(|| Defect {
+            rule: "OA31-078",
+            sentence: format!("The multipart member {} has a contentType with no concrete type. A matching partMedia entry admits this member (OA31-078, OA31-132).", quoted(name)),
+            body_unusable: true,
+        })
+    })
+}
+
 /// The first defect a kind rule decides in a form body under its Media Type Object `form`,
 /// `multipart` for `multipart/form-data`: an Encoding Object's `contentType` that is not a
 /// media type or holds CR or LF, which makes the request body unusable, or that is a list or
@@ -2015,6 +2169,16 @@ pub(crate) struct Defect {
 /// What is read through a reference is not judged here. `None` when no such defect is found.
 pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
     use crate::stop::quoted;
+    if let Some(sentence) = malformed_content_type(form, multipart) {
+        return Some(Defect {
+            rule: "OA31-078",
+            sentence,
+            body_unusable: true,
+        });
+    }
+    if multipart && let Some(defect) = range_only_part(form) {
+        return Some(defect);
+    }
     let rules = Rules {
         multipart,
         openapi30: form.openapi30,
@@ -2036,28 +2200,15 @@ pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
         if entry.kind() != ValueKind::Object {
             continue;
         }
-        if !rules.styled(Some(&entry))
+        if !multipart
+            && !rules.styled(Some(&entry))
             && let Some(declared) = entry
                 .get("contentType")
                 .as_ref()
                 .and_then(|d| d.as_str().map(str::to_owned))
         {
             let items = crate::media::list(&declared);
-            if declared.contains(['\r', '\n']) || !items.iter().all(|m| Media::parse(m).is_some()) {
-                return Some(Defect {
-                    rule: "OA31-078",
-                    sentence: format!(
-                        "The Encoding Object of the form member {} has a contentType that is not a media type or holds CR or LF, which makes the request body unusable (OA31-078).",
-                        quoted(name)
-                    ),
-                    body_unusable: true,
-                });
-            }
-            if items.len() > 1
-                || items
-                    .iter()
-                    .any(|m| Media::parse(m).is_some_and(|m| !m.concrete()))
-            {
+            if needs_part_media(&items) {
                 return Some(Defect {
                     rule: "OA31-078",
                     sentence: format!(

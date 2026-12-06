@@ -50,6 +50,7 @@ pub(super) struct Side<'a> {
 /// What a report says of a member map this implementation does not project the input
 /// through.
 const MEDIA: &str = "The binding's media applies a declared key other than the one this implementation projects the body under, and its body slot gathers members with \"*\", so it does not judge the operation's input.";
+const PART_MEDIA: &str = "The binding's partMedia choices change the body projection. Its body slot gathers members with \"*\", so pull leaves the operation's input unjudged.";
 const BODY: &str = "The binding's body slot gathers members with \"*\" into a request body this implementation leaves out of its projection, as it cannot send it under its declared media, so it does not judge the operation's input.";
 const SPREAD: &str = "The binding's output places the content's members with \"*\" beside header members, and this implementation cannot establish that the content's schema admits those members and declares none of them, so it does not judge the operation's output.";
 const UNCERTAIN: &str = "The binding's output places the content's members with \"*\", and not every documented success response declares content, so this implementation does not judge the operation's output.";
@@ -192,7 +193,7 @@ pub(super) fn input(
     profile: &Profile,
     offered: &JsonValue,
     index: usize,
-    other: bool,
+    body_unjudged: Option<Why>,
     budget: &Cell<usize>,
 ) -> Result<Result<Side<'static>, &'static str>, Error> {
     let projected = projection.data.get("input");
@@ -228,17 +229,18 @@ pub(super) fn input(
             // Pull projects the body under `body`, or leaves an optional body it cannot
             // send out; a body sent under another key's media it does not project. A member
             // it supplies is then any value, left unjudged.
-            let body = schema("body").filter(|_| !other);
+            let body = schema("body").filter(|_| body_unjudged.is_none());
             match (slot, body) {
                 (Slot::Member(member), Some(body)) => {
                     members.add(member, body.text(), required("body"), lossy("body"))?
                 }
                 (Slot::Member(member), None) => {
-                    let why = if other { Why::Media } else { Why::Unsent };
+                    let why = body_unjudged.unwrap_or(Why::Unsent);
                     members.add(member, "{}", profile.body_required, Some(why))?
                 }
                 (_, Some(body)) => rest = Some(body),
-                (_, None) if other => return Ok(Err(MEDIA)),
+                (_, None) if body_unjudged == Some(Why::Media) => return Ok(Err(MEDIA)),
+                (_, None) if body_unjudged == Some(Why::PartMedia) => return Ok(Err(PART_MEDIA)),
                 (_, None) => return Ok(Err(BODY)),
             }
             continue;

@@ -101,6 +101,82 @@ async fn the_declared_media_decide_when_they_can() {
 }
 
 #[tokio::test]
+async fn multipart_choices_compare_parameters_and_send_the_authored_spelling() {
+    for (kind, version) in KINDS {
+        let document = json!({"openapi":version,"info":{"title":"Multipart","version":"1"},
+        "servers":[{"url":"https://media.example.test"}],"paths":{"/upload":{"post":{
+            "requestBody":{"content":{
+                "application/json":{},
+                "multipart/form-data":{"schema":{"type":"object","properties":{
+                    "concrete":{"type":"object"}, "range":{"type":"object"}
+                }},"encoding":{
+                    "concrete":{"contentType":"application/json; profile=V1, text/plain"},
+                    "range":{"contentType":"application/*+json; profile=V1"}
+                }}
+            }},"responses":{"204":{"description":"empty"}}
+        }}}});
+        let src = source(kind, &document, None);
+        let concrete = "Application/JSON; Profile=\"V1\"";
+        let range = "Application/vnd.note+JSON; prefer=small; Profile=\"V1\"";
+        let binding = json!({"path":"/upload","method":"post","media":"multipart/form-data",
+            "partMedia":{"concrete":concrete,"range":range}});
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        call_bound(
+            &provider,
+            &src,
+            &binding,
+            &[r#"{"body":{"concrete":{},"range":{"id":3}}}"#],
+            None,
+        )
+        .await
+        .unwrap();
+        let body = seen.borrow_mut().pop().unwrap().body.unwrap();
+        assert!(
+            body.contains(&format!("Content-Type: {concrete}\r\n\r\n{{}}\r\n")),
+            "{body}"
+        );
+        assert!(
+            body.contains(&format!("Content-Type: {range}\r\n\r\n{{\"id\":3}}\r\n")),
+            "{body}"
+        );
+
+        for (key, media) in [
+            ("concrete", "application/json; profile=V1; extra=1"),
+            ("range", "application/vnd.note+json; profile=v1"),
+        ] {
+            let mut unmatched = binding.clone();
+            unmatched["partMedia"][key] = json!(media);
+            let request = sdk::request(kind, &src.data, &unmatched, None);
+            let (result, why) = sdk::diagnosed(&provider, request, &[r#"{"body":{}}"#]).await;
+            assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+            let why = why.unwrap();
+            let refusal = sdk::openapi(&why).refusal().unwrap();
+            assert_eq!(refusal.code(), "part-media-unmatched");
+            assert_eq!(
+                refusal.class(),
+                Some(openbindings_openapi::RefusalClass::Unusable)
+            );
+            assert!(why.to_string().contains("OA31-078"));
+        }
+        let mut json = binding.clone();
+        json["media"] = json!("application/json");
+        assert_eq!(
+            call_bound(&provider, &src, &json, &[r#"{"body":{}}"#], None)
+                .await
+                .unwrap_err()
+                .code(),
+            "ERR_REFUSED"
+        );
+        assert!(seen.borrow().is_empty());
+        call_bound(&provider, &src, &json, &["{}"], None)
+            .await
+            .unwrap();
+        assert!(seen.borrow()[0].body.is_none());
+    }
+}
+
+#[tokio::test]
 async fn without_media_a_body_the_declarations_do_not_place_is_refused() {
     for (kind, version) in KINDS {
         let src = source(kind, &document(version), None);

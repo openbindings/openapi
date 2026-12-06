@@ -905,7 +905,7 @@ fn prepare_request<T>(
                 body,
                 native.body_at.as_deref(),
                 profile,
-                data.media,
+                &data,
                 &options.limits,
             )
         })
@@ -1030,7 +1030,7 @@ fn content<'p>(
     body: &request::Body<'_>,
     at: Option<&str>,
     profile: &'p analysis::Profile,
-    media: Option<&'p str>,
+    data: &BindingData<'p>,
     limits: &dynamic_openapi_client::Limits,
 ) -> Result<(Cow<'p, str>, Sent, request::Totals), Stop> {
     if profile.trace {
@@ -1047,7 +1047,8 @@ fn content<'p>(
         .body
         .as_ref()
         .ok_or_else(|| request::body_undeclared(what))?;
-    let (sent, form) = declared
+    let media = data.media;
+    let (sent, mut form) = declared
         .elect(media)
         .ok_or_else(|| refused_because("request-media-unchosen", declared.unchosen(media)))?;
     // A media type the client's parser cannot read, such as `application/x*y`, which RFC
@@ -1063,6 +1064,30 @@ fn content<'p>(
                 ),
             )
         })?;
+    let multipart = parsed.is("multipart", "form-data");
+    if (multipart || parsed.row() == crate::media::Row::Form)
+        && let Some(sentence) = crate::form::malformed_content_type(form, multipart)
+    {
+        return Err(crate::stop::classified(
+            "body-unsendable",
+            sentence,
+            crate::RefusalClass::Unusable,
+        ));
+    }
+    if let Some(parts) = data.part_media {
+        for part in parts.members().into_iter().flatten() {
+            let name = part.name.as_str().expect("validated partMedia name");
+            let choice = part.value.as_str().expect("validated partMedia value");
+            crate::form::check_part_media(form, multipart, name, choice)
+                .map_err(|why| refused_because("part-media-unmatched", why))?;
+        }
+        form.part_media = Some(parts);
+        // The pinned client cannot apply a choice to a contentType list or range.
+        // The adapter's existing multipart writer can send the selected spelling.
+        form.adapter_framed |= parts
+            .members()
+            .is_some_and(|mut parts| parts.next().is_some());
+    }
     // A form body whose member has a property schema of another dialect than OAS's own or
     // JSON Schema 2020-12 is unusable (OA31-079).
     if form.dialect
@@ -1191,7 +1216,7 @@ pub(crate) fn constant_defects<'d>(
                 return Err(collision(data.path, "its member map's constants", key));
             }
             if let Some(body) = &constants.body {
-                totals.add(content(body, None, profile, data.media, &options.limits)?.2);
+                totals.add(content(body, None, profile, data, &options.limits)?.2);
             }
             (request::emitted(&constants, profile), totals)
         }

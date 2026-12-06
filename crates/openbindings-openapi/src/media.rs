@@ -154,6 +154,9 @@ impl Media {
                 .strip_prefix("*+")
                 .is_some_and(|suffix| !suffix.is_empty() && !suffix.contains(['*', '+']))
     }
+    pub fn range(&self) -> bool {
+        (self.kind == "*" || !self.kind.contains('*')) && self.subtype == "*" || self.suffix_key()
+    }
     /// The lowercase top-level type.
     pub fn kind(&self) -> &str {
         &self.kind
@@ -241,6 +244,15 @@ impl Media {
             .iter()
             .all(|(n, v)| media.parameter(n) == Some(v.as_str()))
             .then_some((rank, self.parameters.len()))
+    }
+    /// A multipart choice must equal a concrete alternative, parameters included. A
+    /// range can also match a choice that carries additional parameters (OA31-078).
+    pub fn matches_part(&self, choice: &Self) -> bool {
+        if self.concrete() {
+            self.identity(choice).is_eq()
+        } else {
+            self.rank(choice).is_some()
+        }
     }
     /// The one spelling `Accept` uses: lowercase type, subtype and parameter names, a
     /// lowercase `charset` value, parameters in ascending order of name, `; ` between, and a
@@ -428,6 +440,7 @@ pub(crate) struct Form<'a> {
     /// own or JSON Schema 2020-12, which makes the request body unusable (OA31-079).
     pub dialect: bool,
     pub encoding: Option<&'a Value>,
+    pub part_media: Option<openbindings::JsonRef<'a>>,
     /// Whether the body is read under the 3.0 kind, whose form rules differ (OA30-014 to
     /// OA30-020): multipart has no style branch, and a member's default media type is keyed
     /// on `format` and its Schema Object's one `type` name.
@@ -661,7 +674,11 @@ impl RequestMedia {
     /// What a kind rule says of the form body the media `media` elects, the binding's or the
     /// kinds' own choice, when no body is offered under it ([`crate::form::defect`]).
     pub fn form_defect(&self, media: Option<&str>) -> Option<crate::form::Defect> {
-        let (sent, index) = self.elect_key(media)?;
+        let Some((sent, index)) = self.elect_key(media) else {
+            return (media.is_none() && !self.unusable)
+                .then(|| self.range_only_part())
+                .flatten();
+        };
         let parsed = Media::parse(sent)?;
         let multipart = match parsed.row() {
             Row::Form => false,
@@ -670,10 +687,19 @@ impl RequestMedia {
         };
         crate::form::defect(self.form(index), multipart)
     }
+    pub fn range_only_part(&self) -> Option<crate::form::Defect> {
+        self.keys
+            .iter()
+            .enumerate()
+            .filter(|(_, key)| key.media.is("multipart", "form-data"))
+            .find_map(|(index, _)| crate::form::range_only_part(self.form(index)))
+    }
     /// Why no body is offered under the form the media `media` elects, naming the member at
     /// fault ([`crate::form::unprojected`]).
     pub fn form_unprojected(&self, media: Option<&str>) -> Option<String> {
-        let (sent, index) = self.elect_key(media)?;
+        let Some((sent, index)) = self.elect_key(media) else {
+            return self.form_defect(media).map(|defect| defect.sentence);
+        };
         let parsed = Media::parse(sent)?;
         let multipart = match parsed.row() {
             Row::Form => false,
@@ -867,6 +893,7 @@ impl RequestMedia {
             unreadable,
             dialect,
             encoding: key.encoding.as_ref(),
+            part_media: None,
             openapi30: self.openapi30,
             conflicts,
             adapter_framed,
@@ -881,9 +908,22 @@ impl RequestMedia {
     /// names no charset but UTF-8 and every member its schema declares can be sent as a part
     /// ([`crate::form::projected`]); and another `multipart` type, which the kinds exclude,
     /// never. The one test a pull's choice and its projection make.
-    pub fn projected(&self, media: Option<&str>) -> Option<Vec<(String, crate::form::Projected)>> {
+    pub fn projected(&self, media: Option<&str>) -> Option<crate::form::FormProjection> {
+        self.projected_with_parts(media, None)
+    }
+    pub fn projected_with_parts<'a>(
+        &'a self,
+        media: Option<&'a str>,
+        part_media: Option<openbindings::JsonRef<'a>>,
+    ) -> Option<crate::form::FormProjection> {
         let (sent, index) = self.elect_key(media)?;
-        self.projected_at(sent, index)
+        self.projected_at(sent, index, part_media)
+    }
+    pub fn matches_part_media(&self, media: Option<&str>, name: &str, choice: &str) -> bool {
+        self.elect(media).is_some_and(|(sent, form)| {
+            let multipart = Media::parse(sent).is_some_and(|m| m.is("multipart", "form-data"));
+            crate::form::check_part_media(form, multipart, name, choice).is_ok()
+        })
     }
     /// How a pull projects each member under the `Content-Type` `sent`, whose applicable key
     /// is at `index`, as [`Self::projected`] says.
@@ -891,8 +931,10 @@ impl RequestMedia {
         &self,
         sent: &str,
         index: usize,
-    ) -> Option<Vec<(String, crate::form::Projected)>> {
-        let form = self.form(index);
+        part_media: Option<openbindings::JsonRef<'_>>,
+    ) -> Option<crate::form::FormProjection> {
+        let mut form = self.form(index);
+        form.part_media = part_media;
         let parsed = Media::parse(sent)?;
         match parsed.row() {
             Row::Form => crate::form::projected(form, false),
@@ -903,7 +945,7 @@ impl RequestMedia {
                     .flatten()
             }
             Row::Multipart => None,
-            _ => Some(Vec::new()),
+            _ => Some(crate::form::FormProjection::default()),
         }
     }
     /// The request media a pull writes for a body: `None` in the first member when the
@@ -943,7 +985,7 @@ impl RequestMedia {
         // A form is written only when a body is offered under it, and text only in a charset
         // that can be sent (OA31-074).
         let offered = |sent: &str, index: usize, row: Row| match row {
-            Row::Form | Row::Multipart => self.projected_at(sent, index).is_some(),
+            Row::Form | Row::Multipart => self.projected_at(sent, index, None).is_some(),
             _ => Media::parse(sent).is_some_and(|m| !m.charset_unsendable()),
         };
         for row in [Row::Json, Row::Form, Row::Multipart, Row::Text, Row::Other] {
