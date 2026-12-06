@@ -570,6 +570,7 @@ impl<'a> Projector<'a> {
         else {
             return Ok(());
         };
+        properties.retain(|(name, _)| rewritten.get(name.as_str()) != Some(&Projected::Omitted));
         let source_properties = source.get("properties");
         for (name, slot) in properties.iter_mut() {
             check(self.control)?;
@@ -584,7 +585,7 @@ impl<'a> Projector<'a> {
                     ("type", type_name("array", *nullable)),
                     ("items", binary_schema(*nullable_items)),
                 ]),
-                Some(Projected::AsDeclared) | None => continue,
+                Some(Projected::AsDeclared | Projected::Omitted) | None => continue,
             };
             if Side::Request.keeps_flagged(self.kind)
                 && let Some(property) = source_properties.as_ref().and_then(|p| p.get(name))
@@ -1357,11 +1358,10 @@ impl<'a> Projector<'a> {
         {
             return Ok(Err("cookie-array-unusable"));
         }
-        if d.parameters
-            .iter()
-            .any(|p| p.required() && analysis::deep_object_array(&self.document, self.kind, p))
-        {
-            return Ok(Err("deep-object-array-unusable"));
+        for param in d.parameters.iter().filter(|p| p.required()) {
+            if self.deep_object_excludes_object(param)? {
+                return Ok(Err("deep-object-shape-unusable"));
+            }
         }
         let mut losses = BTreeSet::new();
         if unit
@@ -1494,7 +1494,13 @@ impl<'a> Projector<'a> {
             body_octets = projected
                 .iter()
                 .flat_map(|form| &form.members)
-                .filter(|(_, kind)| *kind != crate::form::Projected::AsDeclared)
+                .filter(|(_, kind)| {
+                    matches!(
+                        kind,
+                        crate::form::Projected::Base64 { .. }
+                            | crate::form::Projected::Base64Items { .. }
+                    )
+                })
                 .map(|(name, _)| name.clone())
                 .collect();
             if !body_octets.is_empty() {
@@ -1535,6 +1541,30 @@ impl<'a> Projector<'a> {
                         &form.members,
                         &mut own,
                     )?;
+                    let mut excluded = Vec::new();
+                    for (name, kind) in &form.members {
+                        if *kind == crate::form::Projected::Omitted {
+                            let why = format!(
+                                "The optional form member {} declares an array. Its deepObject style takes an object, so the input leaves it out (OA31-059).",
+                                crate::stop::quoted(name)
+                            );
+                            self.charge(why.len())?;
+                            notes.push(("form-member-not-sendable", why));
+                            let required = J::obj(vec![("required", J::Arr(vec![J::str(name)]))]);
+                            excluded.push(J::obj(vec![("not", required)]));
+                        }
+                    }
+                    if !excluded.is_empty()
+                        && let J::Obj(fields) = &mut projected
+                    {
+                        if let Some((_, J::Arr(items))) =
+                            fields.iter_mut().find(|(k, _)| k == "allOf")
+                        {
+                            items.extend(excluded);
+                        } else {
+                            fields.push(("allOf".into(), J::Arr(excluded)));
+                        }
+                    }
                     if requested.form_all_types(index) {
                         match &mut projected {
                             J::Bool(true) => projected = J::obj(vec![("type", J::str("object"))]),
@@ -1816,14 +1846,33 @@ impl<'a> Projector<'a> {
 
     /// A text parameter can carry the characters of a string directly. A schema
     /// that declares only other types describes a different representation.
-    fn excludes_strings(&self, schema: &Value) -> Result<bool, Error> {
-        let mut work = self.limits.schema_fact_work;
-        self.schema_excludes_strings(schema, &mut BTreeSet::new(), &mut work)
+    fn deep_object_excludes_object(
+        &self,
+        param: &dynamic_openapi_client::inspect::Parameter,
+    ) -> Result<bool, Error> {
+        if param.location() == ParameterLocation::Query
+            && param
+                .resolved()
+                .target
+                .get("style")
+                .is_some_and(|s| s.as_str() == Some("deepObject"))
+            && let Some(schema) = param.schema_description()
+        {
+            return self.excludes_type(&schema.value, "object", ValueKind::Object);
+        }
+        Ok(false)
     }
 
-    fn schema_excludes_strings(
+    fn excludes_type(&self, schema: &Value, name: &str, kind: ValueKind) -> Result<bool, Error> {
+        let mut work = self.limits.schema_fact_work;
+        self.schema_excludes_type(schema, name, kind, &mut BTreeSet::new(), &mut work)
+    }
+
+    fn schema_excludes_type(
         &self,
         schema: &Value,
+        name: &str,
+        kind: ValueKind,
         active: &mut BTreeSet<(usize, usize)>,
         work: &mut usize,
     ) -> Result<bool, Error> {
@@ -1844,17 +1893,17 @@ impl<'a> Projector<'a> {
         if !(self.kind == Kind::OpenApi30 && reference) {
             excludes = schema.as_bool() == Some(false)
                 || schema.get("type").is_some_and(|ty| {
-                    ty.as_str() != Some("string")
+                    ty.as_str() != Some(name)
                         && !ty
                             .elements()
-                            .is_some_and(|mut names| names.any(|n| n.as_str() == Some("string")))
+                            .is_some_and(|mut names| names.any(|n| n.as_str() == Some(name)))
                 })
                 || schema.get("enum").is_some_and(|v| {
                     v.elements()
-                        .is_some_and(|mut items| items.all(|i| i.as_str().is_none()))
+                        .is_some_and(|mut items| items.all(|i| i.kind() != kind))
                 })
                 || self.kind == Kind::OpenApi31
-                    && schema.get("const").is_some_and(|v| v.as_str().is_none());
+                    && schema.get("const").is_some_and(|v| v.kind() != kind);
             for key in ["allOf", "anyOf", "oneOf"] {
                 if excludes {
                     break;
@@ -1869,7 +1918,7 @@ impl<'a> Projector<'a> {
                 let conjunction = key == "allOf";
                 excludes = !conjunction;
                 for child in items {
-                    excludes = self.schema_excludes_strings(&child, active, work)?;
+                    excludes = self.schema_excludes_type(&child, name, kind, active, work)?;
                     if excludes == conjunction {
                         break;
                     }
@@ -1880,7 +1929,7 @@ impl<'a> Projector<'a> {
             && (reference || self.kind == Kind::OpenApi31 && schema.get("$dynamicRef").is_some())
             && let Some(target) = self.target(&handle)?
         {
-            excludes = self.schema_excludes_strings(&target.authored(), active, work)?;
+            excludes = self.schema_excludes_type(&target.authored(), name, kind, active, work)?;
         }
         active.remove(&id);
         Ok(excludes)
@@ -1946,13 +1995,13 @@ impl<'a> Projector<'a> {
                 });
                 continue;
             }
-            if analysis::deep_object_array(&self.document, self.kind, param) {
+            if self.deep_object_excludes_object(param)? {
                 dropped.push(Dropped {
                     location,
                     name: param.name().to_owned(),
                     rule: Some("OA31-059"),
                     why:
-                        "deepObject takes an object and the parameter declares an array (OA31-059)"
+                        "deepObject takes an object and the parameter schema admits none (OA31-059)"
                             .into(),
                 });
                 continue;
@@ -2000,8 +2049,11 @@ impl<'a> Projector<'a> {
                                     if matches!(
                                         representation,
                                         analysis::Representation::Text { .. }
-                                    ) && self.excludes_strings(&schema)?
-                                    {
+                                    ) && self.excludes_type(
+                                        &schema,
+                                        "string",
+                                        ValueKind::String,
+                                    )? {
                                         own.lossy = true;
                                         own.needs.text_parameter(&schema.location().pointer);
                                         J::any()

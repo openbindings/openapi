@@ -386,20 +386,6 @@ pub(crate) fn array_cookie(
     param.location() == ParameterLocation::Cookie && array_parameter(document, kind, param)
 }
 
-pub(crate) fn deep_object_array(
-    document: &Document,
-    kind: Kind,
-    param: &dynamic_openapi_client::inspect::Parameter,
-) -> bool {
-    param.location() == ParameterLocation::Query
-        && param
-            .resolved()
-            .target
-            .get("style")
-            .is_some_and(|s| s.as_str() == Some("deepObject"))
-        && array_parameter(document, kind, param)
-}
-
 fn array_parameter(
     document: &Document,
     kind: Kind,

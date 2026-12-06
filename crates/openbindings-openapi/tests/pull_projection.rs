@@ -2608,7 +2608,8 @@ async fn a_deep_object_array_is_disclosed_and_an_object_keeps_its_slot() {
         let api = json!({"openapi":version,"info":{"title":"Charges","version":"1"},
             "paths":{"/charges":{"get":{"operationId":"listCharges","parameters":[
                 {"in":"query","name":"expand","style":"deepObject","explode":true,"schema":{"type":"array","items":{"type":"string"}}},
-                {"in":"query","name":"filter","style":"deepObject","explode":true,"schema":{"type":"object"}}
+                {"in":"query","name":"discounts","style":"deepObject","explode":true,"schema":{"anyOf":[{"type":"array"},{"type":"string"}]}},
+                {"in":"query","name":"filter","style":"deepObject","explode":true,"schema":{"anyOf":[{"type":"array"},{"type":"object"}]}}
             ],"responses":{"204":{"description":"empty"}}}}}});
         let offer = Offer::new(&pulled(kind, &api.to_string()).await);
         assert_eq!(
@@ -2622,7 +2623,10 @@ async fn a_deep_object_array_is_disclosed_and_an_object_keeps_its_slot() {
         );
         assert_eq!(
             offer.losses("listCharges"),
-            ["openbindings.openapi.parameter-not-sendable"]
+            [
+                "openbindings.openapi.parameter-not-sendable",
+                "openbindings.openapi.parameter-not-sendable"
+            ]
         );
     }
 }
@@ -2806,4 +2810,30 @@ async fn an_unmatched_response_media_has_no_keepable_proposal() {
         "openbindings.openapi.response-media-unmatched"
     );
     assert!(row.get("proposal").is_none());
+}
+
+#[tokio::test]
+async fn an_optional_form_array_with_deep_object_style_is_left_out() {
+    let api = json!({"openapi":"3.0.4","info":{"title":"Form","version":"1"},"paths":{"/cancel":{"post":{"operationId":"cancel","requestBody":{"content":{"application/x-www-form-urlencoded":{"schema":{"type":"object","properties":{"expand":{"type":"array","items":{"type":"string"}},"note":{"type":"string"}}},"encoding":{"expand":{"style":"deepObject","explode":true}}}}},"responses":{"204":{"description":"ok"}}}}}});
+    let held = pulled(KIND_30, &api.to_string()).await;
+    let offer = Offer::new(&held);
+    let body = &offer.operation("cancel")["input"]["properties"]["body"];
+    assert!(body["properties"].get("expand").is_none());
+    assert!(satisfies(
+        &held.document,
+        "cancel",
+        false,
+        r#"{"body":{"note":"ok"}}"#
+    ));
+    assert!(!satisfies(
+        &held.document,
+        "cancel",
+        false,
+        r#"{"body":{"expand":["a"]}}"#
+    ));
+    assert!(
+        offer
+            .losses("cancel")
+            .contains(&"openbindings.openapi.form-member-not-sendable".to_string())
+    );
 }

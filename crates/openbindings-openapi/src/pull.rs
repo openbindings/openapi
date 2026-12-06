@@ -78,9 +78,9 @@ const MEDIA_EXCLUDED_MESSAGE: &str = "The request body is required and declares 
 /// the first of them. With what the report says.
 const EXCLUSIONS: [(&str, &str, &str); 28] = [
     (
-        "deep-object-array-unusable",
+        "deep-object-shape-unusable",
         "OA31-059",
-        "A required deepObject parameter declares an array. Only an object can be sent under this style (OA31-059).",
+        "A required deepObject parameter admits no object. Only an object can be sent under this style (OA31-059).",
     ),
     (MEDIA_EXCLUDED, "OA31-073", MEDIA_EXCLUDED_MESSAGE),
     (FORM_NON_OBJECT, "OA31-073", NON_OBJECT_MESSAGE),
