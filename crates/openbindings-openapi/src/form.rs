@@ -664,6 +664,10 @@ pub(crate) fn multipart(
             content: FieldContent::Parts { parts, array },
         });
     }
+    if fields.is_empty() {
+        return Err(Unsendable::body("the form has no part. Supply a member that produces a part, or leave body out if it is optional")
+            .classified(crate::RefusalClass::CannotBeSent));
+    }
     let boundary = budget
         .bytes(CLOSE_FRAMING)
         .and_then(|()| charges.finish(limits))

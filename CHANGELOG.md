@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- Invocation refuses a supplied multipart body that produces no parts before transport (A1, OA31-006).
+
 - Pull judges a text body as a string when its schema excludes strings and explains the media type's input (A2, AL-041).
 
 - A binding can omit declared media parameters from `responseMedia`. Pull keeps

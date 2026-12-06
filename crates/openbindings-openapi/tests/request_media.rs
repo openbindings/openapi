@@ -101,6 +101,55 @@ async fn the_declared_media_decide_when_they_can() {
 }
 
 #[tokio::test]
+async fn a_supplied_multipart_body_must_produce_a_part() {
+    for (kind, version) in KINDS {
+        for required in [false, true] {
+            let api = json!({"openapi":version,"info":{"title":"Parts","version":"1"},
+            "servers":[{"url":"https://media.example.test"}],"paths":{"/upload":{"post":{
+                "requestBody":{"required":required,"content":{"multipart/form-data":{"schema":{
+                    "type":"object","properties":{"tags":{"type":"array","items":{"type":"string"}}}
+                }}}},"responses":{"204":{"description":"ok"}}
+            }}}});
+            let src = source(kind, &api, None);
+            let seen = Seen::default();
+            let provider = OpenApi::default().with_transport(host(seen.clone()));
+            for input in [r#"{"body":{}}"#, r#"{"body":{"tags":[]}}"#] {
+                let request = sdk::request(
+                    kind,
+                    &src.data,
+                    &json!({"path":"/upload","method":"post"}),
+                    None,
+                );
+                let (result, why) = sdk::diagnosed(&provider, request, &[input]).await;
+                assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+                let why = why.unwrap();
+                let refusal = sdk::openapi(&why).refusal().unwrap();
+                assert_eq!(refusal.code(), "body-unsendable");
+                assert_eq!(
+                    refusal.class(),
+                    Some(openbindings_openapi::RefusalClass::CannotBeSent)
+                );
+                assert!(why.to_string().contains("the form has no part"));
+            }
+            assert!(seen.borrow().is_empty());
+            if !required {
+                assert!(
+                    send(&src, "/upload", "post", None, "{}")
+                        .await
+                        .unwrap()
+                        .body
+                        .is_none()
+                );
+            }
+            let sent = send(&src, "/upload", "post", None, r#"{"body":{"tags":[""]}}"#)
+                .await
+                .unwrap();
+            assert!(sent.body.unwrap().contains("name=\"tags\""));
+        }
+    }
+}
+
+#[tokio::test]
 async fn multipart_choices_compare_parameters_and_send_the_authored_spelling() {
     for (kind, version) in KINDS {
         let document = json!({"openapi":version,"info":{"title":"Multipart","version":"1"},
