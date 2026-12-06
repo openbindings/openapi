@@ -2,6 +2,9 @@
 
 ## Working draft
 
+- Pull can judge a shared schema when its reference remains a whole branch
+  of a combinator and an author inlines another branch (panel 8, O8).
+
 - Pull omits `responseMedia` when several success media project the same schema
   and read the content alike (panel 8 row 12, A4, AL-109).
 
