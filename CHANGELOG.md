@@ -2,6 +2,11 @@
 
 ## Working draft
 
+- Pull writes `responseMedia` for a single concrete success representation. Existing
+  bindings get a proposal adding it. Exact 2xx and `2XX` media take precedence over
+  `default`. A matching `default` schema can still contribute to the output. A media
+  mismatch names the received and selected types (A1, A6, AL-109).
+
 - OpenAPI 3.0 now matches a binding's request `media` against `type/*+suffix`
   keys. An exact subtype wins first, then a matching suffix, then `type/*`,
   then `*/*` (OA30-003, OA31-033, AL-114).

@@ -1980,9 +1980,7 @@ impl<'a> Projector<'a> {
         losses: &mut BTreeSet<&'static str>,
     ) -> Result<Option<J>, Error> {
         let chosen = successes(d);
-        if chosen.len() > 1 && chosen.iter().any(|r| r.status == "default") {
-            losses.insert("default-success-response");
-        }
+        let several = chosen.len() > 1;
         // The distinct schemas, told apart by their text.
         let mut schemas: Vec<J> = Vec::new();
         let mut distinct = BTreeSet::new();
@@ -2005,6 +2003,9 @@ impl<'a> Projector<'a> {
             for (key, object) in entries() {
                 if selected.is_some() && (best.is_none() || rank(key) != best) {
                     continue;
+                }
+                if several && response.status == "default" {
+                    losses.insert("default-success-response");
                 }
                 let schema = self.response_media(
                     key,
@@ -2119,6 +2120,11 @@ impl<'a> Projector<'a> {
         let mut keys = BTreeMap::new();
         let mut typed_wildcard = true;
         for response in successes(d) {
+            // successes visits default last. It elects a media only when no other
+            // success declares content the binding can return.
+            if response.status == "default" && !keys.is_empty() {
+                break;
+            }
             if matches!(response.status.as_str(), "204" | "205") {
                 continue;
             }
@@ -2143,16 +2149,12 @@ impl<'a> Projector<'a> {
                 keys.insert(key, media);
             }
         }
-        if keys.len() <= 1 {
-            return Ok(if keys.len() == 1 && typed_wildcard {
-                Media::parse("application/json")
-            } else {
-                None
-            });
+        if keys.len() == 1 && typed_wildcard {
+            return Ok(Media::parse("application/json"));
         }
         Ok(keys
             .into_values()
-            .filter(|m| m.concrete() && !m.canonical().contains('*'))
+            .filter(|m| m.concrete() && m.parameter("q").is_none() && !m.canonical().contains('*'))
             .min_by_key(|m| {
                 if m.is("application", "json") {
                     0

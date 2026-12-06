@@ -2469,3 +2469,66 @@ async fn forms_whose_schema_excludes_objects_are_reported_under_oa31_073() {
         assert_eq!(offer.data("post_unknown")["input"]["body"], "body");
     }
 }
+
+#[tokio::test]
+async fn exact_and_range_success_media_take_precedence_over_default_in_both_kinds() {
+    let json_default =
+        json!({"description":"other","content":{"application/json":{"schema":{"type":"object"}}}});
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        for (status, media, selected, output) in [
+            (
+                "200",
+                "application/pdf",
+                "application/pdf",
+                json!({"type":"string","contentEncoding":"base64"}),
+            ),
+            (
+                "2XX",
+                "image/png",
+                "image/png",
+                json!({"type":"string","contentEncoding":"base64"}),
+            ),
+            (
+                "200",
+                "application/json",
+                "application/json",
+                json!({"anyOf":[{"type":"string"},{"type":"object"}]}),
+            ),
+            ("204", "", "application/json", json!({"type":"object"})),
+            ("", "", "application/json", json!({"type":"object"})),
+        ] {
+            let mut responses = json!({"default":json_default});
+            if !status.is_empty() {
+                responses[status] = json!({"description":"success"});
+                if !media.is_empty() {
+                    responses[status]["content"] = json!({(media):{"schema":{"type":"string"}}});
+                }
+            }
+            let api = json!({"openapi":version,"info":{"title":"Media","version":"1"},
+                "servers":[{"url":"https://example.test"}],
+                "paths":{"/file":{"get":{"operationId":"file","responses":responses}}}});
+            let pulled = pulled(kind, &api.to_string()).await;
+            let offer = Offer::new(&pulled);
+            assert_eq!(offer.data("file")["responseMedia"], selected);
+            assert_eq!(offer.operation("file")["output"], output);
+            if media == "application/pdf" {
+                let (wire, values) = run(
+                    &pulled.document,
+                    "file",
+                    "{}",
+                    None,
+                    reply(200, Some("application/pdf"), "%PDF"),
+                )
+                .await;
+                assert_eq!(wire.header("accept"), Some(selected));
+                assert_eq!(values, [r#""JVBERg==""#]);
+                assert!(
+                    !offer
+                        .losses("file")
+                        .iter()
+                        .any(|loss| loss.ends_with("default-success-response"))
+                );
+            }
+        }
+    }
+}

@@ -1556,10 +1556,10 @@ array of such strings, since its value is the canonical Base64 of the octets sen
 
 ### Output
 
-For a target that offers multiple success representations, pull writes a concrete
-`responseMedia` and projects the matching success schemas. It prefers application/json,
-then other JSON, text, then bytes, breaking ties by canonical spelling. It leaves the
-selector absent for a single concrete representation. If the only success content key
+Pull writes a concrete `responseMedia` from the exact 2xx and `2XX` responses, using
+`default` to choose the media only when those responses offer no content. Pull projects
+the matching success schemas. It prefers application/json, then other JSON, text,
+then bytes, breaking ties by canonical spelling. If the only success content key
 is `*/*` or `application/*`, pull selects `application/json` when each schema under
 that key declares an object, array, number, integer or boolean type, including through
 a reference. The type may also admit null. A schema that admits a string, an empty

@@ -457,9 +457,11 @@ fn value(
     if let Some(selected) = selected
         && (!needed.is_empty() || !selected.same_type(media.kind, media.subtype))
     {
-        return Err(unreadable(
-            "its media type does not match the binding's responseMedia (OA31-117)",
-        ));
+        return Err(unreadable(format!(
+            "its media type {} does not match the binding's responseMedia {} (OA31-117)",
+            crate::stop::quoted(&String::from_utf8_lossy(received)),
+            crate::stop::quoted(&selected.canonical())
+        )));
     }
     if media.is_json() {
         json(content, limits).map_err(|unread| match unread {
