@@ -641,6 +641,34 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
             json!({"photo":"IMAGE/JPEG"})
         );
 
+        let mut renamed = obi.clone();
+        let media = &mut renamed["sources"][sdk::SOURCE]["data"]["document"]["paths"]["/upload"]["post"]
+            ["requestBody"]["content"]["multipart/form-data"];
+        media["schema"]["properties"] = json!({"file":photo});
+        media["schema"]["required"] = json!(["file"]);
+        let encoding = media["encoding"]
+            .as_object_mut()
+            .unwrap()
+            .remove("photo")
+            .unwrap();
+        media["encoding"]["file"] = encoding;
+        let refreshed = sdk::pull_document(
+            &OpenApi::default(),
+            sdk::conformant(&renamed.to_string()),
+            sdk::SOURCE,
+        )
+        .await
+        .ok()
+        .unwrap();
+        let result = sdk::result_json(&refreshed.result);
+        let row = &result["report"]["existing"][0];
+        assert_eq!(
+            row["proposal"]["data"]["partMedia"],
+            json!({"file":"IMAGE/JPEG"}),
+            "{row}"
+        );
+        assert!(row["message"].as_str().unwrap().contains("IMAGE/JPEG"));
+
         api["paths"]["/upload"] = upload("image/*, application/*+json");
         let omitted = report(kind, &api).await["omitted"][0].clone();
         assert_eq!(omitted["status"], "excluded", "{omitted}");

@@ -1144,6 +1144,79 @@ impl<'a> Pull<'a> {
         Ok(entry)
     }
 
+    /// Carry a choice when exactly one selected member disappeared and one new
+    /// member has the same projected schema and accepts that choice.
+    fn rename_part(
+        &self,
+        binding: &openbindings::Binding,
+        raw: &JsonValue,
+        index: usize,
+    ) -> Result<Option<JsonValue>, Error> {
+        let Some(parts) = raw.get("partMedia") else {
+            return Ok(None);
+        };
+        let Some(Ok(projection)) = &self.projections[index] else {
+            return Ok(None);
+        };
+        let Some(body) = self.prepared.units[index]
+            .profile
+            .as_ref()
+            .ok()
+            .and_then(|p| p.body.as_ref())
+        else {
+            return Ok(None);
+        };
+        let input = binding.operation().input().map(|s| s.json());
+        let body_member = raw.at("/input/body").and_then(|s| s.as_str());
+        let old = input
+            .as_ref()
+            .and_then(|s| s.get("properties")?.get(body_member?)?.get("properties"));
+        let new = self.offered.at(&format!(
+            "/operations/u{index}/input/properties/body/properties"
+        ));
+        let (Some(old), Some(new)) = (old, new) else {
+            return Ok(None);
+        };
+        let mut gone = part_entries(Some(parts))
+            .filter(|(name, _)| old.get(name).is_some() && new.get(name).is_none());
+        let Some((previous, choice)) = gone.next() else {
+            return Ok(None);
+        };
+        if gone.next().is_some() {
+            return Ok(None);
+        }
+        let media = raw
+            .get("media")
+            .or_else(|| projection.data.get("media"))
+            .and_then(|v| v.as_str());
+        let mut candidates = projection.part_choices.iter().filter(|c| {
+            old.get(&c.name).is_none()
+                && parts.get(&c.name).is_none()
+                && body.matches_part_media(media, &c.name, choice)
+                && old
+                    .get(previous)
+                    .zip(new.get(&c.name))
+                    .is_some_and(|(a, b)| a.to_owned().semantic_eq(&b.to_owned()) == Some(true))
+        });
+        let Some(candidate) = candidates.next() else {
+            return Ok(None);
+        };
+        if candidates.next().is_some() {
+            return Ok(None);
+        }
+        let edits = [
+            openbindings::Edit::remove(&["partMedia", previous]),
+            openbindings::Edit::set(
+                &["partMedia", &candidate.name],
+                parts.get(previous).unwrap().to_owned(),
+            ),
+        ];
+        let edited = openbindings::Document::from_json(raw.clone())
+            .edit(&edits)
+            .map_err(limit)?;
+        Ok(Some(edited.value().clone()))
+    }
+
     /// Judge one existing binding of target `index`, side by side.
     fn judge(
         &mut self,
@@ -1152,7 +1225,9 @@ impl<'a> Pull<'a> {
         identity: targets::Identity,
     ) -> Result<BTreeMap<&'static str, Json>, Error> {
         let unit = &self.prepared.units[index];
-        let original = binding.data().expect("matched binding has target data");
+        let held = binding.data().expect("matched binding has target data");
+        let renamed = self.rename_part(binding, &held, index)?;
+        let original = renamed.as_ref().unwrap_or(&held);
         let data = match BindingData::read(original.view()) {
             Err(Unacted::Invalid(_)) => {
                 return unassessed(
@@ -1193,6 +1268,10 @@ impl<'a> Pull<'a> {
             None => return unassessed("profile-unsupported", PROFILE_UNSUPPORTED),
         };
         let mut proposal = Proposal::default();
+        if renamed.is_some() {
+            proposal.data = Some(original.text().to_owned());
+            proposal.change(Change::Dangerous);
+        }
         let chosen = projection.data.get("media").and_then(|m| m.as_str());
         let keeps_media = |data: &BindingData<'_>| {
             data.media
@@ -1233,7 +1312,7 @@ impl<'a> Pull<'a> {
             targets::Identity::Template | targets::Identity::OperationId => {
                 let (path, method) = unit.target();
                 let Some(fixed) = targets::rename_slots(
-                    &original,
+                    original,
                     &data,
                     path,
                     method,
@@ -1257,7 +1336,7 @@ impl<'a> Pull<'a> {
                 BindingData::read(fixed.view()).expect("retarget preserves valid binding data"),
             )
         } else {
-            (&original, data)
+            (original, data)
         };
         let operation = binding.operation();
         // Keep an author's spelling of pull's media choice. A different declared key
@@ -1526,7 +1605,7 @@ impl<'a> Pull<'a> {
             };
         };
         let message = proposal.said(&stale_said(
-            original.view(),
+            held.view(),
             &operation,
             &proposal,
             identity,
@@ -2799,6 +2878,15 @@ fn stale_said(
         && let Ok(new) = JsonValue::parse(data.as_bytes())
     {
         said.push(data_changes(raw, new.view(), identity));
+        for (name, choice) in part_entries(raw.get("partMedia")) {
+            if new.get("partMedia").and_then(|p| p.get(name)?.as_str()) != Some(choice) {
+                said.push(format!(
+                    "The previous partMedia choice for {} was {}.",
+                    crate::stop::quoted(name),
+                    crate::stop::quoted(choice)
+                ));
+            }
+        }
         if let Some(selected) = new.get("responseMedia").and_then(|s| s.as_str())
             && raw.get("responseMedia").and_then(|s| s.as_str()) != Some(selected)
         {
