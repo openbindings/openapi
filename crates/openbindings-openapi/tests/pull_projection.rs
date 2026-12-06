@@ -2532,3 +2532,28 @@ async fn exact_and_range_success_media_take_precedence_over_default_in_both_kind
         }
     }
 }
+
+#[tokio::test]
+async fn a_deep_object_array_is_disclosed_and_an_object_keeps_its_slot() {
+    for (kind, version) in [(KIND_30, "3.0.3"), (KIND_31, "3.1.0")] {
+        let api = json!({"openapi":version,"info":{"title":"Charges","version":"1"},
+            "paths":{"/charges":{"get":{"operationId":"listCharges","parameters":[
+                {"in":"query","name":"expand","style":"deepObject","explode":true,"schema":{"type":"array","items":{"type":"string"}}},
+                {"in":"query","name":"filter","style":"deepObject","explode":true,"schema":{"type":"object"}}
+            ],"responses":{"204":{"description":"empty"}}}}}});
+        let offer = Offer::new(&pulled(kind, &api.to_string()).await);
+        assert_eq!(
+            offer.data("listCharges")["input"]["query"],
+            json!({"filter":"filter"})
+        );
+        assert!(
+            offer.operation("listCharges")["input"]["properties"]
+                .get("expand")
+                .is_none()
+        );
+        assert_eq!(
+            offer.losses("listCharges"),
+            ["openbindings.openapi.parameter-not-sendable"]
+        );
+    }
+}

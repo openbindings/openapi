@@ -76,7 +76,12 @@ const MEDIA_EXCLUDED_MESSAGE: &str = "The request body is required and declares 
 /// kind incorporates each rule but OA30-009, its own. A reason several rules decide names
 /// the one that applies to the target ([`analysis::unusable_parameter`]); the rule here is
 /// the first of them. With what the report says.
-const EXCLUSIONS: [(&str, &str, &str); 27] = [
+const EXCLUSIONS: [(&str, &str, &str); 28] = [
+    (
+        "deep-object-array-unusable",
+        "OA31-059",
+        "A required deepObject parameter declares an array. Only an object can be sent under this style (OA31-059).",
+    ),
     (MEDIA_EXCLUDED, "OA31-073", MEDIA_EXCLUDED_MESSAGE),
     (FORM_NON_OBJECT, "OA31-073", NON_OBJECT_MESSAGE),
     (

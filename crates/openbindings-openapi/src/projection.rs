@@ -1336,6 +1336,12 @@ impl<'a> Projector<'a> {
         {
             return Ok(Err("cookie-array-unusable"));
         }
+        if d.parameters
+            .iter()
+            .any(|p| p.required() && analysis::deep_object_array(&self.document, self.kind, p))
+        {
+            return Ok(Err("deep-object-array-unusable"));
+        }
         let mut losses = BTreeSet::new();
         if unit
             .operation
@@ -1764,6 +1770,17 @@ impl<'a> Projector<'a> {
                     name: param.name().to_owned(),
                     rule: Some("OA31-072"),
                     why: "its array cannot be sent as a single cookie pair (OA31-072)".into(),
+                });
+                continue;
+            }
+            if analysis::deep_object_array(&self.document, self.kind, param) {
+                dropped.push(Dropped {
+                    location,
+                    name: param.name().to_owned(),
+                    rule: Some("OA31-059"),
+                    why:
+                        "deepObject takes an object and the parameter declares an array (OA31-059)"
+                            .into(),
                 });
                 continue;
             }
