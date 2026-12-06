@@ -760,29 +760,16 @@ async fn a_parameter_pull_leaves_out_is_named_on_every_pull() {
             .starts_with(r#"The optional header parameter "Connection" cannot be sent:"#),
         "{loss}"
     );
-    for report in [
-        wire["report"].clone(),
-        sdk::result_json(
-            &sdk::pull_document(&OpenApi::default(), first.document, sdk::SOURCE)
-                .await
-                .ok()
-                .unwrap()
-                .result,
-        )["report"]
-            .clone(),
-    ] {
-        let dropped: Vec<&Value> = report["omitted"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|e| e["details"]["name"] == "Connection")
-            .collect();
-        assert_eq!(dropped.len(), 1, "{report}");
-        assert_eq!(dropped[0]["status"], "excluded");
-        assert_eq!(dropped[0]["rule"], "OA31-108");
-        assert_eq!(dropped[0]["details"]["in"], "header");
-        assert_eq!(dropped[0]["details"]["target"], "/paths/~1items/get");
-    }
+    assert!(wire["report"]["omitted"].as_array().unwrap().is_empty());
+    let checked = sdk::pull_document(&OpenApi::default(), first.document, sdk::SOURCE)
+        .await
+        .ok()
+        .unwrap();
+    let report = &sdk::result_json(&checked.result)["report"];
+    assert!(report["omitted"].as_array().unwrap().is_empty());
+    let notice = &report["existing"][0]["notices"][0];
+    assert_eq!(notice["code"], loss["reasonCode"]);
+    assert_eq!(notice["details"], loss["details"]);
 }
 
 #[tokio::test]

@@ -2786,3 +2786,24 @@ async fn a_single_json_success_refuses_html_and_proposes_the_selector_on_refresh
         assert!(why.to_string().contains(r#"media type "text/html" does not match the binding's responseMedia "application/json""#));
     }
 }
+
+#[tokio::test]
+async fn an_unmatched_response_media_has_no_keepable_proposal() {
+    let api = json!({"openapi":"3.1.2","info":{"title":"Books","version":"1"},"paths":{"/book":{"get":{"operationId":"book","responses":{"200":{"description":"ok","content":{"application/json; profile=v1":{}}}}}}}});
+    let held = pulled(KIND_31, &api.to_string()).await;
+    let held = edit(
+        &held.document,
+        &[Edit::set(
+            &["bindings", "book.api", "data", "responseMedia"],
+            value(&json!("application/json")),
+        )],
+    );
+    let (refresh, _) = report(held).await;
+    let row = entry(&refresh, "book.api");
+    assert_eq!(row["status"], "unmatched");
+    assert_eq!(
+        row["reasonCode"],
+        "openbindings.openapi.response-media-unmatched"
+    );
+    assert!(row.get("proposal").is_none());
+}

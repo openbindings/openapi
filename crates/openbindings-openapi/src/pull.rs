@@ -329,7 +329,6 @@ impl<T> OpenApi<T> {
             if !matches.bound.contains(&index) {
                 pull.offer(index)?;
             }
-            pull.unsent_parameters(index)?;
         }
         pull.account_existing(matches.bindings)?;
         #[cfg(test)]
@@ -951,6 +950,20 @@ impl<'a> Pull<'a> {
                         {
                             notices.push(notice);
                         }
+                        for dropped in &projection.dropped {
+                            let mut details = BTreeMap::from([
+                                ("in", text(dropped.location)?),
+                                ("name", text(&dropped.name)?),
+                            ]);
+                            if let Some(rule) = dropped.rule {
+                                details.insert("rule", text(rule)?);
+                            }
+                            notices.push(object(BTreeMap::from([
+                                ("code", text(&crate::qualified(projection::PARAMETER_LOSS))?),
+                                ("message", text(&dropped.sentence(false))?),
+                                ("details", object(details)?),
+                            ]))?);
+                        }
                         for (code, message) in &projection.notes {
                             if *code == "security-alternative-unavailable" {
                                 notices.push(object(BTreeMap::from([
@@ -1159,6 +1172,9 @@ impl<'a> Pull<'a> {
             Ok(profile) => profile,
             Err(reason) => return unassessed(reason, &self.explained(unit, reason)?),
         };
+        if let Some(message) = data.unmatched_response(profile) {
+            return unmatched("response-media-unmatched", &message);
+        }
         let projection = match &self.projections[index] {
             Some(Ok(projection)) => projection,
             Some(Err(reason))
@@ -2285,40 +2301,6 @@ impl<'a> Pull<'a> {
             }
             _ => first,
         })
-    }
-    /// An `excluded` omission of each optional parameter of a target pull can offer that a
-    /// kind rule makes unsendable, so it is left out of the operation's input: reported on
-    /// every pull, whether the target is added, judged or already bound, naming the
-    /// parameter, its location and the rule.
-    fn unsent_parameters(&mut self, index: usize) -> Result<(), Error> {
-        let unit = &self.prepared.units[index];
-        let Some(Ok(projection)) = &self.projections[index] else {
-            return Ok(());
-        };
-        let mut entries = Vec::new();
-        for dropped in &projection.dropped {
-            let mut details = BTreeMap::from([("target", text(&unit.source_ref)?)]);
-            details.insert("in", text(dropped.location)?);
-            details.insert("name", text(&dropped.name)?);
-            let mut entry = BTreeMap::from([
-                ("status", text("excluded")?),
-                (
-                    "reasonCode",
-                    text(&crate::qualified(projection::PARAMETER_LOSS))?,
-                ),
-                ("message", text(&dropped.sentence(false))?),
-                ("details", object(details)?),
-            ]);
-            if let Some(rule) = dropped.rule {
-                entry.insert("rule", text(rule)?);
-            }
-            entries.push(object(entry)?);
-        }
-        for entry in entries {
-            self.charge(&entry)?;
-            self.omitted.push(entry);
-        }
-        Ok(())
     }
     /// The operation a pull adds for target `index`: the Operation Object's documentation,
     /// the natural input and the output the success responses yield.
