@@ -264,15 +264,14 @@ native hosts retain `Send` when their futures and captured state are `Send`.
 
 ## Kind contract
 
-This section states what the two kinds mean as this implementation applies them. Their
-meaning is the `openbindings.openapi-3.1@1` text on the specification's `release/0.2`
-branch at commit `5990f9b`, which carries the third revision's rulings R3-1, R3-2 and
-R3-4 to R3-13, the job 14 review's two readings that Q299 and Q300 pin, and spec#195:
-`text/json` is JSON media. Both kinds apply that text: at that commit the 3.0 kind's own
-document incorporates the 3.1 text as it stands at `60fa939`, rules OA31-003 to OA31-134
-(spec#196). Where the
-kinds allow something this implementation does not handle yet, it refuses before any
-request, and each part below says what it refuses for now; the kinds allow any refusal
+The OpenAPI 3.1 kind follows `openbindings.openapi-3.1@1` at `256aae8` on the
+specification's `release/0.2` branch (spec#205). The 3.0 kind follows
+`openbindings.openapi-3.0@1` at `a2ef6d2` (spec#206). Its rule OA30-003 incorporates
+OA31-003 to OA31-135 from that 3.1 revision, with the differences the 3.0 document
+specifies.
+
+Where the kinds allow something this implementation does not handle yet, it refuses before
+any request, and each part below says what it refuses for now; the kinds allow any refusal
 before the first request. Some rules need client changes to apply in full; see
 [what waits on the client](#what-waits-on-the-client).
 
@@ -281,7 +280,7 @@ SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus
 it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
 the 3.1 corpus's 451 vectors give 384 passes and 66 refusals, with 1 known difference,
-and the 3.0 delta corpus's 60 vectors give 57 passes and 3 refusals. Every vector that does not pass is listed with its reason in
+and the 3.0 delta corpus's 65 vectors give 62 passes and 3 refusals. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` or `tests/fixtures/conformance-30/COVERAGE.txt`.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
 the challenge's schema requires, proceeds: it is not refused, and its request goes to the
@@ -710,9 +709,9 @@ With `media`, a concrete media type, the applicable declared key is the most spe
 matching it (RFC 9110 section 12.5.1), and `Content-Type` is `media` as written, but for
 the UTF-8 label some text types take (below). A key
 matches when its type and subtype equal `media`'s or are wildcards, and `media` carries
-each of the key's parameters with an equal value. Under 3.1, `type/*+suffix` also matches
-a subtype ending in that suffix including the plus sign, within the same top-level type.
-The client uses the same ranking during request preparation (Q340 and Q341).
+each of the key's parameters with an equal value. In both kinds, `type/*+suffix` also
+matches a subtype ending in `+suffix` within the same top-level type.
+The client uses the same ranking during request preparation (Q30-056, Q340 and Q341).
 An exact subtype ranks before a suffix match, then `type/*`, then `*/*`.
 Within a rank, a key with more parameters is more specific, and
 two equally specific keys tie, so no body is sent. Types, subtypes, parameter names and a
@@ -726,7 +725,7 @@ without a body slot. Sending content requires a matching key (OA31-033). Two dec
 `boundary` or holds CR or LF, make the request body unusable: no body is sent, with or
 without `media`. The client describes only the keys its parser reads, so the adapter
 matches the declared keys with the ones described, in order. A media type with a `*`
-inside its type or subtype, such as `application/x*y`, is one RFC 9110 admits and the
+elsewhere inside its type or subtype, such as `application/x*y`, is one RFC 9110 admits and the
 client's parser refuses: it is this implementation's limit, not a key that makes the body
 unusable, so a call that would send it, under a binding's `media` or as the declarations'
 own choice, refuses before any challenge (`request-media-unimplemented`), another key is
