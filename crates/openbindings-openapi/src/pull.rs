@@ -235,8 +235,6 @@ const INPUT_NOT_PROJECTED: &str = "The operation's input differs from what this 
 const OUTPUT_NOT_PROJECTED: &str = "The operation's output differs from what this implementation projects, which does not carry every source constraint.";
 const FAILURE: &str = "The binding maps other responses to values with failure, which this implementation does not project, so it does not judge the operation's output.";
 const INVENTORY: &str = "The supplied resources and implemented interaction profile do not establish every source unit; no empty/full inventory claim is made";
-const WEBHOOK: &str =
-    "A webhook describes requests the API makes, which are not targets of the kind.";
 
 impl<T> SourcePuller for OpenApi<T> {
     type Error = Error;
@@ -2475,7 +2473,13 @@ impl<'a> Pull<'a> {
             let entry = object(BTreeMap::from([
                 ("status", text("excluded")?),
                 ("reasonCode", text(&crate::qualified("webhook-excluded"))?),
-                ("message", text(WEBHOOK)?),
+                (
+                    "message",
+                    text(&format!(
+                        "The webhook {} describes requests the API makes. No binding can call it (OA31-025).",
+                        crate::stop::quoted(name)
+                    ))?,
+                ),
                 ("rule", text(WEBHOOK_RULE)?),
                 (
                     "details",
@@ -2582,6 +2586,42 @@ fn explain_with_resources(
         message.push_str(said);
     };
     match reason {
+        "path-template-ambiguous" => {
+            if let Some(other) = &unit.conflicting_path {
+                return Ok((
+                    format!(
+                        "The Paths keys {} and {} are equal once template names are disregarded. No binding can call either path (OA31-027).",
+                        crate::stop::quoted(operation.path()),
+                        crate::stop::quoted(other)
+                    ),
+                    needs,
+                ));
+            }
+        }
+        "path-dot-segment-unusable" => {
+            let path = operation.path();
+            let cause = if path.contains('\\') {
+                "a backslash".to_owned()
+            } else {
+                let segment = path
+                    .split('/')
+                    .find(|s| {
+                        matches!(
+                            s.to_ascii_lowercase().replace("%2e", ".").as_str(),
+                            "." | ".."
+                        )
+                    })
+                    .unwrap_or_default();
+                format!("the dot segment {}", crate::stop::quoted(segment))
+            };
+            return Ok((
+                format!(
+                    "The Paths key {} contains {cause}, which the URL parser changes. No binding can call this path (OA31-027).",
+                    crate::stop::quoted(path)
+                ),
+                needs,
+            ));
+        }
         analysis::PARAMETER_REPEATED => {
             if let Some(repeated) = analysis::repeated(document, operation, control)? {
                 add(&repeated.sentence());
@@ -2647,7 +2687,7 @@ fn explain_with_resources(
         _ => {}
     }
     if let Some((_, said)) = analysis::unusable_parameter(operation, reason, control)? {
-        add(&said);
+        return Ok((said, needs));
     }
     // The request media or form at fault, by the target's profile.
     if let Ok(profile) = &unit.profile

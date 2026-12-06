@@ -47,6 +47,7 @@ pub(crate) struct Unit {
     pub source_ref: String,
     /// The binding data that targets this operation: `{path, method}`.
     pub binding: JsonValue,
+    pub conflicting_path: Option<Arc<str>>,
     pub profile: Result<Profile, &'static str>,
     /// Generated operation and binding key. `None` only for a suffixed key that
     /// still collides; see [`crate::naming::operation_keys`].
@@ -1023,6 +1024,7 @@ pub(crate) fn prepare(
             source_ref,
             binding,
             profile,
+            conflicting_path: None,
             key: None,
             key_note: None,
             metadata,
@@ -1054,12 +1056,15 @@ pub(crate) fn prepare(
     }
     // Two Paths keys with the same template hierarchy are the same path to a server, so
     // neither can be told apart from the other; their targets are unusable.
-    let mut hierarchies = BTreeMap::<String, usize>::new();
+    let mut hierarchies = BTreeMap::<String, Vec<Arc<str>>>::new();
     let mut concrete = BTreeSet::new();
     let paths = root.get("paths");
     for (key, _) in paths.iter().flat_map(|p| p.members().into_iter().flatten()) {
         if key.contains('{') {
-            *hierarchies.entry(hierarchy(key)).or_default() += 1;
+            let paths = hierarchies.entry(hierarchy(key)).or_default();
+            if paths.len() < 2 {
+                paths.push(Arc::from(key));
+            }
         } else if let Ok(url) = url::Url::parse(&format!("http://paths.invalid{key}")) {
             // The key as the URL Standard serializes a path, as the target's path is.
             concrete.insert(uppercase_escapes(url.path()));
@@ -1067,7 +1072,11 @@ pub(crate) fn prepare(
     }
     for unit in &mut units {
         let path = unit.operation.path();
-        if path.contains('{') && hierarchies.get(&hierarchy(path)).is_some_and(|n| *n > 1) {
+        if path.contains('{')
+            && let Some(paths) = hierarchies.get(&hierarchy(path))
+            && paths.len() == 2
+        {
+            unit.conflicting_path = paths.iter().find(|p| p.as_ref() != path).cloned();
             unit.profile = Err("path-template-ambiguous");
         }
     }
@@ -1647,7 +1656,7 @@ pub(crate) fn unusable_parameter(
 pub(crate) enum Defect {
     /// An `http` scheme other than `basic` and `bearer`, which the kinds exclude
     /// (OA31-132).
-    Excluded(String),
+    Excluded(String, String),
     /// A `mutualTLS` scheme, for which this implementation holds no client certificate.
     Certificate(String),
     /// A `mutualTLS` scheme under OpenAPI 3.0, which OAS 3.0.4 does not define, so it is
@@ -1669,9 +1678,10 @@ impl Defect {
     pub(crate) fn phrase(&self) -> String {
         use crate::stop::quoted;
         match self {
-            Self::Excluded(scheme) => format!(
-                "{} is an http scheme other than basic or bearer, which the kind excludes (OA31-132)",
-                quoted(scheme)
+            Self::Excluded(scheme, value) => format!(
+                "{} declares the http scheme {}, which the kind excludes (OA31-132)",
+                quoted(scheme),
+                quoted(value)
             ),
             Self::Certificate(scheme) => format!(
                 "{} is a mutualTLS scheme, which needs HTTPS and a client certificate (OA31-098), and this implementation holds no client certificate",
@@ -1776,7 +1786,14 @@ fn alternatives(
                     alternative.defective = true;
                     alternative.excluded = true;
                     alternative.schemes.insert(r.name.clone(), Family::Excluded);
-                    defects.push(Defect::Excluded(r.name.clone()));
+                    defects.push(Defect::Excluded(
+                        r.name.clone(),
+                        r.declaration
+                            .target
+                            .get("scheme")
+                            .and_then(|v| v.as_str().map(str::to_owned))
+                            .unwrap_or_default(),
+                    ));
                     continue;
                 }
                 // OAS 3.0.4 defines no `mutualTLS` scheme, so under the 3.0 kind one is

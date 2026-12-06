@@ -1250,3 +1250,24 @@ async fn unresolved_schema_references_explain_the_schema_location_and_base() {
         "{relative}"
     );
 }
+
+#[tokio::test]
+async fn colliding_paths_name_their_counterpart() {
+    let doc = description(
+        "3.1.2",
+        json!({"/pets/{a}":{"get":{"responses":empty()}},"/pets/{b}":{"post":{"responses":empty()}},"/literal/%2e/foo":{"get":{"responses":empty()}}}),
+        json!({}),
+    );
+    let rows = report(KIND_31, &doc).await;
+    for row in rows["omitted"].as_array().unwrap() {
+        let msg = row["message"].as_str().unwrap();
+        if msg.contains("dot segment") {
+            assert!(msg.contains("%2e"));
+        } else {
+            assert!(
+                msg.contains("/pets/{a}") && msg.contains("/pets/{b}"),
+                "{msg}"
+            );
+        }
+    }
+}
