@@ -19,7 +19,7 @@ use openbindings_invocation::{
     PreparedOperation, WriteError,
 };
 use openbindings_json_schema_evaluator::{DefaultEvaluator, DefaultValidator};
-use openbindings_openapi::{OpenApi, Transport};
+use openbindings_openapi::{DirectLoopback, OpenApi, Options, Transport};
 use openbindings_source_pull::{PullRequest, SourcePullerExt};
 use serde_json::{Value, json};
 use std::{cell::RefCell, future::Future, pin::Pin, rc::Rc, sync::Arc};
@@ -218,6 +218,7 @@ pub async fn invoke_binding(
     context_text: String,
     input: String,
     host: String,
+    direct_loopback_origin: Option<String>,
 ) -> Result<String, JsValue> {
     let mut request = BindingRequest::new(binding_document(&kind, &description, &binding)?, "call");
     if !context_text.is_empty() {
@@ -228,10 +229,16 @@ pub async fn invoke_binding(
         text => Some(JsonValue::parse(text).map_err(|_| harness("input JSON"))?),
     };
     let hops = Rc::new(RefCell::new(vec![]));
-    let provider = OpenApi::default().with_transport(Host {
-        mode: mode(&host)?,
-        hops: Some(hops.clone()),
-    });
+    let mut options = Options::default();
+    if let Some(origin) = direct_loopback_origin {
+        options.direct_loopback = DirectLoopback::Origins([origin].into());
+    }
+    let provider = OpenApi::new(options)
+        .map_err(|_| harness("options"))?
+        .with_transport(Host {
+            mode: mode(&host)?,
+            hops: Some(hops.clone()),
+        });
     let call = provider
         .invoke(request, CancellationToken::new())
         .map_err(|_| harness("request admission"))?;
