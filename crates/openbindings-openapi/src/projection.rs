@@ -1342,6 +1342,7 @@ impl<'a> Projector<'a> {
         &mut self,
         unit: &Unit,
         profile: &Profile,
+        binding: Option<&crate::binding::BindingData<'_>>,
     ) -> Result<Result<Projection, &'static str>, Error> {
         let d = match unit.operation.describe_with_cancellation(self.cancellation) {
             Ok(d) => d,
@@ -1433,8 +1434,11 @@ impl<'a> Projector<'a> {
             // the binding, as an optional form no body is offered under is.
             // When every key that could carry the body is one OA31-079 makes unusable, that
             // rule names the reason, as it does for a form chosen alone.
+            let parts = binding.and_then(|b| b.part_media);
             let chosen = if profile.trace {
                 None
+            } else if let Some(binding) = binding {
+                requested.range_selection(binding.media)
             } else {
                 requested.choose(self.control)?
             };
@@ -1461,9 +1465,9 @@ impl<'a> Projector<'a> {
             // target nothing this implementation can call, and an optional one is left out
             // of the input and the binding. A form's members sent as octets are projected
             // as the Base64 strings their values are.
-            let mut projected = chosen
-                .as_ref()
-                .and_then(|(written, ..)| requested.projected(written.as_deref()));
+            let mut projected = chosen.as_ref().and_then(|(written, ..)| {
+                requested.projected_with_parts(written.as_deref(), parts)
+            });
             if projected.is_none() && declared.required {
                 // A form a property schema of another dialect makes unusable names its rule
                 // (OA31-079).
@@ -1671,11 +1675,16 @@ impl<'a> Projector<'a> {
         if let Some(media) = &media {
             data.push(("media", J::str(media)));
         }
-        if !part_choices.is_empty() {
-            let parts = part_choices
+        if !part_choices.is_empty() || binding.is_some() {
+            let mut parts: Vec<_> = part_choices
                 .iter()
                 .map(|part| (part.name.clone(), J::str(&part.media)))
                 .collect();
+            if let Some(authored) = binding.and_then(|b| b.part_media).and_then(|p| p.members()) {
+                parts.extend(authored.filter_map(|p| {
+                    Some((p.name.as_str()?.to_owned(), J::str(p.value.as_str()?)))
+                }));
+            }
             data.push(("partMedia", J::Obj(parts)));
         }
         let selected = if method == "head" {
@@ -2860,7 +2869,7 @@ mod tests {
         let mut projector = Projector::new(prepared, &NEVER, cancellation, usize::MAX, &limits);
         let unit = &prepared.units[0];
         let profile = unit.profile.as_ref().unwrap();
-        let projection = projector.project(unit, profile).unwrap().unwrap();
+        let projection = projector.project(unit, profile, None).unwrap().unwrap();
         (projector, projection)
     }
 

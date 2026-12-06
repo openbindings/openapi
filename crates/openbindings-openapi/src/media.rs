@@ -940,6 +940,14 @@ impl RequestMedia {
         let (sent, index) = self.elect_key(media)?;
         self.projected_at(sent, index, part_media)
     }
+    /// A range-only multipart declaration for which the binding supplies a representation.
+    pub fn range_selection(&self, media: Option<&str>) -> Option<(Option<String>, usize, Row)> {
+        let (sent, index) = self.elect_key(media)?;
+        let selected = Media::parse(sent)?;
+        (selected.is("multipart", "form-data")
+            && crate::form::range_only_part(self.form(index)).is_some())
+        .then(|| (media.map(str::to_owned), index, Row::Multipart))
+    }
     pub fn matches_part_media(&self, media: Option<&str>, name: &str, choice: &str) -> bool {
         self.elect(media).is_some_and(|(sent, form)| {
             let multipart = Media::parse(sent).is_some_and(|m| m.is("multipart", "form-data"));

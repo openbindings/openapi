@@ -678,6 +678,14 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
         ), "{omitted}");
 
         obi["sources"][sdk::SOURCE]["data"]["document"] = api;
+        obi["bindings"]["upload.api"]["data"]
+            .as_object_mut()
+            .unwrap()
+            .remove("input");
+        obi["operations"]["upload"]
+            .as_object_mut()
+            .unwrap()
+            .remove("input");
         let recheck = sdk::pull_document(
             &OpenApi::default(),
             sdk::conformant(&obi.to_string()),
@@ -687,9 +695,16 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
         .ok()
         .unwrap();
         let result = sdk::result_json(&recheck.result);
-        assert!(
-            result["report"]["existing"][0].get("proposal").is_none(),
+        let proposal = &result["report"]["existing"][0]["proposal"];
+        assert_eq!(
+            proposal["data"]["partMedia"],
+            json!({"photo":"IMAGE/JPEG"}),
             "{result}"
+        );
+        assert_eq!(proposal["data"]["input"]["body"], "body");
+        assert_eq!(
+            proposal["input"]["properties"]["body"]["properties"]["photo"]["contentEncoding"],
+            "base64"
         );
     }
 }

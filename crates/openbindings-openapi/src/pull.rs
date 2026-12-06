@@ -302,7 +302,7 @@ impl<T> OpenApi<T> {
             check(control)?;
             projections.push(match &unit.profile {
                 Ok(profile) => {
-                    let projection = projector.project(unit, profile)?;
+                    let projection = projector.project(unit, profile, None)?;
                     #[cfg(test)]
                     self.projections
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -310,6 +310,51 @@ impl<T> OpenApi<T> {
                 }
                 Err(_) => None,
             });
+        }
+        // Two bindings of the same operation can select different representations of a range.
+        // Give each distinct selection its own offered schema and comparison index.
+        let mut binding_projections = BTreeMap::new();
+        let mut selections = BTreeMap::new();
+        for binding in interface
+            .bindings()
+            .into_iter()
+            .flatten()
+            .filter(|b| b.source_key() == request.source())
+        {
+            check(control)?;
+            let Some(raw) = binding.data().filter(|v| v.get("partMedia").is_some()) else {
+                continue;
+            };
+            let Ok(data) = BindingData::read(raw.view()) else {
+                continue;
+            };
+            let Some((index, unit)) = prepared.unit(data.path, data.method) else {
+                continue;
+            };
+            let Ok(profile) = &unit.profile else { continue };
+            let Some(body) = &profile.body else { continue };
+            if body.range_selection(data.media).is_none()
+                || !part_entries(data.part_media)
+                    .all(|(name, choice)| body.matches_part_media(data.media, name, choice))
+            {
+                continue;
+            }
+            let selection = (
+                index,
+                data.media.map(str::to_owned),
+                data.part_media.unwrap().text().to_owned(),
+            );
+            let variant = if let Some(&variant) = selections.get(&selection) {
+                variant
+            } else {
+                let projected = projector.project(unit, profile, Some(&data))?;
+                let Ok(projected) = projected else { continue };
+                let variant = projections.len();
+                projections.push(Some(Ok(projected)));
+                selections.insert(selection, variant);
+                variant
+            };
+            binding_projections.insert(binding.key().to_owned(), variant);
         }
         let relocated = std::mem::take(&mut projector.relocated);
         drop(projector);
@@ -330,7 +375,7 @@ impl<T> OpenApi<T> {
                 pull.offer(index)?;
             }
         }
-        pull.account_existing(matches.bindings)?;
+        pull.account_existing(matches.bindings, &binding_projections)?;
         #[cfg(test)]
         self.comparisons
             .fetch_add(pull.compared.get(), std::sync::atomic::Ordering::Relaxed);
@@ -880,6 +925,7 @@ impl<'a> Pull<'a> {
     fn account_existing(
         &mut self,
         bindings: Vec<(openbindings::Binding, targets::Bound)>,
+        binding_projections: &BTreeMap<String, usize>,
     ) -> Result<(), Error> {
         for (binding, target) in bindings {
             check(self.control)?;
@@ -892,8 +938,13 @@ impl<'a> Pull<'a> {
                 )?,
                 targets::Bound::Absent => self.absent(&binding.operation())?,
                 targets::Bound::Target(index, identity) => {
-                    let entry = self.judge(&binding, index, identity)?;
                     let unit = &self.prepared.units[index];
+                    let projection = binding_projections
+                        .get(binding.key())
+                        .copied()
+                        .unwrap_or(index);
+                    let entry = self.judge(&binding, index, projection, identity)?;
+                    let index = projection;
                     let needs = match &self.projections[index] {
                         Some(Ok(projection)) => {
                             let mut needs = projection.needs.clone();
@@ -1221,12 +1272,17 @@ impl<'a> Pull<'a> {
     fn judge(
         &mut self,
         binding: &openbindings::Binding,
+        target: usize,
         index: usize,
         identity: targets::Identity,
     ) -> Result<BTreeMap<&'static str, Json>, Error> {
-        let unit = &self.prepared.units[index];
+        let unit = &self.prepared.units[target];
         let held = binding.data().expect("matched binding has target data");
-        let renamed = self.rename_part(binding, &held, index)?;
+        let renamed = if index == target {
+            self.rename_part(binding, &held, index)?
+        } else {
+            None
+        };
         let original = renamed.as_ref().unwrap_or(&held);
         let data = match BindingData::read(original.view()) {
             Err(Unacted::Invalid(_)) => {
@@ -1252,18 +1308,6 @@ impl<'a> Pull<'a> {
         }
         let projection = match &self.projections[index] {
             Some(Ok(projection)) => projection,
-            Some(Err(reason))
-                if *reason == FORM_CONTENT_TYPE
-                    && profile.body.as_ref().is_some_and(|body| {
-                        part_entries(data.part_media)
-                            .any(|(name, choice)| body.matches_part_media(data.media, name, choice))
-                    }) =>
-            {
-                return unassessed(
-                    "input-map-not-assessed",
-                    "Pull keeps the binding's matching partMedia choices. It has no default projection for this form body.",
-                );
-            }
             Some(Err(reason)) => return unassessed(reason, &self.explained(unit, reason)?),
             None => return unassessed("profile-unsupported", PROFILE_UNSUPPORTED),
         };
@@ -1369,6 +1413,11 @@ impl<'a> Pull<'a> {
         let written = data
             .input
             .filter(|map| generated_map(*map, projection, profile));
+        let written = written.or_else(|| {
+            (index != target && data.input.is_none())
+                .then(|| projection.data.get("input"))
+                .flatten()
+        });
         let generated = written.filter(|_| body_unjudged.is_none());
         if let Some(map) = generated {
             // An exact pull would regenerate this map. Check that the positional
