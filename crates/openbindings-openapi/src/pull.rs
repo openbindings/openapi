@@ -508,6 +508,7 @@ struct Pull<'a> {
     added: Vec<Json>,
     existing: Vec<Json>,
     omitted: Vec<Json>,
+    missing_files: BTreeSet<String>,
     /// What remains of the report's own budget, `Options.result_bytes`, beside the
     /// additions' bound. Every report entry is charged as it is written, and a schema an
     /// entry copies is checked against what remains before it is copied, so bindings that
@@ -599,6 +600,7 @@ impl<'a> Pull<'a> {
             added: Vec::new(),
             existing: Vec::new(),
             omitted: Vec::new(),
+            missing_files: BTreeSet::new(),
             options,
             report: options.result_bytes,
             sides: std::cell::Cell::new(options.result_bytes),
@@ -893,6 +895,37 @@ impl<'a> Pull<'a> {
                 targets::Bound::Target(index, identity) => {
                     let entry = self.judge(&binding, index, identity)?;
                     let unit = &self.prepared.units[index];
+                    let needs = match &self.projections[index] {
+                        Some(Ok(projection)) => {
+                            let mut needs = projection.needs.clone();
+                            if projection.losses.contains(&projection::BODY_LOSS) {
+                                needs.extend(&crate::needs::of_body(
+                                    &self.prepared.document,
+                                    &unit.operation,
+                                    self.prepared.kind,
+                                    self.control,
+                                )?);
+                            }
+                            needs
+                        }
+                        _ => crate::needs::of_target(
+                            &self.prepared.document,
+                            &unit.operation,
+                            self.prepared.kind,
+                            self.control,
+                        )?,
+                    };
+                    if !needs.resources.is_empty() {
+                        self.missing_files.extend(needs.resources.iter().cloned());
+                        notices.push(object(BTreeMap::from([
+                            (
+                                "code",
+                                text(&crate::qualified("referenced-resource-missing"))?,
+                            ),
+                            ("message", text(&needs.sentence().unwrap_or_default())?),
+                            ("details", object(resource_details(&needs))?),
+                        ]))?);
+                    }
                     if unit.deprecated() {
                         let (path, method) = unit.target();
                         let notice = object(BTreeMap::from([
@@ -1836,6 +1869,7 @@ impl<'a> Pull<'a> {
             (Err(reason), _) | (Ok(_), Some(Err(reason))) => {
                 let (message, needs) =
                     explain_with_resources(self.prepared, unit, reason, self.control)?;
+                self.missing_files.extend(needs.resources.iter().cloned());
                 return self.omit_with_details(
                     key,
                     reason,
@@ -2070,6 +2104,7 @@ impl<'a> Pull<'a> {
                     ("message", text(&message)?),
                 ]);
                 if let Some(needs) = needs {
+                    self.missing_files.extend(needs.resources.iter().cloned());
                     let details = resource_details(&needs);
                     if !details.is_empty() {
                         loss.insert("details", object(details)?);
@@ -2517,11 +2552,11 @@ impl<'a> Pull<'a> {
         if additions.0.len() > limit {
             return Err(Error::new(ErrorKind::Limit, "pull-result-limit"));
         }
-        let exhaustive = self.prepared.exhaustive;
+        let exhaustive = self.prepared.exhaustive && self.missing_files.is_empty();
         let limitation = if exhaustive {
             None
         } else {
-            let limitation = limitation(self.prepared)?;
+            let limitation = limitation(self.prepared, &self.missing_files)?;
             self.charge(&limitation)?;
             Some(limitation)
         };
@@ -3548,8 +3583,8 @@ fn resource_details(needs: &crate::needs::Needs) -> BTreeMap<&'static str, Json>
 }
 
 /// Why the report is not exhaustive, naming the resources that would establish more.
-fn limitation(prepared: &analysis::Prepared) -> Result<Json, Error> {
-    let resources: Vec<_> = prepared
+fn limitation(prepared: &analysis::Prepared, missing: &BTreeSet<String>) -> Result<Json, Error> {
+    let resources: BTreeSet<_> = prepared
         .document
         .graph_issues()
         .filter_map(|d| {
@@ -3557,10 +3592,16 @@ fn limitation(prepared: &analysis::Prepared) -> Result<Json, Error> {
                 .and_then(|r| r.requested_uri())
                 .map(str::to_owned)
         })
+        .chain(missing.iter().cloned())
         .collect();
+    let message = if prepared.exhaustive {
+        "The source references files that were not supplied (OA31-016)."
+    } else {
+        INVENTORY
+    };
     Ok(Json::serde(&serde_json_compat::json!({
         "code": crate::qualified("inventory-incomplete"),
-        "message": INVENTORY,
+        "message": message,
         "details": {"inventory": {"requiredResources": resources}}
     })))
 }

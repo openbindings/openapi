@@ -1237,7 +1237,10 @@ async fn split_description_names_both_missing_files_in_structured_report_details
     let files = |entry: &Value| entry["details"]["inventory"]["requiredResources"].clone();
     assert_eq!(
         files(&report["limitation"]),
-        json!(["https://descriptions.example.invalid/paths.json"])
+        json!([
+            "https://descriptions.example.invalid/paths.json",
+            "https://descriptions.example.invalid/schemas/common.json"
+        ])
     );
     let added = &report["added"][0];
     assert_eq!(added["binding"], "listDocuments.api");
@@ -1249,5 +1252,34 @@ async fn split_description_names_both_missing_files_in_structured_report_details
     assert_eq!(
         files(loss),
         json!(["https://descriptions.example.invalid/schemas/common.json"])
+    );
+}
+
+#[tokio::test]
+async fn an_existing_binding_reports_the_external_schema_after_replacement() {
+    let mut api = json!({"openapi":"3.1.0","info":{"title":"Lots","version":"1"},"paths":{"/lots":{"get":{"operationId":"lots","responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"type":"object"}}}}}}}}});
+    let held = pulled(&OpenApi::default(), &api.to_string()).await;
+    api["paths"]["/lots"]["get"]["responses"]["200"]["content"]["application/json"]["schema"] =
+        json!({"$ref":"lots.json#/Lot"});
+    let mut obi: Value = serde_json_compat::from_str(&held.text()).unwrap();
+    obi["sources"][sdk::SOURCE]["data"]["document"] = api;
+    let checked = sdk::pull_document(
+        &OpenApi::default(),
+        sdk::conformant(&obi.to_string()),
+        sdk::SOURCE,
+    )
+    .await
+    .ok()
+    .unwrap();
+    let report = &sdk::result_json(&checked.result)["report"];
+    assert_eq!(report["exhaustive"], false);
+    let files = json!(["https://descriptions.example.invalid/lots.json"]);
+    assert_eq!(
+        report["limitation"]["details"]["inventory"]["requiredResources"],
+        files
+    );
+    assert_eq!(
+        report["existing"][0]["notices"][0]["details"]["inventory"]["requiredResources"],
+        files
     );
 }
