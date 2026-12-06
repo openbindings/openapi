@@ -1795,3 +1795,33 @@ async fn a_member_newly_required_at_any_depth_is_breaking() {
         assert_eq!(entry["change"], change, "{after}");
     }
 }
+
+#[tokio::test]
+async fn additions_use_the_schema_names_established_by_existing_bindings() {
+    let (mut api, mut doc) = shared_pick_slip().await;
+    api["paths"]["/new"] = api["paths"]["/item"].clone();
+    api["paths"]["/new"]["get"]["operationId"] = json!("newItem");
+    let response =
+        &mut api["paths"]["/new"]["get"]["responses"]["200"]["content"]["application/json"];
+    response["schema"] = json!({"$ref":"#/components/schemas/Batch"});
+    api["components"]["schemas"]["Batch"] =
+        json!({"type":"array","items":{"$ref":"#/components/schemas/PickSlip"}});
+    doc["sources"]["api"]["data"]["document"] = api;
+    let (result, _) = report(sdk::conformant(&doc.to_string())).await;
+    assert_eq!(
+        result["additions"]["schemas"]["Batch"]["items"],
+        json!({"$ref":"#/schemas/DeskTicket"})
+    );
+    assert!(
+        result["additions"]["schemas"].get("PickSlip").is_none(),
+        "{result}"
+    );
+    doc["sources"]["api"]["data"]["document"]["paths"]["/new"]["get"]["responses"]["200"]["content"]
+        ["application/json"]["schema"] = json!({"$ref":"#/components/schemas/PickSlip"});
+    let (result, _) = report(sdk::conformant(&doc.to_string())).await;
+    assert_eq!(
+        result["additions"]["operations"]["newItem"]["output"],
+        json!({"$ref":"#/schemas/DeskTicket"})
+    );
+    assert!(result["additions"].get("schemas").is_none(), "{result}");
+}

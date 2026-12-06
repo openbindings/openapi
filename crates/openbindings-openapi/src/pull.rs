@@ -397,17 +397,47 @@ impl<T> OpenApi<T> {
             projections,
             relocated,
         )?;
+        // Judge the matched bindings first. Their references can establish names for
+        // additions. Unmatched bindings can then compare against the additions.
+        let order: Vec<_> = matches
+            .bindings
+            .iter()
+            .map(|(_, target)| matches!(target, targets::Bound::Target(..)))
+            .collect();
+        let (matched, unmatched) = matches
+            .bindings
+            .into_iter()
+            .partition(|(_, target)| matches!(target, targets::Bound::Target(..)));
+        pull.account_existing(matched, &binding_projections, &renamed_parts)?;
+        let names = if matches.bound.len() < prepared.units.len() {
+            pull.schema_correspondences()?.names()?
+        } else {
+            BTreeMap::new()
+        };
         for index in 0..prepared.units.len() {
             check(control)?;
             if !matches.bound.contains(&index) {
-                pull.offer(index)?;
+                pull.offer(index, &names)?;
             }
         }
-        pull.account_existing(matches.bindings, &binding_projections, &renamed_parts)?;
+        let matched = std::mem::take(&mut pull.existing);
+        pull.account_existing(unmatched, &binding_projections, &renamed_parts)?;
+        let mut matched = matched.into_iter();
+        let mut unmatched = std::mem::take(&mut pull.existing).into_iter();
+        pull.existing = order
+            .into_iter()
+            .map(|was_matched| {
+                if was_matched {
+                    matched.next().unwrap()
+                } else {
+                    unmatched.next().unwrap()
+                }
+            })
+            .collect();
         #[cfg(test)]
         self.comparisons
             .fetch_add(pull.compared.get(), std::sync::atomic::Ordering::Relaxed);
-        pull.finish(self.options.result_bytes)
+        pull.finish(self.options.result_bytes, &names)
     }
 }
 
@@ -2088,7 +2118,7 @@ impl<'a> Pull<'a> {
     }
 
     /// Offer one target no existing binding of the source binds.
-    fn offer(&mut self, index: usize) -> Result<(), Error> {
+    fn offer(&mut self, index: usize, names: &BTreeMap<String, String>) -> Result<(), Error> {
         let unit = &self.prepared.units[index];
         let key = match unit.key.as_deref() {
             Some(key) if !self.key_prefix.is_empty() => {
@@ -2148,7 +2178,8 @@ impl<'a> Pull<'a> {
         let part_choices = projection.part_choices.clone();
         let cookie_context = projection.cookie_context;
         let other_success_headers = projection.other_success_headers;
-        let reached = self.reach(index, true, true);
+        let mut reached = self.reach(index, true, true);
+        reached.retain(|key| !names.contains_key(key));
         let (realized, reused) = match self.interface.operation_identified_by(key) {
             None => {
                 // An addition never claims the author's shape: every schema it needs that
@@ -2175,7 +2206,7 @@ impl<'a> Pull<'a> {
                         }
                     }
                 }
-                let operation = self.operation(index)?;
+                let operation = self.operation(index, names)?;
                 self.operations.insert(key.to_owned(), (index, operation));
                 self.needed.extend(reached.iter().cloned());
                 (key.to_owned(), false)
@@ -2525,7 +2556,7 @@ impl<'a> Pull<'a> {
     }
     /// The operation a pull adds for target `index`: the Operation Object's documentation,
     /// the natural input and the output the success responses yield.
-    fn operation(&self, index: usize) -> Result<Json, Error> {
+    fn operation(&self, index: usize, names: &BTreeMap<String, String>) -> Result<Json, Error> {
         let unit = &self.prepared.units[index];
         let Some(Ok(projection)) = &self.projections[index] else {
             return Err(Error::new(ErrorKind::Limit, "result-limit"));
@@ -2544,9 +2575,21 @@ impl<'a> Pull<'a> {
                 array(tags.iter().map(|t| text(t)).collect::<Result<_, _>>()?)?,
             );
         }
-        fields.insert("input", Json(projection.input.clone()));
-        if let Some(output) = &projection.output {
-            fields.insert("output", Json(output.clone()));
+        for (side, original) in [
+            ("input", Some(&projection.input)),
+            ("output", projection.output.as_ref()),
+        ] {
+            if let Some(original) = original {
+                let schema = self
+                    .offered
+                    .at(&format!("/operations/u{index}/{side}"))
+                    .expect("projected side");
+                let named = renames::named(schema, names, &self.sides, self.control)?;
+                fields.insert(
+                    side,
+                    Json(named.map_or_else(|| original.clone(), |v| v.text().to_owned())),
+                );
+            }
         }
         object(fields)
     }
@@ -2554,7 +2597,7 @@ impl<'a> Pull<'a> {
     /// Account for conflicting evidence before writing any schema proposal. Pairs reached
     /// through another pair's schema are observed once, so cycles do not repeat work.
     fn schema_correspondences(&self) -> Result<renames::Correspondences, Error> {
-        let mut matches = self.correspondences.take();
+        let mut matches = self.correspondences.borrow().clone();
         let mut pending: Vec<_> = matches.pairs().collect();
         let mut scanned = BTreeSet::new();
         pending.extend(
@@ -2584,7 +2627,11 @@ impl<'a> Pull<'a> {
         Ok(matches)
     }
 
-    fn finish(mut self, limit: usize) -> Result<PullResult, Error> {
+    fn finish(
+        mut self,
+        limit: usize,
+        names: &BTreeMap<String, String>,
+    ) -> Result<PullResult, Error> {
         // An existing schema is listed once, at the name its dependent references use.
         let matches = self.schema_correspondences()?;
         let mut work: Vec<_> = self
@@ -2705,7 +2752,15 @@ impl<'a> Pull<'a> {
             if !self.has_schema(key)
                 && let Some(relocated) = self.relocated.get(key)
             {
-                added_schemas.insert(key.clone(), Json(relocated.schema.clone()));
+                let schema = self
+                    .offered
+                    .at(&format!("/schemas/{key}"))
+                    .expect("relocated schema");
+                let named = renames::named(schema, names, &self.sides, self.control)?;
+                added_schemas.insert(
+                    key.clone(),
+                    Json(named.map_or_else(|| relocated.schema.clone(), |v| v.text().to_owned())),
+                );
             }
         }
         for name in &self.prepared.webhooks {
