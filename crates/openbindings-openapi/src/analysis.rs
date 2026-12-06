@@ -493,6 +493,24 @@ pub(crate) fn response_defect(
             && v.location().pointer == at.pointer
     };
     let responses = operation.value().get("responses")?;
+    // The client locates a Responses Object with no defined response at the
+    // object itself. A bad declaration under a defined key has its own location.
+    if diagnostic.code() == Code::InvalidDeclaration
+        && responses.source_context().id == source
+        && responses.location().pointer == at.pointer
+        && responses.members().is_some_and(|mut members| {
+            members.all(|(key, _)| {
+                !matches!(
+                    key.as_bytes(),
+                    b"default"
+                        | [b'1'..=b'5', b'0'..=b'9', b'0'..=b'9']
+                        | [b'1'..=b'5', b'X', b'X']
+                )
+            })
+        })
+    {
+        return Some("The Responses Object has no defined response key (OA31-023).");
+    }
     for (_, declaration) in responses.members()? {
         let Ok(response) = resolved(document, &declaration, ReferenceKind::Response) else {
             continue;

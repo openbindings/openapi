@@ -213,11 +213,80 @@ async fn a_malformed_parameter_declaration_is_excluded_naming_it() {
 }
 
 #[tokio::test]
+async fn undefined_response_keys_are_notes_on_added_and_current_bindings() {
+    for (kind, version) in [(KIND_30, "3.0.3"), (KIND_31, "3.1.2")] {
+        let yaml = format!(
+            r#"openapi: {version}
+info: {{title: Responses, version: '1'}}
+servers: [{{url: 'https://api.example.test'}}]
+paths:
+  /a:
+    post:
+      operationId: createA
+      responses:
+        200: {{description: ok}}
+        404.0: {{description: missing}}
+        4xx: {{$ref: 'ignored.yaml'}}
+        x-example: {{description: extension}}
+  /b:
+    get:
+      operationId: getB
+      responses:
+        '200': {{description: ok}}
+"#
+        );
+        let provider = OpenApi::default();
+        let first = sdk::pull_new(&provider, kind, &sdk::source_data(&json!(yaml), None))
+            .await
+            .ok()
+            .unwrap();
+        assert!(first.exhaustive() && first.complete());
+        assert_eq!(first.targets(), 2);
+        let report = &sdk::result_json(&first.result)["report"];
+        assert!(added(report, "getB").get("lossy").is_none());
+        let added = added(report, "createA");
+
+        let second = sdk::pull_document(&provider, first.document, sdk::SOURCE)
+            .await
+            .ok()
+            .unwrap();
+        assert!(second.exhaustive() && second.complete());
+        let report = sdk::result_json(&second.result);
+        let current = report["report"]["existing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["binding"] == "createA.api")
+            .unwrap();
+        assert_eq!(current["status"], "current");
+        for (notes, code) in [
+            (&added["lossy"], "reasonCode"),
+            (&current["notices"], "code"),
+        ] {
+            let notes = notes.as_array().unwrap();
+            assert_eq!(notes.len(), 2);
+            for key in ["404.0", "4xx"] {
+                let message = format!(
+                    r#"Pull ignores the undefined Responses Object key "{key}" (OA31-023)."#
+                );
+                assert!(
+                    notes.iter().any(|note| note[code]
+                        == "openbindings.openapi.response-key-ignored"
+                        && note["message"] == message),
+                    "{notes:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn malformed_response_media_dependencies_are_excluded_at_their_declarations() {
     for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
         let document = description(
             version,
             json!({
+                "/undefined":{"get":{"responses":{"404.0":{"description":"missing"}}}},
                 "/scalar":{"get":{"responses":{"200":7}}},
                 "/content":{"get":{"responses":{"200":{"description":"ok","content":"oops"}}}},
                 "/media":{"get":{"responses":{"200":{"description":"ok","content":{"application/json":"oops"}}}}},
@@ -236,6 +305,11 @@ async fn malformed_response_media_dependencies_are_excluded_at_their_declaration
         assert!(pulled.complete());
         let report = &sdk::result_json(&pulled.result)["report"];
         for (target, pointer, phrase) in [
+            (
+                "undefined",
+                "/paths/~1undefined/get/responses",
+                "no defined response key",
+            ),
             (
                 "scalar",
                 "/paths/~1scalar/get/responses/200",

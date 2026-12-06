@@ -1416,6 +1416,14 @@ impl<'a> Projector<'a> {
         let mut part_choices = Vec::new();
         let mut body_reason = None;
         let mut notes = Vec::new();
+        for key in &d.ignored_response_keys {
+            let message = format!(
+                "Pull ignores the undefined Responses Object key {} (OA31-023).",
+                crate::stop::quoted(key)
+            );
+            self.charge(message.len())?;
+            notes.push(("response-key-ignored", message));
+        }
         for &index in &profile.distinct {
             let alternative = &profile.security[index];
             if alternative

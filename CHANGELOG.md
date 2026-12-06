@@ -2,6 +2,10 @@
 
 ## Working draft
 
+- Pull reports undefined Responses Object keys as notes (A13, OA31-023).
+  An operation with a defined response stays available. If no defined response
+  key remains, the report excludes that target and the pull stays exhaustive.
+
 - Cold invocation and preflight prepare the bound operation. Pull and source checks still prepare the complete inventory and share the admitted graph (O53, AL-155).
 
 - Pull reports each Path Item blocked by a missing file and keeps a relative resource name when the entry has no location (O16, AL-050).
