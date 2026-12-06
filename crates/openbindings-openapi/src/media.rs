@@ -245,22 +245,33 @@ impl Media {
     pub fn rank(&self, media: &Self) -> Option<(u8, usize)> {
         #[cfg(test)]
         KEYS.with(|c| c.set(c.get() + 1));
-        let rank = if self.kind == "*" {
-            0
-        } else if self.kind != media.kind {
-            return None;
-        } else if self.subtype == media.subtype {
-            3
-        } else if self.subtype == "*" {
-            1
-        } else if self.suffix_key() && media.subtype.ends_with(&self.subtype[1..]) {
-            2
-        } else {
-            return None;
-        };
+        let rank = self.type_rank(media)?;
         self.parameters
             .iter()
             .all(|(n, v)| media.parameter(n) == Some(v.as_str()))
+            .then_some((rank, self.parameters.len()))
+    }
+    fn type_rank(&self, media: &Self) -> Option<u8> {
+        if self.kind == "*" {
+            Some(0)
+        } else if self.kind != media.kind {
+            None
+        } else if self.subtype == media.subtype {
+            Some(3)
+        } else if self.subtype == "*" {
+            Some(1)
+        } else if self.suffix_key() && media.subtype.ends_with(&self.subtype[1..]) {
+            Some(2)
+        } else {
+            None
+        }
+    }
+    /// A response selector constrains only the parameters it names (OA31-105).
+    pub fn response_rank(&self, choice: &Self) -> Option<(u8, usize)> {
+        let rank = self.type_rank(choice)?;
+        choice
+            .parameters()
+            .all(|(name, value)| self.parameter(name).is_none_or(|v| v == value))
             .then_some((rank, self.parameters.len()))
     }
     /// A multipart choice must equal a concrete alternative, parameters included. A
@@ -276,9 +287,16 @@ impl Media {
     /// lowercase `charset` value, parameters in ascending order of name, `; ` between, and a
     /// value quoted only when a token cannot hold it.
     pub fn canonical(&self) -> String {
-        let mut parameters: Vec<_> = self.parameters.iter().collect();
-        parameters.sort();
+        self.canonical_with(|_| true)
+    }
+    pub fn canonical_with(&self, keep: impl Fn(&str) -> bool) -> String {
         let mut out = format!("{}/{}", self.kind, self.subtype);
+        let mut parameters: Vec<_> = self
+            .parameters
+            .iter()
+            .filter(|(name, _)| keep(name))
+            .collect();
+        parameters.sort();
         for (name, value) in parameters {
             out.push_str("; ");
             out.push_str(name);
@@ -395,7 +413,16 @@ impl ResponseMedia {
     pub fn supports(&self, selected: &Media) -> bool {
         self.covering(200..300)
             .iter()
-            .any(|key| Media::parse(key).is_some_and(|m| m.rank(selected).is_some()))
+            .any(|key| Media::parse(key).is_some_and(|m| m.response_rank(selected).is_some()))
+    }
+    pub fn broadens_key(&self, selected: &Media) -> bool {
+        self.covering(200..300).iter().any(|key| {
+            Media::parse(key).is_some_and(|m| {
+                m.response_rank(selected).is_some()
+                    && m.parameters()
+                        .any(|(name, _)| selected.parameter(name).is_none())
+            })
+        })
     }
     pub fn accept(
         &self,

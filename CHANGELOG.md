@@ -2,6 +2,10 @@
 
 ## Working draft
 
+- A binding can omit declared media parameters from `responseMedia`. Pull keeps
+  the authored selection and judges its output. A parameter-only response mismatch
+  names the shorter selection that accepts it (panel 8 row 13, A5, OA31-105).
+
 - Pull can judge a shared schema when its reference remains a whole branch
   of a combinator and an author inlines another branch (panel 8, O8).
 

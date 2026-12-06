@@ -274,6 +274,8 @@ pub(crate) struct Relocated {
 
 /// What a pull offers for one target.
 pub(crate) struct Projection {
+    /// This variant projects the binding's own request representation.
+    pub authored_body: bool,
     pub input: String,
     pub output: Option<String>,
     /// The binding data, without `x-` members: `{path, method, media?, input}`, whose
@@ -1352,6 +1354,7 @@ impl<'a> Projector<'a> {
         unit: &Unit,
         profile: &Profile,
         binding: Option<&crate::binding::BindingData<'_>>,
+        response: Option<&Media>,
     ) -> Result<Result<Projection, &'static str>, Error> {
         let d = match unit.operation.describe_with_cancellation(self.cancellation) {
             Ok(d) => d,
@@ -1725,6 +1728,14 @@ impl<'a> Projector<'a> {
         let mut output_emit = Emit::default();
         let (selected, output) = if method == "head" {
             (None, None)
+        } else if let Some(choice) = response {
+            let output = self.output(
+                &d,
+                OutputMedia::Selected(choice),
+                &mut output_emit,
+                &mut losses,
+            )?;
+            (Some(choice.clone()), output)
         } else {
             self.project_response(&d, &mut output_emit, &mut losses, &mut notes)?
         };
@@ -1800,6 +1811,7 @@ impl<'a> Projector<'a> {
                 .saturating_add(external_output_reference.as_ref().map_or(0, String::len)),
         )?;
         Ok(Ok(Projection {
+            authored_body: binding.is_some(),
             input,
             output,
             data,
@@ -2338,10 +2350,19 @@ impl<'a> Projector<'a> {
                     .iter()
                     .flat_map(|v| v.members().into_iter().flatten())
             };
-            let rank = |key: &str| selected.and_then(|choice| Media::parse(key)?.rank(choice));
-            let best = selected.and_then(|_| entries().filter_map(|(key, _)| rank(key)).max());
+            // A key whose parameters the selector already requires always applies.
+            // More specific compatible keys can apply when the service sends extra parameters.
+            let guaranteed = selected.and_then(|choice| {
+                entries()
+                    .filter_map(|(key, _)| Media::parse(key)?.rank(choice))
+                    .max()
+            });
             for (key, object) in entries() {
-                if selected.is_some() && (best.is_none() || rank(key) != best) {
+                if let Some(choice) = selected
+                    && !Media::parse(key)
+                        .and_then(|m| m.response_rank(choice))
+                        .is_some_and(|rank| guaranteed.is_none_or(|best| rank >= best))
+                {
                     continue;
                 }
                 if let OutputMedia::Common(first) = media
@@ -2428,7 +2449,11 @@ impl<'a> Projector<'a> {
         {
             losses.insert(MEDIA_LOSS);
         }
-        let text = parsed.kind() == "text" || parsed.parameter("charset").is_some();
+        let text = parsed.kind() == "text"
+            || parsed.parameter("charset").is_some()
+            || declared
+                .as_ref()
+                .is_some_and(|m| m.parameter("charset").is_some());
         Ok(J::string(!text))
     }
     /// Whether the declared type at this schema or its static reference target
@@ -2937,7 +2962,10 @@ mod tests {
         let mut projector = Projector::new(prepared, &NEVER, cancellation, usize::MAX, &limits);
         let unit = &prepared.units[0];
         let profile = unit.profile.as_ref().unwrap();
-        let projection = projector.project(unit, profile, None).unwrap().unwrap();
+        let projection = projector
+            .project(unit, profile, None, None)
+            .unwrap()
+            .unwrap();
         (projector, projection)
     }
 

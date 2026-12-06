@@ -2882,6 +2882,97 @@ async fn a_single_json_success_refuses_html_and_proposes_the_selector_on_refresh
 }
 
 #[tokio::test]
+async fn pull_keeps_a_broader_response_media_and_the_service_can_send_a_new_profile() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let full = "application/json; charset=utf-8; profile=v1";
+        let shorter = "application/json; charset=utf-8";
+        let received = "application/json; CHARSET=UTF-8; profile=v2";
+        let api = json!({"openapi":version,"info":{"title":"Summary","version":"1"},
+        "servers":[{"url":"https://example.test"}],
+        "paths":{"/summary":{"get":{"operationId":"summary","responses":{"200":{
+            "description":"ok","content":{(full):{"schema":{"type":"object"}}}
+        }}}}}});
+        let doc = pulled(kind, &api.to_string()).await;
+        assert_eq!(Offer::new(&doc).data("summary")["responseMedia"], full);
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(
+            seen.clone(),
+            reply(200, Some(received), r#"{"title":"Ada"}"#),
+        ));
+        let (result, why) = sdk::diagnosed(
+            &provider,
+            BindingRequest::new(doc.document.clone(), "summary.api"),
+            &["{}"],
+        )
+        .await;
+        assert_eq!(seen.borrow()[0].header("accept"), Some(full));
+        assert_eq!(
+            result.unwrap_err().code(),
+            openbindings_openapi::CODE_RESPONSE
+        );
+        let message = why.unwrap().to_string();
+        assert!(message.contains(&format!(r#"Only the media parameters differ. To accept this response, keep "{shorter}" as the binding's responseMedia"#)), "{message}");
+        for choice in [shorter, "application/json"] {
+            let held = edit(
+                &doc.document,
+                &[Edit::set(
+                    &["bindings", "summary.api", "data", "responseMedia"],
+                    value(&json!(choice)),
+                )],
+            );
+            let (result, _) = report(held.clone()).await;
+            assert_eq!(
+                entry(&result, "summary.api")["status"],
+                "current",
+                "{result}"
+            );
+            let (wire, values) = run(
+                &held,
+                "summary",
+                "{}",
+                None,
+                reply(200, Some(received), r#"{"title":"Ada"}"#),
+            )
+            .await;
+            assert_eq!(wire.header("accept"), Some(choice));
+            assert_eq!(values, [r#"{"title":"Ada"}"#]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn broadening_a_profile_includes_each_success_schema_the_binding_accepts() {
+    let api = json!({"openapi":"3.1.2","info":{"title":"Lookup","version":"1"},
+    "paths":{"/lookup":{"get":{"operationId":"lookup","responses":{"200":{"description":"ok",
+        "content":{
+            "application/json; profile=a":{"schema":{"type":"integer"}},
+            "application/json; profile=b":{"schema":{"type":"string"}},
+            "text/plain":{}
+        }}}}}}});
+    let pulled = pulled(KIND_31, &api.to_string()).await;
+    let offer = Offer::new(&pulled);
+    assert_eq!(
+        offer.data("lookup")["responseMedia"],
+        "application/json; profile=a"
+    );
+    let held = edit(
+        &pulled.document,
+        &[Edit::set(
+            &["bindings", "lookup.api", "data", "responseMedia"],
+            value(&json!("application/json")),
+        )],
+    );
+    let (result, _) = report(held).await;
+    let row = entry(&result, "lookup.api");
+    assert_eq!(row["status"], "stale", "{row}");
+    assert_eq!(
+        row["proposal"]["output"],
+        json!({"anyOf":[{"type":"integer"},{"type":"string"}]})
+    );
+    assert!(row["proposal"].get("data").is_none());
+}
+
+#[tokio::test]
 async fn an_unmatched_response_media_has_a_repair_and_a_refusal_notice() {
     let api = json!({"openapi":"3.1.2","info":{"title":"Books","version":"1"},"paths":{"/book":{"get":{"operationId":"book","responses":{"200":{"description":"ok","content":{"application/json; profile=v1":{}}}}}}}});
     let held = pulled(KIND_31, &api.to_string()).await;
@@ -2889,7 +2980,7 @@ async fn an_unmatched_response_media_has_a_repair_and_a_refusal_notice() {
         &held.document,
         &[Edit::set(
             &["bindings", "book.api", "data", "responseMedia"],
-            value(&json!("application/json")),
+            value(&json!("application/json; profile=v2")),
         )],
     );
     let (refresh, _) = report(held).await;

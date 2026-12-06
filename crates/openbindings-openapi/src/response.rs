@@ -483,19 +483,24 @@ fn value(
     if let Some(selected) = selected
         && (!needed.is_empty() || !selected.same_type(media.kind, media.subtype))
     {
-        return Err(Unread::Content(
-            ResponseReason::ResponseMediaMismatch,
-            format!(
-                "its media type {} does not match the binding's responseMedia {} (OA31-117)",
-                crate::stop::quoted(
-                    &received
-                        .iter()
-                        .map(|&octet| char::from(octet))
-                        .collect::<String>()
-                ),
-                crate::stop::quoted(&selected.canonical())
+        let mut why = format!(
+            "its media type {} does not match the binding's responseMedia {} (OA31-117)",
+            crate::stop::quoted(
+                &received
+                    .iter()
+                    .map(|&octet| char::from(octet))
+                    .collect::<String>()
             ),
-        ));
+            crate::stop::quoted(&selected.canonical())
+        );
+        if selected.same_type(media.kind, media.subtype) {
+            let shorter = selected.canonical_with(|name| !needed.contains_key(name));
+            why.push_str(&format!(
+                ". Only the media parameters differ. To accept this response, keep {} as the binding's responseMedia",
+                crate::stop::quoted(&shorter)
+            ));
+        }
+        return Err(Unread::Content(ResponseReason::ResponseMediaMismatch, why));
     }
     if media.is_json() {
         json(content, limits).map_err(|unread| match unread {
