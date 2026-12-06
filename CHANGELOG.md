@@ -2,6 +2,9 @@
 
 ## Working draft
 
+- Pull lists the declared parameters an authored member map leaves out in one notice
+  per binding (panel 7 row 6, A8, AL-041).
+
 - Pull writes `responseMedia` for a single concrete success representation. Existing
   bindings get a proposal adding it. Exact 2xx and `2XX` media take precedence over
   `default`. A matching `default` schema can still contribute to the output. A media

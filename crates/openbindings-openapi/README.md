@@ -1850,6 +1850,7 @@ The author decides whether to mark an existing operation or binding deprecated
 | A binding for which pull finds no matching target | `unmatched`, `target-absent` |
 | Any other data | `unmatched`, `binding-data-unrecognized` |
 | A target the source marks `deprecated: true` | `notices` includes `openbindings.openapi.deprecated-operation` |
+| An authored member map that leaves out declared parameters | `notices` includes one `openbindings.openapi.parameters-not-mapped` notice listing the parameters by location and name |
 
 Pull uses the SDK's directional schema comparison to classify an established difference.
 The existing operation is the target contract and the proposed realization is the candidate.

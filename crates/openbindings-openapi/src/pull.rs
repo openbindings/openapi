@@ -904,6 +904,17 @@ impl<'a> Pull<'a> {
                         ]))?;
                         notices.push(notice);
                     }
+                    if let Some(Ok(projection)) = &self.projections[index] {
+                        if let Ok(profile) = &unit.profile
+                            && let Some(data) = binding.data()
+                            && let Ok(data) = BindingData::read(data.view())
+                            && let Some(map) = data.input
+                            && !generated_map(map, projection, profile)
+                            && let Some(notice) = self.unmapped_parameters(map, profile)?
+                        {
+                            notices.push(notice);
+                        }
+                    }
                     entry
                 }
             };
@@ -929,6 +940,65 @@ impl<'a> Pull<'a> {
             self.existing.push(entry);
         }
         Ok(())
+    }
+
+    /// One notice naming the declared slots an authored map leaves out.
+    fn unmapped_parameters(
+        &self,
+        map: JsonRef<'_>,
+        profile: &analysis::Profile,
+    ) -> Result<Option<Json>, Error> {
+        let mut parameters = Vec::new();
+        let mut names = Vec::new();
+        let mut bytes = 0usize;
+        for (location, declared) in &profile.parameters {
+            check(self.control)?;
+            let slots: BTreeSet<_> = map
+                .get(location)
+                .and_then(|v| v.members())
+                .into_iter()
+                .flatten()
+                .filter_map(|slot| slot.name.as_str())
+                .map(|name| {
+                    if *location == "header" {
+                        Cow::Owned(name.to_ascii_lowercase())
+                    } else {
+                        Cow::Borrowed(name)
+                    }
+                })
+                .collect();
+            for name in declared
+                .keys()
+                .filter(|name| !slots.contains(name.as_str()))
+            {
+                check(self.control)?;
+                let label = format!("{location} {}", crate::stop::quoted(name));
+                let parameter = object(BTreeMap::from([
+                    ("in", text(location)?),
+                    ("name", text(name)?),
+                ]))?;
+                bytes = bytes.saturating_add(label.len() + parameter.0.len() + 2);
+                self.room(bytes)?;
+                names.push(label);
+                parameters.push(parameter);
+            }
+        }
+        let message = match names.as_slice() {
+            [] => return Ok(None),
+            [name] => format!("The member map leaves out the declared {name} parameter."),
+            _ => format!(
+                "The member map leaves out the declared parameters {}.",
+                names.join(", ")
+            ),
+        };
+        Ok(Some(object(BTreeMap::from([
+            ("code", text(&crate::qualified("parameters-not-mapped"))?),
+            ("message", text(&message)?),
+            (
+                "details",
+                object(BTreeMap::from([("parameters", array(parameters)?)]))?,
+            ),
+        ]))?))
     }
 
     /// The newly added bindings that an alias of this operation would let pull reuse.
@@ -1879,6 +1949,7 @@ impl<'a> Pull<'a> {
                     && let Some(reason) = &body_reason
                 {
                     message = format!("{reason} The input leaves out the optional body.");
+
                 }
                 let mut loss = BTreeMap::from([
                     ("reasonCode", text(&crate::qualified(code))?),
