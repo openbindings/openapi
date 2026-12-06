@@ -1010,7 +1010,10 @@ impl<'a> Pull<'a> {
                             ]))?);
                         }
                         for (code, message) in &projection.notes {
-                            if *code == "security-alternative-unavailable" {
+                            if matches!(
+                                *code,
+                                "security-alternative-unavailable" | "text-body-type"
+                            ) {
                                 notices.push(object(BTreeMap::from([
                                     ("code", text(&crate::qualified(code))?),
                                     ("message", text(message)?),

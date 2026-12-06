@@ -1478,12 +1478,14 @@ async fn the_binding_s_selected_media_determines_its_projected_input() {
                 "operationId": "createNote",
                 "requestBody": {"required": true, "content": {
                     "application/json": {"schema": {"type": "object"}},
-                    "text/plain": {"schema": {"type": "string"}}
+                    "text/plain": {"schema": {"type": "string"}},
+                    "text/xml": {"schema": {"$ref": "#/components/schemas/Payload"}}
                 }},
                 "responses": {"204": {"description": "ok"}}
             }}
         }
     });
+    api["components"] = json!({"schemas":{"Payload":{"type":"object"}}});
     let document = sdk::pull_new(&OpenApi::default(), KIND_31, &data(&api.to_string()))
         .await
         .ok()
@@ -1540,6 +1542,15 @@ async fn the_binding_s_selected_media_determines_its_projected_input() {
         json!({"path": "/notes/{id}/text", "method": "put", "media": "text/plain; charset=utf-8",
             "input": {"path": {"id": "id"}, "query": {"draft": "draft"}, "body": "body"}})
     );
+    let xml = edit(&document, &[media("createNote.api", "text/xml")]);
+    let (result, _) = report(xml).await;
+    let create = entry(&result, "createNote.api");
+    assert_eq!(create["status"], "stale");
+    assert_eq!(
+        create["proposal"]["input"]["properties"]["body"],
+        json!({"type":"string"})
+    );
+    assert!(create.to_string().contains("text-body-type"));
     let other = edit(&document, &[media("createNote.api", "text/plain")]);
     let (result, _) = report(other.clone()).await;
     let create = entry(&result, "createNote.api");

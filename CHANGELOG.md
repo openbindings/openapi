@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- Pull judges a text body as a string when its schema excludes strings and explains the media type's input (A2, AL-041).
+
 - A binding can omit declared media parameters from `responseMedia`. Pull keeps
   the authored selection and judges its output. A parameter-only response mismatch
   names the shorter selection that accepts it (panel 8 row 13, A5, OA31-105).

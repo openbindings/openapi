@@ -1621,10 +1621,12 @@ impl<'a> Projector<'a> {
                 // Text is sent as a string, whatever its schema says: a schema constraining
                 // more than that is left out, and disclosed.
                 (Row::Text, schema, _) => {
-                    if let Some(schema) = schema
-                        && let Some(keyword) = self.non_string_constraint(&schema.value)?
-                    {
-                        own.omit(&keyword);
+                    if let Some(schema) = schema {
+                        if self.excludes_type(&schema.value, "string", ValueKind::String)? {
+                            notes.push(("text-body-type", "This media type sends the body as a string (OA31-073). The declared schema excludes strings.".into()));
+                        } else if let Some(keyword) = self.non_string_constraint(&schema.value)? {
+                            own.omit(&keyword);
+                        }
                     }
                     Some(J::string(false))
                 }
