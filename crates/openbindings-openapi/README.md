@@ -78,8 +78,9 @@ an absent binding have no adapter diagnostic.
 A host's OpenAPI module can downcast the error to `OpenApiDiagnostic`. Its `refusal()`
 gives the refusal code, `class()` gives the OA31-135 class when known, and `limit()`
 names a bound that stopped the call. The error's `source()` gives the structured client
-diagnostic when the transport or redirect step supplied one. The native client groups
-connection and TLS establishment failures together.
+diagnostic when the transport or redirect step supplied one. The diagnostic names DNS
+resolution failure, connection refusal or TLS establishment failure when the native
+client identifies the cause. Other connect-stage failures share one sentence.
 
 For an unmapped status or an unreadable final response, `response()` gives the
 OA31-134 facts. A complete redirect at the redirect limit also supplies its response.

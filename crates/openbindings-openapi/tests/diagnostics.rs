@@ -59,6 +59,72 @@ fn input(text: &str) -> JsonValue {
     JsonValue::parse(text).unwrap()
 }
 
+async fn assert_connect_diagnostic(detail: &'static str, sentence: &str) {
+    use openbindings_openapi::{
+        Cancellation,
+        transport::{HostCapabilities, PreparedRequest, TransportResult, UploadState},
+    };
+    let provider = OpenApi::default().with_transport(
+        move |request: PreparedRequest, cancellation: Cancellation| async move {
+            request
+                .invoke(
+                    cancellation,
+                    &HostCapabilities::programmable(),
+                    |_, _| async move {
+                        TransportResult {
+                            upload: UploadState::Unknown,
+                            response: None,
+                            error_detail: Some(detail.into()),
+                        }
+                    },
+                )
+                .await
+        },
+    );
+    let request = request(json!({"path":"/items/mine","method":"get"}), None, KIND_31);
+    let (result, diagnostic) = sdk::diagnosed(&provider, request, &["{}"]).await;
+    assert_eq!(result.unwrap_err().code(), "ERR_EXECUTION_FAILED");
+    let diagnostic = diagnostic.unwrap();
+    assert_eq!(diagnostic.to_string(), sentence);
+    assert!(sdk::openapi(&diagnostic).response().is_none());
+}
+
+#[tokio::test]
+async fn dns_failure_names_resolution() {
+    assert_connect_diagnostic(
+        "DNS resolution failed",
+        "DNS resolution failed before the transport sent the request.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn connection_refusal_names_the_connection() {
+    assert_connect_diagnostic(
+        "connection refused",
+        "The connection was refused before the transport sent the request.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn tls_failure_names_session_establishment() {
+    assert_connect_diagnostic(
+        "TLS establishment failed",
+        "The transport could not establish a TLS session before sending the request.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_unclassified_connect_failure_keeps_its_sentence() {
+    assert_connect_diagnostic(
+        "connection or TLS establishment failed",
+        "The transport could not establish the connection or TLS session.",
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn a_style_parameter_explains_an_empty_object_or_names_a_nested_member() {
     let document = json!({"openapi":"3.1.2","info":{"title":"Pets","version":"1"},
