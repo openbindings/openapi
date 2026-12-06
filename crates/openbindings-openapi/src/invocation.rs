@@ -889,7 +889,7 @@ fn prepare_request<T>(
     let templated = data.path.contains('{');
     if templated
         && let Some(key) = request::expanded_path(data.path, &native, profile, &options.limits)?
-            .and_then(|path| p.concrete.get(&path))
+            .and_then(|path| p.concrete_paths().get(&path))
     {
         return Err(collision(data.path, "the input's values", key));
     }
@@ -972,7 +972,7 @@ fn prepare_request<T>(
         .0
         .map_err(|diagnostic| unbuildable(&diagnostic))?;
     // The checks made before context was read, on what the client built.
-    if templated && let Some(key) = concrete_target(prepared.target(), &base, &p.concrete) {
+    if templated && let Some(key) = concrete_target(prepared.target(), &base, p.concrete_paths()) {
         return Err(collision(data.path, "the values given", key));
     }
     // A header parameter is one field line whose value is visible US-ASCII, space and tab,
@@ -1209,7 +1209,7 @@ pub(crate) fn constant_defects<'d>(
             if data.path.contains('{')
                 && let Some(key) =
                     request::expanded_path(data.path, &constants, profile, &options.limits)?
-                        .and_then(|path| p.concrete.get(&path))
+                        .and_then(|path| p.concrete_paths().get(&path))
             {
                 return Err(collision(data.path, "its member map's constants", key));
             }

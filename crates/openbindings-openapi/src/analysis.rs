@@ -30,7 +30,7 @@ pub(crate) struct Prepared {
     /// before any templated key: a templated target whose path expands to one of them
     /// cannot be sent. Kept as the URL Standard serializes a path, with each
     /// percent-encoded triple's digits in uppercase, as the target's path is compared.
-    pub concrete: BTreeSet<String>,
+    concrete: std::sync::OnceLock<BTreeSet<String>>,
     /// Server declarations examined while preparing.
     #[cfg(test)]
     pub servers_examined: usize,
@@ -686,6 +686,20 @@ impl Profile {
     }
 }
 impl Prepared {
+    /// Only expansion of a templated target needs the normalized concrete Paths keys.
+    pub(crate) fn concrete_paths(&self) -> &BTreeSet<String> {
+        self.concrete.get_or_init(|| {
+            let paths = self.document.root().get("paths");
+            paths
+                .iter()
+                .flat_map(|p| p.members().into_iter().flatten())
+                .filter(|(key, _)| !key.contains('{'))
+                .filter_map(|(key, _)| url::Url::parse(&format!("http://paths.invalid{key}")).ok())
+                .map(|url| uppercase_escapes(url.path()))
+                .collect()
+        })
+    }
+
     /// The target a binding names by its exact Paths key and lowercase method. A method
     /// with an uppercase letter names none.
     pub fn unit(&self, path: &str, method: &str) -> Option<(usize, &Unit)> {
@@ -1057,7 +1071,6 @@ pub(crate) fn prepare(
     // Two Paths keys with the same template hierarchy are the same path to a server, so
     // neither can be told apart from the other; their targets are unusable.
     let mut hierarchies = BTreeMap::<String, Vec<Arc<str>>>::new();
-    let mut concrete = BTreeSet::new();
     let paths = root.get("paths");
     for (key, _) in paths.iter().flat_map(|p| p.members().into_iter().flatten()) {
         if key.contains('{') {
@@ -1065,9 +1078,6 @@ pub(crate) fn prepare(
             if paths.len() < 2 {
                 paths.push(Arc::from(key));
             }
-        } else if let Ok(url) = url::Url::parse(&format!("http://paths.invalid{key}")) {
-            // The key as the URL Standard serializes a path, as the target's path is.
-            concrete.insert(uppercase_escapes(url.path()));
         }
     }
     for unit in &mut units {
@@ -1095,7 +1105,7 @@ pub(crate) fn prepare(
         index,
         exhaustive,
         webhooks,
-        concrete,
+        concrete: Default::default(),
         #[cfg(test)]
         servers_examined: servers.examined,
         #[cfg(test)]
@@ -2170,5 +2180,7 @@ mod tests {
         assert!(prepared.unit("/p0", "GET").is_none());
         assert!(prepared.unit("/p0", "put").is_none());
         assert!(prepared.unit("/absent", "get").is_none());
+        assert!(prepared.concrete.get().is_none());
+        assert_eq!(prepared.concrete_paths().len(), OPERATIONS);
     }
 }
