@@ -573,3 +573,19 @@ async fn an_exhausted_client_budget_is_an_operational_failure_not_a_verdict() {
         }
     }
 }
+
+#[test]
+fn merge_key_refusals_count_all_untagged_keys() {
+    let mut yaml = String::from("x-items:\n");
+    for _ in 0..13 {
+        yaml.push_str("  - <<: {}\n    quoted: {'<<': literal}\n    value: <<\n");
+    }
+    let error = check_description_yaml(yaml.as_bytes(), &Default::default()).unwrap_err();
+    assert!(
+        error.to_string().contains(
+            r#"13 plain, untagged YAML keys "<<", the first at line 2, path "/x-items/0/<<""#
+        ),
+        "{error}"
+    );
+    assert!(check_description_yaml(b"x: {'<<': literal, value: <<}", &Default::default()).is_ok());
+}
