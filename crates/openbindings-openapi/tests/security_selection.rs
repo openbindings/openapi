@@ -1052,6 +1052,12 @@ async fn a_target_oa31_098_leaves_no_usable_alternative_is_excluded_naming_each_
         collide["get"]["parameters"] =
             json!([{"name": "x-key", "in": "header", "schema": {"type": "string"}}]);
         paths.insert("/collide".into(), collide);
+        let mut query = get(json!([{"QueryKey": []}]));
+        query["get"]["parameters"] =
+            json!([{"name":"apikey","in":"query","schema":{"type":"string"}}]);
+        paths.insert("/query".into(), query);
+        document["components"]["securitySchemes"]["QueryKey"] =
+            json!({"type":"apiKey","in":"query","name":"apikey"});
         let src = source(kind, &document, None);
         let result = sdk::pulled(&OpenApi::default(), &src.kind, &src.data).await;
         let report = sdk::result_json(&result)["report"].clone();
@@ -1068,6 +1074,10 @@ async fn a_target_oa31_098_leaves_no_usable_alternative_is_excluded_naming_each_
                 r#""CookieKey": the API key "CookieKey" goes in the header "Cookie", which an API key cannot use (OA31-104, OA31-108, OA31-114)."#,
             ),
             (
+                "query",
+                r#""QueryKey": a credential goes in the query "apikey", which a declared parameter names."#,
+            ),
+            (
                 "collide",
                 r#""Key": a credential goes in the header "x-key", which a declared parameter names; "Digest": "Digest" is an http scheme other than basic or bearer, which the kind excludes (OA31-132)."#,
             ),
@@ -1078,7 +1088,7 @@ async fn a_target_oa31_098_leaves_no_usable_alternative_is_excluded_naming_each_
                 .unwrap_or_else(|| panic!("{version} {path}: {omitted:?}"));
             assert_eq!(entry["status"], "excluded", "{version} {path}");
             assert_eq!(
-                entry["reasonCode"], "openbindings.openapi.security-header-unusable",
+                entry["reasonCode"], "openbindings.openapi.security-alternative-unusable",
                 "{version} {path}"
             );
             assert_eq!(entry["rule"], "OA31-098", "{version} {path}");

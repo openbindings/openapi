@@ -84,7 +84,11 @@ const EXCLUSIONS: [(&str, &str, &str); 27] = [
         "OA31-098",
         "Every security alternative names an http scheme other than basic or bearer, which the kind excludes.",
     ),
-    ("security-header-unusable", "OA31-098", SECURITY_UNUSABLE),
+    (
+        "security-alternative-unusable",
+        "OA31-098",
+        SECURITY_UNUSABLE,
+    ),
     (
         "server-scheme-excluded",
         "OA31-093",
@@ -2413,7 +2417,7 @@ fn explain_with_resources(
                 add(&said);
             }
         }
-        "security-header-unusable" | "security-scheme-excluded" | "security-unimplemented" => {
+        "security-alternative-unusable" | "security-scheme-excluded" | "security-unimplemented" => {
             if let Some(said) = analysis::unusable_security(document, operation, reason, control)? {
                 add(&said);
             }

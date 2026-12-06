@@ -683,7 +683,7 @@ scheme is never the anonymous one, even when it names nothing else. When no
 alternative is usable at the destination, the
 call cannot be sent and refuses; a target whose every alternative has a defect a kind
 rule names is not offered by a pull, which reports it `excluded` under `OA31-098`
-(`security-header-unusable`). A credential of the elected alternative
+(`security-alternative-unusable`). A credential of the elected alternative
 sharing a name only the input emits, a query API key named like a member of an exploded
 `form` object, cannot be sent (`credential-collision`). Election never depends on the
 input, so when context `security` names that alternative, the call refuses before any
@@ -1322,7 +1322,7 @@ location (header names compared ignoring case), an API key whose name is not a t
 header API key an API key cannot use ([fields the kinds set](#fields-the-kinds-set)), or
 a credential sharing a declared parameter's name. An operation whose every alternative
 has such a defect is not offered: OA31-098 leaves it out, so a pull reports it `excluded`
-under `OA31-098` (`openbindings.openapi.security-header-unusable`), its message naming each
+under `OA31-098` (`openbindings.openapi.security-alternative-unusable`), its message naming each
 alternative by its schemes, in document order, with the scheme, header or field at fault.
 Other supported operations survive.
 Missing runtime credentials are not schema loss or a reason to exclude an otherwise
@@ -1678,7 +1678,7 @@ every key of which is text in another charset than UTF-8 or US-ASCII, the form r
 naming the member or Encoding Object at fault, `form-content-type-unusable` (`OA31-078`),
 `form-header-unusable` (`OA31-083`) and `form-part-unsendable` for a member the body
 requires whose part declares an excluded content coding (`OA31-084`, or `OA30-019` under the 3.0
-kind), and `security-header-unusable` (`OA31-098`), naming each alternative's schemes and
+kind), and `security-alternative-unusable` (`OA31-098`), naming each alternative's schemes and
 the scheme, header or field at fault. Under the 3.0 kind a `mutualTLS` scheme is
 malformed (`OA30-024`) and disables only the alternatives naming it. A reason several rules decide names the rule that
 applies to the target and the parameter that makes it unusable:

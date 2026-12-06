@@ -791,7 +791,7 @@ async fn a_call_of_a_target_with_no_usable_security_alternative_says_why_each_is
         OpenApi::default()
             .call_result(&request, Some(&input("{}")))
             .await,
-        "security-header-unusable",
+        "security-alternative-unusable",
     );
     assert_eq!(
         message,

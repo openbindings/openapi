@@ -1816,7 +1816,7 @@ fn collide(
 /// one names a scheme the kinds exclude (`security-scheme-excluded`); one is unusable only
 /// for the client certificate this implementation does not hold, so an implementation
 /// holding one could call the target (`security-unimplemented`); or a kind rule makes each
-/// one unusable (`security-header-unusable`).
+/// one unusable (`security-alternative-unusable`).
 fn unusable(security: &[(crate::security::Alternative, Vec<Defect>)]) -> Option<&'static str> {
     if security.is_empty() || security.iter().any(|(_, defects)| defects.is_empty()) {
         return None;
@@ -1826,7 +1826,7 @@ fn unusable(security: &[(crate::security::Alternative, Vec<Defect>)]) -> Option<
     } else if security.iter().any(|(a, _)| !a.defective) {
         "security-unimplemented"
     } else {
-        "security-header-unusable"
+        "security-alternative-unusable"
     })
 }
 
