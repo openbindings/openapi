@@ -6,7 +6,7 @@ use sdk::{Call, TestCall};
 mod wire;
 use openbindings::JsonValue;
 use openbindings_invocation::{BindingInvokerExt, BindingRequest, CancellationToken};
-use openbindings_openapi::{KIND_31, OpenApi, Options};
+use openbindings_openapi::{KIND_30, KIND_31, OpenApi, Options};
 use serde_json_compat::{Value, json};
 use wire::{Seen, host};
 
@@ -127,7 +127,13 @@ async fn an_unclassified_connect_failure_keeps_its_sentence() {
 
 #[tokio::test]
 async fn a_style_parameter_explains_an_empty_object_or_names_a_nested_member() {
-    let document = json!({"openapi":"3.1.2","info":{"title":"Pets","version":"1"},
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        check_pageable(kind, version).await;
+    }
+}
+
+async fn check_pageable(kind: &str, version: &str) {
+    let document = json!({"openapi":version,"info":{"title":"Pets","version":"1"},
     "servers":[{"url":ORIGIN}],"paths":{"/json/pets":{"get":{
         "operationId":"listPets","parameters":[{"name":"pageable","in":"query",
             "required":true,"schema":{"type":"object","properties":{
@@ -150,10 +156,10 @@ async fn a_style_parameter_explains_an_empty_object_or_names_a_nested_member() {
         (
             r#"{"pageable":{"page":0,"sort":["a,desc","b"]}}"#,
             "parameter-value-unsendable",
-            "The query parameter \"pageable\" holds a value that cannot be sent: the object member \"sort\" has no serialization under a style because its value is an array, an object or null (OA31-059).",
+            "The query parameter \"pageable\" holds a value that cannot be sent: the object member \"sort\" has no serialization under a style because its value is an array, an object or null (OA31-059). If the operation's input allows it, leave \"sort\" out of \"pageable\" to send the remaining members.",
         ),
     ] {
-        let request = sdk::request(KIND_31, &data, &binding, None);
+        let request = sdk::request(kind, &data, &binding, None);
         let (result, why) = sdk::diagnosed(&provider, request, &[value]).await;
         assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
         let why = why.unwrap();
@@ -162,7 +168,7 @@ async fn a_style_parameter_explains_an_empty_object_or_names_a_nested_member() {
     }
     let mut constant = binding.clone();
     constant["input"]["query"]["pageable"] = json!({"const":{}});
-    let request = sdk::request(KIND_31, &data, &constant, None);
+    let request = sdk::request(kind, &data, &constant, None);
     let openbindings_openapi::Preflight::Refused(why) = provider
         .preflight_details(&request, &CancellationToken::new())
         .unwrap()
@@ -178,7 +184,7 @@ async fn a_style_parameter_explains_an_empty_object_or_names_a_nested_member() {
     );
     assert!(seen.borrow().is_empty());
 
-    let request = sdk::request(KIND_31, &data, &binding, None);
+    let request = sdk::request(kind, &data, &binding, None);
     let (result, why) =
         sdk::diagnosed(&provider, request, &[r#"{"pageable":{"page":0,"size":2}}"#]).await;
     assert!(result.is_ok());

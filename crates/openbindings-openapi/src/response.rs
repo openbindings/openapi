@@ -241,6 +241,7 @@ pub(crate) fn content(
     head: bool,
     selected: Option<&crate::media::Media>,
     limits: &Limits,
+    mismatch: impl FnOnce(&[u8]) -> String,
 ) -> Result<Option<JsonValue>, Unread> {
     let failed = InvocationError::execution_failed;
     let headers = outcome.headers().ok_or_else(failed)?;
@@ -279,6 +280,7 @@ pub(crate) fn content(
         content,
         selected.filter(|_| (200..300).contains(&status)),
         limits,
+        mismatch,
     )
     .map(Some)
 }
@@ -440,6 +442,7 @@ fn value(
     content: &[u8],
     selected: Option<&crate::media::Media>,
     limits: &Limits,
+    mismatch: impl FnOnce(&[u8]) -> String,
 ) -> Result<JsonValue, Unread> {
     let mut fields = headers
         .iter()
@@ -499,6 +502,9 @@ fn value(
                 ". Only the media parameters differ. To accept this response, keep {} as the binding's responseMedia",
                 crate::stop::quoted(&shorter)
             ));
+        } else {
+            why.push_str(". ");
+            why.push_str(&mismatch(received));
         }
         return Err(Unread::Content(ResponseReason::ResponseMediaMismatch, why));
     }
@@ -521,6 +527,37 @@ fn value(
     } else {
         base64(content)
     }
+}
+
+/// A concrete selector for the received representation, using the most specific
+/// matching key for this status. Extra parameters sent by the service need not be
+/// copied into the binding. Compare parameter values as octets, as a call does.
+pub(crate) fn declared_representation(
+    received: &[u8],
+    declarations: &crate::media::ResponseMedia,
+    status: u16,
+) -> Option<crate::media::Media> {
+    let mut parameters = std::collections::BTreeMap::<String, BTreeSet<Vec<u8>>>::new();
+    let media = MediaType::parse(received, |name, value| {
+        let name = String::from_utf8_lossy(name).to_ascii_lowercase();
+        let value = if name == "charset" {
+            value.to_ascii_lowercase()
+        } else {
+            value.to_vec()
+        };
+        parameters.entry(name).or_default().insert(value);
+    })?;
+    let bare = format!(
+        "{}/{}",
+        std::str::from_utf8(media.kind).ok()?,
+        std::str::from_utf8(media.subtype).ok()?
+    )
+    .to_ascii_lowercase();
+    declarations.representation(status, crate::media::Media::parse(&bare)?, |name, value| {
+        parameters
+            .get(name)
+            .is_some_and(|values| values.contains(value.as_bytes()))
+    })
 }
 
 /// Why text content does not decode under its media type ([`text`]).
@@ -971,6 +1008,7 @@ mod tests {
                 b"{}",
                 Some(&selected),
                 &Limits::default(),
+                |_| unreachable!("only media parameters differ"),
             )
             .is_ok()
         };
@@ -1092,8 +1130,10 @@ mod tests {
             let read = complete(&outcome)
                 .map_err(|_| InvocationError::execution_failed())
                 .and_then(|status| {
-                    content(&outcome, status, head, None, &Limits::default())
-                        .map_err(|u| u.completion(status).0)
+                    content(&outcome, status, head, None, &Limits::default(), |_| {
+                        unreachable!("no responseMedia")
+                    })
+                    .map_err(|u| u.completion(status).0)
                 });
             assert_eq!(
                 read.as_ref()

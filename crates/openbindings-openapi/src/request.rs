@@ -758,6 +758,7 @@ fn checked<'n>(
         }
         let reserved = query.is_some_and(|query| query.reserved);
         let value = canonical(
+            name,
             *value,
             *location == "header",
             reserved,
@@ -1256,6 +1257,7 @@ fn reserved_escaped(text: &str) -> Option<String> {
 /// are charged against `budget` before the text grows: past it, the value passes `limit`,
 /// the setting and bound the budget stands for.
 fn canonical<'v>(
+    parameter: &str,
     value: JsonRef<'v>,
     header: bool,
     reserved: bool,
@@ -1282,8 +1284,9 @@ fn canonical<'v>(
             JsonKind::String => SURROGATE.into(),
             _ => match member {
                 Some(name) => format!(
-                    "the object member {} has no serialization under a style because its value is an array, an object or null (OA31-059)",
-                    quoted(name)
+                    "the object member {member} has no serialization under a style because its value is an array, an object or null (OA31-059). If the operation's input allows it, leave {member} out of {parameter} to send the remaining members",
+                    member = quoted(name),
+                    parameter = quoted(parameter)
                 ).into(),
                 None => NESTED.into(),
             },
@@ -1846,11 +1849,11 @@ mod tests {
         let limits = Limits::default();
         let mut budget = 100 * 201;
         let limit = ("limits.target_bytes", limits.target_bytes);
-        assert!(canonical(value.view(), false, false, &limits, &mut budget, limit).is_ok());
+        assert!(canonical("p", value.view(), false, false, &limits, &mut budget, limit).is_ok());
         assert_eq!(budget, 0);
         let mut short = 100 * 201 - 1;
         assert_eq!(
-            canonical(value.view(), false, false, &limits, &mut short, limit),
+            canonical("p", value.view(), false, false, &limits, &mut short, limit),
             Err(crate::content::past(
                 "limits.target_bytes",
                 limits.target_bytes

@@ -1772,6 +1772,34 @@ impl<'a> Projector<'a> {
         } else {
             self.project_response(&d, &mut output_emit, &mut losses, &mut notes)?
         };
+        if losses.contains(DEFAULT_ONLY) {
+            let empty: Vec<_> = successes(&d)
+                .into_iter()
+                .filter(|r| {
+                    r.status != "default"
+                        && r.declaration
+                            .target
+                            .get("content")
+                            .and_then(|v| v.members().map(|m| m.len()))
+                            .unwrap_or(0)
+                            == 0
+                })
+                .map(|r| r.status.as_str())
+                .collect();
+            let statuses = match empty.as_slice() {
+                [] => None,
+                [one] => Some(format!("Status {one} declares")),
+                many => Some(format!("Statuses {} declare", many.join(", "))),
+            };
+            if let Some(statuses) = statuses {
+                let message = format!(
+                    "{statuses} no content, so the output comes only from the default response, which can describe an undeclared 2xx status."
+                );
+                self.charge(message.len())?;
+                losses.remove(DEFAULT_ONLY);
+                notes.push((DEFAULT_ONLY, message));
+            }
+        }
         if let Some(media) = &selected {
             data.push(("responseMedia", J::str(&media.canonical())));
         }
@@ -2669,6 +2697,23 @@ impl<'a> Projector<'a> {
         Ok(false)
     }
 
+    /// Whether every success representation gives the same projected output and reading.
+    /// Invocation only needs this comparison after a declared type mismatches the selector.
+    pub fn shared_response(&mut self, unit: &Unit, received: &Media) -> bool {
+        let Ok(d) = unit.operation.describe_with_cancellation(self.cancellation) else {
+            return false;
+        };
+        matches!(
+            self.output(
+                &d,
+                OutputMedia::Common(received),
+                &mut Emit::default(),
+                &mut BTreeSet::new()
+            ),
+            Ok(Some(_))
+        )
+    }
+
     /// Prefer ordinary JSON, other JSON, text, then bytes for multiple media.
     /// A sole wildcard can elect JSON only if every schema under it calls for JSON.
     fn project_response(
@@ -2712,7 +2757,14 @@ impl<'a> Projector<'a> {
                 keys.insert(key, media);
             }
         }
-        if keys.len() == 1 && typed_wildcard {
+        if typed_wildcard && keys.len() == 1 {
+            let range = keys.first_key_value().unwrap().0;
+            let message = format!(
+                "The only success media is {}. Pull reads the output as application/json and names application/json in Accept.",
+                crate::stop::quoted(range)
+            );
+            self.charge(message.len())?;
+            notes.push(("wildcard-response-json", message));
             let json = Media::parse("application/json").unwrap();
             let output = self.output(d, OutputMedia::Selected(&json), emit, losses)?;
             return Ok((Some(json), output));

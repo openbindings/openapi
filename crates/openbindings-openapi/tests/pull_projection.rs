@@ -2418,6 +2418,61 @@ async fn check_selected_json(kind: &str, version: &str) {
 }
 
 #[tokio::test]
+async fn only_wildcards_elected_as_json_have_the_same_groupable_notice_on_pull_and_check() {
+    let code = "openbindings.openapi.wildcard-response-json";
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let path = |range: &str, ty: &str| {
+            json!({"get":{"responses":{"200":{"description":"ok",
+            "content":{(range):{"schema":{"type":ty}}}}}}})
+        };
+        let api = json!({"openapi":version,"info":{"title":"Media","version":"1"},
+            "paths":{"/a":path("*/*", "object"),"/b":path("application/*", "array"),
+                     "/c":path("*/*", "string"),"/d":path("application/json", "object")}});
+        let pulled = pulled(kind, &api.to_string()).await;
+        let offer = Offer::new(&pulled);
+        let (check, _) = report(pulled.document.clone()).await;
+        for (key, range) in [
+            ("get_a", Some("*/*")),
+            ("get_b", Some("application/*")),
+            ("get_c", None),
+            ("get_d", None),
+        ] {
+            let current = entry(&check, &format!("{key}.api"));
+            let expected = range.map(|r| format!(r#"The only success media is "{r}". Pull reads the output as application/json and names application/json in Accept."#));
+            for (notes, field) in [
+                (offer.loss_entries(key), "reasonCode"),
+                (
+                    current["notices"].as_array().map_or(&[][..], Vec::as_slice),
+                    "code",
+                ),
+            ] {
+                assert_eq!(
+                    notes
+                        .iter()
+                        .filter(|n| n[field] == code)
+                        .map(|n| n["message"].as_str().unwrap())
+                        .collect::<Vec<_>>(),
+                    expected.as_deref().into_iter().collect::<Vec<_>>()
+                );
+            }
+        }
+        let held = edit(
+            &pulled.document,
+            &[Edit::set(
+                &["bindings", "get_a.api", "data", "responseMedia"],
+                value(&json!("text/plain")),
+            )],
+        );
+        let (check, _) = report(held).await;
+        assert!(
+            !entry(&check, "get_a.api")["notices"]
+                .to_string()
+                .contains(code)
+        );
+    }
+}
+
+#[tokio::test]
 async fn springdoc_wildcards_elect_json_for_stations_and_leave_the_label_as_text() {
     let api = include_str!("fixtures/pull/springdoc-3.0.json");
     let pulled = pulled(KIND_30, api).await;
@@ -2669,6 +2724,9 @@ async fn default_is_disclosed_separately_when_it_supplies_the_entire_output() {
                     "schema":{"type":"array","items":{"type":"string"}}
                 }}},"default":default
             }}},
+            "/also":{"get":{"operationId":"alsoEmpty","responses":{
+                "201":{"description":"created","content":{}},"202":{"description":"accepted"},"default":default
+            }}},
             "/pdf":{"get":{"operationId":"getPdf","responses":{
                 "200":{"description":"pdf","content":{"application/pdf":{}}},"default":default
             }}}
@@ -2680,7 +2738,7 @@ async fn default_is_disclosed_separately_when_it_supplies_the_entire_output() {
             offer.loss_entries("deleteNote"),
             [json!({
                 "reasonCode":"openbindings.openapi.default-only-success-response",
-                "message":"The output comes only from the default response, which can describe an undeclared 2xx status."
+                "message":"Status 204 declares no content, so the output comes only from the default response, which can describe an undeclared 2xx status."
             })]
         );
         assert_eq!(
@@ -2694,6 +2752,13 @@ async fn default_is_disclosed_separately_when_it_supplies_the_entire_output() {
             [json!({
                 "reasonCode":"openbindings.openapi.default-success-response",
                 "message":"The output includes content from declared 2xx responses and from the default response, which can describe an undeclared 2xx status."
+            })]
+        );
+        assert_eq!(
+            offer.loss_entries("alsoEmpty"),
+            [json!({
+                "reasonCode":"openbindings.openapi.default-only-success-response",
+                "message":"Statuses 201, 202 declare no content, so the output comes only from the default response, which can describe an undeclared 2xx status."
             })]
         );
         assert_eq!(offer.data("getPdf")["responseMedia"], "application/pdf");
@@ -2835,6 +2900,92 @@ async fn the_stale_row_keeps_authored_annotations_and_reports_properties_named_l
         "{message}"
     );
     assert!(!message.contains(r#""/description""#), "{message}");
+}
+
+#[tokio::test]
+async fn a_media_mismatch_uses_the_status_declaration_and_the_projected_outputs() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let declared = "application/vnd.stock+json";
+        let content = |ty| {
+            json!({"description":"ok","content":{
+                "application/json":{"schema":{"type":"string"}},
+                (declared):{"schema":{"type":ty}}
+            }})
+        };
+        let get = |responses| json!({"get":{"responses":responses}});
+        let api = json!({"openapi":version,"info":{"title":"Formats","version":"1"},
+            "servers":[{"url":"https://example.test"}],"paths":{
+            "/same":get(json!({"200":content("string")})),
+            "/separate":get(json!({"200":{"description":"one","content":{"application/json":{}}},
+                "201":{"description":"another","content":{(declared):{}}}})),
+            "/range":get(json!({"200":{"description":"empty"},"2XX":content("integer"),"default":{"description":"fallback","content":{"text/plain":{}}}})),
+            "/fallback":get(json!({"200":content("string"),"default":{"description":"fallback","content":{"application/*+json; profile=v2":{"schema":{"type":"object"}}}}}))
+        }});
+        let pulled = pulled(kind, &api.to_string()).await;
+        let different =
+            format!(r#"Set responseMedia to "{declared}" and check the operation's output."#);
+        let profile = format!(
+            r#"Set responseMedia to "{declared}; profile=v2" and check the operation's output."#
+        );
+        let undeclared = "The service sent a media type its description does not declare for this status. Changing the binding cannot supply that declaration (OA31-105).";
+        for (path, status, received, remedy) in [
+            (
+                "same",
+                200,
+                declared,
+                "Remove responseMedia to accept the declared media that share this output.",
+            ),
+            (
+                "separate",
+                201,
+                declared,
+                "Remove responseMedia to accept the declared media that share this output.",
+            ),
+            ("same", 200, "text/csv", undeclared),
+            ("range", 200, declared, undeclared),
+            ("range", 201, declared, different.as_str()),
+            ("range", 201, "text/plain", undeclared),
+            (
+                "fallback",
+                201,
+                "application/vnd.stock+json; charset=utf-8; profile=v2",
+                profile.as_str(),
+            ),
+            (
+                "fallback",
+                201,
+                "application/vnd.stock+json; profile=v1",
+                undeclared,
+            ),
+        ] {
+            let binding = format!("get_{path}.api");
+            let held = edit(
+                &pulled.document,
+                &[Edit::set(
+                    &["bindings", &binding, "data", "responseMedia"],
+                    value(&json!("application/json")),
+                )],
+            );
+            let provider = OpenApi::default()
+                .with_transport(host(Seen::default(), reply(status, Some(received), "42")));
+            let (result, diagnostic) =
+                sdk::diagnosed(&provider, BindingRequest::new(held, &binding), &["{}"]).await;
+            assert_eq!(
+                result.unwrap_err().code(),
+                openbindings_openapi::CODE_RESPONSE
+            );
+            let diagnostic = diagnostic.unwrap();
+            assert_eq!(
+                sdk::openapi(&diagnostic).response_reason().unwrap().code(),
+                "response-media-mismatch"
+            );
+            let message = diagnostic.to_string();
+            assert!(
+                message.contains(received) && message.ends_with(remedy),
+                "{message}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

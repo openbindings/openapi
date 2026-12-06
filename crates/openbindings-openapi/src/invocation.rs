@@ -144,6 +144,8 @@ enum Sent {
 
 /// What the final response is read against, once the request is prepared.
 struct Plan {
+    prepared: Arc<analysis::Prepared>,
+    unit: usize,
     /// The binding's `failure` response keys.
     failure: Vec<crate::binding::Selector>,
     response_media: Option<crate::media::Media>,
@@ -160,8 +162,6 @@ impl Plan {
 }
 /// Enough to write a first-request 401's challenge, which is built only when one arrives.
 struct Reauthentication {
-    prepared: Arc<analysis::Prepared>,
-    unit: usize,
     destination: Destination,
     /// The server fields the attempt applied, as JSON text.
     server: Option<String>,
@@ -231,6 +231,35 @@ impl<T: Transport> InvocationFuture<'_, T> {
         }
     }
 
+    /// The next step after a service answers with a different type or subtype.
+    fn media_mismatch(&self, plan: &Plan, status: u16, received: &[u8]) -> String {
+        let options = &self.provider.options;
+        let unit = &plan.prepared.units[plan.unit];
+        let profile = unit.profile.as_ref().expect("prepared request's profile");
+        let Some(selector) =
+            response::declared_representation(received, &profile.responses, status)
+        else {
+            return "The service sent a media type its description does not declare for this status. Changing the binding cannot supply that declaration (OA31-105)".to_owned();
+        };
+        let mut projector = crate::projection::Projector::new(
+            &plan.prepared,
+            &self.work,
+            &self.cancellation,
+            options.result_bytes,
+            &options.limits,
+        );
+        if projector.shared_response(unit, &selector) {
+            "The description declares this media type for this status. Remove responseMedia to accept the declared media that share this output".to_owned()
+        } else {
+            format!(
+                "The description declares this media type for this status. Set responseMedia to {} and check the operation's output",
+                quoted(&selector.canonical_with(|name| {
+                    selector.parameter(name).is_some_and(|v| !v.contains('*'))
+                }))
+            )
+        }
+    }
+
     /// The outcome of a complete final response of `status`.
     fn conclude(
         &self,
@@ -246,6 +275,7 @@ impl<T: Transport> InvocationFuture<'_, T> {
                 self.head,
                 plan.response_media.as_ref(),
                 &options.limits,
+                |received| self.media_mismatch(plan, status, received),
             )
         };
         if (200..300).contains(&status) {
@@ -270,7 +300,7 @@ impl<T: Transport> InvocationFuture<'_, T> {
             && (self.safe || outcome.replay_assurance() == Some(ReplayAssurance::NoReplayDeclared))
             && let Some(again) = &plan.reauthentication
         {
-            let unit = &again.prepared.units[again.unit];
+            let unit = &plan.prepared.units[plan.unit];
             let profile = unit
                 .profile
                 .as_ref()
@@ -1004,15 +1034,15 @@ fn prepare_request<T>(
         ));
     }
     let reauthentication =
-        security::reauthenticates(profile, &destination, options).then(|| Reauthentication {
-            prepared: p.clone(),
-            unit: unit_index,
+        security::reauthenticates(profile, &destination, options).then_some(Reauthentication {
             destination,
             server: applied,
         });
     Ok((
         prepared,
         Plan {
+            prepared: p,
+            unit: unit_index,
             failure: data.failure,
             response_media: data.response_media,
             output: data.output.as_ref().map(response::Output::of),

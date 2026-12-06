@@ -1139,14 +1139,27 @@ impl<'a> Pull<'a> {
                             ]))?);
                         }
                         for (code, message) in &projection.notes {
-                            if matches!(
-                                *code,
-                                "security-alternative-unavailable"
-                                    | "response-key-ignored"
-                                    | "text-body-type"
-                                    | "style-member-not-sendable"
-                                    | "form-member-not-sendable"
-                            ) {
+                            // A kept selector can read a different type under the same wildcard.
+                            let wildcard_json = *code == "wildcard-response-json"
+                                && binding
+                                    .data()
+                                    .as_ref()
+                                    .and_then(|data| data.get("responseMedia"))
+                                    .is_none_or(|m| {
+                                        m.as_str()
+                                            .and_then(crate::media::Media::parse)
+                                            .is_some_and(|m| m.is("application", "json"))
+                                    });
+                            if wildcard_json
+                                || matches!(
+                                    *code,
+                                    "security-alternative-unavailable"
+                                        | "response-key-ignored"
+                                        | "text-body-type"
+                                        | "style-member-not-sendable"
+                                        | "form-member-not-sendable"
+                                )
+                            {
                                 notices.push(object(BTreeMap::from([
                                     ("code", text(&crate::qualified(code))?),
                                     ("message", text(message)?),
@@ -2745,7 +2758,83 @@ impl<'a> Pull<'a> {
         Ok(matches)
     }
 
+    /// A source notice for each distinct loopback server elected by its operations.
+    /// The server location changes neither a binding's fidelity nor its judgment.
+    fn loopback_servers(&mut self) -> Result<(), Error> {
+        let Some(origin) = self.prepared.location_origin.as_deref() else {
+            return Ok(());
+        };
+        if !url::Url::parse(origin).is_ok_and(|url| {
+            url.host()
+                .is_some_and(|host| !crate::context::loopback_host(host))
+        }) {
+            return Ok(());
+        }
+        let mut targets = BTreeMap::<String, Vec<&analysis::Unit>>::new();
+        let mut bytes = 0usize;
+        for unit in &self.prepared.units {
+            check(self.control)?;
+            if let Ok(profile) = &unit.profile
+                && let Some(base) =
+                    crate::server::sole_loopback(&profile.servers, self.options.limits.target_bytes)
+            {
+                let group = targets.entry(base);
+                if let std::collections::btree_map::Entry::Vacant(entry) = &group {
+                    bytes = bytes.saturating_add(entry.key().len());
+                }
+                bytes = bytes.saturating_add(unit.binding.text().len());
+                self.room(bytes)?;
+                group.or_default().push(unit);
+            }
+        }
+        if targets.is_empty() {
+            return Ok(());
+        }
+
+        let mut notices = Vec::new();
+        let mut written = 0usize;
+        for (base, units) in targets {
+            check(self.control)?;
+            let scope = match units.as_slice() {
+                [one] => {
+                    let (path, method) = one.target();
+                    format!("{} {path}", method.to_ascii_uppercase())
+                }
+                many => format!("{} operations", many.len()),
+            };
+            let message = format!(
+                "The only effective server for {scope} is {base}, on this machine. The description came from {origin}. The context member server.baseUrl sets another base URL."
+            );
+            let operations = array(
+                units
+                    .into_iter()
+                    .map(|u| Json(u.binding.text().to_owned()))
+                    .collect(),
+            )?;
+            let notice = object(BTreeMap::from([
+                ("code", text(&crate::qualified("loopback-server"))?),
+                ("message", text(&message)?),
+                (
+                    "details",
+                    object(BTreeMap::from([("targets", operations)]))?,
+                ),
+            ]))?;
+            written = written.saturating_add(notice.0.len());
+            self.room(written)?;
+            notices.push(notice);
+        }
+        let entry = object(BTreeMap::from([
+            ("source", text(self.source)?),
+            ("status", text("current")?),
+            ("notices", array(notices)?),
+        ]))?;
+        self.charge(&entry)?;
+        self.existing.push(entry);
+        Ok(())
+    }
+
     fn finish(mut self, limit: usize) -> Result<PullResult, Error> {
+        self.loopback_servers()?;
         // An existing schema is listed once, at the name its dependent references use.
         let matches = self.schema_correspondences()?;
         let mut work: Vec<_> = self

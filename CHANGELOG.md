@@ -2,6 +2,16 @@
 
 ## Working draft
 
+- A response media mismatch distinguishes a declared alternative with a shared output, a different output, and media undeclared for the returned status (panel 9 row 12b, A11, AL-109).
+
+- When only the default response supplies the output, pull names the declared success statuses with no content (panel 9 row 13c, A16).
+
+- A parameter refusal names the nested member to leave out when the operation's input allows it (panel 9 row 13b, A12, AL-135).
+
+- Pull explains when a sole wildcard success media selects JSON for the output and Accept (panel 9 row 13a, A10, AL-087).
+
+- Pull and check name the sole effective loopback server when the description's recorded location has a non-loopback host (panel 9 row 6, O40).
+
 - Pull reports undefined Responses Object keys as notes (A13, OA31-023).
   An operation with a defined response stays available. If no defined response
   key remains, the report excludes that target and the pull stays exhaustive.

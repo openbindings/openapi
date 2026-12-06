@@ -353,11 +353,19 @@ impl Pulled {
     }
     /// Every target the pull reports: added, omitted or already bound.
     pub fn targets(&self) -> usize {
-        let report = result_json(&self.result)["report"].clone();
-        ["added", "omitted", "existing"]
-            .iter()
-            .map(|list| report[*list].as_array().map_or(0, Vec::len))
-            .sum()
+        let report = self.result.report();
+        let bound = report
+            .existing()
+            .into_iter()
+            .flatten()
+            .filter(|e| {
+                matches!(
+                    e.target(),
+                    openbindings_source_pull::ExistingTarget::Binding(_)
+                )
+            })
+            .count();
+        report.added().len() + report.omitted().map_or(0, |entries| entries.len()) + bound
     }
     /// The prospective document's exact text.
     pub fn text(&self) -> String {
