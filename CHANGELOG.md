@@ -22,7 +22,7 @@
   base. Missing files appear on existing bindings and in the inventory (A6, A7, O11).
 - Pull leaves unsendable optional deepObject query and form members out of input.
   Optional parameter disclosures belong to their binding. A success media selector
-  with no match receives the invocation refusal reason on check (A8, unclaimed).
+  with no match leaves the binding stale with a repair proposal and a refusal notice (A8, unclaimed).
 - Pull preserves a compatible authored multipart choice on an unambiguous member
   rename and projects range-only parts with an authored choice (A14, A15).
 - Redirect diagnostics identify the stopped destination and cause. Successful

@@ -912,7 +912,7 @@ impl<'a> Pull<'a> {
                         .get(binding.key())
                         .copied()
                         .unwrap_or(index);
-                    let entry = self.judge(&binding, index, projection, identity)?;
+                    let entry = self.judge(&binding, index, projection, identity, &mut notices)?;
                     let index = projection;
                     let needs = match &self.projections[index] {
                         Some(Ok(projection)) => {
@@ -1273,6 +1273,7 @@ impl<'a> Pull<'a> {
         target: usize,
         index: usize,
         identity: targets::Identity,
+        notices: &mut Vec<Json>,
     ) -> Result<BTreeMap<&'static str, Json>, Error> {
         let unit = &self.prepared.units[target];
         let held = binding.data().expect("matched binding has target data");
@@ -1298,7 +1299,15 @@ impl<'a> Pull<'a> {
             Err(reason) => return unassessed(reason, &self.explained(unit, reason)?),
         };
         if let Some(message) = data.unmatched_response(profile) {
-            return unmatched("response-media-unmatched", &message);
+            notices.push(object(BTreeMap::from([
+                ("code", text(&crate::qualified("response-media-unmatched"))?),
+                (
+                    "message",
+                    text(&format!(
+                        "{message} Every call through the binding as written is refused."
+                    ))?,
+                ),
+            ]))?);
         }
         let projection = match &self.projections[index] {
             Some(Ok(projection)) => projection,
@@ -1595,7 +1604,7 @@ impl<'a> Pull<'a> {
                 }
                 (true, false) => {
                     proposal.remove_output = true;
-                    proposal.change(Change::Dangerous);
+                    proposal.change(Change::Breaking);
                 }
                 (true, true) => {
                     if proposal.change.is_none()

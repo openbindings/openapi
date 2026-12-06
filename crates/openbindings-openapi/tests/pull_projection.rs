@@ -2803,7 +2803,7 @@ async fn a_single_json_success_refuses_html_and_proposes_the_selector_on_refresh
 }
 
 #[tokio::test]
-async fn an_unmatched_response_media_has_no_keepable_proposal() {
+async fn an_unmatched_response_media_has_a_repair_and_a_refusal_notice() {
     let api = json!({"openapi":"3.1.2","info":{"title":"Books","version":"1"},"paths":{"/book":{"get":{"operationId":"book","responses":{"200":{"description":"ok","content":{"application/json; profile=v1":{}}}}}}}});
     let held = pulled(KIND_31, &api.to_string()).await;
     let held = edit(
@@ -2815,12 +2815,50 @@ async fn an_unmatched_response_media_has_no_keepable_proposal() {
     );
     let (refresh, _) = report(held).await;
     let row = entry(&refresh, "book.api");
-    assert_eq!(row["status"], "unmatched");
+    assert_eq!(row["status"], "stale", "{row}");
     assert_eq!(
-        row["reasonCode"],
+        row["proposal"]["data"]["responseMedia"],
+        "application/json; profile=v1"
+    );
+    assert_eq!(
+        row["notices"][0]["code"],
         "openbindings.openapi.response-media-unmatched"
     );
-    assert!(row.get("proposal").is_none());
+}
+
+#[tokio::test]
+async fn a_success_response_losing_its_body_can_be_repaired() {
+    let mut api = json!({"openapi":"3.1.2","info":{"title":"Books","version":"1"},"paths":{"/book":{"get":{"operationId":"book",
+        "responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"type":"object"}}}}}}}}});
+    let initial = pulled(KIND_31, &api.to_string()).await;
+    api["paths"]["/book"]["get"]["responses"] = json!({"204":{"description":"empty"}});
+    let mut obi: Value = serde_json_compat::from_str(&initial.text()).unwrap();
+    obi["sources"][sdk::SOURCE]["data"]["document"] = api;
+    let (result, _) = report(sdk::conformant(&obi.to_string())).await;
+    let row = entry(&result, "book.api");
+    assert_eq!(row["status"], "stale", "{row}");
+    assert_eq!(row["change"], "breaking");
+    assert_eq!(row["proposal"]["remove"], json!(["output"]));
+    let data = &row["proposal"]["data"];
+    assert!(data.is_object() && data.get("responseMedia").is_none());
+    assert_eq!(
+        row["notices"][0]["code"],
+        "openbindings.openapi.response-media-unmatched"
+    );
+    let message = row["notices"][0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("OA31-105") && message.contains("Every call"),
+        "{message}"
+    );
+    obi["bindings"]["book.api"]["data"] = data.clone();
+    obi["operations"]["book"]
+        .as_object_mut()
+        .unwrap()
+        .remove("output");
+    let (repaired, _) = report(sdk::conformant(&obi.to_string())).await;
+    let row = entry(&repaired, "book.api");
+    assert_eq!(row["status"], "current");
+    assert!(row.get("notices").is_none());
 }
 
 #[tokio::test]

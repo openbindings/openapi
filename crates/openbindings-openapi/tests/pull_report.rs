@@ -431,12 +431,19 @@ async fn a_whole_external_output_cannot_hide_response_input_or_binding_changes()
             responses;
         let (entry, _) = facets_report(obi).await;
         if changed_media {
-            assert_eq!(entry["status"], "unmatched");
+            assert_eq!(entry["status"], "stale");
             assert_eq!(
-                entry["reasonCode"],
-                "openbindings.openapi.response-media-unmatched"
+                entry["proposal"]["data"]["responseMedia"],
+                "application/vnd.catalog+json"
             );
-            assert!(entry.get("proposal").is_none());
+            assert!(entry["proposal"].get("output").is_none());
+            assert!(
+                entry["notices"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|n| n["code"] == "openbindings.openapi.response-media-unmatched")
+            );
         } else {
             assert_eq!(entry["status"], "unassessed");
             assert_eq!(

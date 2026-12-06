@@ -1901,7 +1901,7 @@ The author decides whether to mark an existing operation or binding deprecated
 | A target this implementation cannot represent | `unassessed`, with its reason |
 | Data carrying a JSONata expression | `unassessed`, `adaptation-unimplemented` |
 | Data naming a target that is not valid under the kind, such as one with a member the kinds do not define | `unassessed`, `binding-data-invalid` |
-| A binding whose selected success media matches no applicable content key | `unmatched`, `response-media-unmatched` under OA31-105 |
+| A binding whose selected success media matches no applicable content key | `stale` with a repair proposal and a `response-media-unmatched` notice explaining that every call is refused under OA31-105 |
 | A binding for which pull finds no matching target | `unmatched`, `target-absent` |
 | Any other data | `unmatched`, `binding-data-unrecognized` |
 | A target the source marks `deprecated: true` | `notices` includes `openbindings.openapi.deprecated-operation` |
