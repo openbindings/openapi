@@ -32,8 +32,7 @@ impl OpenApiDiagnostic {
     pub(crate) fn not_dispatched(outcome: &crate::Outcome, first_request: bool) -> Self {
         let sentence = match outcome.error() {
             Some(cause) => {
-                let cause = cause.to_string();
-                let cause = cause.trim_end_matches([':', ' ']);
+                let cause = client_message(cause);
                 format!("The transport did not send the request. The client reports {cause}.")
             }
             None => "The transport did not send the request.".to_owned(),
@@ -77,8 +76,7 @@ impl OpenApiDiagnostic {
                 "The transport could not deliver the response body.".to_owned()
             }
             _ => {
-                let detail = cause.to_string();
-                let detail = detail.trim_end_matches([':', ' ']);
+                let detail = client_message(&cause);
                 format!("The HTTP exchange failed. The client reports {detail}.")
             }
         };
@@ -92,6 +90,12 @@ impl OpenApiDiagnostic {
         self.reason = Reason::Failure(format!(
             "{self} Following the redirect would carry a credential after leaving the destination origin (OA31-115)."
         ));
+    }
+
+    /// The client cause in words suitable for a host's diagnostic, including the
+    /// observed lower bound and maximum when the client reported a limit.
+    pub fn client_message(&self) -> Option<String> {
+        self.cause.as_deref().map(client_message)
     }
 
     /// The refusal, with its stable reason code, when the call was refused.
@@ -142,6 +146,47 @@ impl Error for OpenApiDiagnostic {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         self.cause.as_deref().map(|cause| cause as _)
     }
+}
+
+/// The pinned client keeps its code messages private. Describe the codes of
+/// transport and redirect outcomes without formatting document or host details.
+fn client_message(cause: &Diagnostic) -> String {
+    use crate::diagnostics::{Code, DiagnosticReason, LimitKind};
+    if let Some(DiagnosticReason::Limit {
+        kind,
+        maximum,
+        actual,
+    }) = cause.reason()
+    {
+        return match kind {
+            LimitKind::BodyBytes => {
+                format!("a body of at least {actual} bytes exceeds the limit of {maximum} bytes")
+            }
+            LimitKind::Redirects => {
+                format!("at least {actual} redirects exceed the limit of {maximum}")
+            }
+            _ => format!(
+                "at least {actual} exceeds the {} limit of {maximum}",
+                client_limit(cause).unwrap_or("configured resource")
+            ),
+        };
+    }
+    match cause.code() {
+        Code::HostCapability => "the HTTP host cannot faithfully send this request",
+        Code::InvalidHostEvidence => {
+            "the HTTP host returned invalid or contradictory response metadata"
+        }
+        Code::IncompleteBody => "the response body is incomplete",
+        Code::IncompleteHeaders => "the response headers are incomplete",
+        Code::OpaqueRedirect => "the HTTP host returned an uninspectable redirect",
+        Code::TransportFailure => "the HTTP transport failed",
+        Code::CredentialOrigin => "the credential is not authorized for this destination origin",
+        Code::InvalidDestination => "the request target is not an admitted HTTP(S) destination",
+        Code::Limit => "a configured resource limit was exceeded",
+        Code::Cancelled => "the local operation was cancelled",
+        _ => "the client could not complete the request",
+    }
+    .to_owned()
 }
 
 /// The client reports the dimension even when it supplies no setting hint.
