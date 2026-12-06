@@ -2181,6 +2181,12 @@ impl<'a> Pull<'a> {
             Some((rule, _)) => Some(self.rule(unit, reason, rule)?),
             None => None,
         };
+        if reason == "operation-description-unavailable"
+            && let Err(cause) = unit.operation.describe()
+            && let Some(at) = cause.location()
+        {
+            details.insert("declaration", text(&at.pointer)?);
+        }
         details.insert("target", text(&unit.source_ref)?);
         let mut entry = BTreeMap::from([
             (
@@ -2575,7 +2581,7 @@ fn explain_with_resources(
         }
         analysis::TEMPLATE_UNMATCHED | analysis::DECLARATION_UNUSABLE => {
             if let Some(defect) = analysis::declaration_defect(document, operation, control)? {
-                add(&defect.sentence);
+                return Ok((defect.sentence, needs));
             } else if let Ok(d) = operation.describe()
                 && let Some(said) = analysis::unmatched_template(operation.path(), &d.parameters)
             {
@@ -2621,8 +2627,8 @@ fn explain_with_resources(
             }
         }
         "operation-description-unavailable" => {
-            if let Some(said) = analysis::description_failure(operation) {
-                add(&said);
+            if let Some(said) = analysis::description_failure(document, operation) {
+                return Ok((said, needs));
             }
         }
         "security-alternative-unusable" | "security-scheme-excluded" | "security-unimplemented" => {
@@ -2695,7 +2701,7 @@ pub(crate) fn profile_message(reason: &str) -> &'static str {
 const KIND_RULES: [(&str, &str); 4] = [
     (
         "operation-description-unavailable",
-        "The operation cannot be described here: a declaration it depends on is malformed, or holds a reference that does not resolve here, which may make it unusable (OA31-023), or is one this implementation does not read.",
+        "The client could not describe a declaration the operation depends on (OA31-023).",
     ),
     (
         "server-profile-unimplemented",

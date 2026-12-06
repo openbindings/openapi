@@ -337,6 +337,15 @@ pub(crate) fn declaration_defect(
             if !of_operation && overridden.contains(&(location.clone(), compared)) {
                 continue;
             }
+            if parameter.get("schema").is_none() && parameter.get("content").is_none() {
+                return defect(
+                    "OA31-023",
+                    format!(
+                        "The {location} parameter {} declares neither schema nor content, so the target is unusable (OA31-023).",
+                        quoted(&name)
+                    ),
+                );
+            }
             if location != "path" {
                 continue;
             }
@@ -469,18 +478,37 @@ pub(crate) fn unmatched_template(
         })
 }
 
-/// What a report says of a target the client cannot describe for no reason a kind rule
-/// decides: the client's own diagnostic and the JSON Pointer of the declaration it names,
-/// when it names one. `None` when the target can be described.
-pub(crate) fn description_failure(operation: &Operation) -> Option<String> {
+/// Explain a client description failure without including source identities or byte ranges.
+pub(crate) fn description_failure(document: &Document, operation: &Operation) -> Option<String> {
     let diagnostic = operation.describe().err()?;
-    Some(match diagnostic.location() {
-        Some(location) => format!(
-            "The client reports \"{diagnostic}\" at {}.",
-            crate::stop::quoted(&location.pointer)
-        ),
-        None => format!("The client reports \"{diagnostic}\"."),
-    })
+    let at = diagnostic
+        .location()
+        .map(|l| l.pointer.as_str())
+        .unwrap_or("");
+    let scopes = diagnostic
+        .source_context()
+        .and_then(|source| {
+            document
+                .resources()
+                .find(|r| r.root().source_context().id == source.id)
+        })
+        .and_then(|resource| resource.root().pointer(at).ok());
+    if diagnostic.code() == Code::InvalidDeclaration
+        && document.edition().ok() == Some(Kind::OpenApi30.edition())
+        && at.rsplitn(4, '/').nth(2) == Some("security")
+        && scopes
+            .and_then(|v| {
+                v.elements()
+                    .map(|mut e| e.len() > 0 && e.all(|s| s.as_str().is_some()))
+            })
+            .unwrap_or(false)
+    {
+        return Some("The client cannot describe the scoped security requirement under OpenAPI 3.0 (OA30-023).".into());
+    }
+    Some(format!(
+        "The client could not describe a declaration the operation depends on (OA31-023). Its diagnostic code is {:?}.",
+        diagnostic.code()
+    ))
 }
 
 /// A parameter one list of a target holds twice (OA31-029).

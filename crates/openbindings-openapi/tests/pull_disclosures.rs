@@ -225,8 +225,16 @@ async fn a_description_the_client_cannot_read_says_where() {
     let entry = omitted(&report, "/paths/~1c/get");
     assert_eq!(entry["status"], "implementation-unsupported");
     let message = entry["message"].as_str().unwrap();
-    assert!(message.contains("The client reports"), "{message}");
-    assert!(message.contains("/paths/~1c/get/responses"), "{message}");
+    assert!(message.contains("OA31-023"), "{message}");
+    assert!(
+        !message.contains("bytes") && !message.contains("source ") && !message.contains("/paths/")
+    );
+    assert!(
+        entry["details"]["declaration"]
+            .as_str()
+            .unwrap()
+            .starts_with("/paths/~1c/get/responses")
+    );
 }
 
 #[tokio::test]
@@ -1139,5 +1147,23 @@ async fn a_host_like_relative_server_is_named() {
             .as_str()
             .unwrap()
             .contains("api.example.test/api/v1")
+    );
+}
+
+#[tokio::test]
+async fn a_parameter_without_schema_or_content_is_a_groupable_exclusion() {
+    let item = json!({"get":{"parameters":[{"in":"query","name":"yesterday","type":"string"}],"responses":empty()}});
+    let doc = description("3.0.4", json!({"/a":item,"/b":item}), json!({}));
+    let rows = report(KIND_30, &doc).await;
+    let a = omitted(&rows, "/paths/~1a/get");
+    let b = omitted(&rows, "/paths/~1b/get");
+    assert_eq!(a["status"], "excluded");
+    assert_eq!(a["rule"], "OA31-023");
+    assert_eq!(a["message"], b["message"]);
+    assert!(
+        a["message"]
+            .as_str()
+            .unwrap()
+            .contains("neither schema nor content")
     );
 }
