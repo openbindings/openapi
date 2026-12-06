@@ -2577,3 +2577,50 @@ async fn an_untyped_form_body_takes_only_objects_and_keeps_its_properties() {
         }
     }
 }
+
+#[tokio::test]
+async fn content_parameter_members_keep_json_and_text_schemas() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.0")] {
+        let mut params = Vec::new();
+        for (name, location, media, schema) in [
+            ("data", "path", "application/json", json!({"type":"object"})),
+            (
+                "opts",
+                "query",
+                "application/json",
+                json!({"type":"object","required":["n"]}),
+            ),
+            (
+                "X-View",
+                "header",
+                "application/json",
+                json!({"$ref":"#/components/schemas/View"}),
+            ),
+            (
+                "edition",
+                "cookie",
+                "text/plain",
+                json!({"type":"string","maxLength":3}),
+            ),
+            ("opaque", "query", "text/plain", json!({"type":"object"})),
+        ] {
+            params.push(json!({"in":location,"name":name,"required":location=="path","content":{(media):{"schema":schema}}}));
+        }
+        let api = json!({"openapi":version,"info":{"title":"View","version":"1"},
+            "components":{"schemas":{"View":{"type":"object"}}},
+            "paths":{"/view/{data}":{"get":{"operationId":"lookupView","parameters":params,"responses":{"204":{"description":"empty"}}}}}});
+        let offer = Offer::new(&pulled(kind, &api.to_string()).await);
+        assert_eq!(
+            offer.operation("lookupView")["input"]["properties"],
+            json!({
+                "data":{"type":"object"},"opts":{"type":"object","required":["n"]},"X-View":{"$ref":"#/schemas/View"},
+                "edition":{"type":"string","maxLength":3},"opaque":{}
+            })
+        );
+        assert!(
+            offer.result["report"]["added"]
+                .to_string()
+                .contains("exclude strings")
+        );
+    }
+}

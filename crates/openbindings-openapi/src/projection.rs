@@ -1725,6 +1725,44 @@ impl<'a> Projector<'a> {
         Ok(Some(handle.authored()))
     }
 
+    /// A text parameter can carry the characters of a string directly. A schema
+    /// that declares only other types describes a different representation.
+    fn excludes_strings(&self, schema: &Value) -> Result<bool, Error> {
+        let mut handle = self.handle(schema);
+        let mut seen = BTreeSet::new();
+        while let Some(at) = handle {
+            let schema = at.authored();
+            if !at.keywords_supported()
+                || !seen.insert((schema.source_context().id, schema.location().start))
+            {
+                break;
+            }
+            let reference = schema.get("$ref").is_some();
+            if !(self.kind == Kind::OpenApi30 && reference)
+                && (schema.as_bool() == Some(false)
+                    || schema.get("type").is_some_and(|ty| {
+                        ty.as_str() != Some("string")
+                            && !ty.elements().is_some_and(|mut names| {
+                                names.any(|n| n.as_str() == Some("string"))
+                            })
+                    })
+                    || schema.get("enum").is_some_and(|v| {
+                        v.elements()
+                            .is_some_and(|mut items| items.all(|i| i.as_str().is_none()))
+                    })
+                    || self.kind == Kind::OpenApi31
+                        && schema.get("const").is_some_and(|v| v.as_str().is_none()))
+            {
+                return Ok(true);
+            }
+            if !reference {
+                break;
+            }
+            handle = self.target(&at)?;
+        }
+        Ok(false)
+    }
+
     /// The input members of a target's effective parameters, and the member map's slots in
     /// effective order: each slot's location, as its position in [`LOCATIONS`], its
     /// parameter's declared name, and the member that supplies it or its constant.
@@ -1766,7 +1804,8 @@ impl<'a> Projector<'a> {
             } else {
                 param.name().to_owned()
             };
-            if let Some(unsent) = profile.unsendable.get(&(location, compared)) {
+            let slot = (location, compared);
+            if let Some(unsent) = profile.unsendable.get(&slot) {
                 dropped.push(Dropped {
                     location,
                     name: param.name().to_owned(),
@@ -1827,18 +1866,28 @@ impl<'a> Projector<'a> {
                         Some(description) => {
                             self.root(&description.value, Side::Request, &mut own)?
                         }
-                        // A `content` parameter takes any value its media type represents;
-                        // the client describes no schema of its Media Type Object, so one
-                        // declared there is left out.
                         None => {
-                            if let Some(content) = param.resolved().target.get("content") {
-                                for (_, media) in content.members().into_iter().flatten() {
-                                    if let Some(schema) = media.get("schema") {
-                                        own.omit(&schema);
+                            let schema = param
+                                .resolved()
+                                .target
+                                .get("content")
+                                .and_then(|c| c.members()?.next()?.1.get("schema"));
+                            match (schema, profile.content.get(&slot)) {
+                                (Some(schema), Some(Some(representation))) => {
+                                    if matches!(
+                                        representation,
+                                        analysis::Representation::Text { .. }
+                                    ) && self.excludes_strings(&schema)?
+                                    {
+                                        own.lossy = true;
+                                        own.needs.text_parameter(&schema.location().pointer);
+                                        J::any()
+                                    } else {
+                                        self.root(&schema, Side::Request, &mut own)?
                                     }
                                 }
+                                _ => J::any(),
                             }
-                            J::any()
                         }
                     };
                     annotate(&mut schema, &param.resolved().target);
