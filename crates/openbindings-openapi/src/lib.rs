@@ -403,10 +403,10 @@ impl<T> OpenApi<T> {
                 .lock()
                 .map_err(|_| Error::new(ErrorKind::Unreadable, "poisoned-cache"))?;
             check(control)?;
-            if let Some(prepared) = cache.as_ref().filter(|p| {
-                p.kind == kind
-                    && (std::ptr::eq(p.data.text(), data.text()) || p.data.text() == data.text())
-            }) {
+            if let Some(prepared) = cache
+                .as_ref()
+                .filter(|p| p.kind == kind && p.source_text.as_ref() == data.text())
+            {
                 return Ok(prepared.clone());
             }
             cache.take()
@@ -601,7 +601,7 @@ mod cache_tests {
         );
         let cached = provider.cached.lock().unwrap().clone().unwrap();
         // Once the request is gone, the cache holds the source data's text and nothing else.
-        let retained = cached.data.original_source();
+        let retained = cached.source_text.as_bytes();
         assert!(
             !String::from_utf8_lossy(retained).contains(secret),
             "the cache retains the request's context"
@@ -631,7 +631,7 @@ mod cache_tests {
         );
         let cached = provider.cached.lock().unwrap().clone().unwrap();
         assert!(
-            cached.data.original_source() == cached.data.text().as_bytes(),
+            cached.source_text.as_ref() == data("https://b.invalid/doc.json").text(),
             "the cache retains the whole document"
         );
     }

@@ -676,17 +676,11 @@ fn elect(
     let (base, destination) = server.target(&choice, options.limits.target_bytes)?;
     // A server from a retrieved entry or a referenced resource goes only to the origin
     // of `location` as written unless context names the destination (OA31-094/095).
-    let location = p
-        .data
-        .get("location")
-        .and_then(|l| l.as_str())
-        .and_then(|l| url::Url::parse(l).ok())
-        .map(|l| l.origin().ascii_serialization());
     if !server.admits_live(
         &choice,
         &destination,
-        location.as_deref(),
-        p.data.get("document").is_none(),
+        p.location_origin.as_deref(),
+        p.retrieved,
     ) {
         // An origin a relative server takes from its document's base is named only by a
         // base URL of the caller's own.

@@ -14,8 +14,10 @@ use std::{
 
 pub(crate) struct Prepared {
     pub kind: Kind,
-    /// The source data, holding its own exact text alone: see [`detached`].
-    pub data: JsonValue,
+    /// Exact cache key, detached from the rest of the caller's document.
+    pub source_text: Box<str>,
+    pub location_origin: Option<String>,
+    pub retrieved: bool,
     pub document: Document,
     pub units: Vec<Unit>,
     /// Each unit's position, ordered by its binding data's path and method, so a target
@@ -1074,7 +1076,11 @@ pub(crate) fn prepare(
     index.sort_unstable_by(|&a, &b| units[a].target().cmp(&units[b].target()));
     Ok(Prepared {
         kind,
-        data: detached(data)?,
+        source_text: data.text().into(),
+        location_origin: location
+            .and_then(|l| url::Url::parse(l).ok())
+            .map(|l| l.origin().ascii_serialization()),
+        retrieved: embedded.is_none(),
         document,
         units,
         index,
@@ -1162,19 +1168,6 @@ pub(crate) fn stopped(diagnostic: &Diagnostic, code: &'static str) -> Option<Err
 /// A client diagnostic of the caller's cancellation, as this adapter's.
 fn cancelled(diagnostic: &Diagnostic) -> Option<Error> {
     (diagnostic.code() == Code::Cancelled).then(|| Error::new(ErrorKind::Cancelled, "cancelled"))
-}
-/// The source data as the prepared source keeps it: a value holding its own exact text
-/// alone. Data taken from a larger value shares that value's storage (a source check
-/// request's data shares it with the request's context, a source with its whole
-/// document), and a cached analysis must not keep the rest alive, so it is copied out.
-/// The text was admitted already, so it is parsed again without further limits.
-fn detached(data: &JsonValue) -> Result<JsonValue, Error> {
-    if data.original_source().len() == data.bytes().len() {
-        return Ok(data.clone());
-    }
-    let unbounded = crate::admitted_json_limits();
-    JsonValue::parse_with_limits(data.bytes(), unbounded)
-        .map_err(|_| Error::new(ErrorKind::Limit, "source-limit"))
 }
 /// The caller's cancellation in the two forms an analysis observes: checked between the
 /// adapter's own steps, and the client token that follows it into the client's stages.
