@@ -12,13 +12,22 @@ use std::{
     sync::Arc,
 };
 
-pub(crate) struct Prepared {
+pub(crate) struct SourceGraph {
     pub kind: Kind,
     /// Exact cache key, detached from the rest of the caller's document.
     pub source_text: Box<str>,
     pub location_origin: Option<String>,
     pub retrieved: bool,
     pub document: Document,
+    /// The entry document's Paths keys that hold no template, which a request matches
+    /// before any templated key: a templated target whose path expands to one of them
+    /// cannot be sent. Kept as the URL Standard serializes a path, with each
+    /// percent-encoded triple's digits in uppercase, as the target's path is compared.
+    concrete: std::sync::OnceLock<BTreeSet<String>>,
+}
+pub(crate) struct Prepared {
+    pub graph: Arc<SourceGraph>,
+    pub target_only: bool,
     pub units: Vec<Unit>,
     /// Each unit's position, ordered by its binding data's path and method, so a target
     /// is found by binary search however many operations the source has.
@@ -26,11 +35,6 @@ pub(crate) struct Prepared {
     pub exhaustive: bool,
     /// The names of the entry document's webhooks, which are never targets.
     pub webhooks: Vec<String>,
-    /// The entry document's Paths keys that hold no template, which a request matches
-    /// before any templated key: a templated target whose path expands to one of them
-    /// cannot be sent. Kept as the URL Standard serializes a path, with each
-    /// percent-encoded triple's digits in uppercase, as the target's path is compared.
-    concrete: std::sync::OnceLock<BTreeSet<String>>,
     /// Server declarations examined while preparing.
     #[cfg(test)]
     pub servers_examined: usize,
@@ -40,6 +44,12 @@ pub(crate) struct Prepared {
     /// Targets examined by lookups.
     #[cfg(test)]
     pub targets_examined: std::sync::atomic::AtomicUsize,
+}
+impl std::ops::Deref for Prepared {
+    type Target = SourceGraph;
+    fn deref(&self) -> &SourceGraph {
+        &self.graph
+    }
 }
 pub(crate) struct Unit {
     pub operation: Operation,
@@ -848,6 +858,7 @@ fn extension_path_items(
 
 /// Analyze one source. `control` is checked between the adapter's own steps;
 /// `cancellation` follows it into the client's parsing, graph building and description.
+#[cfg(test)]
 pub(crate) fn prepare(
     kind: Kind,
     data: &JsonValue,
@@ -855,6 +866,17 @@ pub(crate) fn prepare(
     control: &dyn WorkControl,
     cancellation: &Cancellation,
 ) -> Result<Prepared, Error> {
+    let graph = admit(kind, data, options, control, cancellation)?;
+    prepare_operations(graph, None, options, control, cancellation)
+}
+
+pub(crate) fn admit(
+    kind: Kind,
+    data: &JsonValue,
+    options: &Options,
+    control: &dyn WorkControl,
+    cancellation: &Cancellation,
+) -> Result<Arc<SourceGraph>, Error> {
     source_members(data.view())?;
     // The kinds say `location` is an absolute URI: a scheme, no fragment (RFC 3986 section
     // 4.3) and no userinfo (section 3.2.1). Anything else is invalid source data, not merely
@@ -936,13 +958,36 @@ pub(crate) fn prepare(
         )));
     }
     let document = extension_path_items(document, kind, options, control, cancellation)?;
+    Ok(Arc::new(SourceGraph {
+        kind,
+        source_text: data.text().into(),
+        location_origin: location
+            .and_then(|uri| url::Url::parse(uri).ok())
+            .map(|url| url.origin().ascii_serialization()),
+        retrieved: embedded.is_none(),
+        document,
+        concrete: Default::default(),
+    }))
+}
+
+pub(crate) fn prepare_operations(
+    graph: Arc<SourceGraph>,
+    target: Option<(&str, &str)>,
+    options: &Options,
+    control: &dyn WorkControl,
+    cancellation: &Cancellation,
+) -> Result<Prepared, Error> {
+    let kind = graph.kind;
+    let document = &graph.document;
     let root = document.root();
     let mut exhaustive = document.discovery_complete()
         && root
             .get("paths")
             .is_none_or(|p| p.kind() == ValueKind::Object);
-    let webhooks = root
-        .get("webhooks")
+    let webhooks = target
+        .is_none()
+        .then(|| root.get("webhooks"))
+        .flatten()
         .and_then(|v| {
             v.members()
                 .map(|m| m.map(|(name, _)| name.to_owned()).collect())
@@ -958,7 +1003,15 @@ pub(crate) fn prepare(
     let mut units = Vec::new();
     // Naming inputs per unit: lowercase method and the raw `operationId` value.
     let mut names = Vec::new();
-    for operation in document.operations() {
+    let operations: Box<dyn Iterator<Item = Operation> + '_> = match target {
+        None => Box::new(document.operations()),
+        Some((path, method)) => Box::new(
+            Method::parse(method)
+                .and_then(|m| document.operation(path, m).ok())
+                .into_iter(),
+        ),
+    };
+    for operation in operations {
         check(control)?;
         let method = operation.method().as_str().to_ascii_lowercase();
         if !matches!(
@@ -1011,7 +1064,7 @@ pub(crate) fn prepare(
         } else {
             match profile(
                 kind,
-                &document,
+                document,
                 &operation,
                 established.as_ref().ok().map(|item| item.chain.as_slice()),
                 &mut servers,
@@ -1028,7 +1081,7 @@ pub(crate) fn prepare(
             }
         };
         let value = operation.value();
-        let metadata = if profile.is_ok() {
+        let metadata = if target.is_none() && profile.is_ok() {
             Metadata::read(&value)
         } else {
             Metadata::default()
@@ -1042,7 +1095,9 @@ pub(crate) fn prepare(
         remaining = remaining
             .checked_sub(cost)
             .ok_or_else(|| Error::new(ErrorKind::Limit, "result-limit"))?;
-        names.push((method, value.get("operationId")));
+        if target.is_none() {
+            names.push((method, value.get("operationId")));
+        }
         units.push(Unit {
             operation,
             source_ref,
@@ -1081,10 +1136,16 @@ pub(crate) fn prepare(
     // Two Paths keys with the same template hierarchy are the same path to a server, so
     // neither can be told apart from the other; their targets are unusable.
     let mut hierarchies = BTreeMap::<String, Vec<&str>>::new();
+    let selected = target.map(|(path, _)| hierarchy(path));
     let paths = root.get("paths");
-    for (key, _) in paths.iter().flat_map(|p| p.members().into_iter().flatten()) {
-        if key.contains('{') {
-            hierarchies.entry(hierarchy(key)).or_default().push(key);
+    if target.is_none_or(|(path, _)| path.contains('{')) {
+        for (key, _) in paths.iter().flat_map(|p| p.members().into_iter().flatten()) {
+            if key.contains('{') {
+                let template = hierarchy(key);
+                if selected.as_ref().is_none_or(|s| *s == template) {
+                    hierarchies.entry(template).or_default().push(key);
+                }
+            }
         }
     }
     let mut conflicts = BTreeMap::<String, Arc<str>>::new();
@@ -1115,18 +1176,12 @@ pub(crate) fn prepare(
     let mut index: Vec<usize> = (0..units.len()).collect();
     index.sort_unstable_by(|&a, &b| units[a].target().cmp(&units[b].target()));
     Ok(Prepared {
-        kind,
-        source_text: data.text().into(),
-        location_origin: location
-            .and_then(|l| url::Url::parse(l).ok())
-            .map(|l| l.origin().ascii_serialization()),
-        retrieved: embedded.is_none(),
-        document,
+        graph,
+        target_only: target.is_some(),
         units,
         index,
         exhaustive,
         webhooks,
-        concrete: Default::default(),
         #[cfg(test)]
         servers_examined: servers.examined,
         #[cfg(test)]

@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- Cold invocation and preflight prepare the bound operation. Pull and source checks still prepare the complete inventory and share the admitted graph (O53, AL-155).
+
 - Pull reports each Path Item blocked by a missing file and keeps a relative resource name when the entry has no location (O16, AL-050).
 
 - Pull compares candidate route renames through authored member maps and established schema names. An alias keeps the matched map (A17, AL-044).

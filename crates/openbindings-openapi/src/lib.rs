@@ -372,9 +372,28 @@ impl<T> OpenApi<T> {
         data: Option<&JsonValue>,
         control: &CancellationToken,
     ) -> Result<Arc<analysis::Prepared>, Error> {
-        self.prepare_with(kind, data, control, |kind, data, cancellation| {
-            analysis::prepare(kind, data, &self.options, control, cancellation)
-        })
+        self.prepare_scope(kind, data, None, control)
+    }
+    fn prepare_scope(
+        &self,
+        kind: &str,
+        data: Option<&JsonValue>,
+        target: Option<(&str, &str)>,
+        control: &CancellationToken,
+    ) -> Result<Arc<analysis::Prepared>, Error> {
+        self.prepare_with(
+            kind,
+            data,
+            target,
+            control,
+            |kind, data, cancellation, graph| {
+                let graph = match graph {
+                    Some(graph) => graph,
+                    None => analysis::admit(kind, data, &self.options, control, cancellation)?,
+                };
+                analysis::prepare_operations(graph, target, &self.options, control, cancellation)
+            },
+        )
     }
     /// The cached analysis of a source, or a new one from `analyze`, which receives a
     /// client cancellation that follows `control` for the client's own stages.
@@ -382,11 +401,13 @@ impl<T> OpenApi<T> {
         &self,
         kind: &str,
         data: Option<&JsonValue>,
+        target: Option<(&str, &str)>,
         control: &CancellationToken,
         analyze: impl FnOnce(
             Kind,
             &JsonValue,
             &dynamic_openapi_client::Cancellation,
+            Option<Arc<analysis::SourceGraph>>,
         ) -> Result<analysis::Prepared, Error>,
     ) -> Result<Arc<analysis::Prepared>, Error> {
         check(control)?;
@@ -397,24 +418,27 @@ impl<T> OpenApi<T> {
         if data.bytes().len() > self.options.source_bytes {
             return Err(Error::new(ErrorKind::Limit, "source-limit"));
         }
-        let evicted = {
+        let (graph, evicted) = {
             let mut cache = self
                 .cached
                 .lock()
                 .map_err(|_| Error::new(ErrorKind::Unreadable, "poisoned-cache"))?;
             check(control)?;
-            if let Some(prepared) = cache
+            let same = cache
                 .as_ref()
-                .filter(|p| p.kind == kind && p.source_text.as_ref() == data.text())
+                .filter(|p| p.kind == kind && p.source_text.as_ref() == data.text());
+            if let Some(prepared) = same
+                && (!prepared.target_only
+                    || target.is_some_and(|(path, method)| prepared.unit(path, method).is_some()))
             {
                 return Ok(prepared.clone());
             }
-            cache.take()
+            (same.map(|p| p.graph.clone()), cache.take())
         };
         // Drop the old graph and analyze the new source without the cache mutex.
         drop(evicted);
         let (cancellation, relay) = relay(control);
-        let prepared = Arc::new(analyze(kind, data, &cancellation)?);
+        let prepared = Arc::new(analyze(kind, data, &cancellation, graph)?);
         drop(relay);
         #[cfg(test)]
         self.preparations
@@ -525,6 +549,32 @@ mod cache_tests {
             ..Default::default()
         };
         assert!(prepare(&OpenApi::new(options).unwrap(), &a, &control).is_err());
+    }
+
+    #[test]
+    fn preparing_a_bound_target_reuses_the_graph_and_leaves_inventory_to_pull() {
+        let provider = OpenApi::default();
+        let control = CancellationToken::new();
+        let value = json(&serde_json_compat::json!({"document":{"openapi":"3.1.0",
+            "info":{"title":"Inventory","version":"1"},
+            "paths":{"/a":{"get":{"responses":{"204":{"description":"ok"}}}},
+                     "/b":{"post":{"responses":{"204":{"description":"ok"}}}}}}}))
+        .unwrap();
+        let one = |path, method| {
+            provider
+                .prepare_scope(KIND_31, Some(&value), Some((path, method)), &control)
+                .unwrap()
+        };
+        let a = one("/a", "get");
+        assert_eq!(a.units.len(), 1);
+        let b = one("/b", "post");
+        assert_eq!(b.units.len(), 1);
+        assert!(Arc::ptr_eq(&a.graph, &b.graph));
+        assert!(Arc::ptr_eq(&b, &one("/b", "post")));
+        let all = prepare(&provider, &value, &control).unwrap();
+        assert!(Arc::ptr_eq(&all.graph, &a.graph));
+        assert_eq!(all.units.len(), 2);
+        assert!(Arc::ptr_eq(&all, &one("/a", "get")));
     }
 
     #[test]
@@ -651,17 +701,23 @@ mod cache_tests {
         let analyze = |data: &JsonValue, started: Option<std::sync::mpsc::Sender<()>>| {
             let control = CancellationToken::new();
             provider
-                .prepare_with(KIND_31, Some(data), &control, |kind, data, cancellation| {
-                    // No other thread can be in cache lookup at this checkpoint.
-                    // Fail before the barrier if analysis holds the mutex.
-                    assert!(provider.cached.try_lock().is_ok());
-                    if let Some(started) = started {
-                        started.send(()).unwrap();
-                    }
-                    // Neither analysis can finish until both have entered.
-                    analyzing.wait();
-                    analysis::prepare(kind, data, &provider.options, &control, cancellation)
-                })
+                .prepare_with(
+                    KIND_31,
+                    Some(data),
+                    None,
+                    &control,
+                    |kind, data, cancellation, _| {
+                        // No other thread can be in cache lookup at this checkpoint.
+                        // Fail before the barrier if analysis holds the mutex.
+                        assert!(provider.cached.try_lock().is_ok());
+                        if let Some(started) = started {
+                            started.send(()).unwrap();
+                        }
+                        // Neither analysis can finish until both have entered.
+                        analyzing.wait();
+                        analysis::prepare(kind, data, &provider.options, &control, cancellation)
+                    },
+                )
                 .unwrap()
         };
         let prepared = std::thread::scope(|scope| {
@@ -702,8 +758,9 @@ mod cache_tests {
             .prepare_with(
                 KIND_31,
                 Some(&malformed),
+                None,
                 &control,
-                |kind, data, cancellation| {
+                |kind, data, cancellation, _| {
                     // The caller cancels once the adapter's own checks have passed.
                     control.cancel();
                     analysis::prepare(kind, data, &provider.options, &control, cancellation)

@@ -752,8 +752,12 @@ fn bound<'d, T>(
     let source = binding.source();
     // A source that cannot be prepared refuses with the source's own code, as a check
     // reports it.
+    let target = (
+        data.get("path").and_then(|v| v.as_str()).unwrap_or(""),
+        data.get("method").and_then(|v| v.as_str()).unwrap_or(""),
+    );
     let p = provider
-        .prepare(source.kind(), source.data().as_ref(), control)
+        .prepare_scope(source.kind(), source.data().as_ref(), Some(target), control)
         .map_err(|error| {
             if control.is_cancelled() {
                 Stop::from(InvocationError::cancelled())
