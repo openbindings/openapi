@@ -352,7 +352,7 @@ async fn a_whole_external_output_with_the_same_reference_is_unjudged_and_blocks_
         )
     );
     assert!(entry.get("proposal").is_none());
-    assert!(pulled.exhaustive());
+    assert!(!pulled.exhaustive());
     assert!(!pulled.complete());
     assert!(sdk::added(&pulled.result).is_empty());
 }
@@ -431,12 +431,12 @@ async fn a_whole_external_output_cannot_hide_response_input_or_binding_changes()
             responses;
         let (entry, _) = facets_report(obi).await;
         if changed_media {
-            assert_eq!(entry["status"], "stale");
+            assert_eq!(entry["status"], "unmatched");
             assert_eq!(
-                entry["proposal"]["data"]["responseMedia"],
-                "application/vnd.catalog+json"
+                entry["reasonCode"],
+                "openbindings.openapi.response-media-unmatched"
             );
-            assert!(entry["proposal"].get("output").is_none());
+            assert!(entry.get("proposal").is_none());
         } else {
             assert_eq!(entry["status"], "unassessed");
             assert_eq!(

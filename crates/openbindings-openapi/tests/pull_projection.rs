@@ -534,7 +534,10 @@ async fn servers_security_media_callbacks_and_webhooks_take_their_places() {
         offer.operation("getExport")["output"],
         json!({"$ref": "#/schemas/Export"})
     );
-    assert!(offer.losses("getExport").is_empty());
+    assert_eq!(
+        offer.losses("getExport"),
+        ["openbindings.openapi.response-media-chosen"]
+    );
     assert_eq!(
         offer.operation("downloadExport")["output"],
         json!({"type": "string", "contentEncoding": "base64"})

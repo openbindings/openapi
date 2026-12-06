@@ -503,7 +503,7 @@ pub(crate) fn description_failure(document: &Document, operation: &Operation) ->
         .and_then(|resource| resource.root().pointer(at).ok());
     if diagnostic.code() == Code::InvalidDeclaration
         && document.edition().ok() == Some(Kind::OpenApi30.edition())
-        && at.rsplitn(4, '/').nth(2) == Some("security")
+        && at.rsplit('/').nth(2) == Some("security")
         && at
             .rsplit('/')
             .next()

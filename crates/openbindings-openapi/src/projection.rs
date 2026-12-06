@@ -1853,8 +1853,7 @@ impl<'a> Projector<'a> {
         Ok(Some(handle.authored()))
     }
 
-    /// A text parameter can carry the characters of a string directly. A schema
-    /// that declares only other types describes a different representation.
+    /// A query parameter with deepObject style requires an object for serialization.
     fn deep_object_excludes_object(
         &self,
         param: &dynamic_openapi_client::inspect::Parameter,
