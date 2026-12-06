@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- Pull carries a multipart choice to a unique renamed part whose declaration accepts the choice and projects the same property under the selected media (A6, AL-137).
+
 - A form style refusal names the nested member or array item and its value type (A4, AL-063).
 
 - Pull discloses nested style values it cannot send, narrows deepObject inputs and omits optional slots with no sendable non-empty value (A3, AL-066).

@@ -723,6 +723,34 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
         );
         assert!(row["message"].as_str().unwrap().contains("IMAGE/JPEG"));
 
+        let mut range = renamed.clone();
+        range["bindings"]["upload.api"]["data"]["media"] = json!("multipart/form-data");
+        let content = &mut range["sources"][sdk::SOURCE]["data"]["document"]["paths"]["/upload"]["post"]
+            ["requestBody"]["content"];
+        content["application/json"] =
+            json!({"schema":{"type":"object","properties":{"photo":{"type":"string"}}}});
+        content["multipart/form-data"]["encoding"]["file"]["contentType"] = json!("image/*");
+        let refreshed = sdk::pull_document(
+            &OpenApi::default(),
+            sdk::conformant(&range.to_string()),
+            sdk::SOURCE,
+        )
+        .await
+        .ok()
+        .unwrap();
+        let result = sdk::result_json(&refreshed.result);
+        let proposal = &result["report"]["existing"][0]["proposal"];
+        assert_eq!(
+            proposal["data"]["partMedia"],
+            json!({"file":"IMAGE/JPEG"}),
+            "{result}"
+        );
+        assert_eq!(proposal["data"]["media"], "multipart/form-data");
+        assert_eq!(
+            proposal["input"]["properties"]["body"]["properties"]["file"]["contentEncoding"],
+            "base64"
+        );
+
         let media = &mut renamed["sources"][sdk::SOURCE]["data"]["document"]["paths"]["/upload"]["post"]
             ["requestBody"]["content"]["multipart/form-data"];
         media["schema"]["properties"]["second"] = photo.clone();
