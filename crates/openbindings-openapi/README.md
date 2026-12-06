@@ -155,6 +155,7 @@ The table lists the refusal codes and the facts each message explains.
 | `parameter-undeclared` | The parameter the operation does not declare in that location, and the ones it declares (OA31-053) |
 | `parameter-unsendable` | The optional parameter a value for which cannot be sent, and the rule (OA31-059, OA31-063, OA31-067, OA31-071, OA31-072, OA31-074, OA31-108, OA31-109) |
 | `parameter-value-unsendable` | The parameter by `in` and name, with header names in lowercase, and the rule or limit and its bound. For a nested object member with no serialization under a style, the message names that member (OA31-059) |
+| `part-media-unmatched` | The binding's `partMedia` entry names no applicable multipart member or chooses a type outside the declared `contentType` (OA31-078) |
 | `path-concrete-collision` | The binding's path and the Paths key without templates its expansion reaches (OA31-092) |
 | `path-dot-segment` | The path whose expansion holds a `.` or `..` segment (OA31-068) |
 | `path-segment-empty` | The path parameter whose expansion is an empty segment (OA31-068) |
@@ -265,9 +266,9 @@ native hosts retain `Send` when their futures and captured state are `Send`.
 
 ## Kind contract
 
-The OpenAPI 3.1 kind follows `openbindings.openapi-3.1@1` at `256aae8` on the
-specification's `release/0.2` branch (spec#205). The 3.0 kind follows
-`openbindings.openapi-3.0@1` at `a2ef6d2` (spec#206). Its rule OA30-003 incorporates
+The OpenAPI 3.1 kind follows `openbindings.openapi-3.1@1` at `f86dd03` on the
+specification's `release/0.2` branch (spec#209). The 3.0 kind follows
+`openbindings.openapi-3.0@1` at `04bfa4e9` (spec#210). Its rule OA30-003 incorporates
 OA31-003 to OA31-135 from that 3.1 revision, with the differences the 3.0 document
 specifies.
 
@@ -280,8 +281,8 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus runs beside
 it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 451 vectors give 384 passes and 66 refusals, with 1 known difference,
-and the 3.0 delta corpus's 65 vectors give 62 passes and 3 refusals. Every vector that does not pass is listed with its reason in
+the 3.1 corpus's 461 vectors give 394 passes and 66 refusals, with 1 known difference,
+and the 3.0 delta corpus's 76 vectors give 73 passes and 3 refusals. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` or `tests/fixtures/conformance-30/COVERAGE.txt`.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
 the challenge's schema requires, proceeds: it is not refused, and its request goes to the
@@ -368,6 +369,7 @@ add the request media, member maps and response keys:
 | `path` | A string starting with `/` | An exact key of the entry document's Paths Object |
 | `method` | `get`, `put`, `post`, `delete`, `options`, `head`, `patch` or `trace` | The Path Item field holding the target |
 | `media` | A concrete media type, not a range, with no CR, LF or `boundary` parameter | The request content's media type, when the declarations do not decide it ([request media](#request-media)) |
+| `partMedia` | An object of concrete media types with no `*`, CR or LF, keyed by exact form member name | Selects one type for each named multipart member with a `contentType` list or range (OA31-024, OA31-078) |
 | `responseMedia` | A concrete media type with no `*`, CR, LF or `q` parameter | Selects the representation of final 2xx content (OA31-024, OA31-105, OA31-117) |
 | `input` | A member map, or a JSONata string | How the operation's input becomes the native request ([the native request](#the-native-request)) |
 | `output` | A member map, or a JSONata string | How a final 2xx becomes the output value ([outcomes](#outcomes)) |
@@ -479,11 +481,13 @@ What the request carries:
   adapter encodes the kept characters itself before the client, which passes a valid
   triple, writes the value.
 - A header parameter is one field line, never percent-encoded, whose value is visible
-  US-ASCII, space and tab, not beginning or ending with either. One named
+  US-ASCII, space and tab, not beginning or ending with either. A required parameter named
   `Accept-Encoding`, `Content-Encoding` or `Content-Length` makes the target unusable
-  (`header-parameter-unusable`); so does a required one naming a connection, framing,
-  `Host`, `Cookie` or `Proxy-` field, or one that is not a token, and a value for such an
-  optional one refuses. A declared `User-Agent` is sent as supplied.
+  (`header-parameter-unusable`, OA31-104). Supplying a value for an optional one is
+  `cannotBeSent`. The kind sends uncoded content and the transport supplies the kind's
+  `Accept-Encoding` (OA31-106). OA31-108 handles connection, framing, `Host`, `Cookie`
+  and `Proxy-` fields. A required parameter whose name is not a token makes the target
+  unusable (OA31-071). A declared `User-Agent` is sent as supplied.
 - A cookie parameter is one `name=value` pair of one scalar, its value percent-encoded as
   in a path, in one `Cookie` field in effective parameter order, then the elected
   alternative's cookie API keys. The name goes unchanged, and a required cookie whose
@@ -807,9 +811,9 @@ property's dialect and the keywords beside its reference apply together (OA31-01
 OA31-079). An unresolved reference, a dynamic reference, or conflicting wire facts can
 prevent the adapter from preparing the form. Pull omits an unsendable required body
 and still offers an operation with an optional body for calls without content
-(OA31-023). A Media Type schema of another dialect that declares no property, and a
-`contentType` list or range beside a member that declares no `contentEncoding`, are
-also refused. A comma inside a
+(OA31-023). A Media Type schema of another dialect that declares no property is also refused.
+A media-branch URL-encoded member with a `contentType` list or range is excluded unless
+OA31-085 or OA30-020 sends it as its own text. A comma inside a
 quoted parameter value is data, not a list's separator, so `text/plain; note="a,b"` is one
 media type, sent in either form.
 
@@ -818,7 +822,8 @@ member's part carries `Content-Disposition: form-data; name="<name>"`, with
 `filename="blob"` when its media type falls in the content table's last row, and
 `Content-Type` with that media type; its content is the value's octets under it, text as
 written. The adapter gives the client each part's name, media type and octets, or under
-OAS's default its value, and the client frames them. For composed members the adapter frames the parts itself.
+OAS's default its value, and the client frames them. The adapter frames composed members
+and bodies with `partMedia` choices directly.
 Both choose a boundary that occurs in
 none of them, trying `openapi-boundary-` and 16 hexadecimal digits counting up. The adapter
 charges the body as the client does before any challenge: its framing against
@@ -854,6 +859,15 @@ header reached through `$ref`, which may be required, and the same schema forms 
 form-urlencoded, in either branch. For a 3.1 property or item, the adapter reads type constraints through
 `$ref`, `allOf`, `oneOf` and `anyOf` (OA31-079). A single non-null type chooses
 the same row as its inline declaration. The adapter frames composed parts directly.
+
+For a media-branch multipart member whose `contentType` is a list or range, the binding's
+`partMedia` selects one concrete type. The adapter sends that type as written. A concrete
+alternative must match including its parameters. A range can match a choice with additional
+parameters, using OA31-033 to OA31-035 for comparisons. When a request carries content, all
+entries must match the selected Media Type Object, including entries for omitted members.
+An unmatched entry makes the binding `unusable`. When a supplied member needs a choice,
+omitting that choice is `excluded`. A bodyless request skips the declaration check. Malformed `partMedia` is
+`notValid` regardless of whether the request has content (OA31-024, OA31-078, OA31-132).
 
 For 3.0, OA30-017 reads a form property or item’s type and format through `allOf` and
 Reference Objects. Conflicts that give no default refuse a supplied member without an
@@ -1411,7 +1425,7 @@ caller can choose the host ([destinations](#embedding)). The source data schema 
 `openapi` names the kind's minor version, or a string of JSON or YAML text) and
 `location` (an absolute URI with no fragment), at least one of them, as an `anyOf` of
 `required` clauses. The binding data schema describes `path`, a lowercase `method`,
-request `media`, success `responseMedia`, `input` and `output` each as a member map or a JSONata string, and `failure` as
+request `media`, multipart `partMedia`, success `responseMedia`, `input` and `output` each as a member map or a JSONata string, and `failure` as
 distinct 3xx, 4xx or 5xx response keys or a JSONata string. Both schemas are closed but for members
 beginning `x-`, matching what the kinds admit. The binding schema includes the kinds'
 JSONata expressions, which this adapter refuses until it has an evaluator.
@@ -1552,6 +1566,18 @@ one test the content writer answers, and a call and a pull's repair proposals ch
 binding's member map and `media` through one test too. The body member's schema follows
 the chosen media type's row of the content table: a JSON type's schema, a form's object
 schema, a string for text, and a string with `contentEncoding: base64` for any other type.
+
+The adapter's pull chooses the first concrete type in a multipart member's `contentType`
+list and writes it in `partMedia`. The `part-media-chosen` disclosure names the member,
+the choice and the other declared types. An author can change the choice, and pull keeps
+a matching authored entry on refresh. A range-only declaration needs an authored choice.
+Pull names the member and the required `partMedia` entry when it leaves the body out.
+
+The adapter's pull leaves optional `Accept-Encoding`, `Content-Encoding` and `Content-Length`
+parameters out of the input and member map. Each omission has a `parameter-not-sendable`
+disclosure naming the parameter under OA31-104. A required parameter of one of those names
+leaves the target excluded under the same rule.
+
 In a form's object schema, a member sent as octets, such as a 3.1 property schema without
 `type`, a 3.0 `string` with `format: binary`, or a member whose `contentType` is in the
 content table's last row, is projected as that Base64 string, and an array of them as an

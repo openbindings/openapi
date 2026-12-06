@@ -2,6 +2,13 @@
 
 ## Working draft
 
+- Both OpenAPI kinds accept a binding's `partMedia` choices for multipart members
+  that declare a media list or range. Pull writes the first concrete choice and
+  discloses the alternatives (panel 7 row 8, A19, AL-137).
+- Optional `Accept-Encoding`, `Content-Encoding` and `Content-Length` parameters
+  can be omitted. The adapter refuses supplied values and pull leaves the parameters
+  out of the operation input (panel 7 row 10, A14, AL-020, OA31-104).
+
 - Pull lists the declared parameters an authored member map leaves out in one notice
   per binding (panel 7 row 6, A8, AL-041).
 - Pull explains why `Set-Cookie` from a success response never reaches output and

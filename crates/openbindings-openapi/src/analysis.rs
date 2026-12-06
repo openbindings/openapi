@@ -179,6 +179,10 @@ const UNSENT_HEADER_FIELD: Unsent = Unsent {
     rule: "OA31-108",
     why: "it names a field a header parameter cannot be sent as (OA31-108)",
 };
+pub(crate) const UNSENT_CODING_HEADER: Unsent = Unsent {
+    rule: "OA31-104",
+    why: "the kind owns that field and sends uncoded content (OA31-104)",
+};
 const UNSENT_HEADER_TOKEN: Unsent = Unsent {
     rule: "OA31-071",
     why: "its name is not a token, which a field name must be (OA31-071)",
@@ -1295,16 +1299,16 @@ fn profile(
             "cookie" => style == "form",
             _ => style == "simple",
         });
-        // Header names compare ignoring ASCII case. A header parameter naming a field the
-        // kinds own about content makes the target unusable; one naming a field that cannot
-        // be sent, or whose name is not a token, does too when it is required, and
-        // otherwise a value supplied for it cannot be sent.
+        // Header names compare ignoring ASCII case. An unsendable required header makes
+        // the target unusable. An optional one may be omitted.
         let name = if location == "header" {
             let lower = param.name().to_ascii_lowercase();
             if header_rule(&lower, param.required()).is_some() {
                 return Err("header-parameter-unusable".into());
             }
-            if unsendable_header(&lower) {
+            if coding_header(&lower) {
+                unsent(("header", lower.clone()), UNSENT_CODING_HEADER);
+            } else if unsendable_header(&lower) {
                 unsent(("header", lower.clone()), UNSENT_HEADER_FIELD);
             } else if !token(&lower) {
                 unsent(("header", lower.clone()), UNSENT_HEADER_TOKEN);
@@ -1522,22 +1526,27 @@ fn representation(
     })
 }
 /// The rule that makes a header parameter of this name, in lowercase, make its target
-/// unusable, when one does: a field the kinds own about content, always (OA31-104); and
-/// for a required parameter, a field a header parameter cannot be sent as (OA31-108), or a
-/// name that is not a token (OA31-071).
+/// unusable when required: a kind-owned field (OA31-104), a field a header parameter
+/// cannot be sent as (OA31-108), or a name that is not a token (OA31-071).
 fn header_rule(lower: &str, required: bool) -> Option<&'static str> {
-    if matches!(
-        lower,
-        "accept-encoding" | "content-encoding" | "content-length"
-    ) {
+    if !required {
+        None
+    } else if coding_header(lower) {
         Some("OA31-104")
-    } else if required && unsendable_header(lower) {
+    } else if unsendable_header(lower) {
         Some("OA31-108")
-    } else if required && !token(lower) {
+    } else if !token(lower) {
         Some("OA31-071")
     } else {
         None
     }
+}
+
+fn coding_header(lower: &str) -> bool {
+    matches!(
+        lower,
+        "accept-encoding" | "content-encoding" | "content-length"
+    )
 }
 
 /// The rule that makes a target unusable for a parameter `reason`, and what a report says

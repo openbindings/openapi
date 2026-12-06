@@ -304,6 +304,7 @@ pub(crate) struct Projection {
     pub legacy_binary: Vec<String>,
     pub body_reason: Option<String>,
     pub notes: Vec<(&'static str, String)>,
+    pub part_choices: Vec<crate::form::PartChoice>,
     /// The context guidance when a success response declares `Set-Cookie`.
     pub cookie_context: Option<&'static str>,
     pub other_success_headers: bool,
@@ -1391,6 +1392,7 @@ impl<'a> Projector<'a> {
         let mut member_emits: Vec<(String, (bool, BTreeSet<String>))> = Vec::new();
         let mut body = None;
         let mut media = None;
+        let mut part_choices = Vec::new();
         let mut body_reason = None;
         let mut notes = Vec::new();
         for server in profile.servers.iter().filter(|s| s.relative_host()) {
@@ -1428,6 +1430,8 @@ impl<'a> Projector<'a> {
                     "request-media-unimplemented"
                 } else if requested.forms_dialect() {
                     crate::pull::BODY_DIALECT
+                } else if requested.range_only_part().is_some() {
+                    crate::pull::FORM_CONTENT_TYPE
                 } else {
                     "request-media-unchosen"
                 }));
@@ -1436,7 +1440,7 @@ impl<'a> Projector<'a> {
             // target nothing this implementation can call, and an optional one is left out
             // of the input and the binding. A form's members sent as octets are projected
             // as the Base64 strings their values are.
-            let projected = chosen
+            let mut projected = chosen
                 .as_ref()
                 .and_then(|(written, ..)| requested.projected(written.as_deref()));
             if projected.is_none() && declared.required {
@@ -1468,7 +1472,7 @@ impl<'a> Projector<'a> {
             urlencoded = row == Row::Form;
             body_octets = projected
                 .iter()
-                .flatten()
+                .flat_map(|form| &form.members)
                 .filter(|(_, kind)| *kind != crate::form::Projected::AsDeclared)
                 .map(|(name, _)| name.clone())
                 .collect();
@@ -1477,6 +1481,12 @@ impl<'a> Projector<'a> {
             }
             if matches!(row, Row::Form | Row::Multipart) {
                 legacy_binary = requested.legacy_binary_members(index);
+            }
+            if let Some(form) = &mut projected {
+                for choice in &form.choices {
+                    self.charge(choice.message().len())?;
+                }
+                part_choices = std::mem::take(&mut form.choices);
             }
             // The chosen key's schema, from the client's description of the keys it reads.
             let schema = requested
@@ -1497,9 +1507,13 @@ impl<'a> Projector<'a> {
                 (Row::Json, Some(schema), _) => {
                     Some(self.root(&schema.value, Side::Request, &mut own)?)
                 }
-                (Row::Form | Row::Multipart, Some(schema), Some(members)) => {
-                    let mut projected =
-                        self.form_root(&schema.value, requested.roots(index), &members, &mut own)?;
+                (Row::Form | Row::Multipart, Some(schema), Some(form)) => {
+                    let mut projected = self.form_root(
+                        &schema.value,
+                        requested.roots(index),
+                        &form.members,
+                        &mut own,
+                    )?;
                     if requested.form_all_types(index) {
                         match &mut projected {
                             J::Bool(true) => projected = J::obj(vec![("type", J::str("object"))]),
@@ -1593,6 +1607,13 @@ impl<'a> Projector<'a> {
         let mut data = vec![("path", J::str(path)), ("method", J::str(method))];
         if let Some(media) = &media {
             data.push(("media", J::str(media)));
+        }
+        if !part_choices.is_empty() {
+            let parts = part_choices
+                .iter()
+                .map(|part| (part.name.clone(), J::str(&part.media)))
+                .collect();
+            data.push(("partMedia", J::Obj(parts)));
         }
         let selected = if method == "head" {
             None
@@ -1693,6 +1714,7 @@ impl<'a> Projector<'a> {
             legacy_binary,
             body_reason,
             notes,
+            part_choices,
             cookie_context,
             other_success_headers,
             needs,

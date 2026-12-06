@@ -132,6 +132,12 @@ fn binding_data() -> Value {
                 "pattern": "^[^*\\r\\n]*$",
                 "not": {"pattern": ";[ \\t]*[Bb][Oo][Uu][Nn][Dd][Aa][Rr][Yy][ \\t]*="}
             },
+            "partMedia": {
+                "title": "Multipart part media",
+                "description": "Concrete media types keyed by exact multipart member name. A choice matches a type or range in that member's contentType list or range.",
+                "type": "object",
+                "additionalProperties": {"type": "string", "pattern": "^[^*\\r\\n]*$"}
+            },
             "responseMedia": {
                 "title": "Response media",
                 "description": "The concrete media type for final 2xx content. It must match a success response declaration and contain no *, CR, LF or q parameter.",

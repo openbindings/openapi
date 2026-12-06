@@ -663,14 +663,19 @@ fn checked<'n>(
                     crate::RefusalClass::Excluded,
                 ));
             }
-            return Err(refused_because(
-                "parameter-unsendable",
-                format!(
-                    "The {location} parameter {} is declared, but a value for it cannot be sent: {}. Leave it out of the request.",
-                    quoted(&compared),
-                    unsent.why
-                ),
-            ));
+            let reason = format!(
+                "The {location} parameter {} is declared, but a value for it cannot be sent: {}. Leave it out of the request.",
+                quoted(&compared),
+                unsent.why
+            );
+            if *unsent == crate::analysis::UNSENT_CODING_HEADER {
+                return Err(crate::stop::classified(
+                    "parameter-unsendable",
+                    reason,
+                    crate::RefusalClass::CannotBeSent,
+                ));
+            }
+            return Err(refused_because("parameter-unsendable", reason));
         }
         if content.is_none()
             && *location == "cookie"

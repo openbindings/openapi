@@ -311,10 +311,6 @@ async fn header_parameters_are_one_field_line_each_named_ignoring_case() {
             "/required-expect".into(),
             get(json!([header("Expect", true)])),
         );
-        paths.insert(
-            "/accept-encoding".into(),
-            get(json!([header("Accept-Encoding", false)])),
-        );
         let src = source(kind, &document, None);
         // A native `header` member names its parameter ignoring ASCII case.
         let wire = send(&src, "/headers", "get", r#"{"header":{"x-TRACE":"a/b c"}}"#)
@@ -350,24 +346,26 @@ async fn header_parameters_are_one_field_line_each_named_ignoring_case() {
                 .header("x-trace"),
             None
         );
-        // A required header that cannot be sent, or one naming a content field the kinds
-        // own, makes the target unusable.
-        for path in ["/required-expect", "/accept-encoding"] {
-            assert_eq!(
-                send(&src, path, "get", r#"{"header":{"Expect":"x"}}"#)
-                    .await
-                    .unwrap_err(),
-                "ERR_REFUSED",
-                "{version} {path}"
-            );
-            let pulled = sdk::pulled(&OpenApi::default(), kind, &src.data).await;
-            assert!(
-                sdk::omissions(&pulled).iter().any(|(at, _, code)| at
-                    == &format!("/paths/{}/get", path.replace('/', "~1"))
+        assert_eq!(
+            send(
+                &src,
+                "/required-expect",
+                "get",
+                r#"{"header":{"Expect":"x"}}"#
+            )
+            .await
+            .unwrap_err(),
+            "ERR_REFUSED",
+            "{version}"
+        );
+        let pulled = sdk::pulled(&OpenApi::default(), kind, &src.data).await;
+        assert!(
+            sdk::omissions(&pulled)
+                .iter()
+                .any(|(at, _, code)| at == "/paths/~1required-expect/get"
                     && code == "openbindings.openapi.header-parameter-unusable"),
-                "{version} {path}"
-            );
-        }
+            "{version}"
+        );
     }
 }
 

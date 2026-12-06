@@ -142,7 +142,7 @@ const EXCLUSIONS: [(&str, &str, &str); 28] = [
     (
         "header-parameter-unusable",
         "OA31-104",
-        "A header parameter names a field the kind owns, or a required one names a field a header parameter cannot be sent as, or is not a token, so the target is unusable (OA31-071, OA31-104, OA31-108).",
+        "A required header parameter names a field the kind owns or a field a header parameter cannot use, or its name is not a token. The target is unusable (OA31-071, OA31-104, OA31-108).",
     ),
     (
         "cookie-array-unusable",
@@ -197,7 +197,7 @@ const EXCLUSIONS: [(&str, &str, &str); 28] = [
     (
         FORM_CONTENT_TYPE,
         "OA31-078",
-        "An Encoding Object of the required request body's form gives a contentType the kind does not admit, which makes the body unusable (OA31-078).",
+        "The required form body has a contentType declaration that needs a correction or a multipart media choice (OA31-078).",
     ),
     (
         FORM_HEADER,
@@ -422,6 +422,7 @@ enum Why {
     /// The binding's media applies a declared key other than the one pull projects the body
     /// under, so pull has no schema for the body it sends.
     Media,
+    PartMedia,
     /// It is an optional request body pull cannot send under its declared media, which it
     /// does not project.
     Unsent,
@@ -448,7 +449,7 @@ enum Around {
 fn unjudged_notes(unjudged: &BTreeMap<String, Why>, output: bool) -> Vec<(&'static str, String)> {
     let side = if output { "output" } else { "input" };
     let mut notes = Vec::new();
-    for why in [Why::Lossy, Why::Media, Why::Unsent] {
+    for why in [Why::Lossy, Why::Media, Why::PartMedia, Why::Unsent] {
         let names: Vec<&str> = unjudged
             .iter()
             .filter(|(_, w)| **w == why)
@@ -471,6 +472,10 @@ fn unjudged_notes(unjudged: &BTreeMap<String, Why>, output: bool) -> Vec<(&'stat
                 format!(
                     "The binding's media applies a declared key other than the one this implementation projects the body under, so it leaves the operation's input {members} unjudged."
                 ),
+            ),
+            Why::PartMedia => (
+                "input-map-not-assessed",
+                format!("The binding's partMedia choices change the body projection, so pull leaves the operation's input {members} unjudged."),
             ),
             Why::Unsent => (
                 "input-map-not-assessed",
@@ -916,6 +921,30 @@ impl<'a> Pull<'a> {
                             notices.push(notice);
                         }
                         cookie_context = projection.cookie_context;
+                        if !projection.part_choices.is_empty()
+                            && let Some(proposal) = entry.get("proposal")
+                        {
+                            let proposal = JsonValue::parse(&proposal.0).map_err(limit)?;
+                            let proposed =
+                                proposal.get("data").and_then(|data| data.get("partMedia"));
+                            let original = binding.data();
+                            let original = original.as_ref().and_then(|data| data.get("partMedia"));
+                            for choice in &projection.part_choices {
+                                check(self.control)?;
+                                let for_member = |parts: Option<JsonRef<'_>>| {
+                                    parts
+                                        .and_then(|parts| parts.get(&choice.name))
+                                        .and_then(|value| value.as_str())
+                                        == Some(choice.media.as_str())
+                                };
+                                if for_member(proposed) && !for_member(original) {
+                                    notices.push(object(BTreeMap::from([
+                                        ("code", text(&crate::qualified("part-media-chosen"))?),
+                                        ("message", text(&choice.message())?),
+                                    ]))?);
+                                }
+                            }
+                        }
                     }
                     entry
                 }
@@ -1092,6 +1121,18 @@ impl<'a> Pull<'a> {
         };
         let projection = match &self.projections[index] {
             Some(Ok(projection)) => projection,
+            Some(Err(reason))
+                if *reason == FORM_CONTENT_TYPE
+                    && profile.body.as_ref().is_some_and(|body| {
+                        part_entries(data.part_media)
+                            .any(|(name, choice)| body.matches_part_media(data.media, name, choice))
+                    }) =>
+            {
+                return unassessed(
+                    "input-map-not-assessed",
+                    "Pull keeps the binding's matching partMedia choices. It has no default projection for this form body.",
+                );
+            }
             Some(Err(reason)) => return unassessed(reason, &self.explained(unit, reason)?),
             None => return unassessed("profile-unsupported", PROFILE_UNSUPPORTED),
         };
@@ -1110,11 +1151,26 @@ impl<'a> Pull<'a> {
         let retargeted = match identity {
             targets::Identity::Exact => None,
             targets::Identity::OperationId if data.input.is_none() => {
+                let keep_media = keeps_media(&data)
+                    || data
+                        .media
+                        .zip(profile.body.as_ref())
+                        .is_some_and(|(media, body)| {
+                            part_entries(data.part_media).any(|(name, choice)| {
+                                body.matches_part_media(Some(media), name, choice)
+                            })
+                        });
                 let fixed = with_authored(
                     original.view(),
                     projection.data.view(),
-                    keeps_media(&data),
+                    keep_media,
                     keeps_response(&data),
+                    &part_media_for_pull(
+                        &data,
+                        projection,
+                        profile,
+                        if keep_media { data.media } else { chosen },
+                    ),
                 )?;
                 Some(JsonValue::parse(fixed).map_err(limit)?)
             }
@@ -1157,6 +1213,19 @@ impl<'a> Pull<'a> {
                 .zip(profile.body.as_ref())
                 .is_some_and(|(media, body)| body.matches(media));
         let own_response = keeps_response(&data);
+        let media = if authored_media || other_key {
+            data.media
+        } else {
+            chosen
+        };
+        let parts = part_media_for_pull(&data, projection, profile, media);
+        let body_unjudged = if other_key {
+            Some(Why::Media)
+        } else if changes_part_projection(projection, profile, media, &parts) {
+            Some(Why::PartMedia)
+        } else {
+            None
+        };
         let projected_response = projection
             .data
             .get("responseMedia")
@@ -1165,7 +1234,7 @@ impl<'a> Pull<'a> {
         let written = data
             .input
             .filter(|map| generated_map(*map, projection, profile));
-        let generated = written.filter(|_| !other_key);
+        let generated = written.filter(|_| body_unjudged.is_none());
         if let Some(map) = generated {
             // An exact pull would regenerate this map. Check that the positional
             // repair survives that judgment before proposing it.
@@ -1184,13 +1253,15 @@ impl<'a> Pull<'a> {
             }
             let current = meaningful(raw.view(), authored_media, own_response)?.semantic_eq(
                 &meaningful(projection.data.view(), authored_media, own_response)?,
-            ) == Some(true);
+            ) == Some(true)
+                && part_entries(data.part_media).collect::<BTreeMap<_, _>>() == parts;
             if !current {
                 proposal.data = Some(with_authored(
                     raw.view(),
                     projection.data.view(),
                     authored_media,
                     own_response,
+                    &parts,
                 )?);
                 // A changed constant changes every request, whatever the input's change.
                 if constants_changed(map, projection.data.get("input")) {
@@ -1270,7 +1341,7 @@ impl<'a> Pull<'a> {
                             profile,
                             &self.offered,
                             index,
-                            other_key,
+                            body_unjudged,
                             &self.sides,
                         )?;
                         match side {
@@ -1800,6 +1871,7 @@ impl<'a> Pull<'a> {
         let schema_needs = projection.needs.clone();
         let body_reason = projection.body_reason.clone();
         let notes = projection.notes.clone();
+        let part_choices = projection.part_choices.clone();
         let cookie_context = projection.cookie_context;
         let other_success_headers = projection.other_success_headers;
         let reached = self.reach(index, true, true);
@@ -1867,6 +1939,7 @@ impl<'a> Pull<'a> {
             entry.insert("reused", Json::boolean(true));
         }
         if !notes.is_empty()
+            || !part_choices.is_empty()
             || !losses.is_empty()
             || !legacy_binary.is_empty()
             || unit.key_note.is_some()
@@ -1894,6 +1967,12 @@ impl<'a> Pull<'a> {
                 entries.push(object(BTreeMap::from([
                     ("reasonCode", text(&crate::qualified(code))?),
                     ("message", text(message)?),
+                ]))?);
+            }
+            for choice in &part_choices {
+                entries.push(object(BTreeMap::from([
+                    ("reasonCode", text(&crate::qualified("part-media-chosen"))?),
+                    ("message", text(&choice.message())?),
                 ]))?);
             }
             for name in &legacy_binary {
@@ -2711,7 +2790,7 @@ fn data_changes(old: JsonRef<'_>, new: JsonRef<'_>, identity: targets::Identity)
         .into_iter()
         .collect();
     let mut parts = Vec::new();
-    let members: Vec<String> = ["media", "responseMedia"]
+    let members: Vec<String> = ["media", "partMedia", "responseMedia"]
         .into_iter()
         .filter(|m| !same(old.get(m), new.get(m)))
         .map(str::to_owned)
@@ -3038,7 +3117,8 @@ fn constants_changed(map: JsonRef<'_>, projected: Option<JsonRef<'_>>) -> bool {
 }
 
 /// The binding data the kind reads, without `x-` members and without the response
-/// adaptation an author writes; without `media` too when `media` is the author's.
+/// adaptation an author writes. The caller compares the merged `partMedia` separately.
+/// An author's `media` is also left out.
 fn meaningful(data: JsonRef<'_>, media: bool, response_media: bool) -> Result<JsonValue, Error> {
     let mut out = String::from("{");
     let mut first = true;
@@ -3047,7 +3127,7 @@ fn meaningful(data: JsonRef<'_>, media: bool, response_media: bool) -> Result<Js
             continue;
         };
         if name.starts_with("x-")
-            || matches!(name, "output" | "failure")
+            || matches!(name, "output" | "failure" | "partMedia")
             || (media && name == "media")
             || (response_media && name == "responseMedia")
         {
@@ -3071,6 +3151,7 @@ fn with_authored(
     written: JsonRef<'_>,
     media: bool,
     response_media: bool,
+    parts: &PartMedia<'_>,
 ) -> Result<String, Error> {
     let authored = data.members().into_iter().flatten().filter(|member| {
         member.name.as_str().is_some_and(|name| {
@@ -3089,6 +3170,7 @@ fn with_authored(
         match member.name.as_str() {
             Some("media") if media => {}
             Some("responseMedia") if response_media => {}
+            Some("partMedia") => {}
             Some("method") => {
                 members.push(member);
                 members.extend(own_media);
@@ -3106,8 +3188,82 @@ fn with_authored(
         out.push(':');
         out.push_str(member.value.text());
     }
+    if !parts.is_empty() {
+        out.push_str(",\"partMedia\":");
+        part_media_data(parts).write(&mut out);
+    }
     out.push('}');
     Ok(out)
+}
+
+type PartMedia<'a> = BTreeMap<&'a str, &'a str>;
+
+fn part_entries(parts: Option<JsonRef<'_>>) -> impl Iterator<Item = (&str, &str)> {
+    parts
+        .and_then(|parts| parts.members())
+        .into_iter()
+        .flatten()
+        .filter_map(|part| Some((part.name.as_str()?, part.value.as_str()?)))
+}
+
+/// For the request media the binding would send, keep matching authored choices and use
+/// pull's choices for the remaining parts of the projected Media Type Object.
+fn part_media_for_pull<'a>(
+    data: &BindingData<'a>,
+    projection: &'a Projection,
+    profile: &analysis::Profile,
+    media: Option<&str>,
+) -> PartMedia<'a> {
+    let Some(body) = &profile.body else {
+        return BTreeMap::new();
+    };
+    let projected = projection
+        .data
+        .get("media")
+        .and_then(|media| media.as_str());
+    let mut parts = BTreeMap::new();
+    if media == projected || media.is_some_and(|m| body.applies_chosen(m, projected)) {
+        parts.extend(part_entries(projection.data.get("partMedia")));
+    }
+    parts.extend(
+        part_entries(data.part_media)
+            .filter(|(name, choice)| body.matches_part_media(media, name, choice)),
+    );
+    parts
+}
+
+fn part_media_data(parts: &PartMedia<'_>) -> J {
+    J::Obj(
+        parts
+            .iter()
+            .map(|(name, media)| ((*name).to_owned(), J::Str((*media).to_owned())))
+            .collect(),
+    )
+}
+
+fn changes_part_projection(
+    projection: &Projection,
+    profile: &analysis::Profile,
+    media: Option<&str>,
+    parts: &PartMedia<'_>,
+) -> bool {
+    if parts.is_empty()
+        || &part_entries(projection.data.get("partMedia")).collect::<PartMedia<'_>>() == parts
+    {
+        return false;
+    }
+    let Some(body) = &profile.body else {
+        return false;
+    };
+    let Ok(authored) = JsonValue::parse(part_media_data(parts).text()) else {
+        return true;
+    };
+    let original = body.projected(media);
+    let adapted = body.projected_with_parts(media, Some(authored.view()));
+    match (original, adapted) {
+        (Some(original), Some(adapted)) => original.members != adapted.members,
+        _ => true,
+    }
 }
 
 /// The original slot for each unoccupied destination with exactly one source.
@@ -3252,6 +3408,13 @@ fn wire(
         .response_media
         .as_ref()
         .is_some_and(|m| profile.responses.supports(m));
+    if content {
+        let parts = part_media_for_pull(data, projection, profile, media);
+        changed |= part_entries(data.part_media).collect::<PartMedia<'_>>() != parts;
+        if !parts.is_empty() {
+            members.push(("partMedia".into(), part_media_data(&parts)));
+        }
+    }
     if !keep_response {
         let selected = projection.data.get("responseMedia");
         changed |= data.response_media.is_some() || selected.is_some();
@@ -3268,6 +3431,7 @@ fn wire(
         };
         match name {
             "media" => {}
+            "partMedia" if content => {}
             "responseMedia" if !keep_response => {}
             "input" => {
                 if let Some(map) = &map_written {
