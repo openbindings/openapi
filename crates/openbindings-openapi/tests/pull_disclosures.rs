@@ -531,6 +531,179 @@ async fn a_success_cookie_has_one_disclosure_with_or_without_a_cookie_api_key() 
 }
 
 #[tokio::test]
+async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let photo = json!({"type":"string"});
+        let upload = |types: &str| {
+            json!({"post":{
+                "operationId":"upload",
+                "requestBody":{"required":true,"content":{"multipart/form-data":{
+                    "schema":{"type":"object","properties":{"photo":photo},"required":["photo"]},
+                    "encoding":{"photo":{"contentType":types}}
+                }}},
+                "responses":empty()
+            }})
+        };
+        let mut api = description(
+            version,
+            json!({"/upload":upload("image/*, image/png, image/jpeg")}),
+            json!({}),
+        );
+        let run = sdk::pull_new(&OpenApi::default(), kind, &sdk::source_data(&api, None))
+            .await
+            .ok()
+            .unwrap();
+        let first = sdk::result_json(&run.result);
+        assert_eq!(
+            first["additions"]["bindings"]["upload.api"]["data"]["partMedia"],
+            json!({"photo":"image/png"})
+        );
+        let entry = added(&first["report"], "upload");
+        assert!(entry["lossy"].as_array().unwrap().iter().any(|note| note == &json!({
+            "reasonCode":"openbindings.openapi.part-media-chosen",
+            "message":"Pull chose \"image/png\" for the multipart member \"photo\". The other declared types are \"image/*\", \"image/jpeg\". You can change the binding's partMedia choice (OA31-078)."
+        })), "{entry}");
+
+        let mut obi: Value = serde_json_compat::from_str(&run.text()).unwrap();
+        obi["bindings"]["upload.api"]["data"]
+            .as_object_mut()
+            .unwrap()
+            .remove("partMedia");
+        let recheck = sdk::pull_document(
+            &OpenApi::default(),
+            sdk::conformant(&obi.to_string()),
+            sdk::SOURCE,
+        )
+        .await
+        .ok()
+        .unwrap();
+        let result = sdk::result_json(&recheck.result);
+        let row = &result["report"]["existing"][0];
+        assert_eq!(
+            row["proposal"]["data"]["partMedia"],
+            json!({"photo":"image/png"})
+        );
+        assert_eq!(
+            row["notices"][0]["code"],
+            "openbindings.openapi.part-media-chosen"
+        );
+        obi["bindings"]["upload.api"]["data"]["partMedia"]["photo"] = json!("IMAGE/JPEG");
+        let recheck = sdk::pull_document(
+            &OpenApi::default(),
+            sdk::conformant(&obi.to_string()),
+            sdk::SOURCE,
+        )
+        .await
+        .ok()
+        .unwrap();
+        let result = sdk::result_json(&recheck.result);
+        assert_eq!(
+            result["report"]["existing"][0]["status"], "current",
+            "{result}"
+        );
+
+        // A source refresh can propose other binding changes while keeping this choice.
+        api["paths"]["/upload"]["post"]["parameters"] = json!([
+            {"in":"query","name":"size","schema":{"type":"integer"}}
+        ]);
+        obi["sources"][sdk::SOURCE]["data"]["document"] = api.clone();
+        let refreshed = sdk::pull_document(
+            &OpenApi::default(),
+            sdk::conformant(&obi.to_string()),
+            sdk::SOURCE,
+        )
+        .await
+        .ok()
+        .unwrap();
+        let result = sdk::result_json(&refreshed.result);
+        let row = &result["report"]["existing"][0];
+        assert_eq!(row["status"], "stale", "{row}");
+        assert_eq!(
+            row["proposal"]["data"]["partMedia"],
+            json!({"photo":"IMAGE/JPEG"})
+        );
+
+        api["paths"]["/upload"] = upload("image/*, application/*+json");
+        let omitted = report(kind, &api).await["omitted"][0].clone();
+        assert_eq!(omitted["status"], "excluded", "{omitted}");
+        assert_eq!(omitted["rule"], "OA31-078");
+        assert!(omitted["message"].as_str().unwrap().contains(
+            "The multipart member \"photo\" has a contentType with no concrete type. A matching partMedia entry admits this member (OA31-078, OA31-132)."
+        ), "{omitted}");
+
+        obi["sources"][sdk::SOURCE]["data"]["document"] = api;
+        let recheck = sdk::pull_document(
+            &OpenApi::default(),
+            sdk::conformant(&obi.to_string()),
+            sdk::SOURCE,
+        )
+        .await
+        .ok()
+        .unwrap();
+        let result = sdk::result_json(&recheck.result);
+        assert!(
+            result["report"]["existing"][0].get("proposal").is_none(),
+            "{result}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn optional_kind_owned_headers_are_disclosed_and_required_ones_exclude_the_target() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let mut api = description(
+            version,
+            json!({"/record":{"put":{
+                "operationId":"putRecord",
+                "parameters":[
+                    {"in":"header","name":"Accept-Encoding","schema":{"type":"string"}},
+                    {"in":"header","name":"Content-Encoding","schema":{"type":"string"}},
+                    {"in":"header","name":"Content-Length","schema":{"type":"integer"}}
+                ],
+                "requestBody":{"required":true,"content":{"text/plain":{"schema":{"type":"string"}}}},
+                "responses":empty()
+            }}}),
+            json!({}),
+        );
+        let data = sdk::source_data(&api, None);
+        let result = sdk::result_json(&sdk::pulled(&OpenApi::default(), kind, &data).await);
+        assert_eq!(
+            result["additions"]["operations"]["putRecord"]["input"]["properties"],
+            json!({"body":{"type":"string"}})
+        );
+        assert_eq!(
+            result["additions"]["bindings"]["putRecord.api"]["data"]["input"],
+            json!({"body":"body"})
+        );
+        let row = added(&result["report"], "putRecord");
+        let disclosures = row["lossy"].as_array().unwrap();
+        assert_eq!(disclosures.len(), 3, "{row}");
+        for (index, name) in ["Accept-Encoding", "Content-Encoding", "Content-Length"]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(
+                disclosures.iter().any(|note| {
+                    note["reasonCode"] == "openbindings.openapi.parameter-not-sendable"
+                        && note["details"] == json!({"in":"header","name":name,"rule":"OA31-104"})
+                }),
+                "{row}"
+            );
+            let parameter = &mut api["paths"]["/record"]["put"]["parameters"][index];
+            parameter["required"] = json!(true);
+            let refusal = report(kind, &api).await["omitted"][0].clone();
+            assert_eq!(refusal["status"], "excluded", "{refusal}");
+            assert_eq!(refusal["rule"], "OA31-104");
+            assert!(
+                refusal["message"].as_str().unwrap().contains(name),
+                "{refusal}"
+            );
+            api["paths"]["/record"]["put"]["parameters"][index]["required"] = json!(false);
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_parameter_pull_leaves_out_is_named_on_every_pull() {
     // An optional header parameter naming a field a header parameter cannot be sent as
     // (OA31-108) is left out of the input: the addition names it, and every pull, the
