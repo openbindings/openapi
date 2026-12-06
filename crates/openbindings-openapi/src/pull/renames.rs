@@ -1,6 +1,5 @@
 //! Pair local schema references at corresponding positions of an offer and a held schema.
-//! This is evidence for proposals on existing entries. Projection and additions still
-//! choose their names from the source alone.
+//! Unambiguous pairs also supply the document names used by new operations and schemas.
 use crate::{Error, ErrorKind, check};
 use openbindings::{JsonRef, JsonValue, WorkControl};
 use std::{
@@ -35,7 +34,7 @@ const COMBINATORS: [&str; 3] = ["allOf", "oneOf", "anyOf"];
 pub(super) const AMBIGUOUS: &str = "schema-reference-ambiguous";
 pub(super) const AMBIGUITY: &str = "The document's schema references leave more than one correspondence with the source's schemas. Pull leaves those schema changes unassessed.";
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Correspondences {
     targets: BTreeMap<String, BTreeSet<String>>,
     sources: BTreeMap<String, BTreeSet<String>>,
@@ -71,6 +70,12 @@ impl Correspondences {
             .extend(alignment.uncertain_sources.iter().cloned());
         self.uncertain_targets
             .extend(alignment.uncertain_targets.iter().cloned());
+    }
+    pub fn names(&self) -> Result<BTreeMap<String, String>, Error> {
+        self.pairs()
+            .filter(|(from, to)| from != to && !self.ambiguous(from, to))
+            .map(|(from, to)| Ok((from, super::text(&format!("#/schemas/{to}"))?.0)))
+            .collect()
     }
     pub fn message(&self, source: &str, target: &str) -> String {
         let list = |keys: &BTreeSet<String>| {
@@ -307,19 +312,54 @@ fn references<'a>(
     control: &dyn WorkControl,
 ) -> Result<BTreeSet<Cow<'a, str>>, Error> {
     let mut result = BTreeSet::new();
+    walk_refs(schemas, control, |_, name| {
+        if accepts(&name) {
+            result.insert(name);
+        }
+    })?;
+    Ok(result)
+}
+
+/// Rewrite only local references in schema positions. Annotations and instance data
+/// can contain objects spelling the same reference and keep their exact text.
+pub(super) fn named(
+    schema: JsonRef<'_>,
+    names: &BTreeMap<String, String>,
+    budget: &Cell<usize>,
+    control: &dyn WorkControl,
+) -> Result<Option<JsonValue>, Error> {
+    if names.is_empty() || !schema.text().contains("#/schemas/") {
+        return Ok(None);
+    }
+    let start = schema.text().as_ptr().addr();
+    let mut alignment = Alignment::default();
+    walk_refs(std::iter::once(schema), control, |reference, name| {
+        if let Some(token) = names.get(name.as_ref()) {
+            let offset = reference.text().as_ptr().addr() - start;
+            alignment
+                .replacements
+                .push((offset..offset + reference.text().len(), token));
+        }
+    })?;
+    alignment.rewritten(schema.text(), budget)
+}
+
+fn walk_refs<'a>(
+    schemas: impl Iterator<Item = JsonRef<'a>>,
+    control: &dyn WorkControl,
+    mut visit: impl FnMut(JsonRef<'a>, Cow<'a, str>),
+) -> Result<(), Error> {
     let mut pending: Vec<_> = schemas.collect();
     while let Some(schema) = pending.pop() {
         check(control)?;
         if schema.get("$id").is_some() || schema.get("$schema").is_some() {
             continue;
         }
-        result.extend(
-            schema
-                .get("$ref")
-                .and_then(JsonRef::as_str)
-                .and_then(key)
-                .filter(|key| accepts(key)),
-        );
+        if let Some(reference) = schema.get("$ref")
+            && let Some(name) = reference.as_str().and_then(key)
+        {
+            visit(reference, name);
+        }
         for scope in MAPS {
             if let Some(members) = schema.get(scope).and_then(JsonRef::members) {
                 pending.extend(members.map(|m| m.value));
@@ -336,5 +376,5 @@ fn references<'a>(
             );
         }
     }
-    Ok(result)
+    Ok(())
 }

@@ -932,7 +932,7 @@ async fn a_multipart_schema_the_client_cannot_read_is_refused_first() {
             version,
             json!({"schema": schema}),
             r#"{"body":{"v":"a"}}"#,
-            r#"{"body":{}}"#,
+            r#"{}"#,
         ));
     }
     for (version, media, refused, challenged) in cases {
@@ -950,7 +950,11 @@ async fn a_multipart_schema_the_client_cannot_read_is_refused_first() {
             target["openapi"] = json!(version);
             check(Case {
                 name: &format!("{ask:?} {version} {media}"),
-                document: target.clone(),
+                document: {
+                    let mut control = target.clone();
+                    control["paths"]["/upload"]["post"]["requestBody"]["required"] = json!(false);
+                    control
+                },
                 binding: json!({"path": "/upload", "method": "post"}),
                 context: None,
                 refused: Some(refused),
@@ -2972,7 +2976,7 @@ async fn a_body_or_additional_schema_the_client_cannot_index_is_refused_first() 
             Some("multipart/form-data"),
             root(extra),
             r#"{"body":{"a":"x"}}"#,
-            r#"{"body":{}}"#,
+            r#"{}"#,
         ));
     }
     for additional in [
@@ -3003,7 +3007,7 @@ async fn a_body_or_additional_schema_the_client_cannot_index_is_refused_first() 
                 "/upload",
                 "post",
                 json!({
-                    "requestBody": {"required": true, "content": {key: {"schema": schema}}},
+                    "requestBody": {"content": {key: {"schema": schema}}},
                     "responses": {"204": {"description": "empty"}}
                 }),
                 None,
@@ -3115,7 +3119,7 @@ async fn a_part_content_type_past_the_clients_metadata_limit_untrimmed_is_refuse
             binding: json!({"path": "/upload", "method": "post"}),
             context: None,
             refused: Some(r#"{"body":{"p":"x"}}"#),
-            challenged: Some(r#"{"body":{}}"#),
+            challenged: Some(r#"{"body":{"other":"ok"}}"#),
             reason: "body-unsendable",
             every_input: false,
         })

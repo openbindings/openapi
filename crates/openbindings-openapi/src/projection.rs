@@ -42,6 +42,14 @@ use std::{
     rc::Rc,
 };
 
+const NO_DEEP_OBJECT: &str = "deepObject requires an object and the schema admits none";
+
+#[derive(Default)]
+struct StyleShape {
+    reason: Option<&'static str>,
+    nested: Vec<String>,
+}
+
 /// A JSON value being written. Copied numbers keep their exact tokens.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum J {
@@ -1408,6 +1416,14 @@ impl<'a> Projector<'a> {
         let mut part_choices = Vec::new();
         let mut body_reason = None;
         let mut notes = Vec::new();
+        for key in &d.ignored_response_keys {
+            let message = format!(
+                "Pull ignores the undefined Responses Object key {} (OA31-023).",
+                crate::stop::quoted(key)
+            );
+            self.charge(message.len())?;
+            notes.push(("response-key-ignored", message));
+        }
         for &index in &profile.distinct {
             let alternative = &profile.security[index];
             if alternative
@@ -1561,14 +1577,41 @@ impl<'a> Projector<'a> {
                     let roots = requested
                         .roots(index)
                         .unwrap_or(std::slice::from_ref(&schema.value));
-                    for i in form.optional_deep_objects {
+                    let mut excluded = Vec::new();
+                    for (i, deep, required) in form.styled_members {
                         let (name, kind) = &mut form.members[i];
                         for root in roots {
-                            if let Some(property) = root.get("properties").and_then(|p| p.get(name))
-                                && self.excludes_type(&property, "object", ValueKind::Object)?
-                            {
+                            let Some(property) = root.get("properties").and_then(|p| p.get(name))
+                            else {
+                                continue;
+                            };
+                            let shape = self.style_shape(&property, deep)?;
+                            let label = format!("form member {}", crate::stop::quoted(name));
+                            if !required && let Some(reason) = shape.reason {
                                 *kind = crate::form::Projected::Omitted;
+                                let message = if reason == NO_DEEP_OBJECT {
+                                    format!(
+                                        "The optional {label} admits no object. Its deepObject style requires one, so the input leaves it out (OA31-059)."
+                                    )
+                                } else {
+                                    format!(
+                                        "The input leaves out the optional {label} because {reason} (OA31-059)."
+                                    )
+                                };
+                                self.charge(message.len())?;
+                                notes.push(("form-member-not-sendable", message));
+                                let required =
+                                    J::obj(vec![("required", J::Arr(vec![J::str(name)]))]);
+                                excluded.push(J::obj(vec![("not", required)]));
                                 break;
+                            }
+                            if let Some(rule) =
+                                self.style_restriction(&shape, &label, &mut notes)?
+                            {
+                                excluded.push(J::obj(vec![(
+                                    "properties",
+                                    J::Obj(vec![(name.clone(), rule)]),
+                                )]));
                             }
                         }
                     }
@@ -1578,19 +1621,6 @@ impl<'a> Projector<'a> {
                         &form.members,
                         &mut own,
                     )?;
-                    let mut excluded = Vec::new();
-                    for (name, kind) in &form.members {
-                        if *kind == crate::form::Projected::Omitted {
-                            let why = format!(
-                                "The optional form member {} admits no object. Its deepObject style requires one, so the input leaves it out (OA31-059).",
-                                crate::stop::quoted(name)
-                            );
-                            self.charge(why.len())?;
-                            notes.push(("form-member-not-sendable", why));
-                            let required = J::obj(vec![("required", J::Arr(vec![J::str(name)]))]);
-                            excluded.push(J::obj(vec![("not", required)]));
-                        }
-                    }
                     if !excluded.is_empty()
                         && let J::Obj(fields) = &mut projected
                     {
@@ -1621,10 +1651,12 @@ impl<'a> Projector<'a> {
                 // Text is sent as a string, whatever its schema says: a schema constraining
                 // more than that is left out, and disclosed.
                 (Row::Text, schema, _) => {
-                    if let Some(schema) = schema
-                        && let Some(keyword) = self.non_string_constraint(&schema.value)?
-                    {
-                        own.omit(&keyword);
+                    if let Some(schema) = schema {
+                        if self.excludes_type(&schema.value, "string", ValueKind::String)? {
+                            notes.push(("text-body-type", "This media type sends the body as a string (OA31-073). The declared schema excludes strings.".into()));
+                        } else if let Some(keyword) = self.non_string_constraint(&schema.value)? {
+                            own.omit(&keyword);
+                        }
                     }
                     Some(J::string(false))
                 }
@@ -1645,6 +1677,7 @@ impl<'a> Projector<'a> {
             body.is_some(),
             &mut input_emit,
             (&mut dropped, &mut unsent_constants),
+            &mut notes,
         )?;
         if !dropped.is_empty() {
             losses.insert(PARAMETER_LOSS);
@@ -1913,6 +1946,105 @@ impl<'a> Projector<'a> {
         Ok(false)
     }
 
+    fn style_restriction(
+        &mut self,
+        shape: &StyleShape,
+        label: &str,
+        notes: &mut Vec<(&'static str, String)>,
+    ) -> Result<Option<J>, Error> {
+        let mut properties = Vec::new();
+        for name in &shape.nested {
+            let message = format!(
+                "The member {} of {label} admits only arrays, objects or null. The deepObject style cannot write it (OA31-059).",
+                crate::stop::quoted(name)
+            );
+            self.charge(message.len())?;
+            notes.push(("style-member-not-sendable", message));
+            properties.push((name.clone(), J::Bool(false)));
+        }
+        Ok((!properties.is_empty()).then(|| J::obj(vec![("properties", J::Obj(properties))])))
+    }
+    /// Facts that establish why a style cannot serialize a non-empty value.
+    fn style_shape(&self, schema: &Value, deep: bool) -> Result<StyleShape, Error> {
+        let mut shape = StyleShape::default();
+        if deep && self.excludes_type(schema, "object", ValueKind::Object)? {
+            shape.reason = Some(NO_DEEP_OBJECT);
+            return Ok(shape);
+        }
+        let mut value = schema.clone();
+        for _ in 0..self.limits.schema_fact_depth {
+            let Some(handle) = self.handle(&value).filter(SchemaHandle::keywords_supported) else {
+                break;
+            };
+            if value.get("$ref").is_some() {
+                let Some(target) = self.target(&handle)? else {
+                    break;
+                };
+                value = target.authored();
+                continue;
+            }
+            if value
+                .get("type")
+                .is_some_and(|t| t.as_str() == Some("array"))
+                && value.get("prefixItems").is_none()
+                && let Some(items) = value.get("items")
+                && self.excludes_style_scalar(&items)?
+            {
+                shape.reason = Some("every array item is an array, object or null");
+                break;
+            }
+            if !deep {
+                break;
+            }
+            let properties = value.get("properties");
+            let mut sendable = false;
+            let required = value.get("required");
+            let required: BTreeSet<_> = required
+                .iter()
+                .flat_map(|r| r.elements().into_iter().flatten())
+                .filter_map(|r| r.as_str().map(str::to_owned))
+                .collect();
+            for (name, member) in properties
+                .iter()
+                .flat_map(|p| p.members().into_iter().flatten())
+            {
+                if self.excludes_style_scalar(&member)? {
+                    if required.contains(name) {
+                        shape.reason = Some(
+                            "a required deepObject member admits only arrays, objects or null",
+                        );
+                    }
+                    shape.nested.push(name.to_owned());
+                } else {
+                    sendable = true;
+                }
+            }
+            if !sendable
+                && value.get("patternProperties").is_none()
+                && let Some(extra) = value.get("additionalProperties")
+                && (extra.as_bool() == Some(false) || self.excludes_style_scalar(&extra)?)
+            {
+                shape.reason = Some("no member admits a scalar that deepObject can write");
+            }
+            break;
+        }
+        Ok(shape)
+    }
+
+    fn excludes_style_scalar(&self, value: &Value) -> Result<bool, Error> {
+        for (name, kind) in [
+            ("string", ValueKind::String),
+            ("boolean", ValueKind::Boolean),
+            ("number", ValueKind::Number),
+            ("integer", ValueKind::Number),
+        ] {
+            if !self.excludes_type(value, name, kind)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn excludes_type(&self, schema: &Value, name: &str, kind: ValueKind) -> Result<bool, Error> {
         let mut work = self.limits.schema_fact_work;
         self.schema_excludes_type(schema, name, kind, &mut BTreeSet::new(), &mut work)
@@ -1996,6 +2128,7 @@ impl<'a> Projector<'a> {
         body: bool,
         emit: &mut Emit,
         (dropped, unsent_constants): (&mut Vec<Dropped>, &mut Vec<Dropped>),
+        notes: &mut Vec<(&'static str, String)>,
     ) -> Result<
         (
             Vec<(String, J, bool, (bool, BTreeSet<String>))>,
@@ -2057,6 +2190,27 @@ impl<'a> Projector<'a> {
                 continue;
             }
             let description = param.schema_description();
+            let deep = param
+                .resolved()
+                .target
+                .get("style")
+                .is_some_and(|s| s.as_str() == Some("deepObject"));
+            let shape = if let Some(schema) = &description {
+                self.style_shape(&schema.value, deep)?
+            } else {
+                StyleShape::default()
+            };
+            if !param.required()
+                && let Some(reason) = shape.reason
+            {
+                dropped.push(Dropped {
+                    location,
+                    name: param.name().to_owned(),
+                    rule: Some("OA31-059"),
+                    why: format!("{reason} (OA31-059)"),
+                });
+                continue;
+            }
             let constant = match (&description, param.required()) {
                 (Some(description), true) => self.single_value(description)?,
                 _ => None,
@@ -2115,6 +2269,16 @@ impl<'a> Projector<'a> {
                             }
                         }
                     };
+                    if let Some(rule) = self.style_restriction(
+                        &shape,
+                        &format!(
+                            "the {location} parameter {}",
+                            crate::stop::quoted(param.name())
+                        ),
+                        notes,
+                    )? {
+                        schema = J::obj(vec![("allOf", J::Arr(vec![schema, rule]))]);
+                    }
                     annotate(&mut schema, &param.resolved().target);
                     Ok(schema)
                 }

@@ -2,6 +2,28 @@
 
 ## Working draft
 
+- Pull reports undefined Responses Object keys as notes (A13, OA31-023).
+  An operation with a defined response stays available. If no defined response
+  key remains, the report excludes that target and the pull stays exhaustive.
+
+- Cold invocation and preflight prepare the bound operation. Pull and source checks still prepare the complete inventory and share the admitted graph (O53, AL-155).
+
+- Pull reports each Path Item blocked by a missing file and keeps a relative resource name when the entry has no location (O16, AL-050).
+
+- Pull compares candidate route renames through authored member maps and established schema names. An alias keeps the matched map (A17, AL-044).
+
+- New operations and schemas refer to the document's schema name when existing binding references identify it unambiguously (O11).
+
+- Pull carries a multipart choice to a unique renamed part whose declaration accepts the choice and projects the same property under the selected media (A6, AL-137).
+
+- A form style refusal names the nested member or array item and its value type (A4, AL-063).
+
+- Pull discloses nested style values it cannot send, narrows deepObject inputs and omits optional slots with no sendable non-empty value (A3, AL-066).
+
+- Invocation refuses a supplied multipart body that produces no parts before transport (A1, OA31-006).
+
+- Pull judges a text body as a string when its schema excludes strings and explains the media type's input (A2, AL-041).
+
 - A binding can omit declared media parameters from `responseMedia`. Pull keeps
   the authored selection and judges its output. A parameter-only response mismatch
   names the shorter selection that accepts it (panel 8 row 13, A5, OA31-105).
@@ -15,10 +37,11 @@
 - Pull replaces dots with underscores in operation keys derived from paths. A dot
   in a unique operationId is preserved (panel 8 row 14, A17).
 
-- Pin openapi-client to `e64dddf4` and the SDK to `d5d6d1ca`. The client
-  preserves non-OAuth scope lists and distinguishes empty input from YAML syntax
-  errors. The SDK retains a bounded prefix of each failing anyOf or oneOf branch's
-  problems in schema explanations.
+- Pin openapi-client to `1ad3df18` and the SDK to `d5d6d1ca`. The client
+  refuses multipart requests with no parts and ignores undefined Responses keys
+  (A1, A13). It preserves non-OAuth scope lists and distinguishes empty input
+  from YAML syntax errors. The SDK retains a bounded prefix of each failing
+  anyOf or oneOf branch's problems in schema explanations.
 
 - OpenAPI 3.0 operations with nonempty bearer and API key scope lists now pull
   and can use their declared security alternatives, including root security and

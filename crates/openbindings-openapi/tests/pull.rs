@@ -1249,6 +1249,37 @@ async fn split_description_names_both_missing_files_in_structured_report_details
             "https://descriptions.example.invalid/schemas/common.json"
         ])
     );
+    let omission = &report["omitted"][0];
+    assert_eq!(
+        omission["reasonCode"],
+        "openbindings.openapi.path-item-resource-missing"
+    );
+    assert_eq!(omission["details"]["declaration"], "/paths/~1health/$ref");
+    assert_eq!(omission["details"]["path"], "/health");
+    assert_eq!(
+        files(omission),
+        json!(["https://descriptions.example.invalid/paths.json"])
+    );
+    let mut mounts = doc.clone();
+    mounts["paths"] = json!({"/a/b":{"$ref":"paths.json#/a"},"/b":{"$ref":"paths.json#/b"}});
+    let embedded = sdk::pulled(
+        &OpenApi::default(),
+        KIND_31,
+        &sdk::source_data(&mounts, None),
+    )
+    .await;
+    let embedded = &sdk::result_json(&embedded)["report"];
+    assert_eq!(files(&embedded["limitation"]), json!(["paths.json"]));
+    assert_eq!(embedded["omitted"].as_array().unwrap().len(), 2);
+    for omission in embedded["omitted"].as_array().unwrap() {
+        assert_eq!(files(omission), json!(["paths.json"]));
+        assert!(
+            omission["message"]
+                .as_str()
+                .unwrap()
+                .contains(omission["details"]["declaration"].as_str().unwrap())
+        );
+    }
     let added = &report["added"][0];
     assert_eq!(added["binding"], "listDocuments.api");
     let loss = &added["lossy"][0];

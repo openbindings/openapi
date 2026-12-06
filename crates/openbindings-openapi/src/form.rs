@@ -371,7 +371,7 @@ pub(crate) fn urlencoded(
         match plan {
             Plan::Styled(encoding) => {
                 if styled_fields(name, value, &encoding, limits, &mut out).is_none() {
-                    return Err(failed(&out, style_failure(&encoding, value)));
+                    return Err(failed(&out, &style_failure(&encoding, value)));
                 }
             }
             Plan::Media { declared, kind, .. } => {
@@ -406,12 +406,34 @@ fn deep_object(encoding: &Value) -> bool {
         .get("style")
         .is_some_and(|s| s.as_str() == Some("deepObject"))
 }
-fn style_failure(encoding: &Value, value: JsonRef<'_>) -> &'static str {
+fn style_failure(encoding: &Value, value: JsonRef<'_>) -> String {
     if deep_object(encoding) && value.kind() != JsonKind::Object {
-        "deepObject takes an object (OA31-059)"
-    } else {
-        STYLED
+        return "deepObject takes an object (OA31-059)".into();
     }
+    let style = encoding.get("style");
+    let style = style.as_ref().and_then(Value::as_str).unwrap_or("form");
+    let nested = |value: JsonRef<'_>| match value.kind() {
+        JsonKind::Array => Some("an array"),
+        JsonKind::Object => Some("an object"),
+        JsonKind::Null => Some("null"),
+        _ => None,
+    };
+    for member in value.members().into_iter().flatten() {
+        if let Some(shape) = nested(member.value)
+            && let Some(name) = member.name.as_str()
+        {
+            return format!(
+                "the member {} holds {shape}, which {style} cannot write (OA31-059)",
+                quoted(name)
+            );
+        }
+    }
+    for (index, item) in value.elements().into_iter().flatten().enumerate() {
+        if let Some(shape) = nested(item) {
+            return format!("item {index} holds {shape}, which {style} cannot write (OA31-059)");
+        }
+    }
+    STYLED.into()
 }
 
 /// Why a style-branch member cannot be written, when no limit says more.
@@ -474,7 +496,7 @@ pub(crate) fn multipart(
                 .map_err(|reason| match reason {
                     Some(reason) => Unsendable::member(name, reason)
                         .classified(crate::RefusalClass::CannotBeSent),
-                    None => failed(&budget, &charges, style_failure(&encoding, value)),
+                    None => failed(&budget, &charges, &style_failure(&encoding, value)),
                 })?;
                 if let Some(exact) = styled {
                     // The field and its one plan, which reads the headers once.
@@ -663,6 +685,10 @@ pub(crate) fn multipart(
             name: name.to_owned(),
             content: FieldContent::Parts { parts, array },
         });
+    }
+    if fields.is_empty() {
+        return Err(Unsendable::body("the form has no part. Supply a member that produces a part, or leave body out if it is optional")
+            .classified(crate::RefusalClass::CannotBeSent));
     }
     let boundary = budget
         .bytes(CLOSE_FRAMING)
@@ -1779,7 +1805,8 @@ pub(crate) fn projected(form: Form<'_>, multipart: bool) -> Option<FormProjectio
 #[derive(Default)]
 pub(crate) struct FormProjection {
     pub members: Vec<(String, Projected)>,
-    pub optional_deep_objects: Vec<usize>,
+    /// Index, deepObject style and required flag of each styled member.
+    pub styled_members: Vec<(usize, bool, bool)>,
     pub choices: Vec<PartChoice>,
 }
 
@@ -1874,14 +1901,12 @@ fn projection(
         );
         let projected = match plan {
             Ok(Plan::Styled(encoding)) => {
-                if deep_object(&encoding)
-                    && !schema.and_then(|s| s.get("required")).is_some_and(|r| {
-                        r.elements()
-                            .is_some_and(|mut names| names.any(|n| n.as_str() == Some(name)))
-                    })
-                {
-                    out.optional_deep_objects.push(out.members.len());
-                }
+                let required = schema.and_then(|s| s.get("required")).is_some_and(|r| {
+                    r.elements()
+                        .is_some_and(|mut names| names.any(|n| n.as_str() == Some(name)))
+                });
+                out.styled_members
+                    .push((out.members.len(), deep_object(&encoding), required));
                 if multipart && !part_name(name) {
                     return Err(fault(PART_NAME));
                 }

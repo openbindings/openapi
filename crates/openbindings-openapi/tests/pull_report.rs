@@ -1478,12 +1478,14 @@ async fn the_binding_s_selected_media_determines_its_projected_input() {
                 "operationId": "createNote",
                 "requestBody": {"required": true, "content": {
                     "application/json": {"schema": {"type": "object"}},
-                    "text/plain": {"schema": {"type": "string"}}
+                    "text/plain": {"schema": {"type": "string"}},
+                    "text/xml": {"schema": {"$ref": "#/components/schemas/Payload"}}
                 }},
                 "responses": {"204": {"description": "ok"}}
             }}
         }
     });
+    api["components"] = json!({"schemas":{"Payload":{"type":"object"}}});
     let document = sdk::pull_new(&OpenApi::default(), KIND_31, &data(&api.to_string()))
         .await
         .ok()
@@ -1540,6 +1542,15 @@ async fn the_binding_s_selected_media_determines_its_projected_input() {
         json!({"path": "/notes/{id}/text", "method": "put", "media": "text/plain; charset=utf-8",
             "input": {"path": {"id": "id"}, "query": {"draft": "draft"}, "body": "body"}})
     );
+    let xml = edit(&document, &[media("createNote.api", "text/xml")]);
+    let (result, _) = report(xml).await;
+    let create = entry(&result, "createNote.api");
+    assert_eq!(create["status"], "stale");
+    assert_eq!(
+        create["proposal"]["input"]["properties"]["body"],
+        json!({"type":"string"})
+    );
+    assert!(create.to_string().contains("text-body-type"));
     let other = edit(&document, &[media("createNote.api", "text/plain")]);
     let (result, _) = report(other.clone()).await;
     let create = entry(&result, "createNote.api");
@@ -1783,4 +1794,34 @@ async fn a_member_newly_required_at_any_depth_is_breaking() {
         assert_eq!(entry["status"], "stale", "{after}");
         assert_eq!(entry["change"], change, "{after}");
     }
+}
+
+#[tokio::test]
+async fn additions_use_the_schema_names_established_by_existing_bindings() {
+    let (mut api, mut doc) = shared_pick_slip().await;
+    api["paths"]["/new"] = api["paths"]["/item"].clone();
+    api["paths"]["/new"]["get"]["operationId"] = json!("newItem");
+    let response =
+        &mut api["paths"]["/new"]["get"]["responses"]["200"]["content"]["application/json"];
+    response["schema"] = json!({"$ref":"#/components/schemas/Batch"});
+    api["components"]["schemas"]["Batch"] =
+        json!({"type":"array","items":{"$ref":"#/components/schemas/PickSlip"}});
+    doc["sources"]["api"]["data"]["document"] = api;
+    let (result, _) = report(sdk::conformant(&doc.to_string())).await;
+    assert_eq!(
+        result["additions"]["schemas"]["Batch"]["items"],
+        json!({"$ref":"#/schemas/DeskTicket"})
+    );
+    assert!(
+        result["additions"]["schemas"].get("PickSlip").is_none(),
+        "{result}"
+    );
+    doc["sources"]["api"]["data"]["document"]["paths"]["/new"]["get"]["responses"]["200"]["content"]
+        ["application/json"]["schema"] = json!({"$ref":"#/components/schemas/PickSlip"});
+    let (result, _) = report(sdk::conformant(&doc.to_string())).await;
+    assert_eq!(
+        result["additions"]["operations"]["newItem"]["output"],
+        json!({"$ref":"#/schemas/DeskTicket"})
+    );
+    assert!(result["additions"].get("schemas").is_none(), "{result}");
 }

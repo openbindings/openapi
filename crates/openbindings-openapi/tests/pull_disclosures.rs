@@ -213,11 +213,80 @@ async fn a_malformed_parameter_declaration_is_excluded_naming_it() {
 }
 
 #[tokio::test]
+async fn undefined_response_keys_are_notes_on_added_and_current_bindings() {
+    for (kind, version) in [(KIND_30, "3.0.3"), (KIND_31, "3.1.2")] {
+        let yaml = format!(
+            r#"openapi: {version}
+info: {{title: Responses, version: '1'}}
+servers: [{{url: 'https://api.example.test'}}]
+paths:
+  /a:
+    post:
+      operationId: createA
+      responses:
+        200: {{description: ok}}
+        404.0: {{description: missing}}
+        4xx: {{$ref: 'ignored.yaml'}}
+        x-example: {{description: extension}}
+  /b:
+    get:
+      operationId: getB
+      responses:
+        '200': {{description: ok}}
+"#
+        );
+        let provider = OpenApi::default();
+        let first = sdk::pull_new(&provider, kind, &sdk::source_data(&json!(yaml), None))
+            .await
+            .ok()
+            .unwrap();
+        assert!(first.exhaustive() && first.complete());
+        assert_eq!(first.targets(), 2);
+        let report = &sdk::result_json(&first.result)["report"];
+        assert!(added(report, "getB").get("lossy").is_none());
+        let added = added(report, "createA");
+
+        let second = sdk::pull_document(&provider, first.document, sdk::SOURCE)
+            .await
+            .ok()
+            .unwrap();
+        assert!(second.exhaustive() && second.complete());
+        let report = sdk::result_json(&second.result);
+        let current = report["report"]["existing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["binding"] == "createA.api")
+            .unwrap();
+        assert_eq!(current["status"], "current");
+        for (notes, code) in [
+            (&added["lossy"], "reasonCode"),
+            (&current["notices"], "code"),
+        ] {
+            let notes = notes.as_array().unwrap();
+            assert_eq!(notes.len(), 2);
+            for key in ["404.0", "4xx"] {
+                let message = format!(
+                    r#"Pull ignores the undefined Responses Object key "{key}" (OA31-023)."#
+                );
+                assert!(
+                    notes.iter().any(|note| note[code]
+                        == "openbindings.openapi.response-key-ignored"
+                        && note["message"] == message),
+                    "{notes:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn malformed_response_media_dependencies_are_excluded_at_their_declarations() {
     for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
         let document = description(
             version,
             json!({
+                "/undefined":{"get":{"responses":{"404.0":{"description":"missing"}}}},
                 "/scalar":{"get":{"responses":{"200":7}}},
                 "/content":{"get":{"responses":{"200":{"description":"ok","content":"oops"}}}},
                 "/media":{"get":{"responses":{"200":{"description":"ok","content":{"application/json":"oops"}}}}},
@@ -236,6 +305,11 @@ async fn malformed_response_media_dependencies_are_excluded_at_their_declaration
         assert!(pulled.complete());
         let report = &sdk::result_json(&pulled.result)["report"];
         for (target, pointer, phrase) in [
+            (
+                "undefined",
+                "/paths/~1undefined/get/responses",
+                "no defined response key",
+            ),
             (
                 "scalar",
                 "/paths/~1scalar/get/responses/200",
@@ -722,6 +796,34 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
             "{row}"
         );
         assert!(row["message"].as_str().unwrap().contains("IMAGE/JPEG"));
+
+        let mut range = renamed.clone();
+        range["bindings"]["upload.api"]["data"]["media"] = json!("multipart/form-data");
+        let content = &mut range["sources"][sdk::SOURCE]["data"]["document"]["paths"]["/upload"]["post"]
+            ["requestBody"]["content"];
+        content["application/json"] =
+            json!({"schema":{"type":"object","properties":{"photo":{"type":"string"}}}});
+        content["multipart/form-data"]["encoding"]["file"]["contentType"] = json!("image/*");
+        let refreshed = sdk::pull_document(
+            &OpenApi::default(),
+            sdk::conformant(&range.to_string()),
+            sdk::SOURCE,
+        )
+        .await
+        .ok()
+        .unwrap();
+        let result = sdk::result_json(&refreshed.result);
+        let proposal = &result["report"]["existing"][0]["proposal"];
+        assert_eq!(
+            proposal["data"]["partMedia"],
+            json!({"file":"IMAGE/JPEG"}),
+            "{result}"
+        );
+        assert_eq!(proposal["data"]["media"], "multipart/form-data");
+        assert_eq!(
+            proposal["input"]["properties"]["body"]["properties"]["file"]["contentEncoding"],
+            "base64"
+        );
 
         let media = &mut renamed["sources"][sdk::SOURCE]["data"]["document"]["paths"]["/upload"]["post"]
             ["requestBody"]["content"]["multipart/form-data"];
@@ -1508,6 +1610,45 @@ async fn colliding_paths_name_their_counterpart() {
                     .all(|path| msg.contains(path)),
                 "{msg}"
             );
+        }
+    }
+}
+
+#[tokio::test]
+async fn styled_inputs_only_offer_sendable_nested_members() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let controls = json!({"type":"object","additionalProperties":false,"properties":{"categories":{"type":"array","items":{"type":"string"}}}});
+        let paths = json!({"/items":{"post":{"operationId":"items","parameters":[
+            {"in":"query","name":"properties","schema":{"type":"array","items":{"$ref":"#/components/schemas/Filter"}}},
+            {"in":"query","name":"filter","style":"deepObject","explode":true,"schema":{"$ref":"#/components/schemas/Filter"}},
+            {"in":"query","name":"keys","schema":{"type":"array","items":{"type":"string"}}}
+        ],"requestBody":{"content":{"application/x-www-form-urlencoded":{
+            "schema":{"type":"object","properties":{"controls":controls,"open":{"$ref":"#/components/schemas/Filter"}}},
+            "encoding":{"controls":{"style":"deepObject","explode":true},"open":{"style":"deepObject","explode":true}}
+        }}},"responses":empty()}}});
+        let api = description(
+            version,
+            paths,
+            json!({"schemas":{"Filter":{"type":"object","properties":{"service":{"type":"object"},"id":{"type":"string"}}}}}),
+        );
+        let result = sdk::result_json(
+            &sdk::pulled(&OpenApi::default(), kind, &sdk::source_data(&api, None)).await,
+        );
+        let props = &result["additions"]["operations"]["items"]["input"]["properties"];
+        assert!(props.get("properties").is_none(), "{result}");
+        assert!(props.get("keys").is_some());
+        assert!(
+            props["filter"].to_string().contains(r#""service":false"#),
+            "{props}"
+        );
+        assert!(
+            props["body"]["properties"].get("controls").is_none(),
+            "{props}"
+        );
+        assert!(props["body"].to_string().contains(r#""service":false"#));
+        let notes = added(&result["report"], "items").to_string();
+        for name in ["controls", "service", "properties", "OA31-059"] {
+            assert!(notes.contains(name), "{notes}");
         }
     }
 }
