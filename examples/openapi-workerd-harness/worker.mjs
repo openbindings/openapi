@@ -145,7 +145,7 @@ export default {
       switch (pathname) {
         case '/invoke':
           instantiate();
-          return text(await invoke_binding(job.kind, job.description, job.binding, job.context ?? '', job.input ?? '', JSON.stringify(job.host)));
+          return text(await invoke_binding(job.kind, job.description, job.binding, job.context ?? '', job.input ?? '', JSON.stringify(job.host), job.host.directLoopbackOrigin));
         case '/pull':
           instantiate();
           return text(await pull_source(job.kind, job.description));

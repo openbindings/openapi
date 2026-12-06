@@ -271,9 +271,9 @@ native hosts retain `Send` when their futures and captured state are `Send`.
 
 ## Kind contract
 
-The OpenAPI 3.1 kind follows `openbindings.openapi-3.1@1` at `f86dd03` on the
-specification's `release/0.2` branch (spec#209). The 3.0 kind follows
-`openbindings.openapi-3.0@1` at `04bfa4e9` (spec#210). Its rule OA30-003 incorporates
+The OpenAPI 3.1 kind follows `openbindings.openapi-3.1@1` at `741028ee` on the
+specification's `release/0.2` branch (spec#211). The 3.0 kind follows
+`openbindings.openapi-3.0@1` at `1028960a` (spec#212). Its rule OA30-003 incorporates
 OA31-003 to OA31-135 from that 3.1 revision, with the differences the 3.0 document
 specifies.
 
@@ -286,8 +286,8 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus runs beside
 it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 461 vectors give 394 passes and 66 refusals, with 1 known difference,
-and the 3.0 delta corpus's 76 vectors give 74 passes and 2 refusals. Every vector that does not pass is listed with its reason in
+the 3.1 corpus's 464 vectors give 397 passes and 66 refusals, with 1 known difference,
+and the 3.0 delta corpus's 79 vectors give 77 passes and 2 refusals. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` or `tests/fixtures/conformance-30/COVERAGE.txt`.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
 the challenge's schema requires, proceeds: it is not refused, and its request goes to the
@@ -910,9 +910,11 @@ part as in 3.1.
 - With the binding member `responseMedia`, **`Accept`** lists the selected type and
   media for statuses selected by an array `failure`. Exact status declarations take
   precedence over a range and then `default`. At least one effective 2xx content key
-  must match the selection. A final 2xx with content must match its type, subtype and
+  must cover the selected type and subtype. Parameters named by both must agree. The binding
+  may omit a declared parameter or supply an additional one. A final 2xx with content must match its type, subtype and
   selected parameters or the call ends with `openbindings.openapi.response`. A missing
-  Content-Type means `application/octet-stream`.
+  Content-Type means `application/octet-stream`. A mismatch confined to parameters names the
+  shorter `responseMedia` that accepts the received type.
 - Without a selection, **`Accept`** lists the distinct media ranges of the target's Response Objects, every
   status and `default`, references resolved, each in one spelling: lowercase type,
   subtype and parameter names, a lowercase `charset` value, parameters in ascending order
@@ -1472,7 +1474,7 @@ supplies the key. It is kept exactly when it matches the OpenBindings key gramma
 becomes `_`, and `_` is prefixed when the result starts with `.` or `-`. Case never
 changes. Without a usable `operationId`, the key is derived: the lowercase method,
 then each non-empty segment of the exact Paths key, joined by `_`. Each segment drops
-template braces, replaces characters outside `[A-Za-z0-9_.-]` with `_`, collapses runs
+template braces, replaces characters outside `[A-Za-z0-9_-]` with `_`, collapses runs
 of `_` and trims them from both ends; a segment left empty contributes nothing.
 `GET /tasks/{id}/comments` gives `get_tasks_id_comments` and `GET /` gives `get`.
 A unique `operationId` kept exactly is the key whatever else claims it: another
@@ -1606,7 +1608,10 @@ array of such strings, since its value is the canonical Base64 of the octets sen
 
 Pull writes a concrete `responseMedia` from the exact 2xx and `2XX` responses, using
 `default` to choose the media only when those responses offer no content. Pull projects
-the matching success schemas. It prefers application/json, then other JSON, text,
+the matching success schemas. When a response offers several media, pull omits
+`responseMedia` if every success representation gives exactly the same projected schema
+and reads content the same way. An authored selection
+that matches a declared success media is kept. Where a choice is needed, pull prefers application/json, then other JSON, text,
 then bytes, breaking ties by canonical spelling. When pull selects among several
 success media types, `response-media-chosen` names its choice and the alternatives.
 If the only success content key

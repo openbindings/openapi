@@ -1361,6 +1361,48 @@ async fn a_shared_renamed_schema_gets_one_proposal_at_the_documents_name() {
 }
 
 #[tokio::test]
+async fn inlining_one_success_branch_leaves_the_shared_error_schema_assessable() {
+    let api = json!({"openapi":"3.0.4","info":{"title":"Catalog","version":"1"},
+    "components":{"schemas":{"Item":{"type":"string"},"Error":{"type":"integer"}}},
+    "paths":{"/items":{"post":{"operationId":"createItem","responses":{
+        "201":{"description":"created","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Item"}}}},
+        "default":{"description":"error","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}}
+    }}}}});
+    let pulled = sdk::pull_new(
+        &OpenApi::default(),
+        openbindings_openapi::KIND_30,
+        &data(&api.to_string()),
+    )
+    .await
+    .ok()
+    .unwrap();
+    let mut doc: Value = serde_json_compat::from_str(&pulled.text()).unwrap();
+    doc["schemas"].as_object_mut().unwrap().remove("Item");
+    let error = json!({"$ref":"#/schemas/Error"});
+    let inline = json!({"type":"string","maxLength":4});
+    for branches in [json!([inline, error]), json!([error, inline])] {
+        doc["operations"]["createItem"]["output"] = json!({"anyOf":branches});
+        let (result, _) = report(sdk::conformant(&doc.to_string())).await;
+        let rows = result["report"]["existing"].as_array().unwrap();
+        let binding = rows
+            .iter()
+            .find(|row| row["binding"] == "createItem.api")
+            .unwrap();
+        assert_eq!(binding["status"], "stale", "{result}");
+        assert_eq!(
+            binding["proposal"]["output"]["anyOf"],
+            json!([{"$ref":"#/schemas/Item"},error])
+        );
+        let schema = rows.iter().find(|row| row["schema"] == "Error").unwrap();
+        assert_eq!(schema["status"], "current", "{result}");
+        assert_eq!(
+            result["additions"]["schemas"]["Item"],
+            json!({"type":"string"})
+        );
+    }
+}
+
+#[tokio::test]
 async fn conflicting_reference_names_leave_the_schema_change_unassessed() {
     let (_, mut doc) = shared_pick_slip().await;
     doc["schemas"]["DispatchTicket"] = doc["schemas"]["DeskTicket"].clone();

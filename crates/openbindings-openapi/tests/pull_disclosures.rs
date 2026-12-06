@@ -1365,7 +1365,7 @@ async fn a_response_media_choice_names_the_other_success_media() {
     for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
         let doc = description(
             version,
-            json!({"/image":{"get":{"responses":{"200":{"description":"image","content":{"image/png":{},"image/jpeg":{}}}}}}}),
+            json!({"/image":{"get":{"responses":{"200":{"description":"image","content":{"image/png":{},"text/plain":{}}}}}}}),
             json!({}),
         );
         let run = sdk::pull_new(&OpenApi::default(), kind, &sdk::source_data(&doc, None))
@@ -1399,7 +1399,7 @@ async fn a_response_media_choice_names_the_other_success_media() {
         );
         let entry = added(&sdk::result_json(&run.result)["report"], "get_image");
         assert!(entry["lossy"].as_array().unwrap().iter().any(|n| n["reasonCode"] == "openbindings.openapi.response-media-chosen" &&
-            n["message"].as_str().unwrap().contains(r#"chose "image/jpeg" for successful response content. The other declared media are "image/png""#)));
+            n["message"].as_str().unwrap().contains(r#"chose "text/plain" for successful response content. The other declared media are "image/png""#)));
     }
 }
 

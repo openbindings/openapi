@@ -200,6 +200,7 @@ async function proofs(worker) {
   }
   const keyOnly = context(A, ['ApiKey']);
   const both = context(A, ['ApiKey', 'Bearer']);
+  const redirectHost = { ...HOST_MANAGED, directLoopbackOrigin: A };
 
   // 1. GET with path and query parameters and a header API key.
   {
@@ -235,6 +236,7 @@ async function proofs(worker) {
     const { result, requests } = await invoke('cross-origin-307', {
       binding: { path: '/cross-307', method: 'post' },
       context: both,
+      host: redirectHost,
       input: '{"body":{"n":9007199254740993}}',
     });
     const [first, second] = requests;
@@ -247,7 +249,7 @@ async function proofs(worker) {
     check(3, 'the second origin answer is the value', result.code === null && result.outputs[0] === '{"landed":"cross-origin","echo":{"n":9007199254740993}}', result.outputs);
   }
   {
-    const { result, requests } = await invoke('same-origin-307', { binding: { path: '/same-307', method: 'get' }, context: both });
+    const { result, requests } = await invoke('same-origin-307', { binding: { path: '/same-307', method: 'get' }, context: both, host: redirectHost });
     const [first, second] = requests;
     check(3, 'same origin: two requests to the first origin', requests.length === 2 && first.origin === 'A' && second.origin === 'A' && second.target === '/landed?from=a', requests.map((r) => [r.origin, r.target]));
     check(3, 'same origin: the followed request keeps both credentials', values(second, 'x-api-key').join('|') === KEY && values(second, 'authorization').join('|') === `Bearer ${BEARER}`);

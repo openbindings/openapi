@@ -307,7 +307,7 @@ impl<T> OpenApi<T> {
             check(control)?;
             projections.push(match &unit.profile {
                 Ok(profile) => {
-                    let projection = projector.project(unit, profile, None)?;
+                    let projection = projector.project(unit, profile, None, None)?;
                     #[cfg(test)]
                     self.projections
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -318,7 +318,7 @@ impl<T> OpenApi<T> {
         }
         let matches =
             targets::match_bindings(request, key_prefix, &prepared, &projections, control)?;
-        // Bindings of a matched target can send different body representations.
+        // Bindings of a matched target can select different request and response representations.
         let mut binding_projections = BTreeMap::new();
         let mut selections = BTreeMap::new();
         for (binding, target) in &matches.bindings {
@@ -327,47 +327,44 @@ impl<T> OpenApi<T> {
                 continue;
             };
             let unit = &prepared.units[*index];
-            let Some(raw) = binding
-                .data()
-                .filter(|v| v.get("media").is_some() || v.get("partMedia").is_some())
-            else {
+            let Some(raw) = binding.data().filter(|v| {
+                ["media", "partMedia", "responseMedia"]
+                    .iter()
+                    .any(|name| v.get(name).is_some())
+            }) else {
                 continue;
             };
             let Ok(mut data) = BindingData::read(raw.view()) else {
                 continue;
             };
             let Ok(profile) = &unit.profile else { continue };
-            let Some(body) = &profile.body else { continue };
-            let Some(selected) = body.selection(data.media) else {
-                continue;
-            };
             let default = projections[*index].as_ref().and_then(|p| p.as_ref().ok());
-            let different_media = data.media.is_some()
-                && default.is_none_or(|p| {
-                    let written = p.data.get("media").and_then(|m| m.as_str());
-                    body.selection(written) != Some(selected)
-                });
-            if !part_entries(data.part_media)
-                .all(|(name, choice)| body.matches_part_media(data.media, name, choice))
-            {
-                // Project the selected key with its defaults. Judgment can then repair
-                // the entries that the current Encoding Objects no longer admit.
-                data.part_media = None;
-            }
-            let parts_select_range =
-                data.part_media.is_some() && body.range_only_selection(selected);
-            if !different_media && !parts_select_range {
+            let body = projects_authored_body(&mut data, profile, default);
+            let response = data.response_media.as_ref().filter(|choice| {
+                let written = default
+                    .and_then(|p| p.data.get("responseMedia"))
+                    .and_then(|m| m.as_str());
+                written != Some(choice.canonical().as_str())
+                    && profile.responses.broadens_key(choice)
+            });
+            if !body && response.is_none() {
                 continue;
             }
+            let request = body.then_some(&data);
             let selection = (
                 *index,
-                data.media.map(str::to_owned),
-                data.part_media.map(|p| p.text().to_owned()),
+                request.map(|b| {
+                    (
+                        b.media.map(str::to_owned),
+                        b.part_media.map(|p| p.text().to_owned()),
+                    )
+                }),
+                response.map(crate::media::Media::canonical),
             );
             let variant = if let Some(&variant) = selections.get(&selection) {
                 variant
             } else {
-                let projected = projector.project(unit, profile, Some(&data))?;
+                let projected = projector.project(unit, profile, request, response)?;
                 if projected.is_err() && data.part_media.is_none() {
                     continue;
                 }
@@ -402,6 +399,32 @@ impl<T> OpenApi<T> {
             .fetch_add(pull.compared.get(), std::sync::atomic::Ordering::Relaxed);
         pull.finish(self.options.result_bytes)
     }
+}
+
+/// Whether this binding needs a projection of its selected request representation.
+fn projects_authored_body(
+    data: &mut BindingData<'_>,
+    profile: &analysis::Profile,
+    default: Option<&Projection>,
+) -> bool {
+    let Some(body) = &profile.body else {
+        return false;
+    };
+    let Some(selected) = body.selection(data.media) else {
+        return false;
+    };
+    let different_media = data.media.is_some()
+        && default.is_none_or(|p| {
+            let written = p.data.get("media").and_then(|m| m.as_str());
+            body.selection(written) != Some(selected)
+        });
+    if !part_entries(data.part_media)
+        .all(|(name, choice)| body.matches_part_media(data.media, name, choice))
+    {
+        // Use this key's defaults so judgment can repair the unmatched part choices.
+        data.part_media = None;
+    }
+    different_media || data.part_media.is_some() && body.range_only_selection(selected)
 }
 
 /// A comparison's verdict, with the relocated keys it kept as leaves ([`Pull::compare`]).
@@ -1443,7 +1466,7 @@ impl<'a> Pull<'a> {
             .input
             .filter(|map| generated_map(*map, projection, profile));
         let written = written.or_else(|| {
-            if index == target || data.input.is_some() {
+            if !projection.authored_body || data.input.is_some() {
                 return None;
             }
             let range_parts = data.part_media.is_some()

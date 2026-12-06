@@ -274,6 +274,8 @@ pub(crate) struct Relocated {
 
 /// What a pull offers for one target.
 pub(crate) struct Projection {
+    /// This variant projects the binding's own request representation.
+    pub authored_body: bool,
     pub input: String,
     pub output: Option<String>,
     /// The binding data, without `x-` members: `{path, method, media?, input}`, whose
@@ -318,6 +320,15 @@ pub(crate) struct Projection {
     /// What the references the input, the output and the schemas they reach leave out
     /// because they do not resolve here need.
     pub needs: Needs,
+}
+
+/// Which response declarations contribute to the output.
+#[derive(Clone, Copy)]
+enum OutputMedia<'a> {
+    All,
+    Selected(&'a Media),
+    /// Return one schema only if every representation gives it with the same reading.
+    Common(&'a Media),
 }
 
 struct SuccessView {
@@ -1343,6 +1354,7 @@ impl<'a> Projector<'a> {
         unit: &Unit,
         profile: &Profile,
         binding: Option<&crate::binding::BindingData<'_>>,
+        response: Option<&Media>,
     ) -> Result<Result<Projection, &'static str>, Error> {
         let d = match unit.operation.describe_with_cancellation(self.cancellation) {
             Ok(d) => d,
@@ -1713,10 +1725,19 @@ impl<'a> Projector<'a> {
             }
             data.push(("partMedia", J::Obj(parts)));
         }
-        let selected = if method == "head" {
-            None
+        let mut output_emit = Emit::default();
+        let (selected, output) = if method == "head" {
+            (None, None)
+        } else if let Some(choice) = response {
+            let output = self.output(
+                &d,
+                OutputMedia::Selected(choice),
+                &mut output_emit,
+                &mut losses,
+            )?;
+            (Some(choice.clone()), output)
         } else {
-            self.response_choice(&d, &mut notes)?
+            self.project_response(&d, &mut output_emit, &mut losses, &mut notes)?
         };
         if let Some(media) = &selected {
             data.push(("responseMedia", J::str(&media.canonical())));
@@ -1728,12 +1749,6 @@ impl<'a> Projector<'a> {
         let data =
             JsonValue::parse_owned_with_limits(data.into_bytes(), crate::admitted_json_limits())
                 .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))?;
-        let mut output_emit = Emit::default();
-        let output = if method == "head" {
-            None
-        } else {
-            self.output(&d, selected.as_ref(), &mut output_emit, &mut losses)?
-        };
         let SuccessView {
             content,
             required_headers: headers,
@@ -1796,6 +1811,7 @@ impl<'a> Projector<'a> {
                 .saturating_add(external_output_reference.as_ref().map_or(0, String::len)),
         )?;
         Ok(Ok(Projection {
+            authored_body: binding.is_some(),
             input,
             output,
             data,
@@ -2307,10 +2323,15 @@ impl<'a> Projector<'a> {
     fn output(
         &mut self,
         d: &EffectiveOperationDescription,
-        selected: Option<&Media>,
+        media: OutputMedia<'_>,
         emit: &mut Emit,
         losses: &mut BTreeSet<&'static str>,
     ) -> Result<Option<J>, Error> {
+        let selected = match media {
+            OutputMedia::Selected(m) => Some(m),
+            _ => None,
+        };
+        let mut common: Option<JsonValue> = None;
         let chosen = successes(d);
         let several = chosen.len() > 1;
         let mut declared_content = false;
@@ -2329,11 +2350,25 @@ impl<'a> Projector<'a> {
                     .iter()
                     .flat_map(|v| v.members().into_iter().flatten())
             };
-            let rank = |key: &str| selected.and_then(|choice| Media::parse(key)?.rank(choice));
-            let best = selected.and_then(|_| entries().filter_map(|(key, _)| rank(key)).max());
+            // A key whose parameters the selector already requires always applies.
+            // More specific compatible keys can apply when the service sends extra parameters.
+            let guaranteed = selected.and_then(|choice| {
+                entries()
+                    .filter_map(|(key, _)| Media::parse(key)?.rank(choice))
+                    .max()
+            });
             for (key, object) in entries() {
-                if selected.is_some() && (best.is_none() || rank(key) != best) {
+                if let Some(choice) = selected
+                    && !Media::parse(key)
+                        .and_then(|m| m.response_rank(choice))
+                        .is_some_and(|rank| guaranteed.is_none_or(|best| rank >= best))
+                {
                     continue;
+                }
+                if let OutputMedia::Common(first) = media
+                    && !Media::parse(key).is_some_and(|m| first.same_response_reading(&m))
+                {
+                    return Ok(None);
                 }
                 if response.status == "default" {
                     default_content = true;
@@ -2347,7 +2382,19 @@ impl<'a> Projector<'a> {
                     emit,
                     losses,
                 )?;
-                if distinct.insert(schema.text()) {
+                if matches!(media, OutputMedia::Common(_)) {
+                    let value =
+                        JsonValue::parse_with_limits(schema.text(), crate::admitted_json_limits())
+                            .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))?;
+                    if let Some(first) = &common {
+                        if first.semantic_eq(&value) != Some(true) {
+                            return Ok(None);
+                        }
+                    } else {
+                        common = Some(value);
+                        schemas.push(schema);
+                    }
+                } else if distinct.insert(schema.text()) {
                     schemas.push(schema);
                 }
             }
@@ -2402,7 +2449,11 @@ impl<'a> Projector<'a> {
         {
             losses.insert(MEDIA_LOSS);
         }
-        let text = parsed.kind() == "text" || parsed.parameter("charset").is_some();
+        let text = parsed.kind() == "text"
+            || parsed.parameter("charset").is_some()
+            || declared
+                .as_ref()
+                .is_some_and(|m| m.parameter("charset").is_some());
         Ok(J::string(!text))
     }
     /// Whether the declared type at this schema or its static reference target
@@ -2456,13 +2507,16 @@ impl<'a> Projector<'a> {
 
     /// Prefer ordinary JSON, other JSON, text, then bytes for multiple media.
     /// A sole wildcard can elect JSON only if every schema under it calls for JSON.
-    fn response_choice(
+    fn project_response(
         &mut self,
         d: &EffectiveOperationDescription,
+        emit: &mut Emit,
+        losses: &mut BTreeSet<&'static str>,
         notes: &mut Vec<(&'static str, String)>,
-    ) -> Result<Option<Media>, Error> {
+    ) -> Result<(Option<Media>, Option<J>), Error> {
         let mut keys = BTreeMap::new();
         let mut typed_wildcard = true;
+        let mut has_alternatives = false;
         for response in successes(d) {
             // successes visits default last. It elects a media only when no other
             // success declares content the binding can return.
@@ -2472,15 +2526,16 @@ impl<'a> Projector<'a> {
             if matches!(response.status.as_str(), "204" | "205") {
                 continue;
             }
-            for (key, object) in response
-                .declaration
-                .target
-                .get("content")
-                .iter()
-                .flat_map(|v| v.members().into_iter().flatten())
-            {
+            let Some(content) = response.declaration.target.get("content") else {
+                continue;
+            };
+            let Some(entries) = content.members() else {
+                continue;
+            };
+            has_alternatives |= entries.len() > 1;
+            for (key, object) in entries {
                 let Some(media) = Media::parse(key) else {
-                    return Ok(None);
+                    return Ok((None, self.output(d, OutputMedia::All, emit, losses)?));
                 };
                 let key = media.canonical();
                 if typed_wildcard {
@@ -2494,7 +2549,9 @@ impl<'a> Projector<'a> {
             }
         }
         if keys.len() == 1 && typed_wildcard {
-            return Ok(Media::parse("application/json"));
+            let json = Media::parse("application/json").unwrap();
+            let output = self.output(d, OutputMedia::Selected(&json), emit, losses)?;
+            return Ok((Some(json), output));
         }
         let chosen = keys
             .values()
@@ -2513,6 +2570,21 @@ impl<'a> Projector<'a> {
         if let Some(chosen) = chosen
             && keys.len() > 1
         {
+            let mut common_emit = Emit::default();
+            let mut common_losses = BTreeSet::new();
+            if has_alternatives
+                && keys.values().all(|key| chosen.same_response_reading(key))
+                && let Some(schema) = self.output(
+                    d,
+                    OutputMedia::Common(chosen),
+                    &mut common_emit,
+                    &mut common_losses,
+                )?
+            {
+                *emit = common_emit;
+                losses.extend(common_losses);
+                return Ok((None, Some(schema)));
+            }
             let key = chosen.canonical();
             let others = keys
                 .keys()
@@ -2527,7 +2599,8 @@ impl<'a> Projector<'a> {
             self.charge(note.len())?;
             notes.push(("response-media-chosen", note));
         }
-        Ok(chosen.cloned())
+        let media = chosen.map_or(OutputMedia::All, OutputMedia::Selected);
+        Ok((chosen.cloned(), self.output(d, media, emit, losses)?))
     }
 }
 
@@ -2894,7 +2967,10 @@ mod tests {
         let mut projector = Projector::new(prepared, &NEVER, cancellation, usize::MAX, &limits);
         let unit = &prepared.units[0];
         let profile = unit.profile.as_ref().unwrap();
-        let projection = projector.project(unit, profile, None).unwrap().unwrap();
+        let projection = projector
+            .project(unit, profile, None, None)
+            .unwrap()
+            .unwrap();
         (projector, projection)
     }
 

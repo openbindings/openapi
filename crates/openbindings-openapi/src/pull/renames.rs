@@ -221,8 +221,27 @@ pub(super) fn align<'a>(
             } else if a.len() == 1 && b.len() == 1 {
                 pending.extend(a.next().zip(b.next()));
             } else {
-                let from = references(a, is_offered, control)?;
-                let to = references(b, is_held, control)?;
+                // A branch consisting solely of the same reference on both sides
+                // has an identity even when the author inlines or reorders a sibling.
+                let a: Vec<_> = a.collect();
+                let b: Vec<_> = b.collect();
+                let left = standalone_refs(a.iter().copied());
+                let right = standalone_refs(b.iter().copied());
+                let paired = |name: &str| {
+                    left.get(name)
+                        .is_some_and(|count| Some(count) == right.get(name))
+                };
+                for name in left
+                    .keys()
+                    .filter(|name| paired(name) && is_offered(name) && is_held(name))
+                {
+                    result.pairs.insert((name.to_string(), name.to_string()));
+                }
+                let remaining = |schema: &JsonRef<'_>| {
+                    !standalone_ref(*schema).is_some_and(|name| paired(&name))
+                };
+                let from = references(a.into_iter().filter(remaining), is_offered, control)?;
+                let to = references(b.into_iter().filter(remaining), is_held, control)?;
                 if !from.is_empty() && !to.is_empty() && from != to {
                     result
                         .uncertain_sources
@@ -235,6 +254,25 @@ pub(super) fn align<'a>(
         }
     }
     Ok(result)
+}
+
+fn standalone_ref(schema: JsonRef<'_>) -> Option<Cow<'_, str>> {
+    let mut members = schema.members()?;
+    let member = members.next()?;
+    if members.len() != 0 || member.name.as_str() != Some("$ref") {
+        return None;
+    }
+    key(member.value.as_str()?)
+}
+
+fn standalone_refs<'a>(
+    branches: impl Iterator<Item = JsonRef<'a>>,
+) -> BTreeMap<Cow<'a, str>, usize> {
+    let mut counts = BTreeMap::new();
+    for name in branches.filter_map(standalone_ref) {
+        *counts.entry(name).or_default() += 1;
+    }
+    counts
 }
 
 fn singleton(schema: JsonRef<'_>) -> Option<JsonRef<'_>> {

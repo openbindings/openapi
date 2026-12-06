@@ -312,7 +312,7 @@ async fn derived_keys_use_the_method_and_normalized_path_segments() {
             BTreeMap::from([
                 ("get /", "get"),
                 ("get /tasks/{id}/comments", "get_tasks_id_comments"),
-                ("delete /files/{name}.json", "delete_files_name.json"),
+                ("delete /files/{name}.json", "delete_files_name_json"),
                 ("put /caf%C3%A9/{item-id}", "put_caf_C3_A9_item-id"),
                 ("patch /a__b/_c_/", "patch_a_b_c"),
             ])
@@ -328,6 +328,11 @@ async fn colliding_keys_take_a_method_and_path_hash_suffix() {
         let text = document(
             version,
             &[
+                ("/a.b", json!({"get": op(json!({}))})),
+                (
+                    "/id",
+                    json!({"get": op(json!({"operationId": "book.read"}))}),
+                ),
                 ("/a/b", json!({"get": op(json!({}))})),
                 ("/a_b", json!({"get": op(json!({}))})),
                 // `-` is a key character, so this path derives a distinct key.
@@ -341,6 +346,8 @@ async fn colliding_keys_take_a_method_and_path_hash_suffix() {
         assert_eq!(
             generate(kind, &text).await.keys(),
             BTreeMap::from([
+                ("get /a.b", "get_a_b_18d24306"),
+                ("get /id", "book.read"),
                 ("get /a/b", "get_a_b_18cf5906"),
                 ("get /a_b", "get_a_b_17523906"),
                 ("get /a-b", "get_a-b"),

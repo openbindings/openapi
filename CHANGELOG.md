@@ -2,6 +2,19 @@
 
 ## Working draft
 
+- A binding can omit declared media parameters from `responseMedia`. Pull keeps
+  the authored selection and judges its output. A parameter-only response mismatch
+  names the shorter selection that accepts it (panel 8 row 13, A5, OA31-105).
+
+- Pull can judge a shared schema when its reference remains a whole branch
+  of a combinator and an author inlines another branch (panel 8, O8).
+
+- Pull omits `responseMedia` when several success media project the same schema
+  and read the content alike (panel 8 row 12, A4, AL-109).
+
+- Pull replaces dots with underscores in operation keys derived from paths. A dot
+  in a unique operationId is preserved (panel 8 row 14, A17).
+
 - Pin openapi-client to `e64dddf4` and the SDK to `d5d6d1ca`. The client
   preserves non-OAuth scope lists and distinguishes empty input from YAML syntax
   errors. The SDK retains a bounded prefix of each failing anyOf or oneOf branch's
