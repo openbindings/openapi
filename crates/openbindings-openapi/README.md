@@ -1742,8 +1742,9 @@ applies to the target and the parameter that makes it unusable:
 `header-parameter-unusable` under `OA31-104` for a field the kinds own, `OA31-108` for a
 required field a header parameter cannot be sent as, or `OA31-071` for a required name
 that is not a token; and `content-parameter-unusable` under `OA31-063` for a form media
-type or `OA31-074` for a charset other than UTF-8 or US-ASCII. Excluded targets do not
-keep a pull from being complete. An implementation-unsupported omission says what this
+type or `OA31-074` for a charset other than UTF-8 or US-ASCII. A malformed Response Object, its content map or a Media Type Object is
+excluded under OA31-023 with `response-declaration-unusable` and its declaration pointer.
+Excluded targets do not keep a pull from being complete. An implementation-unsupported omission says what this
 implementation could not represent: `operation-description-unavailable` carries the
 recognized cause or the client's diagnostic code, with the declaration's JSON Pointer
 in `details.declaration`,

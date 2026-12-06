@@ -467,23 +467,46 @@ pub(crate) fn unmatched_template(
         })
 }
 
-/// Whether the client failed at a response whose declaration is not a Response Object.
-fn malformed_response(operation: &Operation, diagnostic: &Diagnostic) -> bool {
-    let Some(at) = diagnostic.location() else {
-        return false;
+/// Identify a malformed dependency at the client's diagnostic location, including
+/// a Response Object reached through a reference.
+pub(crate) fn response_defect(
+    document: &Document,
+    operation: &Operation,
+    diagnostic: &Diagnostic,
+) -> Option<&'static str> {
+    let at = diagnostic.location()?;
+    let source = diagnostic.source_context()?.id;
+    let invalid = |v: &Value| {
+        v.kind() != ValueKind::Object
+            && v.source_context().id == source
+            && v.location().pointer == at.pointer
     };
-    operation
-        .value()
-        .get("responses")
-        .iter()
-        .flat_map(|responses| responses.members().into_iter().flatten())
-        .any(|(_, response)| {
-            response.kind() != ValueKind::Object
-                && response.location().pointer == at.pointer
-                && diagnostic
-                    .source_context()
-                    .is_some_and(|s| s.id == response.source_context().id)
-        })
+    let responses = operation.value().get("responses")?;
+    for (_, declaration) in responses.members()? {
+        let Ok(response) = resolved(document, &declaration, ReferenceKind::Response) else {
+            continue;
+        };
+        if invalid(&response) {
+            return Some(
+                "The response declaration must be a Response Object or a Reference Object (OA31-023).",
+            );
+        }
+        let Some(content) = response.get("content") else {
+            continue;
+        };
+        if invalid(&content) {
+            return Some(
+                "The response content field must be an object holding its media declarations (OA31-023).",
+            );
+        }
+        if content
+            .members()
+            .is_some_and(|mut entries| entries.any(|(_, media)| invalid(&media)))
+        {
+            return Some("A response content entry must be a Media Type Object (OA31-023).");
+        }
+    }
+    None
 }
 
 /// Explain a client description failure without including source identities or byte ranges.
@@ -1273,7 +1296,7 @@ fn profile(
                 {
                     Some(defect) if defect.rule == "OA31-031" => TEMPLATE_UNMATCHED.into(),
                     Some(_) => DECLARATION_UNUSABLE.into(),
-                    None if malformed_response(operation, &diagnostic) => {
+                    None if response_defect(document, operation, &diagnostic).is_some() => {
                         "response-declaration-unusable".into()
                     }
                     None => "operation-description-unavailable".into(),

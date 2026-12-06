@@ -213,33 +213,61 @@ async fn a_malformed_parameter_declaration_is_excluded_naming_it() {
 }
 
 #[tokio::test]
-async fn a_description_the_client_cannot_read_says_where() {
-    // A Response Object that is not an object: the client describes nothing, and the report
-    // carries its diagnostic and the declaration's pointer.
-    let document = description(
-        "3.1.2",
-        json!({"/c": {"get": {"responses": {"200": 7}}}}),
-        json!({}),
-    );
-    let report = report(KIND_31, &document).await;
-    let entry = omitted(&report, "/paths/~1c/get");
-    assert_eq!(entry["status"], "excluded");
-    assert_eq!(entry["rule"], "OA31-023");
-    assert_eq!(
-        entry["reasonCode"],
-        "openbindings.openapi.response-declaration-unusable"
-    );
-    let message = entry["message"].as_str().unwrap();
-    assert!(message.contains("OA31-023"), "{message}");
-    assert!(
-        !message.contains("bytes") && !message.contains("source ") && !message.contains("/paths/")
-    );
-    assert!(
-        entry["details"]["declaration"]
-            .as_str()
-            .unwrap()
-            .starts_with("/paths/~1c/get/responses")
-    );
+async fn malformed_response_media_dependencies_are_excluded_at_their_declarations() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let document = description(
+            version,
+            json!({
+                "/scalar":{"get":{"responses":{"200":7}}},
+                "/content":{"get":{"responses":{"200":{"description":"ok","content":"oops"}}}},
+                "/media":{"get":{"responses":{"200":{"description":"ok","content":{"application/json":"oops"}}}}},
+                "/ref":{"get":{"responses":{"200":{"$ref":"#/components/responses/Bad"}}}}
+            }),
+            json!({"responses":{"Bad":{"description":"bad","content":"oops"}}}),
+        );
+        let pulled = sdk::pull_new(
+            &OpenApi::default(),
+            kind,
+            &sdk::source_data(&document, None),
+        )
+        .await
+        .ok()
+        .unwrap();
+        assert!(pulled.complete());
+        let report = &sdk::result_json(&pulled.result)["report"];
+        for (target, pointer, phrase) in [
+            (
+                "scalar",
+                "/paths/~1scalar/get/responses/200",
+                "Response Object",
+            ),
+            (
+                "content",
+                "/paths/~1content/get/responses/200/content",
+                "content field",
+            ),
+            (
+                "media",
+                "/paths/~1media/get/responses/200/content/application~1json",
+                "Media Type Object",
+            ),
+            ("ref", "/components/responses/Bad/content", "content field"),
+        ] {
+            let entry = omitted(report, &format!("/paths/~1{target}/get"));
+            assert_eq!(entry["status"], "excluded", "{entry}");
+            assert_eq!(entry["rule"], "OA31-023");
+            assert_eq!(
+                entry["reasonCode"],
+                "openbindings.openapi.response-declaration-unusable"
+            );
+            assert_eq!(entry["details"]["declaration"], pointer);
+            let message = entry["message"].as_str().unwrap();
+            assert!(
+                message.contains(phrase) && message.contains("OA31-023"),
+                "{message}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

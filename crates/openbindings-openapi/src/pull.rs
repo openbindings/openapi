@@ -192,7 +192,7 @@ const EXCLUSIONS: [(&str, &str, &str); 29] = [
     (
         "response-declaration-unusable",
         "OA31-023",
-        "The response declaration must be a Response Object or a Reference Object. Its media keys cannot be read, so the target is unusable (OA31-023).",
+        "A response media declaration is malformed, so the target is unusable (OA31-023).",
     ),
     (
         analysis::DECLARATION_UNUSABLE,
@@ -2832,6 +2832,13 @@ fn explain_with_resources(
                         ));
                     }
                 }
+            }
+        }
+        "response-declaration-unusable" => {
+            if let Err(diagnostic) = operation.describe()
+                && let Some(said) = analysis::response_defect(document, operation, &diagnostic)
+            {
+                return Ok((said.to_owned(), needs));
             }
         }
         "operation-description-unavailable" => {
