@@ -4070,12 +4070,12 @@ mod tests {
         // The budget ran out while projecting, not after every binding was built.
         let projected = provider.projections.load(Ordering::Relaxed);
         assert!(projected < OPERATIONS, "{projected} targets projected");
-        // Half as many fit, each carrying the one shared constant.
-        let half: serde_json_compat::Map<_, _> = (0..OPERATIONS / 2)
+        // A quarter fit, each carrying the constant in its binding and its disclosure.
+        let smaller: serde_json_compat::Map<_, _> = (0..OPERATIONS / 4)
             .map(|n| (format!("/p{n}"), get.clone()))
             .collect();
         let mut description = description;
-        description["paths"] = serde_json_compat::Value::Object(half);
+        description["paths"] = serde_json_compat::Value::Object(smaller);
         let request = PullRequest::new(
             document(
                 &description,
@@ -4091,7 +4091,7 @@ mod tests {
             serde_json_compat::from_str::<serde_json_compat::Value>(result.value().value().text())
                 .unwrap();
         let bindings = result["additions"]["bindings"].as_object().unwrap();
-        assert_eq!(bindings.len(), OPERATIONS / 2);
+        assert_eq!(bindings.len(), OPERATIONS / 4);
         assert!(bindings.values().all(|b| {
             b["data"]["input"]["query"]["tenant"]["const"]
                 .as_str()

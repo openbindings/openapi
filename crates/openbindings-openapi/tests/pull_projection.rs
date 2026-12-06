@@ -311,13 +311,17 @@ async fn an_azure_style_description_offers_natural_operations_with_constant_slot
     assert_eq!(
         offer.losses("StorageAccounts_Create"),
         [
+            "openbindings.openapi.parameter-bound-as-constant",
             "openbindings.openapi.default-success-response",
             "openbindings.openapi.response-headers-not-projected"
         ]
     );
     assert_eq!(
         offer.losses("StorageAccounts_GetProperties"),
-        ["openbindings.openapi.default-success-response"]
+        [
+            "openbindings.openapi.parameter-bound-as-constant",
+            "openbindings.openapi.default-success-response"
+        ]
     );
 
     // Each binding runs with natural input and no evaluator.
@@ -521,6 +525,7 @@ async fn servers_security_media_callbacks_and_webhooks_take_their_places() {
         offer.losses("startExport"),
         [
             "openbindings.openapi.request-media-chosen",
+            "openbindings.openapi.parameter-bound-as-constant",
             "openbindings.openapi.callbacks-not-represented"
         ]
     );
@@ -640,8 +645,11 @@ async fn servers_security_media_callbacks_and_webhooks_take_their_places() {
 async fn an_openapi_30_description_is_written_as_json_schema_2020_12() {
     let pulled = pulled(KIND_30, INVENTORY).await;
     assert!(pulled.complete());
-    assert!(pulled.lossless());
     let offer = Offer::new(&pulled);
+    assert_eq!(
+        offer.losses("updateItem"),
+        ["openbindings.openapi.parameter-bound-as-constant"]
+    );
     let update = offer.operation("updateItem");
     assert_eq!(
         update["input"]["properties"],
