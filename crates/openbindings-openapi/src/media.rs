@@ -455,6 +455,7 @@ pub(crate) struct RequestMedia {
     /// A key is not a media type or range, carries `boundary` or repeats another, so no
     /// body can be sent.
     unusable: bool,
+    unreadable_keys: Vec<String>,
     /// Whether the body is read under the 3.0 kind.
     openapi30: bool,
 }
@@ -537,10 +538,12 @@ impl RequestMedia {
     ) -> Result<Self, Error> {
         let mut keys: Vec<Key> = Vec::with_capacity(declared.len());
         let mut unusable = false;
+        let mut unreadable_keys = Vec::new();
         for written in declared {
             crate::check(control)?;
             let Some(media) = Media::parse(written) else {
                 unusable = true;
+                unreadable_keys.push(written.to_owned());
                 continue;
             };
             unusable |= media.defective();
@@ -562,6 +565,7 @@ impl RequestMedia {
         }
         Ok(Self {
             keys,
+            unreadable_keys,
             unusable,
             openapi30: false,
         })
@@ -759,7 +763,9 @@ impl RequestMedia {
     pub fn keys(&self) -> String {
         self.keys
             .iter()
-            .map(|key| crate::stop::quoted(key.written.trim_matches([' ', '\t'])))
+            .map(|key| key.written.as_str())
+            .chain(self.unreadable_keys.iter().map(String::as_str))
+            .map(crate::stop::quoted)
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -767,6 +773,17 @@ impl RequestMedia {
     /// choice, as a refusal says it, when [`Self::elect`] chooses nothing.
     pub fn unchosen(&self, media: Option<&str>) -> String {
         let keys = self.keys();
+        if !self.unreadable_keys.is_empty() {
+            let invalid = self
+                .unreadable_keys
+                .iter()
+                .map(|key| crate::stop::quoted(key))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return format!(
+                "The request body declares invalid media keys ({invalid}), so no body can be sent (OA31-035). The declared keys are {keys}."
+            );
+        }
         if self.unusable {
             return format!(
                 "A key of the request body's content is not a media type, carries boundary, holds CR or LF, or equals another, so no body can be sent (OA31-035); the keys are {keys}."
@@ -783,9 +800,13 @@ impl RequestMedia {
         }
     }
     pub fn retained_bytes(&self) -> usize {
-        self.keys.iter().fold(0usize, |n, key| {
-            n.saturating_add(2 * key.written.len() + 64)
-        })
+        self.keys.iter().fold(
+            self.unreadable_keys
+                .iter()
+                .map(|key| key.len() + 32)
+                .sum::<usize>(),
+            |n, key| n.saturating_add(2 * key.written.len() + 64),
+        )
     }
     /// The position of the most specific declared key matching a concrete media type.
     /// `Err` for a tie between equally specific keys, `Ok(None)` when none matches.

@@ -1181,3 +1181,17 @@ async fn a_response_media_choice_names_the_other_success_media() {
             n["message"].as_str().unwrap().contains(r#"chose "image/jpeg" for successful response content. The other declared media are "image/png""#)));
     }
 }
+
+#[tokio::test]
+async fn malformed_request_media_are_listed_beside_valid_keys() {
+    let doc = description(
+        "3.1.0",
+        json!({"/a":{"post":{"requestBody":{"required":true,"content":{"audio/ogg":{},"codecs=opus":{},"text/plain; utf-8":{}}},"responses":empty()}}}),
+        json!({}),
+    );
+    let row = omitted(&report(KIND_31, &doc).await, "/paths/~1a/post");
+    assert_eq!(row["rule"], "OA31-035");
+    for key in ["codecs=opus", "text/plain; utf-8", "audio/ogg"] {
+        assert!(row["message"].as_str().unwrap().contains(key));
+    }
+}

@@ -2664,7 +2664,7 @@ fn explain_with_resources(
                     ));
                 }
             }
-            "request-media-unchosen" | MEDIA_UNUSABLE => add(&body.unchosen(None)),
+            "request-media-unchosen" | MEDIA_UNUSABLE => return Ok((body.unchosen(None), needs)),
             "request-media-unimplemented" => add(&format!(
                 "The client cannot read one of its keys as a media type, such as one holding * in a token; the keys are {}.",
                 body.keys()
