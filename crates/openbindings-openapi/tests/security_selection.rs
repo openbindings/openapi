@@ -966,6 +966,20 @@ async fn a_mutual_tls_scheme_disables_its_alternative_only() {
     let named = json!({"security": ["Mtls"]});
     let error = send(&src, "/mtls-or-key", Some(&named)).await.unwrap_err();
     assert_eq!(offered(&error), [vec!["Key".to_owned()]]);
+    let message = challenge(&error)["message"].as_str().unwrap().to_owned();
+    assert!(
+        message.contains("HTTPS and a client certificate (OA31-098)"),
+        "{message}"
+    );
+    let unknown = send(&src, "/mtls-or-key", Some(&json!({"security":["unknown"]})))
+        .await
+        .unwrap_err();
+    assert!(
+        challenge(&unknown)["message"]
+            .as_str()
+            .unwrap()
+            .contains("names none")
+    );
     // Nothing satisfied, the anonymous alternative is used.
     let wire = send(&src, "/mtls-or-anonymous", None).await.unwrap();
     assert!(credentials(&wire).is_empty());
@@ -1052,6 +1066,12 @@ async fn a_target_oa31_098_leaves_no_usable_alternative_is_excluded_naming_each_
         collide["get"]["parameters"] =
             json!([{"name": "x-key", "in": "header", "schema": {"type": "string"}}]);
         paths.insert("/collide".into(), collide);
+        let mut query = get(json!([{"QueryKey": []}]));
+        query["get"]["parameters"] =
+            json!([{"name":"apikey","in":"query","schema":{"type":"string"}}]);
+        paths.insert("/query".into(), query);
+        document["components"]["securitySchemes"]["QueryKey"] =
+            json!({"type":"apiKey","in":"query","name":"apikey"});
         let src = source(kind, &document, None);
         let result = sdk::pulled(&OpenApi::default(), &src.kind, &src.data).await;
         let report = sdk::result_json(&result)["report"].clone();
@@ -1068,6 +1088,10 @@ async fn a_target_oa31_098_leaves_no_usable_alternative_is_excluded_naming_each_
                 r#""CookieKey": the API key "CookieKey" goes in the header "Cookie", which an API key cannot use (OA31-104, OA31-108, OA31-114)."#,
             ),
             (
+                "query",
+                r#""QueryKey": a credential goes in the query "apikey", which a declared parameter names."#,
+            ),
+            (
                 "collide",
                 r#""Key": a credential goes in the header "x-key", which a declared parameter names; "Digest": "Digest" is an http scheme other than basic or bearer, which the kind excludes (OA31-132)."#,
             ),
@@ -1078,7 +1102,7 @@ async fn a_target_oa31_098_leaves_no_usable_alternative_is_excluded_naming_each_
                 .unwrap_or_else(|| panic!("{version} {path}: {omitted:?}"));
             assert_eq!(entry["status"], "excluded", "{version} {path}");
             assert_eq!(
-                entry["reasonCode"], "openbindings.openapi.security-header-unusable",
+                entry["reasonCode"], "openbindings.openapi.security-alternative-unusable",
                 "{version} {path}"
             );
             assert_eq!(entry["rule"], "OA31-098", "{version} {path}");
@@ -1181,4 +1205,33 @@ async fn a_credential_prompt_includes_the_scheme_description() {
         ),
         "{value}"
     );
+}
+
+#[tokio::test]
+async fn a_relative_token_endpoint_uses_the_descriptions_location() {
+    for (kind, version) in KINDS {
+        let mut doc = document(version);
+        doc["components"]["securitySchemes"]["OAuth"] =
+            json!({"type":"oauth2","flows":{"password":{"tokenUrl":"token","scopes":{}}}});
+        doc["paths"]["/oauth"] =
+            json!({"get":{"security":[{"OAuth":[]}],"responses":{"204":{"description":"empty"}}}});
+        for (location, token) in [
+            (
+                Some("http://127.0.0.1:19840/api.json"),
+                Some("http://127.0.0.1:19840/token"),
+            ),
+            (
+                Some("https://auth.example/docs/api.json"),
+                Some("https://auth.example/docs/token"),
+            ),
+            (Some("http://remote.example/api.json"), None),
+            (None, None),
+        ] {
+            let src = source(kind, &doc, location);
+            let prompt = challenge(&send(&src, "/oauth", None).await.unwrap_err());
+            let annotated = &alternatives(&prompt)[0]["properties"]["credentials"]["properties"]
+                [ORIGIN]["properties"]["OAuth"]["oauth2"];
+            assert_eq!(annotated["tokenUrl"].as_str(), token, "{prompt}");
+        }
+    }
 }

@@ -683,7 +683,7 @@ scheme is never the anonymous one, even when it names nothing else. When no
 alternative is usable at the destination, the
 call cannot be sent and refuses; a target whose every alternative has a defect a kind
 rule names is not offered by a pull, which reports it `excluded` under `OA31-098`
-(`security-header-unusable`). A credential of the elected alternative
+(`security-alternative-unusable`). A credential of the elected alternative
 sharing a name only the input emits, a query API key named like a member of an exploded
 `form` object, cannot be sent (`credential-collision`). Election never depends on the
 input, so when context `security` names that alternative, the call refuses before any
@@ -943,6 +943,8 @@ most one value.
   lowercase name, joins repeated field lines with `, ` in the order received, and leaves
   out `set-cookie`, `connection`, `keep-alive`, `transfer-encoding`, `te`, `trailer`,
   `upgrade`, `content-length`, `content-encoding` and every field `Connection` nominates.
+  Pull reports `output-header-unexposed` for each mapped field the view always omits.
+  Validation hosts can read these warnings with `unexposed_output_headers`.
   A value that is not an object under `"*"`, or a spread member sharing a header member's
   name, completes with `openbindings.openapi.response`. The status is never available,
   and nothing is evaluated. The map shapes only a 2xx.
@@ -1322,7 +1324,7 @@ location (header names compared ignoring case), an API key whose name is not a t
 header API key an API key cannot use ([fields the kinds set](#fields-the-kinds-set)), or
 a credential sharing a declared parameter's name. An operation whose every alternative
 has such a defect is not offered: OA31-098 leaves it out, so a pull reports it `excluded`
-under `OA31-098` (`openbindings.openapi.security-header-unusable`), its message naming each
+under `OA31-098` (`openbindings.openapi.security-alternative-unusable`), its message naming each
 alternative by its schemes, in document order, with the scheme, header or field at fault.
 Other supported operations survive.
 Missing runtime credentials are not schema loss or a reason to exclude an otherwise
@@ -1556,10 +1558,10 @@ array of such strings, since its value is the canonical Base64 of the octets sen
 
 ### Output
 
-For a target that offers multiple success representations, pull writes a concrete
-`responseMedia` and projects the matching success schemas. It prefers application/json,
-then other JSON, text, then bytes, breaking ties by canonical spelling. It leaves the
-selector absent for a single concrete representation. If the only success content key
+Pull writes a concrete `responseMedia` from the exact 2xx and `2XX` responses, using
+`default` to choose the media only when those responses offer no content. Pull projects
+the matching success schemas. It prefers application/json, then other JSON, text,
+then bytes, breaking ties by canonical spelling. If the only success content key
 is `*/*` or `application/*`, pull selects `application/json` when each schema under
 that key declares an object, array, number, integer or boolean type, including through
 a reference. The type may also admit null. A schema that admits a string, an empty
@@ -1657,7 +1659,9 @@ alternative naming an http scheme other than basic or bearer under `OA31-098`
 (`security-scheme-excluded`), every effective server of another scheme than `http` or
 `https`, when the host accepts no base URL of the caller's own in their place, under
 `OA31-093` (`server-scheme-excluded`), and a required parameter whose style
-combination OAS marks `n/a` under `OA31-059` (`parameter-style-unusable`). Every other
+combination OAS marks `n/a` under `OA31-059` (`parameter-style-unusable`). A required
+`deepObject` parameter whose schema declares an array is excluded under the same
+rule (`deep-object-array-unusable`). Every other
 target a kind rule makes unusable, by a "cannot be sent" pin or an unusable declaration,
 is left out by that rule too, and reported `excluded` under it, since the source-puller
 interface keeps `implementation-unsupported` for what the kind admits and this
@@ -1678,7 +1682,7 @@ every key of which is text in another charset than UTF-8 or US-ASCII, the form r
 naming the member or Encoding Object at fault, `form-content-type-unusable` (`OA31-078`),
 `form-header-unusable` (`OA31-083`) and `form-part-unsendable` for a member the body
 requires whose part declares an excluded content coding (`OA31-084`, or `OA30-019` under the 3.0
-kind), and `security-header-unusable` (`OA31-098`), naming each alternative's schemes and
+kind), and `security-alternative-unusable` (`OA31-098`), naming each alternative's schemes and
 the scheme, header or field at fault. Under the 3.0 kind a `mutualTLS` scheme is
 malformed (`OA30-024`) and disables only the alternatives naming it. A reason several rules decide names the rule that
 applies to the target and the parameter that makes it unusable:

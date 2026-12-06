@@ -274,7 +274,7 @@ async fn response_profiles_and_ambiguous_mounts_have_truthful_reports() {
     assert_eq!(statuses(headers).await, ["represented", "lossy"]);
     let mut media = base.clone();
     media["paths"]["/x"]["get"]["responses"] = json!({"200":{"description":"image","content":{"image/png":{}}},"default":{"description":"problem","content":{"application/problem+json":{}}}});
-    assert_eq!(statuses(media).await, ["represented", "lossy"]);
+    assert_eq!(statuses(media).await, ["represented"]);
     let mut ambiguous = base.clone();
     ambiguous["components"] = json!({"pathItems":{"Shared":base["paths"]["/x"].clone()}});
     ambiguous["paths"]["/x"]["$ref"] = json!("#/components/pathItems/Shared");

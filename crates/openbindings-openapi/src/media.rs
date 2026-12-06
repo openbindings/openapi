@@ -578,7 +578,21 @@ impl RequestMedia {
             .get(index)
             .is_some_and(|key| matches!(key.schema, Schema::Dialect))
     }
-    /// Form members carrying the OpenAPI 3.0 binary spelling in a 3.1 description.
+    /// Whether the form's root leaves every JSON type available under its type declaration.
+    pub fn form_all_types(&self, index: usize) -> bool {
+        let Some(ty) = self.form(index).schema.and_then(|s| s.get("type")) else {
+            return true;
+        };
+        ty.elements().is_some_and(|names| {
+            let names: std::collections::BTreeSet<_> = names
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            ["object", "array", "string", "number", "boolean", "null"]
+                .iter()
+                .all(|name| names.contains(*name))
+        })
+    }
+    /// Form members whose 3.1 spelling may suggest a raw binary part.
     pub fn legacy_binary_members(&self, index: usize) -> Vec<String> {
         let form = self.form(index);
         if form.openapi30 {
@@ -593,6 +607,10 @@ impl RequestMedia {
             .filter_map(|(name, schema)| {
                 let binary = |schema: &Value| {
                     schema.get("format").as_ref().and_then(Value::as_str) == Some("binary")
+                        || (schema
+                            .get("type")
+                            .is_some_and(|t| t.as_str() == Some("string"))
+                            && schema.get("contentMediaType").is_some())
                 };
                 (binary(&schema) || schema.get("items").as_ref().is_some_and(binary))
                     .then(|| name.to_owned())

@@ -139,7 +139,7 @@ async fn an_operation_whose_only_alternative_has_an_unsendable_api_key_is_unusab
                 sdk::omissions(&result).contains(&(
                     "/paths/~1keyed/get".to_owned(),
                     "excluded".to_owned(),
-                    "openbindings.openapi.security-header-unusable".to_owned()
+                    "openbindings.openapi.security-alternative-unusable".to_owned()
                 )),
                 "{version} {name}"
             );

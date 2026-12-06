@@ -726,7 +726,7 @@ fn checked<'n>(
             None
         };
         if let Some(query) = query.filter(|query| !query_sendable(*value, *query)) {
-            return Err(unsendable(query_why(query)));
+            return Err(unsendable(query_why(query, value.kind())));
         }
         let reserved = query.is_some_and(|query| query.reserved);
         let value = canonical(
@@ -814,10 +814,13 @@ fn client_value(text: &str, limits: &Limits) -> Result<Value, ValueProblem> {
     })
 }
 /// Why a query value may be one its style cannot carry ([`query_sendable`]).
-fn query_why(query: QueryStyle) -> &'static str {
+fn query_why(query: QueryStyle, kind: JsonKind) -> &'static str {
     match query.style {
+        QueryKind::DeepObject if kind != JsonKind::Object => {
+            "deepObject takes an object (OA31-059)"
+        }
         QueryKind::DeepObject => {
-            "deepObject takes an object (OA31-059), and a member name holding [ or ] reads as its delimiter (OA31-067)"
+            "a deepObject member name holding [ or ] reads as its delimiter (OA31-067)"
         }
         QueryKind::SpaceDelimited => {
             "spaceDelimited takes an array or object (OA31-059), and an item or member holding a space, or %20 under allowReserved, reads as its delimiter (OA31-067)"

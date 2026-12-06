@@ -367,9 +367,28 @@ pub(crate) fn array_cookie(
     kind: Kind,
     param: &dynamic_openapi_client::inspect::Parameter,
 ) -> bool {
-    if param.location() != ParameterLocation::Cookie {
-        return false;
-    }
+    param.location() == ParameterLocation::Cookie && array_parameter(document, kind, param)
+}
+
+pub(crate) fn deep_object_array(
+    document: &Document,
+    kind: Kind,
+    param: &dynamic_openapi_client::inspect::Parameter,
+) -> bool {
+    param.location() == ParameterLocation::Query
+        && param
+            .resolved()
+            .target
+            .get("style")
+            .is_some_and(|s| s.as_str() == Some("deepObject"))
+        && array_parameter(document, kind, param)
+}
+
+fn array_parameter(
+    document: &Document,
+    kind: Kind,
+    param: &dynamic_openapi_client::inspect::Parameter,
+) -> bool {
     let Some(schema) = param.schema_description() else {
         return false;
     };
@@ -1225,8 +1244,7 @@ fn profile(
     if unmatched_template(operation.path(), &d.parameters).is_some() {
         return Err(TEMPLATE_UNMATCHED.into());
     }
-    let entry = document.root().source_context().id;
-    let security = alternatives(&d, entry)?;
+    let security = alternatives(&d, document)?;
     let servers = servers
         .effective(
             document,
@@ -1412,8 +1430,9 @@ fn profile(
     }
     let security: Vec<_> = security
         .into_iter()
-        .map(|(mut alternative, _)| {
+        .map(|(mut alternative, defects)| {
             alternative.defective |= alternative.certificate;
+            alternative.defects = defects;
             alternative
         })
         .collect();
@@ -1617,7 +1636,7 @@ pub(crate) enum Defect {
 }
 impl Defect {
     /// What a report says of it.
-    fn phrase(&self) -> String {
+    pub(crate) fn phrase(&self) -> String {
         use crate::stop::quoted;
         match self {
             Self::Excluded(scheme) => format!(
@@ -1625,7 +1644,7 @@ impl Defect {
                 quoted(scheme)
             ),
             Self::Certificate(scheme) => format!(
-                "{} is a mutualTLS scheme, and this implementation holds no client certificate",
+                "{} is a mutualTLS scheme, which needs HTTPS and a client certificate (OA31-098), and this implementation holds no client certificate",
                 quoted(scheme)
             ),
             Self::Undefined30(scheme) => format!(
@@ -1665,10 +1684,12 @@ impl Defect {
 /// disables only the alternative that has it.
 fn alternatives(
     d: &dynamic_openapi_client::inspect::EffectiveOperationDescription,
-    entry: usize,
+    document: &Document,
 ) -> Result<Vec<(crate::security::Alternative, Vec<Defect>)>, &'static str> {
     use crate::security::{Alternative, Family};
     use dynamic_openapi_client::inspect::SecurityScheme;
+    let entry = document.entry_resource();
+    let source_id = document.root().source_context().id;
     let mut security = Vec::with_capacity(d.security.len());
     for a in &d.security {
         let mut alternative = Alternative::default();
@@ -1681,14 +1702,15 @@ fn alternatives(
             defects.push(Defect::Undefined(name.clone()));
         }
         for r in &a.requirements {
-            let declared_here = r.declaration.target.source_context().id == entry;
+            let declared_here = r.declaration.target.source_context().id == source_id;
             let (family, location, name) = match &r.scheme {
                 SecurityScheme::Bearer { .. } => (Family::Bearer, "header", "authorization"),
                 SecurityScheme::OAuth2 { flows } => {
                     if declared_here {
-                        alternative
-                            .oauth2
-                            .insert(r.name.clone(), oauth2(flows, None, &r.scopes));
+                        alternative.oauth2.insert(
+                            r.name.clone(),
+                            oauth2(flows, None, &r.scopes, entry.retrieval_uri()),
+                        );
                     }
                     (Family::Bearer, "header", "authorization")
                 }
@@ -1696,7 +1718,7 @@ fn alternatives(
                     if declared_here {
                         alternative
                             .oauth2
-                            .insert(r.name.clone(), oauth2(&[], Some(url), &r.scopes));
+                            .insert(r.name.clone(), oauth2(&[], Some(url), &r.scopes, None));
                     }
                     (Family::Bearer, "header", "authorization")
                 }
@@ -1816,7 +1838,7 @@ fn collide(
 /// one names a scheme the kinds exclude (`security-scheme-excluded`); one is unusable only
 /// for the client certificate this implementation does not hold, so an implementation
 /// holding one could call the target (`security-unimplemented`); or a kind rule makes each
-/// one unusable (`security-header-unusable`).
+/// one unusable (`security-alternative-unusable`).
 fn unusable(security: &[(crate::security::Alternative, Vec<Defect>)]) -> Option<&'static str> {
     if security.is_empty() || security.iter().any(|(_, defects)| defects.is_empty()) {
         return None;
@@ -1826,7 +1848,7 @@ fn unusable(security: &[(crate::security::Alternative, Vec<Defect>)]) -> Option<
     } else if security.iter().any(|(a, _)| !a.defective) {
         "security-unimplemented"
     } else {
-        "security-header-unusable"
+        "security-alternative-unusable"
     })
 }
 
@@ -1844,8 +1866,7 @@ pub(crate) fn unusable_security(
     let Ok(d) = operation.describe() else {
         return Ok(None);
     };
-    let entry = document.root().source_context().id;
-    let Ok(mut security) = alternatives(&d, entry) else {
+    let Ok(mut security) = alternatives(&d, document) else {
         return Ok(None);
     };
     let declared: BTreeSet<(&str, String)> = d
@@ -1924,6 +1945,7 @@ fn oauth2(
     flows: &[dynamic_openapi_client::inspect::OAuthFlowDescription],
     metadata: Option<&str>,
     scopes: &[String],
+    base: Option<&str>,
 ) -> String {
     let endpoint = |url: &String| {
         url::Url::parse(url).is_ok_and(|u| {
@@ -1942,6 +1964,13 @@ fn oauth2(
     let token = ["authorizationCode", "clientCredentials", "password"]
         .into_iter()
         .find_map(|name| flow(name)?.token_url.clone())
+        .and_then(|url| {
+            if url::Url::parse(&url).is_ok() {
+                Some(url)
+            } else {
+                dynamic_openapi_client::uri::resolve(&url, base?).ok()
+            }
+        })
         .filter(endpoint);
     let mut annotation = serde_json_compat::Map::new();
     if let Some(url) = authorization {

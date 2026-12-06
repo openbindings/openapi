@@ -140,7 +140,7 @@ fn recursive_output(value_type: &str, closing: Value, bound: bool) -> Conformant
     if bound {
         obi["bindings"] = json!({"walk.api": {
             "operation": "walk", "source": sdk::SOURCE,
-            "data": {"path": "/walk", "method": "get", "input": {}}
+            "data": {"path": "/walk", "method": "get", "responseMedia":"application/json", "input": {}}
         }});
     }
     sdk::conformant(&obi.to_string())
@@ -233,7 +233,7 @@ fn facets() -> Value {
         "bindings": {
             "getFacets.catalog": {
                 "operation": "getFacets", "source": "catalog",
-                "data": {"path": "/facets", "method": "get", "input": {}}
+                "data": {"path": "/facets", "method": "get", "responseMedia":"application/json", "input": {}}
             }
         },
         "schemas": {
@@ -349,14 +349,26 @@ async fn a_whole_external_output_cannot_hide_response_input_or_binding_changes()
         }}}),
     ] {
         let mut obi = facets();
+        let changed_media = responses["200"]["content"]
+            .get("application/vnd.catalog+json")
+            .is_some();
         obi["sources"]["catalog"]["data"]["document"]["paths"]["/facets"]["get"]["responses"] =
             responses;
         let (entry, _) = facets_report(obi).await;
-        assert_eq!(entry["status"], "unassessed");
-        assert_eq!(
-            entry["reasonCode"],
-            "openbindings.openapi.schema-contract-not-projected"
-        );
+        if changed_media {
+            assert_eq!(entry["status"], "stale");
+            assert_eq!(
+                entry["proposal"]["data"]["responseMedia"],
+                "application/vnd.catalog+json"
+            );
+            assert!(entry["proposal"].get("output").is_none());
+        } else {
+            assert_eq!(entry["status"], "unassessed");
+            assert_eq!(
+                entry["reasonCode"],
+                "openbindings.openapi.schema-contract-not-projected"
+            );
+        }
     }
 
     let mut obi = facets();
@@ -378,7 +390,7 @@ async fn a_whole_external_output_cannot_hide_response_input_or_binding_changes()
     assert_eq!(entry["status"], "stale");
     assert_eq!(
         entry["proposal"]["data"],
-        json!({"path": "/facets", "method": "get", "input": {}})
+        json!({"path": "/facets", "method": "get", "responseMedia":"application/json", "input": {}})
     );
     assert!(entry.get("reasonCode").is_none());
 }
@@ -687,7 +699,7 @@ async fn bindings_naming_no_target_are_unmatched_and_adapted_ones_unassessed() {
                 &["bindings", "mapped"],
                 value(
                     &json!({"operation": "get_parcels_parcelId", "source": sdk::SOURCE, "data":
-                    {"path": "/parcels/{parcelId}", "method": "get", "input": {"path": {"parcelId": "id"}}}}),
+                    {"path": "/parcels/{parcelId}", "method": "get", "responseMedia":"application/json", "input": {"path": {"parcelId": "id"}}}}),
                 ),
             ),
             Edit::set(
@@ -852,7 +864,7 @@ async fn an_occupied_binding_key_is_disclosed_not_renamed() {
     // The report names the binding that holds the key, and its source.
     assert_eq!(
         omitted["message"],
-        "The document already has binding health.api, bound to source other, under this target's generated key."
+        "The generated binding key health.api is already held by a binding of source other. Rename that binding or pull with --prefix to give this target a different key."
     );
     assert_eq!(omitted["details"]["binding"], "bindings/health.api");
     assert_eq!(sdk::added(&pulled.result).len(), 2);

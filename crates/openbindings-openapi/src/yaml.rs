@@ -46,10 +46,12 @@ pub(crate) fn check_keys(
     let mut path: Vec<Arc<str>> = Vec::new();
     let mut anchors = HashMap::new();
     let mut nodes = 0;
+    let mut merges = 0;
+    let mut first = None;
     for parsed in Parser::new_from_str_with_options(text, options) {
         check(control)?;
         let Ok((event, span)) = parsed else {
-            return Ok(());
+            break;
         };
         match &event {
             Event::MappingEnd | Event::SequenceEnd => {
@@ -82,25 +84,22 @@ pub(crate) fn check_keys(
                             && tag.is_none()
                             && span.tag_start().is_none()
                         {
-                            let mut pointer = String::new();
-                            for segment in &path {
-                                if pointer.len().saturating_add(segment.len())
-                                    > limits.document_bytes
-                                {
-                                    return Err(limited("limits.document_bytes"));
+                            merges += 1;
+                            if first.is_none() {
+                                let mut pointer = String::new();
+                                for segment in &path {
+                                    if pointer.len().saturating_add(segment.len())
+                                        > limits.document_bytes
+                                    {
+                                        return Err(limited("limits.document_bytes"));
+                                    }
+                                    pointer.push('/');
+                                    pointer
+                                        .push_str(&segment.replace('~', "~0").replace('/', "~1"));
                                 }
-                                pointer.push('/');
-                                pointer.push_str(&segment.replace('~', "~0").replace('/', "~1"));
+                                pointer.push_str("/<<");
+                                first = Some((span.start.line(), pointer));
                             }
-                            pointer.push_str("/<<");
-                            return Err(Error {
-                                message: Some(format!(
-                                    "The description has a plain, untagged YAML key \"<<\" at line {}, path {} (OA31-012, OA30-008). Expand the merge or quote the literal key as \"<<\".",
-                                    span.start.line(),
-                                    crate::stop::quoted(&pointer)
-                                )),
-                                ..Error::new(ErrorKind::InvalidInput, "yaml-merge-key")
-                            });
                         }
                         Some(Arc::from(value.as_ref()))
                     }
@@ -109,7 +108,7 @@ pub(crate) fn check_keys(
                 };
                 if key.is_none() {
                     // The client handles alias resolution failures and non-scalar keys.
-                    return Ok(());
+                    break;
                 }
                 continue;
             }
@@ -130,6 +129,20 @@ pub(crate) fn check_keys(
             path.push(segment);
         }
         collections.push(collection);
+    }
+    if let Some((line, pointer)) = first {
+        let keys = if merges == 1 {
+            "a plain, untagged YAML key \"<<\"".to_owned()
+        } else {
+            format!("{merges} plain, untagged YAML keys \"<<\", the first")
+        };
+        return Err(Error {
+            message: Some(format!(
+                "The description has {keys} at line {line}, path {} (OA31-012, OA30-008). Expand the merge or quote the literal key as \"<<\".",
+                crate::stop::quoted(&pointer)
+            )),
+            ..Error::new(ErrorKind::InvalidInput, "yaml-merge-key")
+        });
     }
     Ok(())
 }

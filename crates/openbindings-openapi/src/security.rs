@@ -186,6 +186,7 @@ pub(crate) struct Alternative {
     pub oauth2: BTreeMap<String, String>,
     pub descriptions: BTreeMap<String, String>,
     pub defective: bool,
+    pub defects: Vec<crate::analysis::Defect>,
     /// Whether it names a scheme the kinds exclude, which makes it unusable (OA31-098).
     pub excluded: bool,
     /// Whether it names a `mutualTLS` scheme, which makes it unusable here, since this
@@ -425,13 +426,13 @@ pub(crate) fn select<'p>(
             }
         }
     }
-    let offer = |message: &str| {
+    let offer = |message: &str, reason: Option<&str>| {
         let usable: Vec<_> = alternatives
             .iter()
             .filter(|(_, index)| usable(profile, *index, destination, options))
             .collect();
         if usable.is_empty() {
-            return refused_because("security-unusable", UNUSABLE.to_owned());
+            return refused_because("security-unusable", reason.unwrap_or(UNUSABLE).to_owned());
         }
         if let Err(stop) = check_totals(
             usable
@@ -454,14 +455,32 @@ pub(crate) fn select<'p>(
     };
     let chosen = match &supplied.security {
         // A supplied set wins when it names a usable alternative.
-        Some(set) => alternatives
-            .iter()
-            .find(|(names, index)| {
-                names.len() == set.len()
-                    && names.iter().eq(set.iter())
-                    && usable(profile, *index, destination, options)
-            })
-            .ok_or_else(|| offer(UNMATCHED))?,
+        Some(set) => {
+            let chosen = alternatives
+                .iter()
+                .find(|(names, _)| names.iter().eq(set.iter()))
+                .ok_or_else(|| offer(UNMATCHED, None))?;
+            if !usable(profile, chosen.1, destination, options) {
+                let alternative = &profile.security[chosen.1.expect("anonymous is usable")];
+                let reason = if alternative.defects.is_empty() {
+                    "its bearer token requires HTTPS or a guaranteed direct loopback connection (OA31-102)".into()
+                } else {
+                    alternative
+                        .defects
+                        .iter()
+                        .map(crate::analysis::Defect::phrase)
+                        .collect::<Vec<_>>()
+                        .join(", and ")
+                };
+                let reason =
+                    format!("The chosen security alternative is unusable because {reason}.");
+                return Err(offer(
+                    &format!("{reason} Choose a usable alternative for "),
+                    Some(&reason),
+                ));
+            }
+            chosen
+        }
         None => {
             let mut satisfied = alternatives.iter().filter(|(names, index)| {
                 !names.is_empty()
@@ -469,12 +488,12 @@ pub(crate) fn select<'p>(
                     && names.iter().all(|name| credential(name).is_some())
             });
             match (satisfied.next(), satisfied.next()) {
-                (Some(_), Some(_)) => return Err(offer(SELECT)),
+                (Some(_), Some(_)) => return Err(offer(SELECT, None)),
                 (Some(one), None) => one,
                 (None, _) => alternatives
                     .iter()
                     .find(|(names, _)| names.is_empty())
-                    .ok_or_else(|| offer(MISSING))?,
+                    .ok_or_else(|| offer(MISSING, None))?,
             }
         }
     };

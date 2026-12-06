@@ -2,6 +2,23 @@
 
 ## Working draft
 
+- Pull writes `responseMedia` for a single concrete success representation. Existing
+  bindings get a proposal adding it. Exact 2xx and `2XX` media take precedence over
+  `default`. A matching `default` schema can still contribute to the output. A media
+  mismatch names the received and selected types (A1, A6, AL-109).
+
+- Pull projects JSON and string-compatible text content parameter schemas, restricts
+  untyped form bodies to objects, and discloses array parameters that cannot use
+  `deepObject`. The OpenAPI 3.1 raw binary form warning gives the full migration
+  spelling. A pull notice names output map fields the response view always omits.
+- Pull keeps caller input names across matched route moves, describes schema changes
+  with the author's carried annotations in place, and names both remedies for a binding
+  key collision. A YAML merge-key refusal gives the count and the first location.
+- The OA31-098 reason code is now `security-alternative-unusable`. A challenge
+  explains a named alternative's defect. A relative OAuth token URL uses the description
+  location. Hosts can use `OpenApiDiagnostic::client_message` for a client cause
+  with observed and maximum limits.
+
 - OpenAPI 3.0 now matches a binding's request `media` against `type/*+suffix`
   keys. An exact subtype wins first, then a matching suffix, then `type/*`,
   then `*/*` (OA30-003, OA31-033, AL-114).

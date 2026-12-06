@@ -1336,6 +1336,12 @@ impl<'a> Projector<'a> {
         {
             return Ok(Err("cookie-array-unusable"));
         }
+        if d.parameters
+            .iter()
+            .any(|p| p.required() && analysis::deep_object_array(&self.document, self.kind, p))
+        {
+            return Ok(Err("deep-object-array-unusable"));
+        }
         let mut losses = BTreeSet::new();
         if unit
             .operation
@@ -1458,39 +1464,50 @@ impl<'a> Projector<'a> {
                 .and_then(|at| declared.media.get(at))
                 .and_then(|m| m.schema.as_ref());
             let mut own = Emit::default();
-            let member =
-                match (row, schema, projected) {
-                    (_, _, None) => {
-                        body_reason = if non_object_forms {
-                            Some(crate::pull::NON_OBJECT_MESSAGE.to_owned())
-                        } else {
-                            requested.form_unprojected(written.as_deref())
-                        };
-                        losses.insert(BODY_LOSS);
-                        None
-                    }
-                    (Row::Json, Some(schema), _) => {
-                        Some(self.root(&schema.value, Side::Request, &mut own)?)
-                    }
-                    (Row::Form | Row::Multipart, Some(schema), Some(members)) => Some(
-                        self.form_root(&schema.value, requested.roots(index), &members, &mut own)?,
-                    ),
-                    (Row::Json, None, _) => Some(J::any()),
-                    (Row::Form | Row::Multipart, None, _) => {
-                        Some(J::obj(vec![("type", J::str("object"))]))
-                    }
-                    // Text is sent as a string, whatever its schema says: a schema constraining
-                    // more than that is left out, and disclosed.
-                    (Row::Text, schema, _) => {
-                        if let Some(schema) = schema
-                            && let Some(keyword) = self.non_string_constraint(&schema.value)?
-                        {
-                            own.omit(&keyword);
+            let member = match (row, schema, projected) {
+                (_, _, None) => {
+                    body_reason = if non_object_forms {
+                        Some(crate::pull::NON_OBJECT_MESSAGE.to_owned())
+                    } else {
+                        requested.form_unprojected(written.as_deref())
+                    };
+                    losses.insert(BODY_LOSS);
+                    None
+                }
+                (Row::Json, Some(schema), _) => {
+                    Some(self.root(&schema.value, Side::Request, &mut own)?)
+                }
+                (Row::Form | Row::Multipart, Some(schema), Some(members)) => {
+                    let mut projected =
+                        self.form_root(&schema.value, requested.roots(index), &members, &mut own)?;
+                    if requested.form_all_types(index) {
+                        match &mut projected {
+                            J::Bool(true) => projected = J::obj(vec![("type", J::str("object"))]),
+                            J::Obj(keywords) => {
+                                keywords.retain(|(name, _)| name != "type");
+                                keywords.push(("type".into(), J::str("object")));
+                            }
+                            _ => {}
                         }
-                        Some(J::string(false))
                     }
-                    _ => Some(J::string(true)),
-                };
+                    Some(projected)
+                }
+                (Row::Json, None, _) => Some(J::any()),
+                (Row::Form | Row::Multipart, None, _) => {
+                    Some(J::obj(vec![("type", J::str("object"))]))
+                }
+                // Text is sent as a string, whatever its schema says: a schema constraining
+                // more than that is left out, and disclosed.
+                (Row::Text, schema, _) => {
+                    if let Some(schema) = schema
+                        && let Some(keyword) = self.non_string_constraint(&schema.value)?
+                    {
+                        own.omit(&keyword);
+                    }
+                    Some(J::string(false))
+                }
+                _ => Some(J::string(true)),
+            };
             let own = input_emit.fold(own);
             if let Some(member) = member {
                 media = written;
@@ -1708,6 +1725,78 @@ impl<'a> Projector<'a> {
         Ok(Some(handle.authored()))
     }
 
+    /// A text parameter can carry the characters of a string directly. A schema
+    /// that declares only other types describes a different representation.
+    fn excludes_strings(&self, schema: &Value) -> Result<bool, Error> {
+        let mut work = self.limits.schema_fact_work;
+        self.schema_excludes_strings(schema, &mut BTreeSet::new(), &mut work)
+    }
+
+    fn schema_excludes_strings(
+        &self,
+        schema: &Value,
+        active: &mut BTreeSet<(usize, usize)>,
+        work: &mut usize,
+    ) -> Result<bool, Error> {
+        check(self.control)?;
+        let Some(handle) = self.handle(schema).filter(SchemaHandle::keywords_supported) else {
+            return Ok(false);
+        };
+        let id = (schema.source_context().id, schema.location().start);
+        if !active.insert(id) {
+            return Ok(false);
+        }
+        if active.len() > self.limits.schema_fact_depth || *work == 0 {
+            return Err(Error::new(ErrorKind::Limit, "description-limit"));
+        }
+        *work -= 1;
+        let reference = schema.get("$ref").is_some();
+        let mut excludes = false;
+        if !(self.kind == Kind::OpenApi30 && reference) {
+            excludes = schema.as_bool() == Some(false)
+                || schema.get("type").is_some_and(|ty| {
+                    ty.as_str() != Some("string")
+                        && !ty
+                            .elements()
+                            .is_some_and(|mut names| names.any(|n| n.as_str() == Some("string")))
+                })
+                || schema.get("enum").is_some_and(|v| {
+                    v.elements()
+                        .is_some_and(|mut items| items.all(|i| i.as_str().is_none()))
+                })
+                || self.kind == Kind::OpenApi31
+                    && schema.get("const").is_some_and(|v| v.as_str().is_none());
+            for key in ["allOf", "anyOf", "oneOf"] {
+                if excludes {
+                    break;
+                }
+                let Some(group) = schema.get(key) else {
+                    continue;
+                };
+                let Some(items) = group.elements() else {
+                    continue;
+                };
+                // One conjunct can rule strings out. For alternatives every branch must.
+                let conjunction = key == "allOf";
+                excludes = !conjunction;
+                for child in items {
+                    excludes = self.schema_excludes_strings(&child, active, work)?;
+                    if excludes == conjunction {
+                        break;
+                    }
+                }
+            }
+        }
+        if !excludes
+            && (reference || self.kind == Kind::OpenApi31 && schema.get("$dynamicRef").is_some())
+            && let Some(target) = self.target(&handle)?
+        {
+            excludes = self.schema_excludes_strings(&target.authored(), active, work)?;
+        }
+        active.remove(&id);
+        Ok(excludes)
+    }
+
     /// The input members of a target's effective parameters, and the member map's slots in
     /// effective order: each slot's location, as its position in [`LOCATIONS`], its
     /// parameter's declared name, and the member that supplies it or its constant.
@@ -1749,7 +1838,8 @@ impl<'a> Projector<'a> {
             } else {
                 param.name().to_owned()
             };
-            if let Some(unsent) = profile.unsendable.get(&(location, compared)) {
+            let slot = (location, compared);
+            if let Some(unsent) = profile.unsendable.get(&slot) {
                 dropped.push(Dropped {
                     location,
                     name: param.name().to_owned(),
@@ -1764,6 +1854,17 @@ impl<'a> Projector<'a> {
                     name: param.name().to_owned(),
                     rule: Some("OA31-072"),
                     why: "its array cannot be sent as a single cookie pair (OA31-072)".into(),
+                });
+                continue;
+            }
+            if analysis::deep_object_array(&self.document, self.kind, param) {
+                dropped.push(Dropped {
+                    location,
+                    name: param.name().to_owned(),
+                    rule: Some("OA31-059"),
+                    why:
+                        "deepObject takes an object and the parameter declares an array (OA31-059)"
+                            .into(),
                 });
                 continue;
             }
@@ -1799,18 +1900,28 @@ impl<'a> Projector<'a> {
                         Some(description) => {
                             self.root(&description.value, Side::Request, &mut own)?
                         }
-                        // A `content` parameter takes any value its media type represents;
-                        // the client describes no schema of its Media Type Object, so one
-                        // declared there is left out.
                         None => {
-                            if let Some(content) = param.resolved().target.get("content") {
-                                for (_, media) in content.members().into_iter().flatten() {
-                                    if let Some(schema) = media.get("schema") {
-                                        own.omit(&schema);
+                            let schema = param
+                                .resolved()
+                                .target
+                                .get("content")
+                                .and_then(|c| c.members()?.next()?.1.get("schema"));
+                            match (schema, profile.content.get(&slot)) {
+                                (Some(schema), Some(Some(representation))) => {
+                                    if matches!(
+                                        representation,
+                                        analysis::Representation::Text { .. }
+                                    ) && self.excludes_strings(&schema)?
+                                    {
+                                        own.lossy = true;
+                                        own.needs.text_parameter(&schema.location().pointer);
+                                        J::any()
+                                    } else {
+                                        self.root(&schema, Side::Request, &mut own)?
                                     }
                                 }
+                                _ => J::any(),
                             }
-                            J::any()
                         }
                     };
                     annotate(&mut schema, &param.resolved().target);
@@ -1980,9 +2091,7 @@ impl<'a> Projector<'a> {
         losses: &mut BTreeSet<&'static str>,
     ) -> Result<Option<J>, Error> {
         let chosen = successes(d);
-        if chosen.len() > 1 && chosen.iter().any(|r| r.status == "default") {
-            losses.insert("default-success-response");
-        }
+        let several = chosen.len() > 1;
         // The distinct schemas, told apart by their text.
         let mut schemas: Vec<J> = Vec::new();
         let mut distinct = BTreeSet::new();
@@ -2005,6 +2114,9 @@ impl<'a> Projector<'a> {
             for (key, object) in entries() {
                 if selected.is_some() && (best.is_none() || rank(key) != best) {
                     continue;
+                }
+                if several && response.status == "default" {
+                    losses.insert("default-success-response");
                 }
                 let schema = self.response_media(
                     key,
@@ -2119,6 +2231,11 @@ impl<'a> Projector<'a> {
         let mut keys = BTreeMap::new();
         let mut typed_wildcard = true;
         for response in successes(d) {
+            // successes visits default last. It elects a media only when no other
+            // success declares content the binding can return.
+            if response.status == "default" && !keys.is_empty() {
+                break;
+            }
             if matches!(response.status.as_str(), "204" | "205") {
                 continue;
             }
@@ -2143,16 +2260,12 @@ impl<'a> Projector<'a> {
                 keys.insert(key, media);
             }
         }
-        if keys.len() <= 1 {
-            return Ok(if keys.len() == 1 && typed_wildcard {
-                Media::parse("application/json")
-            } else {
-                None
-            });
+        if keys.len() == 1 && typed_wildcard {
+            return Ok(Media::parse("application/json"));
         }
         Ok(keys
             .into_values()
-            .filter(|m| m.concrete() && !m.canonical().contains('*'))
+            .filter(|m| m.concrete() && m.parameter("q").is_none() && !m.canonical().contains('*'))
             .min_by_key(|m| {
                 if m.is("application", "json") {
                     0

@@ -533,6 +533,10 @@ impl View<'_, '_> {
                         {
                             members.insert("format".into(), J::Str("binary".into()));
                         }
+                        // Pull only needs the annotation's presence for its binary spelling notice.
+                        if part.get("contentMediaType").is_some() {
+                            members.insert("contentMediaType".into(), J::Bool(true));
+                        }
                         for key in ["prefixItems", "not", "if", "then", "else"] {
                             if part.get(key).is_some() {
                                 members.insert(key.into(), J::Bool(true));

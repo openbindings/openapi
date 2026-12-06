@@ -228,7 +228,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 [[package]]
 name = "dynamic-openapi-client"
 version = "0.0.0"
-source = "git+https://github.com/openbindings/openapi-client?rev=d58543d459ff613670064690e1b218d0a2702fd1#d58543d459ff613670064690e1b218d0a2702fd1"
+source = "git+https://github.com/openbindings/openapi-client?rev=50049a5c9bb94aa733fccc866bd374a82d2ec861#50049a5c9bb94aa733fccc866bd374a82d2ec861"
 dependencies = [
  "base64",
  "fluent-uri",
@@ -241,7 +241,7 @@ dependencies = [
 [[package]]
 name = "dynamic-openapi-client-reqwest"
 version = "0.0.0"
-source = "git+https://github.com/openbindings/openapi-client?rev=d58543d459ff613670064690e1b218d0a2702fd1#d58543d459ff613670064690e1b218d0a2702fd1"
+source = "git+https://github.com/openbindings/openapi-client?rev=50049a5c9bb94aa733fccc866bd374a82d2ec861#50049a5c9bb94aa733fccc866bd374a82d2ec861"
 dependencies = [
  "bytes",
  "dynamic-openapi-client",
@@ -249,6 +249,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "reqwest",
+ "rustls",
  "tokio",
 ]
 

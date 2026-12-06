@@ -76,6 +76,12 @@ impl Needs {
         };
         self.facts.insert(reason);
     }
+    pub fn text_parameter(&mut self, pointer: &str) {
+        self.facts.insert(format!(
+            "Pull left out the text parameter's schema at {} because its declared values exclude strings (OA31-063).",
+            crate::stop::quoted(pointer)
+        ));
+    }
     pub fn omitted(&mut self, pointer: &str) {
         self.facts.insert(format!(
             "Pull left out the schema constraint at {}.",

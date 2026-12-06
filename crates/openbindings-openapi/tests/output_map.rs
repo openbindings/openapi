@@ -229,3 +229,32 @@ async fn a_failure_key_maps_a_non_2xx_to_its_content_value_unshaped() {
         assert!(same(&result, &one(r#"{"missing":true}"#)), "{version}");
     }
 }
+
+#[test]
+fn validation_names_only_headers_the_response_view_always_omits() {
+    let fields = [
+        "Set-Cookie",
+        "Connection",
+        "Keep-Alive",
+        "Transfer-Encoding",
+        "TE",
+        "Trailer",
+        "Upgrade",
+        "Content-Length",
+        "Content-Encoding",
+    ];
+    let headers: serde_json_compat::Map<_, _> = fields
+        .into_iter()
+        .chain(["X-Trace"])
+        .map(|field| (field.to_owned(), serde_json_compat::json!(field)))
+        .collect();
+    let data = openbindings::JsonValue::parse(
+        serde_json_compat::json!({"output":{"body":"*","header":headers}}).to_string(),
+    )
+    .unwrap();
+    let warned: std::collections::BTreeSet<_> =
+        openbindings_openapi::unexposed_output_headers(data.view())
+            .map(|(name, _)| name)
+            .collect();
+    assert_eq!(warned, fields.into_iter().collect());
+}

@@ -76,7 +76,12 @@ const MEDIA_EXCLUDED_MESSAGE: &str = "The request body is required and declares 
 /// kind incorporates each rule but OA30-009, its own. A reason several rules decide names
 /// the one that applies to the target ([`analysis::unusable_parameter`]); the rule here is
 /// the first of them. With what the report says.
-const EXCLUSIONS: [(&str, &str, &str); 27] = [
+const EXCLUSIONS: [(&str, &str, &str); 28] = [
+    (
+        "deep-object-array-unusable",
+        "OA31-059",
+        "A required deepObject parameter declares an array. Only an object can be sent under this style (OA31-059).",
+    ),
     (MEDIA_EXCLUDED, "OA31-073", MEDIA_EXCLUDED_MESSAGE),
     (FORM_NON_OBJECT, "OA31-073", NON_OBJECT_MESSAGE),
     (
@@ -84,7 +89,11 @@ const EXCLUSIONS: [(&str, &str, &str); 27] = [
         "OA31-098",
         "Every security alternative names an http scheme other than basic or bearer, which the kind excludes.",
     ),
-    ("security-header-unusable", "OA31-098", SECURITY_UNUSABLE),
+    (
+        "security-alternative-unusable",
+        "OA31-098",
+        SECURITY_UNUSABLE,
+    ),
     (
         "server-scheme-excluded",
         "OA31-093",
@@ -870,6 +879,7 @@ impl<'a> Pull<'a> {
     ) -> Result<(), Error> {
         for (binding, target) in bindings {
             check(self.control)?;
+            let mut notices = Vec::new();
             let mut entry = match target {
                 targets::Bound::Unrecognized => unmatched(
                     "binding-data-unrecognized",
@@ -877,7 +887,7 @@ impl<'a> Pull<'a> {
                 )?,
                 targets::Bound::Absent => self.absent(&binding.operation())?,
                 targets::Bound::Target(index, identity) => {
-                    let mut entry = self.judge(&binding, index, identity)?;
+                    let entry = self.judge(&binding, index, identity)?;
                     let unit = &self.prepared.units[index];
                     if unit.deprecated() {
                         let (path, method) = unit.target();
@@ -892,11 +902,27 @@ impl<'a> Pull<'a> {
                             ),
                             ("details", Json(unit.binding.text().to_owned())),
                         ]))?;
-                        entry.insert("notices", array(vec![notice])?);
+                        notices.push(notice);
                     }
                     entry
                 }
             };
+            if let Some(data) = binding.data() {
+                for (name, message) in crate::unexposed_output_headers(data.view()) {
+                    check(self.control)?;
+                    notices.push(object(BTreeMap::from([
+                        ("code", text(&crate::qualified("output-header-unexposed"))?),
+                        ("message", text(&message)?),
+                        (
+                            "details",
+                            object(BTreeMap::from([("header", text(name)?)]))?,
+                        ),
+                    ]))?);
+                }
+            }
+            if !notices.is_empty() {
+                entry.insert("notices", array(notices)?);
+            }
             entry.insert("binding", text(binding.key())?);
             let entry = object(entry)?;
             self.charge(&entry)?;
@@ -993,17 +1019,7 @@ impl<'a> Pull<'a> {
         };
         let retargeted = match identity {
             targets::Identity::Exact => None,
-            targets::Identity::Template => {
-                let Some(fixed) = targets::rename_slots(&original, &data, unit.operation.path())?
-                else {
-                    return unassessed(
-                        "binding-repair-unavailable",
-                        "Pull cannot preserve the input at every renamed path slot with a member map.",
-                    );
-                };
-                Some(fixed)
-            }
-            targets::Identity::OperationId => {
+            targets::Identity::OperationId if data.input.is_none() => {
                 let fixed = with_authored(
                     original.view(),
                     projection.data.view(),
@@ -1011,6 +1027,23 @@ impl<'a> Pull<'a> {
                     keeps_response(&data),
                 )?;
                 Some(JsonValue::parse(fixed).map_err(limit)?)
+            }
+            targets::Identity::Template | targets::Identity::OperationId => {
+                let (path, method) = unit.target();
+                let Some(fixed) = targets::rename_slots(
+                    &original,
+                    &data,
+                    path,
+                    method,
+                    matches!(identity, targets::Identity::Template),
+                )?
+                else {
+                    return unassessed(
+                        "binding-repair-unavailable",
+                        "Pull cannot preserve the input at every renamed path slot with a member map.",
+                    );
+                };
+                Some(fixed)
             }
         };
         let (raw, data) = if let Some(fixed) = &retargeted {
@@ -1046,7 +1079,7 @@ impl<'a> Pull<'a> {
         if let Some(map) = generated {
             // An exact pull would regenerate this map. Check that the positional
             // repair survives that judgment before proposing it.
-            if matches!(identity, targets::Identity::Template)
+            if retargeted.is_some()
                 && let Some(written) = projection.data.get("input")
                 && map.to_owned().semantic_eq(&written.to_owned()) != Some(true)
                 && (original
@@ -1108,7 +1141,7 @@ impl<'a> Pull<'a> {
                 &data,
                 profile,
                 projection,
-                matches!(identity, targets::Identity::Exact),
+                !matches!(identity, targets::Identity::Template),
             )? {
                 // A repair is proposed only when a call would admit the binding it leaves.
                 Some(fixed) if !usable(&fixed, profile) => {
@@ -1280,6 +1313,7 @@ impl<'a> Pull<'a> {
             &operation,
             &proposal,
             identity,
+            self.control,
         ));
         let mut fields = BTreeMap::new();
         if let Some(data) = proposal.data {
@@ -1655,7 +1689,7 @@ impl<'a> Pull<'a> {
         // binding and its source, which may be this one's own unmatched binding.
         if let Some(holder) = self.interface.binding(&binding_key) {
             let message = format!(
-                "The document already has binding {binding_key}, bound to source {}, under this target's generated key.",
+                "The generated binding key {binding_key} is already held by a binding of source {}. Rename that binding or pull with --prefix to give this target a different key.",
                 holder.source_key()
             );
             return self.omit_with_details(
@@ -1772,7 +1806,7 @@ impl<'a> Pull<'a> {
             }
             for name in &legacy_binary {
                 let message = format!(
-                    "The OpenAPI 3.1 form member {} uses format: binary. It has no encoding meaning in OpenAPI 3.1 (OA31-078, OA31-079). Use contentMediaType for raw binary data.",
+                    "For raw binary data in the OpenAPI 3.1 form member {}, omit type and use contentMediaType. With type: string, neither format: binary nor contentMediaType selects raw binary data (OA31-078, OA31-079).",
                     crate::stop::quoted(name),
                 );
                 entries.push(object(BTreeMap::from([
@@ -2149,7 +2183,7 @@ impl<'a> Pull<'a> {
         let mut schemas = Vec::new();
         while let Some((from, to)) = work.pop() {
             check(self.control)?;
-            let (Some(relocated), Some(held)) =
+            let (Some(relocated), Some(old_schema)) =
                 (self.relocated.get(&from), self.interface.schema(&to))
             else {
                 continue;
@@ -2165,7 +2199,7 @@ impl<'a> Pull<'a> {
             let offered = self
                 .offer_at(&format!("/schemas/{from}"))
                 .expect("relocated schema");
-            let held = self.original.schema(held.json());
+            let held = self.original.schema(old_schema.json());
             let (mut verdict, mut leaves) = if from == to {
                 self.schema_verdict(&from)
             } else {
@@ -2201,7 +2235,6 @@ impl<'a> Pull<'a> {
                     } else {
                         (relocated.schema.as_str(), relocated.refs.clone())
                     };
-                    let before = held.schema().view();
                     let after = renamed
                         .as_ref()
                         .map_or(offered.schema(), |side| &side.value)
@@ -2214,7 +2247,8 @@ impl<'a> Pull<'a> {
                             change = change.max(self.schema_change(direction, &held, &offered)?);
                         }
                     }
-                    let message = schema_differences("The proposed schema", before, after);
+                    let message =
+                        schema_differences("The proposed schema", &old_schema, after, self.control);
                     let refs = projection::closure(refs, &self.relocated);
                     self.room(schema.len())?;
                     let proposal = object(BTreeMap::from([("schema", Json(schema.to_owned()))]))?;
@@ -2413,7 +2447,7 @@ fn explain_with_resources(
                 add(&said);
             }
         }
-        "security-header-unusable" | "security-scheme-excluded" | "security-unimplemented" => {
+        "security-alternative-unusable" | "security-scheme-excluded" | "security-unimplemented" => {
             if let Some(said) = analysis::unusable_security(document, operation, reason, control)? {
                 add(&said);
             }
@@ -2508,6 +2542,7 @@ fn stale_said(
     operation: &openbindings::Operation,
     proposal: &Proposal,
     identity: targets::Identity,
+    control: &dyn WorkControl,
 ) -> String {
     let mut said = Vec::new();
     if let Some(data) = &proposal.data
@@ -2530,11 +2565,7 @@ fn stale_said(
         if let Some(schema) = schema
             && let Ok(new) = JsonValue::parse(schema.as_bytes())
         {
-            said.push(schema_changes(
-                side,
-                existing.map(|s| s.json()).as_ref().map(JsonValue::view),
-                new.view(),
-            ));
+            said.push(schema_changes(side, existing.as_ref(), new.view(), control));
         }
     }
     if proposal.remove_output {
@@ -2659,17 +2690,41 @@ fn data_changes(old: JsonRef<'_>, new: JsonRef<'_>, identity: targets::Identity)
 /// What changes between an operation's input or output (`side`) and the schema a pull
 /// proposes: the members its object schema gains, loses or changes, and the members it now
 /// requires or no longer requires. Other differences name the changed keyword.
-fn schema_changes(side: &str, old: Option<JsonRef<'_>>, new: JsonRef<'_>) -> String {
+fn schema_changes(
+    side: &str,
+    old: Option<&openbindings::Schema>,
+    new: JsonRef<'_>,
+    control: &dyn WorkControl,
+) -> String {
     let Some(old) = old else {
         return format!("The operation gains an {side}.");
     };
-    schema_differences(&format!("The operation's {side}"), old, new)
+    schema_differences(&format!("The operation's {side}"), old, new, control)
 }
 
 /// Report JSON Pointers relative to the two schemas. Keep the changed required
 /// names beside their keyword. The stack visits only corresponding objects.
-fn schema_differences(subject: &str, old: JsonRef<'_>, new: JsonRef<'_>) -> String {
-    let mut work = vec![(String::new(), Some(old), Some(new))];
+fn schema_differences(
+    subject: &str,
+    schema: &openbindings::Schema,
+    new: JsonRef<'_>,
+    control: &dyn WorkControl,
+) -> String {
+    let old = schema.json();
+    let inventory = std::cell::OnceCell::new();
+    let schema_position = |path: &str| {
+        path.is_empty()
+            || inventory
+                .get_or_init(|| {
+                    schema
+                        .environment(&Default::default(), &Default::default(), control)
+                        .ok()
+                        .map(|e| e.root())
+                })
+                .as_ref()
+                .is_some_and(|root| path.parse().is_ok_and(|p| root.subschema_at(&p).is_ok()))
+    };
+    let mut work = vec![(String::new(), Some(old.view()), Some(new))];
     let mut changes = Vec::new();
     while let Some((path, old, new)) = work.pop() {
         if changes.len() > 6 {
@@ -2697,6 +2752,14 @@ fn schema_differences(subject: &str, old: JsonRef<'_>, new: JsonRef<'_>) -> Stri
                     .filter_map(|m| m.name.as_str())
                     .collect();
                 for key in keys.into_iter().rev() {
+                    // Apply carries an old annotation at a surviving schema object.
+                    // In a properties map or a literal the same spelling is data.
+                    if (through::annotation(key) || matches!(key, "$schema" | "discriminator"))
+                        && a.get(key).is_some()
+                        && schema_position(&path)
+                    {
+                        continue;
+                    }
                     let token = key.replace('~', "~0").replace('/', "~1");
                     work.push((format!("{path}/{token}"), a.get(key), b.get(key)));
                 }

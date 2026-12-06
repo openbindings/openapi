@@ -459,7 +459,7 @@ const ANNOTATIONS: [&str; 9] = [
     "$comment",
     "format",
 ];
-fn annotation(name: &str) -> bool {
+pub(super) fn annotation(name: &str) -> bool {
     ANNOTATIONS.contains(&name) || name.starts_with("x-")
 }
 /// The schema a reference `#/schemas/<key>` names in the offered document.

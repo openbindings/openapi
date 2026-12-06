@@ -30,6 +30,7 @@ mod server;
 mod stop;
 mod yaml;
 
+pub use binding::unexposed_output_headers;
 pub use diagnostic::OpenApiDiagnostic;
 use dynamic_openapi_client::graph::DocumentBuilder;
 /// What a host names to implement [`Transport`] and to configure a provider, from the one

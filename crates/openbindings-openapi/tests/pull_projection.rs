@@ -225,13 +225,13 @@ async fn an_azure_style_description_offers_natural_operations_with_constant_slot
     let mut map = parameters.clone();
     assert_eq!(
         offer.data("StorageAccounts_GetProperties"),
-        &json!({"path": path, "method": "get", "input": map})
+        &json!({"path": path, "method": "get", "responseMedia":"application/json", "input": map})
     );
     map["query"].as_object_mut().unwrap().remove("$expand");
     map["body"] = json!("body");
     assert_eq!(
         offer.data("StorageAccounts_Create"),
-        &json!({"path": path, "method": "put", "input": map})
+        &json!({"path": path, "method": "put", "responseMedia":"application/json", "input": map})
     );
     let get = offer.operation("StorageAccounts_GetProperties");
     assert_eq!(
@@ -512,7 +512,7 @@ async fn servers_security_media_callbacks_and_webhooks_take_their_places() {
     // Two JSON media types: the first declared is written as `media`.
     assert_eq!(
         offer.data("startExport"),
-        &json!({"path": "/exports", "method": "post", "media": "application/vnd.exports+json",
+        &json!({"path": "/exports", "method": "post", "responseMedia":"application/json", "media": "application/vnd.exports+json",
                 "input": {"query": {"version": {"const": 3}, "dryRun": "dryRun"}, "body": "body"}})
     );
     assert_eq!(
@@ -1440,7 +1440,7 @@ async fn a_generated_side_is_proposed_whole_and_an_authored_one_through_its_own_
             "path": path,
             "method": "get",
             "input": {"path": {"owner": "account", "repo": "repository"}, "query": {"labels": "tags", "state": "state"}},
-            "x-note": "authored"
+            "x-note": "authored", "responseMedia":"application/json"
         }, "output": {"type": "array", "items": {"type": "string"}}})
     );
     let members: Vec<_> = input["properties"]
@@ -1712,7 +1712,7 @@ async fn authored_maps_are_judged_around_what_pull_cannot_carry() {
                 }},
                 "sources": {"api": {"kind": KIND_31, "data": {"document": api.to_string()}}},
                 "bindings": {"upload.api": {"operation": "upload", "source": "api", "data": {
-                    "path": "/uploads", "method": "post",
+                    "path": "/uploads", "method": "post", "responseMedia":"application/json",
                     "input": {"query": {"name": "title"}, "body": "payload"},
                     "output": {"body": "result", "header": {"X-Id": "id"}}
                 }}}
@@ -1784,9 +1784,8 @@ async fn an_output_map_gives_an_object_of_the_content_and_header_fields() {
             "schemas": {"Note": {"type": "object", "properties": {"title": {"type": "string"}}}}
         }
     });
-    let note = |output: Value| json!({"path": "/notes/{id}", "method": "get", "input": {"path": {"id": "id"}}, "output": output});
-    let maybe =
-        |output: Value| json!({"path": "/maybe", "method": "get", "input": {}, "output": output});
+    let note = |output: Value| json!({"path": "/notes/{id}", "method": "get", "responseMedia":"application/json", "input": {"path": {"id": "id"}}, "output": output});
+    let maybe = |output: Value| json!({"path": "/maybe", "method": "get", "responseMedia":"application/json", "input": {}, "output": output});
     let maps = [
         // The content under its member, beside each header field's; the response view
         // never holds `set-cookie`, so its member is never required.
@@ -1840,6 +1839,15 @@ async fn an_output_map_gives_an_object_of_the_content_and_header_fields() {
     };
     let original = document(&api);
     let (result, _) = report(original.clone()).await;
+    let notices = &entry(&result, "named.api")["notices"];
+    assert_eq!(notices.as_array().unwrap().len(), 1);
+    assert_eq!(
+        notices[0]["code"],
+        "openbindings.openapi.output-header-unexposed"
+    );
+    assert_eq!(notices[0]["details"]["header"], "Set-Cookie");
+    assert!(notices[0]["message"].as_str().unwrap().contains("OA31-123"));
+    assert!(entry(&result, "spread.api").get("notices").is_none());
     let output = |key: &str| {
         let entry = entry(&result, &format!("{key}.api"));
         assert_eq!(entry["status"], "stale", "{key}: {result}");
@@ -2283,10 +2291,14 @@ async fn check_selected_json(kind: &str, version: &str) {
             seen.clone(),
             reply(200, Some("application/x-ndjson"), "{}\n"),
         ));
-        let error = sdk::values(&provider, BindingRequest::new(doc, binding), &["{}"])
-            .await
-            .unwrap_err();
-        assert_eq!(error.code(), openbindings_openapi::CODE_RESPONSE);
+        let (result, diagnostic) =
+            sdk::diagnosed(&provider, BindingRequest::new(doc, binding), &["{}"]).await;
+        assert_eq!(
+            result.unwrap_err().code(),
+            openbindings_openapi::CODE_RESPONSE
+        );
+        let sentence = diagnostic.unwrap().to_string();
+        assert!(sentence.contains(r#"media type "application/x-ndjson" does not match the binding's responseMedia "application/json""#),"{sentence}");
         assert_eq!(
             seen.borrow()[0].header("accept"),
             Some(if failure {
@@ -2467,5 +2479,230 @@ async fn forms_whose_schema_excludes_objects_are_reported_under_oa31_073() {
                 .contains(&"openbindings.openapi.request-body-not-sendable".into())
         );
         assert_eq!(offer.data("post_unknown")["input"]["body"], "body");
+    }
+}
+
+#[tokio::test]
+async fn exact_and_range_success_media_take_precedence_over_default_in_both_kinds() {
+    let json_default =
+        json!({"description":"other","content":{"application/json":{"schema":{"type":"object"}}}});
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        for (status, media, selected, output) in [
+            (
+                "200",
+                "application/pdf",
+                "application/pdf",
+                json!({"type":"string","contentEncoding":"base64"}),
+            ),
+            (
+                "2XX",
+                "image/png",
+                "image/png",
+                json!({"type":"string","contentEncoding":"base64"}),
+            ),
+            (
+                "200",
+                "application/json",
+                "application/json",
+                json!({"anyOf":[{"type":"string"},{"type":"object"}]}),
+            ),
+            ("204", "", "application/json", json!({"type":"object"})),
+            ("", "", "application/json", json!({"type":"object"})),
+        ] {
+            let mut responses = json!({"default":json_default});
+            if !status.is_empty() {
+                responses[status] = json!({"description":"success"});
+                if !media.is_empty() {
+                    responses[status]["content"] = json!({(media):{"schema":{"type":"string"}}});
+                }
+            }
+            let api = json!({"openapi":version,"info":{"title":"Media","version":"1"},
+                "servers":[{"url":"https://example.test"}],
+                "paths":{"/file":{"get":{"operationId":"file","responses":responses}}}});
+            let pulled = pulled(kind, &api.to_string()).await;
+            let offer = Offer::new(&pulled);
+            assert_eq!(offer.data("file")["responseMedia"], selected);
+            assert_eq!(offer.operation("file")["output"], output);
+            if media == "application/pdf" {
+                let (wire, values) = run(
+                    &pulled.document,
+                    "file",
+                    "{}",
+                    None,
+                    reply(200, Some("application/pdf"), "%PDF"),
+                )
+                .await;
+                assert_eq!(wire.header("accept"), Some(selected));
+                assert_eq!(values, [r#""JVBERg==""#]);
+                assert!(
+                    !offer
+                        .losses("file")
+                        .iter()
+                        .any(|loss| loss.ends_with("default-success-response"))
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_deep_object_array_is_disclosed_and_an_object_keeps_its_slot() {
+    for (kind, version) in [(KIND_30, "3.0.3"), (KIND_31, "3.1.0")] {
+        let api = json!({"openapi":version,"info":{"title":"Charges","version":"1"},
+            "paths":{"/charges":{"get":{"operationId":"listCharges","parameters":[
+                {"in":"query","name":"expand","style":"deepObject","explode":true,"schema":{"type":"array","items":{"type":"string"}}},
+                {"in":"query","name":"filter","style":"deepObject","explode":true,"schema":{"type":"object"}}
+            ],"responses":{"204":{"description":"empty"}}}}}});
+        let offer = Offer::new(&pulled(kind, &api.to_string()).await);
+        assert_eq!(
+            offer.data("listCharges")["input"]["query"],
+            json!({"filter":"filter"})
+        );
+        assert!(
+            offer.operation("listCharges")["input"]["properties"]
+                .get("expand")
+                .is_none()
+        );
+        assert_eq!(
+            offer.losses("listCharges"),
+            ["openbindings.openapi.parameter-not-sendable"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_untyped_form_body_takes_only_objects_and_keeps_its_properties() {
+    for (kind, version) in [(KIND_30, "3.0.3"), (KIND_31, "3.1.0")] {
+        for media in ["multipart/form-data", "application/x-www-form-urlencoded"] {
+            for schema in [json!({}), json!({"properties":{"name":{"type":"string"}}})] {
+                let api = json!({"openapi":version,"info":{"title":"Forms","version":"1"},
+                    "paths":{"/upload":{"post":{"operationId":"uploadAny","requestBody":{"required":true,"content":{(media):{"schema":schema}}},
+                    "responses":{"204":{"description":"empty"}}}}}});
+                let offer = Offer::new(&pulled(kind, &api.to_string()).await);
+                let mut expected = schema;
+                expected["type"] = json!("object");
+                assert_eq!(
+                    offer.operation("uploadAny")["input"]["properties"]["body"],
+                    expected
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn content_parameter_members_keep_json_and_text_schemas() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.0")] {
+        let mut params = Vec::new();
+        for (name, location, media, schema) in [
+            ("data", "path", "application/json", json!({"type":"object"})),
+            (
+                "opts",
+                "query",
+                "application/json",
+                json!({"type":"object","required":["n"]}),
+            ),
+            (
+                "X-View",
+                "header",
+                "application/json",
+                json!({"$ref":"#/components/schemas/View"}),
+            ),
+            (
+                "edition",
+                "cookie",
+                "text/plain",
+                json!({"type":"string","maxLength":3}),
+            ),
+            ("opaque", "query", "text/plain", json!({"type":"object"})),
+            (
+                "composed",
+                "query",
+                "text/plain",
+                json!({"allOf":[{"anyOf":[{"type":"array","items":{"type":"string"}},{"$ref":"#/components/schemas/View"}]}]}),
+            ),
+            (
+                "choice",
+                "query",
+                "text/plain",
+                json!({"oneOf":[{"type":"string"},{"type":"integer"}]}),
+            ),
+        ] {
+            params.push(json!({"in":location,"name":name,"required":location=="path","content":{(media):{"schema":schema}}}));
+        }
+        let api = json!({"openapi":version,"info":{"title":"View","version":"1"},
+            "components":{"schemas":{"View":{"type":"object"}}},
+            "paths":{"/view/{data}":{"get":{"operationId":"lookupView","parameters":params,"responses":{"204":{"description":"empty"}}}}}});
+        let offer = Offer::new(&pulled(kind, &api.to_string()).await);
+        assert_eq!(
+            offer.operation("lookupView")["input"]["properties"],
+            json!({
+                "data":{"type":"object"},"opts":{"type":"object","required":["n"]},"X-View":{"$ref":"#/schemas/View"},
+                "edition":{"type":"string","maxLength":3},"opaque":{},"composed":{},
+                "choice":{"oneOf":[{"type":"string"},{"type":"integer"}]}
+            })
+        );
+        assert!(
+            offer.result["report"]["added"]
+                .to_string()
+                .contains("exclude strings")
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_stale_row_keeps_authored_annotations_and_reports_properties_named_like_them() {
+    let mut api = parse(STORAGE);
+    let sku = &mut api["components"]["schemas"]["Sku"];
+    *sku = json!({"type":"object","properties":{"description":{"type":"string"}}});
+    let document = adopted(KIND_31, &api.to_string()).await;
+    let document = edit(
+        &document,
+        &[Edit::set(
+            &["schemas", "Sku", "description"],
+            value(&json!("Our stock item")),
+        )],
+    );
+    api["components"]["schemas"]["Sku"]["properties"] = json!({"updatedAt":{"type":"string"}});
+    let (result, _) = report(described(&document, &api)).await;
+    let message = entry(&result, "Sku")["message"].as_str().unwrap();
+    assert!(
+        message.contains(r#"removes "/properties/description""#),
+        "{message}"
+    );
+    assert!(
+        message.contains(r#"adds "/properties/updatedAt""#),
+        "{message}"
+    );
+    assert!(!message.contains(r#""/description""#), "{message}");
+}
+
+#[tokio::test]
+async fn a_single_json_success_refuses_html_and_proposes_the_selector_on_refresh() {
+    for (kind, version) in [(KIND_30, "3.0.3"), (KIND_31, "3.1.0")] {
+        let api = json!({"openapi":version,"info":{"title":"Books","version":"1"},"servers":[{"url":"https://example.test"}],
+            "paths":{"/books":{"get":{"operationId":"getBookHtml","responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"type":"object"}}}}}}}}});
+        let pulled = pulled(kind, &api.to_string()).await;
+        let key = "getBookHtml.api";
+        let old = edit(
+            &pulled.document,
+            &[Edit::remove(&["bindings", key, "data", "responseMedia"])],
+        );
+        let (refresh, _) = report(old).await;
+        assert_eq!(
+            entry(&refresh, key)["proposal"]["data"]["responseMedia"],
+            "application/json"
+        );
+        let seen = Seen::default();
+        let host = OpenApi::default()
+            .with_transport(host(seen.clone(), reply(200, Some("text/html"), "<html/>")));
+        let (result, why) =
+            sdk::diagnosed(&host, BindingRequest::new(pulled.document, key), &["{}"]).await;
+        assert_eq!(seen.borrow()[0].header("accept"), Some("application/json"));
+        assert_eq!(
+            result.unwrap_err().code(),
+            openbindings_openapi::CODE_RESPONSE
+        );
+        assert!(why.unwrap().to_string().contains(r#"media type "text/html" does not match the binding's responseMedia "application/json""#));
     }
 }

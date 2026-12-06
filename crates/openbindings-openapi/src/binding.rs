@@ -132,6 +132,20 @@ impl BindingData<'_> {
     }
 }
 
+/// The fields named by an output map that OA31-123 always leaves out of the
+/// response view, with a warning suitable for validation or a pull notice.
+pub fn unexposed_output_headers(data: JsonRef<'_>) -> impl Iterator<Item = (&str, String)> {
+    data.get("output").and_then(|m| m.get("header")).and_then(|h| h.members())
+        .into_iter().flatten().filter_map(|field| {
+            let name = field.name.as_str()?;
+            let member = field.value.as_str()?;
+            crate::response::ABSENT.iter().any(|absent| name.eq_ignore_ascii_case(absent)).then(|| (
+                name, format!("The output map names the header {}. The response view always omits this field, so it cannot supply the output member {} (OA31-123).",
+                crate::stop::quoted(name), crate::stop::quoted(member))
+            ))
+        })
+}
+
 /// An output member map: the response view's shape with each value replaced by the name
 /// of the output member that holds it. Nothing is evaluated.
 pub(crate) struct OutputMap<'a> {

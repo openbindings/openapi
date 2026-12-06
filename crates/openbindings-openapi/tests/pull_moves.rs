@@ -365,7 +365,7 @@ async fn retargeting_judges_the_new_wire_data_against_the_held_operation() {
         assert_eq!(row["change"], "breaking");
         assert_eq!(
             row["proposal"]["data"],
-            json!({"method":"post","path":"/inventory/count","input":{"query":{"warehouse":"warehouse"}},"x-note":"keep"})
+            json!({"method":"post","path":"/inventory/count","responseMedia":"application/json","input":{"query":{"warehouse":"warehouse"}},"x-note":"keep"})
         );
         assert_eq!(row["proposal"]["input"]["required"], json!(["warehouse"]));
         assert_eq!(row["proposal"]["output"], json!({"type":"string"}));
@@ -774,5 +774,86 @@ async fn ambiguous_or_unsendable_slot_moves_keep_the_ordinary_repair() {
         assert_eq!(repaired["query"], json!({"limit":"max"}));
         assert_eq!(repaired["header"], expected_header, "{row}");
         assert!(repaired["cookie"].get("warehouse").is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_renumbered_operation_leaves_the_old_binding_key_occupied() {
+    for (kind, version) in KINDS {
+        let (_, mut doc, _) = pull(
+            &document(kind, version, json!({"/old":{"get":target("list_1",&[])}})),
+            None,
+        )
+        .await;
+        replace_paths(
+            &mut doc,
+            json!({"/old":{"get":target("list_2",&[])},"/new":{"get":target("list_1",&[])}}),
+        );
+        let (result, _, complete) = pull(&doc, None).await;
+        assert!(!complete);
+        let row = &result["report"]["omitted"][0];
+        assert_eq!(row["details"]["binding"], "bindings/list_1.api");
+        assert_eq!(row["status"], "implementation-unsupported");
+        assert!(
+            row["message"]
+                .as_str()
+                .unwrap()
+                .contains("Rename that binding or pull with --prefix")
+        );
+        let (prefixed, _, _) = pull(&doc, Some("new_")).await;
+        assert!(
+            prefixed["additions"]["bindings"]
+                .get("new_list_1.api")
+                .is_some()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_route_move_and_slot_rename_preserve_callers_and_other_authored_slots() {
+    for (kind, version) in KINDS {
+        for (old, new) in [
+            ("/lockers/{id}/events", "/events/{lockerId}"),
+            ("/lockers/{id}/events", "/events/{id}"),
+        ] {
+            let next_name = if new.contains("{id}") {
+                "id"
+            } else {
+                "lockerId"
+            };
+            let operation = |name| {
+                let mut op = target("events", &[name]);
+                op["parameters"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"name":"limit","in":"query","schema":{"type":"integer"}}));
+                op
+            };
+            let (_, mut doc, _) = pull(
+                &document(kind, version, json!({(old):{"get":operation("id")}})),
+                None,
+            )
+            .await;
+            doc["bindings"]["events.api"]["data"]["input"]["query"]["limit"] = json!("count");
+            let props = doc["operations"]["events"]["input"]["properties"]
+                .as_object_mut()
+                .unwrap();
+            let limit = props.remove("limit").unwrap();
+            props.insert("count".into(), limit);
+            replace_paths(&mut doc, json!({(new):{"post":operation(next_name)}}));
+            let (result, _, _) = pull(&doc, None).await;
+            let row = existing(&result, "events.api");
+            assert!(row["proposal"].get("input").is_none(), "{row}");
+            assert_eq!(
+                row["proposal"]["data"]["input"],
+                json!({"path":{(next_name):"id"},"query":{"limit":"count"}})
+            );
+            assert_eq!(row["proposal"]["data"]["method"], "post");
+            apply(&mut doc, row);
+            assert_eq!(
+                existing(&pull(&doc, None).await.0, "events.api")["status"],
+                "current"
+            );
+        }
     }
 }

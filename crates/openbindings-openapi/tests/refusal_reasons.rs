@@ -34,6 +34,7 @@ fn document(version: &str) -> Value {
                 ],
                 "responses": empty
             }},
+            "/charges": {"get":{"parameters":[{"in":"query","name":"expand","style":"deepObject","explode":true,"schema":{"type":"array","items":string}}],"responses":empty}},
             "/items/{id}": {"get": {
                 "parameters": [{"name": "id", "in": "path", "required": true, "schema": string}],
                 "responses": empty
@@ -83,6 +84,14 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
     let search = at("/search", "get");
     let token = json!({"credentials": {ORIGIN: {"Token": "secret-token"}}});
     let cases: Vec<Case> = vec![
+        (
+            "parameter-value-unsendable",
+            at("/charges", "get"),
+            None,
+            Some(r#"{"query":{"expand":["secret-customer"]}}"#),
+            "deepObject takes an object (OA31-059).",
+            "OA31-067",
+        ),
         (
             "parameter-undeclared",
             search.clone(),

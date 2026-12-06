@@ -416,6 +416,10 @@ async fn twenty_redirects_are_followed_and_a_twenty_first_fails() {
         let why = sdk::openapi(reported.as_ref().unwrap());
         assert_eq!(why.limit(), Some("limits.redirects"));
         assert_eq!(
+            why.client_message().as_deref(),
+            Some("at least 21 redirects exceed the limit of 20")
+        );
+        assert_eq!(
             why.source()
                 .unwrap()
                 .downcast_ref::<Diagnostic>()
@@ -960,4 +964,34 @@ async fn a_303_keeps_a_get_and_its_content() {
     assert_eq!(first.body.as_deref(), Some(r#"{"q":1}"#));
     assert_eq!(next.header("content-language"), Some("en"));
     assert_eq!(next.header("content-type"), Some("application/json"));
+}
+
+#[tokio::test]
+async fn truncated_text_reports_the_body_limit_only_when_the_bound_was_reached() {
+    for (kind, version) in KINDS {
+        let src = source(kind, version);
+        for (body, message) in [
+            (
+                "four",
+                "a body of at least 5 bytes exceeds the limit of 4 bytes",
+            ),
+            ("two", "the response body is incomplete"),
+        ] {
+            let mut options = Options::default();
+            options.limits.body_bytes = 4;
+            let mut reply = Reply::status(200).header("content-type", "text/plain");
+            reply.body = body;
+            reply.state = BodyState::Truncated;
+            let (result, log) =
+                run_with(options, &src, "/items", "get", "{}", None, vec![reply]).await;
+            failed(result);
+            let reported = log.diagnostic.take().unwrap();
+            let why = sdk::openapi(&reported);
+            assert_eq!(why.client_message().as_deref(), Some(message));
+            assert_eq!(
+                why.to_string(),
+                format!("The HTTP exchange failed. The client reports {message}.")
+            );
+        }
+    }
 }
