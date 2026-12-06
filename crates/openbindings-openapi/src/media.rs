@@ -416,6 +416,33 @@ impl ResponseMedia {
             .flat_map(|key| self.keys[key].iter().map(String::as_str))
             .collect()
     }
+    /// The most specific declaration for this status and received media, made
+    /// concrete when a range matched. Extra received parameters are unnecessary.
+    pub fn representation(
+        &self,
+        status: u16,
+        received: Media,
+        has_parameter: impl Fn(&str, &str) -> bool,
+    ) -> Option<Media> {
+        if !received.concrete() {
+            return None;
+        }
+        let (_, mut declared) = self
+            .covering(std::iter::once(status))
+            .into_iter()
+            .filter_map(|key| {
+                let media = Media::parse(key)?;
+                let rank = media.response_rank(&received)?;
+                let matches = media
+                    .parameters()
+                    .all(|(name, value)| has_parameter(name, value));
+                matches.then_some((rank, media))
+            })
+            .max_by_key(|(rank, _)| *rank)?;
+        declared.kind = received.kind;
+        declared.subtype = received.subtype;
+        Some(declared)
+    }
     pub fn supports(&self, selected: &Media) -> bool {
         self.covering(200..300)
             .iter()

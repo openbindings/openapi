@@ -2714,6 +2714,23 @@ impl<'a> Projector<'a> {
         Ok(false)
     }
 
+    /// Whether every success representation gives the same projected output and reading.
+    /// Invocation only needs this comparison after a declared type mismatches the selector.
+    pub fn shared_response(&mut self, unit: &Unit, received: &Media) -> bool {
+        let Ok(d) = unit.operation.describe_with_cancellation(self.cancellation) else {
+            return false;
+        };
+        matches!(
+            self.output(
+                &d,
+                OutputMedia::Common(received),
+                &mut Emit::default(),
+                &mut BTreeSet::new()
+            ),
+            Ok(Some(_))
+        )
+    }
+
     /// Prefer ordinary JSON, other JSON, text, then bytes for multiple media.
     /// A sole wildcard can elect JSON only if every schema under it calls for JSON.
     fn project_response(

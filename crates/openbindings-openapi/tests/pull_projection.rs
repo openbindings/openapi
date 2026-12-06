@@ -2903,6 +2903,92 @@ async fn the_stale_row_keeps_authored_annotations_and_reports_properties_named_l
 }
 
 #[tokio::test]
+async fn a_media_mismatch_uses_the_status_declaration_and_the_projected_outputs() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let declared = "application/vnd.stock+json";
+        let content = |ty| {
+            json!({"description":"ok","content":{
+                "application/json":{"schema":{"type":"string"}},
+                (declared):{"schema":{"type":ty}}
+            }})
+        };
+        let get = |responses| json!({"get":{"responses":responses}});
+        let api = json!({"openapi":version,"info":{"title":"Formats","version":"1"},
+            "servers":[{"url":"https://example.test"}],"paths":{
+            "/same":get(json!({"200":content("string")})),
+            "/separate":get(json!({"200":{"description":"one","content":{"application/json":{}}},
+                "201":{"description":"another","content":{(declared):{}}}})),
+            "/range":get(json!({"200":{"description":"empty"},"2XX":content("integer"),"default":{"description":"fallback","content":{"text/plain":{}}}})),
+            "/fallback":get(json!({"200":content("string"),"default":{"description":"fallback","content":{"application/*+json; profile=v2":{"schema":{"type":"object"}}}}}))
+        }});
+        let pulled = pulled(kind, &api.to_string()).await;
+        let different =
+            format!(r#"Set responseMedia to "{declared}" and check the operation's output."#);
+        let profile = format!(
+            r#"Set responseMedia to "{declared}; profile=v2" and check the operation's output."#
+        );
+        let undeclared = "The service sent a media type its description does not declare for this status. Changing the binding cannot supply that declaration (OA31-105).";
+        for (path, status, received, remedy) in [
+            (
+                "same",
+                200,
+                declared,
+                "Remove responseMedia to accept the declared media that share this output.",
+            ),
+            (
+                "separate",
+                201,
+                declared,
+                "Remove responseMedia to accept the declared media that share this output.",
+            ),
+            ("same", 200, "text/csv", undeclared),
+            ("range", 200, declared, undeclared),
+            ("range", 201, declared, different.as_str()),
+            ("range", 201, "text/plain", undeclared),
+            (
+                "fallback",
+                201,
+                "application/vnd.stock+json; charset=utf-8; profile=v2",
+                profile.as_str(),
+            ),
+            (
+                "fallback",
+                201,
+                "application/vnd.stock+json; profile=v1",
+                undeclared,
+            ),
+        ] {
+            let binding = format!("get_{path}.api");
+            let held = edit(
+                &pulled.document,
+                &[Edit::set(
+                    &["bindings", &binding, "data", "responseMedia"],
+                    value(&json!("application/json")),
+                )],
+            );
+            let provider = OpenApi::default()
+                .with_transport(host(Seen::default(), reply(status, Some(received), "42")));
+            let (result, diagnostic) =
+                sdk::diagnosed(&provider, BindingRequest::new(held, &binding), &["{}"]).await;
+            assert_eq!(
+                result.unwrap_err().code(),
+                openbindings_openapi::CODE_RESPONSE
+            );
+            let diagnostic = diagnostic.unwrap();
+            assert_eq!(
+                sdk::openapi(&diagnostic).response_reason().unwrap().code(),
+                "response-media-mismatch"
+            );
+            let message = diagnostic.to_string();
+            assert!(
+                message.contains(received) && message.ends_with(remedy),
+                "{message}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_single_json_success_refuses_html_and_proposes_the_selector_on_refresh() {
     for (kind, version) in [(KIND_30, "3.0.3"), (KIND_31, "3.1.0")] {
         let api = json!({"openapi":version,"info":{"title":"Books","version":"1"},"servers":[{"url":"https://example.test"}],
