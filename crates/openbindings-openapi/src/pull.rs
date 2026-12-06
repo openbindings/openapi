@@ -2737,7 +2737,7 @@ fn stale_said(
             && raw.get("responseMedia").and_then(|s| s.as_str()) != Some(selected)
         {
             said.push(format!(
-                "Pull proposes responseMedia {} because it projected the output from that type.",
+                "Pull proposes responseMedia {} to select that media type for successful response content (OA31-105).",
                 crate::stop::quoted(selected)
             ));
         }

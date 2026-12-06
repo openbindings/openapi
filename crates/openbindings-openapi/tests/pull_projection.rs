@@ -2280,7 +2280,7 @@ async fn check_selected_json(kind: &str, version: &str) {
         row["message"]
             .as_str()
             .unwrap()
-            .contains("projected the output from that type")
+            .contains("to select that media type")
     );
     for failure in [false, true] {
         let doc = if failure {

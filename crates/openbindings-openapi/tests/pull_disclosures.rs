@@ -1167,3 +1167,17 @@ async fn a_parameter_without_schema_or_content_is_a_groupable_exclusion() {
             .contains("neither schema nor content")
     );
 }
+
+#[tokio::test]
+async fn a_response_media_choice_names_the_other_success_media() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let doc = description(
+            version,
+            json!({"/image":{"get":{"responses":{"200":{"description":"image","content":{"image/png":{},"image/jpeg":{}}}}}}}),
+            json!({}),
+        );
+        let entry = added(&report(kind, &doc).await, "get_image");
+        assert!(entry["lossy"].as_array().unwrap().iter().any(|n| n["reasonCode"] == "openbindings.openapi.response-media-chosen" &&
+            n["message"].as_str().unwrap().contains(r#"chose "image/jpeg" for successful response content. The other declared media are "image/png""#)));
+    }
+}

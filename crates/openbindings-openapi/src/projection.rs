@@ -1618,7 +1618,7 @@ impl<'a> Projector<'a> {
         let selected = if method == "head" {
             None
         } else {
-            self.response_choice(&d)?
+            self.response_choice(&d, &mut notes)?
         };
         if let Some(media) = &selected {
             data.push(("responseMedia", J::str(&media.canonical())));
@@ -2337,7 +2337,11 @@ impl<'a> Projector<'a> {
 
     /// Prefer ordinary JSON, other JSON, text, then bytes for multiple media.
     /// A sole wildcard can elect JSON only if every schema under it calls for JSON.
-    fn response_choice(&self, d: &EffectiveOperationDescription) -> Result<Option<Media>, Error> {
+    fn response_choice(
+        &mut self,
+        d: &EffectiveOperationDescription,
+        notes: &mut Vec<(&'static str, String)>,
+    ) -> Result<Option<Media>, Error> {
         let mut keys = BTreeMap::new();
         let mut typed_wildcard = true;
         for response in successes(d) {
@@ -2373,8 +2377,8 @@ impl<'a> Projector<'a> {
         if keys.len() == 1 && typed_wildcard {
             return Ok(Media::parse("application/json"));
         }
-        Ok(keys
-            .into_values()
+        let chosen = keys
+            .values()
             .filter(|m| m.concrete() && m.parameter("q").is_none() && !m.canonical().contains('*'))
             .min_by_key(|m| {
                 if m.is("application", "json") {
@@ -2386,7 +2390,25 @@ impl<'a> Projector<'a> {
                 } else {
                     3
                 }
-            }))
+            });
+        if let Some(chosen) = chosen
+            && keys.len() > 1
+        {
+            let key = chosen.canonical();
+            let others = keys
+                .keys()
+                .filter(|k| **k != key)
+                .map(|k| crate::stop::quoted(k))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let note = format!(
+                "Pull chose {} for successful response content. The other declared media are {others}.",
+                crate::stop::quoted(&key)
+            );
+            self.charge(note.len())?;
+            notes.push(("response-media-chosen", note));
+        }
+        Ok(chosen.cloned())
     }
 }
 
