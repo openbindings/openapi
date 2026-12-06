@@ -1142,6 +1142,7 @@ impl<'a> Pull<'a> {
                             if matches!(
                                 *code,
                                 "security-alternative-unavailable"
+                                    | "loopback-server"
                                     | "response-key-ignored"
                                     | "text-body-type"
                                     | "style-member-not-sendable"

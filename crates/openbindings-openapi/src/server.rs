@@ -1086,6 +1086,21 @@ pub(crate) enum Chosen<'s, 'c> {
     /// The server elected, or the only kind offered, needs a base URL of the caller's own.
     BaseUrl,
 }
+/// The base URL to disclose when the only effective server elects a loopback host
+/// with its default variables.
+pub(crate) fn sole_loopback(servers: &[Server], target_bytes: usize) -> Option<String> {
+    let [_] = servers else { return None };
+    let Chosen::Server(server, choice) = choose(servers, None).ok()? else {
+        return None;
+    };
+    if !server.undecided(&choice, target_bytes).ok()?.is_empty() {
+        return None;
+    }
+    let base = server.target(&choice, target_bytes).ok()?.base;
+    let url = url::Url::parse(&base).ok()?;
+    crate::context::loopback_host(url.host()?).then_some(base)
+}
+
 /// Choose one effective server from the caller's checked `server`. A `url` naming no
 /// usable effective server, or a variable the chosen server does not declare or whose
 /// value its `enum` excludes, refuses. So does a list whose every server names a scheme

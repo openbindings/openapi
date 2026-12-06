@@ -1420,6 +1420,78 @@ async fn a_request_media_note_names_the_implicit_choice_and_the_other_media() {
 }
 
 #[tokio::test]
+async fn a_sole_loopback_server_is_disclosed_on_addition_and_refresh() {
+    const CODE: &str = "openbindings.openapi.loopback-server";
+    let remote = Some("https://docs.example.test/spec?version=3");
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let provider = OpenApi::default();
+        for (servers, location, expected) in [
+            (
+                json!([{"url":"http://localhost:8080/v1"}]),
+                remote,
+                Some("http://localhost:8080/v1"),
+            ),
+            (
+                json!([{"url":"http://{host}/","variables":{"host":{"default":"127.9.8.7"}}}]),
+                remote,
+                Some("http://127.9.8.7/"),
+            ),
+            (
+                json!([{"url":"http://[::1]/"}]),
+                remote,
+                Some("http://[::1]/"),
+            ),
+            (json!([{"url":"http://localhost/"}]), None, None),
+            (
+                json!([{"url":"http://localhost:8080/"}]),
+                Some("http://127.1.2.3:9000/doc"),
+                None,
+            ),
+            (
+                json!([{"url":"http://localhost/"},{"url":"https://api.example.test/"}]),
+                remote,
+                None,
+            ),
+            (
+                json!([{"url":"https://localhost.example.test/"}]),
+                remote,
+                None,
+            ),
+        ] {
+            let doc = description(
+                version,
+                json!({"/items":{"get":{"servers":servers,"responses":empty()}}}),
+                json!({}),
+            );
+            let run = sdk::pull_new(&provider, kind, &sdk::source_data(&doc, location))
+                .await
+                .ok()
+                .unwrap();
+            let result = sdk::result_json(&run.result);
+            let row = added(&result["report"], "get_items");
+            let checked = sdk::pull_document(&provider, run.document, sdk::SOURCE)
+                .await
+                .ok()
+                .unwrap();
+            let check = sdk::result_json(&checked.result);
+            let current = &check["report"]["existing"][0];
+            assert_eq!(current["status"], "current");
+            let message = expected.map(|base| format!("The only effective server, {base}, is on this machine. The description came from https://docs.example.test. The context member server.baseUrl sets another base URL."));
+            for (notes, field) in [(&row["lossy"], "reasonCode"), (&current["notices"], "code")] {
+                let found: Vec<_> = notes
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|n| n[field] == CODE)
+                    .map(|n| n["message"].as_str().unwrap())
+                    .collect();
+                assert_eq!(found, message.as_deref().into_iter().collect::<Vec<_>>());
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_host_like_relative_server_is_named() {
     let mut doc = description(
         "3.1.0",

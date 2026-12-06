@@ -456,6 +456,7 @@ const SIMPLE_TYPES: [&str; 7] = [
 /// target it projects.
 pub(crate) struct Projector<'a> {
     kind: Kind,
+    remote_location_origin: Option<String>,
     /// The prepared source's document, which resolves the references a response's headers
     /// hold.
     document: Document,
@@ -507,6 +508,12 @@ impl<'a> Projector<'a> {
             .unwrap_or_default();
         let mut projector = Self {
             kind: prepared.kind,
+            remote_location_origin: prepared.location_origin.clone().filter(|origin| {
+                url::Url::parse(origin)
+                    .ok()
+                    .and_then(|url| url.host().map(crate::context::loopback_host))
+                    == Some(false)
+            }),
             document: document.clone(),
             resources,
             control,
@@ -1448,6 +1455,16 @@ impl<'a> Projector<'a> {
                 self.charge(message.len())?;
                 notes.push(("security-alternative-unavailable", message));
             }
+        }
+        if let Some(origin) = &self.remote_location_origin
+            && let Some(base) =
+                crate::server::sole_loopback(&profile.servers, self.limits.target_bytes)
+        {
+            let message = format!(
+                "The only effective server, {base}, is on this machine. The description came from {origin}. The context member server.baseUrl sets another base URL."
+            );
+            self.charge(message.len())?;
+            notes.push(("loopback-server", message));
         }
         for server in profile.servers.iter().filter(|s| s.relative_host()) {
             let message = format!(

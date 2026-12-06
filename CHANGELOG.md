@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- Pull and check name the sole effective loopback server when the description's recorded location has a non-loopback host (panel 9 row 6, O40).
+
 - Pull reports undefined Responses Object keys as notes (A13, OA31-023).
   An operation with a defined response stays available. If no defined response
   key remains, the report excludes that target and the pull stays exhaustive.
