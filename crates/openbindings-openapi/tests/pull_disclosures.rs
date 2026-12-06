@@ -1467,27 +1467,66 @@ async fn a_sole_loopback_server_is_disclosed_on_addition_and_refresh() {
                 .await
                 .ok()
                 .unwrap();
+            assert!(run.lossless());
             let result = sdk::result_json(&run.result);
-            let row = added(&result["report"], "get_items");
             let checked = sdk::pull_document(&provider, run.document, sdk::SOURCE)
                 .await
                 .ok()
                 .unwrap();
             let check = sdk::result_json(&checked.result);
-            let current = &check["report"]["existing"][0];
-            assert_eq!(current["status"], "current");
-            let message = expected.map(|base| format!("The only effective server, {base}, is on this machine. The description came from https://docs.example.test. The context member server.baseUrl sets another base URL."));
-            for (notes, field) in [(&row["lossy"], "reasonCode"), (&current["notices"], "code")] {
-                let found: Vec<_> = notes
+            let message = expected.map(|base| format!("The only effective server for GET /items is {base}, on this machine. The description came from https://docs.example.test. The context member server.baseUrl sets another base URL."));
+            for report in [result, check] {
+                let source = report["report"]["existing"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter(|n| n[field] == CODE)
-                    .map(|n| n["message"].as_str().unwrap())
-                    .collect();
-                assert_eq!(found, message.as_deref().into_iter().collect::<Vec<_>>());
+                    .find(|entry| entry["source"] == sdk::SOURCE);
+                if let Some(expected) = &message {
+                    let source = source.unwrap();
+                    assert_eq!(source["status"], "current");
+                    assert_eq!(
+                        source["notices"],
+                        json!([{"code":CODE,"message":expected,"details":{"targets":[{"method":"get","path":"/items"}]}}])
+                    );
+                } else {
+                    assert!(source.is_none());
+                }
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn a_loopback_notice_lists_only_the_operations_that_elect_its_server() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let mut doc = description(
+            version,
+            json!({
+                "/a":{"get":{"responses":empty()}},
+                "/b":{"post":{"responses":empty()}},
+                "/c":{"servers":[{"url":"https://api.example.test/"}],"get":{"responses":empty()}}
+            }),
+            json!({}),
+        );
+        doc["servers"] = json!([{"url":"http://localhost:8080/"}]);
+        let data = sdk::source_data(&doc, Some("https://docs.example.test/spec"));
+        let result = sdk::result_json(&sdk::pulled(&OpenApi::default(), kind, &data).await);
+        let notices = result["report"]["existing"][0]["notices"]
+            .as_array()
+            .unwrap();
+        assert_eq!(notices.len(), 1);
+        assert!(
+            notices[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("for 2 operations")
+        );
+        assert_eq!(
+            notices[0]["details"]["targets"],
+            json!([
+                {"path":"/a","method":"get"},{"path":"/b","method":"post"}
+            ])
+        );
     }
 }
 
