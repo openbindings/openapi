@@ -2992,6 +2992,19 @@ async fn an_unmatched_response_media_has_a_repair_and_a_refusal_notice() {
             value(&json!("application/json; profile=v2")),
         )],
     );
+    let request = openbindings_invocation::BindingRequest::new(held.clone(), "book.api");
+    let preflight = OpenApi::default()
+        .preflight_details(&request, &openbindings_invocation::CancellationToken::new())
+        .unwrap();
+    let openbindings_openapi::Preflight::Refused(refusal) = preflight else {
+        panic!("expected OA31-105 refusal");
+    };
+    assert_eq!(refusal.code(), "response-media-unmatched");
+    assert_eq!(
+        refusal.class(),
+        Some(openbindings_openapi::RefusalClass::Unusable)
+    );
+    assert!(refusal.message().unwrap().contains("OA31-105"));
     let (refresh, _) = report(held).await;
     let row = entry(&refresh, "book.api");
     assert_eq!(row["status"], "stale", "{row}");
