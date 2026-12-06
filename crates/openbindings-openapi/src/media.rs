@@ -677,9 +677,13 @@ impl RequestMedia {
     }
     /// What a kind rule says of the form body the media `media` elects, the binding's or the
     /// kinds' own choice, when no body is offered under it ([`crate::form::defect`]).
-    pub fn form_defect(&self, media: Option<&str>) -> Option<crate::form::Defect> {
+    pub fn form_defect(
+        &self,
+        media: Option<&str>,
+        parts: Option<openbindings::JsonRef<'_>>,
+    ) -> Option<crate::form::Defect> {
         let Some((sent, index)) = self.elect_key(media) else {
-            return (media.is_none() && !self.unusable)
+            return (media.is_none() && parts.is_none() && !self.unusable)
                 .then(|| self.range_only_part())
                 .flatten();
         };
@@ -689,7 +693,9 @@ impl RequestMedia {
             Row::Multipart if parsed.is("multipart", "form-data") => true,
             _ => return None,
         };
-        crate::form::defect(self.form(index), multipart)
+        let mut form = self.form(index);
+        form.part_media = parts;
+        crate::form::defect(form, multipart)
     }
     pub fn range_only_part(&self) -> Option<crate::form::Defect> {
         self.keys
@@ -700,9 +706,13 @@ impl RequestMedia {
     }
     /// Why no body is offered under the form the media `media` elects, naming the member at
     /// fault ([`crate::form::unprojected`]).
-    pub fn form_unprojected(&self, media: Option<&str>) -> Option<String> {
+    pub fn form_unprojected(
+        &self,
+        media: Option<&str>,
+        parts: Option<openbindings::JsonRef<'_>>,
+    ) -> Option<String> {
         let Some((sent, index)) = self.elect_key(media) else {
-            return self.form_defect(media).map(|defect| defect.sentence);
+            return self.form_defect(media, parts).map(|defect| defect.sentence);
         };
         let parsed = Media::parse(sent)?;
         let multipart = match parsed.row() {
@@ -716,7 +726,9 @@ impl RequestMedia {
                 crate::stop::quoted(sent)
             ));
         }
-        crate::form::unprojected(self.form(index), multipart)
+        let mut form = self.form(index);
+        form.part_media = parts;
+        crate::form::unprojected(form, multipart)
     }
     /// Whether every declared key that could carry the body is text in a charset other than
     /// UTF-8 or US-ASCII, which cannot be sent (OA31-074), and there is one: every key the

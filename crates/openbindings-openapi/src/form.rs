@@ -2171,6 +2171,9 @@ pub(crate) fn range_only_part(form: Form<'_>) -> Option<Defect> {
     };
     form.encoding.and_then(Value::members)?.find_map(|(name, entry)| {
         let declared = entry.get("contentType").filter(|_| !rules.styled(Some(&entry)))?;
+        if form.part_media.and_then(|parts| parts.get(name)).is_some() {
+            return None;
+        }
         let types = media::list(declared.as_str()?);
         (needs_part_media(&types) && types.iter().all(|text| Media::parse(text).is_some())
             && first_part_media(name, Some(&entry), rules).is_none()).then(|| Defect {

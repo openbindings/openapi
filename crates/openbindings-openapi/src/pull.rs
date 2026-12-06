@@ -368,9 +368,11 @@ impl<T> OpenApi<T> {
                 variant
             } else {
                 let projected = projector.project(unit, profile, Some(&data))?;
-                let Ok(projected) = projected else { continue };
+                if projected.is_err() && data.part_media.is_none() {
+                    continue;
+                }
                 let variant = projections.len();
-                projections.push(Some(Ok(projected)));
+                projections.push(Some(projected));
                 selections.insert(selection, variant);
                 variant
             };
@@ -1311,6 +1313,31 @@ impl<'a> Pull<'a> {
         }
         let projection = match &self.projections[index] {
             Some(Ok(projection)) => projection,
+            Some(Err(reason))
+                if matches!(
+                    *reason,
+                    FORM_CONTENT_TYPE | FORM_HEADER | FORM_PART | projection::FORM_UNIMPLEMENTED
+                ) && let Some(parts) = data.part_media
+                    && let Some(body) = &profile.body =>
+            {
+                let message = if let Some((sent, mut form)) = body.elect(data.media) {
+                    let multipart = crate::media::Media::parse(sent)
+                        .is_some_and(|m| m.is("multipart", "form-data"));
+                    form.part_media = Some(parts);
+                    part_entries(Some(parts))
+                        .find_map(|(name, choice)| {
+                            crate::form::check_part_media(form, multipart, name, choice).err()
+                        })
+                        .or_else(|| {
+                            body.form_defect(data.media, Some(parts))
+                                .map(|d| d.sentence)
+                        })
+                        .or_else(|| body.form_unprojected(data.media, Some(parts)))
+                } else {
+                    None
+                };
+                return unassessed(reason, message.as_deref().unwrap_or("Pull cannot project the form with the binding's selected media and partMedia choices."));
+            }
             Some(Err(reason)) => return unassessed(reason, &self.explained(unit, reason)?),
             None => return unassessed("profile-unsupported", PROFILE_UNSUPPORTED),
         };
@@ -2857,10 +2884,10 @@ fn explain_with_resources(
     {
         match reason {
             FORM_CONTENT_TYPE | FORM_HEADER | FORM_PART | projection::FORM_UNIMPLEMENTED => {
-                match body.form_defect(None) {
+                match body.form_defect(None, None) {
                     Some(defect) => add(&defect.sentence),
                     None => {
-                        if let Some(said) = body.form_unprojected(None) {
+                        if let Some(said) = body.form_unprojected(None, None) {
                             add(&said);
                         }
                     }

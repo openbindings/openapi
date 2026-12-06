@@ -56,17 +56,25 @@ pub(super) fn match_bindings(
                 .strip_suffix(&suffix)
                 .and_then(|key| key.strip_prefix(key_prefix))
         {
-            moved.insert(id, target);
+            moved.insert(
+                id,
+                (
+                    target,
+                    binding.data().is_some_and(|d| d.get("partMedia").is_some()),
+                ),
+            );
         }
     }
     if !moved.is_empty() {
         for (index, unit) in prepared.units.iter().enumerate() {
             check(control)?;
             if !matches.bound.contains(&index)
-                && matches!(projections[index], Some(Ok(_)))
                 && unit.key_note.is_none()
                 && let Some(id) = unit.key.as_deref()
-                && let Some(target) = moved.get_mut(id)
+                && let Some((target, has_parts)) = moved.get_mut(id)
+                && (matches!(projections[index], Some(Ok(_)))
+                    || *has_parts
+                        && matches!(projections[index], Some(Err(super::FORM_CONTENT_TYPE))))
                 && unit.operation.id().as_deref() == Some(id)
             {
                 **target = Bound::Target(index, Identity::OperationId);

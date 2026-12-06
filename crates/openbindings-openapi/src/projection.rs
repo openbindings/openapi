@@ -1485,7 +1485,7 @@ impl<'a> Projector<'a> {
                 return Ok(Err(if dialect {
                     crate::pull::BODY_DIALECT
                 } else {
-                    match requested.form_defect(written) {
+                    match requested.form_defect(written, parts) {
                         Some(defect) if defect.body_unusable => {
                             crate::pull::form_reason(defect.rule)
                         }
@@ -1537,7 +1537,7 @@ impl<'a> Projector<'a> {
                     body_reason = if non_object_forms {
                         Some(crate::pull::NON_OBJECT_MESSAGE.to_owned())
                     } else {
-                        requested.form_unprojected(written.as_deref())
+                        requested.form_unprojected(written.as_deref(), parts)
                     };
                     losses.insert(BODY_LOSS);
                     None

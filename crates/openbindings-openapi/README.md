@@ -1580,7 +1580,9 @@ list and writes it in `partMedia`. The `part-media-chosen` disclosure names the 
 the choice and the other declared types. An author can change the choice, and pull keeps
 a matching authored entry on refresh. A range-only declaration needs an authored choice.
 Pull names the member and the required `partMedia` entry when it leaves the body out.
-With a matching entry, pull can propose the body schema and its input map. If one
+With a matching entry, pull can propose the body schema and its input map even
+after a template or operationId move. A remaining projection failure identifies the
+unsatisfied choice or form constraint. If one
 selected member disappears, a proposal carries its choice to a single newly named
 member with the same projected schema that accepts the choice. The proposal names
 any authored choice it moves or drops.

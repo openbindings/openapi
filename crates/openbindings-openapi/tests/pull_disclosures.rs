@@ -803,6 +803,59 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
 }
 
 #[tokio::test]
+async fn renamed_multipart_targets_project_authored_choices_and_explain_remaining_failures() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let operation = json!({"post":{"operationId":"upload","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"string"}}],
+            "requestBody":{"required":true,"content":{"multipart/form-data":{
+                "schema":{"type":"object","properties":{"photo":{"type":"string"}}},
+                "encoding":{"photo":{"contentType":"image/*"}}
+            }}},"responses":empty()}});
+        let doc = description(version, json!({"/new/{id}":operation}), json!({}));
+        for (old, slot) in [("/new/{old}", "old"), ("/old/{id}", "id")] {
+            let mut obi = json!({"openbindings":"0.2.0","operations":{"upload":{}},
+                "bindings":{"upload.api":{"operation":"upload","source":"api","data":{"path":old,"method":"post",
+                    "partMedia":{"photo":"image/png"},"input":{"path":{slot:"id"},"body":"body"}}}},
+                "sources":{"api":{"kind":kind,"data":{"document":doc}}}});
+            let refresh = |doc: Value| async move {
+                let run = sdk::pull_document(
+                    &OpenApi::default(),
+                    sdk::conformant(&doc.to_string()),
+                    sdk::SOURCE,
+                )
+                .await
+                .ok()
+                .unwrap();
+                sdk::result_json(&run.result)["report"]["existing"][0].clone()
+            };
+            let row = refresh(obi.clone()).await;
+            assert_eq!(row["status"], "stale", "{row}");
+            assert_eq!(row["proposal"]["data"]["path"], "/new/{id}");
+            assert_eq!(
+                row["proposal"]["input"]["properties"]["body"]["properties"]["photo"]["contentEncoding"],
+                "base64"
+            );
+            let media = &mut obi["sources"]["api"]["data"]["document"]["paths"]["/new/{id}"]["post"]
+                ["requestBody"]["content"]["multipart/form-data"];
+            media["schema"]["properties"]["cover"] = json!({"type":"string"});
+            media["encoding"]["cover"] = json!({"contentType":"image/*"});
+            let row = refresh(obi.clone()).await;
+            assert_eq!(row["status"], "unassessed", "{row}");
+            let message = row["message"].as_str().unwrap();
+            assert!(
+                message.contains("\"cover\"") && !message.contains("\"photo\""),
+                "{message}"
+            );
+            obi["bindings"]["upload.api"]["data"]["partMedia"]["photo"] = json!("text/plain");
+            let row = refresh(obi).await;
+            assert!(
+                row["message"].as_str().unwrap().contains("matches no type"),
+                "{row}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn optional_kind_owned_headers_are_disclosed_and_required_ones_exclude_the_target() {
     for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
         let mut api = description(
