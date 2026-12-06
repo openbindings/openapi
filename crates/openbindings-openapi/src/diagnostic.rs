@@ -8,6 +8,7 @@ use std::{error::Error, fmt};
 #[derive(Debug)]
 pub struct OpenApiDiagnostic {
     reason: Reason,
+    pub(crate) response_reason: Option<crate::ResponseReason>,
     pub(crate) response: Option<ResponseDiagnostics>,
     pub(crate) cause: Option<Box<Diagnostic>>,
     pub(crate) limit: Option<&'static str>,
@@ -25,6 +26,7 @@ impl OpenApiDiagnostic {
             reason: Reason::Failure(sentence),
             cause: None,
             response: None,
+            response_reason: None,
             limit: None,
         }
     }
@@ -126,6 +128,11 @@ impl OpenApiDiagnostic {
         self.limit
     }
 
+    /// The typed cause when successful response content could not be read or had different media.
+    pub fn response_reason(&self) -> Option<crate::ResponseReason> {
+        self.response_reason
+    }
+
     /// Facts about the response that ended the call (OA31-134).
     pub fn response(&self) -> Option<&ResponseDiagnostics> {
         self.response.as_ref()
@@ -138,6 +145,7 @@ impl From<Refusal> for OpenApiDiagnostic {
             limit: refusal.limit,
             reason: Reason::Refusal(refusal),
             response: None,
+            response_reason: None,
             cause: None,
         }
     }

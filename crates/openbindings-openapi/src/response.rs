@@ -132,11 +132,31 @@ impl std::fmt::Debug for ResponseDiagnostics {
     }
 }
 
+/// A machine-readable cause of a response content failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ResponseReason {
+    /// The received content cannot be read as JSON.
+    MalformedJson,
+    /// The received media does not match the binding's selected successful response media.
+    ResponseMediaMismatch,
+}
+impl ResponseReason {
+    /// Stable reason code for a host diagnostic.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::MalformedJson => "malformed-json",
+            Self::ResponseMediaMismatch => "response-media-mismatch",
+        }
+    }
+}
+
 /// Why content does not become a value.
 #[derive(Debug)]
 pub(crate) enum Unread {
     /// The kinds cannot read it: the response cannot become a value, for this reason.
     Unreadable(String),
+    Content(ResponseReason, String),
     /// It exceeds a bound this implementation keeps, a host policy: an exchange failure.
     Bound(&'static str),
     /// A final status that the binding does not map.
@@ -153,8 +173,12 @@ impl Unread {
         self,
         status: u16,
     ) -> (InvocationError, Option<crate::OpenApiDiagnostic>) {
+        let content_reason = match &self {
+            Self::Content(reason, _) => Some(*reason),
+            _ => None,
+        };
         let (error, sentence) = match self {
-            Self::Unreadable(reason) => (
+            Self::Unreadable(reason) | Self::Content(_, reason) => (
                 crate::invocation::unreadable(),
                 format!(
                     "The response with status {status} cannot become a value because {reason}."
@@ -194,7 +218,9 @@ impl Unread {
             ),
             Self::Ended(error) => return (error, None),
         };
-        (error, Some(crate::OpenApiDiagnostic::failure(sentence)))
+        let mut diagnostic = crate::OpenApiDiagnostic::failure(sentence);
+        diagnostic.response_reason = content_reason;
+        (error, Some(diagnostic))
     }
 }
 impl From<InvocationError> for Unread {
@@ -457,20 +483,26 @@ fn value(
     if let Some(selected) = selected
         && (!needed.is_empty() || !selected.same_type(media.kind, media.subtype))
     {
-        return Err(unreadable(format!(
-            "its media type {} does not match the binding's responseMedia {} (OA31-117)",
-            crate::stop::quoted(
-                &received
-                    .iter()
-                    .map(|&octet| char::from(octet))
-                    .collect::<String>()
+        return Err(Unread::Content(
+            ResponseReason::ResponseMediaMismatch,
+            format!(
+                "its media type {} does not match the binding's responseMedia {} (OA31-117)",
+                crate::stop::quoted(
+                    &received
+                        .iter()
+                        .map(|&octet| char::from(octet))
+                        .collect::<String>()
+                ),
+                crate::stop::quoted(&selected.canonical())
             ),
-            crate::stop::quoted(&selected.canonical())
-        )));
+        ));
     }
     if media.is_json() {
         json(content, limits).map_err(|unread| match unread {
-            Unread::Unreadable(why) => unreadable(format!("the JSON content {why}")),
+            Unread::Unreadable(why) => Unread::Content(
+                ResponseReason::MalformedJson,
+                format!("the JSON content {why}"),
+            ),
             other => other,
         })
     } else if media.is_text() {

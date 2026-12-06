@@ -2753,13 +2753,36 @@ async fn a_single_json_success_refuses_html_and_proposes_the_selector_on_refresh
         let seen = Seen::default();
         let host = OpenApi::default()
             .with_transport(host(seen.clone(), reply(200, Some("text/html"), "<html/>")));
-        let (result, why) =
-            sdk::diagnosed(&host, BindingRequest::new(pulled.document, key), &["{}"]).await;
+        let (result, why) = sdk::diagnosed(
+            &host,
+            BindingRequest::new(pulled.document.clone(), key),
+            &["{}"],
+        )
+        .await;
         assert_eq!(seen.borrow()[0].header("accept"), Some("application/json"));
         assert_eq!(
             result.unwrap_err().code(),
             openbindings_openapi::CODE_RESPONSE
         );
-        assert!(why.unwrap().to_string().contains(r#"media type "text/html" does not match the binding's responseMedia "application/json""#));
+        let why = why.unwrap();
+        assert_eq!(
+            sdk::openapi(&why).response_reason().unwrap().code(),
+            "response-media-mismatch"
+        );
+        let broken = OpenApi::default().with_transport(self::host(
+            Seen::default(),
+            reply(200, Some("application/json"), "{"),
+        ));
+        let (_, bad_json) =
+            sdk::diagnosed(&broken, BindingRequest::new(pulled.document, key), &["{}"]).await;
+        assert_eq!(
+            sdk::openapi(&bad_json.unwrap())
+                .response_reason()
+                .unwrap()
+                .code(),
+            "malformed-json"
+        );
+
+        assert!(why.to_string().contains(r#"media type "text/html" does not match the binding's responseMedia "application/json""#));
     }
 }
