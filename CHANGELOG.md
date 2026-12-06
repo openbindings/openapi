@@ -30,9 +30,12 @@
 - Pull preserves a compatible authored multipart choice on an unambiguous member
   rename and projects range-only parts with an authored choice (A14, A15).
 - Redirect diagnostics identify the stopped destination and cause. Successful
-  responses with malformed JSON or unexpected media carry typed reasons. Auth
-  annotations resolve relative authorization and discovery URLs, API key prompts
-  name the field, and refusals keep declared header case (O20, O24, O29, O47, O48).
+  responses with malformed JSON or unexpected media carry typed reasons. API key
+  prompts name the field, and refusals keep declared header case (O20, O24, O47, O48).
+- Credential challenges resolve relative OAuth authorization, token and refresh URLs
+  and OpenID Connect discovery URLs against the elected API server, including
+  `server.baseUrl`. This changes `tokenUrl`, which previously used the description's
+  retrieval URI. Server election precedes credential discovery (O29).
 - Source preparation avoids reparsing embedded JSON for its cache key and builds
   the concrete path index on the first templated expansion (O50).
 
@@ -67,8 +70,7 @@
   with the author's carried annotations in place, and names both remedies for a binding
   key collision. A YAML merge-key refusal gives the count and the first location.
 - The OA31-098 reason code is now `security-alternative-unusable`. A challenge
-  explains a named alternative's defect. A relative OAuth token URL uses the description
-  location. Hosts can use `OpenApiDiagnostic::client_message` for a client cause
+  explains a named alternative's defect. Hosts can use `OpenApiDiagnostic::client_message` for a client cause
   with observed and maximum limits.
 
 - OpenAPI 3.0 now matches a binding's request `media` against `type/*+suffix`

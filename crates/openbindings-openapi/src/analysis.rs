@@ -671,7 +671,7 @@ impl Profile {
             let annotations = a
                 .oauth2
                 .values()
-                .map(String::len)
+                .map(crate::security::OAuth2::retained_bytes)
                 .chain(
                     a.descriptions
                         .iter()
@@ -1781,7 +1781,6 @@ fn alternatives(
 ) -> Result<Vec<(crate::security::Alternative, Vec<Defect>)>, &'static str> {
     use crate::security::{Alternative, Family};
     use dynamic_openapi_client::inspect::SecurityScheme;
-    let entry = document.entry_resource();
     let source_id = document.root().source_context().id;
     let mut security = Vec::with_capacity(d.security.len());
     for a in &d.security {
@@ -1800,19 +1799,17 @@ fn alternatives(
                 SecurityScheme::Bearer { .. } => (Family::Bearer, "header", "authorization"),
                 SecurityScheme::OAuth2 { flows } => {
                     if declared_here {
-                        alternative.oauth2.insert(
-                            r.name.clone(),
-                            oauth2(flows, None, &r.scopes, entry.retrieval_uri()),
-                        );
+                        alternative
+                            .oauth2
+                            .insert(r.name.clone(), oauth2(flows, None, &r.scopes));
                     }
                     (Family::Bearer, "header", "authorization")
                 }
                 SecurityScheme::OpenIdConnect { url } => {
                     if declared_here {
-                        alternative.oauth2.insert(
-                            r.name.clone(),
-                            oauth2(&[], Some(url), &r.scopes, entry.retrieval_uri()),
-                        );
+                        alternative
+                            .oauth2
+                            .insert(r.name.clone(), oauth2(&[], Some(url), &r.scopes));
                     }
                     (Family::Bearer, "header", "authorization")
                 }
@@ -2056,57 +2053,38 @@ fn owned_header(name: &str) -> bool {
     ];
     NAMES.contains(&name.to_ascii_lowercase().as_str())
 }
-/// The context interface's `oauth2` annotation for an OAuth 2.0 or OpenID Connect scheme,
-/// as JSON text: the authorization server's endpoints from the scheme's flows (the
-/// authorization code flow's, else the implicit flow's authorization endpoint and the
-/// client credentials or password flow's token endpoint), OpenID Connect's discovery
-/// document as `metadataUrl`, and the scopes the alternative names, each with the
-/// description a flow gives it. These are the document's facts, its claims; nothing is
-/// fetched. Carry absolute HTTPS URLs and absolute HTTP URLs whose host is localhost,
-/// an address in 127.0.0.0/8, or ::1 (OA31-102).
+/// Read the entry document's OAuth facts once. Endpoint references retain their
+/// spelling until a credential challenge knows which API server was elected.
 fn oauth2(
     flows: &[dynamic_openapi_client::inspect::OAuthFlowDescription],
     metadata: Option<&str>,
     scopes: &[String],
-    base: Option<&str>,
-) -> String {
-    let endpoint = |url: &String| {
-        url::Url::parse(url).is_ok_and(|u| {
-            u.scheme() == "https"
-                || (u.scheme() == "http"
-                    && fluent_uri::Uri::parse(url.as_str())
-                        .is_ok_and(|uri| uri.authority().is_some())
-                    && u.host().is_some_and(crate::context::loopback_host))
-        })
-    };
-    let resolve = |url: String| {
-        if url::Url::parse(&url).is_ok() {
-            Some(url)
-        } else {
-            dynamic_openapi_client::uri::resolve(&url, base?).ok()
-        }
-        .filter(endpoint)
-    };
+) -> crate::security::OAuth2 {
     let flow = |name: &str| flows.iter().find(|f| f.flow == name);
     let authorization = ["authorizationCode", "implicit"]
         .into_iter()
-        .find_map(|name| flow(name)?.authorization_url.clone())
-        .and_then(resolve);
+        .find_map(|name| flow(name)?.authorization_url.as_deref());
     let token = ["authorizationCode", "clientCredentials", "password"]
         .into_iter()
-        .find_map(|name| flow(name)?.token_url.clone())
-        .and_then(resolve);
-    let mut annotation = serde_json_compat::Map::new();
-    if let Some(url) = authorization {
-        annotation.insert("authorizationUrl".into(), url.into());
-    }
-    if let Some(url) = token {
-        annotation.insert("tokenUrl".into(), url.into());
-    }
-    if let Some(url) = metadata.map(str::to_owned).and_then(resolve) {
-        annotation.insert("metadataUrl".into(), url.into());
-    }
-    if !scopes.is_empty() {
+        .find_map(|name| flow(name)?.token_url.as_deref());
+    let refresh = [
+        "authorizationCode",
+        "clientCredentials",
+        "password",
+        "implicit",
+    ]
+    .into_iter()
+    .find_map(|name| flow(name)?.refresh_url.as_deref());
+    let endpoints = [
+        ("authorizationUrl", authorization),
+        ("tokenUrl", token),
+        ("refreshUrl", refresh),
+        ("metadataUrl", metadata),
+    ]
+    .into_iter()
+    .filter_map(|(key, url)| Some((key, url?.to_owned())))
+    .collect();
+    let scopes = (!scopes.is_empty()).then(|| {
         let described: serde_json_compat::Map<_, _> = scopes
             .iter()
             .map(|scope| {
@@ -2118,9 +2096,9 @@ fn oauth2(
                 (scope.clone(), description.into())
             })
             .collect();
-        annotation.insert("scopes".into(), described.into());
-    }
-    serde_json_compat::Value::Object(annotation).to_string()
+        serde_json_compat::Value::Object(described).to_string()
+    });
+    crate::security::OAuth2 { endpoints, scopes }
 }
 /// Whether a Paths key's literal text, outside its template expressions, is what an RFC 3986
 /// path holds and the URL Standard's parser leaves unchanged: `/`, RFC 3986's unreserved and

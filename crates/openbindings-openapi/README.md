@@ -1298,14 +1298,17 @@ nor a pull needs or stores secrets.
 - **Challenges.** A challenge asks for each credential under the destination origin, as
   a `writeOnly` string, or for Basic as an object with a plain string `username`
   and a `writeOnly` string `password`. An API key's description names the declared header,
-  query parameter or cookie. For an
-  `oauth2` or `openIdConnect` scheme the property carries the context interface's
-  `oauth2` annotation with the document's facts: the authorization code flow's endpoints,
-  else the implicit flow's `authorizationUrl` and the client credentials or password
-  flow's `tokenUrl`; OpenID Connect's discovery document as `metadataUrl`; and the scopes
-  the alternative names, with the descriptions a flow gives them. These URLs are the
-  document's claims. Relative authorization, token and discovery URLs resolve against
-  the retrieval URI. A credential challenge carries absolute HTTPS URLs and HTTP
+  query parameter or cookie. An `oauth2` or `openIdConnect` scheme carries the
+  context interface's `oauth2` annotation. It gives the authorization code flow's
+  `authorizationUrl` and `tokenUrl` when declared, with the implicit flow as a source
+  for the authorization URL and the client credentials or password flow for the token
+  URL. A declared `refreshUrl` and OpenID Connect's `openIdConnectUrl` (as
+  `metadataUrl`) can also appear. The annotation includes the requested scopes and
+  their descriptions. Each relative endpoint resolves against the elected server URL,
+  including its path, expanded variables or a caller's `server.baseUrl` (OA31-088
+  through OA31-091). A relative server URL first resolves against its document base.
+  Server election must succeed before a credential challenge can supply endpoints.
+  A credential challenge carries absolute HTTPS URLs and HTTP
   URLs on `localhost`, `127.0.0.0/8` or `::1` (OA31-102). A scheme declared in a
   resource obtained by reference, which is live input, gets no annotation.
 - **`security`** is an exact set of source-declared names with no duplicates and no
@@ -1523,7 +1526,8 @@ qualified beside it. A required parameter whose schema admits exactly one value,
 `null` for a required parameter or an empty string for a path parameter, stays a member,
 and so does every constant of a schema in a dialect this implementation does not read.
 The `parameter-bound-as-constant` disclosure names each required parameter the binding
-supplies and gives its value.
+supplies. It gives the constant value through 256 bytes of JSON and its encoded byte
+length for a larger constant.
 An optional parameter whose value could not be sent under the kinds, such as a header
 named `Host` or a query parameter whose style combination OAS marks `n/a`, is left out and
 disclosed. OpenAPI's
