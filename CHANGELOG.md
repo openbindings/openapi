@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- Pull compares candidate route renames through authored member maps and established schema names. An alias keeps the matched map (A17, AL-044).
+
 - New operations and schemas refer to the document's schema name when existing binding references identify it unambiguously (O11).
 
 - Pull carries a multipart choice to a unique renamed part whose declaration accepts the choice and projects the same property under the selected media (A6, AL-137).

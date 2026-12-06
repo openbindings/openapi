@@ -857,3 +857,50 @@ async fn a_route_move_and_slot_rename_preserve_callers_and_other_authored_slots(
         }
     }
 }
+
+#[tokio::test]
+async fn a_compound_move_keeps_the_callers_member_and_schema_names() {
+    for (kind, version) in KINDS {
+        let mut lookup = target("lookup", &[]);
+        lookup["parameters"] =
+            json!([{"in":"query","name":"stockCode","required":true,"schema":{"type":"string"}}]);
+        lookup["responses"] = json!({"200":{"description":"ok","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Item"}}}}});
+        let mut api = document(
+            kind,
+            version,
+            json!({"/old":{"get":lookup},"/anchor":{"get":{"operationId":"anchor","responses":lookup["responses"]}}}),
+        );
+        api["sources"]["api"]["data"]["document"]["components"] =
+            json!({"schemas":{"Item":{"type":"object"}}});
+        let (_, mut doc, _) = pull(&api, None).await;
+        doc["schemas"]["Product"] = doc["schemas"]
+            .as_object_mut()
+            .unwrap()
+            .remove("Item")
+            .unwrap();
+        for id in ["lookup", "anchor"] {
+            doc["operations"][id]["output"] = json!({"$ref":"#/schemas/Product"});
+        }
+        doc["bindings"]["lookup.api"]["data"]["input"]["query"]["stockCode"] = json!("sku");
+        let input = &mut doc["operations"]["lookup"]["input"];
+        input["properties"] = json!({"sku":{"type":"string"}});
+        input["required"] = json!(["sku"]);
+        lookup["operationId"] = json!("search");
+        replace_paths(
+            &mut doc,
+            json!({"/new":{"get":lookup},"/anchor":{"get":{"operationId":"anchor","responses":lookup["responses"]}}}),
+        );
+        let (result, _, _) = pull(&doc, None).await;
+        assert_eq!(
+            existing(&result, "lookup.api")["details"]["renameCandidates"],
+            json!(["bindings/search.api"]),
+            "{result}"
+        );
+        doc["operations"]["lookup"]["aliases"] = json!(["search"]);
+        let (result, _, _) = pull(&doc, None).await;
+        let binding = &result["additions"]["bindings"]["search.api"];
+        assert_eq!(binding["operation"], "lookup", "{result}");
+        assert_eq!(binding["data"]["input"]["query"]["stockCode"], "sku");
+        assert_eq!(binding["data"]["path"], "/new");
+    }
+}

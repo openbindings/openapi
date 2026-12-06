@@ -404,12 +404,12 @@ impl<T> OpenApi<T> {
             .iter()
             .map(|(_, target)| matches!(target, targets::Bound::Target(..)))
             .collect();
-        let (matched, unmatched) = matches
+        let (matched, unmatched): (Vec<_>, Vec<_>) = matches
             .bindings
             .into_iter()
             .partition(|(_, target)| matches!(target, targets::Bound::Target(..)));
         pull.account_existing(matched, &binding_projections, &renamed_parts)?;
-        let names = if matches.bound.len() < prepared.units.len() {
+        pull.names = if matches.bound.len() < prepared.units.len() {
             pull.schema_correspondences()?.names()?
         } else {
             BTreeMap::new()
@@ -417,7 +417,7 @@ impl<T> OpenApi<T> {
         for index in 0..prepared.units.len() {
             check(control)?;
             if !matches.bound.contains(&index) {
-                pull.offer(index, &names)?;
+                pull.offer(index, &unmatched)?;
             }
         }
         let matched = std::mem::take(&mut pull.existing);
@@ -437,7 +437,7 @@ impl<T> OpenApi<T> {
         #[cfg(test)]
         self.comparisons
             .fetch_add(pull.compared.get(), std::sync::atomic::Ordering::Relaxed);
-        pull.finish(self.options.result_bytes, &names)
+        pull.finish(self.options.result_bytes)
     }
 }
 
@@ -710,6 +710,7 @@ struct Pull<'a> {
     offered_context: ComparisonContext,
     /// Newly added operations and their source unit indices for rename comparisons.
     operations: BTreeMap<String, (usize, Json)>,
+    names: BTreeMap<String, String>,
     bindings: BTreeMap<String, Json>,
     added: Vec<Json>,
     existing: Vec<Json>,
@@ -802,6 +803,7 @@ impl<'a> Pull<'a> {
             offered_context: ComparisonContext::new(offered.clone()),
             offered,
             operations: BTreeMap::new(),
+            names: BTreeMap::new(),
             bindings: BTreeMap::new(),
             added: Vec::new(),
             existing: Vec::new(),
@@ -1050,7 +1052,7 @@ impl<'a> Pull<'a> {
                     "binding-data-unrecognized",
                     "The binding's data is not a target of this kind.",
                 )?,
-                targets::Bound::Absent => self.absent(&binding.operation())?,
+                targets::Bound::Absent => self.absent(&binding)?,
                 targets::Bound::Target(index, identity) => {
                     let unit = &self.prepared.units[index];
                     let projection = binding_projections
@@ -1312,7 +1314,7 @@ impl<'a> Pull<'a> {
     /// The newly added bindings that an alias of this operation would let pull reuse.
     fn absent(
         &self,
-        operation: &openbindings::Operation,
+        binding: &openbindings::Binding,
     ) -> Result<BTreeMap<&'static str, Json>, Error> {
         let mut entry = unmatched(
             "target-absent",
@@ -1334,7 +1336,9 @@ impl<'a> Pull<'a> {
             if offered.get("output").is_none() && properties.is_none_or(|p| p.len() == 0) {
                 continue;
             }
-            if self.reuse(operation, *index).0 == Verdict::Same {
+            if self.reuse(&binding.operation(), *index).0 == Verdict::Same
+                || self.mapped_candidate(binding, *index)?.is_some()
+            {
                 let label = text(&format!("bindings/{key}.{}", self.source))?;
                 bytes = bytes.saturating_add(label.0.len() + 1);
                 self.room(bytes)?;
@@ -1348,6 +1352,92 @@ impl<'a> Pull<'a> {
             );
         }
         Ok(entry)
+    }
+
+    /// The old binding can realize this addition through its authored maps.
+    /// Keep the remapped data for an alias that elects the same operation.
+    fn mapped_candidate(
+        &self,
+        binding: &openbindings::Binding,
+        index: usize,
+    ) -> Result<Option<JsonValue>, Error> {
+        let unit = &self.prepared.units[index];
+        let (Ok(profile), Some(Ok(projection)), Some(raw)) =
+            (&unit.profile, &self.projections[index], binding.data())
+        else {
+            return Ok(None);
+        };
+        let Ok(original) = BindingData::read(raw.view()) else {
+            return Ok(None);
+        };
+        let (path, method) = unit.target();
+        let Some(fixed) = targets::rename_slots(&raw, &original, path, method, false)? else {
+            return Ok(None);
+        };
+        let mut data = BindingData::read(fixed.view()).expect("retargeted binding");
+        if data.unusable(profile).is_some()
+            || !data.failure.is_empty()
+            || projects_authored_body(&mut data, profile, Some(projection))
+            || data.part_media.is_some()
+            || original.part_media.is_some()
+            || data
+                .response_media
+                .as_ref()
+                .is_some_and(|m| profile.responses.broadens_key(m))
+            || crate::invocation::constant_defects(
+                &data,
+                self.prepared,
+                profile,
+                self.options,
+                self.control,
+            )
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let operation = binding.operation();
+        for output in [false, true] {
+            let mapped = if output {
+                data.output
+                    .as_ref()
+                    .map(|map| through::output(map, projection, &self.offered, index, &self.sides))
+            } else {
+                data.input
+                    .filter(|map| !generated_map(*map, projection, profile))
+                    .map(|map| {
+                        through::input(
+                            map,
+                            projection,
+                            profile,
+                            &self.offered,
+                            index,
+                            None,
+                            &self.sides,
+                        )
+                    })
+            }
+            .transpose()?;
+            let offered = match mapped {
+                Some(Ok(side)) if !side.whole && side.unjudged.is_empty() => Some(side.value),
+                Some(_) => return Ok(None),
+                None => self.offered_slot(index, output).map(|s| s.schema().clone()),
+            };
+            let held = self.existing_slot(&operation, output);
+            let side = if let Some(schema) = offered {
+                Some(
+                    match renames::named(schema.view(), &self.names, &self.sides, self.control)? {
+                        Some(named) => self.original.schema(named),
+                        None => self.offered_context.schema(schema),
+                    },
+                )
+            } else {
+                None
+            };
+            if self.compare(side.as_ref(), held.as_ref()).0 != Verdict::Same {
+                return Ok(None);
+            }
+        }
+        Ok(Some(fixed))
     }
 
     /// Judge one existing binding of target `index`, side by side.
@@ -2118,7 +2208,11 @@ impl<'a> Pull<'a> {
     }
 
     /// Offer one target no existing binding of the source binds.
-    fn offer(&mut self, index: usize, names: &BTreeMap<String, String>) -> Result<(), Error> {
+    fn offer(
+        &mut self,
+        index: usize,
+        unmatched: &[(openbindings::Binding, targets::Bound)],
+    ) -> Result<(), Error> {
         let unit = &self.prepared.units[index];
         let key = match unit.key.as_deref() {
             Some(key) if !self.key_prefix.is_empty() => {
@@ -2165,7 +2259,7 @@ impl<'a> Pull<'a> {
                 BTreeMap::from([("binding", text(&format!("bindings/{binding_key}"))?)]),
             );
         }
-        let data = projection.data.text().to_owned();
+        let mut data = projection.data.text().to_owned();
         let losses = projection.losses.clone();
         let dropped = projection.dropped.clone();
         let unsent_constants = projection.unsent_constants.clone();
@@ -2179,7 +2273,7 @@ impl<'a> Pull<'a> {
         let cookie_context = projection.cookie_context;
         let other_success_headers = projection.other_success_headers;
         let mut reached = self.reach(index, true, true);
-        reached.retain(|key| !names.contains_key(key));
+        reached.retain(|key| !self.names.contains_key(key));
         let (realized, reused) = match self.interface.operation_identified_by(key) {
             None => {
                 // An addition never claims the author's shape: every schema it needs that
@@ -2206,7 +2300,7 @@ impl<'a> Pull<'a> {
                         }
                     }
                 }
-                let operation = self.operation(index, names)?;
+                let operation = self.operation(index)?;
                 self.operations.insert(key.to_owned(), (index, operation));
                 self.needed.extend(reached.iter().cloned());
                 (key.to_owned(), false)
@@ -2219,8 +2313,29 @@ impl<'a> Pull<'a> {
                     (existing.key().to_owned(), true)
                 }
                 (Verdict::Different, _) => {
-                    self.reached.extend(reached.iter().cloned());
-                    return self.conflict(key, &existing, index);
+                    let mut matched = None;
+                    if existing.key() != key {
+                        for (old, _) in unmatched.iter().filter(|(b, target)| {
+                            matches!(target, targets::Bound::Absent)
+                                && b.operation_key() == existing.key()
+                        }) {
+                            if let Some(fixed) = self.mapped_candidate(old, index)? {
+                                if matched.is_some() {
+                                    matched = None;
+                                    break;
+                                }
+                                matched = Some(fixed);
+                            }
+                        }
+                    }
+                    if let Some(fixed) = matched {
+                        data = fixed.text().to_owned();
+                        self.reached.extend(reached.iter().cloned());
+                        (existing.key().to_owned(), true)
+                    } else {
+                        self.reached.extend(reached.iter().cloned());
+                        return self.conflict(key, &existing, index);
+                    }
                 }
                 (Verdict::Unassessed, _) => {
                     return self.omit(Some(key), "comparison-unavailable", COMPARISON, unit);
@@ -2556,7 +2671,7 @@ impl<'a> Pull<'a> {
     }
     /// The operation a pull adds for target `index`: the Operation Object's documentation,
     /// the natural input and the output the success responses yield.
-    fn operation(&self, index: usize, names: &BTreeMap<String, String>) -> Result<Json, Error> {
+    fn operation(&self, index: usize) -> Result<Json, Error> {
         let unit = &self.prepared.units[index];
         let Some(Ok(projection)) = &self.projections[index] else {
             return Err(Error::new(ErrorKind::Limit, "result-limit"));
@@ -2584,7 +2699,7 @@ impl<'a> Pull<'a> {
                     .offered
                     .at(&format!("/operations/u{index}/{side}"))
                     .expect("projected side");
-                let named = renames::named(schema, names, &self.sides, self.control)?;
+                let named = renames::named(schema, &self.names, &self.sides, self.control)?;
                 fields.insert(
                     side,
                     Json(named.map_or_else(|| original.clone(), |v| v.text().to_owned())),
@@ -2627,11 +2742,7 @@ impl<'a> Pull<'a> {
         Ok(matches)
     }
 
-    fn finish(
-        mut self,
-        limit: usize,
-        names: &BTreeMap<String, String>,
-    ) -> Result<PullResult, Error> {
+    fn finish(mut self, limit: usize) -> Result<PullResult, Error> {
         // An existing schema is listed once, at the name its dependent references use.
         let matches = self.schema_correspondences()?;
         let mut work: Vec<_> = self
@@ -2756,7 +2867,7 @@ impl<'a> Pull<'a> {
                     .offered
                     .at(&format!("/schemas/{key}"))
                     .expect("relocated schema");
-                let named = renames::named(schema, names, &self.sides, self.control)?;
+                let named = renames::named(schema, &self.names, &self.sides, self.control)?;
                 added_schemas.insert(
                     key.clone(),
                     Json(named.map_or_else(|| relocated.schema.clone(), |v| v.text().to_owned())),
