@@ -175,6 +175,24 @@ impl Media {
                 || self.is("text", "json")
                 || self.subtype.ends_with("+json"))
     }
+    /// Whether content has the same OA31-121 reading under both declared media.
+    pub fn same_response_reading(&self, other: &Self) -> bool {
+        if !self.concrete() || !other.concrete() {
+            return false;
+        }
+        if self.json() || other.json() {
+            return self.json() && other.json();
+        }
+        let charset = |m: &Self| m.parameter("charset").is_some() || m.kind() == "text";
+        match (charset(self), charset(other)) {
+            (true, true) => {
+                self.parameter("charset").unwrap_or("utf-8")
+                    == other.parameter("charset").unwrap_or("utf-8")
+            }
+            (false, false) => true,
+            _ => false,
+        }
+    }
     /// Whether the client sends and reads this media type as JSON itself: a JSON media type
     /// other than `text/json`, which RFC 6839 does not make JSON. The client refuses JSON
     /// content, and represents no `content` parameter, under `text/json`.

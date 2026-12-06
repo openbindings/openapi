@@ -2252,6 +2252,85 @@ async fn the_first_optional_property_of_a_closed_named_schema_is_dangerous() {
 }
 
 #[tokio::test]
+async fn equal_success_outputs_accept_either_media_and_keep_an_authored_choice() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let api = json!({"openapi":version,"info":{"title":"Files","version":"1"},
+        "servers":[{"url":"https://example.test"}],
+        "paths":{"/image":{"get":{"operationId":"image","responses":{"200":{
+            "description":"image","content":{"image/png":{},"image/jpeg":{"schema":{"type":"string"}}}
+        }}}}}});
+        let pulled = pulled(kind, &api.to_string()).await;
+        let offer = Offer::new(&pulled);
+        assert!(offer.data("image").get("responseMedia").is_none());
+        assert_eq!(
+            offer.operation("image")["output"],
+            json!({"type":"string","contentEncoding":"base64"})
+        );
+        assert!(
+            !offer
+                .losses("image")
+                .contains(&"openbindings.openapi.response-media-chosen".to_owned())
+        );
+        for media in ["image/png", "image/jpeg"] {
+            let (wire, values) = run(
+                &pulled.document,
+                "image",
+                "{}",
+                None,
+                reply(200, Some(media), "abc"),
+            )
+            .await;
+            assert_eq!(wire.header("accept"), Some("image/jpeg, image/png"));
+            assert_eq!(values, [r#""YWJj""#]);
+            let held = edit(
+                &pulled.document,
+                &[Edit::set(
+                    &["bindings", "image.api", "data", "responseMedia"],
+                    value(&json!(media)),
+                )],
+            );
+            let (result, _) = report(held.clone()).await;
+            assert_eq!(entry(&result, "image.api")["status"], "current", "{result}");
+            let (wire, _) = run(&held, "image", "{}", None, reply(200, Some(media), "abc")).await;
+            assert_eq!(wire.header("accept"), Some(media));
+        }
+    }
+}
+
+#[tokio::test]
+async fn media_must_agree_on_the_projected_schema_and_its_reading() {
+    let mut api = json!({"openapi":"3.1.2","info":{"title":"Files","version":"1"},"paths":{}});
+    let string = json!({"schema":{"type":"string"}});
+    for (path, content) in [
+        (
+            "same",
+            json!({"application/json":string,"application/vendor+json":string}),
+        ),
+        (
+            "schema",
+            json!({"application/json":string,"application/vendor+json":{"schema":{"type":"integer"}}}),
+        ),
+        (
+            "reader",
+            json!({"application/json":string,"text/plain":string}),
+        ),
+        (
+            "charset",
+            json!({"text/plain":string,"text/plain; charset=us-ascii":string}),
+        ),
+    ] {
+        api["paths"][format!("/{path}")] = json!({"get":{"operationId":path,"responses":{"200":{"description":"file","content":content}}}});
+    }
+    let result = pulled(KIND_31, &api.to_string()).await;
+    let offer = Offer::new(&result);
+    assert!(offer.data("same").get("responseMedia").is_none());
+    for key in ["schema", "reader"] {
+        assert_eq!(offer.data(key)["responseMedia"], "application/json");
+    }
+    assert_eq!(offer.data("charset")["responseMedia"], "text/plain");
+}
+
+#[tokio::test]
 async fn both_kinds_select_json_and_refuse_an_ndjson_success() {
     for (kind, version) in [(KIND_30, "3.0.3"), (KIND_31, "3.1.0")] {
         check_selected_json(kind, version).await;

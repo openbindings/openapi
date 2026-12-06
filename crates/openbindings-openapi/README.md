@@ -1606,7 +1606,9 @@ array of such strings, since its value is the canonical Base64 of the octets sen
 
 Pull writes a concrete `responseMedia` from the exact 2xx and `2XX` responses, using
 `default` to choose the media only when those responses offer no content. Pull projects
-the matching success schemas. It prefers application/json, then other JSON, text,
+the matching success schemas. When several success media give exactly the same projected
+schema and read content the same way, pull omits `responseMedia`. An authored selection
+that matches a declared success media is kept. Where a choice is needed, pull prefers application/json, then other JSON, text,
 then bytes, breaking ties by canonical spelling. When pull selects among several
 success media types, `response-media-chosen` names its choice and the alternatives.
 If the only success content key

@@ -2,6 +2,9 @@
 
 ## Working draft
 
+- Pull omits `responseMedia` when several success media project the same schema
+  and read the content alike (panel 8 row 12, A4, AL-109).
+
 - Pull replaces dots with underscores in operation keys derived from paths. A dot
   in a unique operationId is preserved (panel 8 row 14, A17).
 
