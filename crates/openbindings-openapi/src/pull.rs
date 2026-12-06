@@ -1029,13 +1029,41 @@ impl<'a> Pull<'a> {
                             }
                         }
                         cookie_context = projection.cookie_context;
-                        if !projection.part_choices.is_empty()
+                        let response_note = projection
+                            .notes
+                            .iter()
+                            .find(|(code, _)| *code == "response-media-chosen");
+                        if (!projection.part_choices.is_empty() || response_note.is_some())
                             && let Some(proposal) = entry.get("proposal")
                         {
-                            let proposal = JsonValue::parse(&proposal.0).map_err(limit)?;
-                            let proposed =
-                                proposal.get("data").and_then(|data| data.get("partMedia"));
+                            let proposal = JsonValue::parse_with_limits(
+                                &proposal.0,
+                                crate::admitted_json_limits(),
+                            )
+                            .map_err(limit)?;
+                            let proposed = proposal.get("data");
                             let original = binding.data();
+                            if let Some((code, message)) = response_note
+                                && let Some(selected) = proposed
+                                    .and_then(|d| d.get("responseMedia"))
+                                    .and_then(|m| m.as_str())
+                                && projection
+                                    .data
+                                    .get("responseMedia")
+                                    .and_then(|m| m.as_str())
+                                    == Some(selected)
+                                && original
+                                    .as_ref()
+                                    .and_then(|d| d.get("responseMedia"))
+                                    .and_then(|m| m.as_str())
+                                    != Some(selected)
+                            {
+                                notices.push(object(BTreeMap::from([
+                                    ("code", text(&crate::qualified(code))?),
+                                    ("message", text(message)?),
+                                ]))?);
+                            }
+                            let proposed = proposed.and_then(|d| d.get("partMedia"));
                             let original = original.as_ref().and_then(|data| data.get("partMedia"));
                             for choice in &projection.part_choices {
                                 check(self.control)?;

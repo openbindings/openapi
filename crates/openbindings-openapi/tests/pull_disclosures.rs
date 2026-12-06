@@ -1227,7 +1227,33 @@ async fn a_response_media_choice_names_the_other_success_media() {
             json!({"/image":{"get":{"responses":{"200":{"description":"image","content":{"image/png":{},"image/jpeg":{}}}}}}}),
             json!({}),
         );
-        let entry = added(&report(kind, &doc).await, "get_image");
+        let run = sdk::pulled(&OpenApi::default(), kind, &sdk::source_data(&doc, None)).await;
+        let mut obi: Value = serde_json_compat::from_str(&run.text()).unwrap();
+        obi["bindings"]["get_image.api"]["data"]
+            .as_object_mut()
+            .unwrap()
+            .remove("responseMedia");
+        let refreshed = sdk::pull_document(
+            &OpenApi::default(),
+            sdk::conformant(&obi.to_string()),
+            sdk::SOURCE,
+        )
+        .await
+        .ok()
+        .unwrap();
+        let result = sdk::result_json(&refreshed.result);
+        let row = &result["report"]["existing"][0];
+        assert_eq!(
+            row["notices"][0]["code"],
+            "openbindings.openapi.response-media-chosen"
+        );
+        assert!(
+            row["notices"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("image/png")
+        );
+        let entry = added(&sdk::result_json(&run)["report"], "get_image");
         assert!(entry["lossy"].as_array().unwrap().iter().any(|n| n["reasonCode"] == "openbindings.openapi.response-media-chosen" &&
             n["message"].as_str().unwrap().contains(r#"chose "image/jpeg" for successful response content. The other declared media are "image/png""#)));
     }
