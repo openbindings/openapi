@@ -33,10 +33,11 @@
 - Pull replaces dots with underscores in operation keys derived from paths. A dot
   in a unique operationId is preserved (panel 8 row 14, A17).
 
-- Pin openapi-client to `e64dddf4` and the SDK to `d5d6d1ca`. The client
-  preserves non-OAuth scope lists and distinguishes empty input from YAML syntax
-  errors. The SDK retains a bounded prefix of each failing anyOf or oneOf branch's
-  problems in schema explanations.
+- Pin openapi-client to `1ad3df18` and the SDK to `d5d6d1ca`. The client
+  refuses multipart requests with no parts and ignores undefined Responses keys
+  (A1, A13). It preserves non-OAuth scope lists and distinguishes empty input
+  from YAML syntax errors. The SDK retains a bounded prefix of each failing
+  anyOf or oneOf branch's problems in schema explanations.
 
 - OpenAPI 3.0 operations with nonempty bearer and API key scope lists now pull
   and can use their declared security alternatives, including root security and
