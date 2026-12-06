@@ -2,6 +2,10 @@
 
 ## Working draft
 
+- A form style refusal names the nested member or array item and its value type (A4, AL-063).
+
+- Pull discloses nested style values it cannot send, narrows deepObject inputs and omits optional slots with no sendable non-empty value (A3, AL-066).
+
 - Invocation refuses a supplied multipart body that produces no parts before transport (A1, OA31-006).
 
 - Pull judges a text body as a string when its schema excludes strings and explains the media type's input (A2, AL-041).

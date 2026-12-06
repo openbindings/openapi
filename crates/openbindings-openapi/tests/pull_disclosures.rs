@@ -1511,3 +1511,42 @@ async fn colliding_paths_name_their_counterpart() {
         }
     }
 }
+
+#[tokio::test]
+async fn styled_inputs_only_offer_sendable_nested_members() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let controls = json!({"type":"object","additionalProperties":false,"properties":{"categories":{"type":"array","items":{"type":"string"}}}});
+        let paths = json!({"/items":{"post":{"operationId":"items","parameters":[
+            {"in":"query","name":"properties","schema":{"type":"array","items":{"$ref":"#/components/schemas/Filter"}}},
+            {"in":"query","name":"filter","style":"deepObject","explode":true,"schema":{"$ref":"#/components/schemas/Filter"}},
+            {"in":"query","name":"keys","schema":{"type":"array","items":{"type":"string"}}}
+        ],"requestBody":{"content":{"application/x-www-form-urlencoded":{
+            "schema":{"type":"object","properties":{"controls":controls,"open":{"$ref":"#/components/schemas/Filter"}}},
+            "encoding":{"controls":{"style":"deepObject","explode":true},"open":{"style":"deepObject","explode":true}}
+        }}},"responses":empty()}}});
+        let api = description(
+            version,
+            paths,
+            json!({"schemas":{"Filter":{"type":"object","properties":{"service":{"type":"object"},"id":{"type":"string"}}}}}),
+        );
+        let result = sdk::result_json(
+            &sdk::pulled(&OpenApi::default(), kind, &sdk::source_data(&api, None)).await,
+        );
+        let props = &result["additions"]["operations"]["items"]["input"]["properties"];
+        assert!(props.get("properties").is_none(), "{result}");
+        assert!(props.get("keys").is_some());
+        assert!(
+            props["filter"].to_string().contains(r#""service":false"#),
+            "{props}"
+        );
+        assert!(
+            props["body"]["properties"].get("controls").is_none(),
+            "{props}"
+        );
+        assert!(props["body"].to_string().contains(r#""service":false"#));
+        let notes = added(&result["report"], "items").to_string();
+        for name in ["controls", "service", "properties", "OA31-059"] {
+            assert!(notes.contains(name), "{notes}");
+        }
+    }
+}

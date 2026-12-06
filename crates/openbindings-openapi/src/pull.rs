@@ -1012,7 +1012,10 @@ impl<'a> Pull<'a> {
                         for (code, message) in &projection.notes {
                             if matches!(
                                 *code,
-                                "security-alternative-unavailable" | "text-body-type"
+                                "security-alternative-unavailable"
+                                    | "text-body-type"
+                                    | "style-member-not-sendable"
+                                    | "form-member-not-sendable"
                             ) {
                                 notices.push(object(BTreeMap::from([
                                     ("code", text(&crate::qualified(code))?),

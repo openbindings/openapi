@@ -1108,9 +1108,9 @@ async fn a_part_the_value_types_is_refused_before_any_challenge_where_the_client
                 r#"{"body":{"several":[{"k":1}]}}"#,
                 r#"{"body":{"mixed":{"k":1}}}"#,
                 r#"{"body":{"mixed":"x"}}"#,
-                r#"{"body":{"none":null}}"#,
             ]);
             refused.extend([
+                r#"{"body":{"none":null}}"#,
                 r#"{"body":{"several":{"k":1}}}"#,
                 r#"{"body":{"none":"x"}}"#,
             ]);
@@ -1992,4 +1992,39 @@ async fn fastapi_login_and_upload_send_text_parts_and_omit_nulls() {
             "--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\nContent-Type: text/plain\r\n\r\nclay\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"\r\nContent-Type: text/plain\r\n\r\nCLAY\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"tags\"\r\n\r\nred,blue\r\n--{boundary}--\r\n"
         )
     );
+}
+
+#[tokio::test]
+async fn a_form_style_refusal_identifies_the_nested_member_and_type() {
+    for (kind, version) in KINDS {
+        for media in ["application/x-www-form-urlencoded", "multipart/form-data"] {
+            if kind == KIND_30 && media == "multipart/form-data" {
+                continue;
+            }
+            let api = json!({"openapi":version,"info":{"title":"Form","version":"1"},"servers":[{"url":"https://media.example.test"}],
+                "paths":{"/cards":{"post":{"requestBody":{"content":{media:{
+                    "schema":{"type":"object","properties":{"controls":{"type":"object"}}},
+                    "encoding":{"controls":{"style":"deepObject","explode":true}}
+                }}},"responses":{"204":{"description":"ok"}}}}}});
+            let src = source(kind, &api, None);
+            let request = sdk::request(
+                kind,
+                &src.data,
+                &json!({"path":"/cards","method":"post"}),
+                None,
+            );
+            let seen = Seen::default();
+            let provider = OpenApi::default().with_transport(host(seen.clone()));
+            let (result, why) = sdk::diagnosed(
+                &provider,
+                request,
+                &[r#"{"body":{"controls":{"categories":["x"]}}}"#],
+            )
+            .await;
+            assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+            let message = why.unwrap().to_string();
+            assert!(message.contains(r#"the member "categories" holds an array, which deepObject cannot write (OA31-059)"#), "{message}");
+            assert!(seen.borrow().is_empty());
+        }
+    }
 }
