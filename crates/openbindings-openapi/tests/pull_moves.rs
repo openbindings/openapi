@@ -365,7 +365,7 @@ async fn retargeting_judges_the_new_wire_data_against_the_held_operation() {
         assert_eq!(row["change"], "breaking");
         assert_eq!(
             row["proposal"]["data"],
-            json!({"method":"post","path":"/inventory/count","input":{"query":{"warehouse":"warehouse"}},"x-note":"keep"})
+            json!({"method":"post","path":"/inventory/count","responseMedia":"application/json","input":{"query":{"warehouse":"warehouse"}},"x-note":"keep"})
         );
         assert_eq!(row["proposal"]["input"]["required"], json!(["warehouse"]));
         assert_eq!(row["proposal"]["output"], json!({"type":"string"}));

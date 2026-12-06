@@ -225,13 +225,13 @@ async fn an_azure_style_description_offers_natural_operations_with_constant_slot
     let mut map = parameters.clone();
     assert_eq!(
         offer.data("StorageAccounts_GetProperties"),
-        &json!({"path": path, "method": "get", "input": map})
+        &json!({"path": path, "method": "get", "responseMedia":"application/json", "input": map})
     );
     map["query"].as_object_mut().unwrap().remove("$expand");
     map["body"] = json!("body");
     assert_eq!(
         offer.data("StorageAccounts_Create"),
-        &json!({"path": path, "method": "put", "input": map})
+        &json!({"path": path, "method": "put", "responseMedia":"application/json", "input": map})
     );
     let get = offer.operation("StorageAccounts_GetProperties");
     assert_eq!(
@@ -512,7 +512,7 @@ async fn servers_security_media_callbacks_and_webhooks_take_their_places() {
     // Two JSON media types: the first declared is written as `media`.
     assert_eq!(
         offer.data("startExport"),
-        &json!({"path": "/exports", "method": "post", "media": "application/vnd.exports+json",
+        &json!({"path": "/exports", "method": "post", "responseMedia":"application/json", "media": "application/vnd.exports+json",
                 "input": {"query": {"version": {"const": 3}, "dryRun": "dryRun"}, "body": "body"}})
     );
     assert_eq!(
@@ -1440,7 +1440,7 @@ async fn a_generated_side_is_proposed_whole_and_an_authored_one_through_its_own_
             "path": path,
             "method": "get",
             "input": {"path": {"owner": "account", "repo": "repository"}, "query": {"labels": "tags", "state": "state"}},
-            "x-note": "authored"
+            "x-note": "authored", "responseMedia":"application/json"
         }, "output": {"type": "array", "items": {"type": "string"}}})
     );
     let members: Vec<_> = input["properties"]
@@ -1712,7 +1712,7 @@ async fn authored_maps_are_judged_around_what_pull_cannot_carry() {
                 }},
                 "sources": {"api": {"kind": KIND_31, "data": {"document": api.to_string()}}},
                 "bindings": {"upload.api": {"operation": "upload", "source": "api", "data": {
-                    "path": "/uploads", "method": "post",
+                    "path": "/uploads", "method": "post", "responseMedia":"application/json",
                     "input": {"query": {"name": "title"}, "body": "payload"},
                     "output": {"body": "result", "header": {"X-Id": "id"}}
                 }}}
@@ -1784,9 +1784,8 @@ async fn an_output_map_gives_an_object_of_the_content_and_header_fields() {
             "schemas": {"Note": {"type": "object", "properties": {"title": {"type": "string"}}}}
         }
     });
-    let note = |output: Value| json!({"path": "/notes/{id}", "method": "get", "input": {"path": {"id": "id"}}, "output": output});
-    let maybe =
-        |output: Value| json!({"path": "/maybe", "method": "get", "input": {}, "output": output});
+    let note = |output: Value| json!({"path": "/notes/{id}", "method": "get", "responseMedia":"application/json", "input": {"path": {"id": "id"}}, "output": output});
+    let maybe = |output: Value| json!({"path": "/maybe", "method": "get", "responseMedia":"application/json", "input": {}, "output": output});
     let maps = [
         // The content under its member, beside each header field's; the response view
         // never holds `set-cookie`, so its member is never required.
@@ -2292,10 +2291,14 @@ async fn check_selected_json(kind: &str, version: &str) {
             seen.clone(),
             reply(200, Some("application/x-ndjson"), "{}\n"),
         ));
-        let error = sdk::values(&provider, BindingRequest::new(doc, binding), &["{}"])
-            .await
-            .unwrap_err();
-        assert_eq!(error.code(), openbindings_openapi::CODE_RESPONSE);
+        let (result, diagnostic) =
+            sdk::diagnosed(&provider, BindingRequest::new(doc, binding), &["{}"]).await;
+        assert_eq!(
+            result.unwrap_err().code(),
+            openbindings_openapi::CODE_RESPONSE
+        );
+        let sentence = diagnostic.unwrap().to_string();
+        assert!(sentence.contains(r#"media type "application/x-ndjson" does not match the binding's responseMedia "application/json""#),"{sentence}");
         assert_eq!(
             seen.borrow()[0].header("accept"),
             Some(if failure {
@@ -2659,4 +2662,34 @@ async fn the_stale_row_keeps_authored_annotations_and_reports_properties_named_l
         "{message}"
     );
     assert!(!message.contains(r#""/description""#), "{message}");
+}
+
+#[tokio::test]
+async fn a_single_json_success_refuses_html_and_proposes_the_selector_on_refresh() {
+    for (kind, version) in [(KIND_30, "3.0.3"), (KIND_31, "3.1.0")] {
+        let api = json!({"openapi":version,"info":{"title":"Books","version":"1"},"servers":[{"url":"https://example.test"}],
+            "paths":{"/books":{"get":{"operationId":"getBookHtml","responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"type":"object"}}}}}}}}});
+        let pulled = pulled(kind, &api.to_string()).await;
+        let key = "getBookHtml.api";
+        let old = edit(
+            &pulled.document,
+            &[Edit::remove(&["bindings", key, "data", "responseMedia"])],
+        );
+        let (refresh, _) = report(old).await;
+        assert_eq!(
+            entry(&refresh, key)["proposal"]["data"]["responseMedia"],
+            "application/json"
+        );
+        let seen = Seen::default();
+        let host = OpenApi::default()
+            .with_transport(host(seen.clone(), reply(200, Some("text/html"), "<html/>")));
+        let (result, why) =
+            sdk::diagnosed(&host, BindingRequest::new(pulled.document, key), &["{}"]).await;
+        assert_eq!(seen.borrow()[0].header("accept"), Some("application/json"));
+        assert_eq!(
+            result.unwrap_err().code(),
+            openbindings_openapi::CODE_RESPONSE
+        );
+        assert!(why.unwrap().to_string().contains(r#"media type "text/html" does not match the binding's responseMedia "application/json""#));
+    }
 }
