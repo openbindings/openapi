@@ -914,6 +914,15 @@ impl<'a> Pull<'a> {
                         {
                             notices.push(notice);
                         }
+                        if let Some(message) = projection.cookie_notice {
+                            notices.push(object(BTreeMap::from([
+                                (
+                                    "code",
+                                    text(&crate::qualified("response-cookie-not-projected"))?,
+                                ),
+                                ("message", text(message)?),
+                            ]))?);
+                        }
                     }
                     entry
                 }
@@ -1780,6 +1789,8 @@ impl<'a> Pull<'a> {
         let schema_needs = projection.needs.clone();
         let body_reason = projection.body_reason.clone();
         let notes = projection.notes.clone();
+        let cookie_notice = projection.cookie_notice;
+        let other_success_headers = projection.other_success_headers;
         let reached = self.reach(index, true, true);
         let (realized, reused) = match self.interface.operation_identified_by(key) {
             None => {
@@ -1949,7 +1960,13 @@ impl<'a> Pull<'a> {
                     && let Some(reason) = &body_reason
                 {
                     message = format!("{reason} The input leaves out the optional body.");
-
+                } else if *code == projection::HEADERS_LOSS
+                    && let Some(cookie) = cookie_notice
+                {
+                    message = cookie.to_owned();
+                    if other_success_headers {
+                        message.push_str(" The operation's output also leaves out the other declared success response headers.");
+                    }
                 }
                 let mut loss = BTreeMap::from([
                     ("reasonCode", text(&crate::qualified(code))?),

@@ -4,6 +4,8 @@
 
 - Pull lists the declared parameters an authored member map leaves out in one notice
   per binding (panel 7 row 6, A8, AL-041).
+- Pull explains why `Set-Cookie` from a success response never reaches output and
+  whether the description supplies a cookie API key for context (panel 7 row 9, A20).
 
 - Pull writes `responseMedia` for a single concrete success representation. Existing
   bindings get a proposal adding it. Exact 2xx and `2XX` media take precedence over

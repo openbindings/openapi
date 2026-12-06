@@ -1628,6 +1628,10 @@ media it declares; and `server-base-url-required` for a target whose every effec
 names a scheme the kinds exclude (OA31-093), offered because a base URL of the caller's own
 (`server.baseUrl`) reaches it, which a call without one refuses rather than asks for.
 
+When a success response declares `Set-Cookie`, `response-headers-not-projected` explains
+that the cookie never reaches the operation's output (OA31-123) and says whether the
+description declares a cookie API key that takes it as context.
+
 The client resolves protocol references for parameters, request bodies, responses and
 supplied Path Items using the source edition, and each schema's lexical context decides
 its dialect, schema-level overrides of `jsonSchemaDialect` included. No schema of the
@@ -1851,6 +1855,7 @@ The author decides whether to mark an existing operation or binding deprecated
 | Any other data | `unmatched`, `binding-data-unrecognized` |
 | A target the source marks `deprecated: true` | `notices` includes `openbindings.openapi.deprecated-operation` |
 | An authored member map that leaves out declared parameters | `notices` includes one `openbindings.openapi.parameters-not-mapped` notice listing the parameters by location and name |
+| A target whose success response declares `Set-Cookie` | `notices` includes `openbindings.openapi.response-cookie-not-projected` |
 
 Pull uses the SDK's directional schema comparison to classify an established difference.
 The existing operation is the target contract and the proposed realization is the candidate.
