@@ -41,7 +41,9 @@ async fn a_31_form_discloses_the_30_binary_spelling() {
                 "responses": empty(),
                 "requestBody": {"required": true, "content": {"multipart/form-data": {
                     "schema": {"type": "object", "properties": {
-                        "file": {"$ref": "#/components/schemas/File"}
+                        "file": {"$ref": "#/components/schemas/File"},
+                        "typed": {"type":"array","items":{"type":"string","contentMediaType":"image/png"}},
+                        "raw": {"contentMediaType":"image/png"}
                     }}
                 }}}
             }}
@@ -56,6 +58,20 @@ async fn a_31_form_discloses_the_30_binary_spelling() {
         .find(|w| w["reasonCode"] == "openbindings.openapi.form-legacy-binary-format")
         .expect("a pull disclosure");
     assert_eq!(warning["details"]["name"], "file");
+    assert!(warning["message"].as_str().unwrap().contains("omit type"));
+    let warned = |row: &Value| {
+        row["lossy"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|w| w["reasonCode"] == "openbindings.openapi.form-legacy-binary-format")
+            .map(|w| w["details"]["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(warned(&row), ["file", "typed"]);
+    let mut older = document.clone();
+    older["openapi"] = json!("3.0.4");
+    assert!(warned(&added(&report(KIND_30, &older).await, "upload")).is_empty());
     assert!(
         warning["message"]
             .as_str()

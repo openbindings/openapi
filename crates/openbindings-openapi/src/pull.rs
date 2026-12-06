@@ -1782,7 +1782,7 @@ impl<'a> Pull<'a> {
             }
             for name in &legacy_binary {
                 let message = format!(
-                    "The OpenAPI 3.1 form member {} uses format: binary. It has no encoding meaning in OpenAPI 3.1 (OA31-078, OA31-079). Use contentMediaType for raw binary data.",
+                    "For raw binary data in the OpenAPI 3.1 form member {}, omit type and use contentMediaType. With type: string, neither format: binary nor contentMediaType selects raw binary data (OA31-078, OA31-079).",
                     crate::stop::quoted(name),
                 );
                 entries.push(object(BTreeMap::from([

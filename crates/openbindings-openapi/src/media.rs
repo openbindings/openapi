@@ -592,7 +592,7 @@ impl RequestMedia {
                 .all(|name| names.contains(*name))
         })
     }
-    /// Form members carrying the OpenAPI 3.0 binary spelling in a 3.1 description.
+    /// Form members whose 3.1 spelling may suggest a raw binary part.
     pub fn legacy_binary_members(&self, index: usize) -> Vec<String> {
         let form = self.form(index);
         if form.openapi30 {
@@ -607,6 +607,10 @@ impl RequestMedia {
             .filter_map(|(name, schema)| {
                 let binary = |schema: &Value| {
                     schema.get("format").as_ref().and_then(Value::as_str) == Some("binary")
+                        || (schema
+                            .get("type")
+                            .is_some_and(|t| t.as_str() == Some("string"))
+                            && schema.get("contentMediaType").is_some())
                 };
                 (binary(&schema) || schema.get("items").as_ref().is_some_and(binary))
                     .then(|| name.to_owned())
