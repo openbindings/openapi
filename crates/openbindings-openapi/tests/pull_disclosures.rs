@@ -467,7 +467,7 @@ async fn a_success_cookie_has_one_disclosure_with_or_without_a_cookie_api_key() 
             KIND_31,
             "3.1.2",
             json!({"HeaderKey":{"type":"apiKey","in":"header","name":"X-Key"}}),
-            "The description declares no cookie API key, so it gives the cookie no place in ob.",
+            "The description declares no cookie API key, so a call has no way to send the cookie back.",
         ),
     ] {
         let mut document = description(

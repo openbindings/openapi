@@ -1850,7 +1850,7 @@ async fn an_output_map_gives_an_object_of_the_content_and_header_fields() {
     assert_eq!(notices[0]["details"]["header"], "Set-Cookie");
     assert_eq!(
         notices[0]["message"],
-        "The output map names the header \"Set-Cookie\". The response view always omits this field, so it cannot supply the output member \"cookie\" (OA31-123). The description declares no cookie API key, so it gives the cookie no place in ob."
+        "The output map names the header \"Set-Cookie\". The response view always omits this field, so it cannot supply the output member \"cookie\" (OA31-123). The description declares no cookie API key, so a call has no way to send the cookie back."
     );
     assert_eq!(
         entry(&result, "spread.api")["notices"][0]["code"],

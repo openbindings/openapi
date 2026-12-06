@@ -1625,7 +1625,7 @@ impl<'a> Projector<'a> {
             Some(if self.has_cookie_api_key()? {
                 "A cookie API key declared in this description takes the cookie as context."
             } else {
-                "The description declares no cookie API key, so it gives the cookie no place in ob."
+                "The description declares no cookie API key, so a call has no way to send the cookie back."
             })
         } else {
             None
