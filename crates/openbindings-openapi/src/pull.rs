@@ -2874,6 +2874,49 @@ impl<'a> Pull<'a> {
                 );
             }
         }
+        let paths = self.prepared.document.root().get("paths");
+        for (path, item) in paths.iter().flat_map(|p| p.members().into_iter().flatten()) {
+            check(self.control)?;
+            if !path.starts_with('/') {
+                continue;
+            }
+            let Some(reference) = item.get("$ref") else {
+                continue;
+            };
+            let Err(diagnostic) = analysis::resolved(
+                &self.prepared.document,
+                &item,
+                dynamic_openapi_client::graph::ReferenceKind::PathItem,
+            ) else {
+                continue;
+            };
+            let mut needs = crate::needs::Needs::default();
+            needs.note(&diagnostic, Some(&reference));
+            if needs.resources.is_empty() {
+                continue;
+            }
+            self.missing_files.extend(needs.resources.iter().cloned());
+            let mut details = resource_details(&needs);
+            details.insert("path", text(path)?);
+            details.insert("target", text(&item.location().pointer)?);
+            details.insert("declaration", text(&reference.location().pointer)?);
+            let message = format!(
+                "Pull could not read the Path Item at {}. {}",
+                crate::stop::quoted(path),
+                needs.sentence().unwrap_or_default()
+            );
+            let entry = object(BTreeMap::from([
+                ("status", text("implementation-unsupported")?),
+                (
+                    "reasonCode",
+                    text(&crate::qualified("path-item-resource-missing"))?,
+                ),
+                ("message", text(&message)?),
+                ("details", object(details)?),
+            ]))?;
+            self.charge(&entry)?;
+            self.omitted.push(entry);
+        }
         for name in &self.prepared.webhooks {
             let entry = object(BTreeMap::from([
                 ("status", text("excluded")?),
