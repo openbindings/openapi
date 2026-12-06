@@ -1472,7 +1472,7 @@ supplies the key. It is kept exactly when it matches the OpenBindings key gramma
 becomes `_`, and `_` is prefixed when the result starts with `.` or `-`. Case never
 changes. Without a usable `operationId`, the key is derived: the lowercase method,
 then each non-empty segment of the exact Paths key, joined by `_`. Each segment drops
-template braces, replaces characters outside `[A-Za-z0-9_.-]` with `_`, collapses runs
+template braces, replaces characters outside `[A-Za-z0-9_-]` with `_`, collapses runs
 of `_` and trims them from both ends; a segment left empty contributes nothing.
 `GET /tasks/{id}/comments` gives `get_tasks_id_comments` and `GET /` gives `get`.
 A unique `operationId` kept exactly is the key whatever else claims it: another

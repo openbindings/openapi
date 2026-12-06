@@ -151,7 +151,7 @@ pub(crate) fn sanitized(id: &str) -> String {
 
 /// The lowercase method, then each non-empty path segment's contribution,
 /// joined by `_`. A contribution drops template braces, replaces characters
-/// outside the key grammar with `_`, collapses runs of `_` and trims them from
+/// outside `[A-Za-z0-9_-]` with `_`, collapses runs of `_` and trims them from
 /// both ends; a contribution left empty is omitted.
 fn derived_key(method: &str, path: &str) -> String {
     let mut key = String::with_capacity(method.len() + path.len());
@@ -160,7 +160,11 @@ fn derived_key(method: &str, path: &str) -> String {
     for segment in path.split('/').filter(|s| !s.is_empty()) {
         part.clear();
         for c in segment.chars().filter(|c| !matches!(c, '{' | '}')) {
-            let c = if key_character(c) { c } else { '_' };
+            let c = if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            };
             if !(c == '_' && part.ends_with('_')) {
                 part.push(c);
             }

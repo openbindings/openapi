@@ -2,6 +2,9 @@
 
 ## Working draft
 
+- Pull replaces dots with underscores in operation keys derived from paths. A dot
+  in a unique operationId is preserved (panel 8 row 14, A17).
+
 - Pin openapi-client to `e64dddf4` and the SDK to `d5d6d1ca`. The client
   preserves non-OAuth scope lists and distinguishes empty input from YAML syntax
   errors. The SDK retains a bounded prefix of each failing anyOf or oneOf branch's
