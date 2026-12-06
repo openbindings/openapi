@@ -260,7 +260,17 @@ async fn a_30_mutual_tls_scheme_is_malformed_and_disables_only_its_alternative()
         "{message}"
     );
     assert!(!message.contains("not declared invalid"), "{message}");
-    added(&report, "get_mixed");
+    let mixed = added(&report, "get_mixed");
+    assert!(
+        mixed["lossy"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(
+                |n| n["reasonCode"] == "openbindings.openapi.security-alternative-unavailable"
+                    && n["message"].as_str().unwrap().contains("OA30-024")
+            )
+    );
 }
 
 #[tokio::test]
@@ -1194,4 +1204,21 @@ async fn malformed_request_media_are_listed_beside_valid_keys() {
     for key in ["codecs=opus", "text/plain; utf-8", "audio/ogg"] {
         assert!(row["message"].as_str().unwrap().contains(key));
     }
+}
+
+#[tokio::test]
+async fn a_required_constant_header_names_its_value() {
+    let doc = description(
+        "3.1.0",
+        json!({"/a":{"get":{"parameters":[{"in":"header","name":"X-Api-Version","required":true,"schema":{"enum":["2"]}}],"responses":empty()}}}),
+        json!({}),
+    );
+    let row = added(&report(KIND_31, &doc).await, "get_a");
+    assert!(row["lossy"].as_array().unwrap().iter().any(|n| {
+        n["reasonCode"] == "openbindings.openapi.parameter-bound-as-constant"
+            && n["message"]
+                .as_str()
+                .unwrap()
+                .contains(r#""X-Api-Version" as the constant "2""#)
+    }));
 }

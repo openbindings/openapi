@@ -1395,6 +1395,27 @@ impl<'a> Projector<'a> {
         let mut part_choices = Vec::new();
         let mut body_reason = None;
         let mut notes = Vec::new();
+        for &index in &profile.distinct {
+            let alternative = &profile.security[index];
+            if !alternative.defects.is_empty() {
+                let names = alternative
+                    .schemes
+                    .keys()
+                    .map(|s| crate::stop::quoted(s))
+                    .collect::<Vec<_>>()
+                    .join(" and ");
+                let defects = alternative
+                    .defects
+                    .iter()
+                    .map(analysis::Defect::phrase)
+                    .collect::<Vec<_>>()
+                    .join(", and ");
+                let message =
+                    format!("The security alternative {names} is unavailable because {defects}.");
+                self.charge(message.len())?;
+                notes.push(("security-alternative-unavailable", message));
+            }
+        }
         for server in profile.servers.iter().filter(|s| s.relative_host()) {
             let message = format!(
                 "The server URL {} starts with a host name and resolves relative to the description location (OA31-090). It may be missing a scheme.",
@@ -1593,6 +1614,18 @@ impl<'a> Projector<'a> {
         // moves into it once; a constant's text is shared, not copied.
         let mut locations: [Vec<(String, J)>; 4] = Default::default();
         for (location, name, value) in slots {
+            if let J::Obj(fields) = &value
+                && let Some((_, constant)) = fields.iter().find(|(key, _)| key == "const")
+            {
+                let message = format!(
+                    "The binding supplies the required {} parameter {} as the constant {}. The operation's input leaves it out.",
+                    LOCATIONS[location],
+                    crate::stop::quoted(&name),
+                    constant.text()
+                );
+                self.charge(message.len())?;
+                notes.push(("parameter-bound-as-constant", message));
+            }
             locations[location].push((name, value));
         }
         let mut map = Vec::new();

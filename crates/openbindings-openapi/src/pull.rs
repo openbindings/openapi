@@ -920,6 +920,14 @@ impl<'a> Pull<'a> {
                         {
                             notices.push(notice);
                         }
+                        for (code, message) in &projection.notes {
+                            if *code == "security-alternative-unavailable" {
+                                notices.push(object(BTreeMap::from([
+                                    ("code", text(&crate::qualified(code))?),
+                                    ("message", text(message)?),
+                                ]))?);
+                            }
+                        }
                         cookie_context = projection.cookie_context;
                         if !projection.part_choices.is_empty()
                             && let Some(proposal) = entry.get("proposal")
