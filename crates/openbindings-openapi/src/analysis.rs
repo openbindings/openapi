@@ -1756,9 +1756,10 @@ fn alternatives(
                 }
                 SecurityScheme::OpenIdConnect { url } => {
                     if declared_here {
-                        alternative
-                            .oauth2
-                            .insert(r.name.clone(), oauth2(&[], Some(url), &r.scopes, None));
+                        alternative.oauth2.insert(
+                            r.name.clone(),
+                            oauth2(&[], Some(url), &r.scopes, entry.retrieval_uri()),
+                        );
                     }
                     (Family::Bearer, "header", "authorization")
                 }
@@ -2003,22 +2004,23 @@ fn oauth2(
                     && u.host().is_some_and(crate::context::loopback_host))
         })
     };
+    let resolve = |url: String| {
+        if url::Url::parse(&url).is_ok() {
+            Some(url)
+        } else {
+            dynamic_openapi_client::uri::resolve(&url, base?).ok()
+        }
+        .filter(endpoint)
+    };
     let flow = |name: &str| flows.iter().find(|f| f.flow == name);
     let authorization = ["authorizationCode", "implicit"]
         .into_iter()
         .find_map(|name| flow(name)?.authorization_url.clone())
-        .filter(endpoint);
+        .and_then(resolve);
     let token = ["authorizationCode", "clientCredentials", "password"]
         .into_iter()
         .find_map(|name| flow(name)?.token_url.clone())
-        .and_then(|url| {
-            if url::Url::parse(&url).is_ok() {
-                Some(url)
-            } else {
-                dynamic_openapi_client::uri::resolve(&url, base?).ok()
-            }
-        })
-        .filter(endpoint);
+        .and_then(resolve);
     let mut annotation = serde_json_compat::Map::new();
     if let Some(url) = authorization {
         annotation.insert("authorizationUrl".into(), url.into());
@@ -2026,7 +2028,7 @@ fn oauth2(
     if let Some(url) = token {
         annotation.insert("tokenUrl".into(), url.into());
     }
-    if let Some(url) = metadata.map(str::to_owned).filter(endpoint) {
+    if let Some(url) = metadata.map(str::to_owned).and_then(resolve) {
         annotation.insert("metadataUrl".into(), url.into());
     }
     if !scopes.is_empty() {

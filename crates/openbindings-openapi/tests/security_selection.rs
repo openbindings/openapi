@@ -1208,11 +1208,13 @@ async fn a_credential_prompt_includes_the_scheme_description() {
 }
 
 #[tokio::test]
-async fn a_relative_token_endpoint_uses_the_descriptions_location() {
+async fn relative_authorization_token_and_metadata_endpoints_use_the_retrieval_uri() {
     for (kind, version) in KINDS {
         let mut doc = document(version);
-        doc["components"]["securitySchemes"]["OAuth"] =
-            json!({"type":"oauth2","flows":{"password":{"tokenUrl":"token","scopes":{}}}});
+        doc["components"]["securitySchemes"]["OAuth"] = json!({"type":"oauth2","flows":{"authorizationCode":{"authorizationUrl":"login","tokenUrl":"token","scopes":{}}}});
+        doc["components"]["securitySchemes"]["Metadata"] =
+            json!({"type":"openIdConnect","openIdConnectUrl":"metadata"});
+        doc["paths"]["/metadata"] = json!({"get":{"security":[{"Metadata":[]}],"responses":{"204":{"description":"empty"}}}});
         doc["paths"]["/oauth"] =
             json!({"get":{"security":[{"OAuth":[]}],"responses":{"204":{"description":"empty"}}}});
         for (location, token) in [
@@ -1232,6 +1234,17 @@ async fn a_relative_token_endpoint_uses_the_descriptions_location() {
             let annotated = &alternatives(&prompt)[0]["properties"]["credentials"]["properties"]
                 [ORIGIN]["properties"]["OAuth"]["oauth2"];
             assert_eq!(annotated["tokenUrl"].as_str(), token, "{prompt}");
+            assert_eq!(
+                annotated["authorizationUrl"].as_str(),
+                token.map(|s| s.replace("token", "login")).as_deref()
+            );
+            let prompt = challenge(&send(&src, "/metadata", None).await.unwrap_err());
+            let annotated = &alternatives(&prompt)[0]["properties"]["credentials"]["properties"]
+                [ORIGIN]["properties"]["Metadata"]["oauth2"];
+            assert_eq!(
+                annotated["metadataUrl"].as_str(),
+                token.map(|s| s.replace("token", "metadata")).as_deref()
+            );
         }
     }
 }
