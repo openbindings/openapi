@@ -1789,6 +1789,34 @@ impl<'a> Projector<'a> {
         } else {
             self.project_response(&d, &mut output_emit, &mut losses, &mut notes)?
         };
+        if losses.contains(DEFAULT_ONLY) {
+            let empty: Vec<_> = successes(&d)
+                .into_iter()
+                .filter(|r| {
+                    r.status != "default"
+                        && r.declaration
+                            .target
+                            .get("content")
+                            .and_then(|v| v.members().map(|m| m.len()))
+                            .unwrap_or(0)
+                            == 0
+                })
+                .map(|r| r.status.as_str())
+                .collect();
+            let statuses = match empty.as_slice() {
+                [] => None,
+                [one] => Some(format!("Status {one} declares")),
+                many => Some(format!("Statuses {} declare", many.join(", "))),
+            };
+            if let Some(statuses) = statuses {
+                let message = format!(
+                    "{statuses} no content, so the output comes only from the default response, which can describe an undeclared 2xx status."
+                );
+                self.charge(message.len())?;
+                losses.remove(DEFAULT_ONLY);
+                notes.push((DEFAULT_ONLY, message));
+            }
+        }
         if let Some(media) = &selected {
             data.push(("responseMedia", J::str(&media.canonical())));
         }

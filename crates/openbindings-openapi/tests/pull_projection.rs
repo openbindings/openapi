@@ -2724,6 +2724,9 @@ async fn default_is_disclosed_separately_when_it_supplies_the_entire_output() {
                     "schema":{"type":"array","items":{"type":"string"}}
                 }}},"default":default
             }}},
+            "/also":{"get":{"operationId":"alsoEmpty","responses":{
+                "201":{"description":"created","content":{}},"202":{"description":"accepted"},"default":default
+            }}},
             "/pdf":{"get":{"operationId":"getPdf","responses":{
                 "200":{"description":"pdf","content":{"application/pdf":{}}},"default":default
             }}}
@@ -2735,7 +2738,7 @@ async fn default_is_disclosed_separately_when_it_supplies_the_entire_output() {
             offer.loss_entries("deleteNote"),
             [json!({
                 "reasonCode":"openbindings.openapi.default-only-success-response",
-                "message":"The output comes only from the default response, which can describe an undeclared 2xx status."
+                "message":"Status 204 declares no content, so the output comes only from the default response, which can describe an undeclared 2xx status."
             })]
         );
         assert_eq!(
@@ -2749,6 +2752,13 @@ async fn default_is_disclosed_separately_when_it_supplies_the_entire_output() {
             [json!({
                 "reasonCode":"openbindings.openapi.default-success-response",
                 "message":"The output includes content from declared 2xx responses and from the default response, which can describe an undeclared 2xx status."
+            })]
+        );
+        assert_eq!(
+            offer.loss_entries("alsoEmpty"),
+            [json!({
+                "reasonCode":"openbindings.openapi.default-only-success-response",
+                "message":"Statuses 201, 202 declare no content, so the output comes only from the default response, which can describe an undeclared 2xx status."
             })]
         );
         assert_eq!(offer.data("getPdf")["responseMedia"], "application/pdf");
