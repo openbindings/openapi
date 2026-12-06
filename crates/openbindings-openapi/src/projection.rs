@@ -1728,39 +1728,73 @@ impl<'a> Projector<'a> {
     /// A text parameter can carry the characters of a string directly. A schema
     /// that declares only other types describes a different representation.
     fn excludes_strings(&self, schema: &Value) -> Result<bool, Error> {
-        let mut handle = self.handle(schema);
-        let mut seen = BTreeSet::new();
-        while let Some(at) = handle {
-            let schema = at.authored();
-            if !at.keywords_supported()
-                || !seen.insert((schema.source_context().id, schema.location().start))
-            {
-                break;
-            }
-            let reference = schema.get("$ref").is_some();
-            if !(self.kind == Kind::OpenApi30 && reference)
-                && (schema.as_bool() == Some(false)
-                    || schema.get("type").is_some_and(|ty| {
-                        ty.as_str() != Some("string")
-                            && !ty.elements().is_some_and(|mut names| {
-                                names.any(|n| n.as_str() == Some("string"))
-                            })
-                    })
-                    || schema.get("enum").is_some_and(|v| {
-                        v.elements()
-                            .is_some_and(|mut items| items.all(|i| i.as_str().is_none()))
-                    })
-                    || self.kind == Kind::OpenApi31
-                        && schema.get("const").is_some_and(|v| v.as_str().is_none()))
-            {
-                return Ok(true);
-            }
-            if !reference {
-                break;
-            }
-            handle = self.target(&at)?;
+        let mut work = self.limits.schema_fact_work;
+        self.schema_excludes_strings(schema, &mut BTreeSet::new(), &mut work)
+    }
+
+    fn schema_excludes_strings(
+        &self,
+        schema: &Value,
+        active: &mut BTreeSet<(usize, usize)>,
+        work: &mut usize,
+    ) -> Result<bool, Error> {
+        check(self.control)?;
+        let Some(handle) = self.handle(schema).filter(SchemaHandle::keywords_supported) else {
+            return Ok(false);
+        };
+        let id = (schema.source_context().id, schema.location().start);
+        if !active.insert(id) {
+            return Ok(false);
         }
-        Ok(false)
+        if active.len() > self.limits.schema_fact_depth || *work == 0 {
+            return Err(Error::new(ErrorKind::Limit, "description-limit"));
+        }
+        *work -= 1;
+        let reference = schema.get("$ref").is_some();
+        let mut excludes = false;
+        if !(self.kind == Kind::OpenApi30 && reference) {
+            excludes = schema.as_bool() == Some(false)
+                || schema.get("type").is_some_and(|ty| {
+                    ty.as_str() != Some("string")
+                        && !ty
+                            .elements()
+                            .is_some_and(|mut names| names.any(|n| n.as_str() == Some("string")))
+                })
+                || schema.get("enum").is_some_and(|v| {
+                    v.elements()
+                        .is_some_and(|mut items| items.all(|i| i.as_str().is_none()))
+                })
+                || self.kind == Kind::OpenApi31
+                    && schema.get("const").is_some_and(|v| v.as_str().is_none());
+            for key in ["allOf", "anyOf", "oneOf"] {
+                if excludes {
+                    break;
+                }
+                let Some(group) = schema.get(key) else {
+                    continue;
+                };
+                let Some(items) = group.elements() else {
+                    continue;
+                };
+                // One conjunct can rule strings out. For alternatives every branch must.
+                let conjunction = key == "allOf";
+                excludes = !conjunction;
+                for child in items {
+                    excludes = self.schema_excludes_strings(&child, active, work)?;
+                    if excludes == conjunction {
+                        break;
+                    }
+                }
+            }
+        }
+        if !excludes
+            && (reference || self.kind == Kind::OpenApi31 && schema.get("$dynamicRef").is_some())
+            && let Some(target) = self.target(&handle)?
+        {
+            excludes = self.schema_excludes_strings(&target.authored(), active, work)?;
+        }
+        active.remove(&id);
+        Ok(excludes)
     }
 
     /// The input members of a target's effective parameters, and the member map's slots in

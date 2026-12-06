@@ -2615,6 +2615,18 @@ async fn content_parameter_members_keep_json_and_text_schemas() {
                 json!({"type":"string","maxLength":3}),
             ),
             ("opaque", "query", "text/plain", json!({"type":"object"})),
+            (
+                "composed",
+                "query",
+                "text/plain",
+                json!({"allOf":[{"anyOf":[{"type":"array","items":{"type":"string"}},{"$ref":"#/components/schemas/View"}]}]}),
+            ),
+            (
+                "choice",
+                "query",
+                "text/plain",
+                json!({"oneOf":[{"type":"string"},{"type":"integer"}]}),
+            ),
         ] {
             params.push(json!({"in":location,"name":name,"required":location=="path","content":{(media):{"schema":schema}}}));
         }
@@ -2626,7 +2638,8 @@ async fn content_parameter_members_keep_json_and_text_schemas() {
             offer.operation("lookupView")["input"]["properties"],
             json!({
                 "data":{"type":"object"},"opts":{"type":"object","required":["n"]},"X-View":{"$ref":"#/schemas/View"},
-                "edition":{"type":"string","maxLength":3},"opaque":{}
+                "edition":{"type":"string","maxLength":3},"opaque":{},"composed":{},
+                "choice":{"oneOf":[{"type":"string"},{"type":"integer"}]}
             })
         );
         assert!(
