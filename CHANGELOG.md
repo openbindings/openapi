@@ -2,6 +2,11 @@
 
 ## Working draft
 
+- Pin openapi-client to `e64dddf4` and the SDK to `d5d6d1ca`. The client
+  preserves non-OAuth scope lists and distinguishes empty input from YAML syntax
+  errors. The SDK retains a bounded prefix of each failing anyOf or oneOf branch's
+  problems in schema explanations.
+
 - Pull names success media choices, constant parameters, malformed media keys,
   conflicting paths and unavailable security alternatives. OA31-023 document
   defects have stable explanations and declaration pointers (A3, A4, A9, A11-A13).
