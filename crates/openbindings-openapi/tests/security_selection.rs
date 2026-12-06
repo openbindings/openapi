@@ -1206,3 +1206,32 @@ async fn a_credential_prompt_includes_the_scheme_description() {
         "{value}"
     );
 }
+
+#[tokio::test]
+async fn a_relative_token_endpoint_uses_the_descriptions_location() {
+    for (kind, version) in KINDS {
+        let mut doc = document(version);
+        doc["components"]["securitySchemes"]["OAuth"] =
+            json!({"type":"oauth2","flows":{"password":{"tokenUrl":"token","scopes":{}}}});
+        doc["paths"]["/oauth"] =
+            json!({"get":{"security":[{"OAuth":[]}],"responses":{"204":{"description":"empty"}}}});
+        for (location, token) in [
+            (
+                Some("http://127.0.0.1:19840/api.json"),
+                Some("http://127.0.0.1:19840/token"),
+            ),
+            (
+                Some("https://auth.example/docs/api.json"),
+                Some("https://auth.example/docs/token"),
+            ),
+            (Some("http://remote.example/api.json"), None),
+            (None, None),
+        ] {
+            let src = source(kind, &doc, location);
+            let prompt = challenge(&send(&src, "/oauth", None).await.unwrap_err());
+            let annotated = &alternatives(&prompt)[0]["properties"]["credentials"]["properties"]
+                [ORIGIN]["properties"]["OAuth"]["oauth2"];
+            assert_eq!(annotated["tokenUrl"].as_str(), token, "{prompt}");
+        }
+    }
+}

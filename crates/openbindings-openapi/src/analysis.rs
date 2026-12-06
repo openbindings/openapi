@@ -1244,8 +1244,7 @@ fn profile(
     if unmatched_template(operation.path(), &d.parameters).is_some() {
         return Err(TEMPLATE_UNMATCHED.into());
     }
-    let entry = document.root().source_context().id;
-    let security = alternatives(&d, entry)?;
+    let security = alternatives(&d, document)?;
     let servers = servers
         .effective(
             document,
@@ -1685,10 +1684,11 @@ impl Defect {
 /// disables only the alternative that has it.
 fn alternatives(
     d: &dynamic_openapi_client::inspect::EffectiveOperationDescription,
-    entry: usize,
+    document: &Document,
 ) -> Result<Vec<(crate::security::Alternative, Vec<Defect>)>, &'static str> {
     use crate::security::{Alternative, Family};
     use dynamic_openapi_client::inspect::SecurityScheme;
+    let entry = document.entry_resource();
     let mut security = Vec::with_capacity(d.security.len());
     for a in &d.security {
         let mut alternative = Alternative::default();
@@ -1701,14 +1701,16 @@ fn alternatives(
             defects.push(Defect::Undefined(name.clone()));
         }
         for r in &a.requirements {
-            let declared_here = r.declaration.target.source_context().id == entry;
+            let declared_here =
+                r.declaration.target.source_context().id == document.root().source_context().id;
             let (family, location, name) = match &r.scheme {
                 SecurityScheme::Bearer { .. } => (Family::Bearer, "header", "authorization"),
                 SecurityScheme::OAuth2 { flows } => {
                     if declared_here {
-                        alternative
-                            .oauth2
-                            .insert(r.name.clone(), oauth2(flows, None, &r.scopes));
+                        alternative.oauth2.insert(
+                            r.name.clone(),
+                            oauth2(flows, None, &r.scopes, entry.retrieval_uri()),
+                        );
                     }
                     (Family::Bearer, "header", "authorization")
                 }
@@ -1716,7 +1718,7 @@ fn alternatives(
                     if declared_here {
                         alternative
                             .oauth2
-                            .insert(r.name.clone(), oauth2(&[], Some(url), &r.scopes));
+                            .insert(r.name.clone(), oauth2(&[], Some(url), &r.scopes, None));
                     }
                     (Family::Bearer, "header", "authorization")
                 }
@@ -1864,8 +1866,7 @@ pub(crate) fn unusable_security(
     let Ok(d) = operation.describe() else {
         return Ok(None);
     };
-    let entry = document.root().source_context().id;
-    let Ok(mut security) = alternatives(&d, entry) else {
+    let Ok(mut security) = alternatives(&d, document) else {
         return Ok(None);
     };
     let declared: BTreeSet<(&str, String)> = d
@@ -1944,6 +1945,7 @@ fn oauth2(
     flows: &[dynamic_openapi_client::inspect::OAuthFlowDescription],
     metadata: Option<&str>,
     scopes: &[String],
+    base: Option<&str>,
 ) -> String {
     let endpoint = |url: &String| {
         url::Url::parse(url).is_ok_and(|u| {
@@ -1962,6 +1964,14 @@ fn oauth2(
     let token = ["authorizationCode", "clientCredentials", "password"]
         .into_iter()
         .find_map(|name| flow(name)?.token_url.clone())
+        .and_then(|url| {
+            let reference = fluent_uri::UriRef::parse(url.as_str()).ok()?;
+            if reference.scheme().is_some() {
+                Some(url)
+            } else {
+                dynamic_openapi_client::uri::resolve(&url, base?).ok()
+            }
+        })
         .filter(endpoint);
     let mut annotation = serde_json_compat::Map::new();
     if let Some(url) = authorization {
