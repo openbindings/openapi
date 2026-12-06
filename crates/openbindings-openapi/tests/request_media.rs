@@ -2003,7 +2003,7 @@ async fn a_form_style_refusal_identifies_the_nested_member_and_type() {
             }
             let api = json!({"openapi":version,"info":{"title":"Form","version":"1"},"servers":[{"url":"https://media.example.test"}],
                 "paths":{"/cards":{"post":{"requestBody":{"content":{media:{
-                    "schema":{"type":"object","properties":{"controls":{"type":"object"}}},
+                    "schema":{"type":"object","properties":{"controls":{"type":"object","properties":{"categories":{"type":"array","items":{"type":"string"}}}}}},
                     "encoding":{"controls":{"style":"deepObject","explode":true}}
                 }}},"responses":{"204":{"description":"ok"}}}}}});
             let src = source(kind, &api, None);
@@ -2025,6 +2025,17 @@ async fn a_form_style_refusal_identifies_the_nested_member_and_type() {
             let message = why.unwrap().to_string();
             assert!(message.contains(r#"the member "categories" holds an array, which deepObject cannot write (OA31-059)"#), "{message}");
             assert!(seen.borrow().is_empty());
+
+            let sent = send(
+                &src,
+                "/cards",
+                "post",
+                None,
+                r#"{"body":{"controls":{"other":"ok"}}}"#,
+            )
+            .await
+            .unwrap();
+            assert!(sent.body.as_deref().is_some_and(|body| body.contains("ok")));
         }
     }
 }
