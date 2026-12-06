@@ -90,7 +90,7 @@ impl ResponseDiagnostics {
         })
     }
 
-    /// The origin the redirect would have sent a credential to, when this stopped it.
+    /// The target origin of a stopped redirect, when the URL has a tuple origin.
     pub fn redirect_origin(&self) -> Option<&str> {
         self.redirect_origin.as_deref()
     }

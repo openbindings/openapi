@@ -98,10 +98,8 @@ impl OpenApiDiagnostic {
         Some(why)
     }
 
-    pub(crate) fn stopped_redirect(&mut self) {
-        self.reason = Reason::Failure(format!(
-            "{self} Following the redirect would carry a credential after leaving the destination origin (OA31-115)."
-        ));
+    pub(crate) fn stopped_redirect(&mut self, reason: &str) {
+        self.reason = Reason::Failure(format!("{self} {reason}"));
     }
 
     /// The client cause in words suitable for a host's diagnostic, including the

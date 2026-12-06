@@ -386,7 +386,7 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         this.provider.options.diagnostic_content_bytes,
                     )
                 };
-                let redirect_origin = match redirect::step(&sent, &outcome, &mut this.left_origin) {
+                let redirect_stop = match redirect::step(&sent, &outcome, &mut this.left_origin) {
                     Ok(next) => {
                         // Cancellation is checked between hops, before the transport is
                         // entered again.
@@ -398,7 +398,11 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         continue;
                     }
                     Err(redirect::End::Final) => None,
-                    Err(redirect::End::CredentialOrigin(origin, cause)) => Some((origin, cause)),
+                    Err(redirect::End::Stopped {
+                        origin,
+                        reason,
+                        cause,
+                    }) => Some((origin, reason, cause)),
                     Err(redirect::End::Limit(maximum, cause)) => {
                         let mut why = OpenApiDiagnostic::failure(format!(
                             "The response would require following more than {maximum} redirects."
@@ -433,11 +437,11 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         let (error, why) = unread.completion(status);
                         if let Some(mut why) = why {
                             let mut response = facts();
-                            if let Some((origin, cause)) = redirect_origin {
-                                why.stopped_redirect();
+                            if let Some((origin, reason, cause)) = redirect_stop {
+                                why.stopped_redirect(&reason);
                                 why.cause = cause;
                                 if let Some(response) = &mut response {
-                                    response.redirect_origin = Some(origin);
+                                    response.redirect_origin = origin;
                                 }
                             }
                             why.response = response;
