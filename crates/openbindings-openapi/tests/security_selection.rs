@@ -1064,7 +1064,7 @@ async fn a_target_oa31_098_leaves_no_usable_alternative_is_excluded_naming_each_
         paths.insert("/cookie".into(), get(json!([{"CookieKey": []}])));
         let mut collide = get(json!([{"Key": []}, {"Digest": []}]));
         collide["get"]["parameters"] =
-            json!([{"name": "x-key", "in": "header", "schema": {"type": "string"}}]);
+            json!([{"name": "X-KEY", "in": "header", "schema": {"type": "string"}}]);
         paths.insert("/collide".into(), collide);
         let mut query = get(json!([{"QueryKey": []}]));
         query["get"]["parameters"] =
@@ -1093,7 +1093,7 @@ async fn a_target_oa31_098_leaves_no_usable_alternative_is_excluded_naming_each_
             ),
             (
                 "collide",
-                r#""Key": a credential goes in the header "x-key", which a declared parameter names; "Digest": "Digest" is an http scheme other than basic or bearer, which the kind excludes (OA31-132)."#,
+                r#""Key": a credential goes in the header "X-KEY", which a declared parameter names; "Digest": "Digest" declares the http scheme "digest", which the kind excludes (OA31-132)."#,
             ),
         ] {
             let entry = omitted

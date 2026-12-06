@@ -984,7 +984,7 @@ fn prepare_request<T>(
     {
         return Err(request::value_unsendable(
             "header",
-            &header.name().to_ascii_lowercase(),
+            profile.declared_name("header", &header.name().to_ascii_lowercase()),
             "a header carries only a field value: visible US-ASCII characters, space and tab, not beginning or ending with space or tab (OA31-071)",
         ));
     }

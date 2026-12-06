@@ -1469,9 +1469,15 @@ fn profile(
     // alternative unusable; with every alternative unusable, no call can be made.
     let mut security = security;
     collide(&mut security, |location, name| {
-        parameters
-            .get(location)
-            .is_some_and(|p| p.contains_key(name))
+        parameters.get(location)?.get(name)?;
+        Some(if location == "header" {
+            header_names
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| name.to_owned())
+        } else {
+            name.to_owned()
+        })
     });
     if let Some(reason) = unusable(&security) {
         return Err(reason.into());
@@ -1858,8 +1864,8 @@ fn alternatives(
                     defects.push(Defect::KeyHeader(r.name.clone(), name.to_owned()));
                 }
             }
-            if !alternative.fields.insert((location, compared.clone())) {
-                defects.push(Defect::Shared(location, compared));
+            if !alternative.fields.insert((location, compared)) {
+                defects.push(Defect::Shared(location, name.to_owned()));
             }
             let described = r.declaration.target.get("description");
             let extra = described
@@ -1902,13 +1908,13 @@ fn alternatives(
 /// name, a header's in lowercase, is declared.
 fn collide(
     security: &mut [(crate::security::Alternative, Vec<Defect>)],
-    declared: impl Fn(&str, &str) -> bool,
+    declared: impl Fn(&str, &str) -> Option<String>,
 ) {
     for (alternative, defects) in security {
         for (location, name) in &alternative.fields {
-            if declared(location, name) {
+            if let Some(spelling) = declared(location, name) {
                 alternative.defective = true;
-                defects.push(Defect::Parameter(location, name.clone()));
+                defects.push(Defect::Parameter(location, spelling));
             }
         }
     }
@@ -1949,18 +1955,23 @@ pub(crate) fn unusable_security(
     let Ok(mut security) = alternatives(&d, document) else {
         return Ok(None);
     };
-    let declared: BTreeSet<(&str, String)> = d
+    let declared: BTreeMap<_, _> = d
         .parameters
         .iter()
-        .map(|p| match p.location() {
-            ParameterLocation::Path => ("path", p.name().to_owned()),
-            ParameterLocation::Query => ("query", p.name().to_owned()),
-            ParameterLocation::Header => ("header", p.name().to_ascii_lowercase()),
-            ParameterLocation::Cookie => ("cookie", p.name().to_owned()),
+        .map(|p| {
+            let key = match p.location() {
+                ParameterLocation::Path => ("path", p.name().to_owned()),
+                ParameterLocation::Query => ("query", p.name().to_owned()),
+                ParameterLocation::Header => ("header", p.name().to_ascii_lowercase()),
+                ParameterLocation::Cookie => ("cookie", p.name().to_owned()),
+            };
+            (key, p.name())
         })
         .collect();
     collide(&mut security, |location, name| {
-        declared.contains(&(location, name.to_owned()))
+        declared
+            .get(&(location, name.to_owned()))
+            .map(|s| (*s).to_owned())
     });
     if unusable(&security) != Some(reason) {
         return Ok(None);
