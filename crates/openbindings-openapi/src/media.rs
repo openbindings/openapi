@@ -455,7 +455,7 @@ pub(crate) struct RequestMedia {
     /// A key is not a media type or range, carries `boundary` or repeats another, so no
     /// body can be sent.
     unusable: bool,
-    unreadable_keys: Vec<String>,
+    unreadable_keys: Vec<(usize, String)>,
     /// Whether the body is read under the 3.0 kind.
     openapi30: bool,
 }
@@ -539,11 +539,11 @@ impl RequestMedia {
         let mut keys: Vec<Key> = Vec::with_capacity(declared.len());
         let mut unusable = false;
         let mut unreadable_keys = Vec::new();
-        for written in declared {
+        for (position, written) in declared.enumerate() {
             crate::check(control)?;
             let Some(media) = Media::parse(written) else {
                 unusable = true;
-                unreadable_keys.push(written.to_owned());
+                unreadable_keys.push((position, written.to_owned()));
                 continue;
             };
             unusable |= media.defective();
@@ -773,11 +773,16 @@ impl RequestMedia {
 
     /// The declared keys as written, each quoted, joined by `, `, as a refusal lists them.
     pub fn keys(&self) -> String {
-        self.keys
-            .iter()
-            .map(|key| key.written.as_str())
-            .chain(self.unreadable_keys.iter().map(String::as_str))
-            .map(crate::stop::quoted)
+        let mut readable = self.keys.iter();
+        let mut unreadable = self.unreadable_keys.iter().peekable();
+        (0..self.keys.len() + self.unreadable_keys.len())
+            .map(|position| {
+                let name = match unreadable.next_if(|(at, _)| *at == position) {
+                    Some((_, name)) => name,
+                    None => &readable.next().expect("remaining declared key").written,
+                };
+                crate::stop::quoted(name)
+            })
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -789,7 +794,7 @@ impl RequestMedia {
             let invalid = self
                 .unreadable_keys
                 .iter()
-                .map(|key| crate::stop::quoted(key))
+                .map(|(_, key)| crate::stop::quoted(key))
                 .collect::<Vec<_>>()
                 .join(", ");
             return format!(
@@ -815,7 +820,7 @@ impl RequestMedia {
         self.keys.iter().fold(
             self.unreadable_keys
                 .iter()
-                .map(|key| key.len() + 32)
+                .map(|(_, key)| key.len() + 32)
                 .sum::<usize>(),
             |n, key| n.saturating_add(2 * key.written.len() + 64),
         )

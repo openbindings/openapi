@@ -2774,12 +2774,10 @@ fn explain_with_resources(
     };
     match reason {
         "path-template-ambiguous" => {
-            if let Some(other) = &unit.conflicting_path {
+            if let Some(paths) = &unit.conflicting_paths {
                 return Ok((
                     format!(
-                        "The Paths keys {} and {} are equal once template names are disregarded. No binding can call either path (OA31-027).",
-                        crate::stop::quoted(operation.path()),
-                        crate::stop::quoted(other)
+                        "The Paths keys {paths} are equal once template names are disregarded. No binding can call these paths (OA31-027)."
                     ),
                     needs,
                 ));

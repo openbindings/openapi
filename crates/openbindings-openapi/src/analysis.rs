@@ -47,7 +47,8 @@ pub(crate) struct Unit {
     pub source_ref: String,
     /// The binding data that targets this operation: `{path, method}`.
     pub binding: JsonValue,
-    pub conflicting_path: Option<Arc<str>>,
+    /// The quoted Paths keys sharing this template hierarchy, in declaration order.
+    pub conflicting_paths: Option<Arc<str>>,
     pub profile: Result<Profile, &'static str>,
     /// Generated operation and binding key. `None` only for a suffixed key that
     /// still collides; see [`crate::naming::operation_keys`].
@@ -1047,7 +1048,7 @@ pub(crate) fn prepare(
             source_ref,
             binding,
             profile,
-            conflicting_path: None,
+            conflicting_paths: None,
             key: None,
             key_note: None,
             metadata,
@@ -1079,23 +1080,34 @@ pub(crate) fn prepare(
     }
     // Two Paths keys with the same template hierarchy are the same path to a server, so
     // neither can be told apart from the other; their targets are unusable.
-    let mut hierarchies = BTreeMap::<String, Vec<Arc<str>>>::new();
+    let mut hierarchies = BTreeMap::<String, Vec<&str>>::new();
     let paths = root.get("paths");
     for (key, _) in paths.iter().flat_map(|p| p.members().into_iter().flatten()) {
         if key.contains('{') {
-            let paths = hierarchies.entry(hierarchy(key)).or_default();
-            if paths.len() < 2 {
-                paths.push(Arc::from(key));
-            }
+            hierarchies.entry(hierarchy(key)).or_default().push(key);
+        }
+    }
+    let mut conflicts = BTreeMap::<String, Arc<str>>::new();
+    for (template, paths) in hierarchies {
+        if paths.len() > 1 {
+            check(control)?;
+            let names = paths
+                .into_iter()
+                .map(crate::stop::quoted)
+                .collect::<Vec<_>>()
+                .join(", ");
+            remaining = remaining
+                .checked_sub(names.len())
+                .ok_or_else(|| Error::new(ErrorKind::Limit, "result-limit"))?;
+            conflicts.insert(template, names.into());
         }
     }
     for unit in &mut units {
         let path = unit.operation.path();
         if path.contains('{')
-            && let Some(paths) = hierarchies.get(&hierarchy(path))
-            && paths.len() == 2
+            && let Some(paths) = conflicts.get(&hierarchy(path))
         {
-            unit.conflicting_path = paths.iter().find(|p| p.as_ref() != path).cloned();
+            unit.conflicting_paths = Some(paths.clone());
             unit.profile = Err("path-template-ambiguous");
         }
     }

@@ -1407,11 +1407,14 @@ async fn a_response_media_choice_names_the_other_success_media() {
 async fn malformed_request_media_are_listed_beside_valid_keys() {
     let doc = description(
         "3.1.0",
-        json!({"/a":{"post":{"requestBody":{"required":true,"content":{"audio/ogg":{},"codecs=opus":{},"text/plain; utf-8":{}}},"responses":empty()}}}),
+        json!({"/a":{"post":{"requestBody":{"required":true,"content":{"audio/ogg":{},"codecs=opus":{},"text/plain; utf-8":{},"video/mp4":{}}},"responses":empty()}}}),
         json!({}),
     );
     let row = omitted(&report(KIND_31, &doc).await, "/paths/~1a/post");
     assert_eq!(row["rule"], "OA31-035");
+    assert!(row["message"].as_str().unwrap().ends_with(
+        r#"The declared keys are "audio/ogg", "codecs=opus", "text/plain; utf-8", "video/mp4"."#
+    ));
     for key in ["codecs=opus", "text/plain; utf-8", "audio/ogg"] {
         assert!(row["message"].as_str().unwrap().contains(key));
     }
@@ -1419,7 +1422,7 @@ async fn malformed_request_media_are_listed_beside_valid_keys() {
 
 #[tokio::test]
 async fn a_required_constant_header_names_its_value() {
-    let doc = description(
+    let mut doc = description(
         "3.1.0",
         json!({"/a":{"get":{"parameters":[{"in":"header","name":"X-Api-Version","required":true,"schema":{"enum":["2"]}}],"responses":empty()}}}),
         json!({}),
@@ -1432,6 +1435,30 @@ async fn a_required_constant_header_names_its_value() {
                 .unwrap()
                 .contains(r#""X-Api-Version" as the constant "2""#)
     }));
+    let long = "A".repeat(512);
+    doc["paths"]["/a"]["get"]["parameters"][0]["schema"]["enum"] = json!([long]);
+    let held = sdk::pull_new(&OpenApi::default(), KIND_31, &sdk::source_data(&doc, None))
+        .await
+        .ok()
+        .unwrap();
+    let result = sdk::result_json(&held.result);
+    let row = added(&result["report"], "get_a");
+    let note = row["lossy"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["reasonCode"] == "openbindings.openapi.parameter-bound-as-constant")
+        .unwrap();
+    assert!(
+        note["message"]
+            .as_str()
+            .unwrap()
+            .contains("514 bytes of JSON")
+    );
+    assert_eq!(
+        result["additions"]["bindings"]["get_a.api"]["data"]["input"]["header"]["X-Api-Version"]["const"],
+        long
+    );
 }
 
 #[tokio::test]
@@ -1466,7 +1493,7 @@ async fn unresolved_schema_references_explain_the_schema_location_and_base() {
 async fn colliding_paths_name_their_counterpart() {
     let doc = description(
         "3.1.2",
-        json!({"/pets/{a}":{"get":{"responses":empty()}},"/pets/{b}":{"post":{"responses":empty()}},"/literal/%2e/foo":{"get":{"responses":empty()}}}),
+        json!({"/pets/{a}":{"get":{"responses":empty()}},"/pets/{b}":{"post":{"responses":empty()}},"/pets/{c}":{"get":{"responses":empty()}},"/literal/%2e/foo":{"get":{"responses":empty()}}}),
         json!({}),
     );
     let rows = report(KIND_31, &doc).await;
@@ -1476,7 +1503,9 @@ async fn colliding_paths_name_their_counterpart() {
             assert!(msg.contains("%2e"));
         } else {
             assert!(
-                msg.contains("/pets/{a}") && msg.contains("/pets/{b}"),
+                ["/pets/{a}", "/pets/{b}", "/pets/{c}"]
+                    .iter()
+                    .all(|path| msg.contains(path)),
                 "{msg}"
             );
         }

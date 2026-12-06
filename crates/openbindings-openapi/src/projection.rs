@@ -1670,13 +1670,18 @@ impl<'a> Projector<'a> {
         let mut locations: [Vec<(String, J)>; 4] = Default::default();
         for (location, name, value) in slots {
             if let J::Obj(fields) = &value
-                && let Some((_, constant)) = fields.iter().find(|(key, _)| key == "const")
+                && let Some((_, J::Shared(constant))) =
+                    fields.iter().find(|(key, _)| key == "const")
             {
+                let display = if constant.len() <= 256 {
+                    format!("the constant {constant}")
+                } else {
+                    format!("a constant ({} bytes of JSON)", constant.len())
+                };
                 let message = format!(
-                    "The binding supplies the required {} parameter {} as the constant {}. The operation's input leaves it out.",
+                    "The binding supplies the required {} parameter {} as {display}. The operation's input leaves it out.",
                     LOCATIONS[location],
-                    crate::stop::quoted(&name),
-                    constant.text()
+                    crate::stop::quoted(&name)
                 );
                 self.charge(message.len())?;
                 notes.push(("parameter-bound-as-constant", message));
