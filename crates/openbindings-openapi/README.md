@@ -150,10 +150,10 @@ The table lists the refusal codes and the facts each message explains.
 | `media-unmatched` | The binding's `media` and the declared keys it matches none of (OA31-033), or that no request body is declared |
 | `member-map-unusable` | The member map slot naming an undeclared parameter, a `body` slot without a request body (OA31-054), or the required parameter or body it has no slot for (OA31-055) |
 | `parameter-limit` | How many parameters the request names, and `limits.reference_steps` |
-| `parameter-required-absent` | The required parameter given no value (OA31-055, OA31-061) |
+| `parameter-required-absent` | The required parameter given no value, including why an empty object sends nothing under a style (OA31-055, OA31-061) |
 | `parameter-undeclared` | The parameter the operation does not declare in that location, and the ones it declares (OA31-053) |
 | `parameter-unsendable` | The optional parameter a value for which cannot be sent, and the rule (OA31-059, OA31-063, OA31-067, OA31-071, OA31-072, OA31-074, OA31-108, OA31-109) |
-| `parameter-value-unsendable` | The parameter, by `in` and name (a header's in lowercase), and the one cause its value cannot be sent: the rule or the limit and its bound |
+| `parameter-value-unsendable` | The parameter by `in` and name, with header names in lowercase, and the rule or limit and its bound. For a nested object member with no serialization under a style, the message names that member (OA31-059) |
 | `path-concrete-collision` | The binding's path and the Paths key without templates its expansion reaches (OA31-092) |
 | `path-dot-segment` | The path whose expansion holds a `.` or `..` segment (OA31-068) |
 | `path-segment-empty` | The path parameter whose expansion is an empty segment (OA31-068) |

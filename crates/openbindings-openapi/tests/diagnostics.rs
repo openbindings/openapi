@@ -60,6 +60,67 @@ fn input(text: &str) -> JsonValue {
 }
 
 #[tokio::test]
+async fn a_style_parameter_explains_an_empty_object_or_names_a_nested_member() {
+    let document = json!({"openapi":"3.1.2","info":{"title":"Pets","version":"1"},
+    "servers":[{"url":ORIGIN}],"paths":{"/json/pets":{"get":{
+        "operationId":"listPets","parameters":[{"name":"pageable","in":"query",
+            "required":true,"schema":{"type":"object","properties":{
+                "page":{"type":"integer","minimum":0},
+                "size":{"type":"integer","minimum":1},
+                "sort":{"type":"array","items":{"type":"string"}}
+            }}}],"responses":{"204":{"description":"empty"}}
+    }}}});
+    let data = sdk::source_data(&document, None);
+    let binding =
+        json!({"path":"/json/pets","method":"get","input":{"query":{"pageable":"pageable"}}});
+    let seen = Seen::default();
+    let provider = OpenApi::default().with_transport(host(seen.clone()));
+    for (value, code, sentence) in [
+        (
+            r#"{"pageable":{}}"#,
+            "parameter-required-absent",
+            "The query parameter \"pageable\" is required, and an empty object sends nothing under a style (OA31-055, OA31-061).",
+        ),
+        (
+            r#"{"pageable":{"page":0,"sort":["a,desc","b"]}}"#,
+            "parameter-value-unsendable",
+            "The query parameter \"pageable\" holds a value that cannot be sent: the object member \"sort\" has no serialization under a style because its value is an array, an object or null (OA31-059).",
+        ),
+    ] {
+        let request = sdk::request(KIND_31, &data, &binding, None);
+        let (result, why) = sdk::diagnosed(&provider, request, &[value]).await;
+        assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+        let why = why.unwrap();
+        assert_eq!(sdk::openapi(&why).refusal().unwrap().code(), code);
+        assert_eq!(why.to_string(), sentence);
+    }
+    let mut constant = binding.clone();
+    constant["input"]["query"]["pageable"] = json!({"const":{}});
+    let request = sdk::request(KIND_31, &data, &constant, None);
+    let openbindings_openapi::Preflight::Refused(why) = provider
+        .preflight_details(&request, &CancellationToken::new())
+        .unwrap()
+    else {
+        panic!("expected a refusal of the empty constant");
+    };
+    assert_eq!(why.code(), "parameter-required-absent");
+    assert_eq!(
+        why.message(),
+        Some(
+            "The binding's member map gives the required query parameter \"pageable\" an empty object, which sends nothing under a style (OA31-055, OA31-061)."
+        )
+    );
+    assert!(seen.borrow().is_empty());
+
+    let request = sdk::request(KIND_31, &data, &binding, None);
+    let (result, why) =
+        sdk::diagnosed(&provider, request, &[r#"{"pageable":{"page":0,"size":2}}"#]).await;
+    assert!(result.is_ok());
+    assert!(why.is_none());
+    assert!(seen.borrow()[0].target.ends_with("?page=0&size=2"));
+}
+
+#[tokio::test]
 async fn a_refusal_has_a_static_reason_outside_the_portable_record() {
     let items = json!({"path": "/items/{id}", "method": "get"});
     let secured = json!({"path": "/secured", "method": "get"});

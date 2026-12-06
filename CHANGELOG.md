@@ -8,6 +8,8 @@
   whether the description supplies a cookie API key for context (panel 7 row 9, A20).
 - Pull reports separately when the `default` response supplies the whole output or
   contributes alongside declared 2xx responses (A5, AL-112).
+- Style parameter refusals explain empty objects and name nested object members that
+  cannot be serialized (A13, OA31-059, OA31-061).
 
 - Pull writes `responseMedia` for a single concrete success representation. Existing
   bindings get a proposal adding it. Exact 2xx and `2XX` media take precedence over

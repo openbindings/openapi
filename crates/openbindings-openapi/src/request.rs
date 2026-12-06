@@ -16,7 +16,10 @@ use crate::{
 use dynamic_openapi_client::{Limits, ParameterLocation, RequestBuilder, exact::Value};
 use openbindings::{JsonKind, JsonRef, JsonValue, WorkControl};
 use openbindings_invocation::InvocationError;
-use std::{borrow::Cow, collections::BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 /// The request content's value.
 pub(crate) enum Body<'a> {
@@ -424,7 +427,7 @@ pub(crate) fn parameters(
     input: RequestBuilder,
 ) -> Result<(RequestBuilder, Totals), Stop> {
     let mut input = Some(input);
-    let (defined, totals) = checked(native, profile, limits, control, |location, name, value| {
+    let (values, totals) = checked(native, profile, limits, control, |location, name, value| {
         input = input.take().map(|input| {
             if location == ParameterLocation::Header {
                 input.sensitive_parameter(location, name, &HeaderParameter(value))
@@ -438,15 +441,18 @@ pub(crate) fn parameters(
     for (location, name) in profile.required() {
         #[cfg(test)]
         EXAMINED.with(|e| e.set(e.get() + 1));
-        if !defined.contains(&(location, Cow::Borrowed(name))) {
-            return Err(refused_because(
-                "parameter-required-absent",
-                format!(
-                    "The {location} parameter {} is required, and the request gives it no value (OA31-055, OA31-061).",
-                    quoted(name)
-                ),
-            ));
-        }
+        let cause = match values.get(&(location, Cow::Borrowed(name))) {
+            Some(Presence::Defined) => continue,
+            Some(Presence::EmptyObject) => "an empty object sends nothing under a style",
+            None => "the request gives it no value",
+        };
+        return Err(refused_because(
+            "parameter-required-absent",
+            format!(
+                "The {location} parameter {} is required, and {cause} (OA31-055, OA31-061).",
+                quoted(name)
+            ),
+        ));
     }
     match (&native.body, &profile.body, input) {
         (Some(_), None, _) => Err(body_undeclared("The request gives a body")),
@@ -514,7 +520,7 @@ pub(crate) fn constants(
     limits: &Limits,
     control: &dyn WorkControl,
 ) -> Result<Totals, Stop> {
-    let (defined, totals) = checked(constants, profile, limits, control, |_, _, _| {})?;
+    let (values, totals) = checked(constants, profile, limits, control, |_, _, _| {})?;
     for (location, name, _) in &constants.parameters {
         let compared = if *location == "header" {
             Cow::Owned(name.to_ascii_lowercase())
@@ -527,15 +533,22 @@ pub(crate) fn constants(
             .and_then(|declared| declared.get(compared.as_ref()))
             .copied()
             .unwrap_or(false);
-        if required && !defined.contains(&(*location, compared.clone())) {
-            return Err(refused_because(
-                "parameter-required-absent",
-                format!(
-                    "The binding's member map gives the required {location} parameter {} a constant that gives no value: null, [] or {{}} (OA31-055, OA31-061).",
-                    quoted(&compared)
-                ),
-            ));
+        if !required {
+            continue;
         }
+        let slot = (*location, compared);
+        let cause = match values.get(&slot) {
+            Some(Presence::Defined) => continue,
+            Some(Presence::EmptyObject) => "an empty object, which sends nothing under a style",
+            None => "a constant that gives no value: null, [] or {}",
+        };
+        return Err(refused_because(
+            "parameter-required-absent",
+            format!(
+                "The binding's member map gives the required {location} parameter {} {cause} (OA31-055, OA31-061).",
+                quoted(&slot.1)
+            ),
+        ));
     }
     match (&constants.body, &profile.body) {
         (Some(_), None) => Err(body_undeclared(
@@ -545,8 +558,14 @@ pub(crate) fn constants(
     }
 }
 
-/// The parameters that contribute something, by location and the name they compare by.
-type Defined<'n> = BTreeSet<(&'static str, Cow<'n, str>)>;
+enum Presence {
+    Defined,
+    EmptyObject,
+}
+
+/// The parameters that contribute something or supply an empty style object, by location
+/// and the name they compare by.
+type ParameterValues<'n> = BTreeMap<(&'static str, Cow<'n, str>), Presence>;
 
 /// Each of the native request's parameters checked and serialized in turn, given to `place`
 /// in its location with the exact value the client takes, after the checks that need no
@@ -554,7 +573,7 @@ type Defined<'n> = BTreeSet<(&'static str, Cow<'n, str>)>;
 /// empty array and an empty object are undefined in the style branch and contribute nothing; a value with a
 /// style is a scalar, or an array or object of scalars; a `content` parameter's value is
 /// its representation; and a path value that would be an empty segment cannot be sent.
-/// Returns the parameters that contribute something, by location and compared name, and
+/// Returns which parameters contribute something or supply empty style objects, and
 /// what the client counts of their names and values ([`Totals`]).
 fn checked<'n>(
     native: &Native<'n>,
@@ -562,7 +581,7 @@ fn checked<'n>(
     limits: &Limits,
     control: &dyn WorkControl,
     mut place: impl FnMut(ParameterLocation, &str, &Value),
-) -> Result<(Defined<'n>, Totals), Stop> {
+) -> Result<(ParameterValues<'n>, Totals), Stop> {
     // This implementation's bound on the parameters one request names, which OA31-006
     // permits.
     if native.parameters.len() > limits.reference_steps {
@@ -577,9 +596,9 @@ fn checked<'n>(
     }
     let mut totals = Totals::default();
     // The parameters that contribute something: a null value, an empty array and an empty
-    // object are undefined (RFC 6570 section 2.3) and contribute nothing.
-    // Kept as a set, so checking each required parameter against them is one lookup.
-    let mut defined = BTreeSet::new();
+    // object are undefined (RFC 6570 section 2.3) and contribute nothing. Remember empty
+    // objects to explain why a required parameter supplied as one is still undefined.
+    let mut values = BTreeMap::new();
     // Every supplied header member by its name compared ignoring ASCII case, undefined ones
     // included: two equal names cannot be sent, whatever their values.
     let mut headers = BTreeSet::new();
@@ -625,6 +644,11 @@ fn checked<'n>(
             .copied();
         // OA31-061 defines empty values only for the style branch.
         if content.is_none() && undefined(*value) {
+            if value.kind() == JsonKind::Object {
+                values
+                    .entry((*location, compared))
+                    .or_insert(Presence::EmptyObject);
+            }
             continue;
         }
         if let Some(unsent) = profile.unsendable.get(&(*location, compared.to_string())) {
@@ -660,7 +684,7 @@ fn checked<'n>(
                 ),
             ));
         }
-        defined.insert((*location, compared));
+        values.insert((*location, compared), Presence::Defined);
         let parameter_location = match *location {
             "path" => ParameterLocation::Path,
             "query" => ParameterLocation::Query,
@@ -743,7 +767,7 @@ fn checked<'n>(
         totals.value(&value);
         place(parameter_location, name, &value);
     }
-    Ok((defined, totals))
+    Ok((values, totals))
 }
 
 /// The parameters the target declares in `location`, as a refusal of an undeclared one
@@ -1242,11 +1266,19 @@ fn canonical<'v>(
     // A scalar's text, escaped under `allowReserved` when it is a string that holds a kept
     // character, and the JSON text the client reads for it: a string's own token unless
     // escaping changed it, then the escaped string's.
-    let scalar_of = |value: JsonRef<'v>| -> Result<(Cow<'v, str>, Option<String>), ValueProblem> {
+    let scalar_of = |value: JsonRef<'v>,
+                     member: Option<&str>|
+     -> Result<(Cow<'v, str>, Option<String>), ValueProblem> {
         let scalar = self::text(value, chars).ok_or_else(|| match value.kind() {
             JsonKind::Number => numeral(limits),
             JsonKind::String => SURROGATE.into(),
-            _ => NESTED.into(),
+            _ => match member {
+                Some(name) => format!(
+                    "the object member {} has no serialization under a style because its value is an array, an object or null (OA31-059)",
+                    quoted(name)
+                ).into(),
+                None => NESTED.into(),
+            },
         })?;
         if reserved
             && value.kind() == JsonKind::String
@@ -1275,7 +1307,7 @@ fn canonical<'v>(
                 if item.as_str().is_some_and(delimited) {
                     return Err(HEADER_DELIMITER.into());
                 }
-                let (scalar, json) = scalar_of(item)?;
+                let (scalar, json) = scalar_of(item, None)?;
                 charge(&scalar)?;
                 push(&mut text, item, &scalar, json);
                 if header {
@@ -1305,8 +1337,8 @@ fn canonical<'v>(
                 }
                 text.push_str(member.name.text());
                 text.push(':');
-                let (scalar, json) = scalar_of(member.value)?;
                 let name = member.name.as_str().unwrap_or_default();
+                let (scalar, json) = scalar_of(member.value, Some(name))?;
                 charge(name)?;
                 charge(&scalar)?;
                 push(&mut text, member.value, &scalar, json);
@@ -1319,7 +1351,7 @@ fn canonical<'v>(
             text
         }
         _ => {
-            let (scalar, json) = scalar_of(value)?;
+            let (scalar, json) = scalar_of(value, None)?;
             charge(&scalar)?;
             let mut text = String::new();
             push(&mut text, value, &scalar, json);
