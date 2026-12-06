@@ -674,6 +674,27 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
         );
         assert!(row["message"].as_str().unwrap().contains("IMAGE/JPEG"));
 
+        let media = &mut renamed["sources"][sdk::SOURCE]["data"]["document"]["paths"]["/upload"]["post"]
+            ["requestBody"]["content"]["multipart/form-data"];
+        media["schema"]["properties"]["second"] = photo.clone();
+        media["encoding"]["second"] = media["encoding"]["file"].clone();
+        let refreshed = sdk::pull_document(
+            &OpenApi::default(),
+            sdk::conformant(&renamed.to_string()),
+            sdk::SOURCE,
+        )
+        .await
+        .ok()
+        .unwrap();
+        let result = sdk::result_json(&refreshed.result);
+        let row = &result["report"]["existing"][0];
+        assert_eq!(
+            row["proposal"]["data"]["partMedia"],
+            json!({"file":"image/png","second":"image/png"}),
+            "{row}"
+        );
+        assert!(row["message"].as_str().unwrap().contains("IMAGE/JPEG"));
+
         api["paths"]["/upload"] = upload("image/*, application/*+json");
         let omitted = report(kind, &api).await["omitted"][0].clone();
         assert_eq!(omitted["status"], "excluded", "{omitted}");
@@ -691,6 +712,11 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
             .as_object_mut()
             .unwrap()
             .remove("input");
+        obi["operations"]["jsonUpload"] = obi["operations"]["upload"].clone();
+        obi["bindings"]["jsonUpload.api"] = obi["bindings"]["upload.api"].clone();
+        obi["bindings"]["jsonUpload.api"]["operation"] = json!("jsonUpload");
+        obi["bindings"]["jsonUpload.api"]["data"]["partMedia"]["photo"] =
+            json!("application/sample+json");
         let recheck = sdk::pull_document(
             &OpenApi::default(),
             sdk::conformant(&obi.to_string()),
@@ -700,7 +726,20 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
         .ok()
         .unwrap();
         let result = sdk::result_json(&recheck.result);
-        let proposal = &result["report"]["existing"][0]["proposal"];
+        let rows = result["report"]["existing"].as_array().unwrap();
+        let proposal =
+            |binding: &str| &rows.iter().find(|row| row["binding"] == binding).unwrap()["proposal"];
+        let json_proposal = proposal("jsonUpload.api");
+        assert_eq!(
+            json_proposal["data"]["partMedia"]["photo"],
+            "application/sample+json"
+        );
+        assert!(
+            json_proposal["input"]["properties"]["body"]["properties"]["photo"]
+                .get("contentEncoding")
+                .is_none()
+        );
+        let proposal = proposal("upload.api");
         assert_eq!(
             proposal["data"]["partMedia"],
             json!({"photo":"IMAGE/JPEG"}),
@@ -1227,7 +1266,10 @@ async fn a_response_media_choice_names_the_other_success_media() {
             json!({"/image":{"get":{"responses":{"200":{"description":"image","content":{"image/png":{},"image/jpeg":{}}}}}}}),
             json!({}),
         );
-        let run = sdk::pulled(&OpenApi::default(), kind, &sdk::source_data(&doc, None)).await;
+        let run = sdk::pull_new(&OpenApi::default(), kind, &sdk::source_data(&doc, None))
+            .await
+            .ok()
+            .unwrap();
         let mut obi: Value = serde_json_compat::from_str(&run.text()).unwrap();
         obi["bindings"]["get_image.api"]["data"]
             .as_object_mut()
@@ -1253,7 +1295,7 @@ async fn a_response_media_choice_names_the_other_success_media() {
                 .unwrap()
                 .contains("image/png")
         );
-        let entry = added(&sdk::result_json(&run)["report"], "get_image");
+        let entry = added(&sdk::result_json(&run.result)["report"], "get_image");
         assert!(entry["lossy"].as_array().unwrap().iter().any(|n| n["reasonCode"] == "openbindings.openapi.response-media-chosen" &&
             n["message"].as_str().unwrap().contains(r#"chose "image/jpeg" for successful response content. The other declared media are "image/png""#)));
     }
