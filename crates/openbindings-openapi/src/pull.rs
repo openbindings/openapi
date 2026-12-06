@@ -2305,42 +2305,44 @@ impl<'a> Pull<'a> {
                 self.needed.extend(reached.iter().cloned());
                 (key.to_owned(), false)
             }
-            Some(existing) => match self.reuse(&existing, index) {
-                // The binding realizes the existing operation and carries no schema, so the
-                // report relies only on the entries the comparison kept as leaves.
-                (Verdict::Same, leaves) => {
-                    self.reached.extend(leaves);
-                    (existing.key().to_owned(), true)
-                }
-                (Verdict::Different, _) => {
-                    let mut matched = None;
-                    if existing.key() != key {
-                        for (old, _) in unmatched.iter().filter(|(b, target)| {
-                            matches!(target, targets::Bound::Absent)
-                                && b.operation_key() == existing.key()
-                        }) {
-                            if let Some(fixed) = self.mapped_candidate(old, index)? {
-                                if matched.is_some() {
-                                    matched = None;
-                                    break;
-                                }
-                                matched = Some(fixed);
+            Some(existing) => {
+                let mut matched = None;
+                if existing.key() != key {
+                    for (old, _) in unmatched.iter().filter(|(b, target)| {
+                        matches!(target, targets::Bound::Absent)
+                            && b.operation_key() == existing.key()
+                    }) {
+                        if let Some(fixed) = self.mapped_candidate(old, index)? {
+                            if matched.is_some() {
+                                matched = None;
+                                break;
                             }
+                            matched = Some(fixed);
                         }
                     }
-                    if let Some(fixed) = matched {
-                        data = fixed.text().to_owned();
-                        self.reached.extend(reached.iter().cloned());
-                        (existing.key().to_owned(), true)
-                    } else {
-                        self.reached.extend(reached.iter().cloned());
-                        return self.conflict(key, &existing, index);
+                }
+                if let Some(fixed) = matched {
+                    data = fixed.text().to_owned();
+                    self.reached.extend(reached.iter().cloned());
+                } else {
+                    match self.reuse(&existing, index) {
+                        (Verdict::Same, leaves) => self.reached.extend(leaves),
+                        (Verdict::Different, _) => {
+                            self.reached.extend(reached.iter().cloned());
+                            return self.conflict(key, &existing, index);
+                        }
+                        (Verdict::Unassessed, _) => {
+                            return self.omit(
+                                Some(key),
+                                "comparison-unavailable",
+                                COMPARISON,
+                                unit,
+                            );
+                        }
                     }
                 }
-                (Verdict::Unassessed, _) => {
-                    return self.omit(Some(key), "comparison-unavailable", COMPARISON, unit);
-                }
-            },
+                (existing.key().to_owned(), true)
+            }
         };
         if !reused {
             self.reached.extend(reached);

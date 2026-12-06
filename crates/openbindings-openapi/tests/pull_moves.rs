@@ -904,3 +904,28 @@ async fn a_compound_move_keeps_the_callers_member_and_schema_names() {
         assert_eq!(binding["data"]["path"], "/new");
     }
 }
+
+#[tokio::test]
+async fn an_alias_preserves_a_member_map_even_when_the_default_input_has_the_same_shape() {
+    for (kind, version) in KINDS {
+        let mut search = target("search", &[]);
+        search["parameters"] = json!([
+            {"in":"query","name":"first","schema":{"type":"string"}},
+            {"in":"query","name":"last","schema":{"type":"string"}}
+        ]);
+        let (_, mut doc, _) = pull(
+            &document(kind, version, json!({"/old":{"get":search}})),
+            None,
+        )
+        .await;
+        let mapped = json!({"first":"last","last":"first"});
+        doc["bindings"]["search.api"]["data"]["input"]["query"] = mapped.clone();
+        doc["operations"]["search"]["aliases"] = json!(["lookup"]);
+        search["operationId"] = json!("lookup");
+        replace_paths(&mut doc, json!({"/new":{"get":search}}));
+        let (result, _, _) = pull(&doc, None).await;
+        let binding = &result["additions"]["bindings"]["lookup.api"];
+        assert_eq!(binding["operation"], "search", "{result}");
+        assert_eq!(binding["data"]["input"]["query"], mapped, "{result}");
+    }
+}
