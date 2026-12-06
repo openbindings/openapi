@@ -271,6 +271,27 @@ async fn malformed_response_media_dependencies_are_excluded_at_their_declaration
 }
 
 #[tokio::test]
+async fn an_unrecognized_description_failure_reports_an_implementation_limit() {
+    let doc = description(
+        "3.1.2",
+        json!({"/input":{"post":{"requestBody":"oops","responses":empty()}}}),
+        json!({}),
+    );
+    let result = report(KIND_31, &doc).await;
+    let row = omitted(&result, "/paths/~1input/post");
+    assert_eq!(row["status"], "implementation-unsupported", "{row}");
+    assert!(row.get("rule").is_none());
+    assert_eq!(
+        row["message"],
+        "This implementation could not read a declaration the operation depends on."
+    );
+    assert_eq!(
+        row["details"]["declaration"],
+        "/paths/~1input/post/requestBody"
+    );
+}
+
+#[tokio::test]
 async fn a_30_mutual_tls_scheme_is_malformed_and_disables_only_its_alternative() {
     // OA30-024: OAS 3.0.4 defines no mutualTLS scheme, so an alternative naming one is
     // unusable; alone it leaves the target excluded, beside an anonymous one it does not.

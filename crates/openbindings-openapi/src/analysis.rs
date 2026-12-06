@@ -509,15 +509,6 @@ pub(crate) fn response_defect(
     None
 }
 
-/// Explain a client description failure without including source identities or byte ranges.
-pub(crate) fn description_failure(operation: &Operation) -> Option<String> {
-    let diagnostic = operation.describe().err()?;
-    Some(format!(
-        "The client could not describe a declaration the operation depends on (OA31-023). Its diagnostic code is {:?}.",
-        diagnostic.code()
-    ))
-}
-
 /// A parameter one list of a target holds twice (OA31-029).
 pub(crate) struct Repeated {
     /// Whether the Operation Object's list holds it, else the Path Item's.

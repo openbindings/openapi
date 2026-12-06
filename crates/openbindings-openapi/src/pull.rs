@@ -2841,11 +2841,6 @@ fn explain_with_resources(
                 return Ok((said.to_owned(), needs));
             }
         }
-        "operation-description-unavailable" => {
-            if let Some(said) = analysis::description_failure(operation) {
-                return Ok((said, needs));
-            }
-        }
         "security-alternative-unusable" | "security-scheme-excluded" | "security-unimplemented" => {
             if let Some(said) = analysis::unusable_security(document, operation, reason, control)? {
                 add(&said);
@@ -2916,7 +2911,7 @@ pub(crate) fn profile_message(reason: &str) -> &'static str {
 const KIND_RULES: [(&str, &str); 4] = [
     (
         "operation-description-unavailable",
-        "The client could not describe a declaration the operation depends on (OA31-023).",
+        "This implementation could not read a declaration the operation depends on.",
     ),
     (
         "server-profile-unimplemented",
