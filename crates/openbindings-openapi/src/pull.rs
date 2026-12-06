@@ -316,38 +316,53 @@ impl<T> OpenApi<T> {
                 Err(_) => None,
             });
         }
-        // Two bindings of the same operation can select different representations of a range.
-        // Give each distinct selection its own offered schema and comparison index.
+        let matches =
+            targets::match_bindings(request, key_prefix, &prepared, &projections, control)?;
+        // Bindings of a matched target can send different body representations.
         let mut binding_projections = BTreeMap::new();
         let mut selections = BTreeMap::new();
-        for binding in interface
-            .bindings()
-            .into_iter()
-            .flatten()
-            .filter(|b| b.source_key() == request.source())
-        {
+        for (binding, target) in &matches.bindings {
             check(control)?;
-            let Some(raw) = binding.data().filter(|v| v.get("partMedia").is_some()) else {
+            let targets::Bound::Target(index, _) = target else {
                 continue;
             };
-            let Ok(data) = BindingData::read(raw.view()) else {
+            let unit = &prepared.units[*index];
+            let Some(raw) = binding
+                .data()
+                .filter(|v| v.get("media").is_some() || v.get("partMedia").is_some())
+            else {
                 continue;
             };
-            let Some((index, unit)) = prepared.unit(data.path, data.method) else {
+            let Ok(mut data) = BindingData::read(raw.view()) else {
                 continue;
             };
             let Ok(profile) = &unit.profile else { continue };
             let Some(body) = &profile.body else { continue };
-            if body.range_selection(data.media).is_none()
-                || !part_entries(data.part_media)
-                    .all(|(name, choice)| body.matches_part_media(data.media, name, choice))
+            let Some(selected) = body.selection(data.media) else {
+                continue;
+            };
+            let default = projections[*index].as_ref().and_then(|p| p.as_ref().ok());
+            let different_media = data.media.is_some()
+                && default.is_none_or(|p| {
+                    let written = p.data.get("media").and_then(|m| m.as_str());
+                    body.selection(written) != Some(selected)
+                });
+            if !part_entries(data.part_media)
+                .all(|(name, choice)| body.matches_part_media(data.media, name, choice))
             {
+                // Project the selected key with its defaults. Judgment can then repair
+                // the entries that the current Encoding Objects no longer admit.
+                data.part_media = None;
+            }
+            let parts_select_range =
+                data.part_media.is_some() && body.range_only_selection(selected);
+            if !different_media && !parts_select_range {
                 continue;
             }
             let selection = (
-                index,
+                *index,
                 data.media.map(str::to_owned),
-                data.part_media.unwrap().text().to_owned(),
+                data.part_media.map(|p| p.text().to_owned()),
             );
             let variant = if let Some(&variant) = selections.get(&selection) {
                 variant
@@ -373,7 +388,6 @@ impl<T> OpenApi<T> {
             projections,
             relocated,
         )?;
-        let matches = pull.match_targets()?;
         for index in 0..prepared.units.len() {
             check(control)?;
             if !matches.bound.contains(&index) {
@@ -466,8 +480,7 @@ impl Proposal {
 enum Why {
     /// Its projected schema, or one it reaches, leaves part of a source schema out.
     Lossy,
-    /// The binding's media applies a declared key other than the one pull projects the body
-    /// under, so pull has no schema for the body it sends.
+    /// Pull cannot project a body under the media selected by this binding.
     Media,
     PartMedia,
     /// It is an optional request body pull cannot send under its declared media, which it
@@ -517,7 +530,7 @@ fn unjudged_notes(unjudged: &BTreeMap<String, Why>, output: bool) -> Vec<(&'stat
             Why::Media => (
                 "input-map-not-assessed",
                 format!(
-                    "The binding's media applies a declared key other than the one this implementation projects the body under, so it leaves the operation's input {members} unjudged."
+                    "Pull cannot project a body under the binding's selected media, so it leaves the operation's input {members} unjudged."
                 ),
             ),
             Why::PartMedia => (
@@ -878,55 +891,6 @@ impl<'a> Pull<'a> {
         projection::closure(keys, &self.relocated)
     }
 
-    /// Reserve exact and template matches first. An operationId can claim only a
-    /// remaining target whose offer would use the absent binding's own key.
-    fn match_targets(&self) -> Result<targets::Matches, Error> {
-        let mut matches = targets::Matches::default();
-        let templates = targets::templates(self.prepared);
-        for binding in self
-            .interface
-            .bindings()
-            .into_iter()
-            .flatten()
-            .filter(|b| b.source_key() == self.source)
-        {
-            check(self.control)?;
-            let target = targets::find(self.prepared, &templates, &binding);
-            if let targets::Bound::Target(index, _) = target {
-                matches.bound.insert(index);
-            }
-            matches.bindings.push((binding, target));
-        }
-        let mut moved = BTreeMap::new();
-        let suffix = format!(".{}", self.source);
-        for (binding, target) in &mut matches.bindings {
-            if matches!(target, targets::Bound::Absent)
-                && let Some(id) = binding
-                    .key()
-                    .strip_suffix(&suffix)
-                    .and_then(|key| key.strip_prefix(self.key_prefix))
-            {
-                moved.insert(id, target);
-            }
-        }
-        if !moved.is_empty() {
-            for (index, unit) in self.prepared.units.iter().enumerate() {
-                check(self.control)?;
-                if !matches.bound.contains(&index)
-                    && matches!(self.projections[index], Some(Ok(_)))
-                    && unit.key_note.is_none()
-                    && let Some(id) = unit.key.as_deref()
-                    && let Some(target) = moved.get_mut(id)
-                    && unit.operation.id().as_deref() == Some(id)
-                {
-                    **target = targets::Bound::Target(index, targets::Identity::OperationId);
-                    matches.bound.insert(index);
-                }
-            }
-        }
-        Ok(matches)
-    }
-
     fn account_existing(
         &mut self,
         bindings: Vec<(openbindings::Binding, targets::Bound)>,
@@ -1234,6 +1198,7 @@ impl<'a> Pull<'a> {
         &self,
         binding: &openbindings::Binding,
         raw: &JsonValue,
+        target: usize,
         index: usize,
     ) -> Result<Option<JsonValue>, Error> {
         let Some(parts) = raw.get("partMedia") else {
@@ -1242,7 +1207,7 @@ impl<'a> Pull<'a> {
         let Some(Ok(projection)) = &self.projections[index] else {
             return Ok(None);
         };
-        let Some(body) = self.prepared.units[index]
+        let Some(body) = self.prepared.units[target]
             .profile
             .as_ref()
             .ok()
@@ -1311,11 +1276,7 @@ impl<'a> Pull<'a> {
     ) -> Result<BTreeMap<&'static str, Json>, Error> {
         let unit = &self.prepared.units[target];
         let held = binding.data().expect("matched binding has target data");
-        let renamed = if index == target {
-            self.rename_part(binding, &held, index)?
-        } else {
-            None
-        };
+        let renamed = self.rename_part(binding, &held, target, index)?;
         let original = renamed.as_ref().unwrap_or(&held);
         let data = match BindingData::read(original.view()) {
             Err(Unacted::Invalid(_)) => {
@@ -1416,8 +1377,7 @@ impl<'a> Pull<'a> {
             (original, data)
         };
         let operation = binding.operation();
-        // Keep an author's spelling of pull's media choice. A different declared key
-        // sends a body pull did not project, so the input side then belongs to the author.
+        // Preserve the binding's spelling of the representation used for this projection.
         let authored_media = keeps_media(&data);
         let other_key = !authored_media
             && data
@@ -1447,7 +1407,15 @@ impl<'a> Pull<'a> {
             .input
             .filter(|map| generated_map(*map, projection, profile));
         let written = written.or_else(|| {
-            (index != target && data.input.is_none())
+            if index == target || data.input.is_some() {
+                return None;
+            }
+            let range_parts = data.part_media.is_some()
+                && profile.body.as_ref().is_some_and(|body| {
+                    body.selection(data.media)
+                        .is_some_and(|selected| body.range_only_selection(selected))
+                });
+            (operation.input().is_none() || range_parts)
                 .then(|| projection.data.get("input"))
                 .flatten()
         });

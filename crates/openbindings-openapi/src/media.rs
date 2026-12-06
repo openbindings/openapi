@@ -838,15 +838,11 @@ impl RequestMedia {
         Media::parse(media)
             .is_some_and(|m| m.concrete() && !matches!(self.applicable(&m), Ok(None)))
     }
-    /// Whether a binding's `media` applies the declared key a body is sent under with
-    /// `chosen`, the `media` a pull writes, or `None` for the kinds' own choice: the same
-    /// key, under another spelling such as `text/plain; charset=utf-8` for `text/plain`.
+    /// Whether the binding sends the representation pull projected under the same key.
+    /// Parameters may differ, as with `text/plain; charset=utf-8` for `text/plain`.
     pub fn applies_chosen(&self, media: &str, chosen: Option<&str>) -> bool {
-        self.matches(media)
-            && matches!(
-                (self.elect_key(Some(media)), self.elect_key(chosen)),
-                (Some((_, applied)), Some((_, key))) if applied == key
-            )
+        self.selection(Some(media))
+            .is_some_and(|binding| self.selection(chosen) == Some(binding))
     }
     /// The `Content-Type` a body is sent with, from the binding's `media` when it names
     /// one, with the applicable key's position; or `None` when no body can be sent: the
@@ -940,13 +936,20 @@ impl RequestMedia {
         let (sent, index) = self.elect_key(media)?;
         self.projected_at(sent, index, part_media)
     }
-    /// A range-only multipart declaration for which the binding supplies a representation.
-    pub fn range_selection(&self, media: Option<&str>) -> Option<(Option<String>, usize, Row)> {
+    /// The applicable declared key and wire representation for an authored request.
+    /// One wildcard key may select different content table rows.
+    pub fn selection(&self, media: Option<&str>) -> Option<(usize, Row)> {
         let (sent, index) = self.elect_key(media)?;
-        let selected = Media::parse(sent)?;
-        (selected.is("multipart", "form-data")
-            && crate::form::range_only_part(self.form(index)).is_some())
-        .then(|| (media.map(str::to_owned), index, Row::Multipart))
+        let parsed = Media::parse(sent)?;
+        let row = parsed.row();
+        (parsed.client_reads()
+            && !parsed.charset_unsendable()
+            && (row != Row::Multipart
+                || parsed.is("multipart", "form-data") && crate::form::client_charset(sent)))
+        .then_some((index, row))
+    }
+    pub fn range_only_selection(&self, (index, row): (usize, Row)) -> bool {
+        row == Row::Multipart && crate::form::range_only_part(self.form(index)).is_some()
     }
     pub fn matches_part_media(&self, media: Option<&str>, name: &str, choice: &str) -> bool {
         self.elect(media).is_some_and(|(sent, form)| {

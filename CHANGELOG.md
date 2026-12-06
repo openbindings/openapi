@@ -11,6 +11,10 @@
   and can use their declared security alternatives, including root security and
   anonymous access (A2, OA30-023).
 
+- Pull judges each binding's body under its selected request media. Applying the
+  proposal writes the input for that representation and keeps the binding's
+  media spelling and authored body member name (A20, OA31-033).
+
 - Pull names success media choices, constant parameters, malformed media keys,
   conflicting paths and unavailable security alternatives. OA31-023 document
   defects have stable explanations and declaration pointers (A3, A4, A9, A11-A13).

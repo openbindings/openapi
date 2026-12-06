@@ -1820,13 +1820,11 @@ member map is one pull writes: `body` named `body`, and each parameter slot its
 parameter's own name, qualified by location or not, or a constant where
 pull now writes a constant for that parameter, of any value, or where the target no longer
 declares it. Any other constant may be an author's restriction of the request, such as one
-fixing an optional `tenant`, so its member map is the author's and kept. A `media` that
-applies the declared key pull's projection sends the body under (OA31-033), such as
-`text/plain; charset=utf-8` beside a sole `text/plain` key, is the author's spelling of
-pull's own choice: it is kept as written and never makes the binding stale. A `media`
-applying another declared key sends a body pull did not project, so the input side is
-then the author's. The
-output side is pull's when the binding has no `output` or `failure`. A side an author
+fixing an optional `tenant`, so its member map is the author's and kept. When the binding names `media`, pull uses the most specific matching
+request content key (OA31-033) and the representation the binding sends. Each binding
+can select its own body schema for the same target. Pull keeps the authored spelling,
+including parameters such as `charset=utf-8`, and proposes input changes under that
+binding's body member. The output side is pull's when the binding has no `output` or `failure`. A side an author
 shaped is kept as written, and pull proposes for it only what the wire now requires.
 
 An author's member map is also judged through itself: the input it gives the target now is
@@ -1856,8 +1854,7 @@ output is judged only when it equals what the 2xx gives.
 
 A side is judged around each member pull cannot judge: one whose projected schema, or a
 schema it reaches, leaves part of a source schema out, and a body member pull has no schema
-for, because the binding's `media` applies another declared key than the one pull projects,
-or the optional body is one it cannot send. Pull compares the side with each such member's
+for because it cannot project the selected representation or send the optional body. Pull compares the side with each such member's
 schema set to `{}` on both, where the operation's schema is an object holding no reference
 or applicator that could also describe it. When only those members differ, the binding is
 `unassessed`, its message naming each; when another part differs, the binding is `stale`,

@@ -1442,7 +1442,9 @@ impl<'a> Projector<'a> {
             let chosen = if profile.trace {
                 None
             } else if let Some(binding) = binding {
-                requested.range_selection(binding.media)
+                requested
+                    .selection(binding.media)
+                    .map(|(index, row)| (binding.media.map(str::to_owned), index, row))
             } else {
                 requested.choose(self.control)?
             };
@@ -1492,7 +1494,8 @@ impl<'a> Projector<'a> {
                 }));
             }
             let (written, index, row) = chosen.unwrap_or((None, usize::MAX, Row::Other));
-            if projected.is_some()
+            if binding.is_none()
+                && projected.is_some()
                 && let Some(note) = requested.election_note(written.as_deref(), index)
             {
                 self.charge(note.len())?;
@@ -1679,7 +1682,7 @@ impl<'a> Projector<'a> {
         if let Some(media) = &media {
             data.push(("media", J::str(media)));
         }
-        if !part_choices.is_empty() || binding.is_some() {
+        if !part_choices.is_empty() || binding.and_then(|b| b.part_media).is_some() {
             let mut parts: Vec<_> = part_choices
                 .iter()
                 .map(|part| (part.name.clone(), J::str(&part.media)))

@@ -21,7 +21,9 @@ kinds; the earlier `local.openapi-json-probe.r1`, `local.openapi30-json-probe.r1
 `local.openapi-3.1.r2` and `local.openapi-3.0.r2` labels are retired and refused. Source
 data carries the entry `document`, embedded as a JSON object or as JSON text, and an
 optional `location`; binding data carries `path`, lowercase `method` and, where the
-declarations do not decide it, the request `media`. Both are closed but for `x-` members.
+declarations do not decide it, the request `media`. When a binding names a request
+media type, pull judges its body against the selected representation. Both source
+and binding data are closed but for `x-` members.
 An operation's input is the native request, or a member map in the binding names the
 input member that fills each slot; an output member map can likewise place a 2xx's
 content and header fields in one object. A call reads context `server` and `security`,
