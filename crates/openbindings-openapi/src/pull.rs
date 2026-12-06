@@ -1289,6 +1289,7 @@ impl<'a> Pull<'a> {
             &operation,
             &proposal,
             identity,
+            self.control,
         ));
         let mut fields = BTreeMap::new();
         if let Some(data) = proposal.data {
@@ -2158,7 +2159,7 @@ impl<'a> Pull<'a> {
         let mut schemas = Vec::new();
         while let Some((from, to)) = work.pop() {
             check(self.control)?;
-            let (Some(relocated), Some(held)) =
+            let (Some(relocated), Some(old_schema)) =
                 (self.relocated.get(&from), self.interface.schema(&to))
             else {
                 continue;
@@ -2174,7 +2175,7 @@ impl<'a> Pull<'a> {
             let offered = self
                 .offer_at(&format!("/schemas/{from}"))
                 .expect("relocated schema");
-            let held = self.original.schema(held.json());
+            let held = self.original.schema(old_schema.json());
             let (mut verdict, mut leaves) = if from == to {
                 self.schema_verdict(&from)
             } else {
@@ -2210,7 +2211,6 @@ impl<'a> Pull<'a> {
                     } else {
                         (relocated.schema.as_str(), relocated.refs.clone())
                     };
-                    let before = held.schema().view();
                     let after = renamed
                         .as_ref()
                         .map_or(offered.schema(), |side| &side.value)
@@ -2223,7 +2223,8 @@ impl<'a> Pull<'a> {
                             change = change.max(self.schema_change(direction, &held, &offered)?);
                         }
                     }
-                    let message = schema_differences("The proposed schema", before, after);
+                    let message =
+                        schema_differences("The proposed schema", &old_schema, after, self.control);
                     let refs = projection::closure(refs, &self.relocated);
                     self.room(schema.len())?;
                     let proposal = object(BTreeMap::from([("schema", Json(schema.to_owned()))]))?;
@@ -2517,6 +2518,7 @@ fn stale_said(
     operation: &openbindings::Operation,
     proposal: &Proposal,
     identity: targets::Identity,
+    control: &dyn WorkControl,
 ) -> String {
     let mut said = Vec::new();
     if let Some(data) = &proposal.data
@@ -2539,11 +2541,7 @@ fn stale_said(
         if let Some(schema) = schema
             && let Ok(new) = JsonValue::parse(schema.as_bytes())
         {
-            said.push(schema_changes(
-                side,
-                existing.map(|s| s.json()).as_ref().map(JsonValue::view),
-                new.view(),
-            ));
+            said.push(schema_changes(side, existing.as_ref(), new.view(), control));
         }
     }
     if proposal.remove_output {
@@ -2668,17 +2666,41 @@ fn data_changes(old: JsonRef<'_>, new: JsonRef<'_>, identity: targets::Identity)
 /// What changes between an operation's input or output (`side`) and the schema a pull
 /// proposes: the members its object schema gains, loses or changes, and the members it now
 /// requires or no longer requires. Other differences name the changed keyword.
-fn schema_changes(side: &str, old: Option<JsonRef<'_>>, new: JsonRef<'_>) -> String {
+fn schema_changes(
+    side: &str,
+    old: Option<&openbindings::Schema>,
+    new: JsonRef<'_>,
+    control: &dyn WorkControl,
+) -> String {
     let Some(old) = old else {
         return format!("The operation gains an {side}.");
     };
-    schema_differences(&format!("The operation's {side}"), old, new)
+    schema_differences(&format!("The operation's {side}"), old, new, control)
 }
 
 /// Report JSON Pointers relative to the two schemas. Keep the changed required
 /// names beside their keyword. The stack visits only corresponding objects.
-fn schema_differences(subject: &str, old: JsonRef<'_>, new: JsonRef<'_>) -> String {
-    let mut work = vec![(String::new(), Some(old), Some(new))];
+fn schema_differences(
+    subject: &str,
+    schema: &openbindings::Schema,
+    new: JsonRef<'_>,
+    control: &dyn WorkControl,
+) -> String {
+    let old = schema.json();
+    let inventory = std::cell::OnceCell::new();
+    let schema_position = |path: &str| {
+        path.is_empty()
+            || inventory
+                .get_or_init(|| {
+                    schema
+                        .environment(&Default::default(), &Default::default(), control)
+                        .ok()
+                        .map(|e| e.root())
+                })
+                .as_ref()
+                .is_some_and(|root| path.parse().is_ok_and(|p| root.subschema_at(&p).is_ok()))
+    };
+    let mut work = vec![(String::new(), Some(old.view()), Some(new))];
     let mut changes = Vec::new();
     while let Some((path, old, new)) = work.pop() {
         if changes.len() > 6 {
@@ -2706,6 +2728,14 @@ fn schema_differences(subject: &str, old: JsonRef<'_>, new: JsonRef<'_>) -> Stri
                     .filter_map(|m| m.name.as_str())
                     .collect();
                 for key in keys.into_iter().rev() {
+                    // Apply carries an old annotation at a surviving schema object.
+                    // In a properties map or a literal the same spelling is data.
+                    if (through::annotation(key) || matches!(key, "$schema" | "discriminator"))
+                        && a.get(key).is_some()
+                        && schema_position(&path)
+                    {
+                        continue;
+                    }
                     let token = key.replace('~', "~0").replace('/', "~1");
                     work.push((format!("{path}/{token}"), a.get(key), b.get(key)));
                 }

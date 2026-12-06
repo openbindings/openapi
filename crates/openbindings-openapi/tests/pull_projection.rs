@@ -2624,3 +2624,30 @@ async fn content_parameter_members_keep_json_and_text_schemas() {
         );
     }
 }
+
+#[tokio::test]
+async fn the_stale_row_keeps_authored_annotations_and_reports_properties_named_like_them() {
+    let mut api = parse(STORAGE);
+    let sku = &mut api["components"]["schemas"]["Sku"];
+    *sku = json!({"type":"object","properties":{"description":{"type":"string"}}});
+    let document = adopted(KIND_31, &api.to_string()).await;
+    let document = edit(
+        &document,
+        &[Edit::set(
+            &["schemas", "Sku", "description"],
+            value(&json!("Our stock item")),
+        )],
+    );
+    api["components"]["schemas"]["Sku"]["properties"] = json!({"updatedAt":{"type":"string"}});
+    let (result, _) = report(described(&document, &api)).await;
+    let message = entry(&result, "Sku")["message"].as_str().unwrap();
+    assert!(
+        message.contains(r#"removes "/properties/description""#),
+        "{message}"
+    );
+    assert!(
+        message.contains(r#"adds "/properties/updatedAt""#),
+        "{message}"
+    );
+    assert!(!message.contains(r#""/description""#), "{message}");
+}
