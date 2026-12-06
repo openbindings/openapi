@@ -776,3 +776,35 @@ async fn ambiguous_or_unsendable_slot_moves_keep_the_ordinary_repair() {
         assert!(repaired["cookie"].get("warehouse").is_none());
     }
 }
+
+#[tokio::test]
+async fn a_renumbered_operation_leaves_the_old_binding_key_occupied() {
+    for (kind, version) in KINDS {
+        let (_, mut doc, _) = pull(
+            &document(kind, version, json!({"/old":{"get":target("list_1",&[])}})),
+            None,
+        )
+        .await;
+        replace_paths(
+            &mut doc,
+            json!({"/old":{"get":target("list_2",&[])},"/new":{"get":target("list_1",&[])}}),
+        );
+        let (result, _, complete) = pull(&doc, None).await;
+        assert!(!complete);
+        let row = &result["report"]["omitted"][0];
+        assert_eq!(row["details"]["binding"], "bindings/list_1.api");
+        assert_eq!(row["status"], "implementation-unsupported");
+        assert!(
+            row["message"]
+                .as_str()
+                .unwrap()
+                .contains("Rename that binding or pull with --prefix")
+        );
+        let (prefixed, _, _) = pull(&doc, Some("new_")).await;
+        assert!(
+            prefixed["additions"]["bindings"]
+                .get("new_list_1.api")
+                .is_some()
+        );
+    }
+}

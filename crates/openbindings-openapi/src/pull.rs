@@ -1682,7 +1682,7 @@ impl<'a> Pull<'a> {
         // binding and its source, which may be this one's own unmatched binding.
         if let Some(holder) = self.interface.binding(&binding_key) {
             let message = format!(
-                "The document already has binding {binding_key}, bound to source {}, under this target's generated key.",
+                "The generated binding key {binding_key} is already held by a binding of source {}. Rename that binding or pull with --prefix to give this target a different key.",
                 holder.source_key()
             );
             return self.omit_with_details(

@@ -852,7 +852,7 @@ async fn an_occupied_binding_key_is_disclosed_not_renamed() {
     // The report names the binding that holds the key, and its source.
     assert_eq!(
         omitted["message"],
-        "The document already has binding health.api, bound to source other, under this target's generated key."
+        "The generated binding key health.api is already held by a binding of source other. Rename that binding or pull with --prefix to give this target a different key."
     );
     assert_eq!(omitted["details"]["binding"], "bindings/health.api");
     assert_eq!(sdk::added(&pulled.result).len(), 2);
