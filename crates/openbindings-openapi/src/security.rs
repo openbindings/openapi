@@ -426,13 +426,13 @@ pub(crate) fn select<'p>(
             }
         }
     }
-    let offer = |message: &str| {
+    let offer = |message: &str, reason: Option<&str>| {
         let usable: Vec<_> = alternatives
             .iter()
             .filter(|(_, index)| usable(profile, *index, destination, options))
             .collect();
         if usable.is_empty() {
-            return refused_because("security-unusable", UNUSABLE.to_owned());
+            return refused_because("security-unusable", reason.unwrap_or(UNUSABLE).to_owned());
         }
         if let Err(stop) = check_totals(
             usable
@@ -459,7 +459,7 @@ pub(crate) fn select<'p>(
             let chosen = alternatives
                 .iter()
                 .find(|(names, _)| names.iter().eq(set.iter()))
-                .ok_or_else(|| offer(UNMATCHED))?;
+                .ok_or_else(|| offer(UNMATCHED, None))?;
             if !usable(profile, chosen.1, destination, options) {
                 let alternative = &profile.security[chosen.1.expect("anonymous is usable")];
                 let reason = if alternative.defects.is_empty() {
@@ -472,9 +472,12 @@ pub(crate) fn select<'p>(
                         .collect::<Vec<_>>()
                         .join(", and ")
                 };
-                return Err(offer(&format!(
-                    "The chosen security alternative is unusable because {reason}. Choose a usable alternative for "
-                )));
+                let reason =
+                    format!("The chosen security alternative is unusable because {reason}.");
+                return Err(offer(
+                    &format!("{reason} Choose a usable alternative for "),
+                    Some(&reason),
+                ));
             }
             chosen
         }
@@ -485,12 +488,12 @@ pub(crate) fn select<'p>(
                     && names.iter().all(|name| credential(name).is_some())
             });
             match (satisfied.next(), satisfied.next()) {
-                (Some(_), Some(_)) => return Err(offer(SELECT)),
+                (Some(_), Some(_)) => return Err(offer(SELECT, None)),
                 (Some(one), None) => one,
                 (None, _) => alternatives
                     .iter()
                     .find(|(names, _)| names.is_empty())
-                    .ok_or_else(|| offer(MISSING))?,
+                    .ok_or_else(|| offer(MISSING, None))?,
             }
         }
     };

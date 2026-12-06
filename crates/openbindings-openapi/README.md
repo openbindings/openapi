@@ -943,6 +943,8 @@ most one value.
   lowercase name, joins repeated field lines with `, ` in the order received, and leaves
   out `set-cookie`, `connection`, `keep-alive`, `transfer-encoding`, `te`, `trailer`,
   `upgrade`, `content-length`, `content-encoding` and every field `Connection` nominates.
+  Pull reports `output-header-unexposed` for each mapped field the view always omits.
+  Validation hosts can read these warnings with `unexposed_output_headers`.
   A value that is not an object under `"*"`, or a spread member sharing a header member's
   name, completes with `openbindings.openapi.response`. The status is never available,
   and nothing is evaluated. The map shapes only a 2xx.
@@ -1657,7 +1659,9 @@ alternative naming an http scheme other than basic or bearer under `OA31-098`
 (`security-scheme-excluded`), every effective server of another scheme than `http` or
 `https`, when the host accepts no base URL of the caller's own in their place, under
 `OA31-093` (`server-scheme-excluded`), and a required parameter whose style
-combination OAS marks `n/a` under `OA31-059` (`parameter-style-unusable`). Every other
+combination OAS marks `n/a` under `OA31-059` (`parameter-style-unusable`). A required
+`deepObject` parameter whose schema declares an array is excluded under the same
+rule (`deep-object-array-unusable`). Every other
 target a kind rule makes unusable, by a "cannot be sent" pin or an unusable declaration,
 is left out by that rule too, and reported `excluded` under it, since the source-puller
 interface keeps `implementation-unsupported` for what the kind admits and this

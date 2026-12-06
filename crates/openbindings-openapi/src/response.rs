@@ -459,7 +459,12 @@ fn value(
     {
         return Err(unreadable(format!(
             "its media type {} does not match the binding's responseMedia {} (OA31-117)",
-            crate::stop::quoted(&String::from_utf8_lossy(received)),
+            crate::stop::quoted(
+                &received
+                    .iter()
+                    .map(|&octet| char::from(octet))
+                    .collect::<String>()
+            ),
             crate::stop::quoted(&selected.canonical())
         )));
     }

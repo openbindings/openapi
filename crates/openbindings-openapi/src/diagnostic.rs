@@ -171,6 +171,14 @@ fn client_message(cause: &Diagnostic) -> String {
             ),
         };
     }
+    if matches!(
+        cause.reason(),
+        Some(DiagnosticReason::Host(
+            crate::diagnostics::HostRefusal::Configuration
+        ))
+    ) {
+        return "native client construction failed. Check the additional TLS trust certificates and host TLS availability".into();
+    }
     match cause.code() {
         Code::HostCapability => "the HTTP host cannot faithfully send this request",
         Code::InvalidHostEvidence => {

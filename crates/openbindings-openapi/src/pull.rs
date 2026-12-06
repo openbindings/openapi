@@ -1019,9 +1019,16 @@ impl<'a> Pull<'a> {
         };
         let retargeted = match identity {
             targets::Identity::Exact => None,
-            targets::Identity::Template | targets::Identity::OperationId
-                if data.input.is_some() || matches!(identity, targets::Identity::Template) =>
-            {
+            targets::Identity::OperationId if data.input.is_none() => {
+                let fixed = with_authored(
+                    original.view(),
+                    projection.data.view(),
+                    keeps_media(&data),
+                    keeps_response(&data),
+                )?;
+                Some(JsonValue::parse(fixed).map_err(limit)?)
+            }
+            targets::Identity::Template | targets::Identity::OperationId => {
                 let (path, method) = unit.target();
                 let Some(fixed) = targets::rename_slots(
                     &original,
@@ -1037,15 +1044,6 @@ impl<'a> Pull<'a> {
                     );
                 };
                 Some(fixed)
-            }
-            targets::Identity::OperationId | targets::Identity::Template => {
-                let fixed = with_authored(
-                    original.view(),
-                    projection.data.view(),
-                    keeps_media(&data),
-                    keeps_response(&data),
-                )?;
-                Some(JsonValue::parse(fixed).map_err(limit)?)
             }
         };
         let (raw, data) = if let Some(fixed) = &retargeted {

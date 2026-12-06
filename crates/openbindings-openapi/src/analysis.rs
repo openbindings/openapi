@@ -1689,6 +1689,7 @@ fn alternatives(
     use crate::security::{Alternative, Family};
     use dynamic_openapi_client::inspect::SecurityScheme;
     let entry = document.entry_resource();
+    let source_id = document.root().source_context().id;
     let mut security = Vec::with_capacity(d.security.len());
     for a in &d.security {
         let mut alternative = Alternative::default();
@@ -1701,8 +1702,7 @@ fn alternatives(
             defects.push(Defect::Undefined(name.clone()));
         }
         for r in &a.requirements {
-            let declared_here =
-                r.declaration.target.source_context().id == document.root().source_context().id;
+            let declared_here = r.declaration.target.source_context().id == source_id;
             let (family, location, name) = match &r.scheme {
                 SecurityScheme::Bearer { .. } => (Family::Bearer, "header", "authorization"),
                 SecurityScheme::OAuth2 { flows } => {
@@ -1965,8 +1965,7 @@ fn oauth2(
         .into_iter()
         .find_map(|name| flow(name)?.token_url.clone())
         .and_then(|url| {
-            let reference = fluent_uri::UriRef::parse(url.as_str()).ok()?;
-            if reference.scheme().is_some() {
+            if url::Url::parse(&url).is_ok() {
                 Some(url)
             } else {
                 dynamic_openapi_client::uri::resolve(&url, base?).ok()

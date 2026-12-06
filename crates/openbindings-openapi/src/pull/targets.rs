@@ -74,6 +74,9 @@ pub(super) fn rename_slots(
     let mut old = analysis::template_names(data.path);
     let mut new = analysis::template_names(path);
     let mut renamed: BTreeMap<&str, JsonRef<'_>> = BTreeMap::new();
+    if template_only && slots.is_none() {
+        return Ok(None);
+    }
     if !template_only {
         // A route move can reorder or add variables. Preserve each surviving name
         // first. Only pair renamed variables when the remaining positions correspond.
