@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- Pull leaves out operations whose required parameter or form body has no sendable styled value. It names the member and checks alternative request media (A2, A3, OA31-059).
+
 - Propose removing an existing `responseMedia` that matches a success media type
   when a fresh pull omits the selector because their outputs agree. The match
   includes selectors that omit declared parameters (panel 9 row 12(a), A9,

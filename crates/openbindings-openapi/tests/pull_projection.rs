@@ -3578,68 +3578,64 @@ async fn resolved_forms_keep_the_required_styled_members_of_each_schema() {
         }
         let held = pulled(kind, &api.to_string()).await;
         let offer = Offer::new(&held);
-        assert!(
-            !offer
-                .losses("form")
-                .iter()
-                .any(|code| code.ends_with("form-member-not-sendable"))
-        );
-        assert!(satisfies(
-            &held.document,
-            "form",
-            false,
-            r#"{"payload":{"tags":[],"filter":"x"}}"#
-        ));
-        for missing in [
-            r#"{"payload":{"tags":[]}}"#,
-            r#"{"payload":{"filter":"x"}}"#,
-        ] {
-            assert!(!satisfies(&held.document, "form", false, missing));
-        }
+        assert!(offer.operation("form").is_null());
+        assert_eq!(offer.result["report"]["omitted"][0]["rule"], "OA31-059");
     }
 }
 
 #[tokio::test]
-async fn required_deep_object_members_keep_the_declared_input_and_name_the_unsendable_value() {
+async fn required_unsendable_style_values_exclude_only_the_affected_targets() {
     for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
-        let schema = json!({"type":"object","required":["sort"],"properties":{
-            "page":{"type":"integer"},"sort":{"type":"array","items":{"type":"string"}}}});
-        let api = json!({"openapi":version,"info":{"title":"Paging","version":"1"},"paths":{
-            "/books":{"post":{"operationId":"books","parameters":[
-                {"in":"query","name":"pageable","required":true,"style":"deepObject","explode":true,"schema":schema},
-                {"in":"query","name":"optional","style":"deepObject","explode":true,"schema":schema}],
-                "requestBody":{"required":true,"content":{"application/x-www-form-urlencoded":{
-                    "schema":{"type":"object","required":["filter"],"properties":{"filter":schema}},
-                    "encoding":{"filter":{"style":"deepObject","explode":true}}}}},
-                "responses":{"204":{"description":"ok"}}}}}});
+        let schema = json!({"type":"object","required":["address"],"properties":{"address":{"type":"object"}}});
+        let form = json!({"schema":{"type":"object","required":["billing"],"properties":{"billing":schema}},
+            "encoding":{"billing":{"style":"deepObject","explode":true}}});
+        let ok = json!({"204":{"description":"ok"}});
+        let mut api = json!({"openapi":version,"info":{"title":"Style","version":"1"},"paths":{}});
+        for (key, param) in [
+            (
+                "deep",
+                json!({"name":"filter","in":"query","required":true,"style":"deepObject","explode":true,"schema":schema}),
+            ),
+            (
+                "array",
+                json!({"name":"timeline","in":"query","required":true,"schema":{"type":"array","items":{"type":"object"}}}),
+            ),
+        ] {
+            api["paths"][format!("/{key}")]["get"] =
+                json!({"operationId":key,"parameters":[param],"responses":ok});
+        }
+        for (key, required) in [
+            ("blocked", true),
+            ("optional", false),
+            ("alternative", true),
+        ] {
+            let mut content = json!({"application/x-www-form-urlencoded":form});
+            if key == "alternative" {
+                content["text/plain"] = json!({"schema":{"type":"string"}});
+            }
+            api["paths"][format!("/{key}")]["post"] = json!({"operationId":key,"requestBody":{"required":required,"content":content},"responses":ok});
+        }
         let held = pulled(kind, &api.to_string()).await;
         let offer = Offer::new(&held);
-        let value = json!({"sort":["a"],"page":1});
-        assert!(satisfies(
-            &held.document,
-            "books",
-            false,
-            &json!({"pageable":value,"payload":{"filter":value}}).to_string()
-        ));
-        assert!(
-            offer.operation("books")["input"]["properties"]
-                .get("optional")
-                .is_none()
-        );
-        for label in [
-            r#"the query parameter "pageable""#,
-            r#"the form member "filter""#,
-            r#"optional query parameter "optional""#,
+        let omitted = offer.result["report"]["omitted"].as_array().unwrap();
+        assert_eq!(omitted.len(), 3, "{omitted:?}");
+        for (op, names) in [
+            ("deep", &["filter", "address"][..]),
+            ("array", &["timeline"][..]),
+            ("blocked", &["billing", "address"][..]),
         ] {
+            let row = omitted
+                .iter()
+                .find(|r| r["item"] == format!("operations/{op}"))
+                .unwrap();
+            assert_eq!(row["rule"], "OA31-059");
             assert!(
-                offer.loss_entries("books").iter().any(|loss| {
-                    let message = loss["message"].as_str().unwrap();
-                    message.contains(label)
-                        && message.contains(r#"required deepObject member "sort""#)
-                }),
-                "{:?}",
-                offer.loss_entries("books")
+                names
+                    .iter()
+                    .all(|name| row["message"].as_str().unwrap().contains(name))
             );
         }
+        assert!(offer.data("optional")["input"].get("body").is_none());
+        assert_eq!(offer.data("alternative")["media"], "text/plain");
     }
 }

@@ -76,11 +76,16 @@ const MEDIA_EXCLUDED_MESSAGE: &str = "The request body is required and declares 
 /// kind incorporates each rule but OA30-009, its own. A reason several rules decide names
 /// the one that applies to the target ([`analysis::unusable_parameter`]); the rule here is
 /// the first of them. With what the report says.
-const EXCLUSIONS: [(&str, &str, &str); 29] = [
+const EXCLUSIONS: [(&str, &str, &str); 30] = [
     (
         "deep-object-shape-unusable",
         "OA31-059",
         "A required deepObject parameter admits no object. Only an object can be sent under this style (OA31-059).",
+    ),
+    (
+        "required-style-value-unsendable",
+        "OA31-059",
+        "A required value cannot be sent under its declared style (OA31-059).",
     ),
     (MEDIA_EXCLUDED, "OA31-073", MEDIA_EXCLUDED_MESSAGE),
     (FORM_NON_OBJECT, "OA31-073", NON_OBJECT_MESSAGE),
@@ -378,7 +383,11 @@ impl<T> OpenApi<T> {
                 variant
             } else {
                 let projected = projector.project(unit, profile, request, response)?;
-                if projected.is_err() && data.part_media.is_none() {
+                if projected
+                    .as_ref()
+                    .is_err_and(|reason| reason.message.is_none())
+                    && data.part_media.is_none()
+                {
                     continue;
                 }
                 let variant = projections.len();
@@ -740,7 +749,7 @@ struct Pull<'a> {
     control: &'a CancellationToken,
     options: &'a crate::Options,
     /// Each target's projection, by its position; `None` for an unsupported target.
-    projections: Vec<Option<Result<Projection, &'static str>>>,
+    projections: Vec<Option<Result<Projection, projection::Omission>>>,
     relocated: BTreeMap<String, Relocated>,
     /// The original document, against which its schemas' references resolve.
     original: ComparisonContext,
@@ -798,7 +807,7 @@ impl<'a> Pull<'a> {
         prepared: &'a analysis::Prepared,
         control: &'a CancellationToken,
         options: &'a crate::Options,
-        projections: Vec<Option<Result<Projection, &'static str>>>,
+        projections: Vec<Option<Result<Projection, projection::Omission>>>,
         relocated: BTreeMap<String, Relocated>,
     ) -> Result<Self, Error> {
         // One document holding every offer, so the comparisons select its nodes and their
@@ -1575,7 +1584,7 @@ impl<'a> Pull<'a> {
             Some(Ok(projection)) => projection,
             Some(Err(reason))
                 if matches!(
-                    *reason,
+                    reason.code,
                     FORM_CONTENT_TYPE | FORM_HEADER | FORM_PART | projection::FORM_UNIMPLEMENTED
                 ) && let Some(parts) = data.part_media
                     && let Some(body) = &profile.body =>
@@ -1596,9 +1605,14 @@ impl<'a> Pull<'a> {
                 } else {
                     None
                 };
-                return unassessed(reason, message.as_deref().unwrap_or("Pull cannot project the form with the binding's selected media and partMedia choices."));
+                return unassessed(reason.code, message.as_deref().unwrap_or("Pull cannot project the form with the binding's selected media and partMedia choices."));
             }
-            Some(Err(reason)) => return unassessed(reason, &self.explained(unit, reason)?),
+            Some(Err(reason)) => {
+                return match &reason.message {
+                    Some(message) => unassessed(reason.code, message),
+                    None => unassessed(reason.code, &self.explained(unit, reason.code)?),
+                };
+            }
             None => return unassessed("profile-unsupported", PROFILE_UNSUPPORTED),
         };
         let mut proposal = Proposal::default();
@@ -2322,7 +2336,11 @@ impl<'a> Pull<'a> {
         };
         let key = key.as_deref();
         let projection = match (&unit.profile, &self.projections[index]) {
-            (Err(reason), _) | (Ok(_), Some(Err(reason))) => {
+            (Ok(_), Some(Err(reason))) if reason.message.is_some() => {
+                let message = reason.message.clone().unwrap();
+                return self.omit(key, reason.code, &message, unit);
+            }
+            (Err(reason), _) | (Ok(_), Some(Err(projection::Omission { code: reason, .. }))) => {
                 let (message, needs) =
                     explain_with_resources(self.prepared, unit, reason, self.control)?;
                 self.missing_files.extend(needs.resources.iter().cloned());

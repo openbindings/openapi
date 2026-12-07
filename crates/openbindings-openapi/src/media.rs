@@ -1093,8 +1093,11 @@ impl RequestMedia {
     pub fn choose(
         &self,
         control: &dyn WorkControl,
+        skipped: &std::collections::BTreeSet<usize>,
     ) -> Result<Option<(Option<String>, usize, Row)>, Error> {
-        if let Some((sent, index)) = self.elect_key(None) {
+        if let Some((sent, index)) = self.elect_key(None)
+            && !skipped.contains(&index)
+        {
             let Some(parsed) = Media::parse(sent) else {
                 return Ok(None);
             };
@@ -1121,7 +1124,7 @@ impl RequestMedia {
                 }
                 crate::check(control)?;
                 let sent = key.written.trim_matches([' ', '\t']);
-                if offered(sent, index, row) {
+                if !skipped.contains(&index) && offered(sent, index, row) {
                     return Ok(Some((Some(sent.to_owned()), index, row)));
                 }
             }
@@ -1145,7 +1148,7 @@ impl RequestMedia {
             let Some(row) = Media::parse(sent).map(|m| m.row()) else {
                 continue;
             };
-            if offered(sent, index, row) {
+            if !skipped.contains(&index) && offered(sent, index, row) {
                 return Ok(Some((Some(sent.to_owned()), index, row)));
             }
         }
@@ -1240,7 +1243,10 @@ mod tests {
         let bound = 2 * K * (K.ilog2() as usize + 1);
         assert!(compared <= bound, "{compared} comparisons for {K} keys");
         KEYS.with(|c| c.set(0));
-        assert!(matches!(declared.choose(&Running), Ok(None)));
+        assert!(matches!(
+            declared.choose(&Running, &Default::default()),
+            Ok(None)
+        ));
         let chosen = KEYS.with(std::cell::Cell::get);
         assert!(
             chosen <= 4 * K,
@@ -1252,7 +1258,7 @@ mod tests {
         assert!(media(&repeated).unusable());
         // Both stop when the caller cancels.
         assert!(RequestMedia::from_keys(keys.iter().copied(), &Cancelled).is_err());
-        assert!(declared.choose(&Cancelled).is_err());
+        assert!(declared.choose(&Cancelled, &Default::default()).is_err());
     }
 
     fn media(keys: &[&str]) -> RequestMedia {

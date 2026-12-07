@@ -28,7 +28,7 @@ pub(super) fn match_bindings(
     request: &PullRequest,
     key_prefix: &str,
     prepared: &analysis::Prepared,
-    projections: &[Option<Result<Projection, &'static str>>],
+    projections: &[Option<Result<Projection, crate::projection::Omission>>],
     control: &CancellationToken,
 ) -> Result<Matches, Error> {
     let mut matches = Matches::default();
@@ -74,7 +74,13 @@ pub(super) fn match_bindings(
                 && let Some((target, has_parts)) = moved.get_mut(id)
                 && (matches!(projections[index], Some(Ok(_)))
                     || *has_parts
-                        && matches!(projections[index], Some(Err(super::FORM_CONTENT_TYPE))))
+                        && matches!(
+                            projections[index],
+                            Some(Err(crate::projection::Omission {
+                                code: super::FORM_CONTENT_TYPE,
+                                ..
+                            }))
+                        ))
                 && unit.operation.id().as_deref() == Some(id)
             {
                 **target = Bound::Target(index, Identity::OperationId);

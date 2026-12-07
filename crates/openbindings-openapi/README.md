@@ -1737,7 +1737,9 @@ alternative naming an http scheme other than basic or bearer under `OA31-098`
 `OA31-093` (`server-scheme-excluded`), and a required parameter whose style
 combination OAS marks `n/a` under `OA31-059` (`parameter-style-unusable`). A required
 `deepObject` parameter whose schema excludes every object is excluded under the same
-rule (`deep-object-shape-unusable`). When such a parameter is optional, pull leaves
+rule (`deep-object-shape-unusable`). Pull also excludes a target when a required styled
+parameter or required form body has no sendable value (`required-style-value-unsendable`).
+It names the parameter or form member and the shape that the style cannot write. When such a parameter is optional, pull leaves
 it out. An optional deepObject form member whose schema excludes every object,
 including a union of arrays and strings, is left out with `form-member-not-sendable`. Every other
 target a kind rule makes unusable, by a "cannot be sent" pin or an unusable declaration,
