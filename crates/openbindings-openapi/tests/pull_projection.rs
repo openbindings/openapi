@@ -3790,3 +3790,53 @@ async fn json_cookie_disclosures_distinguish_empty_objects_and_nullable_values()
         ));
     }
 }
+
+#[tokio::test]
+async fn style_disclosures_follow_the_member_map_and_escape_pointer_tokens() {
+    let object = json!({"type":"object","properties":{"t/~":{"type":"array","items":{"type":"string"}},"keep":{"type":"integer"}}});
+    let style = json!({"style":"deepObject","explode":true});
+    let api = json!({"openapi":"3.1.2","info":{"title":"Fields","version":"1"},"paths":{"/f":{"post":{"operationId":"f",
+        "parameters":[{"in":"query","name":"v","style":"deepObject","explode":true,"schema":object}],
+        "requestBody":{"content":{"application/x-www-form-urlencoded":{"schema":{"type":"object","properties":{"v":object,"omit":{"type":"string"}}},"encoding":{"v":style,"omit":style}}}},
+        "responses":{"204":{"description":"ok"}}}}}});
+    let held = pulled(KIND_31, &api.to_string()).await;
+    let pointers = |notes: &[Value]| -> std::collections::BTreeSet<String> {
+        notes
+            .iter()
+            .filter_map(|n| n["details"]["inputPointer"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let offer = Offer::new(&held);
+    assert_eq!(
+        pointers(offer.loss_entries("f")),
+        ["/v/t~1~0", "/payload/v/t~1~0", "/payload/omit"]
+            .map(str::to_owned)
+            .into()
+    );
+    for (map, expected) in [
+        (
+            json!({"body":"p/","query":{"v":"x~"}}),
+            vec!["/x~0/t~1~0", "/p~1/v/t~1~0", "/p~1/omit"],
+        ),
+        (
+            json!({"body":"*","query":{"v":"v"}}),
+            vec!["/v/t~1~0", "/omit"],
+        ),
+        (json!({}), vec![]),
+    ] {
+        let changed = edit(
+            &held.document,
+            &[Edit::set(
+                &["bindings", "f.api", "data", "input"],
+                value(&map),
+            )],
+        );
+        let (checked, _) = report(changed).await;
+        let got = pointers(entry(&checked, "f.api")["notices"].as_array().unwrap());
+        assert_eq!(
+            got,
+            expected.into_iter().map(str::to_owned).collect(),
+            "{map}"
+        );
+    }
+}

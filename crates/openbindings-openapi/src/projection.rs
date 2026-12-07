@@ -309,6 +309,16 @@ impl Omission {
     }
 }
 
+/// A styled slot and the nested member, if any, the style cannot send.
+#[derive(Clone)]
+pub(crate) struct StyleNote {
+    pub code: &'static str,
+    pub message: String,
+    pub location: &'static str,
+    pub name: String,
+    pub nested: Option<String>,
+}
+
 /// What a pull offers for one target.
 pub(crate) struct Projection {
     /// Fresh pull omitted the selector because every success representation projects alike.
@@ -345,6 +355,7 @@ pub(crate) struct Projection {
     pub legacy_binary: Vec<String>,
     pub body_reason: Option<String>,
     pub notes: Vec<(&'static str, String)>,
+    pub style_notes: Vec<StyleNote>,
     pub part_choices: Vec<crate::form::PartChoice>,
     /// The context guidance when a success response declares `Set-Cookie`.
     pub cookie_context: Option<&'static str>,
@@ -1458,6 +1469,7 @@ impl<'a> Projector<'a> {
         let mut part_choices = Vec::new();
         let mut body_reason = None;
         let mut notes = Vec::new();
+        let mut style_notes = Vec::new();
         for key in &d.ignored_response_keys {
             let message = format!(
                 "Pull ignores the undefined Responses Object key {} (OA31-023).",
@@ -1696,14 +1708,20 @@ impl<'a> Projector<'a> {
                                     )
                                 };
                                 self.charge(message.len())?;
-                                notes.push(("form-member-not-sendable", message));
+                                style_notes.push(StyleNote {
+                                    code: "form-member-not-sendable",
+                                    message,
+                                    location: "body",
+                                    name: name.clone(),
+                                    nested: None,
+                                });
                                 let required =
                                     J::obj(vec![("required", J::Arr(vec![J::str(name)]))]);
                                 excluded.push(J::obj(vec![("not", required)]));
                                 break;
                             }
                             if let Some(rule) =
-                                self.style_restriction(&shape, &format!("the {label}"), &mut notes)?
+                                self.style_restriction(&shape, "body", name, &mut style_notes)?
                             {
                                 excluded.push(J::obj(vec![(
                                     "properties",
@@ -1776,7 +1794,7 @@ impl<'a> Projector<'a> {
             body.is_some(),
             &mut input_emit,
             (&mut dropped, &mut unsent_constants),
-            &mut notes,
+            &mut style_notes,
         )?;
         let (members, slots) = match parameters {
             Ok(parts) => parts,
@@ -2001,6 +2019,7 @@ impl<'a> Projector<'a> {
             legacy_binary,
             body_reason,
             notes,
+            style_notes,
             part_choices,
             cookie_context,
             other_success_headers,
@@ -2072,16 +2091,32 @@ impl<'a> Projector<'a> {
     fn style_restriction(
         &mut self,
         shape: &StyleShape,
-        label: &str,
-        notes: &mut Vec<(&'static str, String)>,
+        location: &'static str,
+        slot: &str,
+        notes: &mut Vec<StyleNote>,
     ) -> Result<Option<J>, Error> {
+        if shape.reason.is_none() && shape.nested.is_empty() {
+            return Ok(None);
+        }
+        let name = crate::stop::quoted(slot);
+        let label = if location == "body" {
+            format!("the form member {name}")
+        } else {
+            format!("the {location} parameter {name}")
+        };
         // A required form member can still supply an undefined value (OA31-061).
         if let Some(reason) = &shape.reason {
             let message = format!(
                 "A non-empty value satisfying the schema of {label} cannot be sent because {reason} (OA31-059)."
             );
             self.charge(message.len())?;
-            notes.push(("style-member-not-sendable", message));
+            notes.push(StyleNote {
+                code: "style-member-not-sendable",
+                message,
+                location,
+                name: slot.to_owned(),
+                nested: None,
+            });
             return Ok(None);
         }
         let mut properties = Vec::new();
@@ -2091,7 +2126,13 @@ impl<'a> Projector<'a> {
                 crate::stop::quoted(name)
             );
             self.charge(message.len())?;
-            notes.push(("style-member-not-sendable", message));
+            notes.push(StyleNote {
+                code: "style-member-not-sendable",
+                message,
+                location,
+                name: slot.to_owned(),
+                nested: Some(name.clone()),
+            });
             properties.push((name.clone(), J::Bool(false)));
         }
         Ok((!properties.is_empty()).then(|| J::obj(vec![("properties", J::Obj(properties))])))
@@ -2322,7 +2363,7 @@ impl<'a> Projector<'a> {
         body: bool,
         emit: &mut Emit,
         (dropped, unsent_constants): (&mut Vec<Dropped>, &mut Vec<Dropped>),
-        notes: &mut Vec<(&'static str, String)>,
+        notes: &mut Vec<StyleNote>,
     ) -> Result<
         Result<
             (
@@ -2493,14 +2534,9 @@ impl<'a> Projector<'a> {
                             }
                         }
                     };
-                    if let Some(rule) = self.style_restriction(
-                        &shape,
-                        &format!(
-                            "the {location} parameter {}",
-                            crate::stop::quoted(param.name())
-                        ),
-                        notes,
-                    )? {
+                    if let Some(rule) =
+                        self.style_restriction(&shape, location, param.name(), notes)?
+                    {
                         schema = J::obj(vec![("allOf", J::Arr(vec![schema, rule]))]);
                     }
                     annotate(&mut schema, &param.resolved().target);

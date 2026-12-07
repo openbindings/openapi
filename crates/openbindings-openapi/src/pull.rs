@@ -1190,6 +1190,11 @@ impl<'a> Pull<'a> {
                                 ("details", object(details)?),
                             ]))?);
                         }
+                        if let Some(data) = binding.data() {
+                            for note in &projection.style_notes {
+                                notices.push(style_notice(note, data.view(), "code")?);
+                            }
+                        }
                         for (code, message) in &projection.notes {
                             // A kept selector can read a different type under the same wildcard.
                             let wildcard_json = *code == "wildcard-response-json"
@@ -1208,8 +1213,6 @@ impl<'a> Pull<'a> {
                                     "security-alternative-unavailable"
                                         | "response-key-ignored"
                                         | "text-body-type"
-                                        | "style-member-not-sendable"
-                                        | "form-member-not-sendable"
                                 )
                             {
                                 notices.push(object(BTreeMap::from([
@@ -2440,7 +2443,7 @@ impl<'a> Pull<'a> {
                 BTreeMap::from([("binding", text(&format!("bindings/{binding_key}"))?)]),
             );
         }
-        let mut data = projection.data.text().to_owned();
+        let mut data = projection.data.clone();
         let losses = projection.losses.clone();
         let dropped = projection.dropped.clone();
         let unsent_constants = projection.unsent_constants.clone();
@@ -2450,6 +2453,7 @@ impl<'a> Pull<'a> {
         let schema_needs = projection.needs.clone();
         let body_reason = projection.body_reason.clone();
         let notes = projection.notes.clone();
+        let style_notes = projection.style_notes.clone();
         let part_choices = projection.part_choices.clone();
         let cookie_context = projection.cookie_context;
         let other_success_headers = projection.other_success_headers;
@@ -2503,7 +2507,7 @@ impl<'a> Pull<'a> {
                     }
                 }
                 if let Some(fixed) = matched {
-                    data = fixed.text().to_owned();
+                    data = fixed;
                     self.reached.extend(reached.iter().cloned());
                 } else {
                     match self.reuse(&existing, index) {
@@ -2531,7 +2535,7 @@ impl<'a> Pull<'a> {
         let binding = object(BTreeMap::from([
             ("operation", text(&realized)?),
             ("source", text(self.source)?),
-            ("data", Json(data)),
+            ("data", Json(data.text().to_owned())),
         ]))?;
         self.bindings.insert(binding_key.clone(), binding);
         let mut entry = BTreeMap::from([
@@ -2542,6 +2546,7 @@ impl<'a> Pull<'a> {
             entry.insert("reused", Json::boolean(true));
         }
         if !notes.is_empty()
+            || !style_notes.is_empty()
             || !part_choices.is_empty()
             || !losses.is_empty()
             || !legacy_binary.is_empty()
@@ -2565,6 +2570,9 @@ impl<'a> Pull<'a> {
                     ),
                     ("message", text(&note)?),
                 ]))?);
+            }
+            for note in &style_notes {
+                entries.push(style_notice(note, data.view(), "reasonCode")?);
             }
             for (code, message) in &notes {
                 entries.push(object(BTreeMap::from([
@@ -4326,6 +4334,62 @@ fn limitation(prepared: &analysis::Prepared, missing: &BTreeSet<String>) -> Resu
         "details": {"inventory": {"requiredResources": resources}}
     })))
 }
+fn style_notice(
+    note: &projection::StyleNote,
+    data: JsonRef<'_>,
+    field: &'static str,
+) -> Result<Json, Error> {
+    let mut fields = BTreeMap::from([
+        (field, text(&crate::qualified(note.code))?),
+        ("message", text(&note.message)?),
+    ]);
+    if let Some(pointer) = style_pointer(note, data) {
+        fields.insert(
+            "details",
+            object(BTreeMap::from([("inputPointer", text(&pointer)?)]))?,
+        );
+    }
+    object(fields)
+}
+
+fn style_pointer(note: &projection::StyleNote, data: JsonRef<'_>) -> Option<String> {
+    use crate::request::pointer_token;
+    let body = note.location == "body";
+    let mut pointer = if let Some(map) = data.get("input") {
+        let slots = map.get(note.location)?;
+        let slot = if body { slots } else { slots.get(&note.name)? };
+        match Slot::read(slot, body)? {
+            Slot::Member(member) => format!("/{}", pointer_token(member)),
+            Slot::Const(_) => return None,
+            Slot::Rest => {
+                // A residual body cannot take a member already mapped to a parameter.
+                if LOCATIONS
+                    .iter()
+                    .filter_map(|loc| map.get(loc))
+                    .flat_map(|slots| slots.members().into_iter().flatten())
+                    .any(|slot| slot.value.as_str() == Some(note.name.as_str()))
+                {
+                    return None;
+                }
+                String::new()
+            }
+        }
+    } else if body {
+        "/body".to_owned()
+    } else {
+        format!("/{}/{}", note.location, pointer_token(&note.name))
+    };
+    if body {
+        pointer.push('/');
+        pointer.push_str(&pointer_token(&note.name));
+    }
+    if let Some(name) = &note.nested {
+        pointer.push('/');
+        pointer.push_str(&pointer_token(name));
+    }
+    Some(pointer)
+}
+
 fn unmatched(reason: &str, message: &str) -> Result<BTreeMap<&'static str, Json>, Error> {
     labelled("unmatched", reason, message)
 }
