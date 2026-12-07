@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- Count JSON values in response content without counting object names. A refused response names the maximum number of values (O38, AL-119).
+
 - OpenAPI 3.1 Base64 form inputs keep an admitted null member or item. The octet notice explains when null contributes nothing (A5, OA31-079, OA31-080).
 
 - A local protocol reference gives an untyped object its use site’s kind. Pull names the reference when a parameter target is missing or lacks schema and content (A4, OA31-020, OA31-023).

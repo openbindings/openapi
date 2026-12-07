@@ -924,7 +924,12 @@ async fn the_value_limit_names_the_dimension_that_stopped_the_call() {
         );
         let why = why.unwrap();
         assert_eq!(sdk::openapi(&why).limit(), Some(limit));
-        assert!(why.to_string().contains(limit));
+        let description = if limit == "limits.nodes" {
+            "the limit of 1024 JSON values"
+        } else {
+            limit
+        };
+        assert!(why.to_string().contains(description));
         assert_eq!(sdk::openapi(&why).response().unwrap().status(), 200);
     }
 }
