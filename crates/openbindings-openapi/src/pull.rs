@@ -363,7 +363,7 @@ impl<T> OpenApi<T> {
                     && !default.is_some_and(|p| {
                         p.shared_response && profile.responses.matches_success_content(choice)
                     })
-                    && profile.responses.broadens_key(choice)
+                    && profile.responses.matches_success_content(choice)
             });
             if !body && response.is_none() {
                 continue;

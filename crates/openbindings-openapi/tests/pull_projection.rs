@@ -1081,11 +1081,16 @@ async fn a_pull_offers_a_multipart_target_whose_every_member_can_be_sent() {
         let operations = sdk::added_operations(&pulled.result);
         let body = &operations["upload"]["input"]["properties"]["payload"]["properties"];
         let base64 = json!({"type": "string", "contentEncoding": "base64"});
-        assert_eq!(body["file"], base64, "{kind}");
+        let file = if kind == KIND_31 {
+            json!({"type":["string","null"],"contentEncoding":"base64"})
+        } else {
+            base64.clone()
+        };
+        assert_eq!(body["file"], file, "{kind}");
         assert_eq!(body["png"], base64, "{kind}");
         assert_eq!(
             body["files"],
-            json!({"type": "array", "items": base64}),
+            json!({"type": "array", "items": file}),
             "{kind}"
         );
         assert_eq!(
@@ -1308,7 +1313,7 @@ async fn a_form_urlencoded_member_sent_as_octets_is_projected_as_base64() {
     let body = &operations["send"]["input"]["properties"]["payload"]["properties"];
     assert_eq!(
         body["blob"],
-        json!({"type": "string", "contentEncoding": "base64"})
+        json!({"type": ["string","null"], "contentEncoding": "base64"})
     );
     assert_eq!(body["name"], json!({"type": "string"}));
 }
@@ -3218,6 +3223,7 @@ async fn a_media_mismatch_uses_the_status_declaration_and_the_projected_outputs(
         let api = json!({"openapi":version,"info":{"title":"Formats","version":"1"},
             "servers":[{"url":"https://example.test"}],"paths":{
             "/same":get(json!({"200":content("string")})),
+            "/profile":get(json!({"200":{"description":"ok","content":{"application/json":{"schema":{"type":"object"}},"text/html; charset=utf-8; profile=v1":{"schema":{"type":"string"}}}}})),
             "/separate":get(json!({"200":{"description":"one","content":{"application/json":{}}},
                 "201":{"description":"another","content":{(declared):{}}}})),
             "/range":get(json!({"200":{"description":"empty"},"2XX":content("integer"),"default":{"description":"fallback","content":{"text/plain":{}}}})),
@@ -3244,6 +3250,12 @@ async fn a_media_mismatch_uses_the_status_declaration_and_the_projected_outputs(
                 "Remove responseMedia to accept the declared media that share this output.",
             ),
             ("same", 200, "text/csv", undeclared),
+            (
+                "profile",
+                200,
+                "text/html; charset=utf-8; profile=v2",
+                r#"Set responseMedia to "text/html; charset=utf-8" and check the operation's output."#,
+            ),
             ("range", 200, declared, undeclared),
             ("range", 201, declared, different.as_str()),
             ("range", 201, "text/plain", undeclared),
@@ -3257,7 +3269,7 @@ async fn a_media_mismatch_uses_the_status_declaration_and_the_projected_outputs(
                 "fallback",
                 201,
                 "application/vnd.stock+json; profile=v1",
-                undeclared,
+                different.as_str(),
             ),
         ] {
             let binding = format!("get_{path}.api");
@@ -3699,5 +3711,34 @@ async fn octet_form_members_keep_null_when_their_wire_types_admit_it() {
                 "{media} {schema}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn an_authored_success_media_projects_the_selected_output() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let api = json!({"openapi":version,"info":{"title":"Widget","version":"1"},"paths":{"/widget":{"get":{"operationId":"widget","responses":{"200":{"description":"ok","content":{
+            "application/json":{"schema":{"type":"object"}},"text/plain":{"schema":{"type":"object"}}}}}}}}});
+        let held = pulled(kind, &api.to_string()).await;
+        let selected = edit(
+            &held.document,
+            &[Edit::set(
+                &["bindings", "widget.api", "data", "responseMedia"],
+                value(&json!("text/plain")),
+            )],
+        );
+        let (checked, _) = report(selected.clone()).await;
+        let row = entry(&checked, "widget.api");
+        assert_eq!(row["proposal"]["output"], json!({"type":"string"}), "{row}");
+        assert!(row["proposal"].get("data").is_none());
+        let repaired = edit(
+            &selected,
+            &[Edit::set(
+                &["operations", "widget", "output"],
+                value(&row["proposal"]["output"]),
+            )],
+        );
+        let (checked, _) = report(repaired).await;
+        assert_eq!(entry(&checked, "widget.api")["status"], "current");
     }
 }

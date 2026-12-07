@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- Pull checks the output under a binding’s selected success media. When the service changes a declared media parameter, the refusal names a selector that accepts the response (A6, O27, OA31-105).
+
 - Count JSON values in response content without counting object names. A refused response names the maximum number of values (O38, AL-119).
 
 - OpenAPI 3.1 Base64 form inputs keep an admitted null member or item. The octet notice explains when null contributes nothing (A5, OA31-079, OA31-080).

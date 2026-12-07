@@ -427,21 +427,26 @@ impl ResponseMedia {
         if !received.concrete() {
             return None;
         }
-        let (_, mut declared) = self
+        let (_, mut selector) = self
             .covering(std::iter::once(status))
             .into_iter()
             .filter_map(|key| {
                 let media = Media::parse(key)?;
-                let rank = media.response_rank(&received)?;
-                let matches = media
+                let rank = media.type_rank(&received)?;
+                let count = media
                     .parameters()
-                    .all(|(name, value)| has_parameter(name, value));
-                matches.then_some((rank, media))
+                    .filter(|(name, value)| has_parameter(name, value))
+                    .count();
+                let exact = count == media.parameters.len();
+                Some(((exact, rank, count), media))
             })
             .max_by_key(|(rank, _)| *rank)?;
-        declared.kind = received.kind;
-        declared.subtype = received.subtype;
-        Some(declared)
+        selector.kind = received.kind;
+        selector.subtype = received.subtype;
+        // Keep the constraints that both the declaration and the received type satisfy.
+        Media::parse(
+            &selector.canonical_with(|name| has_parameter(name, selector.parameter(name).unwrap())),
+        )
     }
     fn matching_keys(
         &self,
