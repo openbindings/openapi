@@ -870,8 +870,11 @@ fn indexed_component(fragment: &str, kind: Kind) -> bool {
 fn may_need_layout(root: &Value, indexed: bool, kind: Kind) -> bool {
     let json = root.raw();
     json.contains(r#""\u0023"#)
-        || json.match_indices("\"#").any(|(at, _)| {
-            let fragment = &json[at + 1..];
+        || json.match_indices('#').any(|(at, _)| {
+            if !json[..at].ends_with('"') {
+                return false;
+            }
+            let fragment = &json[at..];
             match fragment.as_bytes().get(1) {
                 Some(b'/') => {
                     let fragment = fragment.split('"').next().unwrap_or_default();

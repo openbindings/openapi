@@ -1344,6 +1344,13 @@ impl<'a> Projector<'a> {
     /// The single value a parameter's schema admits, through the references it starts with:
     /// its `const` (3.1), or the one item of its `enum`.
     fn single_value(&mut self, description: &SchemaDescription) -> Result<Option<J>, Error> {
+        let value = &description.value;
+        if value.get("$ref").is_none()
+            && value.get("enum").is_none()
+            && value.get("const").is_none()
+        {
+            return Ok(None);
+        }
         let Some(mut handle) = self.handle(&description.value) else {
             return Ok(None);
         };
@@ -2423,11 +2430,10 @@ impl<'a> Projector<'a> {
                 });
                 continue;
             }
+            let declaration = param.resolved().target;
             if location == "cookie"
                 && profile.content.get(&slot) == Some(&Some(analysis::Representation::Json))
-                && let Some(schema) = param
-                    .resolved()
-                    .target
+                && let Some(schema) = declaration
                     .get("content")
                     .and_then(|c| c.members()?.next()?.1.get("schema"))
                 && self.json_cookie_unsendable(&schema)?
@@ -2451,9 +2457,7 @@ impl<'a> Projector<'a> {
                 continue;
             }
             let description = param.schema_description();
-            let deep = param
-                .resolved()
-                .target
+            let deep = declaration
                 .get("style")
                 .is_some_and(|s| s.as_str() == Some("deepObject"));
             let shape = if let Some(schema) = &description {
@@ -2515,9 +2519,7 @@ impl<'a> Projector<'a> {
                             self.root(&description.value, Side::Request, &mut own)?
                         }
                         None => {
-                            let schema = param
-                                .resolved()
-                                .target
+                            let schema = declaration
                                 .get("content")
                                 .and_then(|c| c.members()?.next()?.1.get("schema"));
                             match (schema, profile.content.get(&slot)) {
@@ -2546,7 +2548,7 @@ impl<'a> Projector<'a> {
                     {
                         schema = J::obj(vec![("allOf", J::Arr(vec![schema, rule]))]);
                     }
-                    annotate(&mut schema, &param.resolved().target);
+                    annotate(&mut schema, &declaration);
                     Ok(schema)
                 }
             };
