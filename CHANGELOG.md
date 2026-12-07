@@ -3,6 +3,9 @@
 ## Working draft
 
 - Lock `serde_json` to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
+
+- Pull uses the native request's `body` member to repair a multipart choice when the binding has no input map (A6, review finding 12).
+
 - A nested header value refusal uses the declared header spelling in its remedy (panel 9 row 13b, review finding 11).
 
 - Preparing another target keeps the same source graph available to concurrent calls and preserves a completed inventory (O53, review finding 6).

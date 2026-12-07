@@ -467,9 +467,14 @@ fn rename_part(
     };
     let input = binding.operation().input().map(|s| s.json());
     let Some(old) = input.as_ref().and_then(|s| {
-        s.get("properties")?
-            .get(data.input?.get("body")?.as_str()?)?
-            .get("properties")
+        let member = match data.input {
+            None => "body",
+            Some(map) => match Slot::read(map.get("body")?, true)? {
+                Slot::Member(name) => name,
+                _ => return None,
+            },
+        };
+        s.get("properties")?.get(member)?.get("properties")
     }) else {
         return Ok(None);
     };

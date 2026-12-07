@@ -797,6 +797,31 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
         );
         assert!(row["message"].as_str().unwrap().contains("IMAGE/JPEG"));
 
+        let mut identity = renamed.clone();
+        identity["bindings"]["upload.api"]["data"]
+            .as_object_mut()
+            .unwrap()
+            .remove("input");
+        let refreshed = sdk::pull_document(
+            &OpenApi::default(),
+            sdk::conformant(&identity.to_string()),
+            sdk::SOURCE,
+        )
+        .await
+        .ok()
+        .unwrap();
+        let result = sdk::result_json(&refreshed.result);
+        let proposal = &result["report"]["existing"][0]["proposal"];
+        assert_eq!(
+            proposal["data"]["partMedia"],
+            json!({"file":"IMAGE/JPEG"}),
+            "{proposal}"
+        );
+        assert!(proposal["data"].get("input").is_none());
+        assert!(
+            proposal.get("input").is_none(),
+            "the native request schema is authored"
+        );
         let mut range = renamed.clone();
         range["bindings"]["upload.api"]["data"]["media"] = json!("multipart/form-data");
         let content = &mut range["sources"][sdk::SOURCE]["data"]["document"]["paths"]["/upload"]["post"]
