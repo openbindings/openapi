@@ -306,10 +306,18 @@ pub(crate) fn declaration_defect(
                     | Code::InvalidPointer
                     | Code::WrongReferenceKind
                     | Code::ReferenceCycle => {
+                        let reference = entry
+                            .get("$ref")
+                            .and_then(|v| {
+                                v.as_str().map(|s| {
+                                    format!(" {}", quoted(&crate::needs::without_userinfo(s)))
+                                })
+                            })
+                            .unwrap_or_default();
                         return defect(
                             "OA31-023",
                             format!(
-                                "The parameter at {at} holds a reference that does not resolve to a Parameter Object in the supplied documents, so the declaration is unusable and the target with it (OA31-023)."
+                                "The parameter at {at} holds a reference{reference} that does not resolve to a Parameter Object in the supplied documents, so the declaration is unusable and the target with it (OA31-023)."
                             ),
                         );
                     }
@@ -352,10 +360,21 @@ pub(crate) fn declaration_defect(
                 continue;
             }
             if parameter.get("schema").is_none() && parameter.get("content").is_none() {
+                let via = entry
+                    .get("$ref")
+                    .and_then(|v| {
+                        v.as_str().map(|s| {
+                            format!(
+                                " referenced by {}",
+                                quoted(&crate::needs::without_userinfo(s))
+                            )
+                        })
+                    })
+                    .unwrap_or_default();
                 return defect(
                     "OA31-023",
                     format!(
-                        "The {location} parameter {} declares neither schema nor content, so the target is unusable (OA31-023).",
+                        "The {location} parameter {}{via} declares neither schema nor content, so the target is unusable (OA31-023).",
                         quoted(&name)
                     ),
                 );
@@ -798,80 +817,141 @@ fn document_text(document: JsonRef<'_>) -> Result<&str, Error> {
     }
 }
 
-/// Give the client the Path Item interpretation of a same-document reference into a
-/// root extension (OA31-020). The client indexes declared OpenAPI positions itself, but
-/// a root extension has no type until a Path Item `$ref` uses it as one.
-fn extension_path_items(
-    document: Document,
+// Protocol references give an otherwise untyped object their use site's interpretation
+// (OA31-020). A Schema Object has its own dialect and reference rules (OA31-019).
+const PROTOCOL_KINDS: [ReferenceKind; 9] = [
+    ReferenceKind::PathItem,
+    ReferenceKind::Parameter,
+    ReferenceKind::Response,
+    ReferenceKind::RequestBody,
+    ReferenceKind::Header,
+    ReferenceKind::SecurityScheme,
+    ReferenceKind::Example,
+    ReferenceKind::Link,
+    ReferenceKind::Callback,
+];
+
+fn protocol_kind(
+    resource: &dynamic_openapi_client::graph::ResourceHandle,
+    pointer: &str,
+) -> Option<ReferenceKind> {
+    PROTOCOL_KINDS
+        .into_iter()
+        .find(|&kind| resource.protocol_at(pointer, kind).is_ok())
+}
+
+/// The client already assigns the interpretation at these component roots. A
+/// reference of the wrong kind there must continue to fail.
+fn indexed_component(fragment: &str, kind: Kind) -> bool {
+    let Some((section, name)) = fragment
+        .strip_prefix("#/components/")
+        .and_then(|path| path.split_once('/'))
+    else {
+        return false;
+    };
+    !name.contains(['/', '%'])
+        && (matches!(
+            section,
+            "schemas"
+                | "parameters"
+                | "responses"
+                | "requestBodies"
+                | "headers"
+                | "securitySchemes"
+                | "examples"
+                | "links"
+                | "callbacks"
+        ) || kind == Kind::OpenApi31 && section == "pathItems")
+}
+
+fn referenced_objects(
+    mut document: Document,
     kind: Kind,
     options: &Options,
     control: &dyn WorkControl,
     cancellation: &Cancellation,
 ) -> Result<Document, Error> {
-    let root = document.root();
-    let context = root
-        .source_trace()
-        .authored
-        .map(|position| position.context());
-    let mut pointers = BTreeSet::new();
-    let mut layout = ResourceLayout::new();
-    for issue in document.graph_issues() {
+    let mut edges = Vec::new();
+    let mut pending = vec![document.root()];
+    while let Some(node) = pending.pop() {
         check(control)?;
-        if issue.code() != Code::WrongReferenceKind || issue.source_context() != context {
-            continue;
+        if let Some(reference) = node.get("$ref")
+            && let Some(text) = reference
+                .as_str()
+                .filter(|s| s.starts_with('#') && !indexed_component(s, kind))
+            && let Ok(uri) = fluent_uri::UriRef::parse(text)
+            && let Some(pointer) = uri.fragment().and_then(|f| f.decode().to_string().ok())
+            && pointer.starts_with('/')
+            && document
+                .root()
+                .pointer(&pointer)
+                .is_ok_and(|v| v.kind() == ValueKind::Object)
+        {
+            edges.push((node.location().pointer, pointer.into_owned()));
         }
-        let Some(location) = issue.location() else {
-            continue;
-        };
-        let mut pointer = location.pointer.clone();
-        for _ in 0..options.limits.reference_steps {
+        if let Some(members) = node.members() {
+            pending.extend(
+                members
+                    .map(|(_, v)| v)
+                    .filter(|v| matches!(v.kind(), ValueKind::Array | ValueKind::Object)),
+            );
+        } else if let Some(items) = node.elements() {
+            pending
+                .extend(items.filter(|v| matches!(v.kind(), ValueKind::Array | ValueKind::Object)));
+        }
+    }
+    let mut rejected = BTreeSet::new();
+    for _ in 0..options.limits.reference_steps {
+        let resource = document.entry_resource();
+        let mut targets = BTreeMap::new();
+        for (source, target) in &edges {
             check(control)?;
-            if !pointer.starts_with("/x-") || pointers.contains(&pointer) {
-                break;
+            if rejected.contains(target)
+                || resource.schema_at(target).is_ok()
+                || protocol_kind(&resource, target).is_some()
+            {
+                continue;
             }
-            let Ok(value) = root.pointer(&pointer) else {
-                break;
-            };
-            if value.kind() != ValueKind::Object {
-                break;
+            if let Some(expected) = protocol_kind(&resource, source) {
+                let interpretation = targets.entry(target).or_insert(Some(expected));
+                if *interpretation != Some(expected) {
+                    *interpretation = None;
+                }
             }
-            if pointers.len() >= options.graph_limits.layout_roots {
-                return Err(Error {
-                    limit: Some("graph_limits.layout_roots"),
-                    ..Error::new(ErrorKind::Limit, "document-limit")
-                });
+        }
+        targets.retain(|_, kind| kind.is_some());
+        if targets.is_empty() {
+            break;
+        }
+        loop {
+            let mut layout = ResourceLayout::new();
+            for (&pointer, &expected) in &targets {
+                layout = layout.protocol(pointer, expected.unwrap(), kind.edition());
             }
-            pointers.insert(pointer.clone());
-            layout = layout.protocol(pointer, ReferenceKind::PathItem, kind.edition());
-            let reference = value.get("$ref");
-            let Some(reference) = reference.as_ref().and_then(Value::as_str) else {
-                break;
-            };
-            let Some(fragment) = fluent_uri::UriRef::parse(reference)
-                .ok()
-                .filter(|_| reference.starts_with('#'))
-                .and_then(|uri| uri.fragment())
-            else {
-                break;
-            };
-            let Ok(decoded) = fragment.decode().to_string() else {
-                break;
-            };
-            pointer = decoded.into_owned();
+            let mut builder = DocumentBuilder::from_document(&document);
+            let built = builder
+                .enrich_layout_with_cancellation(resource.id(), layout, cancellation)
+                .and_then(|()| builder.build_with_cancellation(resource.id(), cancellation));
+            match built {
+                Ok(enriched) => {
+                    document = enriched;
+                    break;
+                }
+                Err(ref issue)
+                    if issue.code() == Code::ConflictingObjectContext
+                        && let Some(at) = issue.location()
+                        && targets.remove(&at.pointer).is_some() =>
+                {
+                    rejected.insert(at.pointer.clone());
+                    if targets.is_empty() {
+                        return Ok(document);
+                    }
+                }
+                Err(issue) => return stopped(&issue, "document-limit").map_or(Ok(document), Err),
+            }
         }
     }
-    if pointers.is_empty() {
-        return Ok(document);
-    }
-    let entry = document.entry_resource().id();
-    let mut builder = DocumentBuilder::from_document(&document);
-    if let Err(diagnostic) = builder.enrich_layout_with_cancellation(entry, layout, cancellation) {
-        return stopped(&diagnostic, "document-limit").map_or(Ok(document), Err);
-    }
-    match builder.build_with_cancellation(entry, cancellation) {
-        Ok(enriched) => Ok(enriched),
-        Err(diagnostic) => stopped(&diagnostic, "document-limit").map_or(Ok(document), Err),
-    }
+    Ok(document)
 }
 
 /// Analyze one source. `control` is checked between the adapter's own steps;
@@ -975,7 +1055,7 @@ pub(crate) fn admit(
             "unqualified-description",
         )));
     }
-    let document = extension_path_items(document, kind, options, control, cancellation)?;
+    let document = referenced_objects(document, kind, options, control, cancellation)?;
     Ok(Arc::new(SourceGraph {
         kind,
         source_text: data.text().into(),

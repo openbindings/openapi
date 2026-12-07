@@ -211,7 +211,7 @@ async fn a_malformed_parameter_declaration_is_excluded_naming_it() {
         missing["message"]
             .as_str()
             .unwrap()
-            .contains("holds a reference that does not resolve"),
+            .contains(r##"holds a reference "#/components/parameters/Missing" that does not resolve"##),
         "{missing}"
     );
     // Exclusions leave a pull complete, so they never stand in the way of pruning.

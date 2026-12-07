@@ -142,7 +142,7 @@ impl Needs {
 
 /// A URI without its userinfo, which may hold a credential and which a reference that
 /// resolves never carries (OA31-020).
-fn without_userinfo(uri: &str) -> String {
+pub(crate) fn without_userinfo(uri: &str) -> String {
     let Some((scheme, rest)) = uri.split_once("://") else {
         return uri.to_owned();
     };

@@ -3639,3 +3639,29 @@ async fn required_unsendable_style_values_exclude_only_the_affected_targets() {
         assert_eq!(offer.data("alternative")["media"], "text/plain");
     }
 }
+
+#[tokio::test]
+async fn local_reference_targets_take_the_protocol_kind_of_their_use_site() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let api = json!({"openapi":version,"info":{"title":"Museum","version":"1"},
+            "parameters":{"q":{"name":"search","in":"query","schema":{"type":"integer"}},
+                "id":{"in":"query","name":"id","type":"integer"}},
+            "entries":{"page":{"$ref":"#/entries/page2"},"page2":{"get":{"operationId":"search",
+                "parameters":[{"$ref":"#/parameters/q"}],"responses":{"200":{"$ref":"#/results/ok"}}}}},
+            "results":{"ok":{"description":"ok","content":{"application/json":{"schema":{"type":"boolean"}}}}},
+            "paths":{"/search":{"$ref":"#/entries/page"},"/broken":{"get":{"operationId":"broken","parameters":[{"$ref":"#/parameters/id"}],"responses":{"204":{"description":"ok"}}}}}});
+        let held = pulled(kind, &api.to_string()).await;
+        let offer = Offer::new(&held);
+        assert_eq!(
+            offer.operation("search")["input"]["properties"]["search"]["type"],
+            "integer"
+        );
+        assert_eq!(offer.operation("search")["output"]["type"], "boolean");
+        let row = &offer.result["report"]["omitted"][0];
+        assert_eq!(row["rule"], "OA31-023");
+        assert!(
+            row["message"].as_str().unwrap().contains("#/parameters/id"),
+            "{row}"
+        );
+    }
+}
