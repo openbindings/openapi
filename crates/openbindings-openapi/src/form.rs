@@ -2169,6 +2169,7 @@ impl Rules {
 /// OA31-078 reads the binary annotation on a string, after OA31-079 schema inspection.
 fn binary_string(schema: &Value) -> bool {
     schema.get("format").as_ref().and_then(Value::as_str) == Some("binary")
+        && schema.get("contentEncoding").is_none()
         && property_type(Some(schema)).as_deref() == Some("string")
 }
 
