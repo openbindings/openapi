@@ -2,6 +2,7 @@
 
 ## Working draft
 
+- Pull bounds reference layout rebuilds, skips Operation Objects used as reference targets, and keeps independent operations when inferred layouts reach the client limit (A4, OA31-020).
 - Value refusals for invalid Base64 and JSON cookie representations report `cannotBeSent`. Nested styled values and an array under deepObject report `excluded` (O30, OA31-132, OA31-135).
 
 - Style and form member notices give the affected operation input at `details.inputPointer`, following the binding’s member map (O28, AL-140).

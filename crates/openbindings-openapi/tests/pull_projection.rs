@@ -3713,6 +3713,58 @@ async fn a_local_parameter_reference_in_a_supplied_path_item_uses_its_own_docume
 }
 
 #[tokio::test]
+async fn conflicting_layouts_keep_independent_parameters() {
+    let api = json!({"openapi":"3.1.2","info":{"title":"Layout","version":"1"},
+        "components":{"callbacks":{"one":{"$ref":"#/x-response/headers"}},
+            "responses":{"one":{"$ref":"#/x-response"}}},
+        "x-response":{"description":"ok","headers":{"h":{}}},
+        "x-query":{"name":"q","in":"query","schema":{"type":"string"}},
+        "paths":{"/good":{"get":{"operationId":"good","parameters":[{"$ref":"#/x-query"}],"responses":{"204":{"description":"ok"}}}},
+            "/bad":{"get":{"operationId":"bad","parameters":[{"$ref":"#/paths/~1bad/get"}],"responses":{"204":{"description":"ok"}}}}}});
+    let held = pulled(KIND_31, &api.to_string()).await;
+    let offer = Offer::new(&held);
+    assert_eq!(
+        offer.operation("good")["input"]["properties"]["q"]["type"],
+        "string"
+    );
+    assert_eq!(
+        offer.result["report"]["omitted"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        offer.result["report"]["omitted"][0]["item"],
+        "operations/bad"
+    );
+}
+
+#[tokio::test]
+async fn a_full_layout_keeps_operations_with_admitted_targets() {
+    let mut options = openbindings_openapi::Options::default();
+    options.graph_limits.layout_roots = 1;
+    let provider = OpenApi::new(options).unwrap();
+    let mut api = json!({"openapi":"3.1.2","info":{"title":"Layout","version":"1"},"paths":{}});
+    for name in ["a", "b", "independent"] {
+        let op = &mut api["paths"][format!("/{name}")]["get"];
+        *op = json!({"operationId":name,"responses":{"204":{"description":"ok"}}});
+        if name != "independent" {
+            op["parameters"] = json!([{"$ref":format!("#/x-params/{name}")}]);
+            api["x-params"][name] = json!({"name":name,"in":"query","schema":{"type":"string"}});
+        }
+    }
+    let held = sdk::pull_new(&provider, KIND_31, &data(&api.to_string()))
+        .await
+        .ok()
+        .unwrap();
+    let offer = Offer::new(&held);
+    assert_eq!(
+        offer.operation("a")["input"]["properties"]["a"]["type"],
+        "string"
+    );
+    assert!(offer.operation("independent").is_object());
+    assert_eq!(offer.result["report"]["omitted"][0]["item"], "operations/b");
+}
+
+#[tokio::test]
 async fn octet_form_members_keep_null_when_their_wire_types_admit_it() {
     for media in ["application/x-www-form-urlencoded", "multipart/form-data"] {
         for schema in [

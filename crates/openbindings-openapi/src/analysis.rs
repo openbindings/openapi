@@ -1,9 +1,11 @@
 use crate::{Error, ErrorKind, Kind, Options, check, json};
 use dynamic_openapi_client::{
     Cancellation, Diagnostic, Document, Operation, ParameterLocation,
-    diagnostics::Code,
+    diagnostics::{Code, DiagnosticReason, LimitKind},
     exact::{Value, ValueKind},
-    graph::{DocumentBuilder, ReferenceKind, ResourceInput, ResourceLayout},
+    graph::{
+        DocumentBuilder, ReferenceKind, ResourceHandle, ResourceId, ResourceInput, ResourceLayout,
+    },
     inspect::Method,
 };
 use openbindings::{JsonKind, JsonRef, JsonValue, WorkControl};
@@ -831,10 +833,7 @@ const PROTOCOL_KINDS: [ReferenceKind; 9] = [
     ReferenceKind::Callback,
 ];
 
-fn protocol_kind(
-    resource: &dynamic_openapi_client::graph::ResourceHandle,
-    pointer: &str,
-) -> Option<ReferenceKind> {
+fn protocol_kind(resource: &ResourceHandle, pointer: &str) -> Option<ReferenceKind> {
     PROTOCOL_KINDS
         .into_iter()
         .find(|&kind| resource.protocol_at(pointer, kind).is_ok())
@@ -886,6 +885,26 @@ fn may_need_layout(root: &Value, indexed: bool, kind: Kind) -> bool {
         })
 }
 
+/// Operation Objects have a client context, but cannot be protocol reference targets.
+fn operation_site(resource: &ResourceHandle, pointer: &str) -> bool {
+    pointer.rsplit_once('/').is_some_and(|(parent, method)| {
+        method.bytes().all(|b| b.is_ascii_lowercase())
+            && Method::parse(method).is_some()
+            && resource
+                .protocol_at(parent, ReferenceKind::PathItem)
+                .is_ok()
+    })
+}
+
+/// Each speculative build reindexes the whole graph. Charge its normalized bytes
+/// across resources and reference steps. A failed build gets one retry per source.
+struct LayoutWork {
+    graph_bytes: usize,
+    remaining: usize,
+    retry: bool,
+    roots_left: usize,
+}
+
 fn referenced_objects(
     mut document: Document,
     kind: Kind,
@@ -894,19 +913,36 @@ fn referenced_objects(
     cancellation: &Cancellation,
 ) -> Result<Document, Error> {
     let ids: Vec<_> = document.resources().map(|resource| resource.id()).collect();
+    let mut work = LayoutWork {
+        graph_bytes: document.resources().fold(0usize, |bytes, resource| {
+            bytes.saturating_add(resource.root().raw().len())
+        }),
+        remaining: options.result_bytes,
+        retry: true,
+        roots_left: options.graph_limits.layout_roots,
+    };
     for id in ids {
-        document = referenced_in_resource(document, id, kind, options, control, cancellation)?;
+        document = referenced_in_resource(
+            document,
+            id,
+            kind,
+            options,
+            control,
+            cancellation,
+            &mut work,
+        )?;
     }
     Ok(document)
 }
 
 fn referenced_in_resource(
     mut document: Document,
-    id: dynamic_openapi_client::graph::ResourceId,
+    id: ResourceId,
     kind: Kind,
     options: &Options,
     control: &dyn WorkControl,
     cancellation: &Cancellation,
+    work: &mut LayoutWork,
 ) -> Result<Document, Error> {
     let root = document.resource(id).expect("admitted resource").root();
     let indexed = root.get("openapi").is_some();
@@ -944,18 +980,23 @@ fn referenced_in_resource(
     }
     let mut rejected = BTreeSet::new();
     for _ in 0..options.limits.reference_steps {
+        check(control)?;
+        if work.roots_left == 0 || work.remaining < work.graph_bytes {
+            break;
+        }
         let resource = document.resource(id).expect("admitted resource");
         let mut targets = BTreeMap::new();
         for (source, target) in &edges {
             check(control)?;
-            if rejected.contains(target)
+            if rejected.contains(target.as_str())
+                || operation_site(&resource, target)
                 || resource.schema_at(target).is_ok()
                 || protocol_kind(&resource, target).is_some()
             {
                 continue;
             }
             if let Some(expected) = protocol_kind(&resource, source) {
-                let interpretation = targets.entry(target).or_insert(Some(expected));
+                let interpretation = targets.entry(target.as_str()).or_insert(Some(expected));
                 if *interpretation != Some(expected) {
                     *interpretation = None;
                 }
@@ -965,31 +1006,66 @@ fn referenced_in_resource(
         if targets.is_empty() {
             break;
         }
-        loop {
+        // At most one adjustment for caller-supplied roots and one conflict retry.
+        for _ in 0..3 {
+            check(control)?;
+            let count = targets.len().min(work.roots_left);
+            let Some(remaining) = work.remaining.checked_sub(work.graph_bytes) else {
+                return Ok(document);
+            };
+            if count == 0 {
+                return Ok(document);
+            }
             let mut layout = ResourceLayout::new();
-            for (&pointer, &expected) in &targets {
+            for (&pointer, &expected) in targets.iter().take(count) {
+                check(control)?;
                 layout = layout.protocol(pointer, expected.unwrap(), kind.edition());
             }
             let mut builder = DocumentBuilder::from_document(&document);
-            let built = builder
-                .enrich_layout_with_cancellation(resource.id(), layout, cancellation)
-                .and_then(|()| {
-                    builder.build_with_cancellation(document.entry_resource().id(), cancellation)
-                });
-            match built {
+            if let Err(issue) = builder.enrich_layout_with_cancellation(id, layout, cancellation) {
+                // Caller-supplied layouts and earlier passes share the client's root cap.
+                if let Some(DiagnosticReason::Limit {
+                    kind: LimitKind::GraphLayouts,
+                    actual,
+                    maximum,
+                }) = issue.reason()
+                {
+                    work.roots_left = count.saturating_sub(actual.saturating_sub(*maximum));
+                    if work.roots_left < count {
+                        continue;
+                    }
+                }
+                return stopped(&issue, "document-limit").map_or(Ok(document), Err);
+            }
+            work.remaining = remaining;
+            match builder.build_with_cancellation(document.entry_resource().id(), cancellation) {
                 Ok(enriched) => {
                     document = enriched;
+                    work.roots_left -= count;
                     break;
                 }
-                Err(ref issue)
-                    if issue.code() == Code::ConflictingObjectContext
-                        && let Some(at) = issue.location()
-                        && targets.remove(&at.pointer).is_some() =>
-                {
-                    rejected.insert(at.pointer.clone());
-                    if targets.is_empty() {
+                Err(issue) if issue.code() == Code::ConflictingObjectContext && work.retry => {
+                    let Some(at) = issue
+                        .location()
+                        .filter(|_| issue.source_context() == Some(root.source_context()))
+                    else {
+                        return Ok(document);
+                    };
+                    // A layout also types its descendants. Remove proposed roots enclosing
+                    // the reported node, retaining independent roots for the retry.
+                    let mut pointer = at.pointer.as_str();
+                    let mut found = false;
+                    while let Some((parent, _)) = pointer.rsplit_once('/') {
+                        if let Some((target, _)) = targets.remove_entry(pointer) {
+                            rejected.insert(target);
+                            found = true;
+                        }
+                        pointer = parent;
+                    }
+                    if !found {
                         return Ok(document);
                     }
+                    work.retry = false;
                 }
                 Err(issue) => return stopped(&issue, "document-limit").map_or(Ok(document), Err),
             }
