@@ -282,6 +282,8 @@ pub(crate) struct Relocated {
 
 /// What a pull offers for one target.
 pub(crate) struct Projection {
+    /// Fresh pull omitted the selector because every success representation projects alike.
+    pub shared_response: bool,
     /// This variant projects the binding's own request representation.
     pub authored_body: bool,
     pub input: String,
@@ -328,6 +330,13 @@ pub(crate) struct Projection {
     /// What the references the input, the output and the schemas they reach leave out
     /// because they do not resolve here need.
     pub needs: Needs,
+}
+
+/// Why fresh pull writes a response selector or leaves it out.
+enum ResponseChoice {
+    Selected(Media),
+    SharedOutput,
+    Unselected,
 }
 
 /// Which response declarations contribute to the output.
@@ -1545,10 +1554,8 @@ impl<'a> Projector<'a> {
             if !body_octets.is_empty() {
                 losses.insert(OCTETS_LOSS);
             }
-            if matches!(row, Row::Form | Row::Multipart) {
-                legacy_binary = requested.legacy_binary_members(index);
-            }
             if let Some(form) = &mut projected {
+                legacy_binary = std::mem::take(&mut form.legacy_binary);
                 for choice in &form.choices {
                     self.charge(choice.message().len())?;
                 }
@@ -1761,8 +1768,8 @@ impl<'a> Projector<'a> {
             data.push(("partMedia", J::Obj(parts)));
         }
         let mut output_emit = Emit::default();
-        let (selected, output) = if method == "head" {
-            (None, None)
+        let (response_choice, output) = if method == "head" {
+            (ResponseChoice::Unselected, None)
         } else if let Some(choice) = response {
             let output = self.output(
                 &d,
@@ -1770,7 +1777,7 @@ impl<'a> Projector<'a> {
                 &mut output_emit,
                 &mut losses,
             )?;
-            (Some(choice.clone()), output)
+            (ResponseChoice::Selected(choice.clone()), output)
         } else {
             self.project_response(&d, &mut output_emit, &mut losses, &mut notes)?
         };
@@ -1810,7 +1817,7 @@ impl<'a> Projector<'a> {
                 notes.push((DEFAULT_ONLY, message));
             }
         }
-        if let Some(media) = &selected {
+        if let ResponseChoice::Selected(media) = &response_choice {
             data.push(("responseMedia", J::str(&media.canonical())));
         }
         data.push(("input", J::obj(map)));
@@ -1882,6 +1889,7 @@ impl<'a> Projector<'a> {
                 .saturating_add(external_output_reference.as_ref().map_or(0, String::len)),
         )?;
         Ok(Ok(Projection {
+            shared_response: matches!(response_choice, ResponseChoice::SharedOutput),
             authored_body: binding.is_some(),
             input,
             output,
@@ -2738,7 +2746,7 @@ impl<'a> Projector<'a> {
         emit: &mut Emit,
         losses: &mut BTreeSet<&'static str>,
         notes: &mut Vec<(&'static str, String)>,
-    ) -> Result<(Option<Media>, Option<J>), Error> {
+    ) -> Result<(ResponseChoice, Option<J>), Error> {
         let mut keys = BTreeMap::new();
         let mut typed_wildcard = true;
         let mut has_alternatives = false;
@@ -2760,7 +2768,10 @@ impl<'a> Projector<'a> {
             has_alternatives |= entries.len() > 1;
             for (key, object) in entries {
                 let Some(media) = Media::parse(key) else {
-                    return Ok((None, self.output(d, OutputMedia::All, emit, losses)?));
+                    return Ok((
+                        ResponseChoice::Unselected,
+                        self.output(d, OutputMedia::All, emit, losses)?,
+                    ));
                 };
                 let key = media.canonical();
                 if typed_wildcard {
@@ -2783,7 +2794,7 @@ impl<'a> Projector<'a> {
             notes.push(("wildcard-response-json", message));
             let json = Media::parse("application/json").unwrap();
             let output = self.output(d, OutputMedia::Selected(&json), emit, losses)?;
-            return Ok((Some(json), output));
+            return Ok((ResponseChoice::Selected(json), output));
         }
         let chosen = keys
             .values()
@@ -2815,7 +2826,7 @@ impl<'a> Projector<'a> {
             {
                 *emit = common_emit;
                 losses.extend(common_losses);
-                return Ok((None, Some(schema)));
+                return Ok((ResponseChoice::SharedOutput, Some(schema)));
             }
             let key = chosen.canonical();
             let others = keys
@@ -2832,7 +2843,12 @@ impl<'a> Projector<'a> {
             notes.push(("response-media-chosen", note));
         }
         let media = chosen.map_or(OutputMedia::All, OutputMedia::Selected);
-        Ok((chosen.cloned(), self.output(d, media, emit, losses)?))
+        Ok((
+            chosen
+                .cloned()
+                .map_or(ResponseChoice::Unselected, ResponseChoice::Selected),
+            self.output(d, media, emit, losses)?,
+        ))
     }
 }
 

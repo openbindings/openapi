@@ -271,9 +271,9 @@ native hosts retain `Send` when their futures and captured state are `Send`.
 
 ## Kind contract
 
-The OpenAPI 3.1 kind follows `openbindings.openapi-3.1@1` at `741028ee` on the
-specification's `release/0.2` branch (spec#211). The 3.0 kind follows
-`openbindings.openapi-3.0@1` at `1028960a` (spec#212). Its rule OA30-003 incorporates
+The OpenAPI 3.1 kind follows `openbindings.openapi-3.1@1` at `88c24c66` on the
+specification's `release/0.2` branch (spec#215). The 3.0 kind follows
+`openbindings.openapi-3.0@1` at `e53e557e` (spec#216). Its rule OA30-003 incorporates
 OA31-003 to OA31-135 from that 3.1 revision, with the differences the 3.0 document
 specifies.
 
@@ -286,7 +286,7 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus runs beside
 it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 464 vectors give 397 passes and 66 refusals, with 1 known difference,
+the 3.1 corpus's 472 vectors give 405 passes and 66 refusals, with 1 known difference,
 and the 3.0 delta corpus's 79 vectors give 77 passes and 2 refusals. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` or `tests/fixtures/conformance-30/COVERAGE.txt`.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
@@ -783,7 +783,10 @@ under `allowReserved` its values as a query parameter's are. Any
 other member is its value under its Encoding Object's `contentType`, or OAS's default for
 its property schema (`object` JSON, `string`, `number`, `integer` or `boolean` text, any
 schema admitting every type Base64, several types or no schema by the value's JSON type), with JSON
-compact and its members sorted. A member whose schema declares `contentEncoding`, whatever
+compact and its members sorted. In a 3.1.0 or 3.1.1 entry document, a string with
+`format: binary` and no `contentEncoding` defaults to `application/octet-stream` (OA31-078, OA31-079).
+Its URL-encoded field carries the canonical Base64 text. In 3.1.2 the same
+string defaults to `text/plain`. A member whose schema declares `contentEncoding`, whatever
 its `type`, is its own text and is never decoded, even beside a `contentType`, so a list or
 range there changes nothing (OA31-085, rulings R3-10 and R3-13), and so is each item of an
 array value whose `items` declares `contentEncoding`, whatever the property's `type`
@@ -828,7 +831,8 @@ member's part carries `Content-Disposition: form-data; name="<name>"`, with
 `Content-Type` with that media type; its content is the value's octets under it, text as
 written. The adapter gives the client each part's name, media type and octets, or under
 OAS's default its value, and the client frames them. The adapter frames composed members
-and bodies with `partMedia` choices directly.
+and bodies with `partMedia` choices directly. It also frames a 3.1.0 or 3.1.1
+form using the binary string default, with decoded octets and filename `blob`.
 Both choose a boundary that occurs in
 none of them, trying `openapi-boundary-` and 16 hexadecimal digits counting up. The adapter
 charges the body as the client does before any challenge: its framing against
@@ -1600,9 +1604,12 @@ disclosure naming the parameter under OA31-104. A required parameter of one of t
 leaves the target excluded under the same rule.
 
 In a form's object schema, a member sent as octets, such as a 3.1 property schema without
-`type`, a 3.0 `string` with `format: binary`, or a member whose `contentType` is in the
+`type`, a `string` with `format: binary` in 3.0, 3.1.0 or 3.1.1, or a member whose `contentType` is in the
 content table's last row, is projected as that Base64 string, and an array of them as an
 array of such strings, since its value is the canonical Base64 of the octets sent.
+In 3.1, pull gives the legacy binary note when a string schema with `format: binary`
+or `contentMediaType` takes the `text/plain` default. The same rule applies to
+the item schema of an array.
 
 ### Output
 
@@ -1610,8 +1617,12 @@ Pull writes a concrete `responseMedia` from the exact 2xx and `2XX` responses, u
 `default` to choose the media only when those responses offer no content. Pull projects
 the matching success schemas. When a response offers several media, pull omits
 `responseMedia` if every success representation gives exactly the same projected schema
-and reads content the same way. An authored selection
-that matches a declared success media is kept. Where a choice is needed, pull prefers application/json, then other JSON, text,
+and reads content the same way. In that case an existing selector matching one of
+those media under OA31-105 makes the binding stale, including when the selector
+omits a declared parameter. Pull proposes removing the selector, and
+an author can record a keep to retain the narrower selection. When the outputs
+differ, pull keeps an authored selection matching a declared success media.
+Where a choice is needed, pull prefers application/json, then other JSON, text,
 then bytes, breaking ties by canonical spelling. When pull selects among several
 success media types, `response-media-chosen` names its choice and the alternatives.
 If the only success content key

@@ -2,6 +2,19 @@
 
 ## Working draft
 
+- Propose removing an existing `responseMedia` that matches a success media type
+  when a fresh pull omits the selector because their outputs agree. The match
+  includes selectors that omit declared parameters (panel 9 row 12(a), A9,
+  A11, AL-109). A keep records a deliberate narrowing.
+
+- Follow the declared OpenAPI 3.1 edition for form strings with `format: binary`
+  (M1, AL-057). In 3.1.0 and 3.1.1 pull projects Base64, multipart sends decoded
+  bytes with filename `blob`, and URL-encoded fields send the Base64 text.
+  The default in 3.1.2 remains text. Pull gives the legacy binary note only
+  when the annotated string or array item takes the text default.
+
+- Pin openapi-client to `add4b6be` for its exact parser with `serde_json` 1.0.157 (openapi-client#110).
+
 - Lock `serde_json` to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
 
 - Pull uses the native request's `body` member to repair a multipart choice when the binding has no input map (A6, review finding 12).

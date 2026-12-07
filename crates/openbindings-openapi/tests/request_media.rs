@@ -1955,7 +1955,7 @@ async fn empty_request_content_offers_only_a_bodyless_call_when_optional() {
 }
 
 #[tokio::test]
-async fn fastapi_login_and_upload_send_text_parts_and_omit_nulls() {
+async fn fastapi_login_sends_text_and_upload_sends_file_octets() {
     let mut doc = document("3.1.0");
     for (path, media, properties) in [
         (
@@ -2003,7 +2003,7 @@ async fn fastapi_login_and_upload_send_text_parts_and_omit_nulls() {
         "/photo",
         "post",
         None,
-        r#"{"body":{"file":"CLAY","caption":"clay","tags":["red","blue"]}}"#,
+        r#"{"body":{"file":"Q0xBWQ==","caption":"clay","tags":["red","blue"]}}"#,
     )
     .await
     .unwrap();
@@ -2017,7 +2017,7 @@ async fn fastapi_login_and_upload_send_text_parts_and_omit_nulls() {
     assert_eq!(
         wire.body.unwrap(),
         format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\nContent-Type: text/plain\r\n\r\nclay\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"\r\nContent-Type: text/plain\r\n\r\nCLAY\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"tags\"\r\n\r\nred,blue\r\n--{boundary}--\r\n"
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\nContent-Type: text/plain\r\n\r\nclay\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"blob\"\r\nContent-Type: application/octet-stream\r\n\r\nCLAY\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"tags\"\r\n\r\nred,blue\r\n--{boundary}--\r\n"
         )
     );
 }

@@ -31,8 +31,8 @@ async fn report(kind: &str, document: &Value) -> Value {
 }
 
 #[tokio::test]
-async fn a_31_form_discloses_the_30_binary_spelling() {
-    // OA31-078 and OA31-079 read no encoding fact from format: binary.
+async fn a_31_form_discloses_binary_spellings_by_declared_edition() {
+    // OA31-078 reads format: binary only under the two earlier 3.1 editions.
     let document = description(
         "3.1.2",
         json!({
@@ -43,8 +43,14 @@ async fn a_31_form_discloses_the_30_binary_spelling() {
                     "schema": {"type": "object", "properties": {
                         "file": {"$ref": "#/components/schemas/File"},
                         "typed": {"type":"array","items":{"type":"string","contentMediaType":"image/png"}},
-                        "raw": {"contentMediaType":"image/png"}
-                    }}
+                        "raw": {"contentMediaType":"image/png"},
+                        "explicit": {"type":"string","format":"binary"},
+                        "styled": {"type":"string","format":"binary"}
+                    }},
+                    "encoding": {
+                        "explicit":{"contentType":"text/plain"},
+                        "styled":{"style":"form"}
+                    }
                 }}}
             }}
         }),
@@ -58,7 +64,10 @@ async fn a_31_form_discloses_the_30_binary_spelling() {
         .find(|w| w["reasonCode"] == "openbindings.openapi.form-legacy-binary-format")
         .expect("a pull disclosure");
     assert_eq!(warning["details"]["name"], "file");
-    assert!(warning["message"].as_str().unwrap().contains("omit type"));
+    assert_eq!(
+        warning["message"],
+        r#"The string schema for form member "file" defaults to text/plain in this OpenAPI edition. For raw binary data, omit type from that schema and use contentMediaType (OA31-078, OA31-079)."#
+    );
     let warned = |row: &Value| {
         row["lossy"]
             .as_array()
@@ -69,15 +78,17 @@ async fn a_31_form_discloses_the_30_binary_spelling() {
             .collect::<Vec<_>>()
     };
     assert_eq!(warned(&row), ["file", "typed"]);
+    for version in ["3.1.0", "3.1.1"] {
+        let mut early = document.clone();
+        early["openapi"] = json!(version);
+        assert_eq!(
+            warned(&added(&report(KIND_31, &early).await, "upload")),
+            ["typed"]
+        );
+    }
     let mut older = document.clone();
     older["openapi"] = json!("3.0.4");
     assert!(warned(&added(&report(KIND_30, &older).await, "upload")).is_empty());
-    assert!(
-        warning["message"]
-            .as_str()
-            .unwrap()
-            .contains("contentMediaType")
-    );
 }
 
 /// The omitted entry for the target at `pointer`.

@@ -883,6 +883,148 @@ async fn an_openapi_30_form_body_is_offered_and_sent_under_the_30_form_rules() {
 }
 
 #[tokio::test]
+async fn pulled_uploads_follow_the_entry_edition_for_binary_strings() {
+    for version in ["3.1.0", "3.1.1", "3.1.2"] {
+        let early = version != "3.1.2";
+        let post = |id: &str, media: &str| {
+            json!({"post":{
+                "operationId":id, "requestBody":{"required":true,"content":{media:{
+                    "schema":{"$ref":"#/components/schemas/Upload"},
+                    "encoding":{"caption":{"contentType":"text/plain"}}
+                }}}, "responses":{"204":{"description":"uploaded"}}
+            }})
+        };
+        let api = json!({
+            "openapi":version, "info":{"title":"Uploads","version":"1"},
+            "servers":[{"url":"https://example.test"}],
+            "paths":{"/upload":post("upload","multipart/form-data"),
+                     "/field":post("field","application/x-www-form-urlencoded")},
+            "components":{"schemas":{
+                "Upload":{"type":"object","required":["file"],"properties":{
+                    "file":{"type":"string","format":"binary","title":"File"},
+                    "alt_text":{"title":"Alt Text"},
+                    "caption":{"type":"string","format":"binary"},
+                    "files":{"type":"array","items":{"anyOf":[{"$ref":"#/components/schemas/File"},{"type":"null"}]}}
+                }},
+                "File":{"allOf":[{"type":"string"},{"format":"binary"}]}
+            }}
+        });
+        let pulled = pulled(KIND_31, &api.to_string()).await;
+        assert!(sdk::omissions(&pulled.result).is_empty());
+        let offer = Offer::new(&pulled);
+        for key in ["upload", "field"] {
+            let body = &offer.operation(key)["input"]["properties"]["body"];
+            assert_eq!(body["required"], json!(["file"]));
+            let props = &body["properties"];
+            assert_eq!(props["alt_text"]["contentEncoding"], "base64");
+            assert_eq!(props["file"].get("contentEncoding").is_some(), early);
+            assert_eq!(
+                props["files"]["items"].get("contentEncoding").is_some(),
+                early
+            );
+            assert!(props["caption"].get("contentEncoding").is_none());
+            // Invoke directly, without input schema evaluation, to exercise the writer.
+            let invalid = r#"{"body":{"file":"Zh=="}}"#;
+            let seen = Seen::default();
+            let provider =
+                OpenApi::default().with_transport(host(seen.clone(), reply(204, None, "")));
+            let request = BindingRequest::new(pulled.document.clone(), format!("{key}.api"));
+            let result = sdk::values(&provider, request, &[invalid]).await;
+            assert_eq!(result.is_err(), early, "{version} {key}");
+            assert_eq!(seen.borrow().is_empty(), early);
+        }
+        let input =
+            r#"{"body":{"file":"QUI=","alt_text":"Y2F0","files":["Wg==",null],"caption":"plain"}}"#;
+        let (field, _) = run(&pulled.document, "field", input, None, reply(204, None, "")).await;
+        assert_eq!(
+            field.text(),
+            Some("alt_text=Y2F0&caption=plain&file=QUI%3D&files=Wg%3D%3D")
+        );
+        let (upload, _) = run(
+            &pulled.document,
+            "upload",
+            input,
+            None,
+            reply(204, None, ""),
+        )
+        .await;
+        let wire = upload.text().unwrap();
+        let part = |name, media, value, file| {
+            format!(
+                "name=\"{name}\"{}\r\nContent-Type: {media}\r\n\r\n{value}\r\n",
+                if file { "; filename=\"blob\"" } else { "" }
+            )
+        };
+        assert!(wire.contains(&part("alt_text", "application/octet-stream", "cat", true)));
+        assert!(wire.contains(&part("caption", "text/plain", "plain", false)));
+        let (media, file, item) = if early {
+            ("application/octet-stream", "AB", "Z")
+        } else {
+            ("text/plain", "QUI=", "Wg==")
+        };
+        assert!(wire.contains(&part("file", media, file, early)));
+        assert!(wire.contains(&part("files", media, item, early)));
+    }
+}
+
+#[tokio::test]
+async fn binary_form_notes_follow_the_media_used_for_each_member() {
+    for version in ["3.1.0", "3.1.2"] {
+        let post = |id: &str, media: &str, properties: Value| {
+            json!({"post":{"operationId":id,"responses":{"204":{"description":"done"}},
+                "requestBody":{"required":true,"content":{(media):{
+                    "schema":{"type":"object","properties":properties}
+                }}}
+            }})
+        };
+        let api = json!({"openapi":version,"info":{"title":"Forms","version":"1"},
+            "servers":[{"url":"https://example.test"}],"paths":{
+                "/fields":post("fields","application/x-www-form-urlencoded",
+                    json!({"b64":{"type":"string","format":"binary","contentEncoding":"base64"}})),
+                "/parts":post("parts","multipart/form-data",json!({
+                    "ce":{"type":"string","format":"binary","contentEncoding":"binary"},
+                    "multi":{"type":["string","integer"],"format":"binary"}
+                }))
+            }
+        });
+        let fresh = pulled(KIND_31, &api.to_string()).await;
+        let offer = Offer::new(&fresh);
+        for operation in ["fields", "parts"] {
+            let notes = offer.loss_entries(operation);
+            assert!(
+                notes
+                    .iter()
+                    .all(|n| n["reasonCode"] != "openbindings.openapi.form-legacy-binary-format"),
+                "{version} {operation}: {notes:?}"
+            );
+        }
+        let (fields, _) = run(
+            &fresh.document,
+            "fields",
+            r#"{"body":{"b64":"QUI="}}"#,
+            None,
+            reply(204, None, ""),
+        )
+        .await;
+        assert_eq!(fields.text(), Some("b64=QUI%3D"));
+        let (parts, _) = run(
+            &fresh.document,
+            "parts",
+            r#"{"body":{"ce":"QUI=","multi":"QUI="}}"#,
+            None,
+            reply(204, None, ""),
+        )
+        .await;
+        let body = parts.text().unwrap();
+        assert!(body.contains("name=\"ce\"; filename=\"blob\"\r\nContent-Type: application/octet-stream\r\n\r\nAB\r\n"), "{body}");
+        assert!(
+            body.contains("name=\"multi\"\r\nContent-Type: text/plain\r\n\r\nQUI=\r\n"),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_pull_offers_a_multipart_target_whose_every_member_can_be_sent() {
     // A multipart body is offered when every member its schema declares can be sent as a
     // part. A member sent as octets is projected as the Base64 string its value is, as other
@@ -2252,7 +2394,50 @@ async fn the_first_optional_property_of_a_closed_named_schema_is_dangerous() {
 }
 
 #[tokio::test]
-async fn equal_success_outputs_accept_either_media_and_keep_an_authored_choice() {
+async fn shared_outputs_compare_selectors_with_the_declared_parameters() {
+    let full = "application/json; charset=utf-8";
+    let vendor = "application/vnd.inventory+json; charset=utf-8";
+    let conflict = "application/json; charset=us-ascii";
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let item = json!({"schema":{"type":"object"}});
+        let api = json!({"openapi":version,"info":{"title":"Inventory","version":"9"},
+            "paths":{"/item":{"get":{"operationId":"item","responses":{"200":{
+                "description":"item","content":{(full):item,(vendor):item}
+            }}}}}
+        });
+        let fresh = pulled(kind, &api.to_string()).await;
+        let offer = Offer::new(&fresh);
+        assert!(offer.data("item").get("responseMedia").is_none());
+        for selector in ["application/json", full, conflict] {
+            let held = edit(
+                &fresh.document,
+                &[Edit::set(
+                    &["bindings", "item.api", "data", "responseMedia"],
+                    value(&json!(selector)),
+                )],
+            );
+            let (result, _) = report(held).await;
+            let row = entry(&result, "item.api");
+            assert_eq!(row["status"], "stale", "{selector}: {row}");
+            assert_eq!(row["proposal"], json!({"data":offer.data("item")}));
+            let message = row["message"].as_str().unwrap();
+            if selector == conflict {
+                assert_eq!(
+                    row["notices"][0]["code"],
+                    "openbindings.openapi.response-media-unmatched"
+                );
+                assert!(!message.contains("every success media type"));
+            } else {
+                assert!(row.get("notices").is_none(), "{row}");
+                assert!(message.contains("A fresh pull writes no responseMedia"));
+                assert!(message.contains(&format!(r#"removing responseMedia "{selector}""#)));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn equal_success_outputs_accept_either_media_and_propose_removing_a_selector() {
     for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
         let api = json!({"openapi":version,"info":{"title":"Files","version":"1"},
         "servers":[{"url":"https://example.test"}],
@@ -2290,10 +2475,83 @@ async fn equal_success_outputs_accept_either_media_and_keep_an_authored_choice()
                 )],
             );
             let (result, _) = report(held.clone()).await;
-            assert_eq!(entry(&result, "image.api")["status"], "current", "{result}");
+            let row = entry(&result, "image.api");
+            assert_eq!(row["status"], "stale", "{result}");
+            assert_eq!(row["proposal"], json!({"data": offer.data("image")}));
+            let reason = row["message"].as_str().unwrap();
+            assert!(reason.contains("A fresh pull writes no responseMedia"));
+            assert!(reason.contains(&format!(r#"removing responseMedia "{media}""#)));
             let (wire, _) = run(&held, "image", "{}", None, reply(200, Some(media), "abc")).await;
             assert_eq!(wire.header("accept"), Some(media));
         }
+    }
+}
+
+#[tokio::test]
+async fn a_second_inventory_representation_changes_an_existing_binding() {
+    let json_media = "application/json";
+    let vendor_media = "application/vnd.inventory+json";
+    for (kind, version) in [(KIND_30, "3.0.3"), (KIND_31, "3.1.0")] {
+        let item = json!({"schema":{"type":"object","properties":{"sku":{"type":"string"}}}});
+        let mut api = json!({"openapi":version,"info":{"title":"Inventory","version":"8"},
+            "servers":[{"url":"https://inventory.example.test"}],
+            "paths":{"/items/{id}":{"get":{"operationId":"getItem","parameters":[
+                {"in":"path","name":"id","required":true,"schema":{"type":"string"}}
+            ],"responses":{"200":{"description":"item","content":{json_media:item}}}}}}
+        });
+        let v8 = pulled(kind, &api.to_string()).await;
+        let binding = "getItem.api";
+        assert_eq!(Offer::new(&v8).data("getItem")["responseMedia"], json_media);
+        api["paths"]["/items/{id}"]["get"]["responses"]["200"]["content"][vendor_media] = item;
+        for authored in [false, true] {
+            let mut doc = described(&v8.document, &api);
+            if authored {
+                // A native request with an authored extension uses the wire repair path.
+                doc = edit(
+                    &doc,
+                    &[
+                        Edit::remove(&["bindings", binding, "data", "input"]),
+                        Edit::set(
+                            &["bindings", binding, "data", "x-note"],
+                            value(&json!("inventory")),
+                        ),
+                    ],
+                );
+            }
+            let (result, _) = report(doc.clone()).await;
+            let row = entry(&result, binding);
+            assert_eq!(row["status"], "stale", "{row}");
+            let repair = &row["proposal"]["data"];
+            assert!(repair.get("responseMedia").is_none());
+            assert_eq!(repair.get("input").is_none(), authored);
+            assert_eq!(repair.get("x-note").is_some(), authored);
+            let applied = edit(
+                &doc,
+                &[Edit::set(&["bindings", binding, "data"], value(repair))],
+            );
+            let (wire, values) = run(
+                &applied,
+                "getItem",
+                if authored {
+                    r#"{"path":{"id":"vnd"}}"#
+                } else {
+                    r#"{"id":"vnd"}"#
+                },
+                None,
+                reply(200, Some(vendor_media), r#"{"sku":"v"}"#),
+            )
+            .await;
+            assert_eq!(
+                wire.header("accept"),
+                Some("application/json, application/vnd.inventory+json")
+            );
+            assert_eq!(values, [r#"{"sku":"v"}"#]);
+        }
+        // A genuinely different vendor output retains the declared selector.
+        api["paths"]["/items/{id}"]["get"]["responses"]["200"]["content"][vendor_media]["schema"] =
+            json!({"type":"string"});
+        let (result, _) = report(described(&v8.document, &api)).await;
+        assert_eq!(entry(&result, binding)["status"], "current", "{result}");
     }
 }
 
