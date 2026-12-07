@@ -53,6 +53,39 @@ struct StyleShape {
     nested: Vec<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TypeDomain {
+    Values,
+    Empty,
+    ArrayItems,
+}
+
+/// A simple negated assertion rules out null only when null satisfies the whole
+/// subschema. An unexamined assertion could make the negation admit null.
+fn accepts_null(schema: &Value) -> bool {
+    schema.as_bool() == Some(true)
+        || schema.members().is_some_and(|mut members| {
+            members.all(|(key, value)| match key {
+                "type" => {
+                    value.as_str() == Some("null")
+                        || value
+                            .elements()
+                            .is_some_and(|mut types| types.any(|ty| ty.as_str() == Some("null")))
+                }
+                "const" => value.kind() == ValueKind::Null,
+                "enum" => value
+                    .elements()
+                    .is_some_and(|mut items| items.any(|v| v.kind() == ValueKind::Null)),
+                // Other assertions in the supported 3.1 dialects apply to strings,
+                // numbers, arrays or objects. These applicators need further evaluation.
+                "$schema" | "$ref" | "$dynamicRef" | "not" | "allOf" | "anyOf" | "oneOf" | "if" => {
+                    false
+                }
+                _ => true,
+            })
+        })
+}
+
 /// A JSON value being written. Copied numbers keep their exact tokens.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum J {
@@ -1646,21 +1679,6 @@ impl<'a> Projector<'a> {
                 notes.push(("request-media-chosen", note));
             }
             urlencoded = row == Row::Form;
-            body_octets = projected
-                .iter()
-                .flat_map(|form| &form.members)
-                .filter(|(_, kind)| {
-                    matches!(
-                        kind,
-                        crate::form::Projected::Base64 { .. }
-                            | crate::form::Projected::Base64Items { .. }
-                    )
-                })
-                .cloned()
-                .collect();
-            if !body_octets.is_empty() {
-                losses.insert(OCTETS_LOSS);
-            }
             if let Some(form) = &mut projected {
                 legacy_binary = std::mem::take(&mut form.legacy_binary);
                 for choice in &form.choices {
@@ -1693,6 +1711,45 @@ impl<'a> Projector<'a> {
                     let roots = requested
                         .roots(index)
                         .unwrap_or(std::slice::from_ref(&schema.value));
+                    for (name, member) in &mut form.members {
+                        use crate::form::Projected;
+                        let (nullable, mut nullable_items) = match member {
+                            Projected::Base64 { nullable } => (nullable, None),
+                            Projected::Base64Items {
+                                nullable,
+                                nullable_items,
+                            } => (nullable, Some(nullable_items)),
+                            _ => continue,
+                        };
+                        if self.kind == Kind::OpenApi31 {
+                            for property in roots
+                                .iter()
+                                .filter_map(|root| root.get("properties")?.get(name))
+                            {
+                                if *nullable {
+                                    *nullable =
+                                        !self.excludes_type(&property, "null", ValueKind::Null)?;
+                                }
+                                if let Some(items) = nullable_items.as_deref_mut()
+                                    && *items
+                                {
+                                    let mut work = self.limits.schema_fact_work;
+                                    *items = !self.schema_excludes_type(
+                                        &property,
+                                        "null",
+                                        ValueKind::Null,
+                                        TypeDomain::ArrayItems,
+                                        &mut BTreeSet::new(),
+                                        &mut work,
+                                    )?;
+                                }
+                            }
+                        }
+                        body_octets.push((name.clone(), *member));
+                    }
+                    if !body_octets.is_empty() {
+                        losses.insert(OCTETS_LOSS);
+                    }
                     let mut excluded = Vec::new();
                     for (i, deep, required) in form.styled_members {
                         let (name, kind) = &mut form.members[i];
@@ -2236,12 +2293,26 @@ impl<'a> Projector<'a> {
 
     fn excludes_type(&self, schema: &Value, name: &str, kind: ValueKind) -> Result<bool, Error> {
         let mut work = self.limits.schema_fact_work;
-        self.schema_excludes_type(schema, name, kind, false, &mut BTreeSet::new(), &mut work)
+        self.schema_excludes_type(
+            schema,
+            name,
+            kind,
+            TypeDomain::Values,
+            &mut BTreeSet::new(),
+            &mut work,
+        )
     }
 
     fn excludes_empty(&self, schema: &Value, name: &str, kind: ValueKind) -> Result<bool, Error> {
         let mut work = self.limits.schema_fact_work;
-        self.schema_excludes_type(schema, name, kind, true, &mut BTreeSet::new(), &mut work)
+        self.schema_excludes_type(
+            schema,
+            name,
+            kind,
+            TypeDomain::Empty,
+            &mut BTreeSet::new(),
+            &mut work,
+        )
     }
 
     // JSON strings and nonempty objects always contain quotation marks. An empty
@@ -2272,15 +2343,15 @@ impl<'a> Projector<'a> {
         schema: &Value,
         name: &str,
         kind: ValueKind,
-        empty: bool,
-        active: &mut BTreeSet<(usize, usize)>,
+        domain: TypeDomain,
+        active: &mut BTreeSet<(usize, usize, TypeDomain)>,
         work: &mut usize,
     ) -> Result<bool, Error> {
         check(self.control)?;
         let Some(handle) = self.handle(schema).filter(SchemaHandle::keywords_supported) else {
             return Ok(false);
         };
-        let id = (schema.source_context().id, schema.location().start);
+        let id = (schema.source_context().id, schema.location().start, domain);
         if !active.insert(id) {
             return Ok(false);
         }
@@ -2291,7 +2362,7 @@ impl<'a> Projector<'a> {
         let reference = schema.get("$ref").is_some();
         let matches = |v: &Value| {
             v.kind() == kind
-                && (!empty
+                && (domain != TypeDomain::Empty
                     || match kind {
                         ValueKind::Array => v.elements().is_some_and(|e| e.len() == 0),
                         ValueKind::Object => v.members().is_some_and(|m| m.len() == 0),
@@ -2300,39 +2371,52 @@ impl<'a> Projector<'a> {
         };
         let mut excludes = false;
         if !(self.kind == Kind::OpenApi30 && reference) {
-            excludes = schema.as_bool() == Some(false)
-                || schema.get("type").is_some_and(|ty| {
-                    !(self.kind == Kind::OpenApi30
-                        && name == "null"
-                        && schema.get("nullable").and_then(|n| n.as_bool()) == Some(true))
-                        && ty.as_str() != Some(name)
-                        && !ty
-                            .elements()
-                            .is_some_and(|mut names| names.any(|n| n.as_str() == Some(name)))
-                })
-                || empty
-                    && match kind {
-                        ValueKind::Array => schema
-                            .get("minItems")
-                            .and_then(|n| n.number()?.to_i64().ok())
-                            .is_some_and(|n| n > 0),
-                        ValueKind::Object => {
-                            schema
-                                .get("minProperties")
+            excludes = if domain == TypeDomain::ArrayItems {
+                if let Some(items) = schema.get("items") {
+                    self.schema_excludes_type(&items, name, kind, TypeDomain::Values, active, work)?
+                } else {
+                    false
+                }
+            } else {
+                schema.as_bool() == Some(false)
+                    || schema.get("type").is_some_and(|ty| {
+                        !(self.kind == Kind::OpenApi30
+                            && name == "null"
+                            && schema.get("nullable").and_then(|n| n.as_bool()) == Some(true))
+                            && ty.as_str() != Some(name)
+                            && !ty
+                                .elements()
+                                .is_some_and(|mut names| names.any(|n| n.as_str() == Some(name)))
+                    })
+                    || domain == TypeDomain::Empty
+                        && match kind {
+                            ValueKind::Array => schema
+                                .get("minItems")
                                 .and_then(|n| n.number()?.to_i64().ok())
-                                .is_some_and(|n| n > 0)
-                                || schema
-                                    .get("required")
-                                    .is_some_and(|r| r.elements().is_some_and(|a| a.len() > 0))
+                                .is_some_and(|n| n > 0),
+                            ValueKind::Object => {
+                                schema
+                                    .get("minProperties")
+                                    .and_then(|n| n.number()?.to_i64().ok())
+                                    .is_some_and(|n| n > 0)
+                                    || schema
+                                        .get("required")
+                                        .is_some_and(|r| r.elements().is_some_and(|a| a.len() > 0))
+                            }
+                            _ => false,
                         }
-                        _ => false,
-                    }
-                || schema.get("enum").is_some_and(|v| {
-                    v.elements()
-                        .is_some_and(|mut items| items.all(|i| !matches(&i)))
-                })
-                || self.kind == Kind::OpenApi31
-                    && schema.get("const").is_some_and(|v| !matches(&v));
+                    || schema.get("enum").is_some_and(|v| {
+                        v.elements()
+                            .is_some_and(|mut items| items.all(|i| !matches(&i)))
+                    })
+                    || self.kind == Kind::OpenApi31
+                        && schema.get("const").is_some_and(|v| !matches(&v))
+                    || self.kind == Kind::OpenApi31
+                        && kind == ValueKind::Null
+                        && schema
+                            .get("not")
+                            .is_some_and(|negated| accepts_null(&negated))
+            };
             for key in ["allOf", "anyOf", "oneOf"] {
                 if excludes {
                     break;
@@ -2348,7 +2432,7 @@ impl<'a> Projector<'a> {
                 excludes = !conjunction;
                 for child in items {
                     excludes =
-                        self.schema_excludes_type(&child, name, kind, empty, active, work)?;
+                        self.schema_excludes_type(&child, name, kind, domain, active, work)?;
                     if excludes == conjunction {
                         break;
                     }
@@ -2360,7 +2444,7 @@ impl<'a> Projector<'a> {
             && let Some(target) = self.target(&handle)?
         {
             excludes =
-                self.schema_excludes_type(&target.authored(), name, kind, empty, active, work)?;
+                self.schema_excludes_type(&target.authored(), name, kind, domain, active, work)?;
         }
         active.remove(&id);
         Ok(excludes)

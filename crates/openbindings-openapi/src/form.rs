@@ -2127,7 +2127,8 @@ impl Rules {
                 .get("nullable")
                 .is_some_and(|v| v.as_bool() == Some(true))
         } else {
-            // The resolved wire schema omits type when every type is admitted.
+            // OA31-079 may leave the wire type open. Pull also checks the authored
+            // assertions before including null in an octet input.
             schema.as_bool() != Some(false)
                 && schema.get("type").is_none_or(|t| {
                     t.as_str() == Some("null")

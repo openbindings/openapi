@@ -3801,6 +3801,82 @@ async fn octet_form_members_keep_null_when_their_wire_types_admit_it() {
 }
 
 #[tokio::test]
+async fn octet_form_members_respect_assertions_that_exclude_null() {
+    for media in ["application/x-www-form-urlencoded", "multipart/form-data"] {
+        let mut properties = json!({"m":{"const":"YQ=="},"e":{"enum":["YQ=="]},
+            "list":{"$ref":"#/components/schemas/List"},"allowed":{"enum":["YQ==",null]}});
+        if media == "application/x-www-form-urlencoded" {
+            properties["nonNull"] = json!({"not":{"type":"null"}});
+            properties["allowedByNot"] = json!({"not":{"type":"null","enum":["x"]}});
+        }
+        let encoding = properties
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|name| {
+                (
+                    name.clone(),
+                    json!({"contentType":"application/octet-stream"}),
+                )
+            })
+            .collect::<serde_json_compat::Map<_, _>>();
+        let api = json!({"openapi":"3.1.2","info":{"title":"Upload","version":"1"},
+            "servers":[{"url":"https://example.test"}],
+            "components":{"schemas":{"List":{"type":"array","items":{"$ref":"#/components/schemas/Item"}},"Item":{"enum":["YQ=="]}}},
+            "paths":{"/upload":{"post":{"operationId":"upload","requestBody":{"required":true,"content":{
+                (media):{"schema":{"type":"object","required":["m"],"properties":properties},"encoding":encoding}}},
+                "responses":{"204":{"description":"ok"}}}}}});
+        let held = pulled(KIND_31, &api.to_string()).await;
+        let valid = r#"{"payload":{"m":"YQ=="}}"#;
+        assert!(satisfies(&held.document, "upload", false, valid));
+        for payload in [
+            json!({"m":null}),
+            json!({"m":"YQ==","e":null}),
+            json!({"m":"YQ==","list":[null]}),
+        ] {
+            assert!(
+                !satisfies(
+                    &held.document,
+                    "upload",
+                    false,
+                    &json!({"payload":payload}).to_string()
+                ),
+                "{media} {payload}"
+            );
+        }
+        assert!(satisfies(
+            &held.document,
+            "upload",
+            false,
+            r#"{"payload":{"m":"YQ==","allowed":null}}"#
+        ));
+        if media == "application/x-www-form-urlencoded" {
+            assert!(!satisfies(
+                &held.document,
+                "upload",
+                false,
+                r#"{"payload":{"m":"YQ==","nonNull":null}}"#
+            ));
+            assert!(satisfies(
+                &held.document,
+                "upload",
+                false,
+                r#"{"payload":{"m":"YQ==","allowedByNot":null}}"#
+            ));
+        }
+        let (wire, _) = run(&held.document, "upload", valid, None, reply(204, None, "")).await;
+        assert_eq!(wire.method, "POST");
+        assert_eq!(wire.target, "https://example.test/upload");
+        if media == "application/x-www-form-urlencoded" {
+            assert_eq!(wire.text(), Some("m=YQ%3D%3D"));
+        } else {
+            assert!(wire.text().unwrap().contains("name=\"m\""));
+            assert!(wire.text().unwrap().contains("\r\n\r\na\r\n"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_authored_success_media_projects_the_selected_output() {
     for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
         let api = json!({"openapi":version,"info":{"title":"Widget","version":"1"},"paths":{"/widget":{"get":{"operationId":"widget","responses":{"200":{"description":"ok","content":{
