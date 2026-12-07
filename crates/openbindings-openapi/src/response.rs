@@ -687,9 +687,8 @@ fn json(content: &[u8], limits: &Limits) -> Result<JsonValue, Unread> {
     let content = content.strip_prefix(BYTE_ORDER_MARK).unwrap_or(content);
     let values = limits.nodes;
     let sdk = JsonLimits::default();
-    // The client's response bounds, within the SDK's own. The SDK also counts each member
-    // name as a parsed node, so the parse allows two nodes per value; the client's count
-    // of values is enforced on its own below.
+    // Bytes and depth also respect the SDK defaults. The parser counts member names,
+    // so allow two nodes per client value and check the value count separately below.
     let mut json_limits = JsonLimits::default();
     json_limits.max_bytes = limits.body_bytes.min(sdk.max_bytes);
     json_limits.max_depth = limits.depth.min(sdk.max_depth);
