@@ -410,7 +410,7 @@ async fn pulled_reloaded_document_repeats_the_independent_wire_call() {
         &invoker,
         &document,
         &create,
-        r#"{"body":{"tracking":9007199254740993,"label":"雪"}}"#,
+        r#"{"payload":{"tracking":9007199254740993,"label":"雪"}}"#,
     )
     .await
     .unwrap()

@@ -463,13 +463,13 @@ async fn a_member_map_the_target_cannot_use_is_refused_before_any_request() {
         let src = source(kind, version);
         let seen = Seen::default();
         let provider = OpenApi::default().with_transport(host(seen.clone()));
-        let input = r#"{"id":"a","q":"x","body":{}}"#;
+        let input = r#"{"id":"a","q":"x","payload":{}}"#;
         for map in [
             // A slot naming a parameter the target does not declare in that location.
-            json!({"path": {"id": "id", "q": "q"}, "body": "body"}),
-            json!({"path": {"id": "id"}, "query": {"q": "q", "other": "q"}, "body": "body"}),
-            json!({"path": {"id": "id"}, "query": {"q": "q"}, "header": {"X-Trace": "q"}, "body": "body"}),
-            json!({"path": {"id": "id"}, "query": {"q": "q"}, "cookie": {"session": "q"}, "body": "body"}),
+            json!({"path": {"id": "id", "q": "q"}, "body": "payload"}),
+            json!({"path": {"id": "id"}, "query": {"q": "q", "other": "q"}, "body": "payload"}),
+            json!({"path": {"id": "id"}, "query": {"q": "q"}, "header": {"X-Trace": "q"}, "body": "payload"}),
+            json!({"path": {"id": "id"}, "query": {"q": "q"}, "cookie": {"session": "q"}, "body": "payload"}),
         ] {
             let binding = json!({"path": "/items/{id}", "method": "put", "input": map});
             assert_eq!(
@@ -482,7 +482,7 @@ async fn a_member_map_the_target_cannot_use_is_refused_before_any_request() {
             );
         }
         // A body slot for a target without a request body.
-        let binding = json!({"path": "/notes", "method": "get", "input": {"body": "body"}});
+        let binding = json!({"path": "/notes", "method": "get", "input": {"body": "payload"}});
         assert_eq!(
             bound(&provider, &src, &binding, &[input])
                 .await
@@ -492,8 +492,8 @@ async fn a_member_map_the_target_cannot_use_is_refused_before_any_request() {
         );
         // A required parameter or body whose member is absent cannot be sent.
         let binding = json!({"path": "/items/{id}", "method": "put",
-            "input": {"path": {"id": "id"}, "query": {"q": "q"}, "body": "body"}});
-        for input in [r#"{"id":"a","body":{}}"#, r#"{"id":"a","q":"x"}"#, "[]"] {
+            "input": {"path": {"id": "id"}, "query": {"q": "q"}, "body": "payload"}});
+        for input in [r#"{"id":"a","payload":{}}"#, r#"{"id":"a","q":"x"}"#, "[]"] {
             assert_eq!(
                 bound(&provider, &src, &binding, &[input])
                     .await
@@ -600,18 +600,18 @@ async fn a_pulled_operation_takes_natural_input_that_its_member_map_sends() {
                     "limit": {"type": "integer"},
                     "q": {"type": "string"},
                     "query_id": {"type": "boolean"},
-                    "body": {}
+                    "payload": {}
                 },
-                "required": ["id", "q", "body"],
+                "required": ["id", "q", "payload"],
                 "additionalProperties": false
             }),
-            json!({"path": {"id": "id"}, "query": {"limit": "limit", "q": "q", "id": "query_id"}, "body": "body"}),
+            json!({"path": {"id": "id"}, "query": {"limit": "limit", "q": "q", "id": "query_id"}, "body": "payload"}),
         ),
         (
             "/notes",
             "post",
-            json!({"type": "object", "properties": {"body": {}}, "additionalProperties": false}),
-            json!({"body": "body"}),
+            json!({"type": "object", "properties": {"payload": {}}, "additionalProperties": false}),
+            json!({"body": "payload"}),
         ),
         (
             "/notes",
@@ -661,15 +661,15 @@ async fn a_pulled_operation_takes_natural_input_that_its_member_map_sends() {
             .prepare(&DefaultEvaluator::new(), &ExternalSchemas::default())
             .unwrap();
         for (input, satisfies) in [
-            (r#"{"id":"a","q":"x","body":{}}"#, true),
+            (r#"{"id":"a","q":"x","payload":{}}"#, true),
             (
-                r#"{"id":"a","q":"x","limit":2,"query_id":false,"body":null}"#,
+                r#"{"id":"a","q":"x","limit":2,"query_id":false,"payload":null}"#,
                 true,
             ),
-            (r#"{"id":"a","body":{}}"#, false),
-            (r#"{"q":"x","body":{}}"#, false),
+            (r#"{"id":"a","payload":{}}"#, false),
+            (r#"{"q":"x","payload":{}}"#, false),
             (r#"{"id":"a","q":"x"}"#, false),
-            (r#"{"id":"a","q":"x","body":{},"other":"y"}"#, false),
+            (r#"{"id":"a","q":"x","payload":{},"other":"y"}"#, false),
             // The native request is not the operation's input.
             (r#"{"path":{"id":"a"},"query":{"q":"x"},"body":{}}"#, false),
         ] {
@@ -687,7 +687,7 @@ async fn a_pulled_operation_takes_natural_input_that_its_member_map_sends() {
         let values = sdk::values(
             &provider,
             request,
-            &[r#"{"id":"a b","q":"x","limit":2,"query_id":true,"body":{"n":1}}"#],
+            &[r#"{"id":"a b","q":"x","limit":2,"query_id":true,"payload":{"n":1}}"#],
         )
         .await
         .unwrap();

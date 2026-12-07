@@ -291,7 +291,10 @@ pub async fn suite(v30: bool) {
             [OUTPUT]
         );
         assert_wire(&seen, row);
-        for doc in [manual, &saved] {
+        for (doc, input) in [
+            (manual, input),
+            (saved.as_str(), row["natural"].as_str().unwrap()),
+        ] {
             let draft = conformant(doc);
             let key = &draft
                 .bindings()

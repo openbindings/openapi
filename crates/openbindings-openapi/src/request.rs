@@ -306,7 +306,9 @@ pub(crate) fn mapped<'a>(
     }
     if rest && let Some(input) = input {
         let not_native = || {
-            not_native("An input member the body takes, whose name holds an unpaired surrogate,")
+            not_native(
+                "An input member gathered by the body slot, whose name holds an unpaired surrogate,",
+            )
         };
         let mut text = String::from("{");
         for member in input.members().ok_or_else(not_native)? {

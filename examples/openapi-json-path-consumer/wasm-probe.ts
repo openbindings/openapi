@@ -2,7 +2,7 @@ import { authenticated_call, authenticated_consumers, crud_consumers, exact_roun
 // No source/input/output value is parsed into a JavaScript Number. The descriptions below
 // cross as text, and `author` embeds each in its source as a JSON object.
 const description = '{"openapi":"3.1.2","info":{"title":"Node","version":"1"},"servers":[{"url":"https://node.invalid"}],"paths":{"/echo":{"post":{"requestBody":{"content":{"application/json":{"schema":true}}},"responses":{"200":{"description":"echo","content":{"application/json":{"schema":true}}}}}}}}';
-const input = '{"body":{"n":9007199254740993,"label":"雪"}}';
+const input = '{"payload":{"n":9007199254740993,"label":"雪"}}';
 const output = '{"n":9007199254740993,"label":"雪"}';
 const cases = [
   {kind: 'local.openapi-3.1.r3', description},

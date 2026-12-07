@@ -57,8 +57,8 @@ async fn a_text_prefix_avoids_the_word_count_conflict() {
     let mut document = json!({
         "openbindings": "0.2.0", "name": "Text tools",
         "operations": {"count": {
-            "input": {"type": "object", "properties": {"body": text},
-                "required": ["body"], "additionalProperties": false},
+            "input": {"type": "object", "properties": {"payload": text},
+                "required": ["payload"], "additionalProperties": false},
             "output": {"type": "object", "properties": {"words": integer}, "required": ["words"]}
         }},
         "sources": {"words": {"kind": "example.words@1"}, "text": source(

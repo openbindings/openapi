@@ -16,7 +16,7 @@ use crate::{
     Error, ErrorKind, OpenApi, analysis,
     binding::{BindingData, Slot, Unacted},
     check,
-    projection::{self, J, LOCATIONS, Projection, Projector, Relocated},
+    projection::{self, J, LOCATIONS, PAYLOAD_MEMBER, Projection, Projector, Relocated},
 };
 use openbindings::{ConformantDocument, JsonKind, JsonRef, JsonValue, WorkControl};
 use openbindings_schema_comparison::{
@@ -512,11 +512,11 @@ fn rename_part(
         let Ok(projection) = projector.project(unit, profile, Some(&trial), None)? else {
             continue;
         };
-        let input = JsonValue::parse_with_limits(projection.input, crate::admitted_json_limits())
+        let input = JsonValue::parse_with_limits(&projection.input, crate::admitted_json_limits())
             .map_err(limit)?;
-        if input
-            .at("/properties/body/properties")
-            .and_then(|p| p.get(name))
+        if projection
+            .payload_schema(input.view())
+            .and_then(|schema| schema.get("properties")?.get(name))
             .is_some_and(|p| held.semantic_eq(&p.to_owned()) == Some(true))
         {
             if found.is_some() {
@@ -1452,7 +1452,8 @@ impl<'a> Pull<'a> {
             && let Some(properties) = plain_properties(held.view())
             && different_properties(
                 self.offered
-                    .at(&format!("/operations/u{index}/input/properties/body")),
+                    .at(&format!("/operations/u{index}/input"))
+                    .and_then(|input| projection.payload_schema(input)),
                 properties.get(member),
             )
         {
@@ -2569,7 +2570,9 @@ impl<'a> Pull<'a> {
                 } else if *code == projection::BODY_LOSS
                     && let Some(reason) = &body_reason
                 {
-                    message = format!("{reason} The input leaves out the optional body.");
+                    message = format!(
+                        "{reason} Pull leaves the optional request content out of the operation's input."
+                    );
                 } else if *code == projection::HEADERS_LOSS
                     && let Some(context) = cookie_context
                 {
@@ -3719,7 +3722,7 @@ fn schema_differences(
 }
 
 /// Whether a member map is one pull writes for some state of the target: `body` names
-/// `body`, and each parameter slot names the parameter's own name, qualified by its
+/// `payload`, and each parameter slot names the parameter's own name, qualified by its
 /// location (`query_id`, `query_id_2`) or not, or is a constant pull could have written.
 /// Pull writes a constant only for a required parameter whose schema admits one value, so
 /// a constant slot is pull's only where pull writes a constant for that parameter now, of
@@ -3741,7 +3744,7 @@ fn generated_map(map: JsonRef<'_>, projection: &Projection, profile: &analysis::
             return false;
         };
         if location == "body" {
-            return member.value.as_str() == Some("body");
+            return member.value.as_str() == Some(PAYLOAD_MEMBER);
         }
         member.value.members().is_some_and(|mut slots| {
             slots.all(|slot| {
@@ -4078,7 +4081,7 @@ fn wire(
         }
         if profile.body_required && map.get("body").is_none() {
             changed = true;
-            locations.push(("body".into(), J::Str("body".into())));
+            locations.push(("body".into(), J::Str(PAYLOAD_MEMBER.into())));
         }
         map_written = Some(J::Obj(locations));
     }
@@ -4464,7 +4467,7 @@ mod tests {
         for (method, data, admitted) in [
             (
                 "post",
-                r#"{"path":"/pets/{petId}","method":"post","input":{"path":{"petId":"id"},"body":"body"}}"#,
+                r#"{"path":"/pets/{petId}","method":"post","input":{"path":{"petId":"id"},"body":"payload"}}"#,
                 true,
             ),
             (
@@ -4491,7 +4494,7 @@ mod tests {
             ),
             (
                 "delete",
-                r#"{"path":"/pets/{petId}","method":"delete","input":{"path":{"petId":"id"},"body":"body"}}"#,
+                r#"{"path":"/pets/{petId}","method":"delete","input":{"path":{"petId":"id"},"body":"payload"}}"#,
                 false,
             ),
             (

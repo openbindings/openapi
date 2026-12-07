@@ -96,7 +96,7 @@ pub fn embedded(kind: &str, text: &str) -> Source {
 }
 pub const DESCRIPTION: &str = r#"{"openapi":"3.1.2","info":{"title":"Consumer","version":"1"},"servers":[{"url":"https://consumer.invalid"}],"paths":{"/items":{"post":{"requestBody":{"required":true,"content":{"application/json":{"schema":true}}},"responses":{"200":{"description":"echo","content":{"application/json":{"schema":true}}}}}}}}"#;
 pub const DESCRIPTION_30: &str = r#"{"openapi":"3.0.4","info":{"title":"Consumer 3.0","version":"1"},"servers":[{"url":"https://consumer.invalid"}],"paths":{"/items":{"post":{"requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","nullable":true}}}},"responses":{"200":{"description":"echo","content":{"application/json":{"schema":{"type":"object","nullable":true}}}}}}}}}"#;
-pub const INPUT: &str = r#"{"body":{"integer":9007199254740993,"label":"雪"}}"#;
+pub const INPUT: &str = r#"{"payload":{"integer":9007199254740993,"label":"雪"}}"#;
 pub const OUTPUT: &str = r#"{"integer":9007199254740993,"label":"雪"}"#;
 
 /// A checked pull of `source` from `document` that must complete.

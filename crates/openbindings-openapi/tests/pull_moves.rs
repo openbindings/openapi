@@ -186,11 +186,11 @@ async fn swapping_two_parameters_preserves_the_authored_map() {
         let (_, mut doc, _) =
             pull(&document(kind, version, json!({(old):{"post":op}})), None).await;
         doc["bindings"]["edit.api"]["data"]["input"]["query"]["sort"] = json!("order");
-        doc["bindings"]["edit.api"]["data"]["input"]["body"] = json!("payload");
+        doc["bindings"]["edit.api"]["data"]["input"]["body"] = json!("body");
         let properties = doc["operations"]["edit"]["input"]["properties"]
             .as_object_mut()
             .unwrap();
-        for (before, after) in [("sort", "order"), ("body", "payload")] {
+        for (before, after) in [("sort", "order"), ("payload", "body")] {
             let property = properties.remove(before).unwrap();
             properties.insert(after.into(), property);
         }
@@ -202,7 +202,7 @@ async fn swapping_two_parameters_preserves_the_authored_map() {
         assert_eq!(row["status"], "stale");
         assert_eq!(
             row["proposal"]["data"]["input"],
-            json!({"path":{"aisle":"bin","bin":"aisle"},"query":{"sort":"order"},"body":"payload"})
+            json!({"path":{"aisle":"bin","bin":"aisle"},"query":{"sort":"order"},"body":"body"})
         );
         apply(&mut doc, row);
         assert_eq!(doc["operations"], operations);
@@ -957,12 +957,12 @@ async fn rename_candidates_with_authored_maps_fit_the_pull_budget() {
     for (kind, version) in KINDS {
         let (_, mut doc, _) = pull(&document(kind, version, paths("old")), None).await;
         for i in 0..COUNT {
-            doc["bindings"][format!("old{i}.api")]["data"]["input"] = json!({"body":"payload"});
+            doc["bindings"][format!("old{i}.api")]["data"]["input"] = json!({"body":"body"});
             let input = &mut doc["operations"][format!("old{i}")]["input"];
             let properties = input["properties"].as_object_mut().unwrap();
-            let body = properties.remove("body").unwrap();
-            properties.insert("payload".into(), body);
-            input["required"] = json!(["payload"]);
+            let body = properties.remove("payload").unwrap();
+            properties.insert("body".into(), body);
+            input["required"] = json!(["body"]);
         }
         replace_paths(&mut doc, paths("new"));
         let (result, _, complete) = pull(&doc, None).await;

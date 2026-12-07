@@ -809,6 +809,14 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
         assert!(row["message"].as_str().unwrap().contains("IMAGE/JPEG"));
 
         let mut identity = renamed.clone();
+        let input = &mut identity["operations"]["upload"]["input"];
+        let schema = input["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("payload")
+            .unwrap();
+        input["properties"]["body"] = schema;
+        input["required"] = json!(["body"]);
         identity["bindings"]["upload.api"]["data"]
             .as_object_mut()
             .unwrap()
@@ -857,7 +865,7 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
         );
         assert_eq!(proposal["data"]["media"], "multipart/form-data");
         assert_eq!(
-            proposal["input"]["properties"]["body"]["properties"]["file"]["contentEncoding"],
+            proposal["input"]["properties"]["payload"]["properties"]["file"]["contentEncoding"],
             "base64"
         );
 
@@ -922,7 +930,7 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
             "application/sample+json"
         );
         assert!(
-            json_proposal["input"]["properties"]["body"]["properties"]["photo"]
+            json_proposal["input"]["properties"]["payload"]["properties"]["photo"]
                 .get("contentEncoding")
                 .is_none()
         );
@@ -932,9 +940,9 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
             json!({"photo":"IMAGE/JPEG"}),
             "{result}"
         );
-        assert_eq!(proposal["data"]["input"]["body"], "body");
+        assert_eq!(proposal["data"]["input"]["body"], "payload");
         assert_eq!(
-            proposal["input"]["properties"]["body"]["properties"]["photo"]["contentEncoding"],
+            proposal["input"]["properties"]["payload"]["properties"]["photo"]["contentEncoding"],
             "base64"
         );
     }
@@ -952,7 +960,7 @@ async fn renamed_multipart_targets_project_authored_choices_and_explain_remainin
         for (old, slot) in [("/new/{old}", "old"), ("/old/{id}", "id")] {
             let mut obi = json!({"openbindings":"0.2.0","operations":{"upload":{}},
                 "bindings":{"upload.api":{"operation":"upload","source":"api","data":{"path":old,"method":"post",
-                    "partMedia":{"photo":"image/png"},"input":{"path":{slot:"id"},"body":"body"}}}},
+                    "partMedia":{"photo":"image/png"},"input":{"path":{slot:"id"},"body":"payload"}}}},
                 "sources":{"api":{"kind":kind,"data":{"document":doc}}}});
             let refresh = |doc: Value| async move {
                 let run = sdk::pull_document(
@@ -969,7 +977,7 @@ async fn renamed_multipart_targets_project_authored_choices_and_explain_remainin
             assert_eq!(row["status"], "stale", "{row}");
             assert_eq!(row["proposal"]["data"]["path"], "/new/{id}");
             assert_eq!(
-                row["proposal"]["input"]["properties"]["body"]["properties"]["photo"]["contentEncoding"],
+                row["proposal"]["input"]["properties"]["payload"]["properties"]["photo"]["contentEncoding"],
                 "base64"
             );
             let media = &mut obi["sources"]["api"]["data"]["document"]["paths"]["/new/{id}"]["post"]
@@ -1014,11 +1022,11 @@ async fn optional_kind_owned_headers_are_disclosed_and_required_ones_exclude_the
         let result = sdk::result_json(&sdk::pulled(&OpenApi::default(), kind, &data).await);
         assert_eq!(
             result["additions"]["operations"]["putRecord"]["input"]["properties"],
-            json!({"body":{"type":"string"}})
+            json!({"payload":{"type":"string"}})
         );
         assert_eq!(
             result["additions"]["bindings"]["putRecord.api"]["data"]["input"],
-            json!({"body":"body"})
+            json!({"body":"payload"})
         );
         let row = added(&result["report"], "putRecord");
         let disclosures = row["lossy"].as_array().unwrap();
@@ -1241,7 +1249,7 @@ async fn fastapi_form_members_keep_their_declared_constraints() {
     assert!(token.get("lossy").is_none(), "{token}");
     let input = &result["additions"]["operations"]["post_token"]["input"];
     assert_eq!(
-        input["properties"]["body"]["properties"]["grant_type"],
+        input["properties"]["payload"]["properties"]["grant_type"],
         json!({"anyOf":[{"type":"string","pattern":"^password$"},{"type":"null"}]}),
         "{result}"
     );
@@ -1366,7 +1374,8 @@ async fn nullable_binary_multipart_members_keep_null_in_openapi_30() {
         &sdk::pulled(&OpenApi::default(), KIND_30, &sdk::source_data(&doc, None)).await,
     );
     assert_eq!(
-        result["additions"]["operations"]["upload"]["input"]["properties"]["body"]["properties"]["file"],
+        result["additions"]["operations"]["upload"]["input"]["properties"]["payload"]["properties"]
+            ["file"],
         json!({"type":["string","null"],"contentEncoding":"base64"})
     );
 }
@@ -1801,10 +1810,10 @@ async fn styled_inputs_only_offer_sendable_nested_members() {
             "{props}"
         );
         assert!(
-            props["body"]["properties"].get("controls").is_none(),
+            props["payload"]["properties"].get("controls").is_none(),
             "{props}"
         );
-        assert!(props["body"].to_string().contains(r#""service":false"#));
+        assert!(props["payload"].to_string().contains(r#""service":false"#));
         assert!(
             added(&result["report"], "items")["lossy"]
                 .as_array()

@@ -10,6 +10,7 @@
       "patch": {
         "operationId": "updateItem",
         "parameters": [
+          {"name": "payload", "in": "header", "schema": {"type": "string"}},
           {"name": "Api-Version", "in": "header", "required": true, "schema": {"type": "string", "enum": ["2"]}},
           {"name": "reason", "in": "query", "schema": {"type": "string", "nullable": true}}
         ],

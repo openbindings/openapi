@@ -584,7 +584,7 @@ async fn a_member_map_that_can_fill_no_required_value_makes_the_binding_unusable
             "path": {"id": "id"},
             "query": {"q": "q"},
             "header": {"x-trace": "trace"},
-            "body": "body"
+            "body": "payload"
         });
         let without = |location: &str, slot: Option<&str>| {
             let mut map = full.clone();
@@ -609,7 +609,7 @@ async fn a_member_map_that_can_fill_no_required_value_makes_the_binding_unusable
                 document: target.clone(),
                 binding: json!({"path": "/items/{id}", "method": "post", "input": map}),
                 context: None,
-                refused: Some(r#"{"id":"a","q":"b","trace":"c","body":{}}"#),
+                refused: Some(r#"{"id":"a","q":"b","trace":"c","payload":{}}"#),
                 challenged: None,
                 reason: "member-map-unusable",
                 every_input: true,
@@ -625,7 +625,7 @@ async fn a_member_map_that_can_fill_no_required_value_makes_the_binding_unusable
             &json!({"path": "/items/{id}", "method": "post", "input": full}),
             None,
         );
-        let value = JsonValue::parse(r#"{"id":"a","q":"b","trace":"c","body":{}}"#).unwrap();
+        let value = JsonValue::parse(r#"{"id":"a","q":"b","trace":"c","payload":{}}"#).unwrap();
         assert!(
             matches!(
                 OpenApi::default().call_result(&request, Some(&value)).await,
@@ -878,7 +878,7 @@ async fn offered_without_body(document: &Value) -> bool {
         .flatten()
         .any(|l| l["reasonCode"] == "openbindings.openapi.request-body-not-sendable");
     sdk::omissions(&result).is_empty()
-        && operation["input"]["properties"].get("body").is_none()
+        && operation["input"]["properties"].get("payload").is_none()
         && lossy
 }
 
@@ -1423,7 +1423,7 @@ async fn offered_with_body(document: &Value) -> bool {
         && json["additions"]["operations"]
             .as_object()
             .and_then(|o| o.values().next())
-            .is_some_and(|operation| operation["input"]["properties"].get("body").is_some())
+            .is_some_and(|operation| operation["input"]["properties"].get("payload").is_some())
 }
 
 #[tokio::test]

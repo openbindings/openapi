@@ -20,7 +20,7 @@
 //! A member whose schema pull cannot judge is left unjudged, with why, and the rest of the
 //! side is judged around it ([`rewrite`]): a member whose projected schema leaves part of a
 //! source schema out, and a body member pull has no schema for, written as any value.
-use super::{J, Projection, Why, projected_slot};
+use super::{J, PAYLOAD_MEMBER, Projection, Why, projected_slot};
 use crate::{
     Error, ErrorKind,
     analysis::Profile,
@@ -226,13 +226,16 @@ pub(super) fn input(
             let Some(slot @ (Slot::Member(_) | Slot::Rest)) = Slot::read(entry.value, true) else {
                 continue;
             };
-            // Pull projects the body under `body`, or leaves an optional body it cannot
-            // send out. A member supplied by an unprojectable body stays unjudged.
-            let body = schema("body").filter(|_| body_unjudged.is_none());
+            let body = input
+                .and_then(|input| projection.payload_schema(input))
+                .filter(|_| body_unjudged.is_none());
             match (slot, body) {
-                (Slot::Member(member), Some(body)) => {
-                    members.add(member, body.text(), required("body"), lossy("body"))?
-                }
+                (Slot::Member(member), Some(body)) => members.add(
+                    member,
+                    body.text(),
+                    required(PAYLOAD_MEMBER),
+                    lossy(PAYLOAD_MEMBER),
+                )?,
                 (Slot::Member(member), None) => {
                     let why = body_unjudged.unwrap_or(Why::Unsent);
                     members.add(member, "{}", profile.body_required, Some(why))?
@@ -297,7 +300,7 @@ pub(super) fn input(
         }
         None => members.object(true),
     };
-    let lossy = rest.is_some() && projection.lossy_members.contains("body");
+    let lossy = rest.is_some() && projection.lossy_members.contains(PAYLOAD_MEMBER);
     side(written, members, rest.is_some(), lossy).map(Ok)
 }
 

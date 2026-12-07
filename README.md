@@ -34,9 +34,11 @@ canonical origin of the request's actual destination; a missing value is asked f
 that cannot become a value with `openbindings.openapi.response`; a 401 answering the
 call's only transmission asks for the destination's credentials again. A pull offers each
 operation it can represent as a natural operation that runs with no evaluator: a closed
-input of the parameters' own names and `body`, a binding under `<operation>.<source>`
+input of the parameters' own names and `payload`, a binding under `<operation>.<source>`
 whose member map places those members, an output from the success responses, and the
-schemas they refer to, relocated. Pull first matches an existing binding by path and
+schemas they refer to, relocated. To expose a required object payload's own members as
+the operation's input, an author can write `"body": "*"` in the binding's input map.
+Pull keeps and judges that map. Pull first matches an existing binding by path and
 method. If only the path template names changed, it proposes the new path and keeps
 the input member at each position. If the target moved elsewhere, the generated
 binding key can identify it by its `operationId`. Pull proposes the new path and method
