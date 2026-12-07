@@ -46,7 +46,7 @@ const NO_DEEP_OBJECT: &str = "deepObject requires an object and the schema admit
 
 #[derive(Default)]
 struct StyleShape {
-    reason: Option<&'static str>,
+    reason: Option<String>,
     nested: Vec<String>,
 }
 
@@ -1587,7 +1587,7 @@ impl<'a> Projector<'a> {
                             };
                             let shape = self.style_shape(&property, deep)?;
                             let label = format!("form member {}", crate::stop::quoted(name));
-                            if !required && let Some(reason) = shape.reason {
+                            if !required && let Some(reason) = &shape.reason {
                                 *kind = crate::form::Projected::Omitted;
                                 let message = if reason == NO_DEEP_OBJECT {
                                     format!(
@@ -1606,7 +1606,7 @@ impl<'a> Projector<'a> {
                                 break;
                             }
                             if let Some(rule) =
-                                self.style_restriction(&shape, &label, &mut notes)?
+                                self.style_restriction(&shape, &format!("the {label}"), &mut notes)?
                             {
                                 excluded.push(J::obj(vec![(
                                     "properties",
@@ -1653,7 +1653,9 @@ impl<'a> Projector<'a> {
                 (Row::Text, schema, _) => {
                     if let Some(schema) = schema {
                         if self.excludes_type(&schema.value, "string", ValueKind::String)? {
-                            notes.push(("text-body-type", "This media type sends the body as a string (OA31-073). The declared schema excludes strings.".into()));
+                            let message = "This media type sends the body as a string (OA31-073). The declared schema excludes strings.";
+                            self.charge(message.len())?;
+                            notes.push(("text-body-type", message.into()));
                         } else if let Some(keyword) = self.non_string_constraint(&schema.value)? {
                             own.omit(&keyword);
                         }
@@ -1773,27 +1775,35 @@ impl<'a> Projector<'a> {
             self.project_response(&d, &mut output_emit, &mut losses, &mut notes)?
         };
         if losses.contains(DEFAULT_ONLY) {
-            let empty: Vec<_> = successes(&d)
-                .into_iter()
-                .filter(|r| {
-                    r.status != "default"
-                        && r.declaration
-                            .target
-                            .get("content")
-                            .and_then(|v| v.members().map(|m| m.len()))
-                            .unwrap_or(0)
-                            == 0
-                })
-                .map(|r| r.status.as_str())
-                .collect();
-            let statuses = match empty.as_slice() {
+            let mut empty = Vec::new();
+            let mut declared_but_unread = false;
+            for response in successes(&d).into_iter().filter(|r| r.status != "default") {
+                let declares_content = response
+                    .declaration
+                    .target
+                    .get("content")
+                    .is_some_and(|v| v.members().is_some_and(|m| m.len() > 0));
+                if declares_content && !matches!(response.status.as_str(), "204" | "205") {
+                    continue;
+                }
+                declared_but_unread |= declares_content;
+                empty.push(response.status.as_str());
+            }
+            let reason = match empty.as_slice() {
                 [] => None,
-                [one] => Some(format!("Status {one} declares")),
-                many => Some(format!("Statuses {} declare", many.join(", "))),
+                [one] if declared_but_unread => {
+                    Some(format!("No content is read for status {one}"))
+                }
+                many if declared_but_unread => Some(format!(
+                    "No content is read for statuses {}",
+                    many.join(", ")
+                )),
+                [one] => Some(format!("Status {one} declares no content")),
+                many => Some(format!("Statuses {} declare no content", many.join(", "))),
             };
-            if let Some(statuses) = statuses {
+            if let Some(reason) = reason {
                 let message = format!(
-                    "{statuses} no content, so the output comes only from the default response, which can describe an undeclared 2xx status."
+                    "{reason}, so the output comes only from the default response, which can describe an undeclared 2xx status."
                 );
                 self.charge(message.len())?;
                 losses.remove(DEFAULT_ONLY);
@@ -1980,6 +1990,16 @@ impl<'a> Projector<'a> {
         label: &str,
         notes: &mut Vec<(&'static str, String)>,
     ) -> Result<Option<J>, Error> {
+        // Optional slots with no sendable nonempty value were already omitted.
+        // Keep the declared schema of a required slot, including required members.
+        if let Some(reason) = &shape.reason {
+            let message = format!(
+                "A non-empty value satisfying the schema of {label} cannot be sent because {reason} (OA31-059)."
+            );
+            self.charge(message.len())?;
+            notes.push(("style-member-not-sendable", message));
+            return Ok(None);
+        }
         let mut properties = Vec::new();
         for name in &shape.nested {
             let message = format!(
@@ -1996,7 +2016,7 @@ impl<'a> Projector<'a> {
     fn style_shape(&self, schema: &Value, deep: bool) -> Result<StyleShape, Error> {
         let mut shape = StyleShape::default();
         if deep && self.excludes_type(schema, "object", ValueKind::Object)? {
-            shape.reason = Some(NO_DEEP_OBJECT);
+            shape.reason = Some(NO_DEEP_OBJECT.into());
             return Ok(shape);
         }
         let mut value = schema.clone();
@@ -2018,7 +2038,7 @@ impl<'a> Projector<'a> {
                 && let Some(items) = value.get("items")
                 && self.excludes_style_scalar(&items)?
             {
-                shape.reason = Some("every array item is an array, object or null");
+                shape.reason = Some("every array item is an array, object or null".into());
                 break;
             }
             if !deep {
@@ -2037,22 +2057,24 @@ impl<'a> Projector<'a> {
                 .flat_map(|p| p.members().into_iter().flatten())
             {
                 if self.excludes_style_scalar(&member)? {
-                    if required.contains(name) {
-                        shape.reason = Some(
-                            "a required deepObject member admits only arrays, objects or null",
-                        );
+                    if required.contains(name) && shape.reason.is_none() {
+                        shape.reason = Some(format!(
+                            "the required deepObject member {} admits only arrays, objects or null",
+                            crate::stop::quoted(name)
+                        ));
                     }
                     shape.nested.push(name.to_owned());
                 } else {
                     sendable = true;
                 }
             }
-            if !sendable
+            if shape.reason.is_none()
+                && !sendable
                 && value.get("patternProperties").is_none()
                 && let Some(extra) = value.get("additionalProperties")
                 && (extra.as_bool() == Some(false) || self.excludes_style_scalar(&extra)?)
             {
-                shape.reason = Some("no member admits a scalar that deepObject can write");
+                shape.reason = Some("no member admits a scalar that deepObject can write".into());
             }
             break;
         }
@@ -2206,17 +2228,6 @@ impl<'a> Projector<'a> {
                 });
                 continue;
             }
-            if self.deep_object_excludes_object(param)? {
-                dropped.push(Dropped {
-                    location,
-                    name: param.name().to_owned(),
-                    rule: Some("OA31-059"),
-                    why:
-                        "deepObject takes an object and the parameter schema admits none (OA31-059)"
-                            .into(),
-                });
-                continue;
-            }
             let description = param.schema_description();
             let deep = param
                 .resolved()
@@ -2229,13 +2240,18 @@ impl<'a> Projector<'a> {
                 StyleShape::default()
             };
             if !param.required()
-                && let Some(reason) = shape.reason
+                && let Some(reason) = &shape.reason
             {
                 dropped.push(Dropped {
                     location,
                     name: param.name().to_owned(),
                     rule: Some("OA31-059"),
-                    why: format!("{reason} (OA31-059)"),
+                    why: if reason == NO_DEEP_OBJECT {
+                        "deepObject takes an object and the parameter schema admits none (OA31-059)"
+                            .into()
+                    } else {
+                        format!("{reason} (OA31-059)")
+                    },
                 });
                 continue;
             }
@@ -3188,6 +3204,36 @@ mod tests {
             .unwrap()
             .unwrap();
         (projector, projection)
+    }
+
+    #[test]
+    fn a_text_body_type_notice_counts_against_the_projection_budget() {
+        for (kind, version) in [(Kind::OpenApi30, "3.0.4"), (Kind::OpenApi31, "3.1.2")] {
+            let cost = |ty| {
+                let mut api = posting(json!({}), Default::default());
+                api["openapi"] = json!(version);
+                api["paths"]["/items"]["post"]["requestBody"]["content"] =
+                    json!({"text/plain":{"schema":{"type":ty}}});
+                let data = crate::json(&json!({"document":api})).unwrap();
+                let prepared = analysis::prepare(
+                    kind,
+                    &data,
+                    &Options::default(),
+                    &std::sync::atomic::AtomicBool::new(false),
+                    &Cancellation::default(),
+                )
+                .unwrap();
+                let (projector, projection) = project(&prepared);
+                (usize::MAX - projector.budget, projection.notes)
+            };
+            let (without, _) = cost("string");
+            let (with, notes) = cost("object");
+            let (_, message) = notes
+                .iter()
+                .find(|(code, _)| *code == "text-body-type")
+                .unwrap();
+            assert_eq!(with - without, message.len());
+        }
     }
 
     #[test]

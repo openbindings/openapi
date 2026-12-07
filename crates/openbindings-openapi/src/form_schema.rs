@@ -292,6 +292,7 @@ const KEYWORDS: &[&str] = &[
     "nullable",
     "contentEncoding",
     "properties",
+    "required",
     "items",
     "additionalProperties",
     "prefixItems",
@@ -335,6 +336,7 @@ impl View<'_, '_> {
         let mut format_rows = [false; 2];
         let mut facts = BTreeMap::<&str, Value>::new();
         let mut properties = BTreeMap::<String, Vec<Value>>::new();
+        let mut required = BTreeSet::new();
         let mut items = Vec::new();
         for part in parts {
             check(self.reader.control)?;
@@ -390,8 +392,19 @@ impl View<'_, '_> {
                                 .push(property);
                         }
                     }
+                    "required" if position == Position::Body => {
+                        for item in v.elements().into_iter().flatten() {
+                            check(self.reader.control)?;
+                            if let Some(name) = item.as_str()
+                                && !required.contains(name)
+                            {
+                                self.charge(name.len().saturating_mul(6).saturating_add(64))?;
+                                required.insert(name.to_owned());
+                            }
+                        }
+                    }
                     "items" if position == Position::Property => items.push(v),
-                    "properties" | "items" => {}
+                    "properties" | "items" | "required" => {}
                     "format" if !self.reader.openapi30 => {
                         if v.as_str() == Some("binary") {
                             facts.insert(key, v);
@@ -431,6 +444,12 @@ impl View<'_, '_> {
                     .saturating_add(64),
             )?;
             members.push((key.into(), J::Raw(value.raw().to_owned())));
+        }
+        if !required.is_empty() {
+            members.push((
+                "required".into(),
+                J::Arr(required.into_iter().map(J::Str).collect()),
+            ));
         }
         if !properties.is_empty() {
             let mut fields = Vec::with_capacity(properties.len());

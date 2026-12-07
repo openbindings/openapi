@@ -14,7 +14,7 @@ mod through;
 
 use crate::{
     Error, ErrorKind, OpenApi, analysis,
-    binding::{BindingData, Unacted},
+    binding::{BindingData, Slot, Unacted},
     check,
     projection::{self, J, LOCATIONS, Projection, Projector, Relocated},
 };
@@ -28,7 +28,7 @@ use openbindings_source_pull::{
 };
 use std::{
     borrow::Cow,
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     future::{Ready, ready},
 };
@@ -467,9 +467,14 @@ fn rename_part(
     };
     let input = binding.operation().input().map(|s| s.json());
     let Some(old) = input.as_ref().and_then(|s| {
-        s.get("properties")?
-            .get(data.input?.get("body")?.as_str()?)?
-            .get("properties")
+        let member = match data.input {
+            None => "body",
+            Some(map) => match Slot::read(map.get("body")?, true)? {
+                Slot::Member(name) => name,
+                _ => return None,
+            },
+        };
+        s.get("properties")?.get(member)?.get("properties")
     }) else {
         return Ok(None);
     };
@@ -690,6 +695,38 @@ fn unjudged_notes(unjudged: &BTreeMap<String, Why>, output: bool) -> Vec<(&'stat
         });
     }
     notes
+}
+
+/// Plain object projections with different property names cannot have the same
+/// structural identity. References and composed schemas need the full comparison.
+fn plain_properties(schema: JsonRef<'_>) -> Option<JsonRef<'_>> {
+    if schema.get("type")?.as_str()? == "object"
+        && schema.members()?.all(|field| {
+            matches!(
+                field.name.as_str(),
+                Some("type" | "properties" | "required" | "additionalProperties")
+            )
+        })
+    {
+        schema.get("properties")
+    } else {
+        None
+    }
+}
+
+fn different_properties(a: Option<JsonRef<'_>>, b: Option<JsonRef<'_>>) -> bool {
+    let (Some(a), Some(b)) = (a.and_then(plain_properties), b.and_then(plain_properties)) else {
+        return false;
+    };
+    let (Some(mut left), Some(right)) = (a.members(), b.members()) else {
+        return false;
+    };
+    // One lookup usually distinguishes unrelated objects, even large ones.
+    left.len() != right.len()
+        || left
+            .next()
+            .and_then(|m| m.name.as_str())
+            .is_some_and(|name| b.get(name).is_none())
 }
 
 struct Pull<'a> {
@@ -1336,6 +1373,8 @@ impl<'a> Pull<'a> {
         )?;
         let mut candidates = Vec::new();
         let mut bytes = 0usize;
+        let operation = binding.operation();
+        let held = operation.input().map(|s| s.json());
         for (key, (index, _)) in &self.operations {
             check(self.control)?;
             // Pull writes a closed object even for a target taking no inputs.
@@ -1350,7 +1389,8 @@ impl<'a> Pull<'a> {
             if offered.get("output").is_none() && properties.is_none_or(|p| p.len() == 0) {
                 continue;
             }
-            if self.reuse(&binding.operation(), *index).0 == Verdict::Same
+            if (!different_properties(offered.get("input"), held.as_ref().map(JsonValue::view))
+                && self.reuse(&operation, *index).0 == Verdict::Same)
                 || self.mapped_candidate(binding, *index)?.is_some()
             {
                 let label = text(&format!("bindings/{key}.{}", self.source))?;
@@ -1375,6 +1415,21 @@ impl<'a> Pull<'a> {
         binding: &openbindings::Binding,
         index: usize,
     ) -> Result<Option<JsonValue>, Error> {
+        // Trial projections are discarded. A single comparison is bounded like a
+        // projected side, but its copies never consume the report's side budget.
+        let scratch = Cell::new(self.options.result_bytes);
+        match self.try_mapped_candidate(binding, index, &scratch) {
+            Err(e) if e.code() == "pull-result-limit" => Ok(None),
+            result => result,
+        }
+    }
+
+    fn try_mapped_candidate(
+        &self,
+        binding: &openbindings::Binding,
+        index: usize,
+        scratch: &Cell<usize>,
+    ) -> Result<Option<JsonValue>, Error> {
         let unit = &self.prepared.units[index];
         let (Ok(profile), Some(Ok(projection)), Some(raw)) =
             (&unit.profile, &self.projections[index], binding.data())
@@ -1384,6 +1439,22 @@ impl<'a> Pull<'a> {
         let Ok(original) = BindingData::read(raw.view()) else {
             return Ok(None);
         };
+        let operation = binding.operation();
+        // A map that only renames the body preserves its schema. Reject an
+        // unrelated object before retargeting the map and copying that schema.
+        if let Some(map) = original.input
+            && map.members().is_some_and(|m| m.len() == 1)
+            && let Some(Slot::Member(member)) = map.get("body").and_then(|v| Slot::read(v, true))
+            && let Some(held) = operation.input().map(|s| s.json())
+            && let Some(properties) = plain_properties(held.view())
+            && different_properties(
+                self.offered
+                    .at(&format!("/operations/u{index}/input/properties/body")),
+                properties.get(member),
+            )
+        {
+            return Ok(None);
+        }
         let (path, method) = unit.target();
         let Some(fixed) = targets::rename_slots(&raw, &original, path, method, false)? else {
             return Ok(None);
@@ -1409,12 +1480,11 @@ impl<'a> Pull<'a> {
         {
             return Ok(None);
         }
-        let operation = binding.operation();
         for output in [false, true] {
             let mapped = if output {
                 data.output
                     .as_ref()
-                    .map(|map| through::output(map, projection, &self.offered, index, &self.sides))
+                    .map(|map| through::output(map, projection, &self.offered, index, scratch))
             } else {
                 data.input
                     .filter(|map| !generated_map(*map, projection, profile))
@@ -1426,7 +1496,7 @@ impl<'a> Pull<'a> {
                             &self.offered,
                             index,
                             None,
-                            &self.sides,
+                            scratch,
                         )
                     })
             }
@@ -1439,7 +1509,7 @@ impl<'a> Pull<'a> {
             let held = self.existing_slot(&operation, output);
             let side = if let Some(schema) = offered {
                 Some(
-                    match renames::named(schema.view(), &self.names, &self.sides, self.control)? {
+                    match renames::named(schema.view(), &self.names, scratch, self.control)? {
                         Some(named) => self.original.schema(named),
                         None => self.offered_context.schema(schema),
                     },
@@ -2802,9 +2872,12 @@ impl<'a> Pull<'a> {
                 }
                 many => format!("{} operations", many.len()),
             };
-            let message = format!(
-                "The only effective server for {scope} is {base}, on this machine. The description came from {origin}. The context member server.baseUrl sets another base URL."
+            let mut message = format!(
+                "The only effective server for {scope} is {base}, on this machine. The description came from {origin}."
             );
+            if self.options.caller_base_url {
+                message.push_str(" The context member server.baseUrl sets another base URL.");
+            }
             let operations = array(
                 units
                     .into_iter()

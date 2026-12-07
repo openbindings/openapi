@@ -2727,6 +2727,9 @@ async fn default_is_disclosed_separately_when_it_supplies_the_entire_output() {
             "/also":{"get":{"operationId":"alsoEmpty","responses":{
                 "201":{"description":"created","content":{}},"202":{"description":"accepted"},"default":default
             }}},
+            "/reset":{"get":{"operationId":"reset","responses":{
+                "204":default,"205":default,"201":{"description":"created"},"default":default
+            }}},
             "/pdf":{"get":{"operationId":"getPdf","responses":{
                 "200":{"description":"pdf","content":{"application/pdf":{}}},"default":default
             }}}
@@ -2759,6 +2762,14 @@ async fn default_is_disclosed_separately_when_it_supplies_the_entire_output() {
             [json!({
                 "reasonCode":"openbindings.openapi.default-only-success-response",
                 "message":"Statuses 201, 202 declare no content, so the output comes only from the default response, which can describe an undeclared 2xx status."
+            })]
+        );
+        assert_eq!(offer.operation("reset")["output"], error);
+        assert_eq!(
+            offer.loss_entries("reset"),
+            [json!({
+                "reasonCode":"openbindings.openapi.default-only-success-response",
+                "message":"No content is read for statuses 201, 204, 205, so the output comes only from the default response, which can describe an undeclared 2xx status."
             })]
         );
         assert_eq!(offer.data("getPdf")["responseMedia"], "application/pdf");
@@ -3252,6 +3263,88 @@ async fn optional_deep_object_form_members_must_admit_an_object() {
                             .unwrap()
                             .contains(&format!("\"{name}\" admits no object"))),
                 "{added}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn resolved_forms_keep_the_required_styled_members_of_each_schema() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let mut api = json!({"openapi":version,"info":{"title":"Form","version":"1"},
+            "components":{"schemas":{"Tags":{"type":"array","items":{"type":"object"}},
+                "Form":{"type":"object","required":["tags"],"properties":{
+                    "tags":{"$ref":"#/components/schemas/Tags"},"filter":{"type":"string"}}}}},
+            "paths":{"/form":{"post":{"operationId":"form","requestBody":{"required":true,
+                "content":{"application/x-www-form-urlencoded":{"schema":{
+                    "$ref":"#/components/schemas/Form","description":"Form body","required":["filter"]},
+                    "encoding":{"tags":{"style":"form"},"filter":{"style":"deepObject","explode":true}}}}},
+                "responses":{"204":{"description":"ok"}}}}}});
+        // A 3.0 Reference Object ignores siblings. The property reference still
+        // forces the form's wire view to be built in both editions.
+        if kind == KIND_30 {
+            api["components"]["schemas"]["Form"]["required"] = json!(["tags", "filter"]);
+        }
+        let held = pulled(kind, &api.to_string()).await;
+        let offer = Offer::new(&held);
+        assert!(
+            !offer
+                .losses("form")
+                .iter()
+                .any(|code| code.ends_with("form-member-not-sendable"))
+        );
+        assert!(satisfies(
+            &held.document,
+            "form",
+            false,
+            r#"{"body":{"tags":[],"filter":"x"}}"#
+        ));
+        for missing in [r#"{"body":{"tags":[]}}"#, r#"{"body":{"filter":"x"}}"#] {
+            assert!(!satisfies(&held.document, "form", false, missing));
+        }
+    }
+}
+
+#[tokio::test]
+async fn required_deep_object_members_keep_the_declared_input_and_name_the_unsendable_value() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let schema = json!({"type":"object","required":["sort"],"properties":{
+            "page":{"type":"integer"},"sort":{"type":"array","items":{"type":"string"}}}});
+        let api = json!({"openapi":version,"info":{"title":"Paging","version":"1"},"paths":{
+            "/books":{"post":{"operationId":"books","parameters":[
+                {"in":"query","name":"pageable","required":true,"style":"deepObject","explode":true,"schema":schema},
+                {"in":"query","name":"optional","style":"deepObject","explode":true,"schema":schema}],
+                "requestBody":{"required":true,"content":{"application/x-www-form-urlencoded":{
+                    "schema":{"type":"object","required":["filter"],"properties":{"filter":schema}},
+                    "encoding":{"filter":{"style":"deepObject","explode":true}}}}},
+                "responses":{"204":{"description":"ok"}}}}}});
+        let held = pulled(kind, &api.to_string()).await;
+        let offer = Offer::new(&held);
+        let value = json!({"sort":["a"],"page":1});
+        assert!(satisfies(
+            &held.document,
+            "books",
+            false,
+            &json!({"pageable":value,"body":{"filter":value}}).to_string()
+        ));
+        assert!(
+            offer.operation("books")["input"]["properties"]
+                .get("optional")
+                .is_none()
+        );
+        for label in [
+            r#"the query parameter "pageable""#,
+            r#"the form member "filter""#,
+            r#"optional query parameter "optional""#,
+        ] {
+            assert!(
+                offer.loss_entries("books").iter().any(|loss| {
+                    let message = loss["message"].as_str().unwrap();
+                    message.contains(label)
+                        && message.contains(r#"required deepObject member "sort""#)
+                }),
+                "{:?}",
+                offer.loss_entries("books")
             );
         }
     }

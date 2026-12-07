@@ -797,6 +797,31 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
         );
         assert!(row["message"].as_str().unwrap().contains("IMAGE/JPEG"));
 
+        let mut identity = renamed.clone();
+        identity["bindings"]["upload.api"]["data"]
+            .as_object_mut()
+            .unwrap()
+            .remove("input");
+        let refreshed = sdk::pull_document(
+            &OpenApi::default(),
+            sdk::conformant(&identity.to_string()),
+            sdk::SOURCE,
+        )
+        .await
+        .ok()
+        .unwrap();
+        let result = sdk::result_json(&refreshed.result);
+        let proposal = &result["report"]["existing"][0]["proposal"];
+        assert_eq!(
+            proposal["data"]["partMedia"],
+            json!({"file":"IMAGE/JPEG"}),
+            "{proposal}"
+        );
+        assert!(proposal["data"].get("input").is_none());
+        assert!(
+            proposal.get("input").is_none(),
+            "the native request schema is authored"
+        );
         let mut range = renamed.clone();
         range["bindings"]["upload.api"]["data"]["media"] = json!("multipart/form-data");
         let content = &mut range["sources"][sdk::SOURCE]["data"]["document"]["paths"]["/upload"]["post"]
@@ -1475,6 +1500,18 @@ async fn a_sole_loopback_server_is_disclosed_on_addition_and_refresh() {
                 .unwrap();
             let check = sdk::result_json(&checked.result);
             let message = expected.map(|base| format!("The only effective server for GET /items is {base}, on this machine. The description came from https://docs.example.test. The context member server.baseUrl sets another base URL."));
+            if let Some(base) = expected {
+                let mut options = openbindings_openapi::Options::default();
+                options.caller_base_url = false;
+                let provider = OpenApi::new(options).unwrap();
+                let pulled = sdk::pulled(&provider, kind, &sdk::source_data(&doc, location)).await;
+                assert_eq!(
+                    sdk::result_json(&pulled)["report"]["existing"][0]["notices"][0]["message"],
+                    format!(
+                        "The only effective server for GET /items is {base}, on this machine. The description came from https://docs.example.test."
+                    )
+                );
+            }
             for report in [result, check] {
                 let source = report["report"]["existing"]
                     .as_array()
@@ -1757,6 +1794,16 @@ async fn styled_inputs_only_offer_sendable_nested_members() {
             "{props}"
         );
         assert!(props["body"].to_string().contains(r#""service":false"#));
+        assert!(
+            added(&result["report"], "items")["lossy"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|note| note["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(r#"The member "service" of the form member "open""#))
+        );
         let notes = added(&result["report"], "items").to_string();
         for name in ["controls", "service", "properties", "OA31-059"] {
             assert!(notes.contains(name), "{notes}");

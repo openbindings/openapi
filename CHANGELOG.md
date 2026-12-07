@@ -4,6 +4,24 @@
 
 - Lock `serde_json` to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
 
+- Pull uses the native request's `body` member to repair a multipart choice when the binding has no input map (A6, review finding 12).
+
+- A nested header value refusal uses the declared header spelling in its remedy (panel 9 row 13b, review finding 11).
+
+- Preparing another target keeps the same source graph available to concurrent calls and preserves a completed inventory (O53, review finding 6).
+
+- When only the default response supplies the output, pull also names 204 and 205 responses that declare content (panel 9 row 13c, review finding 7).
+
+- The loopback server notice recommends a caller base URL only when the host permits one (panel 9 row 6, review finding 5).
+
+- An empty multipart refusal gives a remedy for the binding's constant, residual input or named body member (OA31-082, review finding 4).
+
+- Pull keeps the declared schema of a required styled slot and explains why a non-empty value cannot be sent. A deepObject notice names the required nested member (A3, review findings 3, 9 and 11).
+
+- A resolved form schema keeps the required styled members from every contributing root (A3, review finding 2).
+
+- Pull compares moved bindings with authored maps within a separate scratch budget and skips unrelated plain object inputs before copying their schemas (A17, review finding 1).
+
 - A response media mismatch distinguishes a declared alternative with a shared output, a different output, and media undeclared for the returned status (panel 9 row 12b, A11, AL-109).
 
 - When only the default response supplies the output, pull names the declared success statuses with no content (panel 9 row 13c, A16).

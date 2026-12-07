@@ -62,12 +62,19 @@ impl ValueProblem {
         }
     }
 }
+/// The part of the request to identify in a body refusal.
+#[derive(Debug)]
+pub(crate) enum BodySubject {
+    Body,
+    Member(String),
+    EmptyMultipart,
+}
 /// Why a body cannot be sent under the media type chosen, as a refusal says it: the name of
 /// the body member that caused it, when one did, and the reason, which names what the
 /// document or binding declares and the client's bounds, never a value of the body.
 #[derive(Debug)]
 pub(crate) struct Unsendable {
-    pub member: Option<String>,
+    pub subject: BodySubject,
     pub reason: ValueProblem,
     pub class: Option<crate::RefusalClass>,
 }
@@ -75,9 +82,16 @@ impl Unsendable {
     /// The body as a whole cannot be sent.
     pub fn body(reason: impl Into<ValueProblem>) -> Self {
         Self {
-            member: None,
+            subject: BodySubject::Body,
             reason: reason.into(),
             class: None,
+        }
+    }
+    pub fn empty_multipart() -> Self {
+        Self {
+            subject: BodySubject::EmptyMultipart,
+            reason: "the form has no part".into(),
+            class: Some(crate::RefusalClass::CannotBeSent),
         }
     }
     pub fn classified(mut self, class: crate::RefusalClass) -> Self {
@@ -87,7 +101,7 @@ impl Unsendable {
     /// The body member `name` cannot be sent.
     pub fn member(name: &str, reason: impl Into<ValueProblem>) -> Self {
         Self {
-            member: Some(name.to_owned()),
+            subject: BodySubject::Member(name.to_owned()),
             reason: reason.into(),
             class: None,
         }
