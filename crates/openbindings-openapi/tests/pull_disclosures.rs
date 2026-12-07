@@ -208,10 +208,9 @@ async fn a_malformed_parameter_declaration_is_excluded_naming_it() {
     assert_eq!(missing["status"], "excluded");
     assert_eq!(missing["rule"], "OA31-023");
     assert!(
-        missing["message"]
-            .as_str()
-            .unwrap()
-            .contains(r##"holds a reference "#/components/parameters/Missing" that does not resolve"##),
+        missing["message"].as_str().unwrap().contains(
+            r##"holds a reference "#/components/parameters/Missing" that does not resolve"##
+        ),
         "{missing}"
     );
     // Exclusions leave a pull complete, so they never stand in the way of pruning.

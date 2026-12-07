@@ -283,6 +283,7 @@ pub(crate) struct Relocated {
     pub needs: Needs,
 }
 
+#[derive(Debug)]
 pub(crate) struct Omission {
     pub code: &'static str,
     pub message: Option<String>,
@@ -339,7 +340,7 @@ pub(crate) struct Projection {
     /// The required parameters whose one admitted value a call could not send.
     pub unsent_constants: Vec<Dropped>,
     /// Form members projected as canonical Base64.
-    pub octets: Vec<String>,
+    pub octets: Vec<(String, crate::form::Projected)>,
     pub urlencoded: bool,
     pub legacy_binary: Vec<String>,
     pub body_reason: Option<String>,
@@ -1636,7 +1637,7 @@ impl<'a> Projector<'a> {
                             | crate::form::Projected::Base64Items { .. }
                     )
                 })
-                .map(|(name, _)| name.clone())
+                .cloned()
                 .collect();
             if !body_octets.is_empty() {
                 losses.insert(OCTETS_LOSS);

@@ -2537,11 +2537,28 @@ impl<'a> Pull<'a> {
                     _ => None,
                 };
                 if *code == projection::OCTETS_LOSS {
-                    for name in &octets {
+                    for (name, projection) in &octets {
+                        use crate::form::Projected::*;
+                        let null = match projection {
+                            Base64 { nullable: true }
+                            | Base64Items {
+                                nullable: true,
+                                nullable_items: false,
+                            } => " A null member contributes nothing.",
+                            Base64Items {
+                                nullable: false,
+                                nullable_items: true,
+                            } => " A null item contributes nothing.",
+                            Base64Items {
+                                nullable: true,
+                                nullable_items: true,
+                            } => " A null member or item contributes nothing.",
+                            _ => "",
+                        };
                         entries.push(object(BTreeMap::from([
                             ("reasonCode", text(&crate::qualified(code))?),
                             ("message", text(&format!(
-                                "The form member {} takes canonical Base64. {} Its other schema constraints are left out.",
+                                "The form member {} takes canonical Base64. {}{null} Its other schema constraints are left out.",
                                 crate::stop::quoted(name), if urlencoded {
                                     "The URL-encoded field sends the Base64 text (OA31-085, OA30-020)."
                                 } else {

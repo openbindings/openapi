@@ -1952,7 +1952,9 @@ fn projection(
                 match kind {
                     Kind::Octets if array => Projected::Base64Items {
                         nullable: rules.nullable(&property),
-                        nullable_items: property.get("items").is_some_and(|i| rules.nullable(&i)),
+                        nullable_items: property
+                            .get("items")
+                            .map_or(!rules.openapi30, |i| rules.nullable(&i)),
                     },
                     Kind::Octets => Projected::Base64 {
                         nullable: rules.nullable(&property),
@@ -2113,11 +2115,13 @@ impl Rules {
                 .get("nullable")
                 .is_some_and(|v| v.as_bool() == Some(true))
         } else {
-            schema.get("type").is_some_and(|t| {
-                t.as_str() == Some("null")
-                    || t.elements()
-                        .is_some_and(|mut names| names.any(|v| v.as_str() == Some("null")))
-            })
+            // The resolved wire schema omits type when every type is admitted.
+            schema.as_bool() != Some(false)
+                && schema.get("type").is_none_or(|t| {
+                    t.as_str() == Some("null")
+                        || t.elements()
+                            .is_some_and(|mut names| names.any(|v| v.as_str() == Some("null")))
+                })
         }
     }
     /// Whether an Encoding Object puts its member in the style branch: it sets `style`,

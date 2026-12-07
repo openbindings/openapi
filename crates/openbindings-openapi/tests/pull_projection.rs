@@ -3665,3 +3665,39 @@ async fn local_reference_targets_take_the_protocol_kind_of_their_use_site() {
         );
     }
 }
+
+#[tokio::test]
+async fn octet_form_members_keep_null_when_their_wire_types_admit_it() {
+    for media in ["application/x-www-form-urlencoded", "multipart/form-data"] {
+        for schema in [
+            json!({}),
+            json!(true),
+            json!({"title":"Alt text"}),
+            json!({"contentMediaType":"image/png"}),
+            json!({"anyOf":[{"type":"string"},{"type":"null"}]}),
+            json!({"oneOf":[{"type":"string"},{"type":"null"}]}),
+        ] {
+            let api = json!({"openapi":"3.1.2","info":{"title":"Upload","version":"1"},"paths":{"/upload":{"post":{"operationId":"upload",
+                "requestBody":{"content":{(media):{"schema":{"type":"object","properties":{"alt":schema}},"encoding":{"alt":{"contentType":"application/octet-stream"}}}}},
+                "responses":{"204":{"description":"ok"}}}}}});
+            let held = pulled(KIND_31, &api.to_string()).await;
+            let offer = Offer::new(&held);
+            assert!(
+                satisfies(
+                    &held.document,
+                    "upload",
+                    false,
+                    r#"{"payload":{"alt":null}}"#
+                ),
+                "{media} {schema}"
+            );
+            assert!(
+                offer.loss_entries("upload").iter().any(|n| n["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("A null member contributes nothing")),
+                "{media} {schema}"
+            );
+        }
+    }
+}
