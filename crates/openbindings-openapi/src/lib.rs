@@ -433,11 +433,15 @@ impl<T> OpenApi<T> {
             {
                 return Ok(prepared.clone());
             }
-            (same.map(|p| p.graph.clone()), cache.take())
+            match same {
+                Some(prepared) => (Some(prepared.graph.clone()), None),
+                None => (None, cache.take()),
+            }
         };
         // Drop the old graph and analyze the new source without the cache mutex.
         drop(evicted);
         let (cancellation, relay) = relay(control);
+        let reused = graph.is_some();
         let prepared = Arc::new(analyze(kind, data, &cancellation, graph)?);
         drop(relay);
         #[cfg(test)]
@@ -448,6 +452,21 @@ impl<T> OpenApi<T> {
             .lock()
             .map_err(|_| Error::new(ErrorKind::Unreadable, "poisoned-cache"))?;
         check(control)?;
+        // A target switch can finish after a full inventory or a source change.
+        // Publish it only while its graph is current and still needs a target.
+        if reused
+            && !cache
+                .as_ref()
+                .is_some_and(|p| Arc::ptr_eq(&p.graph, &prepared.graph))
+        {
+            return Ok(prepared);
+        }
+        if let Some(full) = cache.as_ref()
+            && !full.target_only
+            && (reused || (full.kind == kind && full.source_text.as_ref() == data.text()))
+        {
+            return Ok(full.clone());
+        }
         *cache = Some(prepared.clone());
         Ok(prepared)
     }
@@ -575,6 +594,60 @@ mod cache_tests {
         assert!(Arc::ptr_eq(&all.graph, &a.graph));
         assert_eq!(all.units.len(), 2);
         assert!(Arc::ptr_eq(&all, &one("/a", "get")));
+    }
+
+    #[test]
+    fn a_target_switch_preserves_the_graph_on_failure_and_concurrent_promotion() {
+        for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+            let provider = OpenApi::default();
+            let value = json(&serde_json_compat::json!({"document":{"openapi":version,
+                "info":{"title":"Inventory","version":"1"},
+                "paths":{"/a":{"get":{"responses":{"204":{"description":"ok"}}}},
+                         "/b":{"get":{"responses":{"204":{"description":"ok"}}}}}}}))
+            .unwrap();
+            let control = CancellationToken::new();
+            let first = provider
+                .prepare_scope(kind, Some(&value), Some(("/a", "get")), &control)
+                .unwrap();
+            let target = Some(("/b", "get"));
+            let error = provider
+                .prepare_with(kind, Some(&value), target, &control, |_, _, _, graph| {
+                    assert!(Arc::ptr_eq(&first.graph, &graph.unwrap()));
+                    Err(Error::new(ErrorKind::Cancelled, "cancelled"))
+                })
+                .err()
+                .unwrap();
+            assert_eq!(error.kind(), ErrorKind::Cancelled);
+            let again = provider
+                .prepare_scope(kind, Some(&value), Some(("/a", "get")), &control)
+                .unwrap();
+            assert!(Arc::ptr_eq(&first, &again));
+
+            // Finish a pull inside the target miss, before the late target publishes.
+            provider
+                .prepare_with(
+                    kind,
+                    Some(&value),
+                    target,
+                    &control,
+                    |_, _, cancellation, graph| {
+                        let full = provider.prepare(kind, Some(&value), &control)?;
+                        assert!(Arc::ptr_eq(&full.graph, &first.graph));
+                        analysis::prepare_operations(
+                            graph.unwrap(),
+                            target,
+                            &provider.options,
+                            &control,
+                            cancellation,
+                        )
+                    },
+                )
+                .unwrap();
+            let cached = provider.cached.lock().unwrap();
+            let full = cached.as_ref().unwrap();
+            assert!(!full.target_only);
+            assert!(Arc::ptr_eq(&full.graph, &first.graph));
+        }
     }
 
     #[test]
