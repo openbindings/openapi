@@ -3223,6 +3223,7 @@ async fn a_media_mismatch_uses_the_status_declaration_and_the_projected_outputs(
         let api = json!({"openapi":version,"info":{"title":"Formats","version":"1"},
             "servers":[{"url":"https://example.test"}],"paths":{
             "/same":get(json!({"200":content("string")})),
+            "/charset":get(json!({"200":{"description":"ok","content":{"application/json":{"schema":{"type":"object"}},"text/plain; charset=utf-8":{"schema":{"type":"string"}}}}})),
             "/profile":get(json!({"200":{"description":"ok","content":{"application/json":{"schema":{"type":"object"}},"text/html; charset=utf-8; profile=v1":{"schema":{"type":"string"}}}}})),
             "/separate":get(json!({"200":{"description":"one","content":{"application/json":{}}},
                 "201":{"description":"another","content":{(declared):{}}}})),
@@ -3250,6 +3251,8 @@ async fn a_media_mismatch_uses_the_status_declaration_and_the_projected_outputs(
                 "Remove responseMedia to accept the declared media that share this output.",
             ),
             ("same", 200, "text/csv", undeclared),
+            ("charset", 200, "text/plain; charset=iso-8859-1", undeclared),
+            ("charset", 200, "text/plain", undeclared),
             (
                 "profile",
                 200,
@@ -3273,31 +3276,37 @@ async fn a_media_mismatch_uses_the_status_declaration_and_the_projected_outputs(
             ),
         ] {
             let binding = format!("get_{path}.api");
-            let held = edit(
-                &pulled.document,
-                &[Edit::set(
-                    &["bindings", &binding, "data", "responseMedia"],
-                    value(&json!("application/json")),
-                )],
-            );
-            let provider = OpenApi::default()
-                .with_transport(host(Seen::default(), reply(status, Some(received), "42")));
-            let (result, diagnostic) =
-                sdk::diagnosed(&provider, BindingRequest::new(held, &binding), &["{}"]).await;
-            assert_eq!(
-                result.unwrap_err().code(),
-                openbindings_openapi::CODE_RESPONSE
-            );
-            let diagnostic = diagnostic.unwrap();
-            assert_eq!(
-                sdk::openapi(&diagnostic).response_reason().unwrap().code(),
-                "response-media-mismatch"
-            );
-            let message = diagnostic.to_string();
-            assert!(
-                message.contains(received) && message.ends_with(remedy),
-                "{message}"
-            );
+            for selected in if path == "charset" {
+                &["application/json", "text/plain; charset=utf-8"][..]
+            } else {
+                &["application/json"]
+            } {
+                let held = edit(
+                    &pulled.document,
+                    &[Edit::set(
+                        &["bindings", &binding, "data", "responseMedia"],
+                        value(&json!(selected)),
+                    )],
+                );
+                let provider = OpenApi::default()
+                    .with_transport(host(Seen::default(), reply(status, Some(received), "42")));
+                let (result, diagnostic) =
+                    sdk::diagnosed(&provider, BindingRequest::new(held, &binding), &["{}"]).await;
+                assert_eq!(
+                    result.unwrap_err().code(),
+                    openbindings_openapi::CODE_RESPONSE
+                );
+                let diagnostic = diagnostic.unwrap();
+                assert_eq!(
+                    sdk::openapi(&diagnostic).response_reason().unwrap().code(),
+                    "response-media-mismatch"
+                );
+                let message = diagnostic.to_string();
+                assert!(
+                    message.contains(received) && message.ends_with(remedy),
+                    "{message}"
+                );
+            }
         }
     }
 }

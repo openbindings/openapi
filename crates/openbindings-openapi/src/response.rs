@@ -508,7 +508,7 @@ fn value(
             ),
             crate::stop::quoted(&selected.canonical())
         );
-        if selected.same_type(media.kind, media.subtype) {
+        if selected.same_type(media.kind, media.subtype) && !needed.contains_key("charset") {
             let shorter = selected.canonical_with(|name| !needed.contains_key(name));
             why.push_str(&format!(
                 ". Only the media parameters differ. To accept this response, keep {} as the binding's responseMedia",
