@@ -46,7 +46,7 @@ const NO_DEEP_OBJECT: &str = "deepObject requires an object and the schema admit
 
 #[derive(Default)]
 struct StyleShape {
-    reason: Option<&'static str>,
+    reason: Option<String>,
     nested: Vec<String>,
 }
 
@@ -1587,7 +1587,7 @@ impl<'a> Projector<'a> {
                             };
                             let shape = self.style_shape(&property, deep)?;
                             let label = format!("form member {}", crate::stop::quoted(name));
-                            if !required && let Some(reason) = shape.reason {
+                            if !required && let Some(reason) = &shape.reason {
                                 *kind = crate::form::Projected::Omitted;
                                 let message = if reason == NO_DEEP_OBJECT {
                                     format!(
@@ -1606,7 +1606,7 @@ impl<'a> Projector<'a> {
                                 break;
                             }
                             if let Some(rule) =
-                                self.style_restriction(&shape, &label, &mut notes)?
+                                self.style_restriction(&shape, &format!("the {label}"), &mut notes)?
                             {
                                 excluded.push(J::obj(vec![(
                                     "properties",
@@ -1980,6 +1980,16 @@ impl<'a> Projector<'a> {
         label: &str,
         notes: &mut Vec<(&'static str, String)>,
     ) -> Result<Option<J>, Error> {
+        // Optional slots with no sendable nonempty value were already omitted.
+        // Keep the declared schema of a required slot, including required members.
+        if let Some(reason) = &shape.reason {
+            let message = format!(
+                "A non-empty value satisfying the schema of {label} cannot be sent because {reason} (OA31-059)."
+            );
+            self.charge(message.len())?;
+            notes.push(("style-member-not-sendable", message));
+            return Ok(None);
+        }
         let mut properties = Vec::new();
         for name in &shape.nested {
             let message = format!(
@@ -1996,7 +2006,7 @@ impl<'a> Projector<'a> {
     fn style_shape(&self, schema: &Value, deep: bool) -> Result<StyleShape, Error> {
         let mut shape = StyleShape::default();
         if deep && self.excludes_type(schema, "object", ValueKind::Object)? {
-            shape.reason = Some(NO_DEEP_OBJECT);
+            shape.reason = Some(NO_DEEP_OBJECT.into());
             return Ok(shape);
         }
         let mut value = schema.clone();
@@ -2018,7 +2028,7 @@ impl<'a> Projector<'a> {
                 && let Some(items) = value.get("items")
                 && self.excludes_style_scalar(&items)?
             {
-                shape.reason = Some("every array item is an array, object or null");
+                shape.reason = Some("every array item is an array, object or null".into());
                 break;
             }
             if !deep {
@@ -2037,22 +2047,24 @@ impl<'a> Projector<'a> {
                 .flat_map(|p| p.members().into_iter().flatten())
             {
                 if self.excludes_style_scalar(&member)? {
-                    if required.contains(name) {
-                        shape.reason = Some(
-                            "a required deepObject member admits only arrays, objects or null",
-                        );
+                    if required.contains(name) && shape.reason.is_none() {
+                        shape.reason = Some(format!(
+                            "the required deepObject member {} admits only arrays, objects or null",
+                            crate::stop::quoted(name)
+                        ));
                     }
                     shape.nested.push(name.to_owned());
                 } else {
                     sendable = true;
                 }
             }
-            if !sendable
+            if shape.reason.is_none()
+                && !sendable
                 && value.get("patternProperties").is_none()
                 && let Some(extra) = value.get("additionalProperties")
                 && (extra.as_bool() == Some(false) || self.excludes_style_scalar(&extra)?)
             {
-                shape.reason = Some("no member admits a scalar that deepObject can write");
+                shape.reason = Some("no member admits a scalar that deepObject can write".into());
             }
             break;
         }
@@ -2206,17 +2218,6 @@ impl<'a> Projector<'a> {
                 });
                 continue;
             }
-            if self.deep_object_excludes_object(param)? {
-                dropped.push(Dropped {
-                    location,
-                    name: param.name().to_owned(),
-                    rule: Some("OA31-059"),
-                    why:
-                        "deepObject takes an object and the parameter schema admits none (OA31-059)"
-                            .into(),
-                });
-                continue;
-            }
             let description = param.schema_description();
             let deep = param
                 .resolved()
@@ -2229,13 +2230,18 @@ impl<'a> Projector<'a> {
                 StyleShape::default()
             };
             if !param.required()
-                && let Some(reason) = shape.reason
+                && let Some(reason) = &shape.reason
             {
                 dropped.push(Dropped {
                     location,
                     name: param.name().to_owned(),
                     rule: Some("OA31-059"),
-                    why: format!("{reason} (OA31-059)"),
+                    why: if reason == NO_DEEP_OBJECT {
+                        "deepObject takes an object and the parameter schema admits none (OA31-059)"
+                            .into()
+                    } else {
+                        format!("{reason} (OA31-059)")
+                    },
                 });
                 continue;
             }

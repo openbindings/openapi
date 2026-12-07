@@ -3293,3 +3293,48 @@ async fn resolved_forms_keep_the_required_styled_members_of_each_schema() {
         }
     }
 }
+
+#[tokio::test]
+async fn required_deep_object_members_keep_the_declared_input_and_name_the_unsendable_value() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let schema = json!({"type":"object","required":["sort"],"properties":{
+            "page":{"type":"integer"},"sort":{"type":"array","items":{"type":"string"}}}});
+        let api = json!({"openapi":version,"info":{"title":"Paging","version":"1"},"paths":{
+            "/books":{"post":{"operationId":"books","parameters":[
+                {"in":"query","name":"pageable","required":true,"style":"deepObject","explode":true,"schema":schema},
+                {"in":"query","name":"optional","style":"deepObject","explode":true,"schema":schema}],
+                "requestBody":{"required":true,"content":{"application/x-www-form-urlencoded":{
+                    "schema":{"type":"object","required":["filter"],"properties":{"filter":schema}},
+                    "encoding":{"filter":{"style":"deepObject","explode":true}}}}},
+                "responses":{"204":{"description":"ok"}}}}}});
+        let held = pulled(kind, &api.to_string()).await;
+        let offer = Offer::new(&held);
+        let value = json!({"sort":["a"],"page":1});
+        assert!(satisfies(
+            &held.document,
+            "books",
+            false,
+            &json!({"pageable":value,"body":{"filter":value}}).to_string()
+        ));
+        assert!(
+            offer.operation("books")["input"]["properties"]
+                .get("optional")
+                .is_none()
+        );
+        for label in [
+            r#"the query parameter "pageable""#,
+            r#"the form member "filter""#,
+            r#"optional query parameter "optional""#,
+        ] {
+            assert!(
+                offer.loss_entries("books").iter().any(|loss| {
+                    let message = loss["message"].as_str().unwrap();
+                    message.contains(label)
+                        && message.contains(r#"required deepObject member "sort""#)
+                }),
+                "{:?}",
+                offer.loss_entries("books")
+            );
+        }
+    }
+}

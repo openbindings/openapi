@@ -3,6 +3,8 @@
 ## Working draft
 
 - Lock `serde_json` to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
+- Pull keeps the declared schema of a required styled slot and explains why a non-empty value cannot be sent. A deepObject notice names the required nested member (A3, review findings 3, 9 and 11).
+
 - A resolved form schema keeps the required styled members from every contributing root (A3, review finding 2).
 
 - Pull compares moved bindings with authored maps within a separate scratch budget and skips unrelated plain object inputs before copying their schemas (A17, review finding 1).
