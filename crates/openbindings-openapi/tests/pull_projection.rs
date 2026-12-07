@@ -3662,7 +3662,9 @@ async fn local_reference_targets_take_the_protocol_kind_of_their_use_site() {
                 "parameters":[{"$ref":"#/parameters/q"}],"responses":{"200":{"$ref":"#/results/ok"}}}}},
             "results":{"ok":{"description":"ok","content":{"application/json":{"schema":{"type":"boolean"}}}}},
             "paths":{"/search":{"$ref":"#/entries/page"},"/broken":{"get":{"operationId":"broken","parameters":[{"$ref":"#/parameters/id"}],"responses":{"204":{"description":"ok"}}}}}});
-        let held = pulled(kind, &api.to_string()).await;
+        // Escaped number signs and percent-encoded pointers denote the same targets.
+        let text = api.to_string().replace("#/", r"\u0023%2F");
+        let held = pulled(kind, &text).await;
         let offer = Offer::new(&held);
         assert_eq!(
             offer.operation("search")["input"]["properties"]["search"]["type"],
@@ -3672,10 +3674,38 @@ async fn local_reference_targets_take_the_protocol_kind_of_their_use_site() {
         let row = &offer.result["report"]["omitted"][0];
         assert_eq!(row["rule"], "OA31-023");
         assert!(
-            row["message"].as_str().unwrap().contains("#/parameters/id"),
+            row["message"]
+                .as_str()
+                .unwrap()
+                .contains("#%2Fparameters/id"),
             "{row}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_local_parameter_reference_in_a_supplied_path_item_uses_its_own_document() {
+    use dynamic_openapi_client::graph::ResourceInput;
+    let uri = "https://example.test/paths.json";
+    let external = json!({"openapi":"3.1.2","info":{"title":"External","version":"1"},
+        "parameters":{"q":{"name":"external","in":"query","schema":{"type":"integer"}}},
+        "paths":{"/lookup":{"get":{"operationId":"lookup","parameters":[{"$ref":"#/parameters/q"}],
+            "responses":{"204":{"description":"ok"}}}}}});
+    let api = json!({"openapi":"3.1.2","info":{"title":"Main","version":"1"},
+        "paths":{"/lookup":{"$ref":format!("{uri}#/paths/~1lookup")}}});
+    let mut options = openbindings_openapi::Options::default();
+    options
+        .resources
+        .push(ResourceInput::at(uri, external.to_string().into_bytes()).unwrap());
+    let provider = OpenApi::new(options).unwrap();
+    let held = sdk::pull_new(&provider, KIND_31, &data(&api.to_string()))
+        .await
+        .ok()
+        .unwrap();
+    assert_eq!(
+        Offer::new(&held).operation("lookup")["input"]["properties"]["external"]["type"],
+        "integer"
+    );
 }
 
 #[tokio::test]

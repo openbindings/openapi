@@ -18,7 +18,7 @@
 
 - OpenAPI 3.1 Base64 form inputs keep an admitted null member or item. The octet notice explains when null contributes nothing (A5, OA31-079, OA31-080).
 
-- A local protocol reference gives an untyped object its use site’s kind. Pull names the reference when a parameter target is missing or lacks schema and content (A4, OA31-020, OA31-023).
+- In the entry document and supplied resources, a local protocol reference gives an untyped object its use site’s kind. Pull names the reference when a parameter target is missing or malformed (A4, OA31-020, OA31-023).
 
 - Pull leaves out operations whose required parameter or form body has no sendable styled value. It names the member and checks alternative request media (A2, A3, OA31-059).
 

@@ -324,7 +324,18 @@ pub(crate) fn declaration_defect(
                     _ => continue,
                 },
             };
-            let at = quoted(&parameter.location().pointer);
+            let via = entry
+                .get("$ref")
+                .and_then(|v| {
+                    v.as_str().map(|s| {
+                        format!(
+                            " referenced by {}",
+                            quoted(&crate::needs::without_userinfo(s))
+                        )
+                    })
+                })
+                .unwrap_or_default();
+            let at = format!("{}{via}", quoted(&parameter.location().pointer));
             if parameter.kind() != ValueKind::Object {
                 return defect(
                     "OA31-023",
@@ -360,17 +371,6 @@ pub(crate) fn declaration_defect(
                 continue;
             }
             if parameter.get("schema").is_none() && parameter.get("content").is_none() {
-                let via = entry
-                    .get("$ref")
-                    .and_then(|v| {
-                        v.as_str().map(|s| {
-                            format!(
-                                " referenced by {}",
-                                quoted(&crate::needs::without_userinfo(s))
-                            )
-                        })
-                    })
-                    .unwrap_or_default();
                 return defect(
                     "OA31-023",
                     format!(
@@ -864,6 +864,25 @@ fn indexed_component(fragment: &str, kind: Kind) -> bool {
         ) || kind == Kind::OpenApi31 && section == "pathItems")
 }
 
+/// Most descriptions refer only to indexed components. In the client's exact JSON text
+/// (also available for YAML), a fragment-only pointer starts with a literal or escaped
+/// number sign in a string. Escaped spellings go through the semantic walk below.
+fn may_need_layout(root: &Value, indexed: bool, kind: Kind) -> bool {
+    let json = root.raw();
+    json.contains(r#""\u0023"#)
+        || json.match_indices("\"#").any(|(at, _)| {
+            let fragment = &json[at + 1..];
+            match fragment.as_bytes().get(1) {
+                Some(b'/') => {
+                    let fragment = fragment.split('"').next().unwrap_or_default();
+                    !indexed || fragment.contains('\\') || !indexed_component(fragment, kind)
+                }
+                Some(b'%' | b'\\') => true,
+                _ => false,
+            }
+        })
+}
+
 fn referenced_objects(
     mut document: Document,
     kind: Kind,
@@ -871,19 +890,39 @@ fn referenced_objects(
     control: &dyn WorkControl,
     cancellation: &Cancellation,
 ) -> Result<Document, Error> {
+    let ids: Vec<_> = document.resources().map(|resource| resource.id()).collect();
+    for id in ids {
+        document = referenced_in_resource(document, id, kind, options, control, cancellation)?;
+    }
+    Ok(document)
+}
+
+fn referenced_in_resource(
+    mut document: Document,
+    id: dynamic_openapi_client::graph::ResourceId,
+    kind: Kind,
+    options: &Options,
+    control: &dyn WorkControl,
+    cancellation: &Cancellation,
+) -> Result<Document, Error> {
+    let root = document.resource(id).expect("admitted resource").root();
+    let indexed = root.get("openapi").is_some();
+    check(control)?;
+    if !may_need_layout(&root, indexed, kind) {
+        return Ok(document);
+    }
     let mut edges = Vec::new();
-    let mut pending = vec![document.root()];
+    let mut pending = vec![root.clone()];
     while let Some(node) = pending.pop() {
         check(control)?;
         if let Some(reference) = node.get("$ref")
             && let Some(text) = reference
                 .as_str()
-                .filter(|s| s.starts_with('#') && !indexed_component(s, kind))
+                .filter(|s| s.starts_with('#') && !(indexed && indexed_component(s, kind)))
             && let Ok(uri) = fluent_uri::UriRef::parse(text)
             && let Some(pointer) = uri.fragment().and_then(|f| f.decode().to_string().ok())
             && pointer.starts_with('/')
-            && document
-                .root()
+            && root
                 .pointer(&pointer)
                 .is_ok_and(|v| v.kind() == ValueKind::Object)
         {
@@ -902,7 +941,7 @@ fn referenced_objects(
     }
     let mut rejected = BTreeSet::new();
     for _ in 0..options.limits.reference_steps {
-        let resource = document.entry_resource();
+        let resource = document.resource(id).expect("admitted resource");
         let mut targets = BTreeMap::new();
         for (source, target) in &edges {
             check(control)?;
@@ -931,7 +970,9 @@ fn referenced_objects(
             let mut builder = DocumentBuilder::from_document(&document);
             let built = builder
                 .enrich_layout_with_cancellation(resource.id(), layout, cancellation)
-                .and_then(|()| builder.build_with_cancellation(resource.id(), cancellation));
+                .and_then(|()| {
+                    builder.build_with_cancellation(document.entry_resource().id(), cancellation)
+                });
             match built {
                 Ok(enriched) => {
                     document = enriched;
