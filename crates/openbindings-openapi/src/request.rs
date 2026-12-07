@@ -689,7 +689,10 @@ fn checked<'n>(
                 ),
             ));
         }
-        values.insert((*location, compared), Presence::Defined);
+        let slot = values
+            .entry((*location, compared))
+            .insert_entry(Presence::Defined);
+        let declared = profile.declared_name(location, &slot.key().1);
         let parameter_location = match *location {
             "path" => ParameterLocation::Path,
             "query" => ParameterLocation::Query,
@@ -701,14 +704,7 @@ fn checked<'n>(
         } else {
             &mut fields
         };
-        let unsendable = |why: &str| {
-            let key = if *location == "header" {
-                Cow::Owned(name.to_ascii_lowercase())
-            } else {
-                Cow::Borrowed(*name)
-            };
-            value_unsendable(location, profile.declared_name(location, &key), why)
-        };
+        let unsendable = |why: &str| value_unsendable(location, declared, why);
         if !decodes(*value) {
             return Err(unsendable(SURROGATE));
         }
@@ -758,7 +754,7 @@ fn checked<'n>(
         }
         let reserved = query.is_some_and(|query| query.reserved);
         let value = canonical(
-            name,
+            declared,
             *value,
             *location == "header",
             reserved,

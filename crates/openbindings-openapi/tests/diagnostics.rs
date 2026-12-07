@@ -132,6 +132,33 @@ async fn a_style_parameter_explains_an_empty_object_or_names_a_nested_member() {
     }
 }
 
+#[tokio::test]
+async fn a_nested_header_member_remedy_uses_the_declared_header_spelling() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let api = json!({"openapi":version,"info":{"title":"Headers","version":"1"},
+            "servers":[{"url":ORIGIN}],"paths":{"/items":{"get":{"parameters":[
+                {"name":"X-Filter","in":"header","schema":{"type":"object"}}],
+                "responses":{"204":{"description":"ok"}}}}}});
+        let data = sdk::source_data(&api, None);
+        let binding =
+            json!({"path":"/items","method":"get","input":{"header":{"x-filter":"filter"}}});
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        let request = sdk::request(kind, &data, &binding, None);
+        let (_, why) = sdk::diagnosed(&provider, request, &[r#"{"filter":{"sort":["a"]}}"#]).await;
+        let message = why.unwrap().to_string();
+        assert!(
+            message.starts_with(r#"The header parameter "X-Filter""#),
+            "{message}"
+        );
+        assert!(
+            message.contains(r#"leave "sort" out of "X-Filter""#),
+            "{message}"
+        );
+        assert!(seen.borrow().is_empty());
+    }
+}
+
 async fn check_pageable(kind: &str, version: &str) {
     let document = json!({"openapi":version,"info":{"title":"Pets","version":"1"},
     "servers":[{"url":ORIGIN}],"paths":{"/json/pets":{"get":{

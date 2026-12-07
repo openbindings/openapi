@@ -1482,7 +1482,9 @@ async fn a_sole_loopback_server_is_disclosed_on_addition_and_refresh() {
                 let pulled = sdk::pulled(&provider, kind, &sdk::source_data(&doc, location)).await;
                 assert_eq!(
                     sdk::result_json(&pulled)["report"]["existing"][0]["notices"][0]["message"],
-                    format!("The only effective server for GET /items is {base}, on this machine. The description came from https://docs.example.test.")
+                    format!(
+                        "The only effective server for GET /items is {base}, on this machine. The description came from https://docs.example.test."
+                    )
                 );
             }
             for report in [result, check] {
@@ -1767,6 +1769,16 @@ async fn styled_inputs_only_offer_sendable_nested_members() {
             "{props}"
         );
         assert!(props["body"].to_string().contains(r#""service":false"#));
+        assert!(
+            added(&result["report"], "items")["lossy"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|note| note["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(r#"The member "service" of the form member "open""#))
+        );
         let notes = added(&result["report"], "items").to_string();
         for name in ["controls", "service", "properties", "OA31-059"] {
             assert!(notes.contains(name), "{notes}");
