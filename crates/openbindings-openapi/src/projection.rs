@@ -1653,7 +1653,9 @@ impl<'a> Projector<'a> {
                 (Row::Text, schema, _) => {
                     if let Some(schema) = schema {
                         if self.excludes_type(&schema.value, "string", ValueKind::String)? {
-                            notes.push(("text-body-type", "This media type sends the body as a string (OA31-073). The declared schema excludes strings.".into()));
+                            let message = "This media type sends the body as a string (OA31-073). The declared schema excludes strings.";
+                            self.charge(message.len())?;
+                            notes.push(("text-body-type", message.into()));
                         } else if let Some(keyword) = self.non_string_constraint(&schema.value)? {
                             own.omit(&keyword);
                         }
@@ -3202,6 +3204,36 @@ mod tests {
             .unwrap()
             .unwrap();
         (projector, projection)
+    }
+
+    #[test]
+    fn a_text_body_type_notice_counts_against_the_projection_budget() {
+        for (kind, version) in [(Kind::OpenApi30, "3.0.4"), (Kind::OpenApi31, "3.1.2")] {
+            let cost = |ty| {
+                let mut api = posting(json!({}), Default::default());
+                api["openapi"] = json!(version);
+                api["paths"]["/items"]["post"]["requestBody"]["content"] =
+                    json!({"text/plain":{"schema":{"type":ty}}});
+                let data = crate::json(&json!({"document":api})).unwrap();
+                let prepared = analysis::prepare(
+                    kind,
+                    &data,
+                    &Options::default(),
+                    &std::sync::atomic::AtomicBool::new(false),
+                    &Cancellation::default(),
+                )
+                .unwrap();
+                let (projector, projection) = project(&prepared);
+                (usize::MAX - projector.budget, projection.notes)
+            };
+            let (without, _) = cost("string");
+            let (with, notes) = cost("object");
+            let (_, message) = notes
+                .iter()
+                .find(|(code, _)| *code == "text-body-type")
+                .unwrap();
+            assert_eq!(with - without, message.len());
+        }
     }
 
     #[test]
