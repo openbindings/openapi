@@ -43,8 +43,14 @@ async fn a_31_form_discloses_binary_spellings_by_declared_edition() {
                     "schema": {"type": "object", "properties": {
                         "file": {"$ref": "#/components/schemas/File"},
                         "typed": {"type":"array","items":{"type":"string","contentMediaType":"image/png"}},
-                        "raw": {"contentMediaType":"image/png"}
-                    }}
+                        "raw": {"contentMediaType":"image/png"},
+                        "explicit": {"type":"string","format":"binary"},
+                        "styled": {"type":"string","format":"binary"}
+                    }},
+                    "encoding": {
+                        "explicit":{"contentType":"text/plain"},
+                        "styled":{"style":"form"}
+                    }
                 }}}
             }}
         }),
@@ -58,7 +64,10 @@ async fn a_31_form_discloses_binary_spellings_by_declared_edition() {
         .find(|w| w["reasonCode"] == "openbindings.openapi.form-legacy-binary-format")
         .expect("a pull disclosure");
     assert_eq!(warning["details"]["name"], "file");
-    assert!(warning["message"].as_str().unwrap().contains("omit type"));
+    assert_eq!(
+        warning["message"],
+        r#"The string schema for form member "file" defaults to text/plain in this OpenAPI edition. For raw binary data, omit type from that schema and use contentMediaType (OA31-078, OA31-079)."#
+    );
     let warned = |row: &Value| {
         row["lossy"]
             .as_array()
@@ -80,12 +89,6 @@ async fn a_31_form_discloses_binary_spellings_by_declared_edition() {
     let mut older = document.clone();
     older["openapi"] = json!("3.0.4");
     assert!(warned(&added(&report(KIND_30, &older).await, "upload")).is_empty());
-    assert!(
-        warning["message"]
-            .as_str()
-            .unwrap()
-            .contains("contentMediaType")
-    );
 }
 
 /// The omitted entry for the target at `pointer`.

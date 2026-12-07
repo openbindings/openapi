@@ -784,7 +784,7 @@ other member is its value under its Encoding Object's `contentType`, or OAS's de
 its property schema (`object` JSON, `string`, `number`, `integer` or `boolean` text, any
 schema admitting every type Base64, several types or no schema by the value's JSON type), with JSON
 compact and its members sorted. In a 3.1.0 or 3.1.1 entry document, a string with
-`format: binary` defaults to `application/octet-stream` (OA31-078, OA31-079).
+`format: binary` and no `contentEncoding` defaults to `application/octet-stream` (OA31-078, OA31-079).
 Its URL-encoded field carries the canonical Base64 text. In 3.1.2 the same
 string defaults to `text/plain`. A member whose schema declares `contentEncoding`, whatever
 its `type`, is its own text and is never decoded, even beside a `contentType`, so a list or
@@ -1607,6 +1607,9 @@ In a form's object schema, a member sent as octets, such as a 3.1 property schem
 `type`, a `string` with `format: binary` in 3.0, 3.1.0 or 3.1.1, or a member whose `contentType` is in the
 content table's last row, is projected as that Base64 string, and an array of them as an
 array of such strings, since its value is the canonical Base64 of the octets sent.
+In 3.1, pull gives the legacy binary note when a string schema with `format: binary`
+or `contentMediaType` takes the `text/plain` default. The same rule applies to
+the item schema of an array.
 
 ### Output
 
@@ -1614,8 +1617,9 @@ Pull writes a concrete `responseMedia` from the exact 2xx and `2XX` responses, u
 `default` to choose the media only when those responses offer no content. Pull projects
 the matching success schemas. When a response offers several media, pull omits
 `responseMedia` if every success representation gives exactly the same projected schema
-and reads content the same way. In that case an existing selector naming one of
-those media makes the binding stale. Pull proposes removing the selector, and
+and reads content the same way. In that case an existing selector matching one of
+those media under OA31-105 makes the binding stale, including when the selector
+omits a declared parameter. Pull proposes removing the selector, and
 an author can record a keep to retain the narrower selection. When the outputs
 differ, pull keeps an authored selection matching a declared success media.
 Where a choice is needed, pull prefers application/json, then other JSON, text,

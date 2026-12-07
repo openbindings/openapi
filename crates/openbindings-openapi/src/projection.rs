@@ -1554,10 +1554,8 @@ impl<'a> Projector<'a> {
             if !body_octets.is_empty() {
                 losses.insert(OCTETS_LOSS);
             }
-            if matches!(row, Row::Form | Row::Multipart) {
-                legacy_binary = requested.legacy_binary_members(index);
-            }
             if let Some(form) = &mut projected {
+                legacy_binary = std::mem::take(&mut form.legacy_binary);
                 for choice in &form.choices {
                     self.charge(choice.message().len())?;
                 }

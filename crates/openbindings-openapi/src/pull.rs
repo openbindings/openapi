@@ -356,7 +356,7 @@ impl<T> OpenApi<T> {
                     .and_then(|m| m.as_str());
                 written != Some(choice.canonical().as_str())
                     && !default.is_some_and(|p| {
-                        p.shared_response && profile.responses.declares_success_media(choice)
+                        p.shared_response && profile.responses.matches_success_content(choice)
                     })
                     && profile.responses.broadens_key(choice)
             });
@@ -1615,7 +1615,7 @@ impl<'a> Pull<'a> {
             && data
                 .response_media
                 .as_ref()
-                .is_some_and(|m| profile.responses.declares_success_media(m));
+                .is_some_and(|m| profile.responses.matches_success_content(m));
         let keeps_response = |data: &BindingData<'_>| {
             !remove_selector
                 && data
@@ -2497,7 +2497,7 @@ impl<'a> Pull<'a> {
             }
             for name in &legacy_binary {
                 let message = format!(
-                    "For raw binary data in the OpenAPI 3.1 form member {}, omit type and use contentMediaType. With type: string, contentMediaType alone does not select raw binary data. A string with format: binary defaults to octets in OpenAPI 3.1.0 and 3.1.1 (OA31-078, OA31-079).",
+                    "The string schema for form member {} defaults to text/plain in this OpenAPI edition. For raw binary data, omit type from that schema and use contentMediaType (OA31-078, OA31-079).",
                     crate::stop::quoted(name),
                 );
                 entries.push(object(BTreeMap::from([

@@ -968,6 +968,63 @@ async fn pulled_uploads_follow_the_entry_edition_for_binary_strings() {
 }
 
 #[tokio::test]
+async fn binary_form_notes_follow_the_media_used_for_each_member() {
+    for version in ["3.1.0", "3.1.2"] {
+        let post = |id: &str, media: &str, properties: Value| {
+            json!({"post":{"operationId":id,"responses":{"204":{"description":"done"}},
+                "requestBody":{"required":true,"content":{(media):{
+                    "schema":{"type":"object","properties":properties}
+                }}}
+            }})
+        };
+        let api = json!({"openapi":version,"info":{"title":"Forms","version":"1"},
+            "servers":[{"url":"https://example.test"}],"paths":{
+                "/fields":post("fields","application/x-www-form-urlencoded",
+                    json!({"b64":{"type":"string","format":"binary","contentEncoding":"base64"}})),
+                "/parts":post("parts","multipart/form-data",json!({
+                    "ce":{"type":"string","format":"binary","contentEncoding":"binary"},
+                    "multi":{"type":["string","integer"],"format":"binary"}
+                }))
+            }
+        });
+        let fresh = pulled(KIND_31, &api.to_string()).await;
+        let offer = Offer::new(&fresh);
+        for operation in ["fields", "parts"] {
+            let notes = offer.loss_entries(operation);
+            assert!(
+                notes
+                    .iter()
+                    .all(|n| n["reasonCode"] != "openbindings.openapi.form-legacy-binary-format"),
+                "{version} {operation}: {notes:?}"
+            );
+        }
+        let (fields, _) = run(
+            &fresh.document,
+            "fields",
+            r#"{"body":{"b64":"QUI="}}"#,
+            None,
+            reply(204, None, ""),
+        )
+        .await;
+        assert_eq!(fields.text(), Some("b64=QUI%3D"));
+        let (parts, _) = run(
+            &fresh.document,
+            "parts",
+            r#"{"body":{"ce":"QUI=","multi":"QUI="}}"#,
+            None,
+            reply(204, None, ""),
+        )
+        .await;
+        let body = parts.text().unwrap();
+        assert!(body.contains("name=\"ce\"; filename=\"blob\"\r\nContent-Type: application/octet-stream\r\n\r\nAB\r\n"), "{body}");
+        assert!(
+            body.contains("name=\"multi\"\r\nContent-Type: text/plain\r\n\r\nQUI=\r\n"),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_pull_offers_a_multipart_target_whose_every_member_can_be_sent() {
     // A multipart body is offered when every member its schema declares can be sent as a
     // part. A member sent as octets is projected as the Base64 string its value is, as other
@@ -2334,6 +2391,49 @@ async fn the_first_optional_property_of_a_closed_named_schema_is_dangerous() {
     let row = entry(&result, "Sku");
     assert_eq!(row["change"], "dangerous", "{row}");
     assert!(row["message"].as_str().unwrap().contains("/properties/lot"));
+}
+
+#[tokio::test]
+async fn shared_outputs_compare_selectors_with_the_declared_parameters() {
+    let full = "application/json; charset=utf-8";
+    let vendor = "application/vnd.inventory+json; charset=utf-8";
+    let conflict = "application/json; charset=us-ascii";
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let item = json!({"schema":{"type":"object"}});
+        let api = json!({"openapi":version,"info":{"title":"Inventory","version":"9"},
+            "paths":{"/item":{"get":{"operationId":"item","responses":{"200":{
+                "description":"item","content":{(full):item,(vendor):item}
+            }}}}}
+        });
+        let fresh = pulled(kind, &api.to_string()).await;
+        let offer = Offer::new(&fresh);
+        assert!(offer.data("item").get("responseMedia").is_none());
+        for selector in ["application/json", full, conflict] {
+            let held = edit(
+                &fresh.document,
+                &[Edit::set(
+                    &["bindings", "item.api", "data", "responseMedia"],
+                    value(&json!(selector)),
+                )],
+            );
+            let (result, _) = report(held).await;
+            let row = entry(&result, "item.api");
+            assert_eq!(row["status"], "stale", "{selector}: {row}");
+            assert_eq!(row["proposal"], json!({"data":offer.data("item")}));
+            let message = row["message"].as_str().unwrap();
+            if selector == conflict {
+                assert_eq!(
+                    row["notices"][0]["code"],
+                    "openbindings.openapi.response-media-unmatched"
+                );
+                assert!(!message.contains("every success media type"));
+            } else {
+                assert!(row.get("notices").is_none(), "{row}");
+                assert!(message.contains("A fresh pull writes no responseMedia"));
+                assert!(message.contains(&format!(r#"removing responseMedia "{selector}""#)));
+            }
+        }
+    }
 }
 
 #[tokio::test]

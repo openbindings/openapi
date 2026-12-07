@@ -1575,7 +1575,9 @@ fn member(
         };
         let (kind, binary_string) = match &declared {
             Some((_, kind)) => (*kind, false),
-            None if rules.binary_format_default && governing.is_some_and(binary_string) => {
+            None if rules.binary_format_default
+                && governing.is_some_and(|s| binary_format(s) && uncoded_string(s)) =>
+            {
                 (Kind::Octets, true)
             }
             None => (rules.default_kind(governing), false),
@@ -1823,6 +1825,8 @@ pub(crate) fn projected(form: Form<'_>, multipart: bool) -> Option<FormProjectio
 #[derive(Default)]
 pub(crate) struct FormProjection {
     pub members: Vec<(String, Projected)>,
+    /// String schemas annotated for binary data whose form media defaults to text/plain.
+    pub legacy_binary: Vec<String>,
     /// Index, deepObject style and required flag of each styled member.
     pub styled_members: Vec<(usize, bool, bool)>,
     pub choices: Vec<PartChoice>,
@@ -1953,6 +1957,20 @@ fn projection(
                     Kind::Octets => Projected::Base64 {
                         nullable: rules.nullable(&property),
                     },
+                    Kind::Text if !rules.openapi30 && declared.is_none() => {
+                        let schema = if array {
+                            property.get("items")
+                        } else {
+                            Some(property)
+                        };
+                        if schema.is_some_and(|s| {
+                            (s.get("contentMediaType").is_some() || binary_format(&s))
+                                && uncoded_string(&s)
+                        }) {
+                            out.legacy_binary.push(name.to_owned());
+                        }
+                        Projected::AsDeclared
+                    }
                     _ => Projected::AsDeclared,
                 }
             }
@@ -2080,9 +2098,6 @@ struct Rules {
     binary_format_default: bool,
 }
 impl Form<'_> {
-    pub(super) fn binary_string_default(self, schema: &Value) -> bool {
-        self.binary_format_default && binary_string(schema)
-    }
     fn rules(self, multipart: bool) -> Rules {
         Rules {
             multipart,
@@ -2167,9 +2182,14 @@ impl Rules {
 }
 
 /// OA31-078 reads the binary annotation on a string, after OA31-079 schema inspection.
-fn binary_string(schema: &Value) -> bool {
-    schema.get("format").as_ref().and_then(Value::as_str) == Some("binary")
-        && schema.get("contentEncoding").is_none()
+fn binary_format(schema: &Value) -> bool {
+    schema
+        .get("format")
+        .is_some_and(|f| f.as_str() == Some("binary"))
+}
+
+fn uncoded_string(schema: &Value) -> bool {
+    schema.get("contentEncoding").is_none()
         && property_type(Some(schema)).as_deref() == Some("string")
 }
 
