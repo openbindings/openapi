@@ -523,6 +523,8 @@ pub(crate) struct Form<'a> {
     /// OA30-020): multipart has no style branch, and a member's default media type is keyed
     /// on `format` and its Schema Object's one `type` name.
     pub openapi30: bool,
+    /// OA31-078 follows the entry document for binary strings in 3.1.0 and 3.1.1.
+    pub binary_format_default: bool,
     pub conflicts: Option<&'a std::collections::BTreeMap<String, crate::form_schema::Conflict>>,
     pub adapter_framed: bool,
 }
@@ -536,6 +538,7 @@ pub(crate) struct RequestMedia {
     unreadable_keys: Vec<(usize, String)>,
     /// Whether the body is read under the 3.0 kind.
     openapi30: bool,
+    binary_format_default: bool,
 }
 impl RequestMedia {
     /// Read the request media and prepare the schema facts a form writer needs.
@@ -557,6 +560,12 @@ impl RequestMedia {
         };
         let mut media = Self::from_keys(written.into_iter(), control)?;
         media.openapi30 = reader.openapi30;
+        media.binary_format_default = !reader.openapi30
+            && media.keys.iter().any(|key| form_read(&key.media))
+            && matches!(
+                reader.document.version().as_deref(),
+                Some("3.1.0" | "3.1.1")
+            );
         // Each key the client describes, in order. A key it leaves out is not a media type,
         // which makes the request body unusable (OA31-035), or one it cannot read, such as
         // `application/x*y` ([`Media::client_reads`]), which is kept for the kinds' choice
@@ -646,6 +655,7 @@ impl RequestMedia {
             unreadable_keys,
             unusable,
             openapi30: false,
+            binary_format_default: false,
         })
     }
     /// Whether a declared key makes the request body unusable (OA31-035): one that is not a
@@ -701,6 +711,9 @@ impl RequestMedia {
             .flatten()
             .filter_map(|(name, schema)| {
                 let binary = |schema: &Value| {
+                    if form.binary_string_default(schema) {
+                        return false;
+                    }
                     schema.get("format").as_ref().and_then(Value::as_str) == Some("binary")
                         || (schema
                             .get("type")
@@ -1007,6 +1020,7 @@ impl RequestMedia {
             encoding: key.encoding.as_ref(),
             part_media: None,
             openapi30: self.openapi30,
+            binary_format_default: self.binary_format_default,
             conflicts,
             adapter_framed,
         }

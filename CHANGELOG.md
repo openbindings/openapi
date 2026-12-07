@@ -2,6 +2,11 @@
 
 ## Working draft
 
+- Follow the declared OpenAPI 3.1 edition for form strings with `format: binary`
+  (M1, AL-057). In 3.1.0 and 3.1.1 pull projects Base64, multipart sends decoded
+  bytes with filename `blob`, and URL-encoded fields send the Base64 text.
+  The default in 3.1.2 remains text.
+
 - Pin openapi-client to `add4b6be` for its exact parser with `serde_json` 1.0.157 (openapi-client#110).
 
 - Lock `serde_json` to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650.

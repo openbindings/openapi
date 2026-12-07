@@ -167,6 +167,8 @@ enum Plan {
         client: Option<Value>,
         /// An identity-coded part in the style branch carries only its disposition.
         style_octets: bool,
+        /// The client defaults a 3.1 binary string to text. Frame this form in the adapter.
+        frame_binary_string: bool,
     },
 }
 
@@ -439,14 +441,14 @@ fn style_failure(encoding: &Value, value: JsonRef<'_>) -> String {
 /// Why a style-branch member cannot be written, when no limit says more.
 const STYLED: &str = "it cannot be written under its Encoding Object's style: a value shape the style has no row for, data holding the style's delimiter, or a part name that is not ASCII or holds a quote, a backslash or a control character";
 
-/// The `multipart/form-data` fields of `body`, for the client to frame, within the client's
+/// The `multipart/form-data` fields of `body`, for the client or adapter to frame, within the client's
 /// request limits as it charges them ([`Charges`]), or why they cannot be sent here. A
-/// member that contributes no part is left out.
+/// member that contributes no part is left out. A boundary attempt selects adapter framing.
 pub(crate) fn multipart(
     body: JsonRef<'_>,
     form: Form<'_>,
     limits: &Limits,
-) -> Result<(Vec<Field>, usize), Unsendable> {
+) -> Result<(Vec<Field>, Option<usize>), Unsendable> {
     let ascii_default = match body.get("_charset_").and_then(|value| value.as_str()) {
         None => false,
         Some(charset) if charset.eq_ignore_ascii_case("utf-8") => false,
@@ -462,7 +464,19 @@ pub(crate) fn multipart(
     let mut budget = Budget::new(limits);
     let mut charges = Charges::default();
     let mut fields = Vec::new();
-    for (name, value, plan) in plan(body, form, limits, true)? {
+    let plans = plan(body, form, limits, true)?;
+    let adapter_framed = form.adapter_framed
+        || (form.binary_format_default
+            && plans.iter().any(|(_, _, plan)| {
+                matches!(
+                    plan,
+                    Plan::Media {
+                        frame_binary_string: true,
+                        ..
+                    }
+                )
+            }));
+    for (name, value, plan) in plans {
         let failed = |budget: &Budget<'_>, charges: &Charges, reason: &str| {
             Unsendable::member(
                 name,
@@ -482,6 +496,7 @@ pub(crate) fn multipart(
                 kind,
                 client,
                 style_octets,
+                ..
             } => (declared, kind, client, style_octets),
             Plan::Styled(encoding) => {
                 let styled = styled_parts(
@@ -507,7 +522,7 @@ pub(crate) fn multipart(
                         .ok_or_else(|| failed(&budget, &charges, STYLED))?;
                     fields.push(Field {
                         name: name.to_owned(),
-                        content: if form.adapter_framed {
+                        content: if adapter_framed {
                             FieldContent::FramedStyle(
                                 framed_style(name, value, &encoding, limits)
                                     .ok_or_else(|| failed(&budget, &charges, STYLED))?,
@@ -603,7 +618,7 @@ pub(crate) fn multipart(
                     },
                 )
             };
-            let payload = match (form.adapter_framed || declared.is_some(), piece.kind) {
+            let payload = match (adapter_framed || declared.is_some(), piece.kind) {
                 (true, _) | (false, Kind::Octets) => Payload::Octets(piece.octets),
                 (false, Kind::Json) => Payload::Value(
                     Value::parse(&piece.octets, limits.clone())
@@ -622,7 +637,7 @@ pub(crate) fn multipart(
             };
             // Under OAS's default, the client chooses the part's media type itself; where
             // its choice is not the one the kinds make, the part cannot be sent here.
-            if declared.is_none() && !form.adapter_framed {
+            if declared.is_none() && !adapter_framed {
                 let given = match &payload {
                     Payload::Octets(_) => None,
                     Payload::Value(value) => Some(value.kind()),
@@ -700,10 +715,10 @@ pub(crate) fn multipart(
                     .unwrap_or_else(|| LIMITS.into()),
             )
         })?;
-    Ok((fields, boundary))
+    Ok((fields, adapter_framed.then_some(boundary)))
 }
 
-/// Frame checked multipart fields when composition or an identity coding requires the adapter to write the parts.
+/// Frame checked multipart fields when the adapter must supply the headers and octets.
 pub(crate) fn frame_parts(fields: Vec<Field>, attempt: usize) -> (Vec<u8>, String) {
     let boundary = format!("openapi-boundary-{attempt:016x}");
     let mut bytes = Vec::new();
@@ -1275,10 +1290,7 @@ fn readable(
     form: Form<'_>,
     multipart: bool,
 ) -> Result<(Rules, Option<&Value>, Option<Value>), &'static str> {
-    let rules = Rules {
-        multipart,
-        openapi30: form.openapi30,
-    };
+    let rules = form.rules(multipart);
     if form.unreadable {
         return Err(UNREAD_SCHEMA);
     }
@@ -1467,6 +1479,7 @@ fn member(
     let Rules {
         multipart,
         openapi30,
+        ..
     } = rules;
     // The schema of each part an array member makes: a member whose value is an array,
     // whatever its property schema's `type` (ruling R3-12).
@@ -1498,6 +1511,7 @@ fn member(
                 kind: Kind::Octets,
                 client: None,
                 style_octets: true,
+                frame_binary_string: false,
             });
         }
         return encoding.map(Plan::Styled).ok_or(ENCODINGS);
@@ -1539,8 +1553,8 @@ fn member(
     // property schema that declares a coding, but whose `items` declares none, are not
     // such items: they take the member's `contentType`, or the default for that property
     // schema ([`Rules::default_kind`]).
-    let (declared, kind) = if coded_member && !multipart {
-        (None, Kind::Text)
+    let (declared, kind, binary_string) = if coded_member && !multipart {
+        (None, Kind::Text, false)
     } else {
         let declared = match encoding.as_ref().and_then(|e| e.get("contentType")) {
             Some(declared) => {
@@ -1559,11 +1573,14 @@ fn member(
             }
             None => None,
         };
-        let kind = match &declared {
-            Some((_, kind)) => *kind,
-            None => rules.default_kind(governing),
+        let (kind, binary_string) = match &declared {
+            Some((_, kind)) => (*kind, false),
+            None if rules.binary_format_default && governing.is_some_and(binary_string) => {
+                (Kind::Octets, true)
+            }
+            None => (rules.default_kind(governing), false),
         };
-        (declared, kind)
+        (declared, kind, binary_string)
     };
     if identity {
         // OA31-082 chooses the headers by media. OA31-084 chooses the payload independently.
@@ -1577,6 +1594,7 @@ fn member(
             kind: Kind::Octets,
             client: None,
             style_octets: false,
+            frame_binary_string: false,
         });
     }
     // The client reads a schema for each part, which must be one it reads, and refuses a
@@ -1605,6 +1623,7 @@ fn member(
         kind,
         client,
         style_octets: false,
+        frame_binary_string: binary_string,
     })
 }
 
@@ -1980,10 +1999,7 @@ fn first_part_media(name: &str, encoding: Option<&Value>, rules: Rules) -> Optio
 
 /// The first malformed media-branch contentType makes the request body unusable.
 pub(crate) fn malformed_content_type(form: Form<'_>, multipart: bool) -> Option<String> {
-    let rules = Rules {
-        multipart,
-        openapi30: form.openapi30,
-    };
+    let rules = form.rules(multipart);
     form.encoding.and_then(Value::members)?.find_map(|(name, entry)| {
         let declared = entry.get("contentType").filter(|_| !rules.styled(Some(&entry)))?;
         (!declared.as_str().is_some_and(|text| media::list(text).iter().all(|m| Media::parse(m).is_some())))
@@ -1999,10 +2015,7 @@ pub(crate) fn check_part_media(
     name: &str,
     choice: &str,
 ) -> Result<(), String> {
-    let rules = Rules {
-        multipart,
-        openapi30: form.openapi30,
-    };
+    let rules = form.rules(multipart);
     let encoding = form.encoding.and_then(|e| e.get(name));
     let declared = encoding
         .as_ref()
@@ -2064,6 +2077,19 @@ fn style_defined(name: &str, encoding: &Value) -> bool {
 struct Rules {
     multipart: bool,
     openapi30: bool,
+    binary_format_default: bool,
+}
+impl Form<'_> {
+    pub(super) fn binary_string_default(self, schema: &Value) -> bool {
+        self.binary_format_default && binary_string(schema)
+    }
+    fn rules(self, multipart: bool) -> Rules {
+        Rules {
+            multipart,
+            openapi30: self.openapi30,
+            binary_format_default: self.binary_format_default,
+        }
+    }
 }
 impl Rules {
     fn nullable(self, schema: &Value) -> bool {
@@ -2140,6 +2166,12 @@ impl Rules {
     }
 }
 
+/// OA31-078 reads the binary annotation on a string, after OA31-079 schema inspection.
+fn binary_string(schema: &Value) -> bool {
+    schema.get("format").as_ref().and_then(Value::as_str) == Some("binary")
+        && property_type(Some(schema)).as_deref() == Some("string")
+}
+
 /// A 3.0 Schema Object's `format`, when it is a string.
 fn format(property: &Value) -> Option<String> {
     property
@@ -2189,10 +2221,7 @@ pub(crate) struct Defect {
 
 /// A multipart declaration for which pull cannot supply a concrete choice.
 pub(crate) fn range_only_part(form: Form<'_>) -> Option<Defect> {
-    let rules = Rules {
-        multipart: true,
-        openapi30: form.openapi30,
-    };
+    let rules = form.rules(true);
     form.encoding.and_then(Value::members)?.find_map(|(name, entry)| {
         let declared = entry.get("contentType").filter(|_| !rules.styled(Some(&entry)))?;
         if form.part_media.and_then(|parts| parts.get(name)).is_some() {
@@ -2229,10 +2258,7 @@ pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
     if multipart && let Some(defect) = range_only_part(form) {
         return Some(defect);
     }
-    let rules = Rules {
-        multipart,
-        openapi30: form.openapi30,
-    };
+    let rules = form.rules(multipart);
     // The members the body schema itself requires.
     let listed: Vec<String> = form
         .schema

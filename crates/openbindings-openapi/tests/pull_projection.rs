@@ -883,6 +883,91 @@ async fn an_openapi_30_form_body_is_offered_and_sent_under_the_30_form_rules() {
 }
 
 #[tokio::test]
+async fn pulled_uploads_follow_the_entry_edition_for_binary_strings() {
+    for version in ["3.1.0", "3.1.1", "3.1.2"] {
+        let early = version != "3.1.2";
+        let post = |id: &str, media: &str| {
+            json!({"post":{
+                "operationId":id, "requestBody":{"required":true,"content":{media:{
+                    "schema":{"$ref":"#/components/schemas/Upload"},
+                    "encoding":{"caption":{"contentType":"text/plain"}}
+                }}}, "responses":{"204":{"description":"uploaded"}}
+            }})
+        };
+        let api = json!({
+            "openapi":version, "info":{"title":"Uploads","version":"1"},
+            "servers":[{"url":"https://example.test"}],
+            "paths":{"/upload":post("upload","multipart/form-data"),
+                     "/field":post("field","application/x-www-form-urlencoded")},
+            "components":{"schemas":{
+                "Upload":{"type":"object","required":["file"],"properties":{
+                    "file":{"type":"string","format":"binary","title":"File"},
+                    "alt_text":{"title":"Alt Text"},
+                    "caption":{"type":"string","format":"binary"},
+                    "files":{"type":"array","items":{"anyOf":[{"$ref":"#/components/schemas/File"},{"type":"null"}]}}
+                }},
+                "File":{"allOf":[{"type":"string"},{"format":"binary"}]}
+            }}
+        });
+        let pulled = pulled(KIND_31, &api.to_string()).await;
+        assert!(sdk::omissions(&pulled.result).is_empty());
+        let offer = Offer::new(&pulled);
+        for key in ["upload", "field"] {
+            let body = &offer.operation(key)["input"]["properties"]["body"];
+            assert_eq!(body["required"], json!(["file"]));
+            let props = &body["properties"];
+            assert_eq!(props["alt_text"]["contentEncoding"], "base64");
+            assert_eq!(props["file"].get("contentEncoding").is_some(), early);
+            assert_eq!(
+                props["files"]["items"].get("contentEncoding").is_some(),
+                early
+            );
+            assert!(props["caption"].get("contentEncoding").is_none());
+            // Invoke directly, without input schema evaluation, to exercise the writer.
+            let invalid = r#"{"body":{"file":"Zh=="}}"#;
+            let seen = Seen::default();
+            let provider =
+                OpenApi::default().with_transport(host(seen.clone(), reply(204, None, "")));
+            let request = BindingRequest::new(pulled.document.clone(), format!("{key}.api"));
+            let result = sdk::values(&provider, request, &[invalid]).await;
+            assert_eq!(result.is_err(), early, "{version} {key}");
+            assert_eq!(seen.borrow().is_empty(), early);
+        }
+        let input =
+            r#"{"body":{"file":"QUI=","alt_text":"Y2F0","files":["Wg==",null],"caption":"plain"}}"#;
+        let (field, _) = run(&pulled.document, "field", input, None, reply(204, None, "")).await;
+        assert_eq!(
+            field.text(),
+            Some("alt_text=Y2F0&caption=plain&file=QUI%3D&files=Wg%3D%3D")
+        );
+        let (upload, _) = run(
+            &pulled.document,
+            "upload",
+            input,
+            None,
+            reply(204, None, ""),
+        )
+        .await;
+        let wire = upload.text().unwrap();
+        let part = |name, media, value, file| {
+            format!(
+                "name=\"{name}\"{}\r\nContent-Type: {media}\r\n\r\n{value}\r\n",
+                if file { "; filename=\"blob\"" } else { "" }
+            )
+        };
+        assert!(wire.contains(&part("alt_text", "application/octet-stream", "cat", true)));
+        assert!(wire.contains(&part("caption", "text/plain", "plain", false)));
+        let (media, file, item) = if early {
+            ("application/octet-stream", "AB", "Z")
+        } else {
+            ("text/plain", "QUI=", "Wg==")
+        };
+        assert!(wire.contains(&part("file", media, file, early)));
+        assert!(wire.contains(&part("files", media, item, early)));
+    }
+}
+
+#[tokio::test]
 async fn a_pull_offers_a_multipart_target_whose_every_member_can_be_sent() {
     // A multipart body is offered when every member its schema declares can be sent as a
     // part. A member sent as octets is projected as the Base64 string its value is, as other

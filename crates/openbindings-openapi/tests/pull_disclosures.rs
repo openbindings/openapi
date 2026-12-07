@@ -31,8 +31,8 @@ async fn report(kind: &str, document: &Value) -> Value {
 }
 
 #[tokio::test]
-async fn a_31_form_discloses_the_30_binary_spelling() {
-    // OA31-078 and OA31-079 read no encoding fact from format: binary.
+async fn a_31_form_discloses_binary_spellings_by_declared_edition() {
+    // OA31-078 reads format: binary only under the two earlier 3.1 editions.
     let document = description(
         "3.1.2",
         json!({
@@ -69,6 +69,14 @@ async fn a_31_form_discloses_the_30_binary_spelling() {
             .collect::<Vec<_>>()
     };
     assert_eq!(warned(&row), ["file", "typed"]);
+    for version in ["3.1.0", "3.1.1"] {
+        let mut early = document.clone();
+        early["openapi"] = json!(version);
+        assert_eq!(
+            warned(&added(&report(KIND_31, &early).await, "upload")),
+            ["typed"]
+        );
+    }
     let mut older = document.clone();
     older["openapi"] = json!("3.0.4");
     assert!(warned(&added(&report(KIND_30, &older).await, "upload")).is_empty());
