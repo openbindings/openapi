@@ -113,13 +113,30 @@ async fn a_supplied_multipart_body_must_produce_a_part() {
             let src = source(kind, &api, None);
             let seen = Seen::default();
             let provider = OpenApi::default().with_transport(host(seen.clone()));
-            for input in [r#"{"body":{}}"#, r#"{"body":{"tags":[]}}"#] {
-                let request = sdk::request(
-                    kind,
-                    &src.data,
-                    &json!({"path":"/upload","method":"post"}),
-                    None,
-                );
+            for (map, input, remedy) in [
+                (None, r#"{"body":{}}"#, "/body"),
+                (None, r#"{"body":{"tags":[]}}"#, "/body"),
+                (
+                    Some(json!({"body":"pay/load"})),
+                    r#"{"pay/load":{}}"#,
+                    "/pay~1load",
+                ),
+                (
+                    Some(json!({"body":"*"})),
+                    r#"{"tags":[]}"#,
+                    "Supply an input member that produces a part and is not named by another slot.",
+                ),
+                (
+                    Some(json!({"body":{"const":{}}})),
+                    "{}",
+                    "Change the binding's constant body to supply a member that produces a part.",
+                ),
+            ] {
+                let mut data = json!({"path":"/upload","method":"post"});
+                if let Some(map) = map {
+                    data["input"] = map;
+                }
+                let request = sdk::request(kind, &src.data, &data, None);
                 let (result, why) = sdk::diagnosed(&provider, request, &[input]).await;
                 assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
                 let why = why.unwrap();
@@ -129,7 +146,18 @@ async fn a_supplied_multipart_body_must_produce_a_part() {
                     refusal.class(),
                     Some(openbindings_openapi::RefusalClass::CannotBeSent)
                 );
-                assert!(why.to_string().contains("the form has no part"));
+                let remedy = match remedy.starts_with('/') {
+                    true if !required => format!(
+                        "Supply a member that produces a part, or leave out {remedy} if the operation's input allows it."
+                    ),
+                    true => "Supply a member that produces a part.".to_owned(),
+                    false => remedy.to_owned(),
+                };
+                assert!(
+                    why.to_string()
+                        .ends_with(&format!("the form has no part. {remedy}")),
+                    "{why}"
+                );
             }
             assert!(seen.borrow().is_empty());
             if !required {

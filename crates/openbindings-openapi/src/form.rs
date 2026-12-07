@@ -687,8 +687,7 @@ pub(crate) fn multipart(
         });
     }
     if fields.is_empty() {
-        return Err(Unsendable::body("the form has no part. Supply a member that produces a part, or leave body out if it is optional")
-            .classified(crate::RefusalClass::CannotBeSent));
+        return Err(Unsendable::empty_multipart());
     }
     let boundary = budget
         .bytes(CLOSE_FRAMING)
@@ -3051,7 +3050,9 @@ mod tests {
         let error = multipart(body.view(), form(Some(&schema), None), &limits)
             .err()
             .unwrap();
-        assert_eq!(error.member.as_deref(), Some("note"));
+        assert!(
+            matches!(&error.subject, crate::content::BodySubject::Member(name) if name == "note")
+        );
         assert_eq!(error.class, Some(crate::RefusalClass::CannotBeSent));
         assert!(error.reason.message.contains("_charset_"));
         assert!(urlencoded(body.view(), form(Some(&schema), None), &limits).is_ok());

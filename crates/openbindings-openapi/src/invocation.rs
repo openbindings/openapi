@@ -1143,12 +1143,13 @@ fn content<'p>(
             unsendable_message(
                 sent,
                 at,
+                profile.body_required,
                 &crate::content::Unsendable::body(request::SURROGATE),
             ),
         ));
     }
     let unsendable = |why: crate::content::Unsendable| {
-        let message = unsendable_message(sent, at, &why);
+        let message = unsendable_message(sent, at, profile.body_required, &why);
         let stop = match why.class {
             Some(class) => crate::stop::classified("body-unsendable", message, class),
             None => refused_because("body-unsendable", message),
@@ -1209,11 +1210,17 @@ fn content<'p>(
 /// What a `body-unsendable` refusal says: where the body, or the body member that caused it,
 /// is in the input value, or that it is the binding's literal, then the media type it cannot
 /// be sent as and why. A pointer names where a value is, never the value.
-fn unsendable_message(sent: &str, at: Option<&str>, why: &crate::content::Unsendable) -> String {
-    let member = why
-        .member
-        .as_deref()
-        .map(|name| format!("/{}", request::pointer_token(name)));
+fn unsendable_message(
+    sent: &str,
+    at: Option<&str>,
+    required: bool,
+    why: &crate::content::Unsendable,
+) -> String {
+    use crate::content::BodySubject;
+    let member = match &why.subject {
+        BodySubject::Member(name) => Some(format!("/{}", request::pointer_token(name))),
+        _ => None,
+    };
     let what = match (at, &member) {
         (Some(at), Some(member)) => format!("The body member at {at}{member}"),
         (Some(""), None) => "The body, the input members no other slot names,".to_owned(),
@@ -1223,7 +1230,16 @@ fn unsendable_message(sent: &str, at: Option<&str>, why: &crate::content::Unsend
         }
         (None, None) => "The binding's literal body".to_owned(),
     };
-    format!("{what} cannot be sent as {sent}: {}.", why.reason.message)
+    let mut message = format!("{what} cannot be sent as {sent}: {}.", why.reason.message);
+    if matches!(why.subject, BodySubject::EmptyMultipart) {
+        match at {
+            None => message.push_str(" Change the binding's constant body to supply a member that produces a part."),
+            Some("") => message.push_str(" Supply an input member that produces a part and is not named by another slot."),
+            Some(at) if !required => message.push_str(&format!(" Supply a member that produces a part, or leave out {at} if the operation's input allows it.")),
+            Some(_) => message.push_str(" Supply a member that produces a part."),
+        }
+    }
+    message
 }
 
 /// What every call of a binding meets at step 3, whatever its input: its member map's
