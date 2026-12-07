@@ -2,7 +2,7 @@
 
 ## Working draft
 
-- Unsendable parameter values, invalid Base64 bodies, malformed strings and unrepresentable styled form values report the refusal class `cannotBeSent` (O30, OA31-135).
+- Value refusals for invalid Base64 and JSON cookie representations report `cannotBeSent`. Nested styled values and an array under deepObject report `excluded` (O30, OA31-132, OA31-135).
 
 - Style and form member notices give the affected operation input at `details.inputPointer`, following the binding’s member map (O28, AL-140).
 

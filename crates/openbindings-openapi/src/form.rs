@@ -373,8 +373,8 @@ pub(crate) fn urlencoded(
         match plan {
             Plan::Styled(encoding) => {
                 if styled_fields(name, value, &encoding, limits, &mut out).is_none() {
-                    return Err(failed(&out, &style_failure(&encoding, value))
-                        .classified(crate::RefusalClass::CannotBeSent));
+                    let why = style_failure(&encoding, value);
+                    return Err(failed(&out, &why.message).classified(why.class));
                 }
             }
             Plan::Media { declared, kind, .. } => {
@@ -412,9 +412,9 @@ fn deep_object(encoding: &Value) -> bool {
         .get("style")
         .is_some_and(|s| s.as_str() == Some("deepObject"))
 }
-fn style_failure(encoding: &Value, value: JsonRef<'_>) -> String {
+fn style_failure(encoding: &Value, value: JsonRef<'_>) -> ValueProblem {
     if deep_object(encoding) && value.kind() != JsonKind::Object {
-        return "deepObject takes an object (OA31-059)".into();
+        return ValueProblem::excluded("deepObject takes an object (OA31-059)");
     }
     let style = encoding.get("style");
     let style = style.as_ref().and_then(Value::as_str).unwrap_or("form");
@@ -428,15 +428,17 @@ fn style_failure(encoding: &Value, value: JsonRef<'_>) -> String {
         if let Some(shape) = nested(member.value)
             && let Some(name) = member.name.as_str()
         {
-            return format!(
+            return ValueProblem::excluded(format!(
                 "the member {} holds {shape}, which {style} cannot write (OA31-059)",
                 quoted(name)
-            );
+            ));
         }
     }
     for (index, item) in value.elements().into_iter().flatten().enumerate() {
         if let Some(shape) = nested(item) {
-            return format!("item {index} holds {shape}, which {style} cannot write (OA31-059)");
+            return ValueProblem::excluded(format!(
+                "item {index} holds {shape}, which {style} cannot write (OA31-059)"
+            ));
         }
     }
     STYLED.into()
@@ -515,8 +517,10 @@ pub(crate) fn multipart(
                 .map_err(|reason| match reason {
                     Some(reason) => Unsendable::member(name, reason)
                         .classified(crate::RefusalClass::CannotBeSent),
-                    None => failed(&budget, &charges, &style_failure(&encoding, value))
-                        .classified(crate::RefusalClass::CannotBeSent),
+                    None => {
+                        let why = style_failure(&encoding, value);
+                        failed(&budget, &charges, &why.message).classified(why.class)
+                    }
                 })?;
                 if let Some(exact) = styled {
                     // The field and its one plan, which reads the headers once.
@@ -622,6 +626,7 @@ pub(crate) fn multipart(
                             limits.depth, limits.nodes
                         ),
                         limit: cause.and_then(crate::diagnostic::client_limit),
+                        class: crate::RefusalClass::NotSupported,
                     },
                 )
             };

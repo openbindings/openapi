@@ -38,6 +38,7 @@ pub(crate) enum Content {
 /// The reason a request value cannot be sent, with the setting if a bound stopped it.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ValueProblem {
+    pub class: crate::RefusalClass,
     pub message: String,
     pub limit: Option<&'static str>,
 }
@@ -45,6 +46,7 @@ impl From<String> for ValueProblem {
     fn from(message: String) -> Self {
         Self {
             message,
+            class: crate::RefusalClass::CannotBeSent,
             limit: None,
         }
     }
@@ -55,9 +57,17 @@ impl From<&str> for ValueProblem {
     }
 }
 impl ValueProblem {
+    pub fn excluded(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            limit: None,
+            class: crate::RefusalClass::Excluded,
+        }
+    }
     pub fn limited(limit: &'static str, message: String) -> Self {
         Self {
             limit: Some(limit),
+            class: crate::RefusalClass::NotSupported,
             message,
         }
     }

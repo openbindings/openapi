@@ -63,7 +63,7 @@ fn the_package_guide_lists_every_refusal_code() {
     let mut codes = BTreeSet::new();
     for text in &sources {
         // `refused_because(<code>, ...)`, the code a literal or a constant.
-        for rest in ["refused_because(", "Refusal::new("]
+        for rest in ["refused_because(", "classified(", "Refusal::new("]
             .into_iter()
             .flat_map(|prefix| text.split(prefix).skip(1))
         {
