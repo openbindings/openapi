@@ -1030,7 +1030,10 @@ async fn what_an_unresolved_reference_needs_is_named_by_its_absolute_uri() {
             ), "{factions}");
             assert_eq!(
                 files(&faction_loss),
-                json!(["https://models.example.test/Meta.json"])
+                json!([
+                    "../models/Faction.json",
+                    "https://models.example.test/Meta.json"
+                ])
             );
         }
         // A resource the host supplies resolves, and nothing is named.

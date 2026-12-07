@@ -3251,6 +3251,16 @@ fn explain_with_resources(
         message.push_str(said);
     };
     match reason {
+        "operation-responses-absent" => {
+            if let Some(reference) = operation.value().get("$ref")
+                && let Some(spelling) = reference.as_str()
+            {
+                add(&format!(
+                    "The Operation Object holds $ref {}. OpenAPI 3.0 does not define $ref on an Operation Object.",
+                    crate::stop::quoted(&crate::needs::without_userinfo(spelling))
+                ));
+            }
+        }
         "path-template-ambiguous" => {
             if let Some(paths) = &unit.conflicting_paths {
                 return Ok((
