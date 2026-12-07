@@ -2727,6 +2727,9 @@ async fn default_is_disclosed_separately_when_it_supplies_the_entire_output() {
             "/also":{"get":{"operationId":"alsoEmpty","responses":{
                 "201":{"description":"created","content":{}},"202":{"description":"accepted"},"default":default
             }}},
+            "/reset":{"get":{"operationId":"reset","responses":{
+                "204":default,"205":default,"201":{"description":"created"},"default":default
+            }}},
             "/pdf":{"get":{"operationId":"getPdf","responses":{
                 "200":{"description":"pdf","content":{"application/pdf":{}}},"default":default
             }}}
@@ -2759,6 +2762,14 @@ async fn default_is_disclosed_separately_when_it_supplies_the_entire_output() {
             [json!({
                 "reasonCode":"openbindings.openapi.default-only-success-response",
                 "message":"Statuses 201, 202 declare no content, so the output comes only from the default response, which can describe an undeclared 2xx status."
+            })]
+        );
+        assert_eq!(offer.operation("reset")["output"], error);
+        assert_eq!(
+            offer.loss_entries("reset"),
+            [json!({
+                "reasonCode":"openbindings.openapi.default-only-success-response",
+                "message":"No content is read for statuses 201, 204, 205, so the output comes only from the default response, which can describe an undeclared 2xx status."
             })]
         );
         assert_eq!(offer.data("getPdf")["responseMedia"], "application/pdf");

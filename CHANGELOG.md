@@ -3,6 +3,8 @@
 ## Working draft
 
 - Lock `serde_json` to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
+- When only the default response supplies the output, pull also names 204 and 205 responses that declare content (panel 9 row 13c, review finding 7).
+
 - The loopback server notice recommends a caller base URL only when the host permits one (panel 9 row 6, review finding 5).
 
 - An empty multipart refusal gives a remedy for the binding's constant, residual input or named body member (OA31-082, review finding 4).

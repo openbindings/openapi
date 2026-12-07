@@ -1773,27 +1773,35 @@ impl<'a> Projector<'a> {
             self.project_response(&d, &mut output_emit, &mut losses, &mut notes)?
         };
         if losses.contains(DEFAULT_ONLY) {
-            let empty: Vec<_> = successes(&d)
-                .into_iter()
-                .filter(|r| {
-                    r.status != "default"
-                        && r.declaration
-                            .target
-                            .get("content")
-                            .and_then(|v| v.members().map(|m| m.len()))
-                            .unwrap_or(0)
-                            == 0
-                })
-                .map(|r| r.status.as_str())
-                .collect();
-            let statuses = match empty.as_slice() {
+            let mut empty = Vec::new();
+            let mut declared_but_unread = false;
+            for response in successes(&d).into_iter().filter(|r| r.status != "default") {
+                let declares_content = response
+                    .declaration
+                    .target
+                    .get("content")
+                    .is_some_and(|v| v.members().is_some_and(|m| m.len() > 0));
+                if declares_content && !matches!(response.status.as_str(), "204" | "205") {
+                    continue;
+                }
+                declared_but_unread |= declares_content;
+                empty.push(response.status.as_str());
+            }
+            let reason = match empty.as_slice() {
                 [] => None,
-                [one] => Some(format!("Status {one} declares")),
-                many => Some(format!("Statuses {} declare", many.join(", "))),
+                [one] if declared_but_unread => {
+                    Some(format!("No content is read for status {one}"))
+                }
+                many if declared_but_unread => Some(format!(
+                    "No content is read for statuses {}",
+                    many.join(", ")
+                )),
+                [one] => Some(format!("Status {one} declares no content")),
+                many => Some(format!("Statuses {} declare no content", many.join(", "))),
             };
-            if let Some(statuses) = statuses {
+            if let Some(reason) = reason {
                 let message = format!(
-                    "{statuses} no content, so the output comes only from the default response, which can describe an undeclared 2xx status."
+                    "{reason}, so the output comes only from the default response, which can describe an undeclared 2xx status."
                 );
                 self.charge(message.len())?;
                 losses.remove(DEFAULT_ONLY);
