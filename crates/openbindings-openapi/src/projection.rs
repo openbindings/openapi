@@ -3632,7 +3632,7 @@ mod tests {
     #[test]
     fn form_members_are_projected_as_base64_in_linear_work() {
         // Every member of a form body without `type` is sent as octets (OA31-078), so each
-        // is projected as a Base64 string: one look at each property.
+        // is projected as a Base64 string or null, with one look at each property.
         const MEMBERS: usize = 2000;
         let properties: serde_json_compat::Map<_, _> = (0..MEMBERS)
             .map(|n| (format!("m{n:05}"), json!({})))
@@ -3660,7 +3660,7 @@ mod tests {
         let body = &input["properties"]["payload"]["properties"];
         assert_eq!(
             body["m01999"],
-            json!({"type": "string", "contentEncoding": "base64"})
+            json!({"type": ["string", "null"], "contentEncoding": "base64"})
         );
         // The rewriting is charged to the budget and stops when the pull is cancelled.
         static CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
