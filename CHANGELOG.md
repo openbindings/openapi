@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- Pull lists current renamed schemas under their document names. Rename candidates prefer matches in method and path shape, and the report names tied alternatives together (O9, O10).
+
 - Pull lists relative schema files when the source has only a private base. An OpenAPI 3.0 operation missing responses names an authored Operation Object `$ref` and its target (O3, O4).
 
 - Pull omits JSON content cookies whose schemas require a quoted string or an object member. A required one excludes its operation (A7, OA31-072).

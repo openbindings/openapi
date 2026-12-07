@@ -1244,6 +1244,7 @@ async fn a_schema_the_document_holds_under_another_name_is_not_judged_by_the_off
         [
             ("bindings/getStock.api".to_owned(), "current".to_owned()),
             ("schemas/Supplier".to_owned(), "current".to_owned()),
+            ("schemas/WarehouseItem".to_owned(), "current".to_owned()),
         ]
     );
     assert!(result["additions"].as_object().unwrap().is_empty());
@@ -1338,6 +1339,15 @@ async fn a_shared_renamed_schema_gets_one_proposal_at_the_documents_name() {
             .unwrap()
             .iter()
             .all(|entry| entry["status"] == "current"),
+        "{result}"
+    );
+
+    assert!(
+        result["report"]["existing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["schema"] == "DeskTicket" && row["status"] == "current"),
         "{result}"
     );
 

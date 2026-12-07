@@ -1092,6 +1092,7 @@ impl<'a> Pull<'a> {
         binding_projections: &BTreeMap<String, usize>,
         renamed_parts: &BTreeMap<String, JsonValue>,
     ) -> Result<(), Error> {
+        let mut candidates = self.rename_candidates(&bindings)?;
         for (binding, target) in bindings {
             check(self.control)?;
             let mut notices = Vec::new();
@@ -1101,7 +1102,9 @@ impl<'a> Pull<'a> {
                     "binding-data-unrecognized",
                     "The binding's data is not a target of this kind.",
                 )?,
-                targets::Bound::Absent => self.absent(&binding)?,
+                targets::Bound::Absent => {
+                    self.absent(candidates.remove(binding.key()).unwrap_or_default())?
+                }
                 targets::Bound::Target(index, identity) => {
                     let unit = &self.prepared.units[index];
                     let projection = binding_projections
@@ -1374,47 +1377,104 @@ impl<'a> Pull<'a> {
         ]))?))
     }
 
-    /// The newly added bindings that an alias of this operation would let pull reuse.
-    fn absent(
+    /// Prefer matches in both directions. A new target can fit several old maps,
+    /// and an old binding can fit several additions with the same input and output.
+    fn rename_candidates(
         &self,
-        binding: &openbindings::Binding,
-    ) -> Result<BTreeMap<&'static str, Json>, Error> {
-        let mut entry = unmatched(
-            "target-absent",
-            "The source has no operation at the binding's path and method.",
-        )?;
-        let mut candidates = Vec::new();
-        let mut bytes = 0usize;
-        let operation = binding.operation();
-        let held = operation.input().map(|s| s.json());
-        for (key, (index, _)) in &self.operations {
-            check(self.control)?;
-            // Pull writes a closed object even for a target taking no inputs.
-            let offered = self
-                .offered
-                .at(&format!("/operations/u{index}"))
-                .expect("added operation");
-            let properties = offered
-                .get("input")
-                .and_then(|s| s.get("properties"))
-                .and_then(|p| p.members());
-            if offered.get("output").is_none() && properties.is_none_or(|p| p.len() == 0) {
+        bindings: &[(openbindings::Binding, targets::Bound)],
+    ) -> Result<BTreeMap<String, Vec<String>>, Error> {
+        let mut pairs = Vec::new();
+        let mut old_best = BTreeMap::new();
+        let mut new_best = BTreeMap::new();
+        for (binding, target) in bindings {
+            if !matches!(target, targets::Bound::Absent) {
                 continue;
             }
-            if (!different_properties(offered.get("input"), held.as_ref().map(JsonValue::view))
-                && self.reuse(&operation, *index).0 == Verdict::Same)
-                || self.mapped_candidate(binding, *index)?.is_some()
-            {
-                let label = text(&format!("bindings/{key}.{}", self.source))?;
-                bytes = bytes.saturating_add(label.0.len() + 1);
-                self.room(bytes)?;
-                candidates.push(label);
+            let Some(raw) = binding.data() else { continue };
+            let Ok(data) = BindingData::read(raw.view()) else {
+                continue;
+            };
+            let operation = binding.operation();
+            let held = operation.input().map(|s| s.json());
+            for (key, (index, _)) in &self.operations {
+                check(self.control)?;
+                let offered = self
+                    .offered
+                    .at(&format!("/operations/u{index}"))
+                    .expect("added operation");
+                let properties = offered
+                    .get("input")
+                    .and_then(|s| s.get("properties"))
+                    .and_then(|p| p.members());
+                if offered.get("output").is_none() && properties.is_none_or(|p| p.len() == 0) {
+                    continue;
+                }
+                if (!different_properties(offered.get("input"), held.as_ref().map(JsonValue::view))
+                    && self.reuse(&operation, *index).0 == Verdict::Same)
+                    || self.mapped_candidate(binding, *index)?.is_some()
+                {
+                    let (path, method) = self.prepared.units[*index].target();
+                    let rank = (
+                        method == data.method,
+                        path.split('/')
+                            .map(|s| s.contains('{'))
+                            .eq(data.path.split('/').map(|s| s.contains('{'))),
+                        path.split('/')
+                            .zip(data.path.split('/'))
+                            .filter(|(a, b)| a == b)
+                            .count(),
+                    );
+                    let old = binding.key();
+                    let best = old_best.entry(old).or_insert(rank);
+                    *best = (*best).max(rank);
+                    let best = new_best.entry(key).or_insert(rank);
+                    *best = (*best).max(rank);
+                    self.room(
+                        std::mem::size_of_val(pairs.as_slice())
+                            .saturating_add(std::mem::size_of_val(&(old, key, rank))),
+                    )?;
+                    pairs.push((old, key, rank));
+                }
             }
         }
+        let mut result = BTreeMap::<String, Vec<String>>::new();
+        let mut bytes = 0usize;
+        for (old, key, rank) in pairs {
+            if rank == old_best[old] && rank == new_best[key] {
+                bytes = bytes.saturating_add(key.len() + self.source.len() + "bindings/.".len());
+                self.room(bytes)?;
+                result
+                    .entry(old.to_owned())
+                    .or_default()
+                    .push(format!("bindings/{key}.{}", self.source));
+            }
+        }
+        Ok(result)
+    }
+
+    fn absent(&self, candidates: Vec<String>) -> Result<BTreeMap<&'static str, Json>, Error> {
+        let mut message =
+            "The source has no operation at the binding's path and method.".to_owned();
+        if candidates.len() > 1 {
+            message.push_str(" Possible renames are ");
+            message.push_str(
+                &candidates
+                    .iter()
+                    .map(|key| crate::stop::quoted(key))
+                    .collect::<Vec<_>>()
+                    .join(" or "),
+            );
+            message.push('.');
+        }
+        let mut entry = unmatched("target-absent", &message)?;
         if !candidates.is_empty() {
+            let labels = candidates
+                .iter()
+                .map(|c| text(c))
+                .collect::<Result<Vec<_>, _>>()?;
             entry.insert(
                 "details",
-                object(BTreeMap::from([("renameCandidates", array(candidates)?)]))?,
+                object(BTreeMap::from([("renameCandidates", array(labels)?)]))?,
             );
         }
         Ok(entry)
@@ -2073,7 +2133,11 @@ impl<'a> Pull<'a> {
         {
             let alignment = self.align_refs(side.value.view(), held.schema().view())?;
             self.observe_refs(&alignment);
-            if verdict != Verdict::Same {
+            if verdict == Verdict::Same {
+                self.active_renames
+                    .borrow_mut()
+                    .extend(alignment.retargeted);
+            } else {
                 if alignment.ambiguous() {
                     proposal.unassessed(renames::AMBIGUOUS, renames::AMBIGUITY);
                     return Ok((leaves, false));
@@ -3010,8 +3074,10 @@ impl<'a> Pull<'a> {
                 self.compare(Some(&offered), Some(&held))
             };
             let mut renamed = None;
-            if verdict != Verdict::Same {
-                let alignment = self.align_refs(offered.schema().view(), held.schema().view())?;
+            let alignment = self.align_refs(offered.schema().view(), held.schema().view())?;
+            if verdict == Verdict::Same {
+                work.extend(alignment.retargeted);
+            } else {
                 if alignment.ambiguous() {
                     schemas.push((to, unassessed(renames::AMBIGUOUS, renames::AMBIGUITY)?));
                     continue;
