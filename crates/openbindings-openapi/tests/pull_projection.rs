@@ -3256,3 +3256,40 @@ async fn optional_deep_object_form_members_must_admit_an_object() {
         }
     }
 }
+
+#[tokio::test]
+async fn resolved_forms_keep_the_required_styled_members_of_each_schema() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let mut api = json!({"openapi":version,"info":{"title":"Form","version":"1"},
+            "components":{"schemas":{"Tags":{"type":"array","items":{"type":"object"}},
+                "Form":{"type":"object","required":["tags"],"properties":{
+                    "tags":{"$ref":"#/components/schemas/Tags"},"filter":{"type":"string"}}}}},
+            "paths":{"/form":{"post":{"operationId":"form","requestBody":{"required":true,
+                "content":{"application/x-www-form-urlencoded":{"schema":{
+                    "$ref":"#/components/schemas/Form","description":"Form body","required":["filter"]},
+                    "encoding":{"tags":{"style":"form"},"filter":{"style":"deepObject","explode":true}}}}},
+                "responses":{"204":{"description":"ok"}}}}}});
+        // A 3.0 Reference Object ignores siblings. The property reference still
+        // forces the form's wire view to be built in both editions.
+        if kind == KIND_30 {
+            api["components"]["schemas"]["Form"]["required"] = json!(["tags", "filter"]);
+        }
+        let held = pulled(kind, &api.to_string()).await;
+        let offer = Offer::new(&held);
+        assert!(
+            !offer
+                .losses("form")
+                .iter()
+                .any(|code| code.ends_with("form-member-not-sendable"))
+        );
+        assert!(satisfies(
+            &held.document,
+            "form",
+            false,
+            r#"{"body":{"tags":[],"filter":"x"}}"#
+        ));
+        for missing in [r#"{"body":{"tags":[]}}"#, r#"{"body":{"filter":"x"}}"#] {
+            assert!(!satisfies(&held.document, "form", false, missing));
+        }
+    }
+}
