@@ -5,10 +5,10 @@
 //! pull but the target inventory to the implementation. Its rules are in the package README.
 //!
 //! - **Input.** A closed object: one member per effective parameter under its declared
-//!   name, then `body` for a declared request body. A required parameter whose schema admits
+//!   name, then `payload` for a declared request body. A required parameter whose schema admits
 //!   one value is no member; its slot is a constant. A name two locations share is qualified
 //!   by location (`query_id`) for the later location only, in the order path, query, header,
-//!   cookie, and the body keeps `body`.
+//!   cookie, and the payload keeps `payload`.
 //! - **Binding data.** `{path, method}`, `media` only when the kinds' media rules would not
 //!   choose, and a member map naming each slot's member.
 //! - **Output.** What the kinds' response reading yields for the documented 2xx responses,
@@ -36,11 +36,14 @@ use dynamic_openapi_client::{
     inspect::{EffectiveOperationDescription, ResponseDescription},
     schema::{SchemaDescription, SchemaHandle, SchemaReferenceKind},
 };
-use openbindings::{JsonValue, WorkControl};
+use openbindings::{JsonRef, JsonValue, WorkControl};
 use std::{
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
 };
+
+/// The input member pull writes for request content.
+pub(crate) const PAYLOAD_MEMBER: &str = "payload";
 
 const NO_DEEP_OBJECT: &str = "deepObject requires an object and the schema admits none";
 
@@ -330,6 +333,15 @@ pub(crate) struct Projection {
     /// What the references the input, the output and the schemas they reach leave out
     /// because they do not resolve here need.
     pub needs: Needs,
+}
+
+impl Projection {
+    /// The schema of the member supplying the projected body slot. When pull omits
+    /// that slot, a parameter can take the plain name `payload`.
+    pub fn payload_schema<'v>(&self, input: JsonRef<'v>) -> Option<JsonRef<'v>> {
+        let member = self.data.get("input")?.get("body")?.as_str()?;
+        input.get("properties")?.get(member)
+    }
 }
 
 /// Why fresh pull writes a response selector or leaves it out.
@@ -1675,7 +1687,7 @@ impl<'a> Projector<'a> {
             if let Some(member) = member {
                 media = written;
                 body = Some((member, declared.required));
-                member_emits.push(("body".to_owned(), own));
+                member_emits.push((PAYLOAD_MEMBER.to_owned(), own));
             }
         }
         let mut dropped = Vec::new();
@@ -1694,7 +1706,7 @@ impl<'a> Projector<'a> {
         if !unsent_constants.is_empty() {
             losses.insert(CONSTANT_LOSS);
         }
-        // The input schema: the members, then `body`.
+        // The input schema: the parameters, then `payload`.
         let mut properties = Vec::new();
         let mut required = Vec::new();
         for (name, schema, needed, own) in members {
@@ -1706,9 +1718,9 @@ impl<'a> Projector<'a> {
         }
         if let Some((schema, needed)) = &body {
             if *needed {
-                required.push(J::str("body"));
+                required.push(J::str(PAYLOAD_MEMBER));
             }
-            properties.push(("body".into(), schema.clone()));
+            properties.push((PAYLOAD_MEMBER.into(), schema.clone()));
         }
         let mut input = vec![
             ("type", J::str("object")),
@@ -1749,7 +1761,7 @@ impl<'a> Projector<'a> {
             }
         }
         if body.is_some() {
-            map.push(("body", J::str("body")));
+            map.push(("body", J::str(PAYLOAD_MEMBER)));
         }
         let mut data = vec![("path", J::str(path)), ("method", J::str(method))];
         if let Some(media) = &media {
@@ -2344,12 +2356,12 @@ impl<'a> Projector<'a> {
             });
         }
         // Member names: every plain name first, in the native request's location order,
-        // the body keeping `body`; a name already taken is qualified by location.
+        // the payload keeping `payload`; a name already taken is qualified by location.
         let mut sorted: Vec<usize> = (0..parameters.len()).collect();
         sorted.sort_by_key(|&i| parameters[i].location);
         let mut taken = BTreeSet::new();
         if body {
-            taken.insert("body".to_owned());
+            taken.insert(PAYLOAD_MEMBER.to_owned());
         }
         let mut names: BTreeMap<usize, String> = BTreeMap::new();
         let mut qualify = Vec::new();
@@ -3368,7 +3380,7 @@ mod tests {
         let prepared = prepared(&posting(schema, serde_json_compat::Map::new()));
         let (_, projection) = project(&prepared);
         let input: Json = serde_json_compat::from_str(&projection.input).unwrap();
-        let body = &input["properties"]["body"];
+        let body = &input["properties"]["payload"];
         let kept: Vec<String> = (0..WIDE)
             .filter(|n| n % 2 == 1)
             .map(|n| format!("f{n}"))
@@ -3442,7 +3454,7 @@ mod tests {
             "{examined} properties examined for {MEMBERS} members"
         );
         let input: Json = serde_json_compat::from_str(&projection.input).unwrap();
-        let body = &input["properties"]["body"]["properties"];
+        let body = &input["properties"]["payload"]["properties"];
         assert_eq!(
             body["m01999"],
             json!({"type": "string", "contentEncoding": "base64"})

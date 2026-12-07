@@ -206,6 +206,14 @@
 
 ### Changed
 
+- Breaking change to pulled OpenAPI 3.0 and 3.1 inputs (panel 10, rows 1 and 2).
+  When regenerating a document pulled before this change, callers must pass the
+  request content in `payload` (previously `body`). Pull writes `"body": "payload"`
+  and qualifies a parameter named `payload` by location. An existing
+  `"body": "body"` map is kept and judged as authored.
+
+- Pin the SDK to `10ac6642` for its `serde_json` 1.0.157 lockfile update (sdk#139).
+
 - For an unmatched target, pull lists new bindings with the same input and output
   in `details.renameCandidates`. Adding a candidate's operation key as an alias
   lets pull reuse the existing operation (item 66 C, AL-044).

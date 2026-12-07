@@ -1,5 +1,5 @@
 //! The operations a pull offers are natural and run: a closed input of the parameters'
-//! own names and `body`, a member map that places them with no evaluator, an output from
+//! own names and `payload`, a member map that places them with no evaluator, an output from
 //! the success responses, and the schemas both refer to, relocated. Each pulled binding is
 //! invoked through the SDK with natural input and a scripted transport, and its request
 //! checked. Re-pulling judges each side of an existing binding.
@@ -230,7 +230,7 @@ async fn an_azure_style_description_offers_natural_operations_with_constant_slot
         &json!({"path": path, "method": "get", "responseMedia":"application/json", "input": map})
     );
     map["query"].as_object_mut().unwrap().remove("$expand");
-    map["body"] = json!("body");
+    map["body"] = json!("payload");
     assert_eq!(
         offer.data("StorageAccounts_Create"),
         &json!({"path": path, "method": "put", "responseMedia":"application/json", "input": map})
@@ -264,7 +264,7 @@ async fn an_azure_style_description_offers_natural_operations_with_constant_slot
     );
     let create = offer.operation("StorageAccounts_Create");
     assert_eq!(
-        create["input"]["properties"]["body"],
+        create["input"]["properties"]["payload"],
         json!({"$ref": "#/schemas/StorageAccount-Input"})
     );
     assert_eq!(
@@ -358,7 +358,7 @@ async fn an_azure_style_description_offers_natural_operations_with_constant_slot
     assert_eq!(wire.header("accept"), Some("application/json"));
     assert_eq!(values, [account]);
     // A request body leaves out what the server sets; the input schema says so.
-    let create = r#"{"subscriptionId":"0b1f6471-1bf0-4dda-aec3-111122223333","resourceGroupName":"rg-1","accountName":"store7","body":{"location":"westus","sku":{"name":"Premium_LRS"},"properties":{"accessTier":"Cool","customerKey":"k-1"}}}"#;
+    let create = r#"{"subscriptionId":"0b1f6471-1bf0-4dda-aec3-111122223333","resourceGroupName":"rg-1","accountName":"store7","payload":{"location":"westus","sku":{"name":"Premium_LRS"},"properties":{"accessTier":"Cool","customerKey":"k-1"}}}"#;
     assert!(satisfies(document, "StorageAccounts_Create", false, create));
     let (wire, values) = run(
         document,
@@ -428,7 +428,7 @@ async fn a_github_style_description_names_members_by_parameter_and_qualifies_a_s
     // A required header admitting one value is a constant slot.
     assert_eq!(
         offer.data("issues_create")["input"],
-        json!({"path": {"owner": "owner", "repo": "repo"}, "header": {"X-Api-Version": {"const": "2022-11-28"}}, "body": "body"})
+        json!({"path": {"owner": "owner", "repo": "repo"}, "header": {"X-Api-Version": {"const": "2022-11-28"}}, "query": {"body":"body", "payload":"query_payload_2", "query_payload":"query_payload"}, "body": "payload"})
     );
     let lock = offer.operation("issues_lock");
     // An optional request body is an optional member.
@@ -465,7 +465,7 @@ async fn a_github_style_description_names_members_by_parameter_and_qualifies_a_s
     let (wire, values) = run(
         document,
         "issues_create",
-        r#"{"owner":"octo","repo":"hello","body":{"title":"Bug","labels":["bug"]}}"#,
+        r#"{"owner":"octo","repo":"hello","body":"query-text","query_payload_2":"page","payload":{"title":"Bug","body":"issue-text","labels":["bug"]}}"#,
         Some(json!({"credentials": {"https://api.issues.example.test": {"bearer": "fixture-token"}}})),
         reply(201, Some("application/json"), created),
     )
@@ -473,16 +473,19 @@ async fn a_github_style_description_names_members_by_parameter_and_qualifies_a_s
     assert_eq!(wire.method, "POST");
     assert_eq!(
         wire.target,
-        "https://api.issues.example.test/repos/octo/hello/issues"
+        "https://api.issues.example.test/repos/octo/hello/issues?body=query-text&payload=page"
     );
     assert_eq!(wire.header("x-api-version"), Some("2022-11-28"));
     assert_eq!(wire.header("authorization"), Some("Bearer fixture-token"));
-    assert_eq!(wire.text(), Some(r#"{"title":"Bug","labels":["bug"]}"#));
+    assert_eq!(
+        wire.text(),
+        Some(r#"{"title":"Bug","body":"issue-text","labels":["bug"]}"#)
+    );
     assert_eq!(values, [created]);
     let (wire, values) = run(
         document,
         "issues_lock",
-        r#"{"owner":"octo","repo":"hello","issue_number":7,"body":{"lock_reason":"resolved"}}"#,
+        r#"{"owner":"octo","repo":"hello","issue_number":7,"payload":{"lock_reason":"resolved"}}"#,
         None,
         reply(204, None, ""),
     )
@@ -519,7 +522,7 @@ async fn servers_security_media_callbacks_and_webhooks_take_their_places() {
     assert_eq!(
         offer.data("startExport"),
         &json!({"path": "/exports", "method": "post", "responseMedia":"application/json", "media": "application/vnd.exports+json",
-                "input": {"query": {"version": {"const": 3}, "dryRun": "dryRun"}, "body": "body"}})
+                "input": {"query": {"version": {"const": 3}, "dryRun": "dryRun"}, "body": "payload"}})
     );
     assert_eq!(
         offer.losses("startExport"),
@@ -547,7 +550,7 @@ async fn servers_security_media_callbacks_and_webhooks_take_their_places() {
     // `default` gives the output when no success response is declared.
     assert_eq!(
         offer.operation("putNote"),
-        &json!({"input": {"type": "object", "properties": {"body": {"type": "string"}}, "additionalProperties": false},
+        &json!({"input": {"type": "object", "properties": {"payload": {"type": "string"}}, "additionalProperties": false},
                 "output": {"type": "string"}})
     );
     // A recursive schema is relocated once and refers to itself.
@@ -564,7 +567,7 @@ async fn servers_security_media_callbacks_and_webhooks_take_their_places() {
         })
     };
     let export = r#"{"id":"e-1","status":"running"}"#;
-    let input = r#"{"dryRun":true,"body":{"format":"csv","filter":{"and":[{"since":"2026-01-01T00:00:00Z"}]}}}"#;
+    let input = r#"{"dryRun":true,"payload":{"format":"csv","filter":{"and":[{"since":"2026-01-01T00:00:00Z"}]}}}"#;
     assert!(satisfies(document, "startExport", false, input));
     let (wire, values) = run(
         document,
@@ -631,7 +634,7 @@ async fn servers_security_media_callbacks_and_webhooks_take_their_places() {
     let (wire, values) = run(
         document,
         "putNote",
-        r#"{"body":"Ship it"}"#,
+        r#"{"payload":"Ship it"}"#,
         Some(global),
         reply(200, Some("text/plain"), "Ship it"),
     )
@@ -656,11 +659,11 @@ async fn an_openapi_30_description_is_written_as_json_schema_2020_12() {
     let update = offer.operation("updateItem");
     assert_eq!(
         update["input"]["properties"],
-        json!({"sku": {"type": "string"}, "reason": {"type": ["string", "null"]}, "body": {"$ref": "#/schemas/Item-Input"}})
+        json!({"sku": {"type": "string"}, "reason": {"type": ["string", "null"]}, "header_payload": {"type":"string"}, "payload": {"$ref": "#/schemas/Item-Input"}})
     );
     assert_eq!(
         offer.data("updateItem")["input"],
-        json!({"path": {"sku": "sku"}, "header": {"Api-Version": {"const": "2"}}, "query": {"reason": "reason"}, "body": "body"})
+        json!({"path": {"sku": "sku"}, "header": {"Api-Version": {"const": "2"}, "payload":"header_payload"}, "query": {"reason": "reason"}, "body": "payload"})
     );
     // `nullable`, boolean exclusive bounds and Reference Object siblings take their 2020-12
     // forms; keywords 3.0 does not define are not written.
@@ -694,7 +697,7 @@ async fn an_openapi_30_description_is_written_as_json_schema_2020_12() {
     );
 
     let document = &pulled.document;
-    let input = r#"{"sku":"A-1","reason":null,"body":{"quantity":2,"note":null}}"#;
+    let input = r#"{"sku":"A-1","reason":null,"header_payload":"revision","payload":{"quantity":2,"note":null}}"#;
     assert!(satisfies(document, "updateItem", false, input));
     let item = r#"{"sku":"A-1","quantity":2,"note":null}"#;
     let (wire, values) = run(
@@ -708,6 +711,7 @@ async fn an_openapi_30_description_is_written_as_json_schema_2020_12() {
     assert_eq!(wire.method, "PATCH");
     assert_eq!(wire.target, "https://inventory.example.test/api/items/A-1");
     assert_eq!(wire.header("api-version"), Some("2"));
+    assert_eq!(wire.header("payload"), Some("revision"));
     assert_eq!(
         wire.header("content-type"),
         Some("application/merge-patch+json")
@@ -741,7 +745,7 @@ async fn every_pulled_parcels_binding_runs_with_natural_input() {
     let (wire, values) = run(
         document,
         "createParcel",
-        r#"{"body":{"tracking":9007199254740993}}"#,
+        r#"{"payload":{"tracking":9007199254740993}}"#,
         None,
         reply(201, Some("application/json"), "null"),
     )
@@ -834,10 +838,10 @@ async fn a_pull_passes_over_a_form_nothing_can_be_sent_under_for_another_key() {
         let result = sdk::result_json(&pulled.result);
         let data = &result["additions"]["bindings"]["note.api"]["data"];
         assert_eq!(data["media"], "text/plain", "{kind}");
-        assert_eq!(data["input"], json!({"body": "body"}), "{kind}");
+        assert_eq!(data["input"], json!({"body": "payload"}), "{kind}");
         let operations = sdk::added_operations(&pulled.result);
         assert_eq!(
-            operations["note"]["input"]["properties"]["body"],
+            operations["note"]["input"]["properties"]["payload"],
             json!({"type": "string"}),
             "{kind}"
         );
@@ -869,12 +873,12 @@ async fn an_openapi_30_form_body_is_offered_and_sent_under_the_30_form_rules() {
     assert!(sdk::omissions(&pulled.result).is_empty());
     let result = sdk::result_json(&pulled.result);
     let data = &result["additions"]["bindings"]["note.api"]["data"];
-    assert_eq!(data["input"], json!({"body": "body"}));
+    assert_eq!(data["input"], json!({"body": "payload"}));
     assert!(data.get("media").is_none());
     let (wire, _) = run(
         &pulled.document,
         "note",
-        r#"{"body":{"title":"a b","count":2,"icon":"AAE+/w=="}}"#,
+        r#"{"payload":{"title":"a b","count":2,"icon":"AAE+/w=="}}"#,
         None,
         reply(204, None, ""),
     )
@@ -913,7 +917,7 @@ async fn pulled_uploads_follow_the_entry_edition_for_binary_strings() {
         assert!(sdk::omissions(&pulled.result).is_empty());
         let offer = Offer::new(&pulled);
         for key in ["upload", "field"] {
-            let body = &offer.operation(key)["input"]["properties"]["body"];
+            let body = &offer.operation(key)["input"]["properties"]["payload"];
             assert_eq!(body["required"], json!(["file"]));
             let props = &body["properties"];
             assert_eq!(props["alt_text"]["contentEncoding"], "base64");
@@ -924,7 +928,7 @@ async fn pulled_uploads_follow_the_entry_edition_for_binary_strings() {
             );
             assert!(props["caption"].get("contentEncoding").is_none());
             // Invoke directly, without input schema evaluation, to exercise the writer.
-            let invalid = r#"{"body":{"file":"Zh=="}}"#;
+            let invalid = r#"{"payload":{"file":"Zh=="}}"#;
             let seen = Seen::default();
             let provider =
                 OpenApi::default().with_transport(host(seen.clone(), reply(204, None, "")));
@@ -933,8 +937,7 @@ async fn pulled_uploads_follow_the_entry_edition_for_binary_strings() {
             assert_eq!(result.is_err(), early, "{version} {key}");
             assert_eq!(seen.borrow().is_empty(), early);
         }
-        let input =
-            r#"{"body":{"file":"QUI=","alt_text":"Y2F0","files":["Wg==",null],"caption":"plain"}}"#;
+        let input = r#"{"payload":{"file":"QUI=","alt_text":"Y2F0","files":["Wg==",null],"caption":"plain"}}"#;
         let (field, _) = run(&pulled.document, "field", input, None, reply(204, None, "")).await;
         assert_eq!(
             field.text(),
@@ -1001,7 +1004,7 @@ async fn binary_form_notes_follow_the_media_used_for_each_member() {
         let (fields, _) = run(
             &fresh.document,
             "fields",
-            r#"{"body":{"b64":"QUI="}}"#,
+            r#"{"payload":{"b64":"QUI="}}"#,
             None,
             reply(204, None, ""),
         )
@@ -1010,7 +1013,7 @@ async fn binary_form_notes_follow_the_media_used_for_each_member() {
         let (parts, _) = run(
             &fresh.document,
             "parts",
-            r#"{"body":{"ce":"QUI=","multi":"QUI="}}"#,
+            r#"{"payload":{"ce":"QUI=","multi":"QUI="}}"#,
             None,
             reply(204, None, ""),
         )
@@ -1073,10 +1076,10 @@ async fn a_pull_offers_a_multipart_target_whose_every_member_can_be_sent() {
         assert!(sdk::omissions(&pulled.result).is_empty(), "{kind}");
         let result = sdk::result_json(&pulled.result);
         let data = &result["additions"]["bindings"]["upload.api"]["data"];
-        assert_eq!(data["input"], json!({"body": "body"}), "{kind}");
+        assert_eq!(data["input"], json!({"body": "payload"}), "{kind}");
         assert!(data.get("media").is_none(), "{kind}");
         let operations = sdk::added_operations(&pulled.result);
-        let body = &operations["upload"]["input"]["properties"]["body"]["properties"];
+        let body = &operations["upload"]["input"]["properties"]["payload"]["properties"];
         let base64 = json!({"type": "string", "contentEncoding": "base64"});
         assert_eq!(body["file"], base64, "{kind}");
         assert_eq!(body["png"], base64, "{kind}");
@@ -1094,7 +1097,7 @@ async fn a_pull_offers_a_multipart_target_whose_every_member_can_be_sent() {
         let (wire, _) = run(
             &pulled.document,
             "upload",
-            r#"{"body":{"title":"a","file":"AAE=","files":["/w=="],"codes":["Ag=="],"png":"AQ=="}}"#,
+            r#"{"payload":{"title":"a","file":"AAE=","files":["/w=="],"codes":["Ag=="],"png":"AQ=="}}"#,
             None,
             reply(204, None, ""),
         )
@@ -1143,12 +1146,13 @@ async fn a_discord_upload_projects_base64_and_sends_the_decoded_file() {
     }}}});
     let pulled = pulled(KIND_31, &api.to_string()).await;
     let offer = Offer::new(&pulled);
-    let properties = &offer.operation("sendMessage")["input"]["properties"]["body"]["properties"];
+    let properties =
+        &offer.operation("sendMessage")["input"]["properties"]["payload"]["properties"];
     assert_eq!(
         properties["files[0]"],
         json!({"type":"string","contentEncoding":"base64"})
     );
-    let input = r#"{"body":{"files[0]":"AP8=","payload_json":"{\"content\":\"hello\"}"}}"#;
+    let input = r#"{"payload":{"files[0]":"AP8=","payload_json":"{\"content\":\"hello\"}"}}"#;
     assert!(satisfies(&pulled.document, "sendMessage", false, input));
     let (wire, _) = run(
         &pulled.document,
@@ -1278,7 +1282,7 @@ async fn a_multipart_member_a_part_cannot_carry_keeps_its_target_from_being_offe
         assert!(sdk::omissions(&typed.result).is_empty(), "{kind} {member}");
         let operations = sdk::added_operations(&typed.result);
         assert_eq!(
-            operations["upload"]["input"]["properties"]["body"]["properties"]["m"], member,
+            operations["upload"]["input"]["properties"]["payload"]["properties"]["m"], member,
             "{kind}"
         );
     }
@@ -1301,7 +1305,7 @@ async fn a_form_urlencoded_member_sent_as_octets_is_projected_as_base64() {
     .to_string();
     let pulled = pulled(KIND_31, &description).await;
     let operations = sdk::added_operations(&pulled.result);
-    let body = &operations["send"]["input"]["properties"]["body"]["properties"];
+    let body = &operations["send"]["input"]["properties"]["payload"]["properties"];
     assert_eq!(
         body["blob"],
         json!({"type": "string", "contentEncoding": "base64"})
@@ -1844,7 +1848,7 @@ async fn authored_maps_are_judged_around_what_pull_cannot_carry() {
         "info": {"title": "Uploads", "version": "1"},
         "servers": [{"url": "https://api.example.test"}],
         "paths": {"/uploads": {"post": {
-            "parameters": [{"name": "name", "in": "query", "required": true, "schema": {"type": "string"}}],
+            "parameters": [{"name": "payload", "in": "query", "required": true, "schema": {"type": "string"}}],
             "requestBody": {"content": {"multipart/mixed": {"schema": {"type": "string"}}}},
             "responses": {"200": {
                 "description": "Stored",
@@ -1858,7 +1862,7 @@ async fn authored_maps_are_judged_around_what_pull_cannot_carry() {
                 "openbindings": "0.2.0",
                 "operations": {"upload": {
                     "input": {"type": "object", "properties": {
-                        "title": {"type": "string"}, "payload": {"type": "string"}
+                        "title": {"type": "string"}, "uploadData": {"type": "string"}
                     }, "required": ["title"], "additionalProperties": false},
                     "output": {"type": "object", "properties": {
                         "result": {"type": "object", "properties": {"id": {"type": "string"}}},
@@ -1868,14 +1872,14 @@ async fn authored_maps_are_judged_around_what_pull_cannot_carry() {
                 "sources": {"api": {"kind": KIND_31, "data": {"document": api.to_string()}}},
                 "bindings": {"upload.api": {"operation": "upload", "source": "api", "data": {
                     "path": "/uploads", "method": "post", "responseMedia":"application/json",
-                    "input": {"query": {"name": "title"}, "body": "payload"},
+                    "input": {"query": {"payload": "title"}, "body": "uploadData"},
                     "output": {"body": "result", "header": {"X-Id": "id"}}
                 }}}
             })
             .to_string(),
         )
     };
-    let unsent = "This implementation does not project the optional request body, which it cannot send under its declared media, so it leaves the operation's input member payload unjudged.";
+    let unsent = "This implementation does not project the optional request body, which it cannot send under its declared media, so it leaves the operation's input member uploadData unjudged.";
     let lossy = "This implementation does not carry every source constraint of the operation's output member result, so it leaves it unjudged.";
     // Only the members pull cannot judge differ: unassessed, naming each.
     let (result, pulled) = report(document(&api)).await;
@@ -1900,7 +1904,7 @@ async fn authored_maps_are_judged_around_what_pull_cannot_carry() {
     assert_eq!(
         upload["proposal"],
         json!({"input": {"type": "object", "properties": {
-            "title": {"type": "string", "maxLength": 64}, "payload": {"type": "string"}
+            "title": {"type": "string", "maxLength": 64}, "uploadData": {"type": "string"}
         }, "required": ["title"], "additionalProperties": false}})
     );
     assert_eq!(
@@ -2129,13 +2133,13 @@ async fn a_repair_of_an_authored_binding_leaves_it_usable() {
             "openbindings": "0.2.0",
             "operations": {"update": {"input": {
                 "type": "object",
-                "properties": {"custom": {"type": "string"}, "body": {}},
+                "properties": {"custom": {"type": "string"}, "payload": {}},
                 "required": ["custom"]
             }}},
             "sources": {"api": {"kind": KIND_31, "data": {"document": api.to_string()}}},
             "bindings": {"update.api": {"operation": "update", "source": "api", "data": {
                 "path": "/pets/{petId}", "method": "post", "media": "application/json",
-                "input": {"path": {"petId": "custom"}, "body": "body"}
+                "input": {"path": {"petId": "custom"}, "body": "payload"}
             }}}
         })
         .to_string(),
@@ -2171,6 +2175,35 @@ async fn a_repair_of_an_authored_binding_leaves_it_usable() {
         ("POST", "https://api.example.test/pets/7")
     );
     assert!(wire.body.is_none() && values.is_empty());
+
+    // A newly required payload gets a slot beside the author's path member.
+    let mut amended = api;
+    amended["paths"]["/pets/{petId}"]["post"]["requestBody"] = json!({
+        "required": true, "content": {"application/json": {"schema": {"type":"string"}}}
+    });
+    let changed = edit(
+        &applied,
+        &[Edit::set(
+            &["sources", sdk::SOURCE, "data", "document"],
+            value(&amended),
+        )],
+    );
+    let (result, _) = report(changed).await;
+    let proposal = &entry(&result, "update.api")["proposal"];
+    assert_eq!(
+        proposal["data"]["input"],
+        json!({"path":{"petId":"custom"},"body":"payload"})
+    );
+    assert_eq!(
+        proposal["input"]["properties"]["payload"],
+        json!({"type":"string"})
+    );
+    assert!(
+        proposal["input"]["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("payload"))
+    );
 }
 
 #[tokio::test]
@@ -2255,11 +2288,11 @@ async fn referenced_form_schemas_and_members_serialize_like_inline_declarations(
             let offer = Offer::new(&pulled);
             assert_eq!(
                 offer.data("send")["input"],
-                json!({"body":"body"}),
+                json!({"body":"payload"}),
                 "{kind} {media}"
             );
             // The form's wire encoding affects this input alone, even when the body schema is shared.
-            let body = &offer.operation("send")["input"]["properties"]["body"];
+            let body = &offer.operation("send")["input"]["properties"]["payload"];
             assert_eq!(body["properties"]["file"]["contentEncoding"], "base64");
             assert_eq!(
                 offer.schema("Envelope")["properties"]["file"],
@@ -2268,7 +2301,7 @@ async fn referenced_form_schemas_and_members_serialize_like_inline_declarations(
             let (wire, _) = run(
                 &pulled.document,
                 "send",
-                r#"{"body":{"names":["a b","c"],"file":"QQ=="}}"#,
+                r#"{"payload":{"names":["a b","c"],"file":"QQ=="}}"#,
                 None,
                 reply(204, None, ""),
             )
@@ -2830,7 +2863,7 @@ async fn a_huma_read_only_schema_link_can_be_echoed_in_a_31_request() {
             true,
             &fetched.to_string()
         ));
-        let body = json!({"body":fetched});
+        let body = json!({"payload":fetched});
         assert_eq!(
             satisfies(&first.document, "putItem", false, &body.to_string()),
             kind == KIND_31
@@ -2898,7 +2931,7 @@ async fn forms_whose_schema_excludes_objects_are_reported_under_oa31_073() {
                 .losses("post_optional")
                 .contains(&"openbindings.openapi.request-body-not-sendable".into())
         );
-        assert_eq!(offer.data("post_unknown")["input"]["body"], "body");
+        assert_eq!(offer.data("post_unknown")["input"]["body"], "payload");
     }
 }
 
@@ -3076,7 +3109,7 @@ async fn an_untyped_form_body_takes_only_objects_and_keeps_its_properties() {
                 let mut expected = schema;
                 expected["type"] = json!("object");
                 assert_eq!(
-                    offer.operation("uploadAny")["input"]["properties"]["body"],
+                    offer.operation("uploadAny")["input"]["properties"]["payload"],
                     expected
                 );
             }
@@ -3486,14 +3519,14 @@ async fn optional_deep_object_form_members_must_admit_an_object() {
             "responses":{"204":{"description":"ok"}}}}}});
         let held = pulled(kind, &api.to_string()).await;
         let offer = Offer::new(&held);
-        let properties = &offer.operation("cancel")["input"]["properties"]["body"]["properties"];
+        let properties = &offer.operation("cancel")["input"]["properties"]["payload"]["properties"];
         assert!(properties.get("expand").is_none() && properties.get("discounts").is_none());
         assert!(properties.get("filter").is_some());
         assert!(satisfies(
             &held.document,
             "cancel",
             false,
-            r#"{"body":{"filter":{},"note":"ok"}}"#
+            r#"{"payload":{"filter":{},"note":"ok"}}"#
         ));
         for body in [
             json!({"expand":[]}),
@@ -3504,7 +3537,7 @@ async fn optional_deep_object_form_members_must_admit_an_object() {
                 &held.document,
                 "cancel",
                 false,
-                &json!({"body":body}).to_string()
+                &json!({"payload":body}).to_string()
             ));
         }
         let added = &offer.result["report"]["added"][0]["lossy"];
@@ -3555,9 +3588,12 @@ async fn resolved_forms_keep_the_required_styled_members_of_each_schema() {
             &held.document,
             "form",
             false,
-            r#"{"body":{"tags":[],"filter":"x"}}"#
+            r#"{"payload":{"tags":[],"filter":"x"}}"#
         ));
-        for missing in [r#"{"body":{"tags":[]}}"#, r#"{"body":{"filter":"x"}}"#] {
+        for missing in [
+            r#"{"payload":{"tags":[]}}"#,
+            r#"{"payload":{"filter":"x"}}"#,
+        ] {
             assert!(!satisfies(&held.document, "form", false, missing));
         }
     }
@@ -3583,7 +3619,7 @@ async fn required_deep_object_members_keep_the_declared_input_and_name_the_unsen
             &held.document,
             "books",
             false,
-            &json!({"pageable":value,"body":{"filter":value}}).to_string()
+            &json!({"pageable":value,"payload":{"filter":value}}).to_string()
         ));
         assert!(
             offer.operation("books")["input"]["properties"]

@@ -565,7 +565,7 @@ async fn a_changed_schema_is_proposed_and_what_cannot_be_judged_is_unassessed() 
             // it leaves out.
             Edit::set(
                 &["operations", "lossy", "input"],
-                value(&json!({"type": "object", "required": ["body"]})),
+                value(&json!({"type": "object", "required": ["payload"]})),
             ),
         ],
     );
@@ -604,9 +604,9 @@ async fn a_changed_schema_is_proposed_and_what_cannot_be_judged_is_unassessed() 
         entries[2]["proposal"],
         json!({"input": offered("health", "input")})
     );
-    // The input is judged around `body`, which the projection does not carry whole: the
+    // The input is judged around `payload`, which the projection does not carry whole: the
     // rest differs, so pull proposes its own input, keeping the operation's own schema for
-    // `body` where it declares one, and names what it left unjudged.
+    // `payload` where it declares one, and names what it left unjudged.
     assert_eq!(entries[3]["change"], "breaking");
     assert_eq!(
         entries[3]["proposal"],
@@ -614,14 +614,14 @@ async fn a_changed_schema_is_proposed_and_what_cannot_be_judged_is_unassessed() 
     );
     assert_eq!(
         entries[3]["message"],
-        "The operation's input adds \"/additionalProperties\", adds \"/properties/body\". This implementation does not carry every source constraint of the operation's input member body, so it leaves it unjudged."
+        "The operation's input adds \"/additionalProperties\", adds \"/properties/payload\". This implementation does not carry every source constraint of the operation's input member payload, so it leaves it unjudged."
     );
     // Nothing is added for a target an existing binding accounts for.
     assert!(sdk::added(&pulled.result).is_empty());
     // An author's refinement of only that member is left unjudged, and said so.
     let body = json!({"type": "object", "properties": {"id": {"type": "string"}}});
     let mut refined = offered("lossy", "input");
-    refined["properties"]["body"] = body.clone();
+    refined["properties"]["payload"] = body.clone();
     let refined = edit(
         &document,
         &[Edit::set(
@@ -639,7 +639,7 @@ async fn a_changed_schema_is_proposed_and_what_cannot_be_judged_is_unassessed() 
     );
     assert_eq!(
         entries[3]["message"],
-        "Pull found no difference outside the unjudged members. This implementation does not carry every source constraint of the operation's input member body, so it leaves it unjudged."
+        "Pull found no difference outside the unjudged members. This implementation does not carry every source constraint of the operation's input member payload, so it leaves it unjudged."
     );
     // Decision panel row 64. Pull cannot blank an individual member beneath an applicator.
     let composed = edit(
@@ -647,7 +647,7 @@ async fn a_changed_schema_is_proposed_and_what_cannot_be_judged_is_unassessed() 
         &[Edit::set(
             &["operations", "lossy", "input"],
             value(&json!({"allOf": [offered("lossy", "input"), {
-                "properties": {"body": body}
+                "properties": {"payload": body}
             }]})),
         )],
     );
@@ -677,7 +677,7 @@ async fn a_changed_schema_is_proposed_and_what_cannot_be_judged_is_unassessed() 
         .unwrap();
     assert_eq!(lossy["status"], "stale", "{result}");
     assert_eq!(lossy["change"], "dangerous");
-    assert_eq!(lossy["proposal"]["input"]["properties"]["body"], body);
+    assert_eq!(lossy["proposal"]["input"]["properties"]["payload"], body);
     assert_eq!(
         lossy["proposal"]["input"]["properties"]["dry"],
         json!({"type": "boolean"})
@@ -1290,7 +1290,7 @@ async fn shared_pick_slip() -> (Value, Value) {
     for key in ["getItem", "getQueue", "getDesk"] {
         doc["operations"][key]["output"] = ticket.clone();
     }
-    doc["operations"]["saveItem"]["input"]["properties"]["body"] = ticket.clone();
+    doc["operations"]["saveItem"]["input"]["properties"]["payload"] = ticket.clone();
     doc["bindings"]["getArchived.api"]["data"]["output"] = json!({"body": "ticket"});
     doc["operations"]["getArchived"]["output"] = json!({
         "type": "object", "properties": {"ticket": ticket},
@@ -1540,14 +1540,14 @@ async fn the_binding_s_selected_media_determines_its_projected_input() {
     assert_eq!(
         put["proposal"]["data"],
         json!({"path": "/notes/{id}/text", "method": "put", "media": "text/plain; charset=utf-8",
-            "input": {"path": {"id": "id"}, "query": {"draft": "draft"}, "body": "body"}})
+            "input": {"path": {"id": "id"}, "query": {"draft": "draft"}, "body": "payload"}})
     );
     let xml = edit(&document, &[media("createNote.api", "text/xml")]);
     let (result, _) = report(xml).await;
     let create = entry(&result, "createNote.api");
     assert_eq!(create["status"], "stale");
     assert_eq!(
-        create["proposal"]["input"]["properties"]["body"],
+        create["proposal"]["input"]["properties"]["payload"],
         json!({"type":"string"})
     );
     assert!(create.to_string().contains("text-body-type"));
@@ -1556,7 +1556,7 @@ async fn the_binding_s_selected_media_determines_its_projected_input() {
     let create = entry(&result, "createNote.api");
     assert_eq!(create["status"], "stale", "{create}");
     let input = &create["proposal"]["input"];
-    assert_eq!(input["properties"]["body"], json!({"type":"string"}));
+    assert_eq!(input["properties"]["payload"], json!({"type":"string"}));
     let applied = edit(
         &other,
         &[Edit::set(
@@ -1583,12 +1583,12 @@ async fn the_binding_s_selected_media_determines_its_projected_input() {
     assert_eq!(create["proposal"]["data"]["media"], "text/plain");
     assert_eq!(
         create["proposal"]["data"]["input"],
-        json!({"query": {"version": "version"}, "body": "body"})
+        json!({"query": {"version": "version"}, "body": "payload"})
     );
     assert_eq!(
         create["proposal"]["input"],
-        json!({"type": "object", "properties": {"body": {"type": "string"}, "version": {"type": "string"}},
-            "required": ["version", "body"], "additionalProperties": false})
+        json!({"type": "object", "properties": {"payload": {"type": "string"}, "version": {"type": "string"}},
+            "required": ["version", "payload"], "additionalProperties": false})
     );
     // A `media` no declared key matches makes the binding unusable, so pull's data
     // replaces it.
@@ -1621,10 +1621,10 @@ async fn bindings_to_one_target_judge_each_authored_body_slot_under_its_selected
             "bindings": {}, "operations": {}
         });
         for (name, media) in [("standard", "application/json"), ("vendor", selected)] {
-            doc["operations"][name] = json!({"input": {"type":"object", "properties":{"payload":{}},
-                "required":["payload"], "additionalProperties":false}});
+            doc["operations"][name] = json!({"input": {"type":"object", "properties":{"body":{}},
+                "required":["body"], "additionalProperties":false}});
             doc["bindings"][format!("{name}.api")] = json!({"operation":name,"source":sdk::SOURCE,
-                "data":{"path":"/notes","method":"post","media":media,"input":{"body":"payload"}}});
+                "data":{"path":"/notes","method":"post","media":media,"input":{"body":"body"}}});
         }
         let (result, _) = report(sdk::conformant(&doc.to_string())).await;
         let rows = result["report"]["existing"].as_array().unwrap();
@@ -1638,7 +1638,7 @@ async fn bindings_to_one_target_judge_each_authored_body_slot_under_its_selected
             let input = &row["proposal"]["input"];
             assert_eq!(
                 input["properties"],
-                json!({"payload":{"type":schema}}),
+                json!({"body":{"type":schema}}),
                 "{row}"
             );
             assert!(row["proposal"].get("data").is_none(), "{row}");
@@ -1684,7 +1684,7 @@ async fn one_wildcard_key_can_send_json_or_octets() {
     .unwrap();
     let mut doc: Value = serde_json_compat::from_str(&pulled.text()).unwrap();
     assert_eq!(
-        doc["operations"]["upload"]["input"]["properties"]["body"],
+        doc["operations"]["upload"]["input"]["properties"]["payload"],
         json!({"type":"integer"})
     );
     doc["bindings"]["upload.api"]["data"]["media"] = json!("application/octet-stream");
@@ -1693,7 +1693,7 @@ async fn one_wildcard_key_can_send_json_or_octets() {
     assert_eq!(row["status"], "stale", "{row}");
     let input = &row["proposal"]["input"];
     assert_eq!(
-        input["properties"]["body"],
+        input["properties"]["payload"],
         json!({"type":"string","contentEncoding":"base64"})
     );
     doc["operations"]["upload"]["input"] = input.clone();

@@ -407,7 +407,7 @@ async fn each_editions_schema_is_written_with_its_own_meaning() {
     };
     let nullable = serde_json_compat::json!({"type": ["object", "null"]});
     assert_eq!(schema(op.output(), ""), nullable);
-    assert_eq!(schema(op.input(), "/properties/body"), nullable);
+    assert_eq!(schema(op.input(), "/properties/payload"), nullable);
     assert_eq!(
         schema(op.input(), "/properties/q"),
         serde_json_compat::json!({"type": "string"})
@@ -869,7 +869,7 @@ async fn get_request_body_uses_the_source_edition_semantics() {
             .unwrap()
             .json();
         assert_eq!(
-            input.get("properties").unwrap().get("body").is_some(),
+            input.get("properties").unwrap().get("payload").is_some(),
             has_body
         );
         let accepted = if has_body { r#"{"body":null}"# } else { "{}" };

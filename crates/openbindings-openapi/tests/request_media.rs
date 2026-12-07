@@ -115,6 +115,11 @@ async fn a_supplied_multipart_body_must_produce_a_part() {
             let provider = OpenApi::default().with_transport(host(seen.clone()));
             for (map, input, remedy) in [
                 (None, r#"{"body":{}}"#, "/body"),
+                (
+                    Some(json!({"body":"payload"})),
+                    r#"{"payload":{}}"#,
+                    "/payload",
+                ),
                 (None, r#"{"body":{"tags":[]}}"#, "/body"),
                 (
                     Some(json!({"body":"pay/load"})),
@@ -534,7 +539,7 @@ async fn a_get_or_delete_request_body_has_meaning_only_in_the_31_kind() {
         assert_eq!(operations.len(), 2);
         for (key, operation) in operations {
             assert_eq!(
-                operation["input"]["properties"].get("body").is_some(),
+                operation["input"]["properties"].get("payload").is_some(),
                 meaningful,
                 "{version} {key}"
             );
@@ -1980,8 +1985,8 @@ async fn fastapi_login_sends_text_and_upload_sends_file_octets() {
     let pulled = openbindings_openapi::OpenApi::default();
     let data = sdk::source_data(&doc, None);
     let result = sdk::result_json(&sdk::pulled(&pulled, KIND_31, &data).await);
-    let grant = &result["additions"]["operations"]["post_login"]["input"]["properties"]["body"]["properties"]
-        ["grant_type"];
+    let grant = &result["additions"]["operations"]["post_login"]["input"]["properties"]["payload"]
+        ["properties"]["grant_type"];
     assert_eq!(
         grant,
         &doc["paths"]["/login"]["post"]["requestBody"]["content"]["application/x-www-form-urlencoded"]

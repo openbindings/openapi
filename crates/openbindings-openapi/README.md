@@ -418,7 +418,7 @@ each value, the name of the top-level input member that supplies it:
   supplies `null`. One member may supply several slots. Members the map does not name
   never reach the request.
 - `{"const": <value>}` supplies a literal, sent as if it were supplied.
-- A `body` of `"*"` is the object of the input's members that no parameter slot names,
+- A `body` slot of `"*"` supplies the object of the input's members that no parameter slot names,
   `{}` included, whenever the input is an object.
 - An input that is not an object, or no input value, has no members: every member slot is
   omitted, and literals are still supplied.
@@ -883,9 +883,9 @@ Reference Objects. Conflicts that give no default refuse a supplied member witho
 explicit `contentType`. The adapter frames composed 3.0 multipart bodies from the checked parts.
 
 In the 3.0 kind a request body on GET, HEAD, DELETE, OPTIONS or TRACE has no meaning
-(OA30-013): it is never sent, a supplied `body` refuses, and the proposed input schema has
-no `body`. In the 3.1 kind these methods can send a declared body except on TRACE (OA31-109). A 3.0 operation without
-`responses` lacks a required field (OA30-009), so its target is unusable
+(OA30-013). The kind refuses supplied request content, and pull omits the payload member.
+In the 3.1 kind these methods can send a declared body except on TRACE (OA31-109).
+A 3.0 operation without `responses` lacks a required field (OA30-009), so its target is unusable
 (`operation-responses-absent`).
 
 A 3.0 form body follows OAS 3.0.4's form rules (OA30-014 to OA30-020), which differ from
@@ -1464,7 +1464,7 @@ fix only the inventory: a source's targets are the Operation Objects under the e
 document's `paths`, webhooks never, and an operation with callbacks is a target. How a
 target is offered is this implementation's projection, described here. Each target it can
 represent is offered as a natural operation that runs with no evaluator: a closed input of
-the parameters' own names and `body`, a binding whose member map places those members in
+the parameters' own names and `payload`, a binding whose member map places those members in
 the request, an output from the success responses, and the schemas both refer to.
 
 ### Keys and metadata
@@ -1525,7 +1525,7 @@ annotations. A name two locations share is qualified by location for the later o
 in the native request's order path, query, header, cookie: a path `id` stays `id` and a
 query `id` becomes `query_id` (then `query_id_2` should that be taken too); a parameter is
 never renamed because of another's qualified name. A declared request body is the member
-`body`, required when the Request Body Object is, and a parameter named `body` is
+`payload`, required when the Request Body Object is, and a parameter named `payload` is
 qualified beside it. A required parameter whose schema admits exactly one value, a
 `const` (3.1) or an `enum` of one item, is no member: its slot is that constant, as an
 `api-version` usually is, when a call would send it: one a call would refuse, such as
@@ -1540,8 +1540,13 @@ disclosed. OpenAPI's
 own `Accept`, `Content-Type` and `Authorization` header parameters are not effective and
 never appear.
 
+To use a required object payload's own members as the operation's input, write
+`"body": "*"` in the binding's input map. Pull keeps this authored map and judges the
+operation through it (§14 of the OpenAPI 3.1 kind). The body gathers every input member
+that no parameter slot names.
+
 The binding data is `{path, method, input}`, `input` being the member map that places
-each member: `{"path": {"id": "id"}, "query": {"id": "query_id"}, "body": "body"}`, with
+each member: `{"path": {"id": "id"}, "query": {"id": "query_id"}, "body": "payload"}`, with
 `{"const": ...}` for a constant slot and `{}` when the target takes nothing. `media` is
 written only when the kinds' media rules would not choose a request media type: then the
 first concrete declared key that can be sent, a JSON type before a form-urlencoded,
@@ -1582,7 +1587,7 @@ objects, `form-content-type-unusable`, `form-header-unusable`,
 `form-part-unsendable`), and an optional one is left
 out of the input and the binding and disclosed as `request-body-not-sendable`. The pull's choice and its projection ask the
 one test the content writer answers, and a call and a pull's repair proposals check a
-binding's member map and `media` through one test too. The body member's schema follows
+binding's member map and `media` through one test too. The `payload` member's schema follows
 the chosen media type's row of the content table: a JSON type's schema, a form's object
 schema, a string for text, and a string with `contentEncoding: base64` for any other type.
 
@@ -1839,15 +1844,15 @@ next pull reuse it. An operation with no input members and no output gives no re
 evidence. Pull omits the detail when there are no candidates.
 
 Pull judges the matched binding side by side. The input side is pull's when its
-member map is one pull writes: `body` named `body`, and each parameter slot its
+member map is one pull writes: the `body` slot names `payload`, and each parameter slot its
 parameter's own name, qualified by location or not, or a constant where
 pull now writes a constant for that parameter, of any value, or where the target no longer
 declares it. Any other constant may be an author's restriction of the request, such as one
 fixing an optional `tenant`, so its member map is the author's and kept. When the binding names `media`, pull uses the most specific matching
 request content key (OA31-033) and the representation the binding sends. Each binding
 can select its own body schema for the same target. Pull keeps the authored spelling,
-including parameters such as `charset=utf-8`, and proposes input changes under that
-binding's body member. The output side is pull's when the binding has no `output` or `failure`. A side an author
+including parameters such as `charset=utf-8`, and proposes input changes under the
+member named by that binding's `body` slot. The output side is pull's when the binding has no `output` or `failure`. A side an author
 shaped is kept as written, and pull proposes for it only what the wire now requires.
 
 An author's member map is also judged through itself: the input it gives the target now is

@@ -150,7 +150,7 @@ fn binding_data() -> Value {
                 "oneOf": [
                     {
                         "title": "Member map",
-                        "description": "The native request's shape, each value naming the input member that supplies it, or a literal. A body of \"*\" is the input's members no other slot names. Members the map does not name never reach the request.",
+                        "description": "The native request's shape, each value naming the input member that supplies it, or a literal. A body slot of \"*\" gathers the input members no other slot names. Members the map does not name never reach the request.",
                         "type": "object",
                         "properties": {
                             "path": slots.clone(),

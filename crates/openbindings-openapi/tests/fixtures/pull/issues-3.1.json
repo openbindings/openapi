@@ -40,6 +40,9 @@
         "summary": "Create an issue",
         "tags": ["issues"],
         "parameters": [
+          {"name": "body", "in": "query", "schema": {"type": "string"}},
+          {"name": "payload", "in": "query", "schema": {"type": "string"}},
+          {"name": "query_payload", "in": "query", "schema": {"type": "string"}},
           {"name": "X-Api-Version", "in": "header", "required": true, "schema": {"const": "2022-11-28"}}
         ],
         "requestBody": {

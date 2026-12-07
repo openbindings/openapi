@@ -362,14 +362,17 @@ async fn proposed_contracts_keep_verdicts_with_explicit_diagnostics() {
                     contract.evaluate(&value)
                 }
             };
-            assert!(matches!(check(r#"{"body":null}"#), ValueOutcome::Satisfies));
+            assert!(matches!(
+                check(r#"{"payload":null}"#),
+                ValueOutcome::Satisfies
+            ));
             let ValueOutcome::Fails {
                 message,
                 problems,
                 problems_complete,
             } = check("{}")
             else {
-                panic!("missing body must fail");
+                panic!("missing payload must fail");
             };
             // The SDK's fixed, value-free wording; an explanation is complete here.
             assert_eq!(message, "value does not satisfy the schema");
@@ -1208,7 +1211,7 @@ async fn bundling_a_missing_request_schema_restores_input_checking() {
     let accepts_text = |input: &Value| {
         sdk::satisfies(
             &JsonValue::parse(input.to_string()).unwrap(),
-            r#"{"body":"text"}"#,
+            r#"{"payload":"text"}"#,
         )
     };
     assert!(accepts_text(input));
