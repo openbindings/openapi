@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- Pull omits JSON content cookies whose schemas require a quoted string or an object member. A required one excludes its operation (A7, OA31-072).
+
 - Pull checks the output under a binding’s selected success media. When the service changes a declared media parameter, the refusal names a selector that accepts the response (A6, O27, OA31-105).
 
 - Count JSON values in response content without counting object names. A refused response names the maximum number of values (O38, AL-119).

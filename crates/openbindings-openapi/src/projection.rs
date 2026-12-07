@@ -2189,6 +2189,23 @@ impl<'a> Projector<'a> {
         self.schema_excludes_type(schema, name, kind, true, &mut BTreeSet::new(), &mut work)
     }
 
+    // JSON strings and nonempty objects always contain quotation marks. An empty
+    // object and some arrays (for example [1]) are valid cookie-octets.
+    fn json_cookie_unsendable(&self, schema: &Value) -> Result<bool, Error> {
+        for (name, kind) in [
+            ("null", ValueKind::Null),
+            ("boolean", ValueKind::Boolean),
+            ("number", ValueKind::Number),
+            ("integer", ValueKind::Number),
+            ("array", ValueKind::Array),
+        ] {
+            if !self.excludes_type(schema, name, kind)? {
+                return Ok(false);
+            }
+        }
+        self.excludes_empty(schema, "object", ValueKind::Object)
+    }
+
     fn excludes_undefined(&self, schema: &Value) -> Result<bool, Error> {
         Ok(self.excludes_type(schema, "null", ValueKind::Null)?
             && self.excludes_empty(schema, "array", ValueKind::Array)?
@@ -2355,6 +2372,33 @@ impl<'a> Projector<'a> {
                     name: param.name().to_owned(),
                     rule: Some("OA31-072"),
                     why: "its array cannot be sent as a single cookie pair (OA31-072)".into(),
+                });
+                continue;
+            }
+            if location == "cookie"
+                && profile.content.get(&slot) == Some(&Some(analysis::Representation::Json))
+                && let Some(schema) = param
+                    .resolved()
+                    .target
+                    .get("content")
+                    .and_then(|c| c.members()?.next()?.1.get("schema"))
+                && self.json_cookie_unsendable(&schema)?
+            {
+                let why = "its JSON representation requires a quotation mark, which a cookie cannot carry (OA31-072)";
+                if param.required() {
+                    return Ok(Err(Omission {
+                        code: "cookie-parameter-unusable",
+                        message: Some(format!(
+                            "The required cookie parameter {} cannot be sent because {why}.",
+                            crate::stop::quoted(param.name())
+                        )),
+                    }));
+                }
+                dropped.push(Dropped {
+                    location,
+                    name: param.name().to_owned(),
+                    rule: Some("OA31-072"),
+                    why: why.into(),
                 });
                 continue;
             }

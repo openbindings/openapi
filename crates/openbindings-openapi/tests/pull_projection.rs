@@ -3742,3 +3742,51 @@ async fn an_authored_success_media_projects_the_selected_output() {
         assert_eq!(entry(&checked, "widget.api")["status"], "current");
     }
 }
+
+#[tokio::test]
+async fn json_cookie_disclosures_distinguish_empty_objects_and_nullable_values() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let mut api =
+            json!({"openapi":version,"info":{"title":"Cookies","version":"1"},"paths":{}});
+        let occupied =
+            json!({"type":"object","required":["theme"],"properties":{"theme":{"type":"string"}}});
+        let nullable = if kind == KIND_31 {
+            json!({"anyOf":[occupied,{"type":"null"}]})
+        } else {
+            json!({"type":"string","nullable":true})
+        };
+        for (key, required, schema) in [
+            ("blocked", true, occupied.clone()),
+            ("optional", false, occupied),
+            ("empty", true, json!({"type":"object"})),
+            ("nullable", true, nullable),
+            ("string", false, json!({"type":"string"})),
+        ] {
+            api["paths"][format!("/{key}")]["get"] = json!({"operationId":key,"parameters":[{"name":"prefs","in":"cookie","required":required,"content":{"application/json":{"schema":schema}}}],"responses":{"204":{"description":"ok"}}});
+        }
+        let held = pulled(kind, &api.to_string()).await;
+        let offer = Offer::new(&held);
+        let omitted = &offer.result["report"]["omitted"];
+        assert_eq!(omitted.as_array().unwrap().len(), 1, "{omitted}");
+        assert_eq!(omitted[0]["rule"], "OA31-072");
+        for key in ["optional", "string"] {
+            assert!(
+                offer.operation(key)["input"]["properties"]
+                    .get("prefs")
+                    .is_none()
+            );
+            assert!(
+                offer
+                    .losses(key)
+                    .contains(&"openbindings.openapi.parameter-not-sendable".into())
+            );
+        }
+        assert!(satisfies(&held.document, "empty", false, r#"{"prefs":{}}"#));
+        assert!(satisfies(
+            &held.document,
+            "nullable",
+            false,
+            r#"{"prefs":null}"#
+        ));
+    }
+}
