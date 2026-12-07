@@ -1475,6 +1475,16 @@ async fn a_sole_loopback_server_is_disclosed_on_addition_and_refresh() {
                 .unwrap();
             let check = sdk::result_json(&checked.result);
             let message = expected.map(|base| format!("The only effective server for GET /items is {base}, on this machine. The description came from https://docs.example.test. The context member server.baseUrl sets another base URL."));
+            if let Some(base) = expected {
+                let mut options = openbindings_openapi::Options::default();
+                options.caller_base_url = false;
+                let provider = OpenApi::new(options).unwrap();
+                let pulled = sdk::pulled(&provider, kind, &sdk::source_data(&doc, location)).await;
+                assert_eq!(
+                    sdk::result_json(&pulled)["report"]["existing"][0]["notices"][0]["message"],
+                    format!("The only effective server for GET /items is {base}, on this machine. The description came from https://docs.example.test.")
+                );
+            }
             for report in [result, check] {
                 let source = report["report"]["existing"]
                     .as_array()

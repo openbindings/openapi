@@ -2867,9 +2867,12 @@ impl<'a> Pull<'a> {
                 }
                 many => format!("{} operations", many.len()),
             };
-            let message = format!(
-                "The only effective server for {scope} is {base}, on this machine. The description came from {origin}. The context member server.baseUrl sets another base URL."
+            let mut message = format!(
+                "The only effective server for {scope} is {base}, on this machine. The description came from {origin}."
             );
+            if self.options.caller_base_url {
+                message.push_str(" The context member server.baseUrl sets another base URL.");
+            }
             let operations = array(
                 units
                     .into_iter()
