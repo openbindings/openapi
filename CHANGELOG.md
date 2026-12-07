@@ -20,7 +20,7 @@
 
 - In the entry document and supplied resources, a local protocol reference gives an untyped object its use site’s kind. Pull names the reference when a parameter target is missing or malformed (A4, OA31-020, OA31-023).
 
-- Pull leaves out operations whose required parameter or form body has no sendable styled value. It names the member and checks alternative request media (A2, A3, OA31-059).
+- Pull leaves out operations whose required parameter or form body has no sendable styled value. It names the member and checks alternative request media. A required parameter still needs a defined value when its array schema admits null (A2, A3, OA31-059, OA31-061).
 
 - Propose removing an existing `responseMedia` that matches a success media type
   when a fresh pull omits the selector because their outputs agree. The match

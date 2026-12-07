@@ -3627,6 +3627,10 @@ async fn required_unsendable_style_values_exclude_only_the_affected_targets() {
             }
             api["paths"][format!("/{key}")]["post"] = json!({"operationId":key,"requestBody":{"required":required,"content":content},"responses":ok});
         }
+        if kind == KIND_31 {
+            api["paths"]["/array"]["get"]["parameters"][0]["schema"]["type"] =
+                json!(["array", "null"]);
+        }
         let held = pulled(kind, &api.to_string()).await;
         let offer = Offer::new(&held);
         let omitted = offer.result["report"]["omitted"].as_array().unwrap();

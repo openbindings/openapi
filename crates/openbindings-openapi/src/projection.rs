@@ -2146,21 +2146,28 @@ impl<'a> Projector<'a> {
         }
         let mut value = schema.clone();
         for _ in 0..self.limits.schema_fact_depth {
+            let reference = value.get("$ref").is_some();
+            let items = value.get("items");
+            if !deep && !reference && items.is_none() {
+                break;
+            }
             let Some(handle) = self.handle(&value).filter(SchemaHandle::keywords_supported) else {
                 break;
             };
-            if value.get("$ref").is_some() {
+            if reference {
                 let Some(target) = self.target(&handle)? else {
                     break;
                 };
                 value = target.authored();
                 continue;
             }
-            if value
-                .get("type")
-                .is_some_and(|t| t.as_str() == Some("array"))
+            if let Some(items) = items
                 && value.get("prefixItems").is_none()
-                && let Some(items) = value.get("items")
+                && (value
+                    .get("type")
+                    .is_some_and(|t| t.as_str() == Some("array"))
+                    || self.kind == Kind::OpenApi31
+                        && crate::form::property_type(Some(&value)).as_deref() == Some("array"))
                 && self.excludes_style_scalar(&items)?
             {
                 shape.reason = Some("every array item is an array, object or null".into());

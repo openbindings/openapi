@@ -2477,7 +2477,7 @@ fn piece(
 
 /// A property schema's one type name, or the one beside `"null"`; `None` for any other
 /// type form or none.
-fn property_type(property: Option<&Value>) -> Option<String> {
+pub(crate) fn property_type(property: Option<&Value>) -> Option<String> {
     let declared = property?.get("type")?;
     match declared.kind() {
         ValueKind::String => declared.as_str().map(str::to_owned),
