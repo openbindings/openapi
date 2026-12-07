@@ -206,6 +206,8 @@
 
 ### Changed
 
+- Pin the SDK to `10ac6642` for its `serde_json` 1.0.157 lockfile update (sdk#139).
+
 - For an unmatched target, pull lists new bindings with the same input and output
   in `details.renameCandidates`. Adding a candidate's operation key as an alias
   lets pull reuse the existing operation (item 66 C, AL-044).
