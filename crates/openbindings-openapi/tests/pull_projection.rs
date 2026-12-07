@@ -3778,6 +3778,28 @@ async fn conflicting_layouts_keep_independent_parameters() {
 }
 
 #[tokio::test]
+async fn layout_passes_share_the_source_work_budget() {
+    let api = json!({"openapi":"3.1.2","info":{"title":"Layout","version":"1"},
+        "x-padding":".".repeat(8 * 1024),
+        "x-parameters":{"a":{"$ref":"#/x-parameters/b"},"b":{"in":"query","name":"q","schema":{"type":"integer"}}},
+        "paths":{"/lookup":{"get":{"operationId":"lookup","parameters":[{"$ref":"#/x-parameters/a"}],
+            "responses":{"204":{"description":"ok"}}}},
+            "/list":{"get":{"operationId":"list","responses":{"204":{"description":"ok"}}}}}});
+    let text = api.to_string();
+    for passes in [1, 2] {
+        let mut options = openbindings_openapi::Options::default();
+        options.result_bytes = text.len() * passes;
+        let held = sdk::pull_new(&OpenApi::new(options).unwrap(), KIND_31, &data(&text))
+            .await
+            .ok()
+            .unwrap();
+        let offer = Offer::new(&held);
+        assert!(offer.operation("list").is_object());
+        assert_eq!(offer.operation("lookup").is_object(), passes == 2);
+    }
+}
+
+#[tokio::test]
 async fn a_full_layout_keeps_operations_with_admitted_targets() {
     let mut options = openbindings_openapi::Options::default();
     options.graph_limits.layout_roots = 1;

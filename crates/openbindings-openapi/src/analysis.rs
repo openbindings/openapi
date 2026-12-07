@@ -1062,7 +1062,7 @@ fn referenced_in_resource(
                         }
                         pointer = parent;
                     }
-                    if !found {
+                    if !found || targets.is_empty() {
                         return Ok(document);
                     }
                     work.retry = false;
