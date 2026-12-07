@@ -929,3 +929,50 @@ async fn an_alias_preserves_a_member_map_even_when_the_default_input_has_the_sam
         assert_eq!(binding["data"]["input"]["query"], mapped, "{result}");
     }
 }
+
+#[tokio::test]
+async fn rename_candidates_with_authored_maps_fit_the_pull_budget() {
+    const COUNT: usize = 160;
+    let paths = |prefix: &str| {
+        let mut paths = serde_json_compat::Map::new();
+        for i in 0..COUNT {
+            let properties: serde_json_compat::Map<_, _> = (0..40)
+                .map(|j| {
+                    (
+                        format!("field_{i:03}_{j:04}"),
+                        json!({"type":"string","maxLength":64}),
+                    )
+                })
+                .collect();
+            paths.insert(
+                format!("/{prefix}/r{i}"),
+                json!({"post":{"operationId":format!("{prefix}{i}"),
+                "requestBody":{"required":true,"content":{"application/json":{"schema":
+                    {"type":"object","properties":properties}}}},
+                "responses":{"204":{"description":"ok"}}}}),
+            );
+        }
+        Value::Object(paths)
+    };
+    for (kind, version) in KINDS {
+        let (_, mut doc, _) = pull(&document(kind, version, paths("old")), None).await;
+        for i in 0..COUNT {
+            doc["bindings"][format!("old{i}.api")]["data"]["input"] = json!({"body":"payload"});
+            let input = &mut doc["operations"][format!("old{i}")]["input"];
+            let properties = input["properties"].as_object_mut().unwrap();
+            let body = properties.remove("body").unwrap();
+            properties.insert("payload".into(), body);
+            input["required"] = json!(["payload"]);
+        }
+        replace_paths(&mut doc, paths("new"));
+        let (result, _, complete) = pull(&doc, None).await;
+        assert!(complete);
+        for i in 0..COUNT {
+            let row = existing(&result, &format!("old{i}.api"));
+            assert_eq!(
+                row["details"]["renameCandidates"],
+                json!([format!("bindings/new{i}.api")])
+            );
+        }
+    }
+}

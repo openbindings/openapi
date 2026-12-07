@@ -3,6 +3,7 @@
 ## Working draft
 
 - Lock `serde_json` to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
+- Pull compares moved bindings with authored maps within a separate scratch budget and skips unrelated plain object inputs before copying their schemas (A17, review finding 1).
 
 - A response media mismatch distinguishes a declared alternative with a shared output, a different output, and media undeclared for the returned status (panel 9 row 12b, A11, AL-109).
 
