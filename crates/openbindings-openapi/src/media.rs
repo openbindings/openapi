@@ -443,6 +443,10 @@ impl ResponseMedia {
         declared.subtype = received.subtype;
         Some(declared)
     }
+    pub fn declares_success_media(&self, selected: &Media) -> bool {
+        self.covering((200..300).filter(|code| !matches!(code, 204 | 205)))
+            .contains(selected.canonical().as_str())
+    }
     pub fn supports(&self, selected: &Media) -> bool {
         self.covering(200..300)
             .iter()

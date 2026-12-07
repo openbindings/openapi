@@ -2337,7 +2337,7 @@ async fn the_first_optional_property_of_a_closed_named_schema_is_dangerous() {
 }
 
 #[tokio::test]
-async fn equal_success_outputs_accept_either_media_and_keep_an_authored_choice() {
+async fn equal_success_outputs_accept_either_media_and_propose_removing_a_selector() {
     for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
         let api = json!({"openapi":version,"info":{"title":"Files","version":"1"},
         "servers":[{"url":"https://example.test"}],
@@ -2375,10 +2375,83 @@ async fn equal_success_outputs_accept_either_media_and_keep_an_authored_choice()
                 )],
             );
             let (result, _) = report(held.clone()).await;
-            assert_eq!(entry(&result, "image.api")["status"], "current", "{result}");
+            let row = entry(&result, "image.api");
+            assert_eq!(row["status"], "stale", "{result}");
+            assert_eq!(row["proposal"], json!({"data": offer.data("image")}));
+            let reason = row["message"].as_str().unwrap();
+            assert!(reason.contains("A fresh pull writes no responseMedia"));
+            assert!(reason.contains(&format!(r#"removing responseMedia "{media}""#)));
             let (wire, _) = run(&held, "image", "{}", None, reply(200, Some(media), "abc")).await;
             assert_eq!(wire.header("accept"), Some(media));
         }
+    }
+}
+
+#[tokio::test]
+async fn a_second_inventory_representation_changes_an_existing_binding() {
+    let json_media = "application/json";
+    let vendor_media = "application/vnd.inventory+json";
+    for (kind, version) in [(KIND_30, "3.0.3"), (KIND_31, "3.1.0")] {
+        let item = json!({"schema":{"type":"object","properties":{"sku":{"type":"string"}}}});
+        let mut api = json!({"openapi":version,"info":{"title":"Inventory","version":"8"},
+            "servers":[{"url":"https://inventory.example.test"}],
+            "paths":{"/items/{id}":{"get":{"operationId":"getItem","parameters":[
+                {"in":"path","name":"id","required":true,"schema":{"type":"string"}}
+            ],"responses":{"200":{"description":"item","content":{json_media:item}}}}}}
+        });
+        let v8 = pulled(kind, &api.to_string()).await;
+        let binding = "getItem.api";
+        assert_eq!(Offer::new(&v8).data("getItem")["responseMedia"], json_media);
+        api["paths"]["/items/{id}"]["get"]["responses"]["200"]["content"][vendor_media] = item;
+        for authored in [false, true] {
+            let mut doc = described(&v8.document, &api);
+            if authored {
+                // A native request with an authored extension uses the wire repair path.
+                doc = edit(
+                    &doc,
+                    &[
+                        Edit::remove(&["bindings", binding, "data", "input"]),
+                        Edit::set(
+                            &["bindings", binding, "data", "x-note"],
+                            value(&json!("inventory")),
+                        ),
+                    ],
+                );
+            }
+            let (result, _) = report(doc.clone()).await;
+            let row = entry(&result, binding);
+            assert_eq!(row["status"], "stale", "{row}");
+            let repair = &row["proposal"]["data"];
+            assert!(repair.get("responseMedia").is_none());
+            assert_eq!(repair.get("input").is_none(), authored);
+            assert_eq!(repair.get("x-note").is_some(), authored);
+            let applied = edit(
+                &doc,
+                &[Edit::set(&["bindings", binding, "data"], value(repair))],
+            );
+            let (wire, values) = run(
+                &applied,
+                "getItem",
+                if authored {
+                    r#"{"path":{"id":"vnd"}}"#
+                } else {
+                    r#"{"id":"vnd"}"#
+                },
+                None,
+                reply(200, Some(vendor_media), r#"{"sku":"v"}"#),
+            )
+            .await;
+            assert_eq!(
+                wire.header("accept"),
+                Some("application/json, application/vnd.inventory+json")
+            );
+            assert_eq!(values, [r#"{"sku":"v"}"#]);
+        }
+        // A genuinely different vendor output retains the declared selector.
+        api["paths"]["/items/{id}"]["get"]["responses"]["200"]["content"][vendor_media]["schema"] =
+            json!({"type":"string"});
+        let (result, _) = report(described(&v8.document, &api)).await;
+        assert_eq!(entry(&result, binding)["status"], "current", "{result}");
     }
 }
 

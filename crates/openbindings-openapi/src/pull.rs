@@ -355,6 +355,9 @@ impl<T> OpenApi<T> {
                     .and_then(|p| p.data.get("responseMedia"))
                     .and_then(|m| m.as_str());
                 written != Some(choice.canonical().as_str())
+                    && !default.is_some_and(|p| {
+                        p.shared_response && profile.responses.declares_success_media(choice)
+                    })
                     && profile.responses.broadens_key(choice)
             });
             if !body && response.is_none() {
@@ -1608,10 +1611,17 @@ impl<'a> Pull<'a> {
                 .zip(profile.body.as_ref())
                 .is_some_and(|(media, body)| body.applies_chosen(media, chosen))
         };
-        let keeps_response = |data: &BindingData<'_>| {
-            data.response_media
+        let remove_selector = projection.shared_response
+            && data
+                .response_media
                 .as_ref()
-                .is_some_and(|m| profile.responses.supports(m))
+                .is_some_and(|m| profile.responses.declares_success_media(m));
+        let keeps_response = |data: &BindingData<'_>| {
+            !remove_selector
+                && data
+                    .response_media
+                    .as_ref()
+                    .is_some_and(|m| profile.responses.supports(m))
         };
         let retargeted = match identity {
             targets::Identity::Exact => None,
@@ -1779,6 +1789,7 @@ impl<'a> Pull<'a> {
                 &data,
                 profile,
                 projection,
+                own_response,
                 !matches!(identity, targets::Identity::Template),
             )? {
                 // A repair is proposed only when a call would admit the binding it leaves.
@@ -1951,6 +1962,7 @@ impl<'a> Pull<'a> {
             &operation,
             &proposal,
             identity,
+            remove_selector,
             self.control,
         ));
         let mut fields = BTreeMap::new();
@@ -1983,6 +1995,7 @@ impl<'a> Pull<'a> {
         data: &BindingData<'_>,
         profile: &analysis::Profile,
         projection: &Projection,
+        keep_response: bool,
         exact: bool,
     ) -> Result<Option<String>, Error> {
         let moves = data
@@ -1990,8 +2003,9 @@ impl<'a> Pull<'a> {
             .filter(|_| exact)
             .map(|map| moved_slots(map, profile))
             .unwrap_or_default();
-        let repair =
-            |moves: &MovedSlots<'_>| wire(raw, data, profile, projection, moves).map(|f| f.text());
+        let repair = |moves: &MovedSlots<'_>| {
+            wire(raw, data, profile, projection, keep_response, moves).map(|f| f.text())
+        };
         let moved = if moves.is_empty() {
             None
         } else {
@@ -3387,6 +3401,7 @@ fn stale_said(
     operation: &openbindings::Operation,
     proposal: &Proposal,
     identity: targets::Identity,
+    remove_selector: bool,
     control: &dyn WorkControl,
 ) -> String {
     let mut said = Vec::new();
@@ -3402,6 +3417,15 @@ fn stale_said(
                     crate::stop::quoted(choice)
                 ));
             }
+        }
+        if remove_selector
+            && let Some(selected) = raw.get("responseMedia").and_then(|s| s.as_str())
+            && new.get("responseMedia").is_none()
+        {
+            said.push(format!(
+                "A fresh pull writes no responseMedia here because every success media type projects the same output. Pull proposes removing responseMedia {}.",
+                crate::stop::quoted(selected)
+            ));
         }
         if let Some(selected) = new.get("responseMedia").and_then(|s| s.as_str())
             && raw.get("responseMedia").and_then(|s| s.as_str()) != Some(selected)
@@ -3999,6 +4023,7 @@ fn wire(
     data: &BindingData<'_>,
     profile: &analysis::Profile,
     projection: &Projection,
+    keep_response: bool,
     moves: &MovedSlots<'_>,
 ) -> Option<J> {
     let mut changed = false;
@@ -4080,10 +4105,6 @@ fn wire(
         }
         (media, _) => media,
     };
-    let keep_response = data
-        .response_media
-        .as_ref()
-        .is_some_and(|m| profile.responses.supports(m));
     if content {
         let parts = part_media_for_pull(data, projection, profile, media);
         changed |= part_entries(data.part_media).collect::<PartMedia<'_>>() != parts;

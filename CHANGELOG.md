@@ -2,6 +2,10 @@
 
 ## Working draft
 
+- Propose removing an existing `responseMedia` that names one of the success
+  media when a fresh pull omits the selector because their outputs agree
+  (panel 9 row 12(a), A9, A11, AL-109). A keep records a deliberate narrowing.
+
 - Follow the declared OpenAPI 3.1 edition for form strings with `format: binary`
   (M1, AL-057). In 3.1.0 and 3.1.1 pull projects Base64, multipart sends decoded
   bytes with filename `blob`, and URL-encoded fields send the Base64 text.

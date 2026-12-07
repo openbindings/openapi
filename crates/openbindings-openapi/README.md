@@ -1614,8 +1614,11 @@ Pull writes a concrete `responseMedia` from the exact 2xx and `2XX` responses, u
 `default` to choose the media only when those responses offer no content. Pull projects
 the matching success schemas. When a response offers several media, pull omits
 `responseMedia` if every success representation gives exactly the same projected schema
-and reads content the same way. An authored selection
-that matches a declared success media is kept. Where a choice is needed, pull prefers application/json, then other JSON, text,
+and reads content the same way. In that case an existing selector naming one of
+those media makes the binding stale. Pull proposes removing the selector, and
+an author can record a keep to retain the narrower selection. When the outputs
+differ, pull keeps an authored selection matching a declared success media.
+Where a choice is needed, pull prefers application/json, then other JSON, text,
 then bytes, breaking ties by canonical spelling. When pull selects among several
 success media types, `response-media-chosen` names its choice and the alternatives.
 If the only success content key
