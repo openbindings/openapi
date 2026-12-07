@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- Lock `serde_json` to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
+
 - A response media mismatch distinguishes a declared alternative with a shared output, a different output, and media undeclared for the returned status (panel 9 row 12b, A11, AL-109).
 
 - When only the default response supplies the output, pull names the declared success statuses with no content (panel 9 row 13c, A16).
