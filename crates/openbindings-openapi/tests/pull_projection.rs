@@ -3580,27 +3580,58 @@ async fn optional_deep_object_form_members_must_admit_an_object() {
     }
 }
 
-#[tokio::test]
-async fn resolved_forms_keep_the_required_styled_members_of_each_schema() {
-    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
-        let mut api = json!({"openapi":version,"info":{"title":"Form","version":"1"},
+fn resolved_styled_form(kind: &str, version: &str, filter: Value) -> Value {
+    let mut api = json!({"openapi":version,"info":{"title":"Form","version":"1"},
             "components":{"schemas":{"Tags":{"type":"array","items":{"type":"object"}},
                 "Form":{"type":"object","required":["tags"],"properties":{
-                    "tags":{"$ref":"#/components/schemas/Tags"},"filter":{"type":"string"}}}}},
+                    "tags":{"$ref":"#/components/schemas/Tags"},"filter":filter}}}},
             "paths":{"/form":{"post":{"operationId":"form","requestBody":{"required":true,
                 "content":{"application/x-www-form-urlencoded":{"schema":{
                     "$ref":"#/components/schemas/Form","description":"Form body","required":["filter"]},
                     "encoding":{"tags":{"style":"form"},"filter":{"style":"deepObject","explode":true}}}}},
                 "responses":{"204":{"description":"ok"}}}}}});
-        // A 3.0 Reference Object ignores siblings. The property reference still
-        // forces the form's wire view to be built in both editions.
-        if kind == KIND_30 {
-            api["components"]["schemas"]["Form"]["required"] = json!(["tags", "filter"]);
+    // A 3.0 Reference Object ignores siblings. The property reference still
+    // forces the form's wire view to be built in both editions.
+    if kind == KIND_30 {
+        api["components"]["schemas"]["Form"]["required"] = json!(["tags", "filter"]);
+    }
+    api
+}
+
+#[tokio::test]
+async fn resolved_forms_keep_the_required_styled_members_of_each_schema() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let api = resolved_styled_form(
+            kind,
+            version,
+            json!({"type":"object","properties":{"q":{"type":"string"}}}),
+        );
+        let held = pulled(kind, &api.to_string()).await;
+        assert!(satisfies(
+            &held.document,
+            "form",
+            false,
+            r#"{"payload":{"tags":[],"filter":{"q":"x"}}}"#
+        ));
+        for missing in [
+            r#"{"payload":{"tags":[]}}"#,
+            r#"{"payload":{"filter":{"q":"x"}}}"#,
+        ] {
+            assert!(!satisfies(&held.document, "form", false, missing));
         }
+    }
+}
+
+#[tokio::test]
+async fn resolved_forms_exclude_a_required_deep_object_string() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let api = resolved_styled_form(kind, version, json!({"type":"string"}));
         let held = pulled(kind, &api.to_string()).await;
         let offer = Offer::new(&held);
         assert!(offer.operation("form").is_null());
-        assert_eq!(offer.result["report"]["omitted"][0]["rule"], "OA31-059");
+        let omitted = &offer.result["report"]["omitted"][0];
+        assert_eq!(omitted["rule"], "OA31-059");
+        assert!(omitted["message"].as_str().unwrap().contains("filter"));
     }
 }
 
