@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- Unsendable parameter values, invalid Base64 bodies, malformed strings and unrepresentable styled form values report the refusal class `cannotBeSent` (O30, OA31-135).
+
 - Style and form member notices give the affected operation input at `details.inputPointer`, following the binding’s member map (O28, AL-140).
 
 - Pull lists current renamed schemas under their document names. Rename candidates prefer matches in method and path shape, and the report names tied alternatives together (O9, O10).

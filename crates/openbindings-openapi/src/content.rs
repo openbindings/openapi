@@ -199,7 +199,7 @@ pub(crate) fn content(
             })),
         Row::Binary => decoded(body, limit, limit)
             .map(Content::Octets)
-            .map_err(whole),
+            .map_err(|reason| whole(reason).classified(crate::RefusalClass::CannotBeSent)),
         Row::Form => crate::form::urlencoded(body, form, limits)
             .map(|text| Content::Octets(text.into_bytes())),
         // The client frames multipart content only in UTF-8.

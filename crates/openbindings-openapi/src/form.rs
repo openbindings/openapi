@@ -373,7 +373,8 @@ pub(crate) fn urlencoded(
         match plan {
             Plan::Styled(encoding) => {
                 if styled_fields(name, value, &encoding, limits, &mut out).is_none() {
-                    return Err(failed(&out, &style_failure(&encoding, value)));
+                    return Err(failed(&out, &style_failure(&encoding, value))
+                        .classified(crate::RefusalClass::CannotBeSent));
                 }
             }
             Plan::Media { declared, kind, .. } => {
@@ -386,7 +387,10 @@ pub(crate) fn urlencoded(
                         out.budget.remaining(),
                         true,
                     )
-                    .map_err(|reason| Unsendable::member(name, reason))?;
+                    .map_err(|reason| {
+                        Unsendable::member(name, reason)
+                            .classified(crate::RefusalClass::CannotBeSent)
+                    })?;
                     check_text(&piece, name, false)?;
                     let written = out.field().and_then(|()| {
                         out.serialized(name.as_bytes())?;
@@ -511,7 +515,8 @@ pub(crate) fn multipart(
                 .map_err(|reason| match reason {
                     Some(reason) => Unsendable::member(name, reason)
                         .classified(crate::RefusalClass::CannotBeSent),
-                    None => failed(&budget, &charges, &style_failure(&encoding, value)),
+                    None => failed(&budget, &charges, &style_failure(&encoding, value))
+                        .classified(crate::RefusalClass::CannotBeSent),
                 })?;
                 if let Some(exact) = styled {
                     // The field and its one plan, which reads the headers once.
@@ -548,7 +553,9 @@ pub(crate) fn multipart(
                 budget.remaining(),
                 false,
             )
-            .map_err(|reason| Unsendable::member(name, reason))?;
+            .map_err(|reason| {
+                Unsendable::member(name, reason).classified(crate::RefusalClass::CannotBeSent)
+            })?;
             check_text(&piece, name, ascii_default)?;
             if !piece.binary() && !client_charset(&piece.media) {
                 return Err(Unsendable::member(

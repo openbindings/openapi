@@ -804,12 +804,13 @@ fn declared_names(profile: &Profile, location: &str) -> String {
 /// `why` its value cannot be sent. It names the parameter, a header by its declared spelling,
 /// and the rules, never the value.
 pub(crate) fn value_unsendable(location: &str, name: &str, why: &str) -> Stop {
-    refused_because(
+    crate::stop::classified(
         "parameter-value-unsendable",
         format!(
             "The {location} parameter {} holds a value that cannot be sent: {why}.",
             quoted(name)
         ),
+        crate::RefusalClass::CannotBeSent,
     )
 }
 /// Why an exploded `label` path value cannot be sent.
