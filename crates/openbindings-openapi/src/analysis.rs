@@ -453,15 +453,22 @@ pub(crate) fn declaration_defect(
             if location != "path" {
                 continue;
             }
-            if parameter.get("required").and_then(|r| r.as_bool()) != Some(true) {
+            let required = parameter.get("required");
+            if required.as_ref().and_then(Value::as_bool) != Some(true) {
+                let cause = match required.filter(|v| v.as_bool().is_none()) {
+                    Some(value) => Message::from(" declares required as ")
+                        .part(&non_boolean(&value))
+                        .fixed(", not true, and OAS requires required: true of "),
+                    None => " does not declare required: true, which OAS requires of ".into(),
+                };
                 return defect(
                     DECLARATION_UNUSABLE,
                     Message::from("The path parameter ")
                         .value(quoted(&name))
                         .fixed(" at ")
                         .part(&at())
+                        .part(&cause)
                         .fixed(concat!(
-                            " does not declare required: true, which OAS requires of ",
                             "every path parameter, so the declaration is malformed and ",
                             "the target unusable (OA31-023).",
                         )),
@@ -482,6 +489,15 @@ pub(crate) fn declaration_defect(
         }
     }
     Ok(None)
+}
+
+/// Describe a malformed boolean field, keeping the document's value maskable.
+pub(crate) fn non_boolean(value: &Value) -> Message {
+    if let Some(text) = value.as_str() {
+        Message::from("the string ").value(crate::stop::quoted(text))
+    } else {
+        Message::default().value(value.raw())
+    }
 }
 
 /// A parameter's content must name exactly one media type and takes the place of schema.

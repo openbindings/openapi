@@ -176,6 +176,18 @@ async fn a_path_template_and_its_parameters_must_correspond() {
 }
 
 #[tokio::test]
+async fn a_path_parameter_reports_its_string_required_value() {
+    let document = description(
+        "3.1.2",
+        json!({"/items/{id}":{"get":{"parameters":[{"in":"path","name":"id","required":"yes","schema":{}}],"responses":empty()}}}),
+        json!({}),
+    );
+    let rows = report(KIND_31, &document).await;
+    let row = omitted(&rows, "/paths/~1items~1{id}/get");
+    assert!(row["message"].as_str().unwrap().contains(r#"declares required as the string "yes", not true, and OAS requires required: true of every path parameter"#), "{row}");
+}
+
+#[tokio::test]
 async fn a_malformed_parameter_declaration_is_excluded_naming_it() {
     // OA31-023: a path parameter without required true, and a reference to a missing
     // component, make the declaration unusable and the target with it.
