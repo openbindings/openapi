@@ -1978,3 +1978,27 @@ async fn malformed_content_parameters_name_the_declaration_and_allow_a_complete_
         }
     }
 }
+
+#[tokio::test]
+async fn an_omission_explains_the_unusable_effective_servers() {
+    for (kind, version) in [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")] {
+        let document = description(
+            version,
+            json!({"/agent":{"get":{"servers":[
+            {"url":"https://{agent_url}","variables":{"agent_url":{"default":"{your-agent-url}"}}},
+            {"url":"https://example.test/{unknown}"}
+        ],"responses":empty()}}}),
+            json!({}),
+        );
+        let row = omitted(&report(kind, &document).await, "/paths/~1agent/get");
+        let message = row["message"].as_str().unwrap();
+        assert!(
+            message.contains("https://{agent_url}") && message.contains("OA31-091, OA31-093"),
+            "{message}"
+        );
+        assert!(
+            message.contains("https://example.test/{unknown}") && message.contains("OA31-089"),
+            "{message}"
+        );
+    }
+}

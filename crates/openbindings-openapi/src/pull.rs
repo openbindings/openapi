@@ -1631,7 +1631,7 @@ impl<'a> Pull<'a> {
         };
         let profile = match &unit.profile {
             Ok(profile) => profile,
-            Err(reason) => return unassessed(reason, &self.explained(unit, reason)?),
+            Err(reason) => return unassessed(reason.code, &self.explained(unit, reason.code)?),
         };
         if let Some(message) = data.unmatched_response(profile) {
             notices.push(object(BTreeMap::from([
@@ -2408,7 +2408,8 @@ impl<'a> Pull<'a> {
                 let message = reason.message.clone().unwrap();
                 return self.omit(key, reason.code, &message, unit);
             }
-            (Err(reason), _) | (Ok(_), Some(Err(projection::Omission { code: reason, .. }))) => {
+            (Err(analysis::ProfileFailure { code: reason, .. }), _)
+            | (Ok(_), Some(Err(projection::Omission { code: reason, .. }))) => {
                 let (message, needs) =
                     explain_with_resources(self.prepared, unit, reason, self.control, true)?;
                 self.missing_files.extend(needs.resources.iter().cloned());
@@ -3311,7 +3312,14 @@ fn explain_with_resources(
     {
         return Ok((cause, needs));
     }
-    let mut message = Message::from(profile_message(reason));
+    let mut message = unit
+        .profile
+        .as_ref()
+        .err()
+        .filter(|failure| failure.code == reason)
+        .and_then(|failure| failure.message.as_deref())
+        .cloned()
+        .unwrap_or_else(|| Message::from(profile_message(reason)));
     let mut add = |said: &Message| {
         message.push_str(" ");
         message.push(said);

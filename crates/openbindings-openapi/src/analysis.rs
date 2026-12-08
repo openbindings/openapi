@@ -62,7 +62,7 @@ pub(crate) struct Unit {
     pub binding: JsonValue,
     /// The quoted Paths keys sharing this template hierarchy, in declaration order.
     pub conflicting_paths: Option<Arc<Message>>,
-    pub profile: Result<Profile, &'static str>,
+    pub profile: Result<Profile, ProfileFailure>,
     /// Generated operation and binding key. `None` only for a suffixed key that
     /// still collides; see [`crate::naming::operation_keys`].
     pub key: Option<String>,
@@ -863,7 +863,11 @@ impl Prepared {
             .iter()
             .map(|u| {
                 let profile = u.profile.as_ref().map(|p| format!("{:?}", p.parameters));
-                (u.source_ref.clone(), u.key.clone(), profile.map_err(|e| *e))
+                (
+                    u.source_ref.clone(),
+                    u.key.clone(),
+                    profile.map_err(|e| e.code),
+                )
             })
             .collect()
     }
@@ -1360,7 +1364,7 @@ pub(crate) fn prepare_operations(
         );
         let binding = json(&serde_json_compat::json!({"path":operation.path(),"method":method}))?;
         let profile = if ambiguous {
-            Err("ambiguous-path-item-merge")
+            Err("ambiguous-path-item-merge".into())
         } else {
             match profile(
                 kind,
@@ -1465,7 +1469,7 @@ pub(crate) fn prepare_operations(
             && let Some(paths) = conflicts.get(&hierarchy(path))
         {
             unit.conflicting_paths = Some(paths.clone());
-            unit.profile = Err("path-template-ambiguous");
+            unit.profile = Err("path-template-ambiguous".into());
         }
     }
     // Each target is enumerated once, so every path and method is in the index once.
@@ -1568,16 +1572,31 @@ struct Stop<'a> {
     control: &'a dyn WorkControl,
     cancellation: &'a Cancellation,
 }
+/// A shared cause when several operations depend on the same unusable declaration.
+#[derive(Clone, Debug)]
+pub(crate) struct ProfileFailure {
+    pub code: &'static str,
+    pub message: Option<Arc<Message>>,
+}
+impl From<&'static str> for ProfileFailure {
+    fn from(code: &'static str) -> Self {
+        Self {
+            code,
+            message: None,
+        }
+    }
+}
+
 /// Why [`profile`] has no profile for an operation.
 enum NoProfile {
     /// The operation is unsupported, for this reason.
-    Unsupported(&'static str),
+    Unsupported(ProfileFailure),
     /// The whole source's analysis stops: its budget is spent or it was cancelled.
     Stopped(Error),
 }
 impl From<&'static str> for NoProfile {
     fn from(reason: &'static str) -> Self {
-        Self::Unsupported(reason)
+        Self::Unsupported(reason.into())
     }
 }
 fn profile(
@@ -1672,7 +1691,8 @@ fn profile(
             stop.control,
             stop.cancellation,
         )
-        .map_err(NoProfile::Stopped)??;
+        .map_err(NoProfile::Stopped)?
+        .map_err(NoProfile::Unsupported)?;
     let mut parameters: BTreeMap<&'static str, BTreeMap<String, bool>> = BTreeMap::new();
     let mut header_names = BTreeMap::new();
     let trace = operation.method() == Method::Trace;

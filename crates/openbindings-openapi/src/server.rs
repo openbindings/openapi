@@ -394,7 +394,7 @@ impl Server {
 
 /// One list's servers, shared by the operations whose effective list it is, or why none
 /// of them can be used.
-pub(crate) type Analyzed = Result<Arc<[Server]>, &'static str>;
+pub(crate) type Analyzed = Result<Arc<[Server]>, crate::analysis::ProfileFailure>;
 /// The effective server lists of one prepared source, each analyzed once and shared by
 /// every operation whose effective list it is.
 pub(crate) struct Lists {
@@ -506,7 +506,7 @@ impl Lists {
             Ok(declarations) => {
                 self.analyze(document, &declaring, declarations, budget, control)?
             }
-            Err(reason) => Err(reason),
+            Err(reason) => Err(reason.into()),
         };
         self.analyzed.insert(key, analyzed.clone());
         Ok(analyzed)
@@ -652,9 +652,23 @@ impl Lists {
             {
                 Ok(Arc::from(servers))
             } else if excluded {
-                Err("server-scheme-excluded")
+                Err("server-scheme-excluded".into())
             } else {
-                Err("server-profile-unimplemented")
+                let message = Message::join(
+                    servers.iter().map(|server| {
+                        Message::from("The server ")
+                            .value(quoted(&crate::needs::without_userinfo(&server.url)))
+                            .fixed(" cannot be used because ")
+                            .fixed(server.unusable)
+                            .fixed(".")
+                    }),
+                    " ",
+                );
+                charge(budget, message.len())?;
+                Err(crate::analysis::ProfileFailure {
+                    code: "server-profile-unimplemented",
+                    message: Some(Arc::new(message)),
+                })
             },
         )
     }
@@ -780,9 +794,12 @@ fn declare(
     };
     let resolved = with_defaults(&server.url, &mut declared, target_bytes);
     server.variables = declared;
-    let Some((resolved, templated)) = resolved? else {
-        server.unusable = "its URL is not a template whose every expression names a declared variable (OA31-023, OA31-089)";
-        return Ok(server);
+    let (resolved, templated) = match resolved? {
+        Ok(result) => result,
+        Err(reason) => {
+            server.unusable = reason;
+            return Ok(server);
+        }
     };
     // A relative URL needs its base, and so does a template: a supplied value can make the
     // chosen URL relative even when the default is absolute, and the client resolves it
@@ -825,17 +842,18 @@ fn with_defaults<'u>(
     url: &'u str,
     declared: &mut BTreeMap<String, Variable>,
     target_bytes: usize,
-) -> Result<Option<(Cow<'u, str>, bool)>, Error> {
+) -> Result<Result<(Cow<'u, str>, bool), &'static str>, Error> {
+    const INVALID_TEMPLATE: &str = "its URL is not a template whose every expression names a declared variable (OA31-023, OA31-089)";
     if !url.contains(['{', '}']) {
-        return Ok(Some((Cow::Borrowed(url), false)));
+        return Ok(Ok((Cow::Borrowed(url), false)));
     }
     let Some(pieces) = pieces(url) else {
-        return Ok(None);
+        return Ok(Err(INVALID_TEMPLATE));
     };
     for piece in &pieces {
         if let Piece::Variable(name) = piece {
             let Some(variable) = declared.get_mut(*name) else {
-                return Ok(None);
+                return Ok(Err(INVALID_TEMPLATE));
             };
             variable.used = true;
         }
@@ -846,8 +864,10 @@ fn with_defaults<'u>(
         |name| declared.get(name).map(|v| v.default.as_str()),
         target_bytes,
     ) {
-        Ok(url) => Ok(Some((Cow::Owned(url), true))),
-        Err(Unjoined::Unusable) => Ok(None),
+        Ok(url) => Ok(Ok((Cow::Owned(url), true))),
+        Err(Unjoined::Unusable) => Ok(Err(
+            "a server variable default contains a brace, so its URL with defaults cannot be used (OA31-091, OA31-093)",
+        )),
         Err(Unjoined::TooLong) => Err(Error::new(ErrorKind::Limit, "target-limit")),
     }
 }

@@ -834,7 +834,7 @@ fn bound<'d, T>(
     let profile = unit
         .profile
         .as_ref()
-        .map_err(|code| unprofiled(&p, unit, code, control))?;
+        .map_err(|code| unprofiled(&p, unit, code.code, control))?;
     // Check the static slots and any media match already required by the declaration.
     if let Some((reason, said)) = data.unusable_because(profile) {
         return Err(refused_because(reason, said));
@@ -887,7 +887,7 @@ fn preflight<T>(
     let profile = unit
         .profile
         .as_ref()
-        .map_err(|code| unprofiled(&p, unit, code, control))?;
+        .map_err(|code| unprofiled(&p, unit, code.code, control))?;
     // A member map's constants are in every call, so one a call refuses at step 3
     // refuses them all.
     let (emitted, mut totals) = constant_defects(&data, &p, profile, options, control)?;
@@ -929,7 +929,7 @@ fn prepare_request<T>(
     let profile = unit
         .profile
         .as_ref()
-        .map_err(|code| unprofiled(&p, unit, code, control))?;
+        .map_err(|code| unprofiled(&p, unit, code.code, control))?;
     // The native request, and every check that needs no context, come before any
     // challenge: a request that can be refused is refused, never challenged first.
     let native = match data.input {

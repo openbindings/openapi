@@ -101,8 +101,10 @@ fn templates(prepared: &analysis::Prepared) -> Templates<'_> {
         .filter_map(|(index, unit)| {
             let (path, method) = unit.target();
             // OA31-027 excludes both Paths keys even when they declare different methods.
-            (path.contains('{') && unit.profile.as_ref().err() != Some(&"path-template-ambiguous"))
-                .then(|| ((analysis::hierarchy(path), method), index))
+            (path.contains('{')
+                && unit.profile.as_ref().err().map(|failure| failure.code)
+                    != Some("path-template-ambiguous"))
+            .then(|| ((analysis::hierarchy(path), method), index))
         })
         .collect()
 }
