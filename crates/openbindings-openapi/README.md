@@ -102,8 +102,17 @@ at the redirect limit also supplies its response.
   has a tuple origin. The origin omits userinfo, path, query and fragment.
 
 A response can echo a request credential in its headers or body. Redact the typed facts
-before logging or sharing them (§13). The diagnostic sentence omits received field values
-and content (§14).
+before logging or sharing them (§13). A reason can also quote received information, such
+as a Content-Type or a redirect scheme. `OpenApiDiagnostic::message_spans()` covers its
+displayed sentence in order. `Refusal::message_spans()` covers `Refusal::message()`, which
+starts after the code and its separator in the refusal's Display. Copy each
+`MessageSpan::Fixed` verbatim and apply the host's masking of sent header, cookie and
+query values to each `MessageSpan::Value { start, end }`. The offsets index UTF-8 bytes
+in the original sentence. For example, a sent value of `userinfo` stays masked in a
+received scheme while the fixed words `Location contains userinfo` remain readable.
+Apply whole-message masking when spans are absent or downcasting fails, including for
+native client error text. Search the whole message for credential material even when spans
+are available. Redact response facts separately (§14).
 
 A `CONTEXT_REQUIRED` after credentials were supplied means the server rejected
 them only when the transport was entered and the first request met a 401; with no request

@@ -1535,7 +1535,7 @@ impl<'a> Projector<'a> {
                 let defects = alternative
                     .defects
                     .iter()
-                    .map(analysis::Defect::phrase)
+                    .map(|defect| defect.phrase().to_string())
                     .collect::<Vec<_>>()
                     .join(", and ");
                 let message =
@@ -1699,7 +1699,9 @@ impl<'a> Projector<'a> {
                         if non_object_forms {
                             Some(crate::pull::NON_OBJECT_MESSAGE.to_owned())
                         } else {
-                            requested.form_unprojected(written.as_deref(), parts)
+                            requested
+                                .form_unprojected(written.as_deref(), parts)
+                                .map(String::from)
                         }
                     });
                     losses.insert(BODY_LOSS);

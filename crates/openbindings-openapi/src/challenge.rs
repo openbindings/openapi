@@ -26,7 +26,7 @@ pub(crate) fn offered(built: Result<InvocationError, InvocationError>) -> Stop {
         Ok(challenge) => Stop::Ended(challenge),
         Err(error) if error.code() == "ERR_REFUSED" => refused_because(
             "challenge-limit",
-            "The context challenge this call needs does not fit within this host's Options.result_bytes, and a challenge is never sent truncated; supply the server and credentials it would ask for in context.".to_owned(),
+            "The context challenge this call needs does not fit within this host's Options.result_bytes, and a challenge is never sent truncated; supply the server and credentials it would ask for in context.".into(),
         ),
         Err(error) => Stop::Ended(error),
     }

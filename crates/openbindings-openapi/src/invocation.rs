@@ -1,3 +1,4 @@
+use crate::Message;
 use crate::{
     Kind, OpenApi, OpenApiDiagnostic, analysis,
     binding::{BindingData, Unacted},
@@ -232,14 +233,14 @@ impl<T: Transport> InvocationFuture<'_, T> {
     }
 
     /// The next step after a service answers with a different type or subtype.
-    fn media_mismatch(&self, plan: &Plan, status: u16, received: &[u8]) -> String {
+    fn media_mismatch(&self, plan: &Plan, status: u16, received: &[u8]) -> Message {
         let options = &self.provider.options;
         let unit = &plan.prepared.units[plan.unit];
         let profile = unit.profile.as_ref().expect("prepared request's profile");
         let Some(selector) =
             response::declared_representation(received, &profile.responses, status)
         else {
-            return "The service sent a media type its description does not declare for this status. Changing the binding cannot supply that declaration (OA31-105)".to_owned();
+            return "The service sent a media type its description does not declare for this status. Changing the binding cannot supply that declaration (OA31-105)".into();
         };
         let mut projector = crate::projection::Projector::new(
             &plan.prepared,
@@ -249,14 +250,15 @@ impl<T: Transport> InvocationFuture<'_, T> {
             &options.limits,
         );
         if projector.shared_response(unit, &selector) {
-            "The description declares this media type for this status. Remove responseMedia to accept the declared media that share this output".to_owned()
+            "The description declares this media type for this status. Remove responseMedia to accept the declared media that share this output".into()
         } else {
-            format!(
-                "The description declares this media type for this status. Set responseMedia to {} and check the operation's output",
-                quoted(&selector.canonical_with(|name| {
-                    selector.parameter(name).is_some_and(|v| !v.contains('*'))
-                }))
+            Message::from(
+                "The description declares this media type for this status. Set responseMedia to ",
             )
+            .value(quoted(&selector.canonical_with(|name| {
+                selector.parameter(name).is_some_and(|v| !v.contains('*'))
+            })))
+            .fixed(" and check the operation's output")
         }
     }
 
@@ -358,7 +360,7 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         this.input = None;
                         break Poll::Ready(Err(this.stop(refused_because(
                             "second-input",
-                            "The call received a second input value. Supply at most one value (OA31-037).".to_owned(),
+                            "The call received a second input value. Supply at most one value (OA31-037).".into(),
                         ))));
                     }
                     this.value = Some(value);
@@ -434,9 +436,11 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         cause,
                     }) => Some((origin, reason, cause)),
                     Err(redirect::End::Limit(maximum, cause)) => {
-                        let mut why = OpenApiDiagnostic::failure(format!(
-                            "The response would require following more than {maximum} redirects."
-                        ));
+                        let mut why = OpenApiDiagnostic::failure(
+                            Message::from("The response would require following more than ")
+                                .value(maximum)
+                                .fixed(" redirects."),
+                        );
                         why.limit = Some("limits.redirects");
                         why.cause = Some(Box::new(cause));
                         why.response = facts();
@@ -453,7 +457,7 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                 let status = match response::complete(&outcome) {
                     Ok(status) => status,
                     Err(reason) => {
-                        this.report(OpenApiDiagnostic::failure(reason.to_owned()));
+                        this.report(OpenApiDiagnostic::failure(reason.into()));
                         break Poll::Ready(Err(InvocationError::execution_failed()));
                     }
                 };
@@ -601,12 +605,13 @@ fn admit(request: &BindingRequest) -> Result<(), Stop> {
     Kind::from_label(binding.source().kind()).ok_or_else(|| {
         refused_because(
             "unsupported-kind",
-            format!(
-                "The binding's source has the kind {}, which this provider does not implement; it implements {} and {}.",
-                quoted(binding.source().kind()),
-                crate::KIND_31,
-                crate::KIND_30
-            ),
+            Message::from("The binding's source has the kind ")
+                .value(quoted(binding.source().kind()))
+                .fixed(", which this provider does not implement; it implements ")
+                .fixed(crate::KIND_31)
+                .fixed(" and ")
+                .fixed(crate::KIND_30)
+                .fixed("."),
         )
     })?;
     let data = binding.data().ok_or_else(data_absent)?;
@@ -619,7 +624,7 @@ fn admit(request: &BindingRequest) -> Result<(), Stop> {
 fn data_absent() -> Stop {
     refused_because(
         "binding-data-invalid",
-        "The binding has no data; the kind requires an object naming the target by path and method (OA31-024).".to_owned(),
+        "The binding has no data; the kind requires an object naming the target by path and method (OA31-024).".into(),
     )
 }
 
@@ -630,7 +635,9 @@ fn unacted_refusal(data: openbindings::JsonRef<'_>, unacted: Unacted) -> Stop {
     if let Unacted::Invalid(why) = unacted {
         return refused_because(
             unacted.reason(),
-            format!("The binding data is not valid under the kind: {why} (OA31-024)."),
+            Message::from("The binding data is not valid under the kind: ")
+                .fixed(why)
+                .fixed(" (OA31-024)."),
         );
     }
     let members: Vec<&str> = ["input", "output", "failure"]
@@ -643,16 +650,26 @@ fn unacted_refusal(data: openbindings::JsonRef<'_>, unacted: Unacted) -> Stop {
     let input = members.contains(&"input");
     let output = members.contains(&"output");
     let (members, verb) = match members.as_slice() {
-        [one] => ((*one).to_owned(), "is a JSONata expression"),
-        [first, second] => (format!("{first} and {second}"), "are JSONata expressions"),
+        [one] => (Message::default().value(one), "is a JSONata expression"),
+        [first, second] => (
+            Message::default().value(first).fixed(" and ").value(second),
+            "are JSONata expressions",
+        ),
         _ => (
-            "input, output and failure".to_owned(),
+            Message::default()
+                .value("input")
+                .fixed(", ")
+                .value("output")
+                .fixed(" and ")
+                .value("failure"),
             "are JSONata expressions",
         ),
     };
-    let mut message = format!(
-        "The binding's {members} {verb}, which this implementation does not evaluate, so it cannot act on the binding."
-    );
+    let mut message = Message::from("The binding's ")
+        .part(&members)
+        .fixed(" ")
+        .fixed(verb)
+        .fixed(", which this implementation does not evaluate, so it cannot act on the binding.");
     if input {
         message.push_str(r#" An input member map fills request slots from top-level members or constants and gathers remaining members with "*" (OA31-043)."#);
     }
@@ -679,11 +696,11 @@ fn elect(
     // A host that refuses a caller's base URL has no challenge offer one, and refuses a
     // server only one could stand for.
     let base_url = options.caller_base_url;
-    let needs_base_url = |message: &str, refused: &str| {
+    let needs_base_url = |message: &str, refused: &'static str| {
         if base_url {
             challenge::base_url(message, options.result_bytes)
         } else {
-            refused_because("server-needs-base-url", refused.to_owned())
+            refused_because("server-needs-base-url", refused.into())
         }
     };
     let (server, choice) = match server::choose(&profile.servers, supplied.server)? {
@@ -762,7 +779,7 @@ fn unprofiled(
     match crate::pull::explained(p, unit, code, control) {
         Ok(message) => refused_because(code, message),
         Err(_) if control.is_cancelled() => InvocationError::cancelled().into(),
-        Err(_) => refused_because(code, crate::pull::profile_message(code).to_owned()),
+        Err(_) => refused_because(code, crate::pull::profile_message(code).into()),
     }
 }
 
@@ -812,11 +829,11 @@ fn bound<'d, T>(
     let (unit_index, unit) = p.unit(data.path, data.method).ok_or_else(|| {
         refused_because(
             "target-absent",
-            format!(
-                "The source has no operation at the binding's path {} and method {}.",
-                quoted(data.path),
-                data.method
-            ),
+            Message::from("The source has no operation at the binding's path ")
+                .value(quoted(data.path))
+                .fixed(" and method ")
+                .value(data.method)
+                .fixed("."),
         )
     })?;
     let profile = unit
@@ -843,13 +860,13 @@ fn destination(
     match &supplied.base_url {
         Some(_) if !options.caller_base_url => Err(refused_because(
             "caller-base-url-refused",
-            "Context gives server.baseUrl, and this host accepts no base URL of the caller's own; name a declared server with server.url instead.".to_owned(),
+            "Context gives server.baseUrl, and this host accepts no base URL of the caller's own; name a declared server with server.url instead.".into(),
         )),
         Some((base, written)) => {
             let destination = Destination::of(base.clone()).ok_or_else(|| {
                 refused_because(
                     "base-url-invalid",
-                    crate::context::BASE_URL_INVALID.to_owned(),
+                    crate::context::BASE_URL_INVALID.into(),
                 )
             })?;
             let applied = format!("{{\"baseUrl\":{written}}}");
@@ -1041,7 +1058,7 @@ fn prepare_request<T>(
     if url::Url::parse(prepared.target()).map_or(true, |url| url.as_str() != prepared.target()) {
         return Err(refused_because(
             "target-unserialized",
-            "The target URL the client built for these values is one the URL parser would still change, so hosts would not all send it alike and it cannot be sent (OA31-091).".to_owned(),
+            "The target URL the client built for these values is one the URL parser would still change, so hosts would not all send it alike and it cannot be sent (OA31-091).".into(),
         ));
     }
     let reauthentication =
@@ -1081,7 +1098,7 @@ fn content<'p>(
     if profile.trace {
         return Err(refused_because(
             analysis::TRACE_UNSENDABLE,
-            "A TRACE request carries no content (OA31-109), and the request gives a body; leave it out.".to_owned(),
+            "A TRACE request carries no content (OA31-109), and the request gives a body; leave it out.".into(),
         ));
     }
     let what = match at {
@@ -1103,10 +1120,7 @@ fn content<'p>(
         .ok_or_else(|| {
             refused_because(
                 "request-media-unimplemented",
-                format!(
-                    "The request media {} is one the client cannot read as a media type, such as one holding * in a token, so this implementation does not send it; name another declared key in the binding's media.",
-                    quoted(sent)
-                ),
+                Message::from("The request media ").value(quoted(sent)).fixed(" is one the client cannot read as a media type, such as one holding * in a token, so this implementation does not send it; name another declared key in the binding's media."),
             )
         })?;
     let multipart = parsed.is("multipart", "form-data");
@@ -1140,10 +1154,7 @@ fn content<'p>(
     {
         return Err(refused_because(
             crate::pull::BODY_DIALECT,
-            format!(
-                "A member of the form under {} has a property schema of a dialect other than OAS's own or JSON Schema 2020-12, which makes the request body unusable (OA31-079).",
-                quoted(sent)
-            ),
+            Message::from("A member of the form under ").value(quoted(sent)).fixed(" has a property schema of a dialect other than OAS's own or JSON Schema 2020-12, which makes the request body unusable (OA31-079)."),
         ));
     }
     // A string or member name holding an unpaired surrogate cannot be sent under any media
@@ -1168,10 +1179,11 @@ fn content<'p>(
             .is_some_and(|text| !text.is_ascii() && text.len() <= limits.body_bytes)
             && let Some(media) = declared.utf8_csv(data.media, &parsed)
         {
-            message.push_str(&format!(
-                " Set the binding's media to {} to send this text.",
-                quoted(&media)
-            ));
+            message.push(
+                &Message::from(" Set the binding's media to ")
+                    .value(quoted(&media))
+                    .fixed(" to send this text."),
+            );
         }
         let stop = match why.class {
             Some(class) => crate::stop::classified("body-unsendable", message, class),
@@ -1192,14 +1204,15 @@ fn content<'p>(
             let value = Value::parse(body.text(), limits.clone()).map_err(|diagnostic| {
                 unsendable(crate::content::Unsendable::body(
                     if diagnostic.code() == dynamic_openapi_client::diagnostics::Code::Limit {
-                        format!(
-                            "the client takes JSON only within limits.depth, {}, and limits.nodes, {}",
-                            limits.depth, limits.nodes
-                        )
+                        Message::from("the client takes JSON only within limits.depth, ")
+                            .value(limits.depth)
+                            .fixed(", and limits.nodes, ")
+                            .value(limits.nodes)
                     } else {
-                        format!("the client cannot read it as JSON: {diagnostic}")
+                        Message::from("the client cannot read it as JSON: ").value(&diagnostic)
                     },
-                )).with_limit(crate::diagnostic::client_limit(&diagnostic))
+                ))
+                .with_limit(crate::diagnostic::client_limit(&diagnostic))
             })?;
             totals.value(&value);
             Sent::Json(value)
@@ -1238,27 +1251,41 @@ fn unsendable_message(
     at: Option<&str>,
     required: bool,
     why: &crate::content::Unsendable,
-) -> String {
+) -> Message {
     use crate::content::BodySubject;
     let member = match &why.subject {
         BodySubject::Member(name) => Some(format!("/{}", request::pointer_token(name))),
         _ => None,
     };
     let what = match (at, &member) {
-        (Some(at), Some(member)) => format!("The body member at {at}{member}"),
-        (Some(""), None) => "The body, the input members no other slot names,".to_owned(),
-        (Some(at), None) => format!("The body at {at}"),
-        (None, Some(member)) => {
-            format!("The body member at {member} of the binding's literal body")
-        }
-        (None, None) => "The binding's literal body".to_owned(),
+        (Some(at), Some(member)) => Message::from("The body member at ").value(at).value(member),
+        (Some(""), None) => "The body, the input members no other slot names,".into(),
+        (Some(at), None) => Message::from("The body at ").value(at),
+        (None, Some(member)) => Message::from("The body member at ")
+            .value(member)
+            .fixed(" of the binding's literal body"),
+        (None, None) => "The binding's literal body".into(),
     };
-    let mut message = format!("{what} cannot be sent as {sent}: {}.", why.reason.message);
+    let mut message = Message::default()
+        .part(&what)
+        .fixed(" cannot be sent as ")
+        .value(sent)
+        .fixed(": ")
+        .part(&why.reason.message)
+        .fixed(".");
     if matches!(why.subject, BodySubject::EmptyMultipart) {
         match at {
-            None => message.push_str(" Change the binding's constant body to supply a member that produces a part."),
-            Some("") => message.push_str(" Supply an input member that produces a part and is not named by another slot."),
-            Some(at) if !required => message.push_str(&format!(" Supply a member that produces a part, or leave out {at} if the operation's input allows it.")),
+            None => message.push_str(
+                " Change the binding's constant body to supply a member that produces a part.",
+            ),
+            Some("") => message.push_str(
+                " Supply an input member that produces a part and is not named by another slot.",
+            ),
+            Some(at) if !required => message.push(
+                &Message::from(" Supply a member that produces a part, or leave out ")
+                    .value(at)
+                    .fixed(" if the operation's input allows it."),
+            ),
             Some(_) => message.push_str(" Supply a member that produces a part."),
         }
     }
@@ -1308,14 +1335,20 @@ pub(crate) fn constant_defects<'d>(
 fn unbuildable(diagnostic: &dynamic_openapi_client::Diagnostic) -> Stop {
     let setting = diagnostic
         .setting()
-        .map(|setting| format!(" The client names the setting {setting}."))
+        .map(|setting| {
+            Message::from(" The client names the setting ")
+                .value(setting)
+                .fixed(".")
+        })
         .unwrap_or_default();
     refused_because(
         "request-unbuildable",
-        format!(
-            "The client cannot build the request from the values given: it reports \"{diagnostic}\".{setting}"
-        ),
-    ).with_limit(crate::diagnostic::client_limit(diagnostic))
+        Message::from("The client cannot build the request from the values given: it reports \"")
+            .value(diagnostic)
+            .fixed("\".")
+            .part(&setting),
+    )
+    .with_limit(crate::diagnostic::client_limit(diagnostic))
 }
 
 /// The Paths key without templates whose path, with the same base URL, is a target's path:
@@ -1337,13 +1370,9 @@ fn concrete_target<'c>(
 /// The refusal of a templated `path` that expands, with `values`, to the path of `key`, a
 /// Paths key without templates, which OAS matches first (OA31-092). It names the two keys,
 /// both the document's, never a value.
-fn collision(path: &str, values: &str, key: &str) -> Stop {
+fn collision(path: &str, values: &'static str, key: &str) -> Stop {
     refused_because(
         "path-concrete-collision",
-        format!(
-            "The binding's path {} expands, with {values}, to the path of the Paths key {}, which has no templates and which OAS matches first, so it cannot be sent (OA31-092).",
-            quoted(path),
-            quoted(key)
-        ),
+        Message::from("The binding's path ").value(quoted(path)).fixed(" expands, with ").fixed(values).fixed(", to the path of the Paths key ").value(quoted(key)).fixed(", which has no templates and which OAS matches first, so it cannot be sent (OA31-092)."),
     )
 }

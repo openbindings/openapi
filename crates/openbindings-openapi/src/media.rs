@@ -15,6 +15,7 @@
 //! Otherwise a body cannot be sent. Two declared keys equal under these comparisons, and a
 //! key that is not a media type or range, carries `boundary` or holds CR or LF, make the
 //! request body unusable.
+use crate::Message;
 use crate::{Error, form_schema::Schema};
 use dynamic_openapi_client::{exact::Value, inspect::RequestBodyDescription};
 use openbindings::WorkControl;
@@ -797,7 +798,7 @@ impl RequestMedia {
         &self,
         media: Option<&str>,
         parts: Option<openbindings::JsonRef<'_>>,
-    ) -> Option<String> {
+    ) -> Option<Message> {
         let Some((sent, index)) = self.elect_key(media) else {
             return self.form_defect(media, parts).map(|defect| defect.sentence);
         };
@@ -808,10 +809,7 @@ impl RequestMedia {
             _ => return None,
         };
         if multipart && !crate::form::client_charset(sent) {
-            return Some(format!(
-                "The media type {} names a charset other than UTF-8, and the client writes multipart content only in UTF-8.",
-                crate::stop::quoted(sent)
-            ));
+            return Some(Message::from("The media type ").value(crate::stop::quoted(sent)).fixed(" names a charset other than UTF-8, and the client writes multipart content only in UTF-8."));
         }
         let mut form = self.form(index);
         form.part_media = parts;
@@ -859,48 +857,43 @@ impl RequestMedia {
     }
 
     /// The declared keys as written, each quoted, joined by `, `, as a refusal lists them.
-    pub fn keys(&self) -> String {
+    pub fn keys(&self) -> Message {
         let mut readable = self.keys.iter();
         let mut unreadable = self.unreadable_keys.iter().peekable();
-        (0..self.keys.len() + self.unreadable_keys.len())
-            .map(|position| {
+        Message::list(
+            (0..self.keys.len() + self.unreadable_keys.len()).map(|position| {
                 let name = match unreadable.next_if(|(at, _)| *at == position) {
                     Some((_, name)) => name,
                     None => &readable.next().expect("remaining declared key").written,
                 };
                 crate::stop::quoted(name)
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
+            }),
+            ", ",
+        )
     }
     /// Why no body can be sent with `media`, the binding's or `None` for the kinds' own
     /// choice, as a refusal says it, when [`Self::elect`] chooses nothing.
-    pub fn unchosen(&self, media: Option<&str>) -> String {
+    pub fn unchosen(&self, media: Option<&str>) -> Message {
         let keys = self.keys();
         if !self.unreadable_keys.is_empty() {
-            let invalid = self
-                .unreadable_keys
-                .iter()
-                .map(|(_, key)| crate::stop::quoted(key))
-                .collect::<Vec<_>>()
-                .join(", ");
-            return format!(
-                "The request body declares invalid media keys ({invalid}), so no body can be sent (OA31-035). The declared keys are {keys}."
+            let invalid = Message::list(
+                self.unreadable_keys
+                    .iter()
+                    .map(|(_, key)| crate::stop::quoted(key)),
+                ", ",
             );
+            return Message::from("The request body declares invalid media keys (")
+                .part(&invalid)
+                .fixed("), so no body can be sent (OA31-035). The declared keys are ")
+                .part(&keys)
+                .fixed(".");
         }
         if self.unusable {
-            return format!(
-                "A key of the request body's content is not a media type, carries boundary, holds CR or LF, or equals another, so no body can be sent (OA31-035); the keys are {keys}."
-            );
+            return Message::from("A key of the request body's content is not a media type, carries boundary, holds CR or LF, or equals another, so no body can be sent (OA31-035); the keys are ").part(&keys).fixed(".");
         }
         match media {
-            Some(media) => format!(
-                "The binding's media {} matches no declared request media key, or two equally specific ones (OA31-033); the keys are {keys}.",
-                crate::stop::quoted(media)
-            ),
-            None => format!(
-                "The request body's media keys do not decide the media type: there is neither a sole concrete key nor exactly one concrete JSON type (OA31-033); name one in the binding's media. The keys are {keys}."
-            ),
+            Some(media) => Message::from("The binding's media ").value(crate::stop::quoted(media)).fixed(" matches no declared request media key, or two equally specific ones (OA31-033); the keys are ").part(&keys).fixed("."),
+            None => Message::from("The request body's media keys do not decide the media type: there is neither a sole concrete key nor exactly one concrete JSON type (OA31-033); name one in the binding's media. The keys are ").part(&keys).fixed("."),
         }
     }
     pub fn retained_bytes(&self) -> usize {

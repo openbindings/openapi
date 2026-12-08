@@ -16,6 +16,7 @@
 //! The client holds every request body to its `body_bytes`, so
 //! content past it is refused here, before any challenge, and never built. Each refusal
 //! says why ([`Unsendable`]), never repeating the body's values.
+use crate::Message;
 use crate::media::{Form, Media};
 use base64::Engine as _;
 use dynamic_openapi_client::Limits;
@@ -39,11 +40,11 @@ pub(crate) enum Content {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ValueProblem {
     pub class: crate::RefusalClass,
-    pub message: String,
+    pub message: Message,
     pub limit: Option<&'static str>,
 }
-impl From<String> for ValueProblem {
-    fn from(message: String) -> Self {
+impl From<Message> for ValueProblem {
+    fn from(message: Message) -> Self {
         Self {
             message,
             class: crate::RefusalClass::CannotBeSent,
@@ -51,20 +52,20 @@ impl From<String> for ValueProblem {
         }
     }
 }
-impl From<&str> for ValueProblem {
-    fn from(message: &str) -> Self {
-        message.to_owned().into()
+impl From<&'static str> for ValueProblem {
+    fn from(message: &'static str) -> Self {
+        Message::from(message).into()
     }
 }
 impl ValueProblem {
-    pub fn excluded(message: impl Into<String>) -> Self {
+    pub fn excluded(message: impl Into<Message>) -> Self {
         Self {
             message: message.into(),
             limit: None,
             class: crate::RefusalClass::Excluded,
         }
     }
-    pub fn limited(limit: &'static str, message: String) -> Self {
+    pub fn limited(limit: &'static str, message: Message) -> Self {
         Self {
             limit: Some(limit),
             class: crate::RefusalClass::NotSupported,
@@ -121,26 +122,31 @@ impl Unsendable {
 pub(crate) fn past(setting: &'static str, bound: usize) -> ValueProblem {
     ValueProblem::limited(
         setting,
-        format!("it passes the client's {setting}, {bound}"),
+        Message::from("it passes the client's ")
+            .fixed(setting)
+            .fixed(", ")
+            .value(bound),
     )
 }
 /// The reason text under a `charset` the kinds do not send, or non-ASCII text the media
 /// type does not let through, gives (OA31-074); `None` for text that can be sent.
-pub(crate) fn charset(charset: Option<&str>, ascii: bool, utf8_by_default: bool) -> Option<String> {
+pub(crate) fn charset(
+    charset: Option<&str>,
+    ascii: bool,
+    utf8_by_default: bool,
+) -> Option<&'static str> {
     match charset {
         Some("utf-8") => None,
         Some("us-ascii") if ascii => None,
         None if utf8_by_default || ascii => None,
         Some("us-ascii") => {
-            Some("it holds non-ASCII text, which charset=us-ascii cannot carry (OA31-074)".into())
+            Some("it holds non-ASCII text, which charset=us-ascii cannot carry (OA31-074)")
         }
-        None => Some(
-            "it holds non-ASCII text, which needs charset=utf-8 in the media type (OA31-074)"
-                .into(),
-        ),
+        None => {
+            Some("it holds non-ASCII text, which needs charset=utf-8 in the media type (OA31-074)")
+        }
         Some(_) => Some(
-            "its media type names a charset other than utf-8 or us-ascii, which cannot be sent (OA31-074)"
-                .into(),
+            "its media type names a charset other than utf-8 or us-ascii, which cannot be sent (OA31-074)",
         ),
     }
 }
@@ -239,9 +245,9 @@ fn unlabelled_utf8(media: &Media) -> bool {
 /// A string's UTF-8 octets under a text media type, at most `limit` of them, or why they
 /// cannot be sent.
 fn text(media: &Media, body: JsonRef<'_>, limit: usize) -> Result<Vec<u8>, ValueProblem> {
-    let text = body.as_str().ok_or_else(|| {
-        "a text media type sends a string, and the body is not one (OA31-073)".to_owned()
-    })?;
+    let text = body
+        .as_str()
+        .ok_or("a text media type sends a string, and the body is not one (OA31-073)")?;
     if text.len() > limit {
         return Err(past("limits.body_bytes", limit));
     }
@@ -294,9 +300,7 @@ pub(crate) fn decoded(
     limit: usize,
     body_bytes: usize,
 ) -> Result<Vec<u8>, ValueProblem> {
-    let base64 = || {
-        "this media type sends the octets a string in canonical Base64 encodes, and the value is not one (OA31-073)".to_owned()
-    };
+    let base64 = || "this media type sends the octets a string in canonical Base64 encodes, and the value is not one (OA31-073)";
     let text = body
         .as_str()
         .filter(|_| body.kind() == JsonKind::String)

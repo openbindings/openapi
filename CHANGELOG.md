@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- OpenAPI invocation diagnostics and refusals expose fixed words and UTF-8 value ranges for host masking (O36, panel 11 row 9).
+
 - The range-only multipart exclusion explains that pull writes no binding and that a matching concrete `partMedia` choice admits the member (O7, OA31-078).
 
 - A non-ASCII CSV body refusal names a UTF-8 binding `media` when the selected declaration accepts it (O29, OA31-074).

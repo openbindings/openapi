@@ -1,4 +1,5 @@
 //! Local evidence from a failed invocation.
+use crate::Message;
 use crate::{Diagnostic, Refusal, RefusalClass, ResponseDiagnostics};
 use std::{error::Error, fmt};
 
@@ -17,11 +18,11 @@ pub struct OpenApiDiagnostic {
 #[derive(Debug)]
 enum Reason {
     Refusal(Refusal),
-    Failure(String),
+    Failure(Message),
 }
 
 impl OpenApiDiagnostic {
-    pub(crate) fn failure(sentence: String) -> Self {
+    pub(crate) fn failure(sentence: Message) -> Self {
         Self {
             reason: Reason::Failure(sentence),
             cause: None,
@@ -35,9 +36,11 @@ impl OpenApiDiagnostic {
         let sentence = match outcome.error() {
             Some(cause) => {
                 let cause = client_message(cause);
-                format!("The transport did not send the request. The client reports {cause}.")
+                Message::from("The transport did not send the request. The client reports ")
+                    .part(&cause)
+                    .fixed(".")
             }
-            None => "The transport did not send the request.".to_owned(),
+            None => "The transport did not send the request.".into(),
         };
         let mut why = if first_request {
             Refusal::new("transport-refused", sentence).into()
@@ -66,30 +69,31 @@ impl OpenApiDiagnostic {
         // identify a cause we can describe to a person.
         let sentence = match outcome.host_error_detail() {
             Some("DNS resolution failed") => {
-                "DNS resolution failed before the transport sent the request.".to_owned()
+                "DNS resolution failed before the transport sent the request.".into()
             }
             Some("connection refused") => {
-                "The connection was refused before the transport sent the request.".to_owned()
+                "The connection was refused before the transport sent the request.".into()
             }
             Some("TLS establishment failed") => {
-                "The transport could not establish a TLS session before sending the request."
-                    .to_owned()
+                "The transport could not establish a TLS session before sending the request.".into()
             }
             Some("connection or TLS establishment failed") => {
-                "The transport could not establish the connection or TLS session.".to_owned()
+                "The transport could not establish the connection or TLS session.".into()
             }
             Some("request deadline exceeded") => {
-                "The transport reached its request deadline.".to_owned()
+                "The transport reached its request deadline.".into()
             }
             Some("response body deadline exceeded") => {
-                "The transport reached its response body deadline.".to_owned()
+                "The transport reached its response body deadline.".into()
             }
             Some("response body delivery failed") => {
-                "The transport could not deliver the response body.".to_owned()
+                "The transport could not deliver the response body.".into()
             }
             _ => {
                 let detail = client_message(&cause);
-                format!("The HTTP exchange failed. The client reports {detail}.")
+                Message::from("The HTTP exchange failed. The client reports ")
+                    .part(&detail)
+                    .fixed(".")
             }
         };
         let mut why = Self::failure(sentence);
@@ -98,14 +102,28 @@ impl OpenApiDiagnostic {
         Some(why)
     }
 
-    pub(crate) fn stopped_redirect(&mut self, reason: &str) {
-        self.reason = Reason::Failure(format!("{self} {reason}"));
+    pub(crate) fn stopped_redirect(&mut self, reason: &Message) {
+        if let Reason::Failure(sentence) = &mut self.reason {
+            sentence.push_str(" ");
+            sentence.push(reason);
+        }
+    }
+
+    /// The fixed words and the value ranges in the displayed reason, in display order.
+    /// Mask an unstructured reason as a whole.
+    pub fn message_spans(&self) -> Option<&[crate::MessageSpan]> {
+        match &self.reason {
+            Reason::Refusal(r) => r.message_spans(),
+            Reason::Failure(sentence) => Some(sentence.spans()),
+        }
     }
 
     /// The client cause in words suitable for a host's diagnostic, including the
     /// observed lower bound and maximum when the client reported a limit.
     pub fn client_message(&self) -> Option<String> {
-        self.cause.as_deref().map(client_message)
+        self.cause
+            .as_deref()
+            .map(|cause| client_message(cause).into())
     }
 
     /// The refusal, with its stable reason code, when the call was refused.
@@ -166,7 +184,7 @@ impl Error for OpenApiDiagnostic {
 
 /// The pinned client keeps its code messages private. Describe the codes of
 /// transport and redirect outcomes without formatting document or host details.
-fn client_message(cause: &Diagnostic) -> String {
+fn client_message(cause: &Diagnostic) -> Message {
     use crate::diagnostics::{Code, DiagnosticReason, LimitKind};
     if let Some(DiagnosticReason::Limit {
         kind,
@@ -175,16 +193,21 @@ fn client_message(cause: &Diagnostic) -> String {
     }) = cause.reason()
     {
         return match kind {
-            LimitKind::BodyBytes => {
-                format!("a body of at least {actual} bytes exceeds the limit of {maximum} bytes")
-            }
-            LimitKind::Redirects => {
-                format!("at least {actual} redirects exceed the limit of {maximum}")
-            }
-            _ => format!(
-                "at least {actual} exceeds the {} limit of {maximum}",
-                client_limit(cause).unwrap_or("configured resource")
-            ),
+            LimitKind::BodyBytes => Message::from("a body of at least ")
+                .value(actual)
+                .fixed(" bytes exceeds the limit of ")
+                .value(maximum)
+                .fixed(" bytes"),
+            LimitKind::Redirects => Message::from("at least ")
+                .value(actual)
+                .fixed(" redirects exceed the limit of ")
+                .value(maximum),
+            _ => Message::from("at least ")
+                .value(actual)
+                .fixed(" exceeds the ")
+                .fixed(client_limit(cause).unwrap_or("configured resource"))
+                .fixed(" limit of ")
+                .value(maximum),
         };
     }
     if matches!(
@@ -210,7 +233,7 @@ fn client_message(cause: &Diagnostic) -> String {
         Code::Cancelled => "the local operation was cancelled",
         _ => "the client could not complete the request",
     }
-    .to_owned()
+    .into()
 }
 
 /// The client reports the dimension even when it supplies no setting hint.

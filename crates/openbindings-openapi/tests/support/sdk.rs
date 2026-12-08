@@ -96,6 +96,7 @@ pub async fn run<F: Future<Output = Result<(), InvocationError>>>(
     call: Invocation<F>,
     inputs: &[&str],
 ) -> (Vec<String>, Result<(), InvocationError>) {
+    let control = call.control();
     let (mut input, mut output) = call.split();
     let inputs: Vec<JsonValue> = inputs
         .iter()
@@ -121,7 +122,13 @@ pub async fn run<F: Future<Output = Result<(), InvocationError>>>(
         }
         (values, Err(InvocationError::transport_closed()))
     };
-    tokio::join!(sending, receiving).1
+    let result = tokio::join!(sending, receiving).1;
+    if let Some(diagnostic) = control.diagnostic()
+        && let Some(why) = diagnostic.downcast_ref()
+    {
+        check_reason(why);
+    }
+    result
 }
 
 /// The default operation invoker over `provider`, with the default evaluator.
@@ -462,7 +469,37 @@ pub fn satisfies(schema: &JsonValue, value: &str) -> bool {
 
 pub type Diagnostic = std::sync::Arc<dyn std::error::Error + Send + Sync>;
 pub fn openapi(diagnostic: &Diagnostic) -> &openbindings_openapi::OpenApiDiagnostic {
-    diagnostic.downcast_ref().expect("OpenAPI diagnostic")
+    let why = diagnostic.downcast_ref().expect("OpenAPI diagnostic");
+    check_reason(why);
+    why
+}
+
+/// Walk the displayed reason for every adapter diagnostic encountered by the call driver
+/// and conformance replay. The fixed text must come from a static string; everything
+/// between fixed pieces must be covered exactly by value spans, on UTF-8 boundaries.
+pub fn check_reason(why: &openbindings_openapi::OpenApiDiagnostic) {
+    let text = why.to_string();
+    let spans = why.message_spans().expect("adapter-built reason");
+    if let Some(refusal) = why.refusal() {
+        assert_eq!(refusal.message(), Some(text.as_str()));
+        assert_eq!(refusal.message_spans(), Some(spans));
+    }
+    let mut cursor = 0;
+    for span in spans {
+        match *span {
+            openbindings_openapi::MessageSpan::Fixed(words) => {
+                let fixed: &'static str = words;
+                assert_eq!(text.get(cursor..cursor + fixed.len()), Some(fixed));
+                cursor += fixed.len();
+            }
+            openbindings_openapi::MessageSpan::Value { start, end } => {
+                assert_eq!(cursor, start);
+                assert!(text.get(start..end).is_some());
+                cursor = end;
+            }
+        }
+    }
+    assert_eq!(cursor, text.len());
 }
 
 /// Drive the call to its terminal and read the diagnostic from that attempt.

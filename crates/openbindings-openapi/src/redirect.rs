@@ -11,6 +11,7 @@
 //! `https` to `http`, leave the 3xx as the final response. This module classifies those with
 //! the kinds' URL rules before asking the client's step, so neither a ceiling nor the
 //! client's own reading of a URL changes the outcome.
+use crate::Message;
 use dynamic_openapi_client::{
     Outcome,
     diagnostics::{Code, DiagnosticReason, LimitKind, RedirectRefusal},
@@ -28,7 +29,7 @@ pub(crate) enum End {
     Final,
     Stopped {
         origin: Option<String>,
-        reason: String,
+        reason: Message,
         cause: Option<Box<dynamic_openapi_client::Diagnostic>>,
     },
     Limit(usize, dynamic_openapi_client::Diagnostic),
@@ -137,23 +138,23 @@ fn unfollowable(sent: &PreparedRequest, outcome: &Outcome) -> Option<End> {
         _ => None,
     });
     let reason = match target.as_ref() {
-        _ if reference.is_some_and(|s| s.contains('\\')) => {
-            "Location contains a backslash".to_owned()
-        }
-        Some(u) if !matches!(u.scheme(), "http" | "https") => {
-            format!("Location uses the {} scheme", u.scheme())
-        }
+        _ if reference.is_some_and(|s| s.contains('\\')) => "Location contains a backslash".into(),
+        Some(u) if !matches!(u.scheme(), "http" | "https") => Message::from("Location uses the ")
+            .value(u.scheme())
+            .fixed(" scheme"),
         Some(u) if !u.username().is_empty() || u.password().is_some() => {
-            "Location contains userinfo".to_owned()
+            "Location contains userinfo".into()
         }
         Some(u) if sent.target().starts_with("https:") && u.scheme() == "http" => {
-            "Location changes HTTPS to HTTP".to_owned()
+            "Location changes HTTPS to HTTP".into()
         }
-        _ => "Location does not resolve to a sendable URI".to_owned(),
+        _ => "Location does not resolve to a sendable URI".into(),
     };
     Some(End::Stopped {
         origin,
-        reason: format!("The redirect was not followed because {reason} (OA31-113)."),
+        reason: Message::from("The redirect was not followed because ")
+            .part(&reason)
+            .fixed(" (OA31-113)."),
         cause: None,
     })
 }

@@ -6,6 +6,7 @@
 //! [`crate::OpenApiDiagnostic`] gives a host outside that record. Every other early
 //! completion, a context challenge, cancellation or an absent binding, is its portable
 //! error as it is.
+use crate::Message;
 use openbindings_invocation::InvocationError;
 
 /// A host-side refusal class from OA31-135.
@@ -47,7 +48,7 @@ impl RefusalClass {
 pub struct Refusal {
     code: &'static str,
     class: Option<RefusalClass>,
-    message: Option<String>,
+    message: Option<Message>,
     pub(crate) limit: Option<&'static str>,
 }
 impl Refusal {
@@ -64,9 +65,13 @@ impl Refusal {
     pub fn message(&self) -> Option<&str> {
         self.message.as_deref()
     }
+    /// The fixed words and the value ranges in `message()`, in display order.
+    pub fn message_spans(&self) -> Option<&[crate::MessageSpan]> {
+        self.message.as_ref().map(Message::spans)
+    }
     /// The message, or the code when there is none.
     pub(crate) fn sentence(&self) -> String {
-        self.message.clone().unwrap_or_else(|| self.code.to_owned())
+        self.message().unwrap_or(self.code).to_owned()
     }
 }
 impl std::fmt::Display for Refusal {
@@ -89,12 +94,12 @@ pub(crate) enum Stop {
     Ended(InvocationError),
 }
 /// A refusal before any request, for `reason`, with a message naming what failed.
-pub(crate) fn refused_because(reason: &'static str, message: String) -> Stop {
+pub(crate) fn refused_because(reason: &'static str, message: Message) -> Stop {
     Stop::Refused(Refusal::new(reason, message))
 }
 
 impl Refusal {
-    pub(crate) fn new(reason: &'static str, message: String) -> Self {
+    pub(crate) fn new(reason: &'static str, message: Message) -> Self {
         use RefusalClass::*;
         let class = match reason {
             "binding-data-invalid"
@@ -178,7 +183,7 @@ impl Refusal {
 }
 
 /// Record a class for a reason shared by refusals with different causes.
-pub(crate) fn classified(reason: &'static str, message: String, class: RefusalClass) -> Stop {
+pub(crate) fn classified(reason: &'static str, message: Message, class: RefusalClass) -> Stop {
     Stop::Refused(Refusal {
         code: reason,
         class: Some(class),

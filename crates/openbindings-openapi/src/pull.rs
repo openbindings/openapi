@@ -12,6 +12,7 @@ mod renames;
 mod targets;
 mod through;
 
+use crate::Message;
 use crate::{
     Error, ErrorKind, OpenApi, analysis,
     binding::{BindingData, Slot, Unacted},
@@ -2673,7 +2674,7 @@ impl<'a> Pull<'a> {
                 };
                 let mut message = projection::loss_message(code).to_owned();
                 if let Some(cause) = needs.as_ref().and_then(|n| n.sentence()) {
-                    message = cause;
+                    message = cause.into();
                 } else if *code == projection::BODY_LOSS
                     && let Some(reason) = &body_reason
                 {
@@ -2784,7 +2785,7 @@ impl<'a> Pull<'a> {
     /// declarations show of it: the parameter a list holds twice, what makes each security
     /// alternative unusable, and what the declarations it depends on need that this
     /// implementation was not given.
-    fn explained(&self, unit: &analysis::Unit, reason: &str) -> Result<String, Error> {
+    fn explained(&self, unit: &analysis::Unit, reason: &str) -> Result<Message, Error> {
         explained(self.prepared, unit, reason, self.control)
     }
     /// An implementation-unsupported omission of one target, or an exclusion when a kind
@@ -3301,7 +3302,7 @@ pub(crate) fn explained(
     unit: &analysis::Unit,
     reason: &str,
     control: &dyn WorkControl,
-) -> Result<String, Error> {
+) -> Result<Message, Error> {
     explain_with_resources(prepared, unit, reason, control).map(|(message, _)| message)
 }
 
@@ -3310,7 +3311,7 @@ fn explain_with_resources(
     unit: &analysis::Unit,
     reason: &str,
     control: &dyn WorkControl,
-) -> Result<(String, crate::needs::Needs), Error> {
+) -> Result<(Message, crate::needs::Needs), Error> {
     let document = &prepared.document;
     let operation = &unit.operation;
     let needs = crate::needs::of_target(document, operation, prepared.kind, control)?;
@@ -3319,10 +3320,10 @@ fn explain_with_resources(
     {
         return Ok((cause, needs));
     }
-    let mut message = profile_message(reason).to_owned();
-    let mut add = |said: &str| {
-        message.push(' ');
-        message.push_str(said);
+    let mut message = Message::from(profile_message(reason));
+    let mut add = |said: &Message| {
+        message.push_str(" ");
+        message.push(said);
     };
     match reason {
         "operation-responses-absent" => {
@@ -3330,10 +3331,7 @@ fn explain_with_resources(
                 && let Some(spelling) = reference.as_str()
             {
                 return Ok((
-                    format!(
-                        r#"The Operation Object holds "$ref": {}, which OpenAPI 3.0 does not define there, so it is ignored and the operation lacks its required responses field (OA30-009)."#,
-                        crate::stop::quoted(&crate::needs::without_userinfo(spelling))
-                    ),
+                    Message::from(r#"The Operation Object holds "$ref": "#).value(crate::stop::quoted(&crate::needs::without_userinfo(spelling))).fixed(r#", which OpenAPI 3.0 does not define there, so it is ignored and the operation lacks its required responses field (OA30-009)."#),
                     needs,
                 ));
             }
@@ -3341,9 +3339,7 @@ fn explain_with_resources(
         "path-template-ambiguous" => {
             if let Some(paths) = &unit.conflicting_paths {
                 return Ok((
-                    format!(
-                        "The Paths keys {paths} are equal once template names are disregarded. No binding can call these paths (OA31-027)."
-                    ),
+                    Message::from("The Paths keys ").part(paths).fixed(" are equal once template names are disregarded. No binding can call these paths (OA31-027)."),
                     needs,
                 ));
             }
@@ -3351,7 +3347,7 @@ fn explain_with_resources(
         "path-dot-segment-unusable" => {
             let path = operation.path();
             let cause = if path.contains('\\') {
-                "a backslash".to_owned()
+                "a backslash".into()
             } else {
                 let segment = path
                     .split('/')
@@ -3362,13 +3358,16 @@ fn explain_with_resources(
                         )
                     })
                     .unwrap_or_default();
-                format!("the dot segment {}", crate::stop::quoted(segment))
+                Message::from("the dot segment ").value(crate::stop::quoted(segment))
             };
             return Ok((
-                format!(
-                    "The Paths key {} contains {cause}, which the URL parser changes. No binding can call this path (OA31-027).",
-                    crate::stop::quoted(path)
-                ),
+                Message::from("The Paths key ")
+                    .value(crate::stop::quoted(path))
+                    .fixed(" contains ")
+                    .part(&cause)
+                    .fixed(
+                        ", which the URL parser changes. No binding can call this path (OA31-027).",
+                    ),
                 needs,
             ));
         }
@@ -3394,10 +3393,11 @@ fn explain_with_resources(
                     .find(|p| p.required() && analysis::array_cookie(document, prepared.kind, p))
             {
                 return Ok((
-                    format!(
-                        "The required cookie parameter {} is an array and cannot be sent as a single cookie pair (OA31-072).",
-                        crate::stop::quoted(param.name())
-                    ),
+                    Message::from("The required cookie parameter ")
+                        .value(crate::stop::quoted(param.name()))
+                        .fixed(
+                            " is an array and cannot be sent as a single cookie pair (OA31-072).",
+                        ),
                     Default::default(),
                 ));
             }
@@ -3413,11 +3413,11 @@ fn explain_with_resources(
                             .find(|(key, _)| crate::media::ResponseMedia::key(key).is_none())
                     {
                         return Ok((
-                            format!(
-                                "Response {} declares the unusable media key {} (OA31-105).",
-                                response.status,
-                                crate::stop::quoted(key)
-                            ),
+                            Message::from("Response ")
+                                .value(&response.status)
+                                .fixed(" declares the unusable media key ")
+                                .value(crate::stop::quoted(key))
+                                .fixed(" (OA31-105)."),
                             Default::default(),
                         ));
                     }
@@ -3428,7 +3428,7 @@ fn explain_with_resources(
             if let Err(diagnostic) = operation.describe()
                 && let Some(said) = analysis::response_defect(document, operation, &diagnostic)
             {
-                return Ok((said.to_owned(), needs));
+                return Ok((said.into(), needs));
             }
         }
         "security-alternative-unusable" | "security-scheme-excluded" | "security-unimplemented" => {
@@ -3458,17 +3458,11 @@ fn explain_with_resources(
             }
             CHARSET_UNSENDABLE => {
                 if let Some(key) = body.unsendable_charset() {
-                    add(&format!(
-                        "The first such key is {}.",
-                        crate::stop::quoted(key)
-                    ));
+                    add(&Message::from("The first such key is ").value(crate::stop::quoted(key)).fixed("."));
                 }
             }
             "request-media-unchosen" | MEDIA_UNUSABLE => return Ok((body.unchosen(None), needs)),
-            "request-media-unimplemented" => add(&format!(
-                "The client cannot read one of its keys as a media type, such as one holding * in a token; the keys are {}.",
-                body.keys()
-            )),
+            "request-media-unimplemented" => add(&Message::from("The client cannot read one of its keys as a media type, such as one holding * in a token; the keys are ").part(&body.keys()).fixed(".")),
             _ => {}
         }
     }

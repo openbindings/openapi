@@ -18,7 +18,10 @@ mod form;
 mod form_schema;
 mod invocation;
 mod media;
+mod message;
 mod naming;
+use message::Message;
+pub use message::MessageSpan;
 mod needs;
 mod projection;
 mod pull;
@@ -223,7 +226,7 @@ pub enum ErrorKind {
 pub struct Error {
     kind: ErrorKind,
     code: &'static str,
-    message: Option<String>,
+    message: Option<Message>,
     limit: Option<&'static str>,
 }
 impl Error {
