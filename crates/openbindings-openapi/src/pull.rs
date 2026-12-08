@@ -1154,19 +1154,7 @@ impl<'a> Pull<'a> {
                         ]))?);
                     }
                     if unit.deprecated() {
-                        let (path, method) = unit.target();
-                        let notice = object(BTreeMap::from([
-                            ("code", text(&crate::qualified("deprecated-operation"))?),
-                            (
-                                "message",
-                                text(&format!(
-                                    "The source marks {} {path} deprecated.",
-                                    method.to_ascii_uppercase()
-                                ))?,
-                            ),
-                            ("details", Json(unit.binding.text().to_owned())),
-                        ]))?;
-                        notices.push(notice);
+                        notices.push(deprecation_notice(unit, true)?);
                     }
                     if let Some(Ok(projection)) = &self.projections[index] {
                         if let Ok(profile) = &unit.profile
@@ -2545,6 +2533,9 @@ impl<'a> Pull<'a> {
             ("binding", text(&binding_key)?),
             ("operation", text(&realized)?),
         ]);
+        if unit.deprecated() {
+            entry.insert("notices", array(vec![deprecation_notice(unit, false)?])?);
+        }
         if reused {
             entry.insert("reused", Json::boolean(true));
         }
@@ -3734,6 +3725,24 @@ fn schema_changes(
         return format!("The operation gains an {side}.");
     };
     schema_differences(&format!("The operation's {side}"), old, new, control)
+}
+
+fn deprecation_notice(unit: &analysis::Unit, include_target: bool) -> Result<Json, Error> {
+    let (path, method) = unit.target();
+    let mut notice = BTreeMap::from([
+        ("code", text(&crate::qualified("deprecated-operation"))?),
+        (
+            "message",
+            text(&format!(
+                "The source marks {} {path} deprecated.",
+                method.to_ascii_uppercase()
+            ))?,
+        ),
+    ]);
+    if include_target {
+        notice.insert("details", Json(unit.binding.text().to_owned()));
+    }
+    object(notice)
 }
 
 /// Report JSON Pointers relative to the two schemas. Keep the changed required

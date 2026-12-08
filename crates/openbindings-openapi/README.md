@@ -1960,7 +1960,7 @@ The author decides whether to mark an existing operation or binding deprecated
 | A binding whose selected success media matches no applicable content key | `stale` with a repair proposal and a `response-media-unmatched` notice explaining that every call is refused under OA31-105 |
 | A binding for which pull finds no matching target | `unmatched`, `target-absent` |
 | Any other data | `unmatched`, `binding-data-unrecognized` |
-| A target the source marks `deprecated: true` | `notices` includes `openbindings.openapi.deprecated-operation` |
+| A target the source marks `deprecated: true` | `notices` includes `openbindings.openapi.deprecated-operation` on added and existing binding entries |
 | An authored member map that leaves out declared parameters | `notices` includes one `openbindings.openapi.parameters-not-mapped` notice listing the parameters by location and name |
 | A target whose success response declares `Set-Cookie` | `notices` includes `openbindings.openapi.response-cookie-not-projected`. If the output map already names `Set-Cookie`, `openbindings.openapi.output-header-unexposed` carries the context guidance. |
 
