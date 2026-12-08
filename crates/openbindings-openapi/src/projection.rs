@@ -1430,12 +1430,13 @@ impl<'a> Projector<'a> {
         &self,
         location: &'static str,
         name: &str,
+        member: &str,
         value: &J,
         profile: &Profile,
     ) -> Option<String> {
         let value =
             JsonValue::parse_with_limits(value.text(), crate::admitted_json_limits()).ok()?;
-        let native = crate::request::Native::one(location, name, value.view());
+        let native = crate::request::Native::one(location, name, member, value.view());
         match crate::request::constants(&native, profile, &self.limits, self.control) {
             Err(crate::stop::Stop::Refused(refusal)) => Some(refusal.sentence()),
             _ => None,
@@ -2509,6 +2510,7 @@ impl<'a> Projector<'a> {
             required: bool,
             /// The member schema, or the constant that fills the slot.
             schema: Result<J, J>,
+            refused: Option<(J, String)>,
             /// The member schema's own loss and the keys it refers to directly.
             own: (bool, BTreeSet<String>),
         }
@@ -2628,22 +2630,18 @@ impl<'a> Projector<'a> {
             };
             // A constant is written only when a call could send it: tested as a call tests
             // a member map's constants, a constant it would refuse stays the caller's member.
-            let constant = match constant {
-                Some(constant) => {
-                    match self.refused_constant(location, param.name(), &constant, profile) {
-                        Some(refused) => {
-                            unsent_constants.push(Dropped {
-                                location,
-                                name: param.name().to_owned(),
-                                rule: None,
-                                why: refused,
-                            });
-                            None
-                        }
-                        None => Some(constant),
-                    }
-                }
-                None => None,
+            let (constant, refused) = match constant {
+                Some(value) => match self.refused_constant(
+                    location,
+                    param.name(),
+                    param.name(),
+                    &value,
+                    profile,
+                ) {
+                    Some(reason) => (None, Some((value, reason))),
+                    None => (Some(value), None),
+                },
+                None => (None, None),
             };
             let mut own = Emit::default();
             let schema = match constant {
@@ -2692,6 +2690,7 @@ impl<'a> Projector<'a> {
                 name: param.name().to_owned(),
                 required: param.required(),
                 schema,
+                refused,
                 own: emit.fold(own),
             });
         }
@@ -2733,6 +2732,21 @@ impl<'a> Projector<'a> {
             let value = match p.schema {
                 Ok(schema) => {
                     let member = names.remove(&i).unwrap_or_default();
+                    if let Some((constant, mut why)) = p.refused {
+                        let location = LOCATIONS[p.location];
+                        if member != p.name {
+                            // The caller's member was qualified to avoid a collision.
+                            why = self
+                                .refused_constant(location, &p.name, &member, &constant, profile)
+                                .unwrap_or(why);
+                        }
+                        unsent_constants.push(Dropped {
+                            location,
+                            name: p.name.clone(),
+                            rule: None,
+                            why,
+                        });
+                    }
                     members.push((member.clone(), schema, p.required, p.own));
                     J::Str(member)
                 }

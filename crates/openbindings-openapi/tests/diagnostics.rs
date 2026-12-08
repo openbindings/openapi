@@ -852,7 +852,7 @@ async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
             search.clone(),
             None,
             Some(r#"{"query":{"q":"x","sort":["secret one"]}}"#),
-            "The query parameter \"sort\" holds a value that cannot be sent: /query/sort/0 holds a space, which reads as a delimiter of spaceDelimited (OA31-067).",
+            "The query parameter \"sort\" holds a value that cannot be sent: the item at /query/sort/0 holds a space, which reads as a delimiter of spaceDelimited (OA31-067).",
             "secret one",
         ),
         (

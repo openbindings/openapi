@@ -517,6 +517,12 @@ async fn a_constant_a_call_would_refuse_stays_a_member_and_is_disclosed() {
                 "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"const": ""}}],
                 "responses": empty()
             }},
+            "/search/{tags}": {"get": {
+                "parameters": [
+                    {"in":"path","name":"tags","required":true,"schema":{"type":"string"}},
+                    {"in":"query","name":"tags","required":true,"style":"spaceDelimited","schema":{"const":["a b"]}}
+                ], "responses":empty()
+            }},
             "/dialect": {"get": {
                 "parameters": [{"name": "colour", "in": "query", "required": true, "schema": {
                     "$schema": "https://example.test/other-dialect", "const": "blue"
@@ -532,9 +538,15 @@ async fn a_constant_a_call_would_refuse_stays_a_member_and_is_disclosed() {
     for (key, member, location) in [
         ("get_params", "mode", "query"),
         ("get_items_id", "id", "path"),
+        ("get_search_tags", "tags", "query"),
     ] {
         let binding = &wire["additions"]["bindings"][format!("{key}.{}", sdk::SOURCE)];
-        assert_eq!(binding["data"]["input"][location][member], member, "{wire}");
+        let mapped = if key == "get_search_tags" {
+            "query_tags"
+        } else {
+            member
+        };
+        assert_eq!(binding["data"]["input"][location][member], mapped, "{wire}");
         let entry = added(&wire["report"], key);
         let loss = entry["lossy"]
             .as_array()
@@ -542,6 +554,15 @@ async fn a_constant_a_call_would_refuse_stays_a_member_and_is_disclosed() {
             .iter()
             .find(|l| l["reasonCode"] == "openbindings.openapi.parameter-constant-unsendable")
             .unwrap_or_else(|| panic!("{entry}"));
+        if key == "get_search_tags" {
+            assert!(
+                loss["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("the item at /query_tags/0 holds a space"),
+                "{loss}"
+            );
+        }
         assert_eq!(loss["details"]["in"], location);
         assert_eq!(loss["details"]["name"], member);
     }

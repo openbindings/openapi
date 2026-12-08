@@ -486,17 +486,17 @@ async fn query_delimiter_refusals_identify_the_one_item_or_member() {
         (
             "spaceDelimited",
             json!(["secret%20value"]),
-            "/a~1b/0 holds %20 under allowReserved",
+            "the item at /a~1b/0 holds %20 under allowReserved",
         ),
         (
             "pipeDelimited",
             json!({"p/q":"secret|value"}),
-            "/a~1b/p~1q holds |",
+            "the item at /a~1b/p~1q holds |",
         ),
         (
             "pipeDelimited",
             json!({"~key":"secret%7cvalue"}),
-            "/a~1b/~0key holds %7C under allowReserved",
+            "the item at /a~1b/~0key holds %7C under allowReserved",
         ),
         (
             "deepObject",
@@ -506,7 +506,7 @@ async fn query_delimiter_refusals_identify_the_one_item_or_member() {
         (
             "form",
             json!({"tag":"secret,value"}),
-            "/a~1b/tag holds a comma under allowReserved",
+            "the item at /a~1b/tag holds a comma under allowReserved",
         ),
         (
             "spaceDelimited",
@@ -534,4 +534,24 @@ async fn query_delimiter_refusals_identify_the_one_item_or_member() {
             "{message}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_query_style_refusal_identifies_a_constant_in_binding_data() {
+    let mut api = document("3.1.2");
+    api["paths"]["/labels"]["get"]["parameters"][0]["style"] = json!("spaceDelimited");
+    let data = sdk::source_data(&api, None);
+    let binding =
+        json!({"path":"/labels","method":"get","input":{"query":{"tags":{"const":["a b"]}}}});
+    let request = sdk::request(KIND_31, &data, &binding, None);
+    let call = OpenApi::default().call_result(&request, None).await;
+    let Ok(Call::Refused(why)) = call else {
+        panic!("{call:?}")
+    };
+    assert!(
+        why.message().unwrap().contains(
+            "the item in the binding's constant at /input/query/tags/const/0 holds a space"
+        ),
+        "{why}"
+    );
 }

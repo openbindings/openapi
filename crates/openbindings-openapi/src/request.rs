@@ -204,9 +204,9 @@ pub(crate) struct Native<'a> {
 }
 impl<'a> Native<'a> {
     /// A native request of one parameter and no body.
-    pub fn one(location: &'static str, name: &'a str, value: JsonRef<'a>) -> Self {
+    pub fn one(location: &'static str, name: &'a str, member: &'a str, value: JsonRef<'a>) -> Self {
         Self {
-            parameters: vec![(location, name, value, ParameterInput::Constant)],
+            parameters: vec![(location, name, value, ParameterInput::Member(member))],
             body: None,
             body_at: None,
         }
@@ -1290,14 +1290,18 @@ fn query_problem(
             _ => "an undefined value",
         };
         return Some(ValueProblem::excluded(
-            Message::from("the value at ")
-                .value(origin.query_pointer(name))
-                .fixed(" is ")
-                .fixed(kind)
-                .fixed(", and ")
-                .fixed(style)
-                .fixed(needs)
-                .fixed(" (OA31-059)"),
+            Message::from(if matches!(origin, ParameterInput::Constant) {
+                "the binding's constant at "
+            } else {
+                "the value at "
+            })
+            .value(origin.query_pointer(name))
+            .fixed(" is ")
+            .fixed(kind)
+            .fixed(", and ")
+            .fixed(style)
+            .fixed(needs)
+            .fixed(" (OA31-059)"),
         ));
     }
     let triple = |text: &str, hex: &[u8]| {
@@ -1322,7 +1326,12 @@ fn query_problem(
         _ => None,
     };
     let issue = |token: &str, key, delimiter: &'static str| {
-        let lead = if key { "the member name at " } else { "" };
+        let lead = match (key, origin) {
+            (true, ParameterInput::Constant) => "the member name in the binding's constant at ",
+            (false, ParameterInput::Constant) => "the item in the binding's constant at ",
+            (true, _) => "the member name at ",
+            (false, _) => "the item at ",
+        };
         Message::from(lead)
             .value(format!(
                 "{}/{}",
