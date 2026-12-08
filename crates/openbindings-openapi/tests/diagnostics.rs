@@ -877,7 +877,7 @@ async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
             json!({"path": "/search", "method": "get", "output": "$.secret"}),
             None,
             Some("{}"),
-            "The binding's output is a JSONata expression, which this implementation does not evaluate, so it cannot act on the binding.",
+            "The binding's output is a JSONata expression, which this implementation does not evaluate, so it cannot act on the binding. An output member map places the response value under a member, spreads an object's members with \"*\", and takes header members (OA31-045). A member map evaluates nothing, so it cannot unwrap a member or compute a value.",
             "$.secret",
         ),
         (

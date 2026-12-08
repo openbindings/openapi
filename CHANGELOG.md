@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- A refused JSONata input or output expression describes what a member map in that position can express (O26, OA31-043, OA31-045).
+
 - When a 3.0 Operation Object holds `$ref` and lacks `responses`, the exclusion names the ignored member and its value in one sentence (O4, OA30-009).
 
 - Pull bounds reference layout rebuilds, skips Operation Objects used as reference targets, and keeps independent operations when inferred layouts reach the client limit (A4, OA31-020).

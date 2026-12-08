@@ -640,6 +640,8 @@ fn unacted_refusal(data: openbindings::JsonRef<'_>, unacted: Unacted) -> Stop {
                 .is_some_and(|v| v.kind() == openbindings::JsonKind::String)
         })
         .collect();
+    let input = members.contains(&"input");
+    let output = members.contains(&"output");
     let (members, verb) = match members.as_slice() {
         [one] => ((*one).to_owned(), "is a JSONata expression"),
         [first, second] => (format!("{first} and {second}"), "are JSONata expressions"),
@@ -648,12 +650,21 @@ fn unacted_refusal(data: openbindings::JsonRef<'_>, unacted: Unacted) -> Stop {
             "are JSONata expressions",
         ),
     };
-    refused_because(
-        unacted.reason(),
-        format!(
-            "The binding's {members} {verb}, which this implementation does not evaluate, so it cannot act on the binding."
-        ),
-    )
+    let mut message = format!(
+        "The binding's {members} {verb}, which this implementation does not evaluate, so it cannot act on the binding."
+    );
+    if input {
+        message.push_str(r#" An input member map fills request slots from top-level members or constants and gathers remaining members with "*" (OA31-043)."#);
+    }
+    if output {
+        message.push_str(r#" An output member map places the response value under a member, spreads an object's members with "*", and takes header members (OA31-045)."#);
+    }
+    if input || output {
+        message.push_str(
+            " A member map evaluates nothing, so it cannot unwrap a member or compute a value.",
+        );
+    }
+    refused_because(unacted.reason(), message)
 }
 
 /// Elect an effective server from the caller's `server`, or the challenge or refusal the
