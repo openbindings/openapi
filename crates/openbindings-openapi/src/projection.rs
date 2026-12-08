@@ -2183,7 +2183,7 @@ impl<'a> Projector<'a> {
         let mut properties = Vec::new();
         for name in &shape.nested {
             let message = format!(
-                "The member {} of {label} admits only arrays, objects or null. A style cannot write that member value (OA31-059).",
+                "The member {} of {label} admits only arrays, objects or null. Its style cannot write it (OA31-059).",
                 crate::stop::quoted(name)
             );
             self.charge(message.len())?;

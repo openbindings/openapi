@@ -847,7 +847,7 @@ async fn diagnostics_say_why_a_response_could_not_become_a_value() {
                 "caf\u{e9}",
                 vec![("content-type", "text/plain; charset=iso-8859-1".to_owned())],
             ),
-            "its charset is neither utf-8 nor us-ascii (OA31-074)",
+            "its charset is neither utf-8 nor us-ascii (OA31-121)",
         ),
         (
             "two media types",

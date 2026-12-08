@@ -268,7 +268,8 @@ pub(crate) struct DeclarationDefect {
 /// client cannot describe the target: a reference into a supplied document with no target
 /// or of another kind, a reference cycle, a declaration that is not an object, a `name` or
 /// `in` that is not a string, an `in` naming no location, a path parameter whose `required`
-/// is not `true` (OA31-023), or a path parameter no template expression of the path names
+/// is not `true`, or content declared beside schema, with no key, multiple keys, or a media range
+/// (OA31-023), or a path parameter no template expression of the path names
 /// (OA31-031). A reference into a document that was not supplied is no defect of the
 /// declaration but a resource this implementation was not given, and a Path Item parameter
 /// the Operation overrides is not effective. `None` when no such defect is found.

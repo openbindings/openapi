@@ -3237,88 +3237,107 @@ async fn a_media_mismatch_uses_the_status_declaration_and_the_projected_outputs(
             r#"Set responseMedia to "{declared}; profile=v2" and check the operation's output."#
         );
         let undeclared = "The service sent a media type its description does not declare for this status. Changing the binding cannot supply that declaration (OA31-105).";
-        for (path, status, received, remedy) in [
+        for (path, status, selected, received, remedy) in [
             (
                 "same",
                 200,
+                "application/json",
                 declared,
                 "Remove responseMedia to accept the declared media that share this output.",
             ),
             (
                 "separate",
                 201,
+                "application/json",
                 declared,
                 "Remove responseMedia to accept the declared media that share this output.",
             ),
-            ("same", 200, "text/csv", undeclared),
+            ("same", 200, "application/json", "text/csv", undeclared),
             (
                 "charset",
                 200,
+                "application/json",
                 "text/plain; charset=iso-8859-1",
-                "its charset is neither utf-8 nor us-ascii (OA31-074) (OA31-121).",
+                "its charset is neither utf-8 nor us-ascii (OA31-121).",
             ),
             (
                 "charset",
                 200,
+                "application/json",
                 "text/plain",
                 r#"Set responseMedia to "text/plain" and check the operation's output."#,
             ),
             (
                 "profile",
                 200,
+                "application/json",
                 "text/html; charset=utf-8; profile=v2",
                 r#"Set responseMedia to "text/html; charset=utf-8" and check the operation's output."#,
             ),
-            ("range", 200, declared, undeclared),
-            ("range", 201, declared, different.as_str()),
-            ("range", 201, "text/plain", undeclared),
+            ("range", 200, "application/json", declared, undeclared),
+            (
+                "range",
+                201,
+                "application/json",
+                declared,
+                different.as_str(),
+            ),
+            ("range", 201, "application/json", "text/plain", undeclared),
             (
                 "fallback",
                 201,
+                "application/json",
                 "application/vnd.stock+json; charset=utf-8; profile=v2",
                 profile.as_str(),
             ),
             (
                 "fallback",
                 201,
+                "application/json",
                 "application/vnd.stock+json; profile=v1",
                 different.as_str(),
             ),
+            (
+                "charset",
+                200,
+                "text/plain; charset=utf-8",
+                "text/plain; charset=iso-8859-1",
+                "its charset is neither utf-8 nor us-ascii (OA31-121).",
+            ),
+            (
+                "charset",
+                200,
+                "text/plain; charset=utf-8",
+                "text/plain",
+                r#"Only the media parameters differ. To accept this response, set responseMedia to "text/plain"."#,
+            ),
         ] {
             let binding = format!("get_{path}.api");
-            for selected in if path == "charset" {
-                &["application/json", "text/plain; charset=utf-8"][..]
-            } else {
-                &["application/json"]
-            } {
-                let held = edit(
-                    &pulled.document,
-                    &[Edit::set(
-                        &["bindings", &binding, "data", "responseMedia"],
-                        value(&json!(selected)),
-                    )],
-                );
-                let provider = OpenApi::default()
-                    .with_transport(host(Seen::default(), reply(status, Some(received), "42")));
-                let (result, diagnostic) =
-                    sdk::diagnosed(&provider, BindingRequest::new(held, &binding), &["{}"]).await;
-                assert_eq!(
-                    result.unwrap_err().code(),
-                    openbindings_openapi::CODE_RESPONSE
-                );
-                let diagnostic = diagnostic.unwrap();
-                assert_eq!(
-                    sdk::openapi(&diagnostic).response_reason().unwrap().code(),
-                    "response-media-mismatch"
-                );
-                let message = diagnostic.to_string();
-                assert!(
-                    message.contains(received) && message.ends_with(if *selected == "text/plain; charset=utf-8" && received == "text/plain" {
-                        r#"Only the media parameters differ. To accept this response, set responseMedia to "text/plain"."#
-                    } else { remedy }),
-                    "{message}"
-                );
-            }
+            let held = edit(
+                &pulled.document,
+                &[Edit::set(
+                    &["bindings", &binding, "data", "responseMedia"],
+                    value(&json!(selected)),
+                )],
+            );
+            let provider = OpenApi::default()
+                .with_transport(host(Seen::default(), reply(status, Some(received), "42")));
+            let (result, diagnostic) =
+                sdk::diagnosed(&provider, BindingRequest::new(held, &binding), &["{}"]).await;
+            assert_eq!(
+                result.unwrap_err().code(),
+                openbindings_openapi::CODE_RESPONSE
+            );
+            let diagnostic = diagnostic.unwrap();
+            assert_eq!(
+                sdk::openapi(&diagnostic).response_reason().unwrap().code(),
+                "response-media-mismatch"
+            );
+            let message = diagnostic.to_string();
+            assert!(
+                message.contains(received) && message.ends_with(remedy),
+                "{message}"
+            );
         }
     }
 }

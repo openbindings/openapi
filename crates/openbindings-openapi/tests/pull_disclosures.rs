@@ -2022,7 +2022,7 @@ async fn an_omission_explains_the_unusable_effective_servers() {
         let row = omitted(&report(kind, &document).await, "/paths/~1agent/get");
         let message = row["message"].as_str().unwrap();
         assert!(
-            message.contains("https://{agent_url}") && message.contains("OA31-091, OA31-093"),
+            message.contains(r#"The server "https://{agent_url}" cannot be used: a server variable default contains a brace (OA31-091, OA31-093)."#),
             "{message}"
         );
         assert!(
@@ -2119,6 +2119,98 @@ async fn schema_cookies_disclose_unsendable_collections() {
                     .as_str()
                     .unwrap()
                     .contains("OA31-072, OA31-133")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_required_path_parameter_needs_one_concrete_content_type() {
+    for (kind, version) in [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")] {
+        let target = |key: &str| {
+            json!({"delete":{"parameters":[{
+            "in":"path","name":"id","required":true,"content":{(key):{"schema":{"type":"string"}}}
+        }],"responses":empty()}})
+        };
+        let doc = description(
+            version,
+            json!({
+                "/reports/{id}":target("*/*"), "/ok/{id}":target("application/json; charset=utf-8")
+            }),
+            json!({}),
+        );
+        let data = sdk::source_data(&doc, None);
+        let rows = report(kind, &doc).await;
+        let bad = omitted(&rows, "/paths/~1reports~1{id}/delete");
+        assert_eq!(bad["rule"], "OA31-023");
+        assert_eq!(bad["status"], "excluded");
+        added(&rows, "delete_ok_id");
+        let request = sdk::request(
+            kind,
+            &data,
+            &json!({"path":"/reports/{id}", "method":"delete"}),
+            None,
+        );
+        use sdk::{Call, TestCall};
+        let Ok(Call::Refused(refusal)) = OpenApi::default().call_result(&request, None).await
+        else {
+            panic!("expected a declaration refusal");
+        };
+        assert_eq!(refusal.code(), "parameter-declaration-unusable");
+        assert_eq!(
+            refusal.class(),
+            Some(openbindings_openapi::RefusalClass::Unusable)
+        );
+        assert_eq!(refusal.message(), bad["message"].as_str());
+    }
+}
+
+#[tokio::test]
+async fn simple_header_and_form_styles_narrow_objects_and_exclude_required_nested_values() {
+    for (kind, version) in [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")] {
+        let schema = json!({"type":"object","properties":{"sort":{"type":"array","items":{"type":"string"}},"page":{"type":"integer"}}});
+        let mut required = schema.clone();
+        required["required"] = json!(["sort"]);
+        let doc = description(
+            version,
+            json!({
+                "/pages":{"post":{"operationId":"pages","parameters":[{"in":"header","name":"Page","schema":schema}],
+                    "requestBody":{"content":{"application/x-www-form-urlencoded":{
+                        "schema":{"type":"object","properties":{"filter":schema}},
+                        "encoding":{"filter":{"style":"form"}}
+                    }}},"responses":empty()}},
+                "/required":{"get":{"parameters":[{"in":"query","name":"page","required":true,"style":"form","schema":required}],"responses":empty()}}
+            }),
+            json!({}),
+        );
+        let result = sdk::result_json(
+            &sdk::pulled(&OpenApi::default(), kind, &sdk::source_data(&doc, None)).await,
+        );
+        let excluded = omitted(&result["report"], "/paths/~1required/get");
+        assert_eq!(
+            excluded["reasonCode"],
+            "openbindings.openapi.required-style-value-unsendable"
+        );
+        assert_eq!(excluded["status"], "excluded");
+        let entry = added(&result["report"], "pages");
+        for pointer in ["/Page/sort", "/payload/filter/sort"] {
+            assert!(
+                entry["lossy"].as_array().unwrap().iter().any(
+                    |note| note["details"]["inputPointer"] == pointer
+                        && note["reasonCode"] == "openbindings.openapi.style-member-not-sendable"
+                        && note["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("Its style cannot write it")
+                ),
+                "{entry}"
+            );
+        }
+        let input = &result["additions"]["operations"]["pages"]["input"]["properties"];
+        for field in ["Page", "payload"] {
+            assert!(
+                input[field].to_string().contains(r#""sort":false"#),
+                "{input}"
             );
         }
     }

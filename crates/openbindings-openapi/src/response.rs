@@ -672,7 +672,7 @@ impl<'a> MediaType<'a> {
             Some(s)
                 if !s.eq_ignore_ascii_case(b"utf-8") && !s.eq_ignore_ascii_case(b"us-ascii") =>
             {
-                Some("its charset is neither utf-8 nor us-ascii (OA31-074)")
+                Some("its charset is neither utf-8 nor us-ascii")
             }
             _ => None,
         }

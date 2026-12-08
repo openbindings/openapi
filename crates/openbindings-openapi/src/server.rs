@@ -658,7 +658,7 @@ impl Lists {
                     servers.iter().map(|server| {
                         Message::from("The server ")
                             .value(quoted(&crate::needs::without_userinfo(&server.url)))
-                            .fixed(" cannot be used because ")
+                            .fixed(" cannot be used: ")
                             .fixed(server.unusable)
                             .fixed(".")
                     }),
@@ -866,7 +866,7 @@ fn with_defaults<'u>(
     ) {
         Ok(url) => Ok(Ok((Cow::Owned(url), true))),
         Err(Unjoined::Unusable) => Ok(Err(
-            "a server variable default contains a brace, so its URL with defaults cannot be used (OA31-091, OA31-093)",
+            "a server variable default contains a brace (OA31-091, OA31-093)",
         )),
         Err(Unjoined::TooLong) => Err(Error::new(ErrorKind::Limit, "target-limit")),
     }

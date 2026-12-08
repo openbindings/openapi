@@ -615,7 +615,8 @@ non-string, and in the 3.1 kind one that is empty or omits the default. In the 3
 defect, the default is inserted when nothing is supplied, and a supplied value is accepted
 when the `enum` lists it or it equals the default. An operation none of whose effective servers can be
 used, and none of which needs a base URL, is implementation-unsupported
-(`openbindings.openapi.server-profile-unimplemented`), unless every one of them names a
+(`openbindings.openapi.server-profile-unimplemented`). The omission names each distinct server URL
+and explains which template, variable declaration, default, or URL prevents its use. An exception applies when every one of them names a
 scheme other than `http` or `https` as written. The kinds exclude such servers (OA31-132),
 but a caller's `server.baseUrl` replaces the effective servers (OA31-088), so such an
 operation is offered: a call with a base URL of the caller's own goes there, and one
@@ -1768,7 +1769,8 @@ a credential, a cookie or a header parameter (`OA31-109`), `path-key-unusable`
 parameter in no template expression, `parameter-declaration-unusable` (`OA31-023`),
 naming by its JSON Pointer the effective parameter whose reference does not resolve in the
 supplied documents, that lacks a string `name` or `in`, that is required and declares neither `schema`
-nor `content`, or, as a path parameter, does not
+nor `content`, that declares both, whose `content` has no key, multiple keys, or a media range,
+or that, as a path parameter, does not
 declare `required: true`, `response-declaration-unusable` (OA31-023) for a scalar
 response declaration, `request-charset-unsendable` (`OA31-074`) for a required body
 every key of which is text in another charset than UTF-8 or US-ASCII, the form rules
