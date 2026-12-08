@@ -835,9 +835,9 @@ fn declare(
     Ok(server)
 }
 /// The URL with every variable at its default, and whether it has variables. Each
-/// variable the template uses is marked used; an undeclared one makes the URL unusable
-/// (`Ok(None)`). An expansion longer than `target_bytes` is an exhausted budget: the
-/// client would refuse it, and it is never built.
+/// variable the template uses is marked used. A bad template or default gives the
+/// reason the URL is unusable. An expansion longer than `target_bytes` exhausts the
+/// budget before the URL is built.
 fn with_defaults<'u>(
     url: &'u str,
     declared: &mut BTreeMap<String, Variable>,
