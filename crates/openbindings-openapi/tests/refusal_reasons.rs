@@ -548,19 +548,25 @@ async fn a_query_style_refusal_identifies_a_constant_in_binding_data() {
     let mut api = document("3.1.2");
     api["paths"]["/labels"]["get"]["parameters"][0]["style"] = json!("spaceDelimited");
     let data = sdk::source_data(&api, None);
-    let binding =
-        json!({"path":"/labels","method":"get","input":{"query":{"tags":{"const":["a b"]}}}});
-    let request = sdk::request(KIND_31, &data, &binding, None);
-    let call = OpenApi::default().call_result(&request, None).await;
-    let Ok(Call::Refused(why)) = call else {
-        panic!("{call:?}")
-    };
-    assert!(
-        why.message().unwrap().contains(
-            "the item in the binding's constant at /input/query/tags/const/0 holds a space"
+    for (constant, cause) in [
+        (
+            json!(["a b"]),
+            "the item in the binding's constant at /input/query/tags/const/0 holds a space",
         ),
-        "{why}"
-    );
+        (
+            json!({"a/b~c":"a b"}),
+            "the member in the binding's constant at /input/query/tags/const/a~1b~0c holds a space",
+        ),
+    ] {
+        let binding =
+            json!({"path":"/labels","method":"get","input":{"query":{"tags":{"const":constant}}}});
+        let request = sdk::request(KIND_31, &data, &binding, None);
+        let call = OpenApi::default().call_result(&request, None).await;
+        let Ok(Call::Refused(why)) = call else {
+            panic!("{call:?}")
+        };
+        assert!(why.message().unwrap().contains(cause), "{why}");
+    }
 }
 
 #[tokio::test]
@@ -663,9 +669,17 @@ async fn form_body_and_optional_parameter_refusals_keep_their_causes() {
 async fn a_required_content_parameter_preserves_its_declaration_class() {
     use openbindings_openapi::RefusalClass::{CannotBeSent, Excluded};
     for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
-        for (media, class) in [
-            ("application/x-www-form-urlencoded", CannotBeSent),
-            ("text/plain; charset=iso-8859-1", Excluded),
+        for (media, class, cause) in [
+            (
+                "application/x-www-form-urlencoded",
+                CannotBeSent,
+                "its content media type is a form, whose representation holds its own encoding (OA31-063)",
+            ),
+            (
+                "text/plain; charset=iso-8859-1",
+                Excluded,
+                "its content media type is text in a charset other than UTF-8 or US-ASCII (OA31-074)",
+            ),
         ] {
             let mut api = document(version);
             api["paths"]["/labels"]["get"]["parameters"] = json!([{
@@ -685,6 +699,10 @@ async fn a_required_content_parameter_preserves_its_declaration_class() {
                 (why.code(), why.class()),
                 ("content-parameter-unusable", Some(class)),
                 "{why}"
+            );
+            assert_eq!(
+                why.message().unwrap(),
+                format!(r#"The required query parameter "p" cannot be sent because {cause}."#)
             );
         }
     }

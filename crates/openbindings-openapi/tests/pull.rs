@@ -1163,13 +1163,13 @@ async fn a_target_a_kind_rule_makes_unusable_is_excluded_under_the_rule_that_app
             "form",
             "content-parameter-unusable",
             "OA31-063",
-            r#"query parameter "f""#,
+            r#"query parameter "f" cannot be sent because its content media type is a form"#,
         ),
         (
             "latin",
             "content-parameter-unusable",
             "OA31-074",
-            r#"query parameter "l""#,
+            r#"query parameter "l" cannot be sent because its content media type is text in a charset other than UTF-8 or US-ASCII"#,
         ),
     ] {
         let entry = omitted

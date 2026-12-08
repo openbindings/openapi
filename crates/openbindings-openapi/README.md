@@ -502,12 +502,14 @@ What the request carries:
   (`header-parameter-unusable`, OA31-104). Supplying a value for an optional one is
   `cannotBeSent`. The kind sends uncoded content and the transport supplies the kind's
   `Accept-Encoding` (OA31-106). OA31-108 handles connection, framing, `Host`, `Cookie`
-  and `Proxy-` fields. A required parameter whose name is not a token makes the target
-  unusable (OA31-071). A declared `User-Agent` is sent as supplied.
+  and `Proxy-` fields. A required header parameter naming a field that OA31-108
+  prohibits makes the target unusable. A required header parameter whose name is not a
+  token cannot be sent (`cannotBeSent`, OA31-071). A declared `User-Agent` is sent as supplied.
 - A cookie parameter is one `name=value` pair of one scalar, its value percent-encoded as
   in a path, in one `Cookie` field in effective parameter order, then the elected
   alternative's cookie API keys. The name goes unchanged, and a required cookie whose
-  name is not a token makes the target unusable (`cookie-parameter-unusable`).
+  name is not a token cannot be sent (`cookie-parameter-unusable`, class `cannotBeSent`,
+  OA31-072).
 - An absent `body` sends no content; `"body": null` sends JSON null. A `body` on an
   operation that declares no request body refuses.
 - In the style branch, `null`, `[]` and `{}` are undefined values (RFC 6570 section 2.3) and contribute
@@ -525,9 +527,10 @@ What the request carries:
   with it as one pair (a space `+`, `*` as written, `~` `%7E`, a line break `%0D%0A`;
   ruling R3-6); and goes as it is in a header, which
   then takes only visible US-ASCII, space and tab, or a cookie, which takes only
-  cookie-octets. A form media type, or text in a charset other than UTF-8 or US-ASCII,
-  cannot be sent: a required such parameter makes the target unusable
-  (`content-parameter-unusable`), and a value for an optional one refuses.
+  cookie-octets. A required parameter with a form media type cannot be sent
+  (`cannotBeSent`, OA31-063). Text in a charset other than UTF-8 or US-ASCII is
+  `excluded` (OA31-074, OA31-132). Both refusals use `content-parameter-unusable`
+  when the parameter is required. An optional parameter can be left out.
 - Refused for now, before any request: a `content` media type other than JSON and
   `text/plain`, `text/json` included, or `text/plain` in US-ASCII, which the client does
   not represent (`parameter-representation-unimplemented`); and a duplicate member name
@@ -1783,7 +1786,7 @@ kind), and `security-alternative-unusable` (`OA31-098`), naming each alternative
 the scheme, header or field at fault. Under the 3.0 kind a `mutualTLS` scheme is
 malformed (`OA30-024`) and disables only the alternatives naming it. A usable target
 with that scheme in another alternative carries `security-alternative-unavailable`. A reason several rules decide names the rule that
-applies to the target and the parameter that makes it unusable:
+applies and identifies the required parameter:
 `header-parameter-unusable` under `OA31-104` for a field the kinds own, `OA31-108` for a
 required field a header parameter cannot be sent as, or `OA31-071` for a required name
 that is not a token; and `content-parameter-unusable` under `OA31-063` for a form media

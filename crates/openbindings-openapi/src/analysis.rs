@@ -2109,7 +2109,7 @@ pub(crate) fn unusable_parameter(
                 _ => continue,
             }
         }
-        let rule = if reason == "header-parameter-unusable" {
+        if reason == "header-parameter-unusable" {
             if location != "header" {
                 continue;
             }
@@ -2123,25 +2123,18 @@ pub(crate) fn unusable_parameter(
                 .fixed(".");
                 return Ok(Some((why.rule, said)));
             }
-            None
-        } else {
-            match param.resolved().target.get("content") {
-                Some(declared) if param.required() => representation(&declared)
-                    .ok()
-                    .and_then(Result::err)
-                    .map(|why| why.rule),
-                _ => None,
-            }
-        };
-        if let Some(rule) = rule {
-            let said = Message::from("The ")
+        } else if param.required()
+            && let Some(declared) = param.resolved().target.get("content")
+            && let Ok(Err(why)) = representation(&declared)
+        {
+            let said = Message::from("The required ")
                 .value(location)
                 .fixed(" parameter ")
                 .value(quoted(param.name()))
-                .fixed(" makes it unusable (")
-                .fixed(rule)
-                .fixed(").");
-            return Ok(Some((rule, said)));
+                .fixed(" cannot be sent because ")
+                .fixed(why.why)
+                .fixed(".");
+            return Ok(Some((why.rule, said)));
         }
     }
     Ok(None)
