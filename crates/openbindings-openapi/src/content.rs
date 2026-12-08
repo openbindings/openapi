@@ -238,7 +238,7 @@ pub(crate) fn content(
 }
 
 /// Types whose non-ASCII text the kind sends with a UTF-8 label (OA31-074).
-fn unlabelled_utf8(media: &Media) -> bool {
+pub(crate) fn unlabelled_utf8(media: &Media) -> bool {
     media.parameter("charset").is_none() && (media.is("text", "plain") || xml_text(media))
 }
 

@@ -1176,7 +1176,8 @@ fn content<'p>(
             .view()
             .as_str()
             .is_some_and(|text| !text.is_ascii() && text.len() <= limits.body_bytes)
-            && let Some(media) = declared.utf8_csv(data.media, &parsed)
+            && !crate::content::unlabelled_utf8(&parsed)
+            && let Some(media) = declared.utf8_text(data.media, &parsed)
         {
             message.push(
                 &Message::from(" Set the binding's media to ")

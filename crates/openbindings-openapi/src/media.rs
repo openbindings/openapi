@@ -961,9 +961,9 @@ impl RequestMedia {
         Media::parse(media)
             .is_some_and(|m| m.concrete() && !matches!(self.applicable(&m), Ok(None)))
     }
-    /// A UTF-8 selector for the same CSV declaration, when that key permits it.
-    pub fn utf8_csv(&self, media: Option<&str>, sent: &Media) -> Option<String> {
-        if !sent.is("text", "csv") || sent.parameter("charset") == Some("utf-8") {
+    /// A UTF-8 selector for the same text declaration, when that key permits it.
+    pub fn utf8_text(&self, media: Option<&str>, sent: &Media) -> Option<String> {
+        if sent.row() != Row::Text || sent.parameter("charset") == Some("utf-8") {
             return None;
         }
         let (_, index) = self.elect_key(media)?;
@@ -1418,7 +1418,7 @@ mod tests {
         ] {
             assert_eq!(
                 declared
-                    .utf8_csv(Some(sent), &Media::parse(sent).unwrap())
+                    .utf8_text(Some(sent), &Media::parse(sent).unwrap())
                     .as_deref(),
                 Some("text/csv; a=1; charset=utf-8; version=2")
             );
