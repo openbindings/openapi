@@ -2269,7 +2269,7 @@ pub(crate) fn range_only_part(form: Form<'_>) -> Option<Defect> {
         (needs_part_media(&types) && types.iter().all(|text| Media::parse(text).is_some())
             && first_part_media(name, Some(&entry), rules).is_none()).then(|| Defect {
             rule: "OA31-078",
-            sentence: format!("The multipart member {} has a contentType with no concrete type. A matching partMedia entry admits this member (OA31-078, OA31-132).", quoted(name)),
+            sentence: format!("The multipart member {} has a contentType with no concrete type. No binding is written for this operation. A binding whose partMedia names a concrete type matching the range for this member admits it (OA31-078, OA31-132).", quoted(name)),
             body_unusable: true,
         })
     })

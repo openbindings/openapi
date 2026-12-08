@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- The range-only multipart exclusion explains that pull writes no binding and that a matching concrete `partMedia` choice admits the member (O7, OA31-078).
+
 - A non-ASCII CSV body refusal names a UTF-8 binding `media` when the selected declaration accepts it (O29, OA31-074).
 
 - A refused JSONata input or output expression describes what a member map in that position can express (O26, OA31-043, OA31-045).
