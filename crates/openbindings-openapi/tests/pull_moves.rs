@@ -473,6 +473,11 @@ async fn rename_candidates_are_new_bindings_an_alias_would_reuse() {
                 paths[format!("/{id}")] = json!({"get":op(id,"integer")});
                 expected.push(format!("bindings/{id}.api"));
             }
+            let original_paths = paths.clone();
+            if count > 0 {
+                paths["/other"] = json!({"delete":op("deleteCount","integer")});
+                paths["/more/count"] = json!({"get":op("nestedCount","integer")});
+            }
             replace_paths(&mut doc, paths);
             let (result, _, complete) = pull(&doc, None).await;
             assert!(complete, "{result}");
@@ -485,6 +490,15 @@ async fn rename_candidates_are_new_bindings_an_alias_would_reuse() {
                 continue;
             }
             assert_eq!(row["details"], json!({"renameCandidates":expected}));
+            if count == 2 {
+                assert!(
+                    row["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains(r#""bindings/countPots.api" or "bindings/inventoryCount.api""#)
+                );
+            }
+            replace_paths(&mut doc, original_paths);
             doc["operations"]["count"]["aliases"] = json!(["countPots"]);
             let (again, _, _) = pull(&doc, None).await;
             let reused = again["report"]["added"]

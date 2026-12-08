@@ -43,6 +43,8 @@ fn document(version: &str) -> Value {
                 "requestBody": {"content": {"application/json": {}}},
                 "responses": empty
             }},
+            "/cookie": {"get":{"parameters":[{"in":"cookie","name":"prefs","content":{"application/json":{"schema":{"type":"string"}}}}],"responses":empty}},
+            "/binary": {"post": {"requestBody":{"content":{"application/octet-stream":{}}},"responses":empty}},
             "/textjson": {"post": {
                 "requestBody": {"content": {"text/json": {}}},
                 "responses": empty
@@ -91,6 +93,22 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             Some(r#"{"query":{"expand":["secret-customer"]}}"#),
             "deepObject takes an object (OA31-059).",
             "OA31-067",
+        ),
+        (
+            "parameter-value-unsendable",
+            at("/cookie", "get"),
+            None,
+            Some(r#"{"cookie":{"prefs":"secret-cookie"}}"#),
+            "cookie-octets",
+            "secret-cookie",
+        ),
+        (
+            "body-unsendable",
+            at("/binary", "post"),
+            None,
+            Some(r#"{"body":"invalid!"}"#),
+            "canonical Base64",
+            "invalid!",
         ),
         (
             "parameter-undeclared",
@@ -280,6 +298,14 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
                 other => panic!("{code} {version}: {other:?}"),
             };
             assert_eq!(refusal.code(), *code, "{version} {refusal}");
+            if matches!(*code, "body-unsendable" | "parameter-value-unsendable") {
+                let expected = if binding["path"] == "/charges" {
+                    openbindings_openapi::RefusalClass::Excluded
+                } else {
+                    openbindings_openapi::RefusalClass::CannotBeSent
+                };
+                assert_eq!(refusal.class(), Some(expected));
+            }
             let message = refusal.message().expect("every refusal has a message");
             assert!(message.contains(expected), "{code} {version}: {message}");
             assert!(!message.contains(supplied), "{code} {version}: {message}");

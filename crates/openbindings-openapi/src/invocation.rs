@@ -1138,7 +1138,7 @@ fn content<'p>(
     // A string or member name holding an unpaired surrogate cannot be sent under any media
     // type (OA31-053), whatever the media's own serializer would do with it.
     if !request::decodes(body.view()) {
-        return Err(refused_because(
+        return Err(crate::stop::classified(
             "body-unsendable",
             unsendable_message(
                 sent,
@@ -1146,6 +1146,7 @@ fn content<'p>(
                 profile.body_required,
                 &crate::content::Unsendable::body(request::SURROGATE),
             ),
+            crate::RefusalClass::CannotBeSent,
         ));
     }
     let unsendable = |why: crate::content::Unsendable| {

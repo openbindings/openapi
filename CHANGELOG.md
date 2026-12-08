@@ -2,6 +2,32 @@
 
 ## Working draft
 
+- Pull bounds reference layout rebuilds, skips Operation Objects used as reference targets, and keeps independent operations when inferred layouts reach the client limit (A4, OA31-020).
+
+- OpenAPI 3.1 Base64 form inputs respect null exclusions in authored `enum`, `const`, and `not` assertions, including on array items (A5).
+
+- A response with a missing or differing declared charset receives the undeclared-media remedy. A matching charset stays in the selector when another parameter differs (O27, OA31-105).
+
+- Value refusals for invalid Base64 and JSON cookie representations report `cannotBeSent`. Nested styled values and an array under deepObject report `excluded` (O30, OA31-132, OA31-135).
+
+- Style and form member notices give the affected operation input at `details.inputPointer`, following the binding’s member map (O28, AL-140).
+
+- Pull lists current renamed schemas under their document names. Rename candidates prefer matches in method and path shape, and the report names tied alternatives together (O9, O10).
+
+- Pull lists relative schema files when the source has only a private base. An OpenAPI 3.0 operation missing responses names an authored Operation Object `$ref` and its target (O3, O4).
+
+- Pull omits JSON content cookies whose schemas require a quoted string or an object member. A required one excludes its operation (A7, OA31-072).
+
+- Pull checks the output under a binding’s selected success media. When the service changes a declared media parameter, the refusal names a selector that accepts the response (A6, O27, OA31-105).
+
+- Count JSON values in response content without counting object names. A refused response names the maximum number of values (O38, AL-119).
+
+- OpenAPI 3.1 Base64 form inputs keep an admitted null member or item. The octet notice explains when null contributes nothing (A5, OA31-079, OA31-080).
+
+- In the entry document and supplied resources, a local protocol reference gives an untyped object its use site’s kind. Pull names the reference when a parameter target is missing or malformed (A4, OA31-020, OA31-023).
+
+- Pull leaves out operations whose required parameter or form body has no sendable styled value. It names the member and checks alternative request media. A required parameter still needs a defined value when its array schema admits null (A2, A3, OA31-059, OA31-061).
+
 - Propose removing an existing `responseMedia` that matches a success media type
   when a fresh pull omits the selector because their outputs agree. The match
   includes selectors that omit declared parameters (panel 9 row 12(a), A9,

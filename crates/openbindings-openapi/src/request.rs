@@ -706,9 +706,9 @@ fn checked<'n>(
         } else {
             &mut fields
         };
-        let unsendable = |why: &str| value_unsendable(location, declared, why);
+        let unsendable = |why: ValueProblem| value_unsendable(location, declared, why);
         if !decodes(*value) {
-            return Err(unsendable(SURROGATE));
+            return Err(unsendable(SURROGATE.into()));
         }
         let limit = if matches!(*location, "path" | "query") {
             ("limits.target_bytes", limits.target_bytes)
@@ -718,8 +718,7 @@ fn checked<'n>(
         if let Some(Some(content)) = content {
             let represented = represented(*value, content, location, limits, budget, limit)
                 .and_then(|text| client_value(&text, limits));
-            let value =
-                represented.map_err(|why| unsendable(&why.message).with_limit(why.limit))?;
+            let value = represented.map_err(unsendable)?;
             totals.text(name.len());
             totals.value(&value);
             place(parameter_location, name, &value);
@@ -765,7 +764,7 @@ fn checked<'n>(
             limit,
         )
         .and_then(|text| client_value(&text, limits))
-        .map_err(|why| unsendable(&why.message).with_limit(why.limit))?;
+        .map_err(unsendable)?;
         totals.text(name.len());
         totals.value(&value);
         place(parameter_location, name, &value);
@@ -803,14 +802,18 @@ fn declared_names(profile: &Profile, location: &str) -> String {
 /// A `parameter-value-unsendable` refusal for the parameter `name` in `location`, saying
 /// `why` its value cannot be sent. It names the parameter, a header by its declared spelling,
 /// and the rules, never the value.
-pub(crate) fn value_unsendable(location: &str, name: &str, why: &str) -> Stop {
-    refused_because(
+pub(crate) fn value_unsendable(location: &str, name: &str, why: impl Into<ValueProblem>) -> Stop {
+    let why = why.into();
+    crate::stop::classified(
         "parameter-value-unsendable",
         format!(
-            "The {location} parameter {} holds a value that cannot be sent: {why}.",
-            quoted(name)
+            "The {location} parameter {} holds a value that cannot be sent: {}.",
+            quoted(name),
+            why.message
         ),
+        why.class,
     )
+    .with_limit(why.limit)
 }
 /// Why an exploded `label` path value cannot be sent.
 const LABEL_DOT: &str =
@@ -838,15 +841,26 @@ fn numeral(limits: &Limits) -> ValueProblem {
 fn client_value(text: &str, limits: &Limits) -> Result<Value, ValueProblem> {
     Value::parse(text.as_bytes(), limits.clone()).map_err(|cause| ValueProblem {
         limit: crate::diagnostic::client_limit(&cause),
+        class: crate::RefusalClass::NotSupported,
         message: format!(
             "the client takes JSON only within limits.depth, {}, and limits.nodes, {}",
             limits.depth, limits.nodes
         ),
     })
 }
+fn query_accepts_kind(style: QueryKind, kind: JsonKind) -> bool {
+    match style {
+        QueryKind::DeepObject => kind == JsonKind::Object,
+        QueryKind::SpaceDelimited | QueryKind::PipeDelimited => {
+            matches!(kind, JsonKind::Object | JsonKind::Array)
+        }
+        QueryKind::Form => true,
+    }
+}
+
 /// Why a query value may be one its style cannot carry ([`query_sendable`]).
-fn query_why(query: QueryStyle, kind: JsonKind) -> &'static str {
-    match query.style {
+fn query_why(query: QueryStyle, kind: JsonKind) -> ValueProblem {
+    let message = match query.style {
         QueryKind::DeepObject if kind != JsonKind::Object => {
             "deepObject takes an object (OA31-059)"
         }
@@ -862,6 +876,11 @@ fn query_why(query: QueryStyle, kind: JsonKind) -> &'static str {
         QueryKind::Form => {
             "under allowReserved, an item or member of a form value that is not exploded holding , reads as its delimiter (OA31-067)"
         }
+    };
+    if query_accepts_kind(query.style, kind) {
+        message.into()
+    } else {
+        ValueProblem::excluded(message)
     }
 }
 
@@ -1179,12 +1198,7 @@ fn text(value: JsonRef<'_>, chars: usize) -> Option<Cow<'_, str>> {
 /// hold none of these.
 fn query_sendable(value: JsonRef<'_>, query: QueryStyle) -> bool {
     let collection = matches!(value.kind(), JsonKind::Array | JsonKind::Object);
-    let shaped = match query.style {
-        QueryKind::DeepObject => value.kind() == JsonKind::Object,
-        QueryKind::SpaceDelimited | QueryKind::PipeDelimited => collection,
-        QueryKind::Form => true,
-    };
-    if !shaped {
+    if !query_accepts_kind(query.style, value.kind()) {
         return false;
     }
     let joined = !query.explode && collection;
@@ -1281,12 +1295,12 @@ fn canonical<'v>(
             JsonKind::Number => numeral(limits),
             JsonKind::String => SURROGATE.into(),
             _ => match member {
-                Some(name) => format!(
+                Some(name) => ValueProblem::excluded(format!(
                     "the object member {member} has no serialization under a style because its value is an array, an object or null (OA31-059). If the operation's input allows it, leave {member} out of {parameter} to send the remaining members",
                     member = quoted(name),
                     parameter = quoted(parameter)
-                ).into(),
-                None => NESTED.into(),
+                )),
+                None => ValueProblem::excluded(NESTED),
             },
         })?;
         if reserved

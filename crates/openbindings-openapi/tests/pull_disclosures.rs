@@ -208,10 +208,9 @@ async fn a_malformed_parameter_declaration_is_excluded_naming_it() {
     assert_eq!(missing["status"], "excluded");
     assert_eq!(missing["rule"], "OA31-023");
     assert!(
-        missing["message"]
-            .as_str()
-            .unwrap()
-            .contains("holds a reference that does not resolve"),
+        missing["message"].as_str().unwrap().contains(
+            r##"holds a reference "#/components/parameters/Missing" that does not resolve"##
+        ),
         "{missing}"
     );
     // Exclusions leave a pull complete, so they never stand in the way of pruning.
@@ -1829,4 +1828,27 @@ async fn styled_inputs_only_offer_sendable_nested_members() {
             assert!(notes.contains(name), "{notes}");
         }
     }
+}
+
+#[tokio::test]
+async fn a_reference_in_place_of_a_30_operation_names_its_file() {
+    let api = description(
+        "3.0.4",
+        json!({"/jobs":{"get":{"$ref":"jobs.yaml#/list"}},"/other":{"get":{}}}),
+        json!({}),
+    );
+    let report = report(KIND_30, &api).await;
+    let row = omitted(&report, "/paths/~1jobs/get");
+    assert_eq!(row["rule"], "OA30-009");
+    let message = row["message"].as_str().unwrap();
+    assert!(
+        message.contains("jobs.yaml#/list") && message.contains("Operation Object"),
+        "{message}"
+    );
+    assert!(
+        !omitted(&report, "/paths/~1other/get")["message"]
+            .as_str()
+            .unwrap()
+            .contains("$ref")
+    );
 }

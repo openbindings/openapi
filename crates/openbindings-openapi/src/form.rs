@@ -373,7 +373,8 @@ pub(crate) fn urlencoded(
         match plan {
             Plan::Styled(encoding) => {
                 if styled_fields(name, value, &encoding, limits, &mut out).is_none() {
-                    return Err(failed(&out, &style_failure(&encoding, value)));
+                    let why = style_failure(&encoding, value);
+                    return Err(failed(&out, &why.message).classified(why.class));
                 }
             }
             Plan::Media { declared, kind, .. } => {
@@ -386,7 +387,10 @@ pub(crate) fn urlencoded(
                         out.budget.remaining(),
                         true,
                     )
-                    .map_err(|reason| Unsendable::member(name, reason))?;
+                    .map_err(|reason| {
+                        Unsendable::member(name, reason)
+                            .classified(crate::RefusalClass::CannotBeSent)
+                    })?;
                     check_text(&piece, name, false)?;
                     let written = out.field().and_then(|()| {
                         out.serialized(name.as_bytes())?;
@@ -408,9 +412,9 @@ fn deep_object(encoding: &Value) -> bool {
         .get("style")
         .is_some_and(|s| s.as_str() == Some("deepObject"))
 }
-fn style_failure(encoding: &Value, value: JsonRef<'_>) -> String {
+fn style_failure(encoding: &Value, value: JsonRef<'_>) -> ValueProblem {
     if deep_object(encoding) && value.kind() != JsonKind::Object {
-        return "deepObject takes an object (OA31-059)".into();
+        return ValueProblem::excluded("deepObject takes an object (OA31-059)");
     }
     let style = encoding.get("style");
     let style = style.as_ref().and_then(Value::as_str).unwrap_or("form");
@@ -424,15 +428,17 @@ fn style_failure(encoding: &Value, value: JsonRef<'_>) -> String {
         if let Some(shape) = nested(member.value)
             && let Some(name) = member.name.as_str()
         {
-            return format!(
+            return ValueProblem::excluded(format!(
                 "the member {} holds {shape}, which {style} cannot write (OA31-059)",
                 quoted(name)
-            );
+            ));
         }
     }
     for (index, item) in value.elements().into_iter().flatten().enumerate() {
         if let Some(shape) = nested(item) {
-            return format!("item {index} holds {shape}, which {style} cannot write (OA31-059)");
+            return ValueProblem::excluded(format!(
+                "item {index} holds {shape}, which {style} cannot write (OA31-059)"
+            ));
         }
     }
     STYLED.into()
@@ -511,7 +517,10 @@ pub(crate) fn multipart(
                 .map_err(|reason| match reason {
                     Some(reason) => Unsendable::member(name, reason)
                         .classified(crate::RefusalClass::CannotBeSent),
-                    None => failed(&budget, &charges, &style_failure(&encoding, value)),
+                    None => {
+                        let why = style_failure(&encoding, value);
+                        failed(&budget, &charges, &why.message).classified(why.class)
+                    }
                 })?;
                 if let Some(exact) = styled {
                     // The field and its one plan, which reads the headers once.
@@ -548,7 +557,9 @@ pub(crate) fn multipart(
                 budget.remaining(),
                 false,
             )
-            .map_err(|reason| Unsendable::member(name, reason))?;
+            .map_err(|reason| {
+                Unsendable::member(name, reason).classified(crate::RefusalClass::CannotBeSent)
+            })?;
             check_text(&piece, name, ascii_default)?;
             if !piece.binary() && !client_charset(&piece.media) {
                 return Err(Unsendable::member(
@@ -615,6 +626,7 @@ pub(crate) fn multipart(
                             limits.depth, limits.nodes
                         ),
                         limit: cause.and_then(crate::diagnostic::client_limit),
+                        class: crate::RefusalClass::NotSupported,
                     },
                 )
             };
@@ -1952,7 +1964,9 @@ fn projection(
                 match kind {
                     Kind::Octets if array => Projected::Base64Items {
                         nullable: rules.nullable(&property),
-                        nullable_items: property.get("items").is_some_and(|i| rules.nullable(&i)),
+                        nullable_items: property
+                            .get("items")
+                            .map_or(!rules.openapi30, |i| rules.nullable(&i)),
                     },
                     Kind::Octets => Projected::Base64 {
                         nullable: rules.nullable(&property),
@@ -2113,11 +2127,14 @@ impl Rules {
                 .get("nullable")
                 .is_some_and(|v| v.as_bool() == Some(true))
         } else {
-            schema.get("type").is_some_and(|t| {
-                t.as_str() == Some("null")
-                    || t.elements()
-                        .is_some_and(|mut names| names.any(|v| v.as_str() == Some("null")))
-            })
+            // OA31-079 may leave the wire type open. Pull also checks the authored
+            // assertions before including null in an octet input.
+            schema.as_bool() != Some(false)
+                && schema.get("type").is_none_or(|t| {
+                    t.as_str() == Some("null")
+                        || t.elements()
+                            .is_some_and(|mut names| names.any(|v| v.as_str() == Some("null")))
+                })
         }
     }
     /// Whether an Encoding Object puts its member in the style branch: it sets `style`,
@@ -2466,7 +2483,7 @@ fn piece(
 
 /// A property schema's one type name, or the one beside `"null"`; `None` for any other
 /// type form or none.
-fn property_type(property: Option<&Value>) -> Option<String> {
+pub(crate) fn property_type(property: Option<&Value>) -> Option<String> {
     let declared = property?.get("type")?;
     match declared.kind() {
         ValueKind::String => declared.as_str().map(str::to_owned),

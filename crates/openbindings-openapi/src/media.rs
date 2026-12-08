@@ -427,21 +427,32 @@ impl ResponseMedia {
         if !received.concrete() {
             return None;
         }
-        let (_, mut declared) = self
+        let (_, mut selector) = self
             .covering(std::iter::once(status))
             .into_iter()
             .filter_map(|key| {
                 let media = Media::parse(key)?;
-                let rank = media.response_rank(&received)?;
-                let matches = media
+                let rank = media.type_rank(&received)?;
+                if media
+                    .parameter("charset")
+                    .is_some_and(|value| !has_parameter("charset", value))
+                {
+                    return None;
+                }
+                let count = media
                     .parameters()
-                    .all(|(name, value)| has_parameter(name, value));
-                matches.then_some((rank, media))
+                    .filter(|(name, value)| has_parameter(name, value))
+                    .count();
+                let exact = count == media.parameters.len();
+                Some(((exact, rank, count), media))
             })
             .max_by_key(|(rank, _)| *rank)?;
-        declared.kind = received.kind;
-        declared.subtype = received.subtype;
-        Some(declared)
+        selector.kind = received.kind;
+        selector.subtype = received.subtype;
+        // Keep the constraints that both the declaration and the received type satisfy.
+        Media::parse(
+            &selector.canonical_with(|name| has_parameter(name, selector.parameter(name).unwrap())),
+        )
     }
     fn matching_keys(
         &self,
@@ -1093,8 +1104,11 @@ impl RequestMedia {
     pub fn choose(
         &self,
         control: &dyn WorkControl,
+        skipped: &std::collections::BTreeSet<usize>,
     ) -> Result<Option<(Option<String>, usize, Row)>, Error> {
-        if let Some((sent, index)) = self.elect_key(None) {
+        if let Some((sent, index)) = self.elect_key(None)
+            && !skipped.contains(&index)
+        {
             let Some(parsed) = Media::parse(sent) else {
                 return Ok(None);
             };
@@ -1121,7 +1135,7 @@ impl RequestMedia {
                 }
                 crate::check(control)?;
                 let sent = key.written.trim_matches([' ', '\t']);
-                if offered(sent, index, row) {
+                if !skipped.contains(&index) && offered(sent, index, row) {
                     return Ok(Some((Some(sent.to_owned()), index, row)));
                 }
             }
@@ -1145,7 +1159,7 @@ impl RequestMedia {
             let Some(row) = Media::parse(sent).map(|m| m.row()) else {
                 continue;
             };
-            if offered(sent, index, row) {
+            if !skipped.contains(&index) && offered(sent, index, row) {
                 return Ok(Some((Some(sent.to_owned()), index, row)));
             }
         }
@@ -1240,7 +1254,10 @@ mod tests {
         let bound = 2 * K * (K.ilog2() as usize + 1);
         assert!(compared <= bound, "{compared} comparisons for {K} keys");
         KEYS.with(|c| c.set(0));
-        assert!(matches!(declared.choose(&Running), Ok(None)));
+        assert!(matches!(
+            declared.choose(&Running, &Default::default()),
+            Ok(None)
+        ));
         let chosen = KEYS.with(std::cell::Cell::get);
         assert!(
             chosen <= 4 * K,
@@ -1252,7 +1269,7 @@ mod tests {
         assert!(media(&repeated).unusable());
         // Both stop when the caller cancels.
         assert!(RequestMedia::from_keys(keys.iter().copied(), &Cancelled).is_err());
-        assert!(declared.choose(&Cancelled).is_err());
+        assert!(declared.choose(&Cancelled, &Default::default()).is_err());
     }
 
     fn media(keys: &[&str]) -> RequestMedia {

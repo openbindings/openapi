@@ -53,6 +53,40 @@ struct StyleShape {
     nested: Vec<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TypeDomain {
+    Values,
+    Empty,
+    Octet,
+    ArrayItems,
+}
+
+/// A simple negated assertion rules out null only when null satisfies the whole
+/// subschema. An unexamined assertion could make the negation admit null.
+fn accepts_null(schema: &Value) -> bool {
+    schema.as_bool() == Some(true)
+        || schema.members().is_some_and(|mut members| {
+            members.all(|(key, value)| match key {
+                "type" => {
+                    value.as_str() == Some("null")
+                        || value
+                            .elements()
+                            .is_some_and(|mut types| types.any(|ty| ty.as_str() == Some("null")))
+                }
+                "const" => value.kind() == ValueKind::Null,
+                "enum" => value
+                    .elements()
+                    .is_some_and(|mut items| items.any(|v| v.kind() == ValueKind::Null)),
+                // Other assertions in the supported 3.1 dialects apply to strings,
+                // numbers, arrays or objects. These applicators need further evaluation.
+                "$schema" | "$ref" | "$dynamicRef" | "not" | "allOf" | "anyOf" | "oneOf" | "if" => {
+                    false
+                }
+                _ => true,
+            })
+        })
+}
+
 /// A JSON value being written. Copied numbers keep their exact tokens.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum J {
@@ -283,6 +317,42 @@ pub(crate) struct Relocated {
     pub needs: Needs,
 }
 
+#[derive(Debug)]
+pub(crate) struct Omission {
+    pub code: &'static str,
+    pub message: Option<String>,
+}
+
+impl From<&'static str> for Omission {
+    fn from(code: &'static str) -> Self {
+        Self {
+            code,
+            message: None,
+        }
+    }
+}
+
+impl Omission {
+    fn required_style(label: &str, reason: &str) -> Self {
+        Self {
+            code: "required-style-value-unsendable",
+            message: Some(format!(
+                "The required {label} cannot be sent because {reason} (OA31-059)."
+            )),
+        }
+    }
+}
+
+/// A styled slot and the nested member, if any, the style cannot send.
+#[derive(Clone)]
+pub(crate) struct StyleNote {
+    pub code: &'static str,
+    pub message: String,
+    pub location: &'static str,
+    pub name: String,
+    pub nested: Option<String>,
+}
+
 /// What a pull offers for one target.
 pub(crate) struct Projection {
     /// Fresh pull omitted the selector because every success representation projects alike.
@@ -314,11 +384,12 @@ pub(crate) struct Projection {
     /// The required parameters whose one admitted value a call could not send.
     pub unsent_constants: Vec<Dropped>,
     /// Form members projected as canonical Base64.
-    pub octets: Vec<String>,
+    pub octets: Vec<(String, crate::form::Projected)>,
     pub urlencoded: bool,
     pub legacy_binary: Vec<String>,
     pub body_reason: Option<String>,
     pub notes: Vec<(&'static str, String)>,
+    pub style_notes: Vec<StyleNote>,
     pub part_choices: Vec<crate::form::PartChoice>,
     /// The context guidance when a success response declares `Set-Cookie`.
     pub cookie_context: Option<&'static str>,
@@ -1307,6 +1378,13 @@ impl<'a> Projector<'a> {
     /// The single value a parameter's schema admits, through the references it starts with:
     /// its `const` (3.1), or the one item of its `enum`.
     fn single_value(&mut self, description: &SchemaDescription) -> Result<Option<J>, Error> {
+        let value = &description.value;
+        if value.get("$ref").is_none()
+            && value.get("enum").is_none()
+            && value.get("const").is_none()
+        {
+            return Ok(None);
+        }
         let Some(mut handle) = self.handle(&description.value) else {
             return Ok(None);
         };
@@ -1384,13 +1462,13 @@ impl<'a> Projector<'a> {
         profile: &Profile,
         binding: Option<&crate::binding::BindingData<'_>>,
         response: Option<&Media>,
-    ) -> Result<Result<Projection, &'static str>, Error> {
+    ) -> Result<Result<Projection, Omission>, Error> {
         let d = match unit.operation.describe_with_cancellation(self.cancellation) {
             Ok(d) => d,
             Err(diagnostic) => {
                 return match analysis::stopped(&diagnostic, "description-limit") {
                     Some(error) => Err(error),
-                    None => Ok(Err("operation-description-unavailable")),
+                    None => Ok(Err("operation-description-unavailable".into())),
                 };
             }
         };
@@ -1398,12 +1476,7 @@ impl<'a> Projector<'a> {
             .iter()
             .any(|p| p.required() && analysis::array_cookie(&self.document, self.kind, p))
         {
-            return Ok(Err("cookie-array-unusable"));
-        }
-        for param in d.parameters.iter().filter(|p| p.required()) {
-            if self.deep_object_excludes_object(param)? {
-                return Ok(Err("deep-object-shape-unusable"));
-            }
+            return Ok(Err("cookie-array-unusable".into()));
         }
         let mut losses = BTreeSet::new();
         if unit
@@ -1437,6 +1510,7 @@ impl<'a> Projector<'a> {
         let mut part_choices = Vec::new();
         let mut body_reason = None;
         let mut notes = Vec::new();
+        let mut style_notes = Vec::new();
         for key in &d.ignored_response_keys {
             let message = format!(
                 "Pull ignores the undefined Responses Object key {} (OA31-023).",
@@ -1488,21 +1562,74 @@ impl<'a> Projector<'a> {
             // When every key that could carry the body is one OA31-079 makes unusable, that
             // rule names the reason, as it does for a form chosen alone.
             let parts = binding.and_then(|b| b.part_media);
-            let chosen = if profile.trace {
+            let mut chosen = if profile.trace {
                 None
             } else if let Some(binding) = binding {
                 requested
                     .selection(binding.media)
                     .map(|(index, row)| (binding.media.map(str::to_owned), index, row))
             } else {
-                requested.choose(self.control)?
+                requested.choose(self.control, &BTreeSet::new())?
             };
+            let mut skipped = BTreeSet::new();
+            let mut blocked_form = None;
+            while let Some((written, index, Row::Form | Row::Multipart)) = &chosen {
+                let Some(form) = requested.projected_with_parts(written.as_deref(), parts) else {
+                    break;
+                };
+                let schema = requested
+                    .described(*index)
+                    .and_then(|at| declared.media.get(at))
+                    .and_then(|m| m.schema.as_ref());
+                let Some(schema) = schema else { break };
+                let roots = requested
+                    .roots(*index)
+                    .unwrap_or(std::slice::from_ref(&schema.value));
+                let mut blocked = None;
+                for (i, deep, _) in form
+                    .styled_members
+                    .iter()
+                    .filter(|(_, _, required)| *required)
+                {
+                    let name = &form.members[*i].0;
+                    for property in roots.iter().filter_map(|r| r.get("properties")?.get(name)) {
+                        if let Some(reason) = self.style_shape(&property, *deep)?.reason
+                            && self.excludes_undefined(&property)?
+                        {
+                            blocked = Some(Omission::required_style(
+                                &format!("form member {}", crate::stop::quoted(name)),
+                                &reason,
+                            ));
+                            break;
+                        }
+                    }
+                    if blocked.is_some() {
+                        break;
+                    }
+                }
+                let Some(cause) = blocked else { break };
+                blocked_form.get_or_insert(cause);
+                skipped.insert(*index);
+                chosen = if binding.is_some() {
+                    None
+                } else {
+                    requested.choose(self.control, &skipped)?
+                };
+            }
+            if chosen.is_none()
+                && let Some(cause) = blocked_form
+            {
+                if declared.required {
+                    return Ok(Err(cause));
+                }
+                body_reason = cause.message;
+            }
             let non_object_forms = !requested.unusable() && requested.only_non_object_forms();
             if declared.required && non_object_forms {
-                return Ok(Err(crate::pull::FORM_NON_OBJECT));
+                return Ok(Err(crate::pull::FORM_NON_OBJECT.into()));
             }
             if chosen.is_none() && declared.required {
-                return Ok(Err(if requested.unusable() {
+                return Ok(Err((if requested.unusable() {
                     crate::pull::MEDIA_UNUSABLE
                 } else if requested.charsets_unsendable() {
                     crate::pull::CHARSET_UNSENDABLE
@@ -1514,7 +1641,8 @@ impl<'a> Projector<'a> {
                     crate::pull::FORM_CONTENT_TYPE
                 } else {
                     "request-media-unchosen"
-                }));
+                })
+                .into()));
             }
             // No form body is offered under the chosen media: a required body leaves the
             // target nothing this implementation can call, and an optional one is left out
@@ -1531,7 +1659,7 @@ impl<'a> Projector<'a> {
                 });
                 // A form a kind rule makes unusable names that rule.
                 let written = chosen.as_ref().and_then(|(written, ..)| written.as_deref());
-                return Ok(Err(if dialect {
+                return Ok(Err((if dialect {
                     crate::pull::BODY_DIALECT
                 } else {
                     match requested.form_defect(written, parts) {
@@ -1540,7 +1668,8 @@ impl<'a> Projector<'a> {
                         }
                         _ => FORM_UNIMPLEMENTED,
                     }
-                }));
+                })
+                .into()));
             }
             let (written, index, row) = chosen.unwrap_or((None, usize::MAX, Row::Other));
             if binding.is_none()
@@ -1551,21 +1680,6 @@ impl<'a> Projector<'a> {
                 notes.push(("request-media-chosen", note));
             }
             urlencoded = row == Row::Form;
-            body_octets = projected
-                .iter()
-                .flat_map(|form| &form.members)
-                .filter(|(_, kind)| {
-                    matches!(
-                        kind,
-                        crate::form::Projected::Base64 { .. }
-                            | crate::form::Projected::Base64Items { .. }
-                    )
-                })
-                .map(|(name, _)| name.clone())
-                .collect();
-            if !body_octets.is_empty() {
-                losses.insert(OCTETS_LOSS);
-            }
             if let Some(form) = &mut projected {
                 legacy_binary = std::mem::take(&mut form.legacy_binary);
                 for choice in &form.choices {
@@ -1581,11 +1695,13 @@ impl<'a> Projector<'a> {
             let mut own = Emit::default();
             let member = match (row, schema, projected) {
                 (_, _, None) => {
-                    body_reason = if non_object_forms {
-                        Some(crate::pull::NON_OBJECT_MESSAGE.to_owned())
-                    } else {
-                        requested.form_unprojected(written.as_deref(), parts)
-                    };
+                    body_reason = body_reason.or_else(|| {
+                        if non_object_forms {
+                            Some(crate::pull::NON_OBJECT_MESSAGE.to_owned())
+                        } else {
+                            requested.form_unprojected(written.as_deref(), parts)
+                        }
+                    });
                     losses.insert(BODY_LOSS);
                     None
                 }
@@ -1596,6 +1712,38 @@ impl<'a> Projector<'a> {
                     let roots = requested
                         .roots(index)
                         .unwrap_or(std::slice::from_ref(&schema.value));
+                    for (name, member) in &mut form.members {
+                        use crate::form::Projected;
+                        let (nullable, mut nullable_items) = match member {
+                            Projected::Base64 { nullable } => (nullable, None),
+                            Projected::Base64Items {
+                                nullable,
+                                nullable_items,
+                            } => (nullable, Some(nullable_items)),
+                            _ => continue,
+                        };
+                        if self.kind == Kind::OpenApi31 {
+                            for property in roots
+                                .iter()
+                                .filter_map(|root| root.get("properties")?.get(name))
+                            {
+                                if *nullable {
+                                    *nullable =
+                                        !self.excludes_octet_null(&property, TypeDomain::Octet)?;
+                                }
+                                if let Some(items) = nullable_items.as_deref_mut()
+                                    && *items
+                                {
+                                    *items = !self
+                                        .excludes_octet_null(&property, TypeDomain::ArrayItems)?;
+                                }
+                            }
+                        }
+                        body_octets.push((name.clone(), *member));
+                    }
+                    if !body_octets.is_empty() {
+                        losses.insert(OCTETS_LOSS);
+                    }
                     let mut excluded = Vec::new();
                     for (i, deep, required) in form.styled_members {
                         let (name, kind) = &mut form.members[i];
@@ -1618,14 +1766,20 @@ impl<'a> Projector<'a> {
                                     )
                                 };
                                 self.charge(message.len())?;
-                                notes.push(("form-member-not-sendable", message));
+                                style_notes.push(StyleNote {
+                                    code: "form-member-not-sendable",
+                                    message,
+                                    location: "body",
+                                    name: name.clone(),
+                                    nested: None,
+                                });
                                 let required =
                                     J::obj(vec![("required", J::Arr(vec![J::str(name)]))]);
                                 excluded.push(J::obj(vec![("not", required)]));
                                 break;
                             }
                             if let Some(rule) =
-                                self.style_restriction(&shape, &format!("the {label}"), &mut notes)?
+                                self.style_restriction(&shape, "body", name, &mut style_notes)?
                             {
                                 excluded.push(J::obj(vec![(
                                     "properties",
@@ -1692,14 +1846,18 @@ impl<'a> Projector<'a> {
         }
         let mut dropped = Vec::new();
         let mut unsent_constants = Vec::new();
-        let (members, slots) = self.parameters(
+        let parameters = self.parameters(
             &d,
             profile,
             body.is_some(),
             &mut input_emit,
             (&mut dropped, &mut unsent_constants),
-            &mut notes,
+            &mut style_notes,
         )?;
+        let (members, slots) = match parameters {
+            Ok(parts) => parts,
+            Err(reason) => return Ok(Err(reason)),
+        };
         if !dropped.is_empty() {
             losses.insert(PARAMETER_LOSS);
         }
@@ -1919,6 +2077,7 @@ impl<'a> Projector<'a> {
             legacy_binary,
             body_reason,
             notes,
+            style_notes,
             part_choices,
             cookie_context,
             other_success_headers,
@@ -1986,38 +2145,36 @@ impl<'a> Projector<'a> {
         Ok(Some(handle.authored()))
     }
 
-    /// A query parameter with deepObject style requires an object for serialization.
-    fn deep_object_excludes_object(
-        &self,
-        param: &dynamic_openapi_client::inspect::Parameter,
-    ) -> Result<bool, Error> {
-        if param.location() == ParameterLocation::Query
-            && param
-                .resolved()
-                .target
-                .get("style")
-                .is_some_and(|s| s.as_str() == Some("deepObject"))
-            && let Some(schema) = param.schema_description()
-        {
-            return self.excludes_type(&schema.value, "object", ValueKind::Object);
-        }
-        Ok(false)
-    }
-
+    /// Narrow a styled value where only some of its members can be sent.
     fn style_restriction(
         &mut self,
         shape: &StyleShape,
-        label: &str,
-        notes: &mut Vec<(&'static str, String)>,
+        location: &'static str,
+        slot: &str,
+        notes: &mut Vec<StyleNote>,
     ) -> Result<Option<J>, Error> {
-        // Optional slots with no sendable nonempty value were already omitted.
-        // Keep the declared schema of a required slot, including required members.
+        if shape.reason.is_none() && shape.nested.is_empty() {
+            return Ok(None);
+        }
+        let name = crate::stop::quoted(slot);
+        let label = if location == "body" {
+            format!("the form member {name}")
+        } else {
+            format!("the {location} parameter {name}")
+        };
+        // A required form member can still supply an undefined value (OA31-061).
         if let Some(reason) = &shape.reason {
             let message = format!(
                 "A non-empty value satisfying the schema of {label} cannot be sent because {reason} (OA31-059)."
             );
             self.charge(message.len())?;
-            notes.push(("style-member-not-sendable", message));
+            notes.push(StyleNote {
+                code: "style-member-not-sendable",
+                message,
+                location,
+                name: slot.to_owned(),
+                nested: None,
+            });
             return Ok(None);
         }
         let mut properties = Vec::new();
@@ -2027,7 +2184,13 @@ impl<'a> Projector<'a> {
                 crate::stop::quoted(name)
             );
             self.charge(message.len())?;
-            notes.push(("style-member-not-sendable", message));
+            notes.push(StyleNote {
+                code: "style-member-not-sendable",
+                message,
+                location,
+                name: slot.to_owned(),
+                nested: Some(name.clone()),
+            });
             properties.push((name.clone(), J::Bool(false)));
         }
         Ok((!properties.is_empty()).then(|| J::obj(vec![("properties", J::Obj(properties))])))
@@ -2041,21 +2204,28 @@ impl<'a> Projector<'a> {
         }
         let mut value = schema.clone();
         for _ in 0..self.limits.schema_fact_depth {
+            let reference = value.get("$ref").is_some();
+            let items = value.get("items");
+            if !deep && !reference && items.is_none() {
+                break;
+            }
             let Some(handle) = self.handle(&value).filter(SchemaHandle::keywords_supported) else {
                 break;
             };
-            if value.get("$ref").is_some() {
+            if reference {
                 let Some(target) = self.target(&handle)? else {
                     break;
                 };
                 value = target.authored();
                 continue;
             }
-            if value
-                .get("type")
-                .is_some_and(|t| t.as_str() == Some("array"))
+            if let Some(items) = items
                 && value.get("prefixItems").is_none()
-                && let Some(items) = value.get("items")
+                && (value
+                    .get("type")
+                    .is_some_and(|t| t.as_str() == Some("array"))
+                    || self.kind == Kind::OpenApi31
+                        && crate::form::property_type(Some(&value)).as_deref() == Some("array"))
                 && self.excludes_style_scalar(&items)?
             {
                 shape.reason = Some("every array item is an array, object or null".into());
@@ -2117,7 +2287,61 @@ impl<'a> Projector<'a> {
 
     fn excludes_type(&self, schema: &Value, name: &str, kind: ValueKind) -> Result<bool, Error> {
         let mut work = self.limits.schema_fact_work;
-        self.schema_excludes_type(schema, name, kind, &mut BTreeSet::new(), &mut work)
+        self.schema_excludes_type(
+            schema,
+            name,
+            kind,
+            TypeDomain::Values,
+            &mut BTreeSet::new(),
+            &mut work,
+        )
+    }
+
+    fn excludes_octet_null(&self, schema: &Value, domain: TypeDomain) -> Result<bool, Error> {
+        let mut work = self.limits.schema_fact_work;
+        self.schema_excludes_type(
+            schema,
+            "null",
+            ValueKind::Null,
+            domain,
+            &mut BTreeSet::new(),
+            &mut work,
+        )
+    }
+
+    fn excludes_empty(&self, schema: &Value, name: &str, kind: ValueKind) -> Result<bool, Error> {
+        let mut work = self.limits.schema_fact_work;
+        self.schema_excludes_type(
+            schema,
+            name,
+            kind,
+            TypeDomain::Empty,
+            &mut BTreeSet::new(),
+            &mut work,
+        )
+    }
+
+    // JSON strings and nonempty objects always contain quotation marks. An empty
+    // object and some arrays (for example [1]) are valid cookie-octets.
+    fn json_cookie_unsendable(&self, schema: &Value) -> Result<bool, Error> {
+        for (name, kind) in [
+            ("null", ValueKind::Null),
+            ("boolean", ValueKind::Boolean),
+            ("number", ValueKind::Number),
+            ("integer", ValueKind::Number),
+            ("array", ValueKind::Array),
+        ] {
+            if !self.excludes_type(schema, name, kind)? {
+                return Ok(false);
+            }
+        }
+        self.excludes_empty(schema, "object", ValueKind::Object)
+    }
+
+    fn excludes_undefined(&self, schema: &Value) -> Result<bool, Error> {
+        Ok(self.excludes_type(schema, "null", ValueKind::Null)?
+            && self.excludes_empty(schema, "array", ValueKind::Array)?
+            && self.excludes_empty(schema, "object", ValueKind::Object)?)
     }
 
     fn schema_excludes_type(
@@ -2125,14 +2349,15 @@ impl<'a> Projector<'a> {
         schema: &Value,
         name: &str,
         kind: ValueKind,
-        active: &mut BTreeSet<(usize, usize)>,
+        domain: TypeDomain,
+        active: &mut BTreeSet<(usize, usize, TypeDomain)>,
         work: &mut usize,
     ) -> Result<bool, Error> {
         check(self.control)?;
         let Some(handle) = self.handle(schema).filter(SchemaHandle::keywords_supported) else {
             return Ok(false);
         };
-        let id = (schema.source_context().id, schema.location().start);
+        let id = (schema.source_context().id, schema.location().start, domain);
         if !active.insert(id) {
             return Ok(false);
         }
@@ -2141,21 +2366,68 @@ impl<'a> Projector<'a> {
         }
         *work -= 1;
         let reference = schema.get("$ref").is_some();
+        // A branch admitting no array cannot contribute a nullable array item.
+        let (value_name, value_kind) = if domain == TypeDomain::ArrayItems {
+            ("array", ValueKind::Array)
+        } else {
+            (name, kind)
+        };
+        let matches = |v: &Value| {
+            v.kind() == value_kind
+                && (domain != TypeDomain::Empty
+                    || match value_kind {
+                        ValueKind::Array => v.elements().is_some_and(|e| e.len() == 0),
+                        ValueKind::Object => v.members().is_some_and(|m| m.len() == 0),
+                        _ => true,
+                    })
+        };
         let mut excludes = false;
         if !(self.kind == Kind::OpenApi30 && reference) {
             excludes = schema.as_bool() == Some(false)
                 || schema.get("type").is_some_and(|ty| {
-                    ty.as_str() != Some(name)
+                    !(self.kind == Kind::OpenApi30
+                        && value_name == "null"
+                        && schema.get("nullable").and_then(|n| n.as_bool()) == Some(true))
+                        && ty.as_str() != Some(value_name)
                         && !ty
                             .elements()
-                            .is_some_and(|mut names| names.any(|n| n.as_str() == Some(name)))
+                            .is_some_and(|mut names| names.any(|n| n.as_str() == Some(value_name)))
                 })
+                || domain == TypeDomain::Empty
+                    && match value_kind {
+                        ValueKind::Array => schema
+                            .get("minItems")
+                            .and_then(|n| n.number()?.to_i64().ok())
+                            .is_some_and(|n| n > 0),
+                        ValueKind::Object => {
+                            schema
+                                .get("minProperties")
+                                .and_then(|n| n.number()?.to_i64().ok())
+                                .is_some_and(|n| n > 0)
+                                || schema
+                                    .get("required")
+                                    .is_some_and(|r| r.elements().is_some_and(|a| a.len() > 0))
+                        }
+                        _ => false,
+                    }
                 || schema.get("enum").is_some_and(|v| {
                     v.elements()
-                        .is_some_and(|mut items| items.all(|i| i.kind() != kind))
+                        .is_some_and(|mut items| items.all(|i| !matches(&i)))
                 })
                 || self.kind == Kind::OpenApi31
-                    && schema.get("const").is_some_and(|v| v.kind() != kind);
+                    && schema.get("const").is_some_and(|v| !matches(&v))
+                || self.kind == Kind::OpenApi31
+                    && domain == TypeDomain::Octet
+                    && schema
+                        .get("not")
+                        .is_some_and(|negated| accepts_null(&negated));
+            if !excludes
+                && domain == TypeDomain::ArrayItems
+                && let Some(items) = schema.get("items")
+            {
+                excludes =
+                    self.schema_excludes_type(&items, name, kind, TypeDomain::Octet, active, work)?;
+            }
             for key in ["allOf", "anyOf", "oneOf"] {
                 if excludes {
                     break;
@@ -2170,7 +2442,8 @@ impl<'a> Projector<'a> {
                 let conjunction = key == "allOf";
                 excludes = !conjunction;
                 for child in items {
-                    excludes = self.schema_excludes_type(&child, name, kind, active, work)?;
+                    excludes =
+                        self.schema_excludes_type(&child, name, kind, domain, active, work)?;
                     if excludes == conjunction {
                         break;
                     }
@@ -2181,7 +2454,8 @@ impl<'a> Projector<'a> {
             && (reference || self.kind == Kind::OpenApi31 && schema.get("$dynamicRef").is_some())
             && let Some(target) = self.target(&handle)?
         {
-            excludes = self.schema_excludes_type(&target.authored(), name, kind, active, work)?;
+            excludes =
+                self.schema_excludes_type(&target.authored(), name, kind, domain, active, work)?;
         }
         active.remove(&id);
         Ok(excludes)
@@ -2198,12 +2472,15 @@ impl<'a> Projector<'a> {
         body: bool,
         emit: &mut Emit,
         (dropped, unsent_constants): (&mut Vec<Dropped>, &mut Vec<Dropped>),
-        notes: &mut Vec<(&'static str, String)>,
+        notes: &mut Vec<StyleNote>,
     ) -> Result<
-        (
-            Vec<(String, J, bool, (bool, BTreeSet<String>))>,
-            Vec<(usize, String, J)>,
-        ),
+        Result<
+            (
+                Vec<(String, J, bool, (bool, BTreeSet<String>))>,
+                Vec<(usize, String, J)>,
+            ),
+            Omission,
+        >,
         Error,
     > {
         struct Parameter {
@@ -2248,10 +2525,34 @@ impl<'a> Projector<'a> {
                 });
                 continue;
             }
+            let declaration = param.resolved().target;
+            if location == "cookie"
+                && profile.content.get(&slot) == Some(&Some(analysis::Representation::Json))
+                && let Some(schema) = declaration
+                    .get("content")
+                    .and_then(|c| c.members()?.next()?.1.get("schema"))
+                && self.json_cookie_unsendable(&schema)?
+            {
+                let why = "its JSON representation requires a quotation mark, which a cookie cannot carry (OA31-072)";
+                if param.required() {
+                    return Ok(Err(Omission {
+                        code: "cookie-parameter-unusable",
+                        message: Some(format!(
+                            "The required cookie parameter {} cannot be sent because {why}.",
+                            crate::stop::quoted(param.name())
+                        )),
+                    }));
+                }
+                dropped.push(Dropped {
+                    location,
+                    name: param.name().to_owned(),
+                    rule: Some("OA31-072"),
+                    why: why.into(),
+                });
+                continue;
+            }
             let description = param.schema_description();
-            let deep = param
-                .resolved()
-                .target
+            let deep = declaration
                 .get("style")
                 .is_some_and(|s| s.as_str() == Some("deepObject"));
             let shape = if let Some(schema) = &description {
@@ -2259,9 +2560,15 @@ impl<'a> Projector<'a> {
             } else {
                 StyleShape::default()
             };
-            if !param.required()
-                && let Some(reason) = &shape.reason
-            {
+            if let Some(reason) = &shape.reason {
+                if param.required() {
+                    if reason == NO_DEEP_OBJECT {
+                        return Ok(Err("deep-object-shape-unusable".into()));
+                    }
+                    let label =
+                        format!("{location} parameter {}", crate::stop::quoted(param.name()));
+                    return Ok(Err(Omission::required_style(&label, reason)));
+                }
                 dropped.push(Dropped {
                     location,
                     name: param.name().to_owned(),
@@ -2307,9 +2614,7 @@ impl<'a> Projector<'a> {
                             self.root(&description.value, Side::Request, &mut own)?
                         }
                         None => {
-                            let schema = param
-                                .resolved()
-                                .target
+                            let schema = declaration
                                 .get("content")
                                 .and_then(|c| c.members()?.next()?.1.get("schema"));
                             match (schema, profile.content.get(&slot)) {
@@ -2333,17 +2638,12 @@ impl<'a> Projector<'a> {
                             }
                         }
                     };
-                    if let Some(rule) = self.style_restriction(
-                        &shape,
-                        &format!(
-                            "the {location} parameter {}",
-                            crate::stop::quoted(param.name())
-                        ),
-                        notes,
-                    )? {
+                    if let Some(rule) =
+                        self.style_restriction(&shape, location, param.name(), notes)?
+                    {
                         schema = J::obj(vec![("allOf", J::Arr(vec![schema, rule]))]);
                     }
-                    annotate(&mut schema, &param.resolved().target);
+                    annotate(&mut schema, &declaration);
                     Ok(schema)
                 }
             };
@@ -2400,7 +2700,7 @@ impl<'a> Projector<'a> {
             };
             slots.push((p.location, p.name, value));
         }
-        Ok((members, slots))
+        Ok(Ok((members, slots)))
     }
 
     /// What every documented success response guarantees an output member map: whether
@@ -3429,7 +3729,7 @@ mod tests {
     #[test]
     fn form_members_are_projected_as_base64_in_linear_work() {
         // Every member of a form body without `type` is sent as octets (OA31-078), so each
-        // is projected as a Base64 string: one look at each property.
+        // is projected as a Base64 string or null, with one look at each property.
         const MEMBERS: usize = 2000;
         let properties: serde_json_compat::Map<_, _> = (0..MEMBERS)
             .map(|n| (format!("m{n:05}"), json!({})))
@@ -3457,7 +3757,7 @@ mod tests {
         let body = &input["properties"]["payload"]["properties"];
         assert_eq!(
             body["m01999"],
-            json!({"type": "string", "contentEncoding": "base64"})
+            json!({"type": ["string", "null"], "contentEncoding": "base64"})
         );
         // The rewriting is charged to the budget and stops when the pull is cancelled.
         static CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);

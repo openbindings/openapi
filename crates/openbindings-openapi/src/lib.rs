@@ -130,6 +130,7 @@ pub struct Options {
     pub source_bytes: usize,
     /// Maximum charged adapter inventory bytes, including retained server, parameter and
     /// response media metadata; a server list shared by several operations is charged once.
+    /// It separately bounds graph bytes reindexed to infer protocol reference targets.
     /// It also bounds a pull's encoded additions, separately its encoded report, separately
     /// the schemas a pull copies to judge bindings through authored member maps, and every
     /// context challenge this adapter builds.

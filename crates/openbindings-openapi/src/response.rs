@@ -159,6 +159,7 @@ pub(crate) enum Unread {
     Content(ResponseReason, String),
     /// It exceeds a bound this implementation keeps, a host policy: an exchange failure.
     Bound(&'static str),
+    ValueLimit(usize),
     /// A final status that the binding does not map.
     Status,
     /// Content contrary to HTTP framing.
@@ -190,6 +191,13 @@ impl Unread {
                         .to_owned(),
                 );
                 why.limit = Some("result_bytes");
+                return (InvocationError::execution_failed(), Some(why));
+            }
+            Self::ValueLimit(maximum) => {
+                let mut why = crate::OpenApiDiagnostic::failure(format!(
+                    "The response with status {status} exceeds the limit of {maximum} JSON values."
+                ));
+                why.limit = Some("limits.nodes");
                 return (InvocationError::execution_failed(), Some(why));
             }
             Self::Bound(limit) => {
@@ -366,7 +374,11 @@ impl Output {
             text.push_str(value);
         }
         text.push('}');
-        JsonValue::parse(text).map_err(sdk_value_error)
+        // The body and header values are already admitted. Counting their member
+        // names again must not impose a smaller bound on a mapped response.
+        let mut limits = JsonLimits::default();
+        limits.max_nodes = limits.max_nodes.max(text.len());
+        JsonValue::parse_with_limits(text, limits).map_err(sdk_value_error)
     }
 }
 fn sdk_value_error(error: openbindings::InputError) -> Unread {
@@ -496,7 +508,7 @@ fn value(
             ),
             crate::stop::quoted(&selected.canonical())
         );
-        if selected.same_type(media.kind, media.subtype) {
+        if selected.same_type(media.kind, media.subtype) && !needed.contains_key("charset") {
             let shorter = selected.canonical_with(|name| !needed.contains_key(name));
             why.push_str(&format!(
                 ". Only the media parameters differ. To accept this response, keep {} as the binding's responseMedia",
@@ -675,21 +687,19 @@ fn json(content: &[u8], limits: &Limits) -> Result<JsonValue, Unread> {
     let content = content.strip_prefix(BYTE_ORDER_MARK).unwrap_or(content);
     let values = limits.nodes;
     let sdk = JsonLimits::default();
-    // The client's response bounds, within the SDK's own. The SDK also counts each member
-    // name as a parsed node, so the parse allows two nodes per value; the client's count
-    // of values is enforced on its own below.
+    // Bytes and depth also respect the SDK defaults. The parser counts member names,
+    // so allow two nodes per client value and check the value count separately below.
     let mut json_limits = JsonLimits::default();
     json_limits.max_bytes = limits.body_bytes.min(sdk.max_bytes);
     json_limits.max_depth = limits.depth.min(sdk.max_depth);
-    json_limits.max_nodes = limits.nodes.saturating_mul(2).min(sdk.max_nodes);
+    json_limits.max_nodes = values.saturating_mul(2);
     let value = JsonValue::parse_with_limits(content, json_limits).map_err(|e| match e.kind() {
         InputErrorKind::Limit => Unread::Bound(match e.code() {
             "byte-limit" if limits.body_bytes <= sdk.max_bytes => "limits.body_bytes",
             "byte-limit" => "JsonLimits.max_bytes",
             "depth-limit" if limits.depth <= sdk.max_depth => "limits.depth",
             "depth-limit" => "JsonLimits.max_depth",
-            "node-limit" if json_limits.max_nodes < sdk.max_nodes => "limits.nodes",
-            "node-limit" => "JsonLimits.max_nodes",
+            "node-limit" => return Unread::ValueLimit(values),
             _ => return InvocationError::execution_failed().into(),
         }),
         _ => unreadable(format!(
@@ -704,7 +714,7 @@ fn json(content: &[u8], limits: &Limits) -> Result<JsonValue, Unread> {
         ));
     }
     if !within_values(value.view(), values) {
-        return Err(Unread::Bound("limits.nodes"));
+        return Err(Unread::ValueLimit(values));
     }
     if value.has_duplicate_names() {
         last_occurrences(&value, json_limits)
@@ -938,6 +948,25 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_counts_values_without_charging_for_object_keys() {
+        let mut limits = Limits::default();
+        let count = JsonLimits::default().max_nodes / 3 + 1;
+        let body = format!("[{}]", vec![r#"{"k":1}"#; count].join(","));
+        limits.nodes = 1 + 2 * count;
+        let value = json(body.as_bytes(), &limits).unwrap();
+        let output = Output {
+            body: Some(Some("payload".into())),
+            header: vec![],
+            held: BTreeSet::new(),
+        };
+        assert!(output.shape(&[], Some(value)).is_ok());
+        limits.nodes -= 1;
+        assert!(
+            matches!(json(body.as_bytes(), &limits), Err(Unread::ValueLimit(n)) if n == limits.nodes)
+        );
+    }
 
     #[test]
     fn a_spread_checks_each_member_against_the_header_members_once() {

@@ -88,6 +88,18 @@ impl Needs {
         let spelling = reference.as_str().unwrap_or_default();
         let root = schema.schema_resource_root();
         let pointer = crate::stop::quoted(&reference.location().pointer);
+        // A private schema base has no URI the client can give the host in a
+        // Bytes need. Keep the fragment-free name from the authored reference.
+        if diagnostic.code() == Code::MissingReference
+            && schema.effective_base().is_none()
+            && let Ok(uri) = fluent_uri::UriRef::parse(spelling)
+            && uri.scheme().is_none()
+            && !uri.path().as_str().is_empty()
+        {
+            self.resources.insert(without_userinfo(
+                spelling.split('#').next().unwrap_or_default(),
+            ));
+        }
         if kind == Kind::OpenApi31
             && spelling.starts_with('#')
             && let Some(fragment) = fluent_uri::UriRef::parse(spelling)
@@ -142,13 +154,17 @@ impl Needs {
 
 /// A URI without its userinfo, which may hold a credential and which a reference that
 /// resolves never carries (OA31-020).
-fn without_userinfo(uri: &str) -> String {
-    let Some((scheme, rest)) = uri.split_once("://") else {
+pub(crate) fn without_userinfo(uri: &str) -> String {
+    let authority = uri.strip_prefix("//").map(|rest| ("//", rest)).or_else(|| {
+        let (scheme, rest) = uri.split_once("://")?;
+        Some((&uri[..scheme.len() + 3], rest))
+    });
+    let Some((prefix, rest)) = authority else {
         return uri.to_owned();
     };
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     match rest[..end].rfind('@') {
-        Some(at) => format!("{scheme}://{}", &rest[at + 1..]),
+        Some(at) => format!("{prefix}{}", &rest[at + 1..]),
         None => uri.to_owned(),
     }
 }
