@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- When a proposal removes a schema keyword named `nullable`, the comparison explains how a JSON Schema type admits null.
+
 - A delimiter refusal tells the caller to send the value without the character (OA31-067).
 
 - A response media type missing from the description for that status has its own reason,

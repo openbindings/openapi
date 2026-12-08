@@ -3756,6 +3756,7 @@ fn schema_differences(
     };
     let mut work = vec![(String::new(), Some(old.view()), Some(new))];
     let mut changes = Vec::new();
+    let mut removed_nullable = false;
     while let Some((path, old, new)) = work.pop() {
         if changes.len() > 6 {
             break;
@@ -3847,6 +3848,13 @@ fn schema_differences(
                 } else {
                     "changes"
                 };
+                if b.is_none()
+                    && changes.len() < 6
+                    && let Some(parent) = path.strip_suffix("/nullable")
+                    && schema_position(parent)
+                {
+                    removed_nullable = true;
+                }
                 changes.push(format!(
                     "{verb} {}",
                     if path.is_empty() {
@@ -3861,13 +3869,18 @@ fn schema_differences(
     if changes.is_empty() {
         return format!("{subject} differs from the existing schema.");
     }
-    if changes.len() > 6 {
-        return format!(
+    let mut message = if changes.len() > 6 {
+        format!(
             "{subject} {} and has other differences.",
             changes[..6].join(", ")
-        );
+        )
+    } else {
+        format!("{subject} {}.", changes.join(", "))
+    };
+    if removed_nullable {
+        message.push_str(r#" "nullable" is not a JSON Schema keyword, so it has no effect in this schema; a type that lists "null" admits null."#);
     }
-    format!("{subject} {}.", changes.join(", "))
+    message
 }
 
 /// Whether a member map is one pull writes for some state of the target: `body` names
