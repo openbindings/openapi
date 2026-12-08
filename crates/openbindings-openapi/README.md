@@ -1360,8 +1360,10 @@ implementation holding a certificate could call it. A name no security scheme of
 document answers to (OA31-022), which the client lists as the alternative's undefined
 schemes, likewise makes only its alternative unusable (OA31-023, OA31-098). An http scheme other than basic and bearer, which
 the kinds exclude (OA31-132), makes its alternative unusable (OA31-098) and disables only
-that alternative; an operation whose every alternative names one is reported `excluded`
-under `OA31-098` (`openbindings.openapi.security-scheme-excluded`). A
+that alternative. When every alternative names an excluded scheme, pull reports
+`excluded` under OA31-098 and OA31-132 (`openbindings.openapi.security-scheme-excluded`).
+At invocation, `security-scheme-excluded` has class `unusable` because the operation
+has no usable security alternative (OA31-100, OA31-135, Q176). A
 defect a kind rule names disables only its alternative: two credentials at one name of a
 location (header names compared ignoring case), an API key whose name is not a token, a
 header API key an API key cannot use ([fields the kinds set](#fields-the-kinds-set)), or
