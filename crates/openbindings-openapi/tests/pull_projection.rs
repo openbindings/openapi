@@ -3884,7 +3884,7 @@ async fn octet_form_members_respect_assertions_that_exclude_null() {
             .collect::<serde_json_compat::Map<_, _>>();
         let api = json!({"openapi":"3.1.2","info":{"title":"Upload","version":"1"},
             "servers":[{"url":"https://example.test"}],
-            "components":{"schemas":{"List":{"type":"array","items":{"$ref":"#/components/schemas/Item"}},"Item":{"enum":["YQ=="]}}},
+            "components":{"schemas":{"List":{"anyOf":[{"type":"array","items":{"$ref":"#/components/schemas/Item"}},{"type":"null"}]},"Item":{"enum":["YQ=="]}}},
             "paths":{"/upload":{"post":{"operationId":"upload","requestBody":{"required":true,"content":{
                 (media):{"schema":{"type":"object","required":["m"],"properties":properties},"encoding":encoding}}},
                 "responses":{"204":{"description":"ok"}}}}}});
@@ -3910,7 +3910,7 @@ async fn octet_form_members_respect_assertions_that_exclude_null() {
             &held.document,
             "upload",
             false,
-            r#"{"payload":{"m":"YQ==","allowed":null}}"#
+            r#"{"payload":{"m":"YQ==","allowed":null,"list":null}}"#
         ));
         if media == "application/x-www-form-urlencoded" {
             assert!(!satisfies(

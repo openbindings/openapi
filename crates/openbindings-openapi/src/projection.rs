@@ -57,6 +57,7 @@ struct StyleShape {
 enum TypeDomain {
     Values,
     Empty,
+    Octet,
     ArrayItems,
 }
 
@@ -1728,20 +1729,13 @@ impl<'a> Projector<'a> {
                             {
                                 if *nullable {
                                     *nullable =
-                                        !self.excludes_type(&property, "null", ValueKind::Null)?;
+                                        !self.excludes_octet_null(&property, TypeDomain::Octet)?;
                                 }
                                 if let Some(items) = nullable_items.as_deref_mut()
                                     && *items
                                 {
-                                    let mut work = self.limits.schema_fact_work;
-                                    *items = !self.schema_excludes_type(
-                                        &property,
-                                        "null",
-                                        ValueKind::Null,
-                                        TypeDomain::ArrayItems,
-                                        &mut BTreeSet::new(),
-                                        &mut work,
-                                    )?;
+                                    *items = !self
+                                        .excludes_octet_null(&property, TypeDomain::ArrayItems)?;
                                 }
                             }
                         }
@@ -2303,6 +2297,18 @@ impl<'a> Projector<'a> {
         )
     }
 
+    fn excludes_octet_null(&self, schema: &Value, domain: TypeDomain) -> Result<bool, Error> {
+        let mut work = self.limits.schema_fact_work;
+        self.schema_excludes_type(
+            schema,
+            "null",
+            ValueKind::Null,
+            domain,
+            &mut BTreeSet::new(),
+            &mut work,
+        )
+    }
+
     fn excludes_empty(&self, schema: &Value, name: &str, kind: ValueKind) -> Result<bool, Error> {
         let mut work = self.limits.schema_fact_work;
         self.schema_excludes_type(
@@ -2360,10 +2366,16 @@ impl<'a> Projector<'a> {
         }
         *work -= 1;
         let reference = schema.get("$ref").is_some();
+        // A branch admitting no array cannot contribute a nullable array item.
+        let (value_name, value_kind) = if domain == TypeDomain::ArrayItems {
+            ("array", ValueKind::Array)
+        } else {
+            (name, kind)
+        };
         let matches = |v: &Value| {
-            v.kind() == kind
+            v.kind() == value_kind
                 && (domain != TypeDomain::Empty
-                    || match kind {
+                    || match value_kind {
                         ValueKind::Array => v.elements().is_some_and(|e| e.len() == 0),
                         ValueKind::Object => v.members().is_some_and(|m| m.len() == 0),
                         _ => true,
@@ -2371,52 +2383,51 @@ impl<'a> Projector<'a> {
         };
         let mut excludes = false;
         if !(self.kind == Kind::OpenApi30 && reference) {
-            excludes = if domain == TypeDomain::ArrayItems {
-                if let Some(items) = schema.get("items") {
-                    self.schema_excludes_type(&items, name, kind, TypeDomain::Values, active, work)?
-                } else {
-                    false
-                }
-            } else {
-                schema.as_bool() == Some(false)
-                    || schema.get("type").is_some_and(|ty| {
-                        !(self.kind == Kind::OpenApi30
-                            && name == "null"
-                            && schema.get("nullable").and_then(|n| n.as_bool()) == Some(true))
-                            && ty.as_str() != Some(name)
-                            && !ty
-                                .elements()
-                                .is_some_and(|mut names| names.any(|n| n.as_str() == Some(name)))
-                    })
-                    || domain == TypeDomain::Empty
-                        && match kind {
-                            ValueKind::Array => schema
-                                .get("minItems")
+            excludes = schema.as_bool() == Some(false)
+                || schema.get("type").is_some_and(|ty| {
+                    !(self.kind == Kind::OpenApi30
+                        && value_name == "null"
+                        && schema.get("nullable").and_then(|n| n.as_bool()) == Some(true))
+                        && ty.as_str() != Some(value_name)
+                        && !ty
+                            .elements()
+                            .is_some_and(|mut names| names.any(|n| n.as_str() == Some(value_name)))
+                })
+                || domain == TypeDomain::Empty
+                    && match value_kind {
+                        ValueKind::Array => schema
+                            .get("minItems")
+                            .and_then(|n| n.number()?.to_i64().ok())
+                            .is_some_and(|n| n > 0),
+                        ValueKind::Object => {
+                            schema
+                                .get("minProperties")
                                 .and_then(|n| n.number()?.to_i64().ok())
-                                .is_some_and(|n| n > 0),
-                            ValueKind::Object => {
-                                schema
-                                    .get("minProperties")
-                                    .and_then(|n| n.number()?.to_i64().ok())
-                                    .is_some_and(|n| n > 0)
-                                    || schema
-                                        .get("required")
-                                        .is_some_and(|r| r.elements().is_some_and(|a| a.len() > 0))
-                            }
-                            _ => false,
+                                .is_some_and(|n| n > 0)
+                                || schema
+                                    .get("required")
+                                    .is_some_and(|r| r.elements().is_some_and(|a| a.len() > 0))
                         }
-                    || schema.get("enum").is_some_and(|v| {
-                        v.elements()
-                            .is_some_and(|mut items| items.all(|i| !matches(&i)))
-                    })
-                    || self.kind == Kind::OpenApi31
-                        && schema.get("const").is_some_and(|v| !matches(&v))
-                    || self.kind == Kind::OpenApi31
-                        && kind == ValueKind::Null
-                        && schema
-                            .get("not")
-                            .is_some_and(|negated| accepts_null(&negated))
-            };
+                        _ => false,
+                    }
+                || schema.get("enum").is_some_and(|v| {
+                    v.elements()
+                        .is_some_and(|mut items| items.all(|i| !matches(&i)))
+                })
+                || self.kind == Kind::OpenApi31
+                    && schema.get("const").is_some_and(|v| !matches(&v))
+                || self.kind == Kind::OpenApi31
+                    && domain == TypeDomain::Octet
+                    && schema
+                        .get("not")
+                        .is_some_and(|negated| accepts_null(&negated));
+            if !excludes
+                && domain == TypeDomain::ArrayItems
+                && let Some(items) = schema.get("items")
+            {
+                excludes =
+                    self.schema_excludes_type(&items, name, kind, TypeDomain::Octet, active, work)?;
+            }
             for key in ["allOf", "anyOf", "oneOf"] {
                 if excludes {
                     break;
