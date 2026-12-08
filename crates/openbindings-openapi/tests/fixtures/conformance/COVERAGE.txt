@@ -18,7 +18,6 @@ Q139 profile document-retrieval-unimplemented
 Q166 profile operation-description-unavailable
 Q168 profile adaptation-unimplemented
 Q169 profile adaptation-unimplemented
-Q176 known OA31-135 refusal class excluded differs from unusable -- The adapter classifies an excluded scheme instead of the invocation with no usable security alternative.
 Q186 profile adaptation-unimplemented
 Q221 profile target-absent
 Q225 profile adaptation-unimplemented

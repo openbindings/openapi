@@ -62,7 +62,7 @@ pub(crate) struct Unit {
     pub binding: JsonValue,
     /// The quoted Paths keys sharing this template hierarchy, in declaration order.
     pub conflicting_paths: Option<Arc<Message>>,
-    pub profile: Result<Profile, &'static str>,
+    pub profile: Result<Profile, ProfileFailure>,
     /// Generated operation and binding key. `None` only for a suffixed key that
     /// still collides; see [`crate::naming::operation_keys`].
     pub key: Option<String>,
@@ -172,6 +172,8 @@ pub(crate) enum QueryKind {
     PipeDelimited,
     DeepObject,
 }
+pub(crate) const QUOTED_JSON_COOKIE: &str =
+    "its JSON representation requires a quotation mark, which a cookie cannot carry (OA31-072)";
 pub(crate) const TRACE_UNSENDABLE: &str = "trace-unsendable";
 /// The reason a target is unusable when the Path Item's or the Operation's `parameters`
 /// hold one parameter twice, which makes that list unusable (OA31-029).
@@ -188,51 +190,63 @@ pub(crate) const DECLARATION_UNUSABLE: &str = "parameter-declaration-unusable";
 /// and a pull leaves it out of the operation's input: the rule, and what a report says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Unsent {
+    pub class: crate::RefusalClass,
     pub rule: &'static str,
     /// Why, as a clause naming the rule, such as "its name is not a token (OA31-071)".
     pub why: &'static str,
 }
 pub(crate) const UNSENT_MISSING_DESCRIPTION: Unsent = Unsent {
+    class: crate::RefusalClass::CannotBeSent,
     rule: "OA31-023",
     why: "it declares neither schema nor content (OA31-023)",
 };
 const UNSENT_HEADER_FIELD: Unsent = Unsent {
+    class: crate::RefusalClass::CannotBeSent,
     rule: "OA31-108",
     why: "it names a field a header parameter cannot be sent as (OA31-108)",
 };
 pub(crate) const UNSENT_CODING_HEADER: Unsent = Unsent {
+    class: crate::RefusalClass::CannotBeSent,
     rule: "OA31-104",
     why: "the kind owns that field and sends uncoded content (OA31-104)",
 };
 const UNSENT_HEADER_TOKEN: Unsent = Unsent {
+    class: crate::RefusalClass::CannotBeSent,
     rule: "OA31-071",
     why: "its name is not a token, which a field name must be (OA31-071)",
 };
 const UNSENT_COOKIE_TOKEN: Unsent = Unsent {
+    class: crate::RefusalClass::CannotBeSent,
     rule: "OA31-072",
     why: "its name is not a token, which a cookie pair's name must be (OA31-072)",
 };
 const UNSENT_TRACE: Unsent = Unsent {
+    class: crate::RefusalClass::CannotBeSent,
     rule: "OA31-109",
     why: "a TRACE request carries no header parameter or cookie (OA31-109)",
 };
 const UNSENT_FORM_CONTENT: Unsent = Unsent {
+    class: crate::RefusalClass::CannotBeSent,
     rule: "OA31-063",
     why: "its content media type is a form, whose representation holds its own encoding (OA31-063)",
 };
 const UNSENT_CHARSET: Unsent = Unsent {
+    class: crate::RefusalClass::Excluded,
     rule: "OA31-074",
     why: "its content media type is text in a charset other than UTF-8 or US-ASCII (OA31-074)",
 };
 const UNSENT_COMBINATION: Unsent = Unsent {
+    class: crate::RefusalClass::Excluded,
     rule: "OA31-059",
     why: "its style and explode form a combination OAS marks n/a, which serializes no value (OA31-059)",
 };
 pub(crate) const UNSENT_DEEP_OBJECT: Unsent = Unsent {
+    class: crate::RefusalClass::Excluded,
     rule: "OA31-059",
     why: "its deepObject serialization is undefined unless the author sets `explode: true` (OA31-059)",
 };
 const UNSENT_BRACKET: Unsent = Unsent {
+    class: crate::RefusalClass::CannotBeSent,
     rule: "OA31-067",
     why: "it is a deepObject parameter whose name holds a bracket, its delimiter's written form (OA31-067)",
 };
@@ -266,7 +280,8 @@ pub(crate) struct DeclarationDefect {
 /// client cannot describe the target: a reference into a supplied document with no target
 /// or of another kind, a reference cycle, a declaration that is not an object, a `name` or
 /// `in` that is not a string, an `in` naming no location, a path parameter whose `required`
-/// is not `true` (OA31-023), or a path parameter no template expression of the path names
+/// is not `true`, or content declared beside schema, with no key, multiple keys, or a media range
+/// (OA31-023), or a path parameter no template expression of the path names
 /// (OA31-031). A reference into a document that was not supplied is no defect of the
 /// declaration but a resource this implementation was not given, and a Path Item parameter
 /// the Operation overrides is not effective. `None` when no such defect is found.
@@ -338,42 +353,50 @@ pub(crate) fn declaration_defect(
                     _ => continue,
                 },
             };
-            let via = entry
-                .get("$ref")
-                .and_then(|v| {
-                    v.as_str().map(|s| {
-                        Message::from(" referenced by ")
-                            .value(quoted(&crate::needs::without_userinfo(s)))
+            let via = || {
+                entry
+                    .get("$ref")
+                    .and_then(|v| {
+                        v.as_str().map(|s| {
+                            Message::from(" referenced by ")
+                                .value(quoted(&crate::needs::without_userinfo(s)))
+                        })
                     })
-                })
-                .unwrap_or_default();
-            let at = Message::default()
-                .value(quoted(&parameter.location().pointer))
-                .part(&via);
+                    .unwrap_or_default()
+            };
+            let at = || {
+                Message::default()
+                    .value(quoted(&parameter.location().pointer))
+                    .part(&via())
+            };
             if parameter.kind() != ValueKind::Object {
                 return defect(
                     DECLARATION_UNUSABLE,
-                    Message::from("The parameter at ").part(&at).fixed(concat!(
-                        " is not an object, so the declaration is unusable and the ",
-                        "target with it (OA31-023).",
-                    )),
+                    Message::from("The parameter at ")
+                        .part(&at())
+                        .fixed(concat!(
+                            " is not an object, so the declaration is unusable and the ",
+                            "target with it (OA31-023).",
+                        )),
                 );
             }
             let (Some(location), Some(name)) = (field(&parameter, "in"), field(&parameter, "name"))
             else {
                 return defect(
                     DECLARATION_UNUSABLE,
-                    Message::from("The parameter at ").part(&at).fixed(concat!(
-                        " lacks a string name or in, so the declaration is unusable ",
-                        "and the target with it (OA31-023).",
-                    )),
+                    Message::from("The parameter at ")
+                        .part(&at())
+                        .fixed(concat!(
+                            " lacks a string name or in, so the declaration is unusable ",
+                            "and the target with it (OA31-023).",
+                        )),
                 );
             };
             if !matches!(location.as_str(), "path" | "query" | "header" | "cookie") {
                 return defect(
                     DECLARATION_UNUSABLE,
                     Message::from("The parameter at ")
-                        .part(&at)
+                        .part(&at())
                         .fixed(" has in ")
                         .value(quoted(&location))
                         .fixed(concat!(
@@ -404,11 +427,27 @@ pub(crate) fn declaration_defect(
                         .value(location)
                         .fixed(" parameter ")
                         .value(quoted(&name))
-                        .part(&via)
+                        .part(&via())
                         .fixed(concat!(
                             " declares neither schema nor content, so the target is ",
                             "unusable (OA31-023).",
                         )),
+                );
+            }
+            if let Some(content) = parameter.get("content")
+                && let Some(cause) = content_parameter_defect(&parameter, &content)
+            {
+                return defect(
+                    DECLARATION_UNUSABLE,
+                    Message::from("The ")
+                        .value(location)
+                        .fixed(" parameter ")
+                        .value(quoted(&name))
+                        .fixed(" at ")
+                        .part(&at())
+                        .fixed(" ")
+                        .part(&cause)
+                        .fixed(", so the target is unusable (OA31-023)."),
                 );
             }
             if location != "path" {
@@ -420,7 +459,7 @@ pub(crate) fn declaration_defect(
                     Message::from("The path parameter ")
                         .value(quoted(&name))
                         .fixed(" at ")
-                        .part(&at)
+                        .part(&at())
                         .fixed(concat!(
                             " does not declare required: true, which OAS requires of ",
                             "every path parameter, so the declaration is malformed and ",
@@ -434,7 +473,7 @@ pub(crate) fn declaration_defect(
                     Message::from("The path parameter ")
                         .value(quoted(&name))
                         .fixed(" at ")
-                        .part(&at)
+                        .part(&at())
                         .fixed(" appears in no template expression of the path ")
                         .value(quoted(operation.path()))
                         .fixed(", so the target is unusable (OA31-031)."),
@@ -443,6 +482,37 @@ pub(crate) fn declaration_defect(
         }
     }
     Ok(None)
+}
+
+/// A parameter's content must name exactly one media type and takes the place of schema.
+fn content_parameter_defect(parameter: &Value, content: &Value) -> Option<Message> {
+    use crate::stop::quoted;
+    let keys = content.members().map(|members| members.map(|(key, _)| key));
+    if parameter.get("schema").is_some() {
+        let mut message = Message::from("declares both schema and content");
+        if let Some(keys) = keys.filter(|keys| keys.len() > 0) {
+            message = message
+                .fixed(" with keys ")
+                .part(&Message::list(keys.map(quoted), ", "));
+        }
+        return Some(message);
+    }
+    let Some(mut keys) = keys.filter(|keys| keys.len() > 0) else {
+        return Some("declares no media type in content".into());
+    };
+    if keys.len() > 1 {
+        return Some(
+            Message::from("must declare exactly one media type in content, but its keys are ")
+                .part(&Message::list(keys.map(quoted), ", ")),
+        );
+    }
+    let key = keys.next()?;
+    let media = crate::media::Media::parse(key)?;
+    media.range().then(|| {
+        Message::from("declares the media range ")
+            .value(quoted(key))
+            .fixed(" where content requires a media type")
+    })
 }
 
 /// A schema-style cookie whose only non-null declared type is array. Follow
@@ -822,7 +892,11 @@ impl Prepared {
             .iter()
             .map(|u| {
                 let profile = u.profile.as_ref().map(|p| format!("{:?}", p.parameters));
-                (u.source_ref.clone(), u.key.clone(), profile.map_err(|e| *e))
+                (
+                    u.source_ref.clone(),
+                    u.key.clone(),
+                    profile.map_err(|e| e.code),
+                )
             })
             .collect()
     }
@@ -1174,6 +1248,7 @@ pub(crate) fn admit(
     let entry_error = |mut error: Error| {
         if embedded.is_none() && error.kind() == ErrorKind::InvalidInput {
             error.code = "location-document-unusable";
+            error.refusal_class = Some(crate::RefusalClass::Unusable);
         }
         error
     };
@@ -1198,17 +1273,11 @@ pub(crate) fn admit(
         check(control)?;
         builder
             .add_with_cancellation(resource.clone(), cancellation)
-            .map_err(|diagnostic| {
-                cancelled(&diagnostic)
-                    .unwrap_or_else(|| Error::new(ErrorKind::Unreadable, "resource-admission"))
-            })?;
+            .map_err(|diagnostic| admission_failure(&diagnostic, "resource-admission"))?;
     }
     let document = builder
         .build_with_cancellation(entry, cancellation)
-        .map_err(|diagnostic| {
-            cancelled(&diagnostic)
-                .unwrap_or_else(|| Error::new(ErrorKind::Unreadable, "graph-admission"))
-        })?;
+        .map_err(|diagnostic| admission_failure(&diagnostic, "graph-admission"))?;
     // A document that is not OpenAPI of the kind's minor version is outside the kind.
     if document.edition().ok() != Some(kind.edition()) {
         return Err(entry_error(Error::new(
@@ -1319,7 +1388,7 @@ pub(crate) fn prepare_operations(
         );
         let binding = json(&serde_json_compat::json!({"path":operation.path(),"method":method}))?;
         let profile = if ambiguous {
-            Err("ambiguous-path-item-merge")
+            Err("ambiguous-path-item-merge".into())
         } else {
             match profile(
                 kind,
@@ -1424,7 +1493,7 @@ pub(crate) fn prepare_operations(
             && let Some(paths) = conflicts.get(&hierarchy(path))
         {
             unit.conflicting_paths = Some(paths.clone());
-            unit.profile = Err("path-template-ambiguous");
+            unit.profile = Err("path-template-ambiguous".into());
         }
     }
     // Each target is enumerated once, so every path and method is in the index once.
@@ -1503,6 +1572,28 @@ pub(crate) fn uppercase_escapes(path: &str) -> String {
     }
     out
 }
+/// A client limit or reference failure can be classified even when reported under a
+/// shared admission code. Other client diagnoses can describe several kind conditions.
+fn admission_failure(diagnostic: &Diagnostic, code: &'static str) -> Error {
+    cancelled(diagnostic).unwrap_or_else(|| Error {
+        refusal_class: declaration_class(diagnostic),
+        ..Error::new(ErrorKind::Unreadable, code)
+    })
+}
+
+pub(crate) fn declaration_class(diagnostic: &Diagnostic) -> Option<crate::RefusalClass> {
+    use crate::RefusalClass::*;
+    match diagnostic.code() {
+        Code::Limit | Code::UnsupportedSchema | Code::ResourceLayoutRequired => Some(NotSupported),
+        Code::MissingReference
+        | Code::WrongReferenceKind
+        | Code::InvalidReference
+        | Code::ReferenceCycle
+        | Code::MissingResourceBase => Some(Unusable),
+        _ => None,
+    }
+}
+
 /// A client diagnostic that stops the analysis rather than judging the source: an
 /// exhausted budget, as this adapter's operational failure with the fixed `code`, or the
 /// caller's cancellation. `None` for any other.
@@ -1527,16 +1618,33 @@ struct Stop<'a> {
     control: &'a dyn WorkControl,
     cancellation: &'a Cancellation,
 }
+/// A shared cause when several operations depend on the same unusable declaration.
+#[derive(Clone, Debug)]
+pub(crate) struct ProfileFailure {
+    pub class: Option<crate::RefusalClass>,
+    pub code: &'static str,
+    pub message: Option<Arc<Message>>,
+}
+impl From<&'static str> for ProfileFailure {
+    fn from(code: &'static str) -> Self {
+        Self {
+            code,
+            class: crate::stop::default_class(code),
+            message: None,
+        }
+    }
+}
+
 /// Why [`profile`] has no profile for an operation.
 enum NoProfile {
     /// The operation is unsupported, for this reason.
-    Unsupported(&'static str),
+    Unsupported(ProfileFailure),
     /// The whole source's analysis stops: its budget is spent or it was cancelled.
     Stopped(Error),
 }
 impl From<&'static str> for NoProfile {
     fn from(reason: &'static str) -> Self {
-        Self::Unsupported(reason)
+        Self::Unsupported(reason.into())
     }
 }
 fn profile(
@@ -1611,7 +1719,10 @@ fn profile(
                     None if response_defect(document, operation, &diagnostic).is_some() => {
                         "response-declaration-unusable".into()
                     }
-                    None => "operation-description-unavailable".into(),
+                    None => NoProfile::Unsupported(ProfileFailure {
+                        class: declaration_class(&diagnostic),
+                        .."operation-description-unavailable".into()
+                    }),
                 },
             );
         }
@@ -1631,7 +1742,8 @@ fn profile(
             stop.control,
             stop.cancellation,
         )
-        .map_err(NoProfile::Stopped)??;
+        .map_err(NoProfile::Stopped)?
+        .map_err(NoProfile::Unsupported)?;
     let mut parameters: BTreeMap<&'static str, BTreeMap<String, bool>> = BTreeMap::new();
     let mut header_names = BTreeMap::new();
     let trace = operation.method() == Method::Trace;
@@ -1673,12 +1785,14 @@ fn profile(
             "cookie" => style == "form",
             _ => style == "simple",
         });
-        // Header names compare ignoring ASCII case. An unsendable required header makes
-        // the target unusable. An optional one may be omitted.
+        // Header names compare ignoring ASCII case. An optional header may be omitted.
         let name = if location == "header" {
             let lower = param.name().to_ascii_lowercase();
-            if header_rule(&lower, param.required()).is_some() {
-                return Err("header-parameter-unusable".into());
+            if let Some(why) = header_rule(&lower, param.required()) {
+                return Err(NoProfile::Unsupported(ProfileFailure {
+                    class: Some(why.class),
+                    .."header-parameter-unusable".into()
+                }));
             }
             if lower != param.name() {
                 header_names.insert(lower.clone(), param.name().to_owned());
@@ -1719,19 +1833,16 @@ fn profile(
                     content.insert((location, name.clone()), Some(representation));
                 }
                 // A form media type, or text in a charset other than UTF-8 or US-ASCII,
-                // cannot be sent: a required parameter makes the target unusable, and a
-                // value for an optional one refuses.
-                Err(_) if param.required() => return Err("content-parameter-unusable".into()),
-                Err(rule) => {
+                // cannot be sent. An optional parameter can be omitted.
+                Err(why) if param.required() => {
+                    return Err(NoProfile::Unsupported(ProfileFailure {
+                        class: Some(why.class),
+                        .."content-parameter-unusable".into()
+                    }));
+                }
+                Err(why) => {
                     content.insert((location, name.clone()), None);
-                    unsent(
-                        (location, name.clone()),
-                        if rule == "OA31-063" {
-                            UNSENT_FORM_CONTENT
-                        } else {
-                            UNSENT_CHARSET
-                        },
-                    );
+                    unsent((location, name.clone()), why);
                 }
             }
         } else if !styled {
@@ -1818,8 +1929,13 @@ fn profile(
             name.to_owned()
         })
     });
-    if let Some(reason) = unusable(&security) {
-        return Err(reason.into());
+    if let Some(code) = unusable(&security) {
+        // No alternative is usable at this destination, including when all need a
+        // certificate this host lacks (OA31-100, Q121 and Q176).
+        return Err(NoProfile::Unsupported(ProfileFailure {
+            class: Some(crate::RefusalClass::Unusable),
+            ..code.into()
+        }));
     }
     let security: Vec<_> = security
         .into_iter()
@@ -1889,7 +2005,7 @@ fn profile(
 /// value, one pair in one spelling, as the kinds do (R3-6).
 fn representation(
     declared: &dynamic_openapi_client::exact::Value,
-) -> Result<Result<Representation, &'static str>, NoProfile> {
+) -> Result<Result<Representation, Unsent>, NoProfile> {
     const UNIMPLEMENTED: &str = "parameter-representation-unimplemented";
     let mut keys = declared.members().ok_or(UNIMPLEMENTED)?;
     let (Some((key, _)), None) = (keys.next(), keys.next()) else {
@@ -1903,9 +2019,9 @@ fn representation(
         crate::media::Row::Json if media.client_json() && charset.is_none_or(|c| c == "utf-8") => {
             Ok(Representation::Json)
         }
-        crate::media::Row::Form | crate::media::Row::Multipart => Err("OA31-063"),
+        crate::media::Row::Form | crate::media::Row::Multipart => Err(UNSENT_FORM_CONTENT),
         crate::media::Row::Text if charset.is_some_and(|c| !matches!(c, "utf-8" | "us-ascii")) => {
-            Err("OA31-074")
+            Err(UNSENT_CHARSET)
         }
         crate::media::Row::Text if media.is("text", "plain") && charset != Some("us-ascii") => {
             Ok(Representation::Text {
@@ -1922,9 +2038,15 @@ fn header_rule(lower: &str, required: bool) -> Option<Unsent> {
     if !required {
         None
     } else if coding_header(lower) {
-        Some(UNSENT_CODING_HEADER)
+        Some(Unsent {
+            class: crate::RefusalClass::Unusable,
+            ..UNSENT_CODING_HEADER
+        })
     } else if unsendable_header(lower) {
-        Some(UNSENT_HEADER_FIELD)
+        Some(Unsent {
+            class: crate::RefusalClass::Unusable,
+            ..UNSENT_HEADER_FIELD
+        })
     } else if !token(lower) {
         Some(UNSENT_HEADER_TOKEN)
     } else {
@@ -1987,7 +2109,7 @@ pub(crate) fn unusable_parameter(
                 _ => continue,
             }
         }
-        let rule = if reason == "header-parameter-unusable" {
+        if reason == "header-parameter-unusable" {
             if location != "header" {
                 continue;
             }
@@ -2001,24 +2123,18 @@ pub(crate) fn unusable_parameter(
                 .fixed(".");
                 return Ok(Some((why.rule, said)));
             }
-            None
-        } else {
-            match param.resolved().target.get("content") {
-                Some(declared) if param.required() => {
-                    representation(&declared).ok().and_then(Result::err)
-                }
-                _ => None,
-            }
-        };
-        if let Some(rule) = rule {
-            let said = Message::from("The ")
+        } else if param.required()
+            && let Some(declared) = param.resolved().target.get("content")
+            && let Ok(Err(why)) = representation(&declared)
+        {
+            let said = Message::from("The required ")
                 .value(location)
                 .fixed(" parameter ")
                 .value(quoted(param.name()))
-                .fixed(" makes it unusable (")
-                .fixed(rule)
-                .fixed(").");
-            return Ok(Some((rule, said)));
+                .fixed(" cannot be sent because ")
+                .fixed(why.why)
+                .fixed(".");
+            return Ok(Some((why.rule, said)));
         }
     }
     Ok(None)
@@ -2489,6 +2605,21 @@ pub(crate) fn field_value(value: &str) -> bool {
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn resource_and_graph_admission_preserve_the_client_cause() {
+        use crate::RefusalClass::{NotSupported, Unusable};
+        for code in ["resource-admission", "graph-admission"] {
+            for (diagnosis, class) in [
+                (Code::Limit, Some(NotSupported)),
+                (Code::MissingReference, Some(Unusable)),
+                (Code::ResourceUnavailable, None),
+            ] {
+                let error = admission_failure(&Diagnostic::new(diagnosis), code);
+                assert_eq!((error.code(), error.refusal_class), (code, class));
+            }
+        }
+    }
 
     #[test]
     fn a_target_is_found_without_examining_every_operation() {

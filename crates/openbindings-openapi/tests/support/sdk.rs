@@ -485,6 +485,8 @@ pub fn check_reason(why: &openbindings_openapi::OpenApiDiagnostic) {
     let text = why.to_string();
     let spans = why.message_spans().expect("adapter-built reason");
     if let Some(refusal) = why.refusal() {
+        reason::check_class(refusal);
+        assert_eq!(why.class(), refusal.class());
         assert_eq!(refusal.message(), Some(text.as_str()));
         assert_eq!(refusal.message_spans(), Some(spans));
     }

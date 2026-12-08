@@ -436,12 +436,6 @@ impl ResponseMedia {
             .filter_map(|key| {
                 let media = Media::parse(key)?;
                 let rank = media.type_rank(&received)?;
-                if media
-                    .parameter("charset")
-                    .is_some_and(|value| !has_parameter("charset", value))
-                {
-                    return None;
-                }
                 let count = media
                     .parameters()
                     .filter(|(name, value)| has_parameter(name, value))
@@ -539,9 +533,8 @@ fn form_read(media: &Media) -> bool {
 pub(crate) struct Form<'a> {
     /// The `schema`, when one is declared that this implementation reads.
     pub schema: Option<&'a Value>,
-    /// Whether a declared `schema` is one this implementation does not read, under which
-    /// no form body is sent.
-    pub unreadable: bool,
+    /// The refusal class when the declared schema could not be read for a form.
+    pub unreadable: Option<crate::form::FormProblem>,
     /// Whether that is because a member's property schema is of a dialect other than OAS's
     /// own or JSON Schema 2020-12, which makes the request body unusable (OA31-079).
     pub dialect: bool,
@@ -964,9 +957,9 @@ impl RequestMedia {
         Media::parse(media)
             .is_some_and(|m| m.concrete() && !matches!(self.applicable(&m), Ok(None)))
     }
-    /// A UTF-8 selector for the same CSV declaration, when that key permits it.
-    pub fn utf8_csv(&self, media: Option<&str>, sent: &Media) -> Option<String> {
-        if !sent.is("text", "csv") || sent.parameter("charset") == Some("utf-8") {
+    /// A UTF-8 selector for the same text declaration, when that key permits it.
+    pub fn utf8_text(&self, media: Option<&str>, sent: &Media) -> Option<String> {
+        if sent.row() != Row::Text || sent.parameter("charset") == Some("utf-8") {
             return None;
         }
         let (_, index) = self.elect_key(media)?;
@@ -1036,15 +1029,29 @@ impl RequestMedia {
     fn form(&self, index: usize) -> Form<'_> {
         let key = &self.keys[index];
         let (schema, unreadable, dialect, conflicts, adapter_framed) = match &key.schema {
-            Schema::Absent => (None, false, false, None, false),
+            Schema::Absent => (None, None, false, None, false),
             Schema::Readable {
                 wire,
                 conflicts,
                 adapter_framed,
                 ..
-            } => (Some(wire), false, false, Some(conflicts), *adapter_framed),
-            Schema::Unreadable => (None, true, false, None, false),
-            Schema::Dialect => (None, true, true, None, false),
+            } => (Some(wire), None, false, Some(conflicts), *adapter_framed),
+            Schema::Unreadable(class) => (
+                None,
+                Some(crate::form::FormProblem::unread_schema(*class)),
+                false,
+                None,
+                false,
+            ),
+            Schema::Dialect => (
+                None,
+                Some(crate::form::FormProblem::unread_schema(Some(
+                    crate::RefusalClass::Unusable,
+                ))),
+                true,
+                None,
+                false,
+            ),
         };
         Form {
             schema,
@@ -1421,7 +1428,7 @@ mod tests {
         ] {
             assert_eq!(
                 declared
-                    .utf8_csv(Some(sent), &Media::parse(sent).unwrap())
+                    .utf8_text(Some(sent), &Media::parse(sent).unwrap())
                     .as_deref(),
                 Some("text/csv; a=1; charset=utf-8; version=2")
             );

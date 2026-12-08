@@ -808,11 +808,9 @@ async fn a_renumbered_operation_leaves_the_old_binding_key_occupied() {
         let row = &result["report"]["omitted"][0];
         assert_eq!(row["details"]["binding"], "bindings/list_1.api");
         assert_eq!(row["status"], "implementation-unsupported");
-        assert!(
-            row["message"]
-                .as_str()
-                .unwrap()
-                .contains("Rename that binding or pull with --prefix")
+        assert_eq!(
+            row["message"],
+            "The generated binding key list_1.api is already held by a binding of source api."
         );
         let (prefixed, _, _) = pull(&doc, Some("new_")).await;
         assert!(

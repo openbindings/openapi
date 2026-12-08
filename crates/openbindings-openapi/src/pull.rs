@@ -1631,7 +1631,7 @@ impl<'a> Pull<'a> {
         };
         let profile = match &unit.profile {
             Ok(profile) => profile,
-            Err(reason) => return unassessed(reason, &self.explained(unit, reason)?),
+            Err(reason) => return unassessed(reason.code, &self.explained(unit, reason.code)?),
         };
         if let Some(message) = data.unmatched_response(profile) {
             notices.push(object(BTreeMap::from([
@@ -2408,7 +2408,8 @@ impl<'a> Pull<'a> {
                 let message = reason.message.clone().unwrap();
                 return self.omit(key, reason.code, &message, unit);
             }
-            (Err(reason), _) | (Ok(_), Some(Err(projection::Omission { code: reason, .. }))) => {
+            (Err(analysis::ProfileFailure { code: reason, .. }), _)
+            | (Ok(_), Some(Err(projection::Omission { code: reason, .. }))) => {
                 let (message, needs) =
                     explain_with_resources(self.prepared, unit, reason, self.control, true)?;
                 self.missing_files.extend(needs.resources.iter().cloned());
@@ -2433,7 +2434,7 @@ impl<'a> Pull<'a> {
         // binding and its source, which may be this one's own unmatched binding.
         if let Some(holder) = self.interface.binding(&binding_key) {
             let message = format!(
-                "The generated binding key {binding_key} is already held by a binding of source {}. Rename that binding or pull with --prefix to give this target a different key.",
+                "The generated binding key {binding_key} is already held by a binding of source {}.",
                 holder.source_key()
             );
             return self.omit_with_details(
@@ -2689,6 +2690,15 @@ impl<'a> Pull<'a> {
                         message.push_str(" The operation's output also leaves out the other declared success response headers.");
                     }
                 }
+                let code = if *code == projection::SCHEMA_LOSS
+                    && needs
+                        .as_ref()
+                        .is_some_and(|needs| !needs.resources.is_empty())
+                {
+                    "referenced-resource-missing"
+                } else {
+                    code
+                };
                 let mut loss = BTreeMap::from([
                     ("reasonCode", text(&crate::qualified(code))?),
                     ("message", text(&message)?),
@@ -3311,7 +3321,14 @@ fn explain_with_resources(
     {
         return Ok((cause, needs));
     }
-    let mut message = Message::from(profile_message(reason));
+    let mut message = unit
+        .profile
+        .as_ref()
+        .err()
+        .filter(|failure| failure.code == reason)
+        .and_then(|failure| failure.message.as_deref())
+        .cloned()
+        .unwrap_or_else(|| Message::from(profile_message(reason)));
     let mut add = |said: &Message| {
         message.push_str(" ");
         message.push(said);

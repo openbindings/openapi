@@ -569,6 +569,7 @@ async fn three_refusals_name_what_failed_and_never_a_supplied_value() {
                 "requestBody": {"required": true, "content": {"text/csv": {}}},
                 "responses": empty
             }},
+            "/markdown": {"put":{"requestBody":{"required":true,"content":{"text/x-markdown":{}}},"responses":empty}},
             "/ascii-table": {"put": {
                 "requestBody": {"required": true, "content": {"text/csv; charset=us-ascii": {}}},
                 "responses": empty
@@ -666,6 +667,22 @@ async fn three_refusals_name_what_failed_and_never_a_supplied_value() {
         "The body at /body cannot be sent as text/csv: it holds non-ASCII text, which needs charset=utf-8 in the media type (OA31-074). Set the binding's media to \"text/csv; charset=utf-8\" to send this text."
     );
     let csv_input = Some(r#"{"body":"café"}"#);
+    let markdown = refusal_message(
+        call(
+            json!({"path":"/markdown","method":"put"}),
+            None,
+            csv_input,
+            Options::default(),
+        )
+        .await,
+        "body-unsendable",
+    );
+    assert!(
+        markdown.contains(
+            r#"Set the binding's media to "text/x-markdown; charset=utf-8" to send this text."#
+        ),
+        "{markdown}"
+    );
     let explicit = json!({"path":"/table","method":"put","media":"text/csv; charset=utf-8"});
     assert!(matches!(
         call(explicit, None, csv_input, Options::default()).await,
@@ -835,7 +852,7 @@ async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
             search.clone(),
             None,
             Some(r#"{"query":{"q":"x","sort":["secret one"]}}"#),
-            "The query parameter \"sort\" holds a value that cannot be sent: spaceDelimited takes an array or object (OA31-059), and an item or member holding a space, or %20 under allowReserved, reads as its delimiter (OA31-067).",
+            "The query parameter \"sort\" holds a value that cannot be sent: the item at /query/sort/0 holds a space, which reads as a delimiter of spaceDelimited (OA31-067).",
             "secret one",
         ),
         (

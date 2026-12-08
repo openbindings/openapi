@@ -514,14 +514,19 @@ fn value(
             .fixed(" does not match the binding's responseMedia ")
             .value(crate::stop::quoted(&selected.canonical()))
             .fixed(" (OA31-117)");
-        if selected.same_type(media.kind, media.subtype) && !needed.contains_key("charset") {
+        if !media.is_json()
+            && let Some(reason) = media.unreadable_charset()
+        {
+            why.push_str(". The text cannot be decoded: ");
+            why.push_str(reason);
+            why.push_str(" (OA31-121)");
+        } else if selected.same_type(media.kind, media.subtype) {
             let shorter = selected.canonical_with(|name| !needed.contains_key(name));
             why.push(
                 &Message::from(
-                    ". Only the media parameters differ. To accept this response, keep ",
+                    ". Only the media parameters differ. To accept this response, set responseMedia to ",
                 )
-                .value(crate::stop::quoted(&shorter))
-                .fixed(" as the binding's responseMedia"),
+                .value(crate::stop::quoted(&shorter)),
             );
         } else {
             why.push_str(". ");
@@ -584,18 +589,17 @@ pub(crate) fn declared_representation(
 
 /// Why text content does not decode under its media type ([`text`]).
 fn undecoded(media: &MediaType<'_>, content: &[u8]) -> &'static str {
-    match media.charset.as_deref() {
-        _ if media.charsets > 1 => "its media type repeats charset",
-        Some(charset) if charset.eq_ignore_ascii_case(b"us-ascii") && !content.is_ascii() => {
-            "it holds an octet above 0x7F, which charset=us-ascii does not"
-        }
-        Some(charset)
-            if !charset.eq_ignore_ascii_case(b"utf-8")
-                && !charset.eq_ignore_ascii_case(b"us-ascii") =>
-        {
-            "its charset is neither utf-8 nor us-ascii (OA31-074)"
-        }
-        _ => "it is not well-formed UTF-8",
+    if let Some(reason) = media.unreadable_charset() {
+        reason
+    } else if media
+        .charset
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case(b"us-ascii"))
+        && !content.is_ascii()
+    {
+        "it holds an octet above 0x7F, which charset=us-ascii does not"
+    } else {
+        "it is not well-formed UTF-8"
     }
 }
 
@@ -661,6 +665,17 @@ impl<'a> MediaType<'a> {
             && self.subtype.eq_ignore_ascii_case(b"json"))
             || (self.subtype.len() >= 5
                 && self.subtype[self.subtype.len() - 5..].eq_ignore_ascii_case(b"+json"))
+    }
+    fn unreadable_charset(&self) -> Option<&'static str> {
+        match self.charset.as_deref() {
+            _ if self.charsets > 1 => Some("its media type repeats charset"),
+            Some(s)
+                if !s.eq_ignore_ascii_case(b"utf-8") && !s.eq_ignore_ascii_case(b"us-ascii") =>
+            {
+                Some("its charset is neither utf-8 nor us-ascii")
+            }
+            _ => None,
+        }
     }
     /// `text/*`, or any other type with a `charset` parameter.
     fn is_text(&self) -> bool {

@@ -297,7 +297,7 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus runs beside
 it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 476 vectors give 409 passes and 66 refusals, with 1 known difference,
+the 3.1 corpus's 476 vectors give 410 passes and 66 refusals,
 and the 3.0 delta corpus's 83 vectors give 81 passes and 2 refusals. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` or `tests/fixtures/conformance-30/COVERAGE.txt`.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
@@ -502,12 +502,14 @@ What the request carries:
   (`header-parameter-unusable`, OA31-104). Supplying a value for an optional one is
   `cannotBeSent`. The kind sends uncoded content and the transport supplies the kind's
   `Accept-Encoding` (OA31-106). OA31-108 handles connection, framing, `Host`, `Cookie`
-  and `Proxy-` fields. A required parameter whose name is not a token makes the target
-  unusable (OA31-071). A declared `User-Agent` is sent as supplied.
+  and `Proxy-` fields. A required header parameter naming a field that OA31-108
+  prohibits makes the target unusable. A required header parameter whose name is not a
+  token cannot be sent (`cannotBeSent`, OA31-071). A declared `User-Agent` is sent as supplied.
 - A cookie parameter is one `name=value` pair of one scalar, its value percent-encoded as
   in a path, in one `Cookie` field in effective parameter order, then the elected
   alternative's cookie API keys. The name goes unchanged, and a required cookie whose
-  name is not a token makes the target unusable (`cookie-parameter-unusable`).
+  name is not a token cannot be sent (`cookie-parameter-unusable`, class `cannotBeSent`,
+  OA31-072).
 - An absent `body` sends no content; `"body": null` sends JSON null. A `body` on an
   operation that declares no request body refuses.
 - In the style branch, `null`, `[]` and `{}` are undefined values (RFC 6570 section 2.3) and contribute
@@ -525,9 +527,10 @@ What the request carries:
   with it as one pair (a space `+`, `*` as written, `~` `%7E`, a line break `%0D%0A`;
   ruling R3-6); and goes as it is in a header, which
   then takes only visible US-ASCII, space and tab, or a cookie, which takes only
-  cookie-octets. A form media type, or text in a charset other than UTF-8 or US-ASCII,
-  cannot be sent: a required such parameter makes the target unusable
-  (`content-parameter-unusable`), and a value for an optional one refuses.
+  cookie-octets. A required parameter with a form media type cannot be sent
+  (`cannotBeSent`, OA31-063). Text in a charset other than UTF-8 or US-ASCII is
+  `excluded` (OA31-074, OA31-132). Both refusals use `content-parameter-unusable`
+  when the parameter is required. An optional parameter can be left out.
 - Refused for now, before any request: a `content` media type other than JSON and
   `text/plain`, `text/json` included, or `text/plain` in US-ASCII, which the client does
   not represent (`parameter-representation-unimplemented`); and a duplicate member name
@@ -615,7 +618,8 @@ non-string, and in the 3.1 kind one that is empty or omits the default. In the 3
 defect, the default is inserted when nothing is supplied, and a supplied value is accepted
 when the `enum` lists it or it equals the default. An operation none of whose effective servers can be
 used, and none of which needs a base URL, is implementation-unsupported
-(`openbindings.openapi.server-profile-unimplemented`), unless every one of them names a
+(`openbindings.openapi.server-profile-unimplemented`). The omission names each distinct server URL
+and explains which template, variable declaration, default, or URL prevents its use. An exception applies when every one of them names a
 scheme other than `http` or `https` as written. The kinds exclude such servers (OA31-132),
 but a caller's `server.baseUrl` replaces the effective servers (OA31-088), so such an
 operation is offered: a call with a base URL of the caller's own goes there, and one
@@ -1359,8 +1363,10 @@ implementation holding a certificate could call it. A name no security scheme of
 document answers to (OA31-022), which the client lists as the alternative's undefined
 schemes, likewise makes only its alternative unusable (OA31-023, OA31-098). An http scheme other than basic and bearer, which
 the kinds exclude (OA31-132), makes its alternative unusable (OA31-098) and disables only
-that alternative; an operation whose every alternative names one is reported `excluded`
-under `OA31-098` (`openbindings.openapi.security-scheme-excluded`). A
+that alternative. When every alternative names an excluded scheme, pull reports
+`excluded` under OA31-098 and OA31-132 (`openbindings.openapi.security-scheme-excluded`).
+At invocation, `security-scheme-excluded` has class `unusable` because the operation
+has no usable security alternative (OA31-100, OA31-135, Q176). A
 defect a kind rule names disables only its alternative: two credentials at one name of a
 location (header names compared ignoring case), an API key whose name is not a token, a
 header API key an API key cannot use ([fields the kinds set](#fields-the-kinds-set)), or
@@ -1768,7 +1774,8 @@ a credential, a cookie or a header parameter (`OA31-109`), `path-key-unusable`
 parameter in no template expression, `parameter-declaration-unusable` (`OA31-023`),
 naming by its JSON Pointer the effective parameter whose reference does not resolve in the
 supplied documents, that lacks a string `name` or `in`, that is required and declares neither `schema`
-nor `content`, or, as a path parameter, does not
+nor `content`, that declares both, whose `content` has no key, multiple keys, or a media range,
+or that, as a path parameter, does not
 declare `required: true`, `response-declaration-unusable` (OA31-023) for a scalar
 response declaration, `request-charset-unsendable` (`OA31-074`) for a required body
 every key of which is text in another charset than UTF-8 or US-ASCII, the form rules
@@ -1779,7 +1786,7 @@ kind), and `security-alternative-unusable` (`OA31-098`), naming each alternative
 the scheme, header or field at fault. Under the 3.0 kind a `mutualTLS` scheme is
 malformed (`OA30-024`) and disables only the alternatives naming it. A usable target
 with that scheme in another alternative carries `security-alternative-unavailable`. A reason several rules decide names the rule that
-applies to the target and the parameter that makes it unusable:
+applies and identifies the required parameter:
 `header-parameter-unusable` under `OA31-104` for a field the kinds own, `OA31-108` for a
 required field a header parameter cannot be sent as, or `OA31-071` for a required name
 that is not a token; and `content-parameter-unusable` under `OA31-063` for a form media
@@ -1795,6 +1802,9 @@ one member from being sent when the body does not require it, and
 When an offered input leaves out an unsendable optional parameter, the added binding's
 `lossy` entry or the existing binding's notice reports `parameter-not-sendable`.
 Its details give the parameter's location, declared name and rule.
+A schema-style cookie parameter that can take an array or object carries a
+`cookie-collection-not-sendable` disclosure at its input pointer. Only a scalar
+can be sent as a cookie pair (OA31-072, OA31-133).
 
 An OpenAPI 3.1 description embedded without `location` has a private base for its
 Schema Objects (OA31-011). Pull can project a schema with a relative `$id` when a
@@ -1806,8 +1816,8 @@ supplies external resources through `Options::resources` (OA31-016).
 An omission names missing resources for the declarations its target depends on. These
 include its parameters at both levels and their schemas, its request body and its media's
 schemas, its Response Objects and the security schemes its requirements name.
-A `schema-not-projected` disclosure names what the schemas
-it left out need, and a `request-body-not-sendable` one what the request body needs. Each
+A `referenced-resource-missing` disclosure names the files needed to project
+a schema. A `request-body-not-sendable` disclosure names what the request body needs. Each
 resource is named by its absolute URI, resolved against the base of the document or
 schema holding the reference (OA31-019), with its fragment and without userinfo. The report gives the source pointer. Each loss or omission that names missing files also lists
 their fragment-free URIs in `details.inventory.requiredResources`. A relative file with no

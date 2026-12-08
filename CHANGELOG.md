@@ -2,6 +2,26 @@
 
 ## Working draft
 
+- Required content parameters report why they cannot be sent. A server URL with
+  a query or fragment after default substitution cites OA31-090. Form refusals distinguish
+  excluded multipart media and referenced part headers from malformed declarations.
+
+- Server refusals omit userinfo and identify missing variables and braces in defaults.
+  Required parameters and host limits report the refusal class of their cause.
+  A form writer reports the style or media failure at the field that stopped it.
+
+- Host refusal classes identify the cause of an unsendable parameter, form or request.
+  A body needing a media choice gives `cannotBeSent`; a binding selecting no matching
+  declared media gives `unusable` (OA31-033, OA31-132, OA31-135).
+
+- Pull excludes malformed parameter content declarations under OA31-023. When no effective server can be used, the omission names the servers and their causes.
+
+- A JSON cookie refusal explains a quotation mark it cannot carry and identifies an optional input the caller can omit. A query style refusal identifies the input and the condition that failed.
+
+- Pull discloses nested members an object style cannot write and collection values a schema-style cookie cannot send (OA31-059, OA31-072).
+
+- Missing schema resources on added and existing bindings share the `referenced-resource-missing` code.
+
 - An empty response labelled with a content coding is read like any other empty response,
   including when the binding maps a failure status (OA31-119, OA31-120).
 
@@ -13,51 +33,50 @@
 - Pin the SDK to `82fac725` for branch evidence within the shared problem budget on failed anyOf and oneOf unions (sdk#140).
 
 - Pull keeps the operation and discloses an omitted optional parameter that declares neither
-  `schema` nor `content`. Supplying it refuses the call with class `cannotBeSent` (A4, OA31-023).
+  `schema` nor `content`. Supplying it refuses the call with class `cannotBeSent` (OA31-023).
 
-- OpenAPI invocation diagnostics and refusals expose fixed words and UTF-8 value ranges for host masking (O36, panel 11 row 9).
+- OpenAPI invocation diagnostics and refusals expose fixed words and UTF-8 value ranges for host masking (panel 11 row 9).
 
-- The range-only multipart exclusion explains that pull writes no binding and that a matching concrete `partMedia` choice admits the member (O7, OA31-078).
+- The range-only multipart exclusion explains that pull writes no binding and that a matching concrete `partMedia` choice admits the member (OA31-078).
 
-- A non-ASCII CSV body refusal names a UTF-8 binding `media` when the selected declaration accepts it (O29, OA31-074).
+- A non-ASCII text body refusal names a UTF-8 binding `media` when the selected declaration accepts it (OA31-074).
 
-- A refused JSONata input or output expression describes what a member map in that position can express (O26, OA31-043, OA31-045).
+- A refused JSONata input or output expression describes what a member map in that position can express (OA31-043, OA31-045).
 
-- When a 3.0 Operation Object holds `$ref` and lacks `responses`, the exclusion names the ignored member and its value in one sentence (O4, OA30-009).
+- When a 3.0 Operation Object holds `$ref` and lacks `responses`, the exclusion names the ignored member and its value in one sentence (OA30-009).
 
-- Pull bounds reference layout rebuilds, skips Operation Objects used as reference targets, and keeps independent operations when inferred layouts reach the client limit (A4, OA31-020).
+- Pull bounds reference layout rebuilds, skips Operation Objects used as reference targets, and keeps independent operations when inferred layouts reach the client limit (OA31-020).
 
-- OpenAPI 3.1 Base64 form inputs respect null exclusions in authored `enum`, `const`, and `not` assertions, including on array items (A5).
+- OpenAPI 3.1 Base64 form inputs respect null exclusions in authored `enum`, `const`, and `not` assertions, including on array items.
 
-- A response with a missing or differing declared charset receives the undeclared-media remedy. A matching charset stays in the selector when another parameter differs (O27, OA31-105).
+- A response missing a selected charset names the shorter `responseMedia` to set. An unreadable text charset names OA31-121. Matching parameters stay in the selector (OA31-105).
 
-- Value refusals for invalid Base64 and JSON cookie representations report `cannotBeSent`. Nested styled values and an array under deepObject report `excluded` (O30, OA31-132, OA31-135).
+- Value refusals for invalid Base64 and JSON cookie representations report `cannotBeSent`. Nested styled values and an array under deepObject report `excluded` (OA31-132, OA31-135).
 
-- Style and form member notices give the affected operation input at `details.inputPointer`, following the binding’s member map (O28, AL-140).
+- Style and form member notices give the affected operation input at `details.inputPointer`, following the binding’s member map (AL-140).
 
-- Pull lists current renamed schemas under their document names. Rename candidates prefer matches in method and path shape, and the report names tied alternatives together (O9, O10).
+- Pull lists current renamed schemas under their document names. Rename candidates prefer matches in method and path shape, and the report names tied alternatives together.
 
-- Pull lists relative schema files when the source has only a private base. An OpenAPI 3.0 operation missing responses names an authored Operation Object `$ref` and its target (O3, O4).
+- Pull lists relative schema files when the source has only a private base. An OpenAPI 3.0 operation missing responses names an authored Operation Object `$ref` and its target.
 
-- Pull omits JSON content cookies whose schemas require a quoted string or an object member. A required one excludes its operation (A7, OA31-072).
+- Pull omits JSON content cookies whose schemas require a quoted string or an object member. A required one excludes its operation (OA31-072).
 
-- Pull checks the output under a binding’s selected success media. When the service changes a declared media parameter, the refusal names a selector that accepts the response (A6, O27, OA31-105).
+- Pull checks the output under a binding’s selected success media. When the service changes a declared media parameter, the refusal names a selector that accepts the response (OA31-105).
 
-- Count JSON values in response content without counting object names. A refused response names the maximum number of values (O38, AL-119).
+- Count JSON values in response content without counting object names. A refused response names the maximum number of values (AL-119).
 
-- OpenAPI 3.1 Base64 form inputs keep an admitted null member or item. The octet notice explains when null contributes nothing (A5, OA31-079, OA31-080).
+- OpenAPI 3.1 Base64 form inputs keep an admitted null member or item. The octet notice explains when null contributes nothing (OA31-079, OA31-080).
 
-- In the entry document and supplied resources, a local protocol reference gives an untyped object its use site’s kind. Pull names the reference when a parameter target is missing or malformed (A4, OA31-020, OA31-023).
+- In the entry document and supplied resources, a local protocol reference gives an untyped object its use site’s kind. Pull names the reference when a parameter target is missing or malformed (OA31-020, OA31-023).
 
-- Pull leaves out operations whose required parameter or form body has no sendable styled value. It names the member and checks alternative request media. A required parameter still needs a defined value when its array schema admits null (A2, A3, OA31-059, OA31-061).
+- Pull leaves out operations whose required parameter or form body has no sendable styled value. It names the member and checks alternative request media. A required parameter still needs a defined value when its array schema admits null (OA31-059, OA31-061).
 
 - Propose removing an existing `responseMedia` that matches a success media type
   when a fresh pull omits the selector because their outputs agree. The match
-  includes selectors that omit declared parameters (panel 9 row 12(a), A9,
-  A11, AL-109). A keep records a deliberate narrowing.
+  includes selectors that omit declared parameters (panel 9 row 12(a), AL-109). A keep records a deliberate narrowing.
 
 - Follow the declared OpenAPI 3.1 edition for form strings with `format: binary`
-  (M1, AL-057). In 3.1.0 and 3.1.1 pull projects Base64, multipart sends decoded
+  (AL-057). In 3.1.0 and 3.1.1 pull projects Base64, multipart sends decoded
   bytes with filename `blob`, and URL-encoded fields send the Base64 text.
   The default in 3.1.2 remains text. Pull gives the legacy binary note only
   when the annotated string or array item takes the text default.
@@ -66,137 +85,137 @@
 
 - Lock `serde_json` to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
 
-- Pull uses the native request's `body` member to repair a multipart choice when the binding has no input map (A6, review finding 12).
+- Pull uses the native request's `body` member to repair a multipart choice when the binding has no input map.
 
-- A nested header value refusal uses the declared header spelling in its remedy (panel 9 row 13b, review finding 11).
+- A nested header value refusal uses the declared header spelling in its remedy (panel 9 row 13b).
 
-- Preparing another target keeps the same source graph available to concurrent calls and preserves a completed inventory (O53, review finding 6).
+- Preparing another target keeps the same source graph available to concurrent calls and preserves a completed inventory.
 
-- When only the default response supplies the output, pull also names 204 and 205 responses that declare content (panel 9 row 13c, review finding 7).
+- When only the default response supplies the output, pull also names 204 and 205 responses that declare content (panel 9 row 13c).
 
-- The loopback server notice recommends a caller base URL only when the host permits one (panel 9 row 6, review finding 5).
+- The loopback server notice recommends a caller base URL only when the host permits one (panel 9 row 6).
 
-- An empty multipart refusal gives a remedy for the binding's constant, residual input or named body member (OA31-082, review finding 4).
+- An empty multipart refusal gives a remedy for the binding's constant, residual input or named body member (OA31-082).
 
-- Pull keeps the declared schema of a required styled slot and explains why a non-empty value cannot be sent. A deepObject notice names the required nested member (A3, review findings 3, 9 and 11).
+- Pull keeps the declared schema of a required styled slot and explains why a non-empty value cannot be sent. A deepObject notice names the required nested member.
 
-- A resolved form schema keeps the required styled members from every contributing root (A3, review finding 2).
+- A resolved form schema keeps the required styled members from every contributing root.
 
-- Pull compares moved bindings with authored maps within a separate scratch budget and skips unrelated plain object inputs before copying their schemas (A17, review finding 1).
+- Pull compares moved bindings with authored maps within a separate scratch budget and skips unrelated plain object inputs before copying their schemas.
 
-- A response media mismatch distinguishes a declared alternative with a shared output, a different output, and media undeclared for the returned status (panel 9 row 12b, A11, AL-109).
+- A response media mismatch distinguishes a declared alternative with a shared output, a different output, and media undeclared for the returned status (panel 9 row 12b, AL-109).
 
-- When only the default response supplies the output, pull names the declared success statuses with no content (panel 9 row 13c, A16).
+- When only the default response supplies the output, pull names the declared success statuses with no content (panel 9 row 13c).
 
-- A parameter refusal names the nested member to leave out when the operation's input allows it (panel 9 row 13b, A12, AL-135).
+- A parameter refusal names the nested member to leave out when the operation's input allows it (panel 9 row 13b, AL-135).
 
-- Pull explains when a sole wildcard success media selects JSON for the output and Accept (panel 9 row 13a, A10, AL-087).
+- Pull explains when a sole wildcard success media selects JSON for the output and Accept (panel 9 row 13a, AL-087).
 
-- Pull and check name the sole effective loopback server when the description's recorded location has a non-loopback host (panel 9 row 6, O40).
+- Pull and check name the sole effective loopback server when the description's recorded location has a non-loopback host (panel 9 row 6).
 
-- Pull reports undefined Responses Object keys as notes (A13, OA31-023).
+- Pull reports undefined Responses Object keys as notes (OA31-023).
   An operation with a defined response stays available. If no defined response
   key remains, the report excludes that target and the pull stays exhaustive.
 
-- Cold invocation and preflight prepare the bound operation. Pull and source checks still prepare the complete inventory and share the admitted graph (O53, AL-155).
+- Cold invocation and preflight prepare the bound operation. Pull and source checks still prepare the complete inventory and share the admitted graph (AL-155).
 
-- Pull reports each Path Item blocked by a missing file and keeps a relative resource name when the entry has no location (O16, AL-050).
+- Pull reports each Path Item blocked by a missing file and keeps a relative resource name when the entry has no location (AL-050).
 
-- Pull compares candidate route renames through authored member maps and established schema names. An alias keeps the matched map (A17, AL-044).
+- Pull compares candidate route renames through authored member maps and established schema names. An alias keeps the matched map (AL-044).
 
-- New operations and schemas refer to the document's schema name when existing binding references identify it unambiguously (O11).
+- New operations and schemas refer to the document's schema name when existing binding references identify it unambiguously.
 
-- Pull carries a multipart choice to a unique renamed part whose declaration accepts the choice and projects the same property under the selected media (A6, AL-137).
+- Pull carries a multipart choice to a unique renamed part whose declaration accepts the choice and projects the same property under the selected media (AL-137).
 
-- A form style refusal names the nested member or array item and its value type (A4, AL-063).
+- A form style refusal names the nested member or array item and its value type (AL-063).
 
-- Pull discloses nested style values it cannot send, narrows deepObject inputs and omits optional slots with no sendable non-empty value (A3, AL-066).
+- Pull discloses nested style values it cannot send, narrows deepObject inputs and omits optional slots with no sendable non-empty value (AL-066).
 
-- Invocation refuses a supplied multipart body that produces no parts before transport (A1, OA31-006).
+- Invocation refuses a supplied multipart body that produces no parts before transport (OA31-082).
 
-- Pull judges a text body as a string when its schema excludes strings and explains the media type's input (A2, AL-041).
+- Pull judges a text body as a string when its schema excludes strings and explains the media type's input (AL-041).
 
 - A binding can omit declared media parameters from `responseMedia`. Pull keeps
   the authored selection and judges its output. A parameter-only response mismatch
-  names the shorter selection that accepts it (panel 8 row 13, A5, OA31-105).
+  names the shorter selection that accepts it (panel 8 row 13, OA31-105).
 
 - Pull can judge a shared schema when its reference remains a whole branch
-  of a combinator and an author inlines another branch (panel 8, O8).
+  of a combinator and an author inlines another branch (panel 8).
 
 - Pull omits `responseMedia` when several success media project the same schema
-  and read the content alike (panel 8 row 12, A4, AL-109).
+  and read the content alike (panel 8 row 12, AL-109).
 
 - Pull replaces dots with underscores in operation keys derived from paths. A dot
-  in a unique operationId is preserved (panel 8 row 14, A17).
+  in a unique operationId is preserved (panel 8 row 14).
 
 - Pin openapi-client to `1ad3df18` and the SDK to `d5d6d1ca`. The client
-  refuses multipart requests with no parts and ignores undefined Responses keys
-  (A1, A13). It preserves non-OAuth scope lists and distinguishes empty input
+  refuses multipart requests with no parts and ignores undefined Responses keys.
+  It preserves non-OAuth scope lists and distinguishes empty input
   from YAML syntax errors. The SDK retains a bounded prefix of each failing
   anyOf or oneOf branch's problems in schema explanations.
 
 - OpenAPI 3.0 operations with nonempty bearer and API key scope lists now pull
   and can use their declared security alternatives, including root security and
-  anonymous access (A2, OA30-023).
+  anonymous access (OA30-023).
 
 - Pull judges each binding's body under its selected request media. Applying the
   proposal writes the input for that representation and keeps the binding's
-  media spelling and authored body member name (A20, OA31-033).
+  media spelling and authored body member name (OA31-033).
 
 - Pull names success media choices, constant parameters, malformed media keys,
   conflicting paths and unavailable security alternatives. OA31-023 document
-  defects have stable explanations and declaration pointers (A3, A4, A9, A11-A13).
+  defects have stable explanations and declaration pointers.
 - Pull explains unresolved references under `definitions` and a changed `$id`
-  base. Missing files appear on existing bindings and in the inventory (A6, A7, O11).
+  base. Missing files appear on existing bindings and in the inventory.
 - Rename `deep-object-array-unusable` to `deep-object-shape-unusable` for required
   deepObject parameters whose schemas admit no object. Pull omits unsendable
-  optional query and form members, including array-or-string unions (A8).
+  optional query and form members, including array-or-string unions.
 - Optional parameter disclosures belong to their binding. A success media selector
   with no match leaves the binding stale with a repair proposal and the
   `openbindings.openapi.response-media-unmatched` notice. Removing a former
-  success body proposes removal of the output as a breaking change (unclaimed).
+  success body proposes removal of the output as a breaking change.
 - Pull preserves a compatible authored multipart choice on an unambiguous member
-  rename and projects range-only parts with an authored choice (A14, A15).
+  rename and projects range-only parts with an authored choice.
 - Redirect diagnostics identify the stopped destination and cause. Successful
   responses with malformed JSON or unexpected media carry typed reasons. API key
-  prompts name the field, and refusals keep declared header case (O20, O24, O47, O48).
+  prompts name the field, and refusals keep declared header case.
 - Credential challenges resolve relative OAuth authorization, token and refresh URLs
   and OpenID Connect discovery URLs against the elected API server, including
   `server.baseUrl`. This changes `tokenUrl`, which previously used the description's
-  retrieval URI. Server election precedes credential discovery (O29).
+  retrieval URI. Server election precedes credential discovery.
 - Source preparation avoids reparsing embedded JSON for its cache key and builds
-  the concrete path index on the first templated expansion (O50).
+  the concrete path index on the first templated expansion.
 
 - Both OpenAPI kinds accept a binding's `partMedia` choices for multipart members
   that declare a media list or range. Pull writes the first concrete choice and
-  discloses the alternatives (panel 7 row 8, A19, AL-137).
+  discloses the alternatives (panel 7 row 8, AL-137).
 - Optional `Accept-Encoding`, `Content-Encoding` and `Content-Length` parameters
   can be omitted. The adapter refuses supplied values and pull leaves the parameters
-  out of the operation input (panel 7 row 10, A14, AL-020, OA31-104).
+  out of the operation input (panel 7 row 10, AL-020, OA31-104).
 
 - Pull lists the declared parameters an authored member map leaves out in one notice
-  per binding (panel 7 row 6, A8, AL-041).
+  per binding (panel 7 row 6, AL-041).
 - Pull explains why `Set-Cookie` from a success response never reaches output and
-  whether the description supplies a cookie API key for context (panel 7 row 9, A20).
+  whether the description supplies a cookie API key for context (panel 7 row 9).
 - Pull reports separately when the `default` response supplies the whole output or
-  contributes alongside declared 2xx responses (A5, AL-112).
+  contributes alongside declared 2xx responses (AL-112).
 - Style parameter refusals explain empty objects and name nested object members that
-  cannot be serialized (A13, OA31-059, OA31-061).
+  cannot be serialized (OA31-059, OA31-061).
 - Invocation diagnostics distinguish DNS failure, connection refusal and TLS
-  establishment failure when the client identifies the cause (O24).
+  establishment failure when the client identifies the cause.
 
 - Pull writes `responseMedia` for a single concrete success representation. Existing
   bindings get a proposal adding it. Exact 2xx and `2XX` media take precedence over
   `default`. A matching `default` schema can still contribute to the output. A media
-  mismatch names the received and selected types (A1, A6, AL-109).
+  mismatch names the received and selected types (AL-109).
 
 - Pull projects JSON and string-compatible text content parameter schemas, restricts
   untyped form bodies to objects, and discloses array parameters that cannot use
   `deepObject`. The OpenAPI 3.1 raw binary form warning gives the full migration
   spelling. A pull notice names output map fields the response view always omits.
 - Pull keeps caller input names across matched route moves, describes schema changes
-  with the author's carried annotations in place, and names both remedies for a binding
-  key collision. A YAML merge-key refusal gives the count and the first location.
+  with the author's carried annotations in place, and identifies the source holding a conflicting
+  binding key. A YAML merge-key refusal gives the count and the first location.
 - The OA31-098 reason code is now `security-alternative-unusable`. A challenge
   explains a named alternative's defect. Hosts can use `OpenApiDiagnostic::client_message` for a client cause
   with observed and maximum limits.

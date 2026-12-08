@@ -25233,7 +25233,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== serde 1.0.229: LICENSE-APACHE =====
+===== serde 1.0.230: LICENSE-APACHE =====
                               Apache License
                         Version 2.0, January 2004
                      http://www.apache.org/licenses/
@@ -25411,7 +25411,7 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
 END OF TERMS AND CONDITIONS
 
-===== serde 1.0.229: LICENSE-MIT =====
+===== serde 1.0.230: LICENSE-MIT =====
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
 documentation files (the "Software"), to deal in the
@@ -25436,7 +25436,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== serde_core 1.0.229: LICENSE-APACHE =====
+===== serde_core 1.0.230: LICENSE-APACHE =====
                               Apache License
                         Version 2.0, January 2004
                      http://www.apache.org/licenses/
@@ -25614,7 +25614,7 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
 END OF TERMS AND CONDITIONS
 
-===== serde_core 1.0.229: LICENSE-MIT =====
+===== serde_core 1.0.230: LICENSE-MIT =====
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
 documentation files (the "Software"), to deal in the
@@ -25639,7 +25639,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== serde_derive 1.0.229: LICENSE-APACHE =====
+===== serde_derive 1.0.230: LICENSE-APACHE =====
                               Apache License
                         Version 2.0, January 2004
                      http://www.apache.org/licenses/
@@ -25817,7 +25817,7 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
 END OF TERMS AND CONDITIONS
 
-===== serde_derive 1.0.229: LICENSE-MIT =====
+===== serde_derive 1.0.230: LICENSE-MIT =====
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
 documentation files (the "Software"), to deal in the
