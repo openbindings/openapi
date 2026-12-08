@@ -109,6 +109,7 @@ impl Refusal {
             | "yaml-merge-key"
             | "document-admission" => Some(NotValid),
             "location-document-unusable"
+            | crate::analysis::DECLARATION_UNUSABLE
             | "target-absent"
             | "member-map-unusable"
             | "header-parameter-unusable"
@@ -131,6 +132,7 @@ impl Refusal {
             | "parameter-limit"
             | "challenge-limit"
             | "caller-base-url-refused"
+            | crate::analysis::OPTIONAL_PARAMETER_UNSUPPORTED
             | "adaptation-unimplemented"
             | "request-media-unimplemented"
             | "server-needs-base-url"

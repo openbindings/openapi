@@ -1612,8 +1612,8 @@ async fn a_host_like_relative_server_is_named() {
 }
 
 #[tokio::test]
-async fn a_parameter_without_schema_or_content_is_a_groupable_exclusion() {
-    let item = json!({"get":{"parameters":[{"in":"query","name":"yesterday","type":"string"}],"responses":empty()}});
+async fn a_required_parameter_without_schema_or_content_is_a_groupable_exclusion() {
+    let item = json!({"get":{"parameters":[{"in":"query","name":"yesterday","type":"string","required":true}],"responses":empty()}});
     let doc = description("3.0.4", json!({"/a":item,"/b":item}), json!({}));
     let rows = report(KIND_30, &doc).await;
     let a = omitted(&rows, "/paths/~1a/get");
@@ -1627,6 +1627,35 @@ async fn a_parameter_without_schema_or_content_is_a_groupable_exclusion() {
             .unwrap()
             .contains("neither schema nor content")
     );
+}
+
+#[tokio::test]
+async fn optional_missing_representation_is_reported_as_a_client_limit() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let required = json!({"name":"q","in":"query","required":true,"type":"string"});
+        let optional = json!({"name":"q","in":"query","type":"string"});
+        let doc = description(
+            version,
+            json!({
+                "/a":{"parameters":[required], "get":{"parameters":[optional], "responses":empty()}},
+                "/b":{"parameters":[optional], "get":{"parameters":[required], "responses":empty()}},
+                "/c":{"get":{"parameters":[optional, {"$ref":"#/components/parameters/absent"}], "responses":empty()}}
+            }),
+            json!({}),
+        );
+        let rows = report(kind, &doc).await;
+        let a = omitted(&rows, "/paths/~1a/get");
+        assert_eq!(a["status"], "implementation-unsupported");
+        assert_eq!(
+            a["reasonCode"],
+            "openbindings.openapi.optional-parameter-unimplemented"
+        );
+        assert!(a.get("rule").is_none());
+        for path in ["/paths/~1b/get", "/paths/~1c/get"] {
+            assert_eq!(omitted(&rows, path)["status"], "excluded");
+            assert_eq!(omitted(&rows, path)["rule"], "OA31-023");
+        }
+    }
 }
 
 #[tokio::test]

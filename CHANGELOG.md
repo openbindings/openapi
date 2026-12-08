@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- Pull distinguishes the client's refusal of an optional parameter with neither `schema` nor `content` from the kind's exclusion for an unusable declaration (A4, OA31-023).
+
 - OpenAPI invocation diagnostics and refusals expose fixed words and UTF-8 value ranges for host masking (O36, panel 11 row 9).
 
 - The range-only multipart exclusion explains that pull writes no binding and that a matching concrete `partMedia` choice admits the member (O7, OA31-078).

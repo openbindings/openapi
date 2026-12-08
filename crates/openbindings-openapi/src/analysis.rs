@@ -184,6 +184,9 @@ pub(crate) const TEMPLATE_UNMATCHED: &str = "path-template-unmatched";
 /// (OA31-023).
 pub(crate) const DECLARATION_UNUSABLE: &str = "parameter-declaration-unusable";
 
+/// The pinned client refuses to compile any request for this otherwise optional slot.
+pub(crate) const OPTIONAL_PARAMETER_UNSUPPORTED: &str = "optional-parameter-unimplemented";
+
 /// Why an optional parameter declared on a target cannot be sent, so a value for it refuses
 /// and a pull leaves it out of the operation's input: the rule, and what a report says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,7 +255,7 @@ pub(crate) fn template_names(path: &str) -> Vec<&str> {
 /// reference that does not resolve in the supplied documents, a missing or malformed field
 /// (OA31-023), or a path parameter in no template expression of the path (OA31-031).
 pub(crate) struct DeclarationDefect {
-    pub rule: &'static str,
+    pub code: &'static str,
     /// What a report says, naming the declaration by its JSON Pointer and the field.
     pub sentence: Message,
 }
@@ -296,7 +299,8 @@ pub(crate) fn declaration_defect(
             overridden.insert((location, name));
         }
     }
-    let defect = |rule, sentence| Ok(Some(DeclarationDefect { rule, sentence }));
+    let defect = |code, sentence| Ok(Some(DeclarationDefect { code, sentence }));
+    let mut optional = None;
     for (list, of_operation) in [(lists.path_parameters, false), (lists.parameters, true)] {
         for entry in list.iter().flat_map(|l| l.elements().into_iter().flatten()) {
             check(control)?;
@@ -319,7 +323,7 @@ pub(crate) fn declaration_defect(
                             })
                             .unwrap_or_default();
                         return defect(
-                            "OA31-023",
+                            DECLARATION_UNUSABLE,
                             Message::from("The parameter at ").value(at).fixed(" holds a reference").part(&reference).fixed(" that does not resolve to a Parameter Object in the supplied documents, so the declaration is unusable and the target with it (OA31-023)."),
                         );
                     }
@@ -340,20 +344,20 @@ pub(crate) fn declaration_defect(
                 .part(&via);
             if parameter.kind() != ValueKind::Object {
                 return defect(
-                    "OA31-023",
+                    DECLARATION_UNUSABLE,
                     Message::from("The parameter at ").part(&at).fixed(" is not an object, so the declaration is unusable and the target with it (OA31-023)."),
                 );
             }
             let (Some(location), Some(name)) = (field(&parameter, "in"), field(&parameter, "name"))
             else {
                 return defect(
-                    "OA31-023",
+                    DECLARATION_UNUSABLE,
                     Message::from("The parameter at ").part(&at).fixed(" lacks a string name or in, so the declaration is unusable and the target with it (OA31-023)."),
                 );
             };
             if !matches!(location.as_str(), "path" | "query" | "header" | "cookie") {
                 return defect(
-                    "OA31-023",
+                    DECLARATION_UNUSABLE,
                     Message::from("The parameter at ").part(&at).fixed(" has in ").value(quoted(&location)).fixed(", which names no parameter location, so the declaration is unusable and the target with it (OA31-023)."),
                 );
             }
@@ -366,8 +370,24 @@ pub(crate) fn declaration_defect(
                 continue;
             }
             if parameter.get("schema").is_none() && parameter.get("content").is_none() {
+                let required = parameter.get("required");
+                if location != "path"
+                    && required.as_ref().is_none_or(|v| v.as_bool() == Some(false))
+                {
+                    // Keep looking: a required defect still excludes the target under OA31-023.
+                    optional.get_or_insert_with(|| DeclarationDefect {
+                        code: OPTIONAL_PARAMETER_UNSUPPORTED,
+                        sentence: Message::from("The optional ")
+                            .value(&location)
+                            .fixed(" parameter ")
+                            .value(quoted(&name))
+                            .part(&via)
+                            .fixed(" declares neither schema nor content. The client cannot prepare this operation with the parameter omitted (OA31-023)."),
+                    });
+                    continue;
+                }
                 return defect(
-                    "OA31-023",
+                    DECLARATION_UNUSABLE,
                     Message::from("The ").value(location).fixed(" parameter ").value(quoted(&name)).part(&via).fixed(" declares neither schema nor content, so the target is unusable (OA31-023)."),
                 );
             }
@@ -376,13 +396,13 @@ pub(crate) fn declaration_defect(
             }
             if parameter.get("required").and_then(|r| r.as_bool()) != Some(true) {
                 return defect(
-                    "OA31-023",
+                    DECLARATION_UNUSABLE,
                     Message::from("The path parameter ").value(quoted(&name)).fixed(" at ").part(&at).fixed(" does not declare required: true, which OAS requires of every path parameter, so the declaration is malformed and the target unusable (OA31-023)."),
                 );
             }
             if !templates.contains(&name.as_str()) {
                 return defect(
-                    "OA31-031",
+                    TEMPLATE_UNMATCHED,
                     Message::from("The path parameter ")
                         .value(quoted(&name))
                         .fixed(" at ")
@@ -394,7 +414,7 @@ pub(crate) fn declaration_defect(
             }
         }
     }
-    Ok(None)
+    Ok(optional)
 }
 
 /// A schema-style cookie whose only non-null declared type is array. Follow
@@ -1552,8 +1572,7 @@ fn profile(
                 match declaration_defect(document, operation, stop.control)
                     .map_err(NoProfile::Stopped)?
                 {
-                    Some(defect) if defect.rule == "OA31-031" => TEMPLATE_UNMATCHED.into(),
-                    Some(_) => DECLARATION_UNUSABLE.into(),
+                    Some(defect) => defect.code.into(),
                     None if response_defect(document, operation, &diagnostic).is_some() => {
                         "response-declaration-unusable".into()
                     }

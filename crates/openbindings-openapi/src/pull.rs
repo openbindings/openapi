@@ -2818,6 +2818,7 @@ impl<'a> Pull<'a> {
             "operation-description-unavailable"
                 | "response-declaration-unusable"
                 | analysis::DECLARATION_UNUSABLE
+                | analysis::OPTIONAL_PARAMETER_UNSUPPORTED
         ) && let Err(cause) = unit.operation.describe()
             && let Some(at) = cause.location()
         {
@@ -2867,16 +2868,6 @@ impl<'a> Pull<'a> {
         Ok(match reason {
             // The 3.0 kind's own rule replaces OA31-084 (OA30-019).
             FORM_PART if self.prepared.kind == crate::Kind::OpenApi30 => "OA30-019",
-            analysis::TEMPLATE_UNMATCHED | analysis::DECLARATION_UNUSABLE => {
-                match analysis::declaration_defect(
-                    &self.prepared.document,
-                    &unit.operation,
-                    self.control,
-                )? {
-                    Some(defect) => defect.rule,
-                    None => first,
-                }
-            }
             _ => first,
         })
     }
@@ -3376,7 +3367,9 @@ fn explain_with_resources(
                 add(&repeated.sentence());
             }
         }
-        analysis::TEMPLATE_UNMATCHED | analysis::DECLARATION_UNUSABLE => {
+        analysis::TEMPLATE_UNMATCHED
+        | analysis::DECLARATION_UNUSABLE
+        | analysis::OPTIONAL_PARAMETER_UNSUPPORTED => {
             if let Some(defect) = analysis::declaration_defect(document, operation, control)? {
                 return Ok((defect.sentence, needs));
             } else if let Ok(d) = operation.describe()
