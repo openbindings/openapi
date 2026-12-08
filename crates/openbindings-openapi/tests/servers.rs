@@ -1630,6 +1630,11 @@ async fn each_failed_server_retains_its_cause_at_election() {
             CannotBeSent,
             "OA31-093",
         ),
+        (
+            json!({"url":"https:/\t/private:secret@host.test"}),
+            CannotBeSent,
+            "OA31-093",
+        ),
         (json!({"url":"https://host.test/?q"}), Unusable, "OA31-093"),
         (json!({"url":"ftp://host.test"}), Excluded, "OA31-093"),
         (

@@ -204,16 +204,42 @@ impl Needs {
 /// A URI without its userinfo, which may hold a credential and which a reference that
 /// resolves never carries (OA31-020).
 pub(crate) fn without_userinfo(uri: &str) -> String {
-    let authority = uri.strip_prefix("//").map(|rest| ("//", rest)).or_else(|| {
-        let (scheme, rest) = uri.split_once("://")?;
-        Some((&uri[..scheme.len() + 3], rest))
-    });
-    let Some((prefix, rest)) = authority else {
+    if !uri.contains('@') {
+        return uri.to_owned();
+    }
+    // Account for the whitespace and slash forms the URL parser accepts, even
+    // when the kind refuses the resulting server. Keep the spelling otherwise.
+    let cleaned = uri
+        .trim_matches(|c: char| c <= ' ')
+        .replace(['\t', '\n', '\r'], "");
+    let slash = |c| matches!(c, '/' | '\\');
+    let special = |scheme: &str| {
+        ["http", "https", "ws", "wss", "ftp", "file"]
+            .iter()
+            .any(|s| scheme.eq_ignore_ascii_case(s))
+    };
+    let (rest, special_authority) = if cleaned.starts_with(slash) && cleaned[1..].starts_with(slash)
+    {
+        (cleaned.trim_start_matches(slash), true)
+    } else if let Some((scheme, rest)) = cleaned.split_once(':') {
+        if special(scheme) {
+            (rest.trim_start_matches(slash), true)
+        } else if let Some(rest) = rest.strip_prefix("//") {
+            (rest, false)
+        } else {
+            return uri.to_owned();
+        }
+    } else {
         return uri.to_owned();
     };
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let end = rest
+        .find(|c| matches!(c, '/' | '?' | '#') || (special_authority && c == '\\'))
+        .unwrap_or(rest.len());
     match rest[..end].rfind('@') {
-        Some(at) => format!("{prefix}{}", &rest[at + 1..]),
+        Some(at) => {
+            let prefix = &cleaned[..cleaned.len() - rest.len()];
+            format!("{prefix}{}", &rest[at + 1..])
+        }
         None => uri.to_owned(),
     }
 }
@@ -396,6 +422,16 @@ mod tests {
             without_userinfo("https://example.test/a@b.json"),
             "https://example.test/a@b.json"
         );
-        assert_eq!(without_userinfo("urn:example:a"), "urn:example:a");
+        for (uri, expected) in [
+            ("https:///user:secret@host.test", "https:///host.test"),
+            (r"\\user:secret@host.test/p", r"\\host.test/p"),
+            (" https:/\t/user:secret@host.test", "https://host.test"),
+            ("ftp:user:secret@host.test", "ftp:host.test"),
+            ("custom://a@b@host.test/a@b", "custom://host.test/a@b"),
+            ("urn:example:a", "urn:example:a"),
+            ("/p/q@example.test", "/p/q@example.test"),
+        ] {
+            assert_eq!(without_userinfo(uri), expected);
+        }
     }
 }

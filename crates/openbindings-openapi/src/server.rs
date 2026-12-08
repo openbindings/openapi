@@ -71,26 +71,6 @@ struct Variable {
 }
 impl Server {
     fn quoted_url(&self) -> String {
-        // The URL parser also accepts HTTP authorities after extra, missing or
-        // backward slashes. Redact their userinfo even when the target is refused.
-        let rest = self
-            .url
-            .split_once(':')
-            .and_then(|(scheme, rest)| {
-                (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
-                    .then_some(rest)
-            })
-            .or_else(|| self.url.starts_with("//").then_some(self.url.as_str()));
-        if let Some(rest) = rest {
-            let authority = rest.trim_start_matches(['/', '\\']);
-            let end = authority
-                .find(['/', '\\', '?', '#'])
-                .unwrap_or(authority.len());
-            if let Some(at) = authority[..end].rfind('@') {
-                let prefix = &self.url[..self.url.len() - authority.len()];
-                return quoted(&format!("{prefix}{}", &authority[at + 1..]));
-            }
-        }
         quoted(&crate::needs::without_userinfo(&self.url))
     }
 
