@@ -1,3 +1,4 @@
+use crate::Message;
 use crate::{Error, ErrorKind, Kind, Options, check, json};
 use dynamic_openapi_client::{
     Cancellation, Diagnostic, Document, Operation, ParameterLocation,
@@ -60,7 +61,7 @@ pub(crate) struct Unit {
     /// The binding data that targets this operation: `{path, method}`.
     pub binding: JsonValue,
     /// The quoted Paths keys sharing this template hierarchy, in declaration order.
-    pub conflicting_paths: Option<Arc<str>>,
+    pub conflicting_paths: Option<Arc<Message>>,
     pub profile: Result<Profile, &'static str>,
     /// Generated operation and binding key. `None` only for a suffixed key that
     /// still collides; see [`crate::naming::operation_keys`].
@@ -191,6 +192,10 @@ pub(crate) struct Unsent {
     /// Why, as a clause naming the rule, such as "its name is not a token (OA31-071)".
     pub why: &'static str,
 }
+pub(crate) const UNSENT_MISSING_DESCRIPTION: Unsent = Unsent {
+    rule: "OA31-023",
+    why: "it declares neither schema nor content (OA31-023)",
+};
 const UNSENT_HEADER_FIELD: Unsent = Unsent {
     rule: "OA31-108",
     why: "it names a field a header parameter cannot be sent as (OA31-108)",
@@ -251,9 +256,9 @@ pub(crate) fn template_names(path: &str) -> Vec<&str> {
 /// reference that does not resolve in the supplied documents, a missing or malformed field
 /// (OA31-023), or a path parameter in no template expression of the path (OA31-031).
 pub(crate) struct DeclarationDefect {
-    pub rule: &'static str,
+    pub code: &'static str,
     /// What a report says, naming the declaration by its JSON Pointer and the field.
-    pub sentence: String,
+    pub sentence: Message,
 }
 
 /// The first effective parameter declaration of a target that a kind rule makes unusable, in
@@ -295,7 +300,7 @@ pub(crate) fn declaration_defect(
             overridden.insert((location, name));
         }
     }
-    let defect = |rule, sentence| Ok(Some(DeclarationDefect { rule, sentence }));
+    let defect = |code, sentence| Ok(Some(DeclarationDefect { code, sentence }));
     for (list, of_operation) in [(lists.path_parameters, false), (lists.parameters, true)] {
         for entry in list.iter().flat_map(|l| l.elements().into_iter().flatten()) {
             check(control)?;
@@ -312,15 +317,22 @@ pub(crate) fn declaration_defect(
                             .get("$ref")
                             .and_then(|v| {
                                 v.as_str().map(|s| {
-                                    format!(" {}", quoted(&crate::needs::without_userinfo(s)))
+                                    Message::from(" ")
+                                        .value(quoted(&crate::needs::without_userinfo(s)))
                                 })
                             })
                             .unwrap_or_default();
                         return defect(
-                            "OA31-023",
-                            format!(
-                                "The parameter at {at} holds a reference{reference} that does not resolve to a Parameter Object in the supplied documents, so the declaration is unusable and the target with it (OA31-023)."
-                            ),
+                            DECLARATION_UNUSABLE,
+                            Message::from("The parameter at ")
+                                .value(at)
+                                .fixed(" holds a reference")
+                                .part(&reference)
+                                .fixed(concat!(
+                                    " that does not resolve to a Parameter Object in the ",
+                                    "supplied documents, so the declaration is unusable and the ",
+                                    "target with it (OA31-023).",
+                                )),
                         );
                     }
                     _ => continue,
@@ -330,38 +342,44 @@ pub(crate) fn declaration_defect(
                 .get("$ref")
                 .and_then(|v| {
                     v.as_str().map(|s| {
-                        format!(
-                            " referenced by {}",
-                            quoted(&crate::needs::without_userinfo(s))
-                        )
+                        Message::from(" referenced by ")
+                            .value(quoted(&crate::needs::without_userinfo(s)))
                     })
                 })
                 .unwrap_or_default();
-            let at = format!("{}{via}", quoted(&parameter.location().pointer));
+            let at = Message::default()
+                .value(quoted(&parameter.location().pointer))
+                .part(&via);
             if parameter.kind() != ValueKind::Object {
                 return defect(
-                    "OA31-023",
-                    format!(
-                        "The parameter at {at} is not an object, so the declaration is unusable and the target with it (OA31-023)."
-                    ),
+                    DECLARATION_UNUSABLE,
+                    Message::from("The parameter at ").part(&at).fixed(concat!(
+                        " is not an object, so the declaration is unusable and the ",
+                        "target with it (OA31-023).",
+                    )),
                 );
             }
             let (Some(location), Some(name)) = (field(&parameter, "in"), field(&parameter, "name"))
             else {
                 return defect(
-                    "OA31-023",
-                    format!(
-                        "The parameter at {at} lacks a string name or in, so the declaration is unusable and the target with it (OA31-023)."
-                    ),
+                    DECLARATION_UNUSABLE,
+                    Message::from("The parameter at ").part(&at).fixed(concat!(
+                        " lacks a string name or in, so the declaration is unusable ",
+                        "and the target with it (OA31-023).",
+                    )),
                 );
             };
             if !matches!(location.as_str(), "path" | "query" | "header" | "cookie") {
                 return defect(
-                    "OA31-023",
-                    format!(
-                        "The parameter at {at} has in {}, which names no parameter location, so the declaration is unusable and the target with it (OA31-023).",
-                        quoted(&location)
-                    ),
+                    DECLARATION_UNUSABLE,
+                    Message::from("The parameter at ")
+                        .part(&at)
+                        .fixed(" has in ")
+                        .value(quoted(&location))
+                        .fixed(concat!(
+                            ", which names no parameter location, so the declaration is ",
+                            "unusable and the target with it (OA31-023).",
+                        )),
                 );
             }
             let compared = if location == "header" {
@@ -373,12 +391,24 @@ pub(crate) fn declaration_defect(
                 continue;
             }
             if parameter.get("schema").is_none() && parameter.get("content").is_none() {
+                let required = parameter.get("required");
+                if location != "path"
+                    && required.as_ref().is_none_or(|v| v.as_bool() == Some(false))
+                {
+                    // The target does not depend on this optional declaration (OA31-023).
+                    continue;
+                }
                 return defect(
-                    "OA31-023",
-                    format!(
-                        "The {location} parameter {}{via} declares neither schema nor content, so the target is unusable (OA31-023).",
-                        quoted(&name)
-                    ),
+                    DECLARATION_UNUSABLE,
+                    Message::from("The ")
+                        .value(location)
+                        .fixed(" parameter ")
+                        .value(quoted(&name))
+                        .part(&via)
+                        .fixed(concat!(
+                            " declares neither schema nor content, so the target is ",
+                            "unusable (OA31-023).",
+                        )),
                 );
             }
             if location != "path" {
@@ -386,21 +416,28 @@ pub(crate) fn declaration_defect(
             }
             if parameter.get("required").and_then(|r| r.as_bool()) != Some(true) {
                 return defect(
-                    "OA31-023",
-                    format!(
-                        "The path parameter {} at {at} does not declare required: true, which OAS requires of every path parameter, so the declaration is malformed and the target unusable (OA31-023).",
-                        quoted(&name)
-                    ),
+                    DECLARATION_UNUSABLE,
+                    Message::from("The path parameter ")
+                        .value(quoted(&name))
+                        .fixed(" at ")
+                        .part(&at)
+                        .fixed(concat!(
+                            " does not declare required: true, which OAS requires of ",
+                            "every path parameter, so the declaration is malformed and ",
+                            "the target unusable (OA31-023).",
+                        )),
                 );
             }
             if !templates.contains(&name.as_str()) {
                 return defect(
-                    "OA31-031",
-                    format!(
-                        "The path parameter {} at {at} appears in no template expression of the path {}, so the target is unusable (OA31-031).",
-                        quoted(&name),
-                        quoted(operation.path())
-                    ),
+                    TEMPLATE_UNMATCHED,
+                    Message::from("The path parameter ")
+                        .value(quoted(&name))
+                        .fixed(" at ")
+                        .part(&at)
+                        .fixed(" appears in no template expression of the path ")
+                        .value(quoted(operation.path()))
+                        .fixed(", so the target is unusable (OA31-031)."),
                 );
             }
         }
@@ -481,7 +518,7 @@ fn array_parameter(
 pub(crate) fn unmatched_template(
     path: &str,
     parameters: &[dynamic_openapi_client::inspect::Parameter],
-) -> Option<String> {
+) -> Option<Message> {
     use crate::stop::quoted;
     template_names(path)
         .into_iter()
@@ -491,11 +528,14 @@ pub(crate) fn unmatched_template(
                 .any(|p| p.location() == ParameterLocation::Path && p.name() == *name)
         })
         .map(|name| {
-            format!(
-                "The template expression {} of the path {} corresponds to no path parameter the target declares, so the target is unusable (OA31-031).",
-                quoted(&format!("{{{name}}}")),
-                quoted(path)
-            )
+            Message::from("The template expression ")
+                .value(quoted(&format!("{{{name}}}")))
+                .fixed(" of the path ")
+                .value(quoted(path))
+                .fixed(concat!(
+                    " corresponds to no path parameter the target declares, so ",
+                    "the target is unusable (OA31-031).",
+                ))
         })
 }
 
@@ -570,18 +610,19 @@ pub(crate) struct Repeated {
 impl Repeated {
     /// What a report says of it: the list, and the parameter by `name` and `in`, quoted as
     /// JSON strings since the document chooses them.
-    pub fn sentence(&self) -> String {
+    pub fn sentence(&self) -> Message {
         let quoted = |text: &str| serde_json_compat::to_string(text).unwrap_or_default();
-        format!(
-            "The {} parameters list holds the parameter with name {} and in {} twice.",
-            if self.operation {
+        Message::from("The ")
+            .fixed(if self.operation {
                 "Operation Object's"
             } else {
                 "Path Item's"
-            },
-            quoted(&self.name),
-            quoted(&self.location),
-        )
+            })
+            .fixed(" parameters list holds the parameter with name ")
+            .value(quoted(&self.name))
+            .fixed(" and in ")
+            .value(quoted(&self.location))
+            .fixed(" twice.")
     }
 }
 
@@ -1366,15 +1407,11 @@ pub(crate) fn prepare_operations(
             }
         }
     }
-    let mut conflicts = BTreeMap::<String, Arc<str>>::new();
+    let mut conflicts = BTreeMap::<String, Arc<Message>>::new();
     for (template, paths) in hierarchies {
         if paths.len() > 1 {
             check(control)?;
-            let names = paths
-                .into_iter()
-                .map(crate::stop::quoted)
-                .collect::<Vec<_>>()
-                .join(", ");
+            let names = Message::list(paths.into_iter().map(crate::stop::quoted), ", ");
             remaining = remaining
                 .checked_sub(names.len())
                 .ok_or_else(|| Error::new(ErrorKind::Limit, "result-limit"))?;
@@ -1570,8 +1607,7 @@ fn profile(
                 match declaration_defect(document, operation, stop.control)
                     .map_err(NoProfile::Stopped)?
                 {
-                    Some(defect) if defect.rule == "OA31-031" => TEMPLATE_UNMATCHED.into(),
-                    Some(_) => DECLARATION_UNUSABLE.into(),
+                    Some(defect) => defect.code.into(),
                     None if response_defect(document, operation, &diagnostic).is_some() => {
                         "response-declaration-unusable".into()
                     }
@@ -1665,6 +1701,12 @@ fn profile(
             }
             param.name().to_owned()
         };
+        if matches!(
+            param.unsupported_reason(),
+            Some(DiagnosticReason::MissingParameterValueDescription)
+        ) {
+            unsent((location, name.clone()), UNSENT_MISSING_DESCRIPTION);
+        }
         if trace && matches!(location, "header" | "cookie") {
             if param.required() {
                 return Err(TRACE_UNSENDABLE.into());
@@ -1906,7 +1948,7 @@ pub(crate) fn unusable_parameter(
     operation: &Operation,
     reason: &str,
     control: &dyn WorkControl,
-) -> Result<Option<(&'static str, String)>, Error> {
+) -> Result<Option<(&'static str, Message)>, Error> {
     use crate::stop::quoted;
     if !matches!(
         reason,
@@ -1934,11 +1976,11 @@ pub(crate) fn unusable_parameter(
             let style = raw.get("style");
             match style.as_ref().and_then(Value::as_str) {
                 Some("deepObject") if !explode => {
-                    let said = format!(
-                        "The required query parameter {} cannot be sent because {}.",
-                        quoted(param.name()),
-                        UNSENT_DEEP_OBJECT.why
-                    );
+                    let said = Message::from("The required query parameter ")
+                        .value(quoted(param.name()))
+                        .fixed(" cannot be sent because ")
+                        .fixed(UNSENT_DEEP_OBJECT.why)
+                        .fixed(".");
                     return Ok(Some((UNSENT_DEEP_OBJECT.rule, said)));
                 }
                 Some("spaceDelimited" | "pipeDelimited") if explode => return Ok(None),
@@ -1950,11 +1992,13 @@ pub(crate) fn unusable_parameter(
                 continue;
             }
             if let Some(why) = header_rule(&param.name().to_ascii_lowercase(), param.required()) {
-                let said = format!(
-                    "No binding can call this target because the required header parameter {} cannot be sent: {}.",
-                    quoted(param.name()),
-                    why.why
-                );
+                let said = Message::from(
+                    "No binding can call this target because the required header parameter ",
+                )
+                .value(quoted(param.name()))
+                .fixed(" cannot be sent: ")
+                .fixed(why.why)
+                .fixed(".");
                 return Ok(Some((why.rule, said)));
             }
             None
@@ -1967,10 +2011,13 @@ pub(crate) fn unusable_parameter(
             }
         };
         if let Some(rule) = rule {
-            let said = format!(
-                "The {location} parameter {} makes it unusable ({rule}).",
-                quoted(param.name())
-            );
+            let said = Message::from("The ")
+                .value(location)
+                .fixed(" parameter ")
+                .value(quoted(param.name()))
+                .fixed(" makes it unusable (")
+                .fixed(rule)
+                .fixed(").");
             return Ok(Some((rule, said)));
         }
     }
@@ -2001,42 +2048,43 @@ pub(crate) enum Defect {
 }
 impl Defect {
     /// What a report says of it.
-    pub(crate) fn phrase(&self) -> String {
+    pub(crate) fn phrase(&self) -> Message {
         use crate::stop::quoted;
         match self {
-            Self::Excluded(scheme, value) => format!(
-                "{} declares the http scheme {}, which the kind excludes (OA31-132)",
-                quoted(scheme),
-                quoted(value)
-            ),
-            Self::Certificate(scheme) => format!(
-                "{} is a mutualTLS scheme, which needs HTTPS and a client certificate (OA31-098), and this implementation holds no client certificate",
-                quoted(scheme)
-            ),
-            Self::Undefined30(scheme) => format!(
-                "{} is a mutualTLS scheme, which OpenAPI 3.0 does not define, so it is malformed (OA30-024, OA31-023)",
-                quoted(scheme)
-            ),
-            Self::Undefined(name) => format!(
-                "{} names no security scheme the document declares (OA31-022)",
-                quoted(name)
-            ),
-            Self::KeyName(scheme) => {
-                format!("the API key {} is named by no token", quoted(scheme))
-            }
-            Self::KeyHeader(scheme, field) => format!(
-                "the API key {} goes in the header {}, which an API key cannot use (OA31-104, OA31-108, OA31-114)",
-                quoted(scheme),
-                quoted(field)
-            ),
-            Self::Shared(location, name) => format!(
-                "two of its credentials go in the {location} {}",
-                quoted(name)
-            ),
-            Self::Parameter(location, name) => format!(
-                "a credential goes in the {location} {}, which a declared parameter names",
-                quoted(name)
-            ),
+            Self::Excluded(scheme, value) => Message::default()
+                .value(quoted(scheme))
+                .fixed(" declares the http scheme ")
+                .value(quoted(value))
+                .fixed(", which the kind excludes (OA31-132)"),
+            Self::Certificate(scheme) => Message::default().value(quoted(scheme)).fixed(concat!(
+                " is a mutualTLS scheme, which needs HTTPS and a client ",
+                "certificate (OA31-098), and this implementation holds no ",
+                "client certificate",
+            )),
+            Self::Undefined30(scheme) => Message::default().value(quoted(scheme)).fixed(concat!(
+                " is a mutualTLS scheme, which OpenAPI 3.0 does not define, ",
+                "so it is malformed (OA30-024, OA31-023)",
+            )),
+            Self::Undefined(name) => Message::default()
+                .value(quoted(name))
+                .fixed(" names no security scheme the document declares (OA31-022)"),
+            Self::KeyName(scheme) => Message::from("the API key ")
+                .value(quoted(scheme))
+                .fixed(" is named by no token"),
+            Self::KeyHeader(scheme, field) => Message::from("the API key ")
+                .value(quoted(scheme))
+                .fixed(" goes in the header ")
+                .value(quoted(field))
+                .fixed(", which an API key cannot use (OA31-104, OA31-108, OA31-114)"),
+            Self::Shared(location, name) => Message::from("two of its credentials go in the ")
+                .value(location)
+                .fixed(" ")
+                .value(quoted(name)),
+            Self::Parameter(location, name) => Message::from("a credential goes in the ")
+                .value(location)
+                .fixed(" ")
+                .value(quoted(name))
+                .fixed(", which a declared parameter names"),
         }
     }
 }
@@ -2248,7 +2296,7 @@ pub(crate) fn unusable_security(
     operation: &Operation,
     reason: &str,
     control: &dyn WorkControl,
-) -> Result<Option<String>, Error> {
+) -> Result<Option<Message>, Error> {
     use crate::stop::quoted;
     check(control)?;
     let Ok(d) = operation.describe() else {
@@ -2282,15 +2330,23 @@ pub(crate) fn unusable_security(
     let mut said = Vec::new();
     for (alternative, defects) in &security {
         check(control)?;
-        let names: Vec<String> = alternative.schemes.keys().map(|n| quoted(n)).collect();
-        let names = names.join(" and ");
-        if !seen.insert(names.clone()) {
+        if !seen.insert(alternative.schemes.keys().collect::<Vec<_>>()) {
             continue;
         }
-        let phrases: Vec<String> = defects.iter().map(Defect::phrase).collect();
-        said.push(format!("{names}: {}", phrases.join(", and ")));
+        let names = Message::list(alternative.schemes.keys().map(|n| quoted(n)), " and ");
+        let phrases: Vec<Message> = defects.iter().map(Defect::phrase).collect();
+        said.push(
+            Message::default()
+                .part(&names)
+                .fixed(": ")
+                .part(&Message::join(phrases, ", and ")),
+        );
     }
-    Ok(Some(format!("{}.", said.join("; "))))
+    Ok(Some(
+        Message::default()
+            .part(&Message::join(said, "; "))
+            .fixed("."),
+    ))
 }
 
 /// Header names an API key cannot be sent at: connection-specific fields, framing and

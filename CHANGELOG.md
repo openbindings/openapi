@@ -2,6 +2,26 @@
 
 ## Working draft
 
+- Pin openapi-client to `3b6da262` so an optional OpenAPI 3.x parameter with neither `schema` nor
+  `content` can be inspected and omitted when preparing a request (openapi-client#112).
+
+- Pin openapi-client to `1e578948` for opt-in native gzip decoding and the connection-closure detail (openapi-client#111).
+
+- Pin the SDK to `82fac725` for branch evidence within the shared problem budget on failed anyOf and oneOf unions (sdk#140).
+
+- Pull keeps the operation and discloses an omitted optional parameter that declares neither
+  `schema` nor `content`. Supplying it refuses the call with class `cannotBeSent` (A4, OA31-023).
+
+- OpenAPI invocation diagnostics and refusals expose fixed words and UTF-8 value ranges for host masking (O36, panel 11 row 9).
+
+- The range-only multipart exclusion explains that pull writes no binding and that a matching concrete `partMedia` choice admits the member (O7, OA31-078).
+
+- A non-ASCII CSV body refusal names a UTF-8 binding `media` when the selected declaration accepts it (O29, OA31-074).
+
+- A refused JSONata input or output expression describes what a member map in that position can express (O26, OA31-043, OA31-045).
+
+- When a 3.0 Operation Object holds `$ref` and lacks `responses`, the exclusion names the ignored member and its value in one sentence (O4, OA30-009).
+
 - Pull bounds reference layout rebuilds, skips Operation Objects used as reference targets, and keeps independent operations when inferred layouts reach the client limit (A4, OA31-020).
 
 - OpenAPI 3.1 Base64 form inputs respect null exclusions in authored `enum`, `const`, and `not` assertions, including on array items (A5).

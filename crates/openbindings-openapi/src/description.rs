@@ -4,6 +4,7 @@
 //! invocation only once a transport is bound, exactly as [`CanActOnKind`] answers.
 //!
 //! [`CanActOnKind`]: openbindings_invocation::CanActOnKind
+use crate::Message;
 use crate::{Error, ErrorKind, Kind, OpenApi, check, sealed::Slot};
 use openbindings_kind_description::{
     CHECK_SOURCE, CancellationToken, CheckDescription, CheckFailure, CheckRejection, CheckResult,
@@ -309,7 +310,7 @@ fn failure(error: Error) -> Result<CheckResult, CheckFailure<Error>> {
 /// What a rejection of a source, and a call's refusal of a binding whose source cannot be
 /// prepared, says: what is wrong with the source data, the rule, and what to change; or,
 /// for a source within the kind, what this implementation does not support.
-pub(crate) fn source_message(error: &Error) -> String {
+pub(crate) fn source_message(error: &Error) -> Message {
     if let Some(message) = &error.message {
         return message.clone();
     }
@@ -372,5 +373,5 @@ pub(crate) fn source_message(error: &Error) -> String {
             _ => "The source data is not valid under this kind.",
         },
     };
-    said.to_owned()
+    said.into()
 }

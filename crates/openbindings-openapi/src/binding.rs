@@ -5,6 +5,7 @@
 //! member map (an object) or a JSONata expression (a string); `failure` is an array of
 //! response keys or a JSONata expression. No evaluator is adopted, so the expression forms
 //! are valid data this implementation refuses before any effect.
+use crate::Message;
 use openbindings::{JsonKind, JsonRef};
 use std::collections::BTreeSet;
 
@@ -93,19 +94,20 @@ impl BindingData<'_> {
     pub fn unusable(&self, profile: &crate::analysis::Profile) -> Option<&'static str> {
         self.unusable_because(profile).map(|(reason, _)| reason)
     }
-    pub(crate) fn unmatched_response(&self, profile: &crate::analysis::Profile) -> Option<String> {
+    pub(crate) fn unmatched_response(&self, profile: &crate::analysis::Profile) -> Option<Message> {
         let selected = self.response_media.as_ref()?;
-        (!profile.responses.supports(selected)).then(|| format!(
-            "The binding's responseMedia {} matches no content key for a 2xx response (OA31-105).",
-            crate::stop::quoted(&selected.canonical())
-        ))
+        (!profile.responses.supports(selected)).then(|| {
+            Message::from("The binding's responseMedia ")
+                .value(crate::stop::quoted(&selected.canonical()))
+                .fixed(" matches no content key for a 2xx response (OA31-105).")
+        })
     }
     /// [`Self::unusable`], with what a refusal says: the slot or `media` at fault, the rule,
     /// and what to change.
     pub fn unusable_because(
         &self,
         profile: &crate::analysis::Profile,
-    ) -> Option<(&'static str, String)> {
+    ) -> Option<(&'static str, Message)> {
         if let Some(said) = self
             .input
             .and_then(|map| crate::request::unusable(map, profile))
@@ -120,16 +122,24 @@ impl BindingData<'_> {
         match &profile.body {
             None => Some((
                 "media-unmatched",
-                format!(
-                    "The binding names the request media {quoted}, and the operation declares no request body (OA31-024); remove media."
-                ),
+                Message::from("The binding names the request media ")
+                    .value(quoted)
+                    .fixed(concat!(
+                        ", and the operation declares no request body (OA31-024); ",
+                        "remove media.",
+                    )),
             )),
             Some(body) if profile.body_required && !body.matches(media) => Some((
                 "media-unmatched",
-                format!(
-                    "The binding's media {quoted} matches no declared request media key, or two equally specific ones, so the required body cannot be sent (OA31-033); the keys are {}.",
-                    body.keys()
-                ),
+                Message::from("The binding's media ")
+                    .value(quoted)
+                    .fixed(concat!(
+                        " matches no declared request media key, or two equally ",
+                        "specific ones, so the required body cannot be sent ",
+                        "(OA31-033); the keys are ",
+                    ))
+                    .part(&body.keys())
+                    .fixed("."),
             )),
             Some(_) => None,
         }

@@ -15,6 +15,7 @@
 //! Otherwise a body cannot be sent. Two declared keys equal under these comparisons, and a
 //! key that is not a media type or range, carries `boundary` or holds CR or LF, make the
 //! request body unusable.
+use crate::Message;
 use crate::{Error, form_schema::Schema};
 use dynamic_openapi_client::{exact::Value, inspect::RequestBodyDescription};
 use openbindings::WorkControl;
@@ -296,12 +297,14 @@ impl Media {
         self.canonical_with(|_| true)
     }
     pub fn canonical_with(&self, keep: impl Fn(&str) -> bool) -> String {
+        self.canonical_parameters(self.parameters().filter(|(name, _)| keep(name)))
+    }
+    fn canonical_parameters<'a>(
+        &self,
+        parameters: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> String {
         let mut out = format!("{}/{}", self.kind, self.subtype);
-        let mut parameters: Vec<_> = self
-            .parameters
-            .iter()
-            .filter(|(name, _)| keep(name))
-            .collect();
+        let mut parameters: Vec<_> = parameters.collect();
         parameters.sort();
         for (name, value) in parameters {
             out.push_str("; ");
@@ -797,7 +800,7 @@ impl RequestMedia {
         &self,
         media: Option<&str>,
         parts: Option<openbindings::JsonRef<'_>>,
-    ) -> Option<String> {
+    ) -> Option<Message> {
         let Some((sent, index)) = self.elect_key(media) else {
             return self.form_defect(media, parts).map(|defect| defect.sentence);
         };
@@ -808,10 +811,14 @@ impl RequestMedia {
             _ => return None,
         };
         if multipart && !crate::form::client_charset(sent) {
-            return Some(format!(
-                "The media type {} names a charset other than UTF-8, and the client writes multipart content only in UTF-8.",
-                crate::stop::quoted(sent)
-            ));
+            return Some(
+                Message::from("The media type ")
+                    .value(crate::stop::quoted(sent))
+                    .fixed(concat!(
+                        " names a charset other than UTF-8, and the client writes ",
+                        "multipart content only in UTF-8.",
+                    )),
+            );
         }
         let mut form = self.form(index);
         form.part_media = parts;
@@ -859,48 +866,63 @@ impl RequestMedia {
     }
 
     /// The declared keys as written, each quoted, joined by `, `, as a refusal lists them.
-    pub fn keys(&self) -> String {
+    pub fn keys(&self) -> Message {
         let mut readable = self.keys.iter();
         let mut unreadable = self.unreadable_keys.iter().peekable();
-        (0..self.keys.len() + self.unreadable_keys.len())
-            .map(|position| {
+        Message::list(
+            (0..self.keys.len() + self.unreadable_keys.len()).map(|position| {
                 let name = match unreadable.next_if(|(at, _)| *at == position) {
                     Some((_, name)) => name,
                     None => &readable.next().expect("remaining declared key").written,
                 };
                 crate::stop::quoted(name)
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
+            }),
+            ", ",
+        )
     }
     /// Why no body can be sent with `media`, the binding's or `None` for the kinds' own
     /// choice, as a refusal says it, when [`Self::elect`] chooses nothing.
-    pub fn unchosen(&self, media: Option<&str>) -> String {
+    pub fn unchosen(&self, media: Option<&str>) -> Message {
         let keys = self.keys();
         if !self.unreadable_keys.is_empty() {
-            let invalid = self
-                .unreadable_keys
-                .iter()
-                .map(|(_, key)| crate::stop::quoted(key))
-                .collect::<Vec<_>>()
-                .join(", ");
-            return format!(
-                "The request body declares invalid media keys ({invalid}), so no body can be sent (OA31-035). The declared keys are {keys}."
+            let invalid = Message::list(
+                self.unreadable_keys
+                    .iter()
+                    .map(|(_, key)| crate::stop::quoted(key)),
+                ", ",
             );
+            return Message::from("The request body declares invalid media keys (")
+                .part(&invalid)
+                .fixed("), so no body can be sent (OA31-035). The declared keys are ")
+                .part(&keys)
+                .fixed(".");
         }
         if self.unusable {
-            return format!(
-                "A key of the request body's content is not a media type, carries boundary, holds CR or LF, or equals another, so no body can be sent (OA31-035); the keys are {keys}."
-            );
+            return Message::from(concat!(
+                "A key of the request body's content is not a media type, ",
+                "carries boundary, holds CR or LF, or equals another, so no ",
+                "body can be sent (OA31-035); the keys are ",
+            ))
+            .part(&keys)
+            .fixed(".");
         }
         match media {
-            Some(media) => format!(
-                "The binding's media {} matches no declared request media key, or two equally specific ones (OA31-033); the keys are {keys}.",
-                crate::stop::quoted(media)
-            ),
-            None => format!(
-                "The request body's media keys do not decide the media type: there is neither a sole concrete key nor exactly one concrete JSON type (OA31-033); name one in the binding's media. The keys are {keys}."
-            ),
+            Some(media) => Message::from("The binding's media ")
+                .value(crate::stop::quoted(media))
+                .fixed(concat!(
+                    " matches no declared request media key, or two equally ",
+                    "specific ones (OA31-033); the keys are ",
+                ))
+                .part(&keys)
+                .fixed("."),
+            None => Message::from(concat!(
+                "The request body's media keys do not decide the media ",
+                "type: there is neither a sole concrete key nor exactly one ",
+                "concrete JSON type (OA31-033); name one in the binding's ",
+                "media. The keys are ",
+            ))
+            .part(&keys)
+            .fixed("."),
         }
     }
     pub fn retained_bytes(&self) -> usize {
@@ -941,6 +963,21 @@ impl RequestMedia {
     pub fn matches(&self, media: &str) -> bool {
         Media::parse(media)
             .is_some_and(|m| m.concrete() && !matches!(self.applicable(&m), Ok(None)))
+    }
+    /// A UTF-8 selector for the same CSV declaration, when that key permits it.
+    pub fn utf8_csv(&self, media: Option<&str>, sent: &Media) -> Option<String> {
+        if !sent.is("text", "csv") || sent.parameter("charset") == Some("utf-8") {
+            return None;
+        }
+        let (_, index) = self.elect_key(media)?;
+        if self.keys[index].media.parameter("charset").is_some() {
+            return None;
+        }
+        let parameters = sent.parameters().filter(|(name, _)| *name != "charset");
+        let selector = sent.canonical_parameters(parameters.chain([("charset", "utf-8")]));
+        self.elect_key(Some(&selector))
+            .filter(|(_, key)| *key == index)?;
+        Some(selector)
     }
     /// Whether the binding sends the representation pull projected under the same key.
     /// Parameters may differ, as with `text/plain; charset=utf-8` for `text/plain`.
@@ -1373,6 +1410,22 @@ mod tests {
             profiles.sent(Some("application/ld+json; profile=\"https://a.test/p\"")),
             Some("application/ld+json; profile=\"https://a.test/p\"")
         );
+    }
+
+    #[test]
+    fn a_csv_remedy_orders_the_charset_with_the_other_parameters() {
+        let declared = media(&["text/csv"]);
+        for sent in [
+            "text/csv; version=2; a=1",
+            "text/csv; version=2; charset=us-ascii; a=1",
+        ] {
+            assert_eq!(
+                declared
+                    .utf8_csv(Some(sent), &Media::parse(sent).unwrap())
+                    .as_deref(),
+                Some("text/csv; a=1; charset=utf-8; version=2")
+            );
+        }
     }
 
     #[test]

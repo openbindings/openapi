@@ -26,7 +26,7 @@ pub(crate) fn offered(built: Result<InvocationError, InvocationError>) -> Stop {
         Ok(challenge) => Stop::Ended(challenge),
         Err(error) if error.code() == "ERR_REFUSED" => refused_because(
             "challenge-limit",
-            "The context challenge this call needs does not fit within this host's Options.result_bytes, and a challenge is never sent truncated; supply the server and credentials it would ask for in context.".to_owned(),
+            "The context challenge this call needs does not fit within this host's Options.result_bytes, and a challenge is never sent truncated; supply the server and credentials it would ask for in context.".into(),
         ),
         Err(error) => Stop::Ended(error),
     }
@@ -478,7 +478,11 @@ mod tests {
         let full = e.to_json().unwrap();
         let n = full.get("data").expect("challenge data").text().len();
         assert!(challenge(n).is_ok());
-        assert_eq!(challenge(n - 1).unwrap_err().code(), "ERR_REFUSED");
+        let Stop::Refused(why) = offered(challenge(n - 1)) else {
+            panic!("expected a challenge limit");
+        };
+        assert_eq!(why.code(), "challenge-limit");
+        assert!(crate::test_reason::refusal_values(&why).is_empty());
     }
     #[test]
     fn a_single_alternative_is_the_schema_itself() {

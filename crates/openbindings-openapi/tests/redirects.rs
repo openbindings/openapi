@@ -1016,6 +1016,7 @@ async fn a_stopped_redirect_reports_the_cause_and_only_the_origin() {
             Some("ftp://other.example.test"),
         ),
         ("file:///secret", "file scheme", None),
+        ("userinfo://host/secret", "userinfo scheme", None),
     ] {
         let (result, log) = run(
             &src,
@@ -1030,6 +1031,13 @@ async fn a_stopped_redirect_reports_the_cause_and_only_the_origin() {
         let reported = log.diagnostic.borrow();
         let why = sdk::openapi(reported.as_ref().unwrap());
         assert!(why.to_string().contains(cause) && !why.to_string().contains("secret"));
+        let sentence = why.to_string();
+        let values = sdk::reason::values(&sentence, why.message_spans().unwrap());
+        let mut expected = vec!["307"];
+        if let Some(scheme) = cause.strip_suffix(" scheme") {
+            expected.push(scheme);
+        }
+        assert_eq!(values, expected, "{location}");
         assert_eq!(why.response().unwrap().redirect_origin(), origin);
         assert_eq!(log.executed(), 1);
     }

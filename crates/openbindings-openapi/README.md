@@ -102,8 +102,18 @@ at the redirect limit also supplies its response.
   has a tuple origin. The origin omits userinfo, path, query and fragment.
 
 A response can echo a request credential in its headers or body. Redact the typed facts
-before logging or sharing them (§13). The diagnostic sentence omits received field values
-and content (§14).
+before logging or sharing them (§13). A reason can also quote received information, such
+as a Content-Type or a redirect scheme. `OpenApiDiagnostic::message_spans()` covers its
+displayed sentence in order. `Refusal::message_spans()` covers `Refusal::message()`, which
+starts after the code and its separator in the refusal's Display. Copy each
+`MessageSpan::Fixed` verbatim and apply the host's masking of sent header, cookie and
+query values to each `MessageSpan::Value { start, end }`. The offsets index UTF-8 bytes
+in the original sentence. For example, a sent value of `userinfo` stays masked in a
+received scheme while the fixed words `Location contains userinfo` remain readable.
+Apply whole-message masking when downcasting fails, the spans are absent, or a span is
+unrecognized. When the adapter quotes native client error text, it marks that text as a
+value. Search the whole message for credential material even when spans
+are available. Redact response facts separately (§14).
 
 A `CONTEXT_REQUIRED` after credentials were supplied means the server rejected
 them only when the transport was entered and the first request met a 401; with no request
@@ -271,9 +281,9 @@ native hosts retain `Send` when their futures and captured state are `Send`.
 
 ## Kind contract
 
-The OpenAPI 3.1 kind follows `openbindings.openapi-3.1@1` at `88c24c66` on the
-specification's `release/0.2` branch (spec#215). The 3.0 kind follows
-`openbindings.openapi-3.0@1` at `e53e557e` (spec#216). Its rule OA30-003 incorporates
+The OpenAPI 3.1 kind follows `openbindings.openapi-3.1@1` at `3c0330ac` on the
+specification's `release/0.2` branch (spec#217). The 3.0 kind follows
+`openbindings.openapi-3.0@1` at `b1056b39` (spec#218). Its rule OA30-003 incorporates
 OA31-003 to OA31-135 from that 3.1 revision, with the differences the 3.0 document
 specifies.
 
@@ -286,8 +296,8 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus runs beside
 it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 472 vectors give 405 passes and 66 refusals, with 1 known difference,
-and the 3.0 delta corpus's 79 vectors give 77 passes and 2 refusals. Every vector that does not pass is listed with its reason in
+the 3.1 corpus's 476 vectors give 409 passes and 66 refusals, with 1 known difference,
+and the 3.0 delta corpus's 83 vectors give 81 passes and 2 refusals. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` or `tests/fixtures/conformance-30/COVERAGE.txt`.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
 the challenge's schema requires, proceeds: it is not refused, and its request goes to the
@@ -1756,7 +1766,7 @@ a credential, a cookie or a header parameter (`OA31-109`), `path-key-unusable`
 (`OA31-031`), naming the template expression no path parameter corresponds to or the path
 parameter in no template expression, `parameter-declaration-unusable` (`OA31-023`),
 naming by its JSON Pointer the effective parameter whose reference does not resolve in the
-supplied documents, that lacks a string `name` or `in`, that declares neither `schema`
+supplied documents, that lacks a string `name` or `in`, that is required and declares neither `schema`
 nor `content`, or, as a path parameter, does not
 declare `required: true`, `response-declaration-unusable` (OA31-023) for a scalar
 response declaration, `request-charset-unsendable` (`OA31-074`) for a required body

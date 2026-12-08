@@ -591,6 +591,11 @@ async fn invoke_with(vector: JsonRef<'_>, answer: Option<&JsonValue>) -> Result<
         (values, Err(InvocationError::transport_closed()))
     };
     let (values, terminal) = tokio::join!(sending, receiving).1;
+    if let Some(diagnostic) = control.diagnostic()
+        && let Some(why) = diagnostic.downcast_ref::<OpenApiDiagnostic>()
+    {
+        sdk::check_reason(why);
+    }
     let mut refusal_class = None;
     let mut profile_refusal = None;
     if terminal.as_ref().is_err_and(|e| e.code() == "ERR_REFUSED") {

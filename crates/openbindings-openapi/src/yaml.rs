@@ -1,4 +1,5 @@
 //! The kind's check of YAML key spelling, before the client reads keys as text.
+use crate::Message;
 use crate::{Error, ErrorKind, check};
 use dynamic_openapi_client::Limits;
 use granit_parser::{Event, Parser, ScalarStyle};
@@ -132,15 +133,25 @@ pub(crate) fn check_keys(
     }
     if let Some((line, pointer)) = first {
         let keys = if merges == 1 {
-            "a plain, untagged YAML key \"<<\"".to_owned()
+            "a plain, untagged YAML key \"<<\"".into()
         } else {
-            format!("{merges} plain, untagged YAML keys \"<<\", the first")
+            Message::default()
+                .value(merges)
+                .fixed(" plain, untagged YAML keys \"<<\", the first")
         };
         return Err(Error {
-            message: Some(format!(
-                "The description has {keys} at line {line}, path {} (OA31-012, OA30-008). Expand the merge or quote the literal key as \"<<\".",
-                crate::stop::quoted(&pointer)
-            )),
+            message: Some(
+                Message::from("The description has ")
+                    .part(&keys)
+                    .fixed(" at line ")
+                    .value(line)
+                    .fixed(", path ")
+                    .value(crate::stop::quoted(&pointer))
+                    .fixed(concat!(
+                        " (OA31-012, OA30-008). Expand the merge or quote the ",
+                        "literal key as \"<<\".",
+                    )),
+            ),
             ..Error::new(ErrorKind::InvalidInput, "yaml-merge-key")
         });
     }

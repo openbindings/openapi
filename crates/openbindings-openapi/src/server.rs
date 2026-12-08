@@ -13,6 +13,7 @@
 //! declarations of a URL that elect as the first does collapse into it, and a call builds
 //! the expansions of the rest within one `target_bytes` budget, so its work does not grow
 //! with how often the document repeats a URL.
+use crate::Message;
 use crate::stop::{Stop, quoted, refused_because};
 use crate::{Error, ErrorKind, check, context::Destination};
 use dynamic_openapi_client::{Cancellation, Document, Operation, exact::Value, uri};
@@ -172,10 +173,18 @@ impl Server {
     fn unsendable(&self, target_bytes: usize) -> Stop {
         refused_because(
             "server-url-unsendable",
-            format!(
-                "The server {} with the variables chosen does not resolve to an http or https URL with no userinfo, query or fragment, within limits.target_bytes, {target_bytes}, so no request can be sent to it (OA31-091, OA31-093); choose other values or another server.",
-                quoted(&self.url)
-            ),
+            Message::from("The server ")
+                .value(quoted(&self.url))
+                .fixed(concat!(
+                    " with the variables chosen does not resolve to an http or ",
+                    "https URL with no userinfo, query or fragment, within ",
+                    "limits.target_bytes, ",
+                ))
+                .value(target_bytes)
+                .fixed(concat!(
+                    ", so no request can be sent to it (OA31-091, OA31-093); ",
+                    "choose other values or another server.",
+                )),
         )
     }
     /// The server URL this choice elects, after substitution and resolution, as the URL
@@ -222,10 +231,11 @@ impl Server {
                 Err(Unjoined::Unusable) => Ok(None),
                 Err(Unjoined::TooLong) => Err(refused_because(
                     "target-limit",
-                    format!(
-                        "The expansions of the server {} declared more than once pass the client's limits.target_bytes, {target_bytes}.",
-                        quoted(&self.url)
-                    ),
+                    Message::from("The expansions of the server ")
+                        .value(quoted(&self.url))
+                        .fixed(" declared more than once pass the client's limits.target_bytes, ")
+                        .value(target_bytes)
+                        .fixed("."),
                 )),
             }
         };
@@ -330,7 +340,7 @@ impl Server {
     /// not a string, its name; and for one whose value an `enum` excludes, its name and the
     /// values that `enum` allows. A name the URL does not declare comes from context alone
     /// and is never repeated, nor is any value context gives.
-    fn unadmitted(&self, variables: Option<JsonRef<'_>>) -> Option<String> {
+    fn unadmitted(&self, variables: Option<JsonRef<'_>>) -> Option<Message> {
         let url = quoted(&self.url);
         let declarations = || std::iter::once(&self.variables).chain(&self.duplicates);
         for member in variables
@@ -341,32 +351,40 @@ impl Server {
             if declarations().any(|declared| !declared.contains_key(name)) {
                 let declared: Vec<String> = self.variables.keys().map(|n| quoted(n)).collect();
                 return Some(if declared.is_empty() {
-                    format!(
-                        "Context gives a server variable the server {url} does not declare; it declares none (OA31-089)."
-                    )
+                    Message::from("Context gives a server variable the server ")
+                        .value(url)
+                        .fixed(" does not declare; it declares none (OA31-089).")
                 } else {
-                    format!(
-                        "Context gives a server variable the server {url} does not declare; it declares {} (OA31-089).",
-                        declared.join(", ")
-                    )
+                    Message::from("Context gives a server variable the server ")
+                        .value(url)
+                        .fixed(" does not declare; it declares ")
+                        .part(&Message::list(declared, ", "))
+                        .fixed(" (OA31-089).")
                 });
             }
             let Some(value) = member.value.as_str() else {
-                return Some(format!(
-                    "Context gives the server variable {} of {url} a value that is not a string (OA31-089).",
-                    quoted(name)
-                ));
+                return Some(
+                    Message::from("Context gives the server variable ")
+                        .value(quoted(name))
+                        .fixed(" of ")
+                        .value(url)
+                        .fixed(" a value that is not a string (OA31-089)."),
+                );
             };
             for declared in declarations() {
                 if let Some(allowed) = declared.get(name).and_then(|v| v.allowed.as_ref())
                     && !allowed.contains_key(value)
                 {
                     let allowed: Vec<String> = allowed.keys().map(|a| quoted(a)).collect();
-                    return Some(format!(
-                        "Context gives the server variable {} of {url} a value outside its enum, which allows {} (OA31-089).",
-                        quoted(name),
-                        allowed.join(", ")
-                    ));
+                    return Some(
+                        Message::from("Context gives the server variable ")
+                            .value(quoted(name))
+                            .fixed(" of ")
+                            .value(url)
+                            .fixed(" a value outside its enum, which allows ")
+                            .part(&Message::list(allowed, ", "))
+                            .fixed(" (OA31-089)."),
+                    );
                 }
             }
         }
@@ -1113,7 +1131,7 @@ pub(crate) fn choose<'s, 'c>(
     if !servers.is_empty() && servers.iter().all(|s| s.excluded) {
         return Err(refused_because(
             "server-scheme-excluded",
-            "Every effective server's scheme is neither http nor https, which the kind excludes (OA31-093); only a base URL of the caller's own in context server.baseUrl, where this host accepts one, can stand for them.".to_owned(),
+            "Every effective server's scheme is neither http nor https, which the kind excludes (OA31-093); only a base URL of the caller's own in context server.baseUrl, where this host accepts one, can stand for them.".into(),
         ));
     }
     let url = point.and_then(|p| p.get("url")).and_then(|u| u.as_str());
@@ -1151,10 +1169,10 @@ pub(crate) fn choose<'s, 'c>(
                     if reasons.len() == 1 {
                         reasons.remove(0)
                     } else {
-                        format!(
-                            "No effective server admits the server variables context gives. {}",
-                            reasons.join(" ")
+                        Message::from(
+                            "No effective server admits the server variables context gives. ",
                         )
+                        .part(&Message::join(reasons, " "))
                     },
                 ));
             }
@@ -1180,10 +1198,9 @@ pub(crate) fn choose<'s, 'c>(
         return Err(refused_because(
             "server-variables-unadmitted",
             server.unadmitted(variables).unwrap_or_else(|| {
-                format!(
-                    "Context gives the server {} variables it does not admit (OA31-089).",
-                    quoted(&server.url)
-                )
+                Message::from("Context gives the server ")
+                    .value(quoted(&server.url))
+                    .fixed(" variables it does not admit (OA31-089).")
             }),
         ));
     }
@@ -1193,15 +1210,15 @@ pub(crate) fn choose<'s, 'c>(
     if !server.usable {
         return Err(refused_because(
             "server-unusable",
-            format!(
-                "The server {} cannot be used: {}; name another effective server with server.url.",
-                quoted(&server.url),
-                if server.unusable.is_empty() {
+            Message::from("The server ")
+                .value(quoted(&server.url))
+                .fixed(" cannot be used: ")
+                .fixed(if server.unusable.is_empty() {
                     "this implementation cannot send to it"
                 } else {
                     server.unusable
-                }
-            ),
+                })
+                .fixed("; name another effective server with server.url."),
         ));
     }
     Ok(Chosen::Server(server, Choice { url, variables }))
@@ -1445,10 +1462,14 @@ mod tests {
             shared[0].undecided(&choice, 200 * 24).unwrap(),
             Vec::<&str>::new()
         );
-        assert!(matches!(
-            shared[0].undecided(&choice, 200 * 24 - 1),
-            Err(Stop::Refused(r)) if r.code() == "target-limit"
-        ));
+        let Err(Stop::Refused(why)) = shared[0].undecided(&choice, 200 * 24 - 1) else {
+            panic!("expected target limit")
+        };
+        assert_eq!(why.code(), "target-limit");
+        assert_eq!(
+            crate::test_reason::refusal_values(&why),
+            [r#""https://h.example.test/{v}""#, "4799"]
+        );
         // Without it the first two differ, and only they are built.
         let none = Choice {
             url: None,

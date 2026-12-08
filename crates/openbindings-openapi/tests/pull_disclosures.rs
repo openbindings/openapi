@@ -893,9 +893,15 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
         let omitted = report(kind, &api).await["omitted"][0].clone();
         assert_eq!(omitted["status"], "excluded", "{omitted}");
         assert_eq!(omitted["rule"], "OA31-078");
-        assert!(omitted["message"].as_str().unwrap().contains(
-            "The multipart member \"photo\" has a contentType with no concrete type. A matching partMedia entry admits this member (OA31-078, OA31-132)."
-        ), "{omitted}");
+        let range_message = concat!(
+            "The required form body has a contentType declaration that needs a correction or a multipart media choice (OA31-078). ",
+            "The multipart member \"photo\" has a contentType with no concrete type. ",
+            "A binding whose partMedia names a concrete type matching the range for this member admits it (OA31-078, OA31-132)."
+        );
+        assert_eq!(
+            omitted["message"],
+            format!("{range_message} No binding is written for this operation.")
+        );
 
         obi["sources"][sdk::SOURCE]["data"]["document"] = api;
         obi["bindings"]["upload.api"]["data"]
@@ -911,6 +917,13 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
         obi["bindings"]["jsonUpload.api"]["operation"] = json!("jsonUpload");
         obi["bindings"]["jsonUpload.api"]["data"]["partMedia"]["photo"] =
             json!("application/sample+json");
+        obi["operations"]["noChoice"] = obi["operations"]["upload"].clone();
+        obi["bindings"]["noChoice.api"] = obi["bindings"]["upload.api"].clone();
+        obi["bindings"]["noChoice.api"]["operation"] = json!("noChoice");
+        obi["bindings"]["noChoice.api"]["data"]
+            .as_object_mut()
+            .unwrap()
+            .remove("partMedia");
         let recheck = sdk::pull_document(
             &OpenApi::default(),
             sdk::conformant(&obi.to_string()),
@@ -921,6 +934,12 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
         .unwrap();
         let result = sdk::result_json(&recheck.result);
         let rows = result["report"]["existing"].as_array().unwrap();
+        let no_choice = rows
+            .iter()
+            .find(|row| row["binding"] == "noChoice.api")
+            .unwrap();
+        assert_eq!(no_choice["status"], "unassessed");
+        assert_eq!(no_choice["message"], range_message);
         let proposal =
             |binding: &str| &rows.iter().find(|row| row["binding"] == binding).unwrap()["proposal"];
         let json_proposal = proposal("jsonUpload.api");
@@ -985,10 +1004,12 @@ async fn renamed_multipart_targets_project_authored_choices_and_explain_remainin
             media["encoding"]["cover"] = json!({"contentType":"image/*"});
             let row = refresh(obi.clone()).await;
             assert_eq!(row["status"], "unassessed", "{row}");
-            let message = row["message"].as_str().unwrap();
-            assert!(
-                message.contains("\"cover\"") && !message.contains("\"photo\""),
-                "{message}"
+            assert_eq!(
+                row["message"],
+                concat!(
+                    "The multipart member \"cover\" has a contentType with no concrete type. ",
+                    "A binding whose partMedia names a concrete type matching the range for this member admits it (OA31-078, OA31-132)."
+                )
             );
             obi["bindings"]["upload.api"]["data"]["partMedia"]["photo"] = json!("text/plain");
             let row = refresh(obi).await;
@@ -1612,8 +1633,8 @@ async fn a_host_like_relative_server_is_named() {
 }
 
 #[tokio::test]
-async fn a_parameter_without_schema_or_content_is_a_groupable_exclusion() {
-    let item = json!({"get":{"parameters":[{"in":"query","name":"yesterday","type":"string"}],"responses":empty()}});
+async fn a_required_parameter_without_schema_or_content_is_a_groupable_exclusion() {
+    let item = json!({"get":{"parameters":[{"in":"query","name":"yesterday","type":"string","required":true}],"responses":empty()}});
     let doc = description("3.0.4", json!({"/a":item,"/b":item}), json!({}));
     let rows = report(KIND_30, &doc).await;
     let a = omitted(&rows, "/paths/~1a/get");
@@ -1627,6 +1648,41 @@ async fn a_parameter_without_schema_or_content_is_a_groupable_exclusion() {
             .unwrap()
             .contains("neither schema nor content")
     );
+}
+
+#[tokio::test]
+async fn only_an_effective_optional_parameter_without_a_representation_can_be_omitted() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let required = json!({"name":"q","in":"query","required":true,"type":"string"});
+        let optional = json!({"name":"q","in":"query","type":"string"});
+        let doc = description(
+            version,
+            json!({
+                "/a":{"parameters":[required], "get":{"parameters":[optional], "responses":empty()}},
+                "/b":{"parameters":[optional], "get":{"parameters":[required], "responses":empty()}},
+                "/c":{"get":{"parameters":[optional, {"$ref":"#/components/parameters/absent"}], "responses":empty()}}
+            }),
+            json!({}),
+        );
+        let rows = report(kind, &doc).await;
+        let note = &added(&rows, "get_a")["lossy"][0];
+        assert_eq!(
+            note["reasonCode"],
+            "openbindings.openapi.parameter-not-sendable"
+        );
+        assert_eq!(
+            note["details"],
+            json!({"in":"query","name":"q","rule":"OA31-023"})
+        );
+        assert_eq!(
+            note["message"],
+            r#"The optional query parameter "q" cannot be sent: it declares neither schema nor content (OA31-023). The operation's input leaves it out."#
+        );
+        for path in ["/paths/~1b/get", "/paths/~1c/get"] {
+            assert_eq!(omitted(&rows, path)["status"], "excluded");
+            assert_eq!(omitted(&rows, path)["rule"], "OA31-023");
+        }
+    }
 }
 
 #[tokio::test]
@@ -1834,15 +1890,29 @@ async fn styled_inputs_only_offer_sendable_nested_members() {
 async fn a_reference_in_place_of_a_30_operation_names_its_file() {
     let api = description(
         "3.0.4",
-        json!({"/jobs":{"get":{"$ref":"jobs.yaml#/list"}},"/other":{"get":{}}}),
+        json!({"/jobs":{"get":{"$ref":"jobs.yaml#/list"}},"/private":{"get":{"$ref":"https://reader:secret@docs.example.test/a@b.yaml#/list"}},"/other":{"get":{}}}),
         json!({}),
     );
     let report = report(KIND_30, &api).await;
     let row = omitted(&report, "/paths/~1jobs/get");
     assert_eq!(row["rule"], "OA30-009");
+    let private = omitted(&report, "/paths/~1private/get");
+    let plain = omitted(&report, "/paths/~1other/get");
+    for entry in [&row, &private, &plain] {
+        assert_eq!(
+            entry["reasonCode"],
+            "openbindings.openapi.operation-responses-absent"
+        );
+        assert_eq!(entry["rule"], "OA30-009");
+    }
+    assert_eq!(
+        private["message"],
+        r#"The Operation Object holds "$ref": "https://docs.example.test/a@b.yaml#/list", which OpenAPI 3.0 does not define there, so it is ignored and the operation lacks its required responses field (OA30-009)."#
+    );
     let message = row["message"].as_str().unwrap();
     assert!(
-        message.contains("jobs.yaml#/list") && message.contains("Operation Object"),
+        message
+            == r#"The Operation Object holds "$ref": "jobs.yaml#/list", which OpenAPI 3.0 does not define there, so it is ignored and the operation lacks its required responses field (OA30-009)."#,
         "{message}"
     );
     assert!(

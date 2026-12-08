@@ -10,6 +10,7 @@
 //! alternative whose every scheme has a credential for the destination. When nothing is
 //! satisfied and an anonymous alternative exists, the request uses it. In other cases
 //! the caller chooses.
+use crate::Message;
 use crate::{
     DirectLoopback, Options,
     analysis::Profile,
@@ -279,10 +280,17 @@ fn collision<'p>(profile: &'p Profile, index: usize, emitted: &BTreeSet<&str>) -
 pub(crate) fn credential_collision(name: &str) -> Stop {
     refused_because(
         "credential-collision",
-        format!(
-            "A credential of the elected security alternative goes in the query {}, which a member of an exploded form parameter in the request also names, so the request cannot be sent (OA31-099); rename that member, or elect another alternative with context security.",
-            quoted(name)
-        ),
+        Message::from(concat!(
+            "A credential of the elected security alternative goes in ",
+            "the query ",
+        ))
+        .value(quoted(name))
+        .fixed(concat!(
+            ", which a member of an exploded form parameter in the ",
+            "request also names, so the request cannot be sent ",
+            "(OA31-099); rename that member, or elect another ",
+            "alternative with context security.",
+        )),
     )
 }
 
@@ -432,23 +440,26 @@ pub(crate) fn select<'p>(
                 if entry.get(name).is_some_and(|v| !family.in_form(v)) {
                     return Err(refused_because(
                         "credential-form-invalid",
-                        format!(
-                            "The credential context gives for the security scheme {} at the destination is not in its scheme's form, {} (OA31-101, OA31-127).",
-                            quoted(name),
-                            family.form()
-                        ),
+                        Message::from("The credential context gives for the security scheme ")
+                            .value(quoted(name))
+                            .fixed(" at the destination is not in its scheme's form, ")
+                            .fixed(family.form())
+                            .fixed(" (OA31-101, OA31-127)."),
                     ));
                 }
             }
         }
     }
-    let offer = |message: &str, reason: Option<&str>| {
+    let offer = |message: &str, reason: Option<Message>| {
         let usable: Vec<_> = alternatives
             .iter()
             .filter(|(_, index)| usable(profile, *index, destination, options))
             .collect();
         if usable.is_empty() {
-            return refused_because("security-unusable", reason.unwrap_or(UNUSABLE).to_owned());
+            return refused_because(
+                "security-unusable",
+                reason.unwrap_or_else(|| UNUSABLE.into()),
+            );
         }
         if let Err(stop) = check_totals(
             usable
@@ -481,18 +492,20 @@ pub(crate) fn select<'p>(
                 let reason = if alternative.defects.is_empty() {
                     "its bearer token requires HTTPS or a guaranteed direct loopback connection (OA31-102)".into()
                 } else {
-                    alternative
-                        .defects
-                        .iter()
-                        .map(crate::analysis::Defect::phrase)
-                        .collect::<Vec<_>>()
-                        .join(", and ")
+                    Message::join(
+                        alternative
+                            .defects
+                            .iter()
+                            .map(crate::analysis::Defect::phrase),
+                        ", and ",
+                    )
                 };
-                let reason =
-                    format!("The chosen security alternative is unusable because {reason}.");
+                let reason = Message::from("The chosen security alternative is unusable because ")
+                    .part(&reason)
+                    .fixed(".");
                 return Err(offer(
                     &format!("{reason} Choose a usable alternative for "),
-                    Some(&reason),
+                    Some(reason),
                 ));
             }
             chosen
@@ -525,14 +538,13 @@ pub(crate) fn select<'p>(
     if profile.trace {
         return Err(refused_because(
             crate::analysis::TRACE_UNSENDABLE,
-            format!(
-                "The security alternative elected, {}, needs a credential, and a TRACE request carries none (OA31-109); elect the anonymous alternative with context security [] where the operation declares one.",
-                names
-                    .iter()
-                    .map(|n| quoted(n))
-                    .collect::<Vec<_>>()
-                    .join(" and ")
-            ),
+            Message::from("The security alternative elected, ")
+                .part(&Message::list(names.iter().map(|n| quoted(n)), " and "))
+                .fixed(concat!(
+                    ", needs a credential, and a TRACE request carries none ",
+                    "(OA31-109); elect the anonymous alternative with context ",
+                    "security [] where the operation declares one.",
+                )),
         ));
     }
     let alternative = &profile.security[index].schemes;
@@ -558,31 +570,39 @@ pub(crate) fn select<'p>(
     // and a preflight predicts the refusal every call meets.
     check_totals(adds(Some(index)))?;
     for (name, family) in alternative {
-        let value = credential(name).ok_or_else(|| {
-            refused_because(
-                "credential-absent",
-                format!(
-                    "Context holds no credential for the security scheme {} at the destination.",
-                    quoted(name)
-                ),
-            )
-        })?;
-        // The client releases the credential to the destination origin alone, and checks
-        // the actual request target against it.
-        let origins = vec![destination.client.clone()];
-        let value = family.credential(value, origins).ok_or_else(|| {
-            refused_because(
-                "credential-unsendable",
-                format!(
-                    "The credential context gives for the security scheme {} cannot be sent: {} (OA31-101).",
-                    quoted(name),
-                    family.unsendable()
-                ),
-            )
-        })?;
+        let value = selected_credential(*family, name, credential(name), &destination.client)?;
         selected.credentials.push((name.as_str(), value));
     }
     Ok(selected)
+}
+
+fn selected_credential(
+    family: Family,
+    name: &str,
+    value: Option<JsonRef<'_>>,
+    origin: &str,
+) -> Result<Credential, Stop> {
+    let value = value.ok_or_else(|| {
+        refused_because(
+            "credential-absent",
+            Message::from("Context holds no credential for the security scheme ")
+                .value(quoted(name))
+                .fixed(" at the destination."),
+        )
+    })?;
+    // The client releases the credential to the destination origin alone, and checks
+    // the actual request target against it.
+    let origins = vec![origin.to_owned()];
+    family.credential(value, origins).ok_or_else(|| {
+        refused_because(
+            "credential-unsendable",
+            Message::from("The credential context gives for the security scheme ")
+                .value(quoted(name))
+                .fixed(" cannot be sent: ")
+                .fixed(family.unsendable())
+                .fixed(" (OA31-101)."),
+        )
+    })
 }
 
 /// Whether a final 401 to the first request asks for credentials: the target has a usable
@@ -692,6 +712,17 @@ mod tests {
     use super::*;
     use crate::{Kind, analysis};
     use openbindings::JsonValue;
+
+    #[test]
+    fn an_absent_selected_credential_marks_the_scheme_name() {
+        let Err(Stop::Refused(why)) =
+            selected_credential(Family::Bearer, "clé", None, "https://example.test")
+        else {
+            panic!("expected credential refusal")
+        };
+        assert_eq!(why.code(), "credential-absent");
+        assert_eq!(crate::test_reason::refusal_values(&why), [r#""clé""#]);
+    }
 
     #[test]
     fn a_call_lists_the_alternatives_in_linear_work() {

@@ -8,6 +8,7 @@
 //! octets emit none; content on a 205 cannot become a value. Otherwise the `Content-Type` decides:
 //! JSON media become the JSON value, text a string, and anything else, including no
 //! `Content-Type`, a Base64 string of the octets. Nothing from a header reaches the value.
+use crate::Message;
 use dynamic_openapi_client::{
     Header, Limits, Outcome,
     transport::{HeaderDelivery, PreparedRequest, Provenance},
@@ -155,8 +156,8 @@ impl ResponseReason {
 #[derive(Debug)]
 pub(crate) enum Unread {
     /// The kinds cannot read it: the response cannot become a value, for this reason.
-    Unreadable(String),
-    Content(ResponseReason, String),
+    Unreadable(Message),
+    Content(ResponseReason, Message),
     /// It exceeds a bound this implementation keeps, a host policy: an exchange failure.
     Bound(&'static str),
     ValueLimit(usize),
@@ -181,48 +182,59 @@ impl Unread {
         let (error, sentence) = match self {
             Self::Unreadable(reason) | Self::Content(_, reason) => (
                 crate::invocation::unreadable(),
-                format!(
-                    "The response with status {status} cannot become a value because {reason}."
-                ),
+                Message::from("The response with status ")
+                    .value(status)
+                    .fixed(" cannot become a value because ")
+                    .part(&reason)
+                    .fixed("."),
             ),
             Self::ChallengeLimit => {
                 let mut why = crate::OpenApiDiagnostic::failure(
                     "The credential challenge required by the 401 response exceeds result_bytes."
-                        .to_owned(),
+                        .into(),
                 );
                 why.limit = Some("result_bytes");
                 return (InvocationError::execution_failed(), Some(why));
             }
             Self::ValueLimit(maximum) => {
-                let mut why = crate::OpenApiDiagnostic::failure(format!(
-                    "The response with status {status} exceeds the limit of {maximum} JSON values."
-                ));
+                let mut why = crate::OpenApiDiagnostic::failure(
+                    Message::from("The response with status ")
+                        .value(status)
+                        .fixed(" exceeds the limit of ")
+                        .value(maximum)
+                        .fixed(" JSON values."),
+                );
                 why.limit = Some("limits.nodes");
                 return (InvocationError::execution_failed(), Some(why));
             }
             Self::Bound(limit) => {
-                let mut why = crate::OpenApiDiagnostic::failure(format!(
-                    "The response with status {status} exceeds {limit}."
-                ));
+                let mut why = crate::OpenApiDiagnostic::failure(
+                    Message::from("The response with status ")
+                        .value(status)
+                        .fixed(" exceeds ")
+                        .fixed(limit)
+                        .fixed("."),
+                );
                 why.limit = Some(limit);
                 return (InvocationError::execution_failed(), Some(why));
             }
             Self::Status if status == 407 => (
                 crate::invocation::unmapped(),
-                "The final status is 407. It comes from a proxy and cannot be mapped (OA31-117)."
-                    .to_owned(),
+                Message::from("The final status is ")
+                    .value(status)
+                    .fixed(". It comes from a proxy and cannot be mapped (OA31-117)."),
             ),
             Self::Status => (
                 crate::invocation::unmapped(),
-                format!(
-                    "The final status {status} is not a 2xx, and the binding's failure lists no key for it (OA31-117)."
+                Message::from("The final status ").value(status).fixed(
+                    " is not a 2xx, and the binding's failure lists no key for it (OA31-117).",
                 ),
             ),
             Self::Framing => (
                 InvocationError::execution_failed(),
-                format!(
-                    "The transport delivered content for a response with status {status} whose HTTP framing allows none."
-                ),
+                Message::from("The transport delivered content for a response with status ")
+                    .value(status)
+                    .fixed(" whose HTTP framing allows none."),
             ),
             Self::Ended(error) => return (error, None),
         };
@@ -237,7 +249,7 @@ impl From<InvocationError> for Unread {
     }
 }
 /// Content that is not one media type's under its `Content-Type`.
-fn unreadable(reason: impl Into<String>) -> Unread {
+fn unreadable(reason: impl Into<Message>) -> Unread {
     Unread::Unreadable(reason.into())
 }
 
@@ -249,7 +261,7 @@ pub(crate) fn content(
     head: bool,
     selected: Option<&crate::media::Media>,
     limits: &Limits,
-    mismatch: impl FnOnce(&[u8]) -> String,
+    mismatch: impl FnOnce(&[u8]) -> Message,
 ) -> Result<Option<JsonValue>, Unread> {
     let failed = InvocationError::execution_failed;
     let headers = outcome.headers().ok_or_else(failed)?;
@@ -454,7 +466,7 @@ fn value(
     content: &[u8],
     selected: Option<&crate::media::Media>,
     limits: &Limits,
-    mismatch: impl FnOnce(&[u8]) -> String,
+    mismatch: impl FnOnce(&[u8]) -> Message,
 ) -> Result<JsonValue, Unread> {
     let mut fields = headers
         .iter()
@@ -498,25 +510,28 @@ fn value(
     if let Some(selected) = selected
         && (!needed.is_empty() || !selected.same_type(media.kind, media.subtype))
     {
-        let mut why = format!(
-            "its media type {} does not match the binding's responseMedia {} (OA31-117)",
-            crate::stop::quoted(
+        let mut why = Message::from("its media type ")
+            .value(crate::stop::quoted(
                 &received
                     .iter()
                     .map(|&octet| char::from(octet))
-                    .collect::<String>()
-            ),
-            crate::stop::quoted(&selected.canonical())
-        );
+                    .collect::<String>(),
+            ))
+            .fixed(" does not match the binding's responseMedia ")
+            .value(crate::stop::quoted(&selected.canonical()))
+            .fixed(" (OA31-117)");
         if selected.same_type(media.kind, media.subtype) && !needed.contains_key("charset") {
             let shorter = selected.canonical_with(|name| !needed.contains_key(name));
-            why.push_str(&format!(
-                ". Only the media parameters differ. To accept this response, keep {} as the binding's responseMedia",
-                crate::stop::quoted(&shorter)
-            ));
+            why.push(
+                &Message::from(
+                    ". Only the media parameters differ. To accept this response, keep ",
+                )
+                .value(crate::stop::quoted(&shorter))
+                .fixed(" as the binding's responseMedia"),
+            );
         } else {
             why.push_str(". ");
-            why.push_str(&mismatch(received));
+            why.push(&mismatch(received));
         }
         return Err(Unread::Content(ResponseReason::ResponseMediaMismatch, why));
     }
@@ -524,16 +539,17 @@ fn value(
         json(content, limits).map_err(|unread| match unread {
             Unread::Unreadable(why) => Unread::Content(
                 ResponseReason::MalformedJson,
-                format!("the JSON content {why}"),
+                Message::from("the JSON content ").part(&why),
             ),
             other => other,
         })
     } else if media.is_text() {
         let text = text(&media, content).ok_or_else(|| {
-            unreadable(format!(
-                "the text cannot be decoded: {} (OA31-121)",
-                undecoded(&media, content)
-            ))
+            unreadable(
+                Message::from("the text cannot be decoded: ")
+                    .fixed(undecoded(&media, content))
+                    .fixed(" (OA31-121)"),
+            )
         })?;
         JsonValue::string(text).map_err(sdk_value_error)
     } else {
@@ -702,11 +718,13 @@ fn json(content: &[u8], limits: &Limits) -> Result<JsonValue, Unread> {
             "node-limit" => return Unread::ValueLimit(values),
             _ => return InvocationError::execution_failed().into(),
         }),
-        _ => unreadable(format!(
-            "is not well-formed JSON: it fails at line {}, byte column {} (OA31-121)",
-            e.line(),
-            e.byte_column()
-        )),
+        _ => unreadable(
+            Message::from("is not well-formed JSON: it fails at line ")
+                .value(e.line())
+                .fixed(", byte column ")
+                .value(e.byte_column())
+                .fixed(" (OA31-121)"),
+        ),
     })?;
     if unpaired_surrogate_escape(content) {
         return Err(unreadable(

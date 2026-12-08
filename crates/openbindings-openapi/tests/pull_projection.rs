@@ -3467,9 +3467,7 @@ async fn an_unmatched_response_media_has_a_repair_and_a_refusal_notice() {
         )],
     );
     let request = openbindings_invocation::BindingRequest::new(held.clone(), "book.api");
-    let preflight = OpenApi::default()
-        .preflight_details(&request, &openbindings_invocation::CancellationToken::new())
-        .unwrap();
+    let preflight = sdk::checked_preflight(&OpenApi::default(), &request).unwrap();
     let openbindings_openapi::Preflight::Refused(refusal) = preflight else {
         panic!("expected OA31-105 refusal");
     };
@@ -3715,14 +3713,15 @@ async fn local_reference_targets_take_the_protocol_kind_of_their_use_site() {
             "integer"
         );
         assert_eq!(offer.operation("search")["output"]["type"], "boolean");
-        let row = &offer.result["report"]["omitted"][0];
-        assert_eq!(row["rule"], "OA31-023");
         assert!(
-            row["message"]
-                .as_str()
-                .unwrap()
-                .contains("#%2Fparameters/id"),
-            "{row}"
+            offer.operation("broken")["input"]["properties"]
+                .get("id")
+                .is_none()
+        );
+        assert!(offer.data("broken")["input"]["query"].get("id").is_none());
+        assert_eq!(
+            offer.loss_entries("broken")[0]["details"],
+            json!({"in":"query","name":"id","rule":"OA31-023"})
         );
     }
 }

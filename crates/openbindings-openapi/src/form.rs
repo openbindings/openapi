@@ -72,6 +72,7 @@
 //! `format: byte` cannot be sent (OA30-019, OA30-020, rulings R3-12 and R3-13), an array
 //! value's items again taking their coding from `items` alone; and `contentEncoding`,
 //! `jsonSchemaDialect` and `$schema` carry no meaning.
+use crate::Message;
 use crate::{
     content::{Unsendable, ValueProblem, past},
     media::{self, Form, Media},
@@ -367,14 +368,15 @@ pub(crate) fn urlencoded(
         budget: Budget::new(limits),
     };
     for (name, value, plan) in plan(body, form, limits, false)? {
-        let failed = |out: &Urlencoded<'_>, reason: &str| {
-            Unsendable::member(name, out.budget.passed().unwrap_or_else(|| reason.into()))
+        let failed = |out: &Urlencoded<'_>, reason: ValueProblem| {
+            Unsendable::member(name, out.budget.passed().unwrap_or(reason))
         };
         match plan {
             Plan::Styled(encoding) => {
                 if styled_fields(name, value, &encoding, limits, &mut out).is_none() {
                     let why = style_failure(&encoding, value);
-                    return Err(failed(&out, &why.message).classified(why.class));
+                    let class = why.class;
+                    return Err(failed(&out, why).classified(class));
                 }
             }
             Plan::Media { declared, kind, .. } => {
@@ -398,7 +400,7 @@ pub(crate) fn urlencoded(
                         out.serialized(&piece.octets)
                     });
                     if written.is_none() {
-                        return Err(failed(&out, LIMITS));
+                        return Err(failed(&out, LIMITS.into()));
                     }
                 }
             }
@@ -428,17 +430,28 @@ fn style_failure(encoding: &Value, value: JsonRef<'_>) -> ValueProblem {
         if let Some(shape) = nested(member.value)
             && let Some(name) = member.name.as_str()
         {
-            return ValueProblem::excluded(format!(
-                "the member {} holds {shape}, which {style} cannot write (OA31-059)",
-                quoted(name)
-            ));
+            return ValueProblem::excluded(
+                Message::from("the member ")
+                    .value(quoted(name))
+                    .fixed(" holds ")
+                    .fixed(shape)
+                    .fixed(", which ")
+                    .value(style)
+                    .fixed(" cannot write (OA31-059)"),
+            );
         }
     }
     for (index, item) in value.elements().into_iter().flatten().enumerate() {
         if let Some(shape) = nested(item) {
-            return ValueProblem::excluded(format!(
-                "item {index} holds {shape}, which {style} cannot write (OA31-059)"
-            ));
+            return ValueProblem::excluded(
+                Message::from("item ")
+                    .value(index)
+                    .fixed(" holds ")
+                    .fixed(shape)
+                    .fixed(", which ")
+                    .value(style)
+                    .fixed(" cannot write (OA31-059)"),
+            );
         }
     }
     STYLED.into()
@@ -483,13 +496,13 @@ pub(crate) fn multipart(
                 )
             }));
     for (name, value, plan) in plans {
-        let failed = |budget: &Budget<'_>, charges: &Charges, reason: &str| {
+        let failed = |budget: &Budget<'_>, charges: &Charges, reason: ValueProblem| {
             Unsendable::member(
                 name,
                 budget
                     .passed()
                     .or_else(|| charges.exceeded(limits))
-                    .unwrap_or_else(|| reason.into()),
+                    .unwrap_or(reason),
             )
         };
         // Each plan of one of the member's parts reads its Encoding `headers`.
@@ -519,7 +532,8 @@ pub(crate) fn multipart(
                         .classified(crate::RefusalClass::CannotBeSent),
                     None => {
                         let why = style_failure(&encoding, value);
-                        failed(&budget, &charges, &why.message).classified(why.class)
+                        let class = why.class;
+                        failed(&budget, &charges, why).classified(class)
                     }
                 })?;
                 if let Some(exact) = styled {
@@ -528,13 +542,13 @@ pub(crate) fn multipart(
                     charges.resolutions = charges.resolutions.saturating_add(resolved);
                     charges
                         .field(name, limits)
-                        .ok_or_else(|| failed(&budget, &charges, STYLED))?;
+                        .ok_or_else(|| failed(&budget, &charges, STYLED.into()))?;
                     fields.push(Field {
                         name: name.to_owned(),
                         content: if adapter_framed {
                             FieldContent::FramedStyle(
                                 framed_style(name, value, &encoding, limits)
-                                    .ok_or_else(|| failed(&budget, &charges, STYLED))?,
+                                    .ok_or_else(|| failed(&budget, &charges, STYLED.into()))?,
                             )
                         } else {
                             FieldContent::Styled(exact)
@@ -601,7 +615,7 @@ pub(crate) fn multipart(
                 })
                 .and_then(|()| charges.part(filename.saturating_add(media_len), limits));
             if charged.is_none() {
-                return Err(failed(&budget, &charges, LIMITS));
+                return Err(failed(&budget, &charges, LIMITS.into()));
             }
             // Its headers' and content's writes: the disposition and its closing quote,
             // the name, `filename="blob"` in three, the `Content-Type` line in two, the blank
@@ -621,10 +635,12 @@ pub(crate) fn multipart(
                 Unsendable::member(
                     name,
                     ValueProblem {
-                        message: format!(
-                            "the client takes its value only within limits.depth, {}, and limits.nodes, {}",
-                            limits.depth, limits.nodes
-                        ),
+                        message: Message::from(
+                            "the client takes its value only within limits.depth, ",
+                        )
+                        .value(limits.depth)
+                        .fixed(", and limits.nodes, ")
+                        .value(limits.nodes),
                         limit: cause.and_then(crate::diagnostic::client_limit),
                         class: crate::RefusalClass::NotSupported,
                     },
@@ -707,7 +723,7 @@ pub(crate) fn multipart(
             .saturating_add(plans.saturating_mul(resolved));
         charges
             .field(name, limits)
-            .ok_or_else(|| failed(&budget, &charges, LIMITS))?;
+            .ok_or_else(|| failed(&budget, &charges, LIMITS.into()))?;
         fields.push(Field {
             name: name.to_owned(),
             content: FieldContent::Parts { parts, array },
@@ -1870,16 +1886,23 @@ impl PartChoice {
 /// Why no body is offered under a form ([`projected`]), as a pull's report says it: the
 /// member at fault and why it cannot be sent here, or why the form as a whole cannot.
 /// `None` when a body is offered.
-pub(crate) fn unprojected(form: Form<'_>, multipart: bool) -> Option<String> {
+pub(crate) fn unprojected(form: Form<'_>, multipart: bool) -> Option<Message> {
     let kind = if multipart { "multipart" } else { "form" };
     projection(form, multipart)
         .err()
         .map(|(member, why)| match member {
-            Some(name) => format!(
-                "The {kind} member {} cannot be sent here: {why}.",
-                crate::stop::quoted(&name)
-            ),
-            None => format!("The {kind} body cannot be sent here: {why}."),
+            Some(name) => Message::from("The ")
+                .fixed(kind)
+                .fixed(" member ")
+                .value(crate::stop::quoted(&name))
+                .fixed(" cannot be sent here: ")
+                .fixed(why)
+                .fixed("."),
+            None => Message::from("The ")
+                .fixed(kind)
+                .fixed(" body cannot be sent here: ")
+                .fixed(why)
+                .fixed("."),
         })
 }
 
@@ -2030,13 +2053,26 @@ fn first_part_media(name: &str, encoding: Option<&Value>, rules: Rules) -> Optio
 }
 
 /// The first malformed media-branch contentType makes the request body unusable.
-pub(crate) fn malformed_content_type(form: Form<'_>, multipart: bool) -> Option<String> {
+pub(crate) fn malformed_content_type(form: Form<'_>, multipart: bool) -> Option<Message> {
     let rules = form.rules(multipart);
-    form.encoding.and_then(Value::members)?.find_map(|(name, entry)| {
-        let declared = entry.get("contentType").filter(|_| !rules.styled(Some(&entry)))?;
-        (!declared.as_str().is_some_and(|text| media::list(text).iter().all(|m| Media::parse(m).is_some())))
-            .then(|| format!("The Encoding Object of the form member {} has a contentType that is not a media type or holds CR or LF, which makes the request body unusable (OA31-078).", quoted(name)))
-    })
+    form.encoding
+        .and_then(Value::members)?
+        .find_map(|(name, entry)| {
+            let declared = entry
+                .get("contentType")
+                .filter(|_| !rules.styled(Some(&entry)))?;
+            (!declared
+                .as_str()
+                .is_some_and(|text| media::list(text).iter().all(|m| Media::parse(m).is_some())))
+            .then(|| {
+                Message::from("The Encoding Object of the form member ")
+                    .value(quoted(name))
+                    .fixed(concat!(
+                        " has a contentType that is not a media type or holds CR or ",
+                        "LF, which makes the request body unusable (OA31-078).",
+                    ))
+            })
+        })
 }
 
 /// Check a well-formed binding choice against the selected Media Type Object, including
@@ -2046,7 +2082,7 @@ pub(crate) fn check_part_media(
     multipart: bool,
     name: &str,
     choice: &str,
-) -> Result<(), String> {
+) -> Result<(), Message> {
     let rules = form.rules(multipart);
     let encoding = form.encoding.and_then(|e| e.get(name));
     let declared = encoding
@@ -2059,10 +2095,13 @@ pub(crate) fn check_part_media(
         .map(media::list)
         .unwrap_or_default();
     if !needs_part_media(&types) {
-        return Err(format!(
-            "The binding's partMedia entry for {} names no media-branch multipart member with a contentType list or range under the selected request media (OA31-078).",
-            quoted(name)
-        ));
+        return Err(Message::from("The binding's partMedia entry for ")
+            .value(quoted(name))
+            .fixed(concat!(
+                " names no media-branch multipart member with a contentType ",
+                "list or range under the selected request media ",
+                "(OA31-078).",
+            )));
     }
     let chosen = Media::parse(choice).expect("validated partMedia");
     if types
@@ -2072,11 +2111,11 @@ pub(crate) fn check_part_media(
     {
         return Ok(());
     }
-    Err(format!(
-        "The binding's partMedia choice {} for {} matches no type in its declared contentType (OA31-078).",
-        quoted(choice),
-        quoted(name)
-    ))
+    Err(Message::from("The binding's partMedia choice ")
+        .value(quoted(choice))
+        .fixed(" for ")
+        .value(quoted(name))
+        .fixed(" matches no type in its declared contentType (OA31-078)."))
 }
 
 /// Whether a style-branch member's Encoding Object names a combination OAS defines for it
@@ -2253,26 +2292,40 @@ fn identity_part(schema: Option<&Value>) -> bool {
 /// only a member's field or part unsendable.
 pub(crate) struct Defect {
     pub rule: &'static str,
-    pub sentence: String,
+    pub sentence: Message,
     pub body_unusable: bool,
+    pub needs_part_media: bool,
 }
 
 /// A multipart declaration for which pull cannot supply a concrete choice.
 pub(crate) fn range_only_part(form: Form<'_>) -> Option<Defect> {
     let rules = form.rules(true);
-    form.encoding.and_then(Value::members)?.find_map(|(name, entry)| {
-        let declared = entry.get("contentType").filter(|_| !rules.styled(Some(&entry)))?;
-        if form.part_media.and_then(|parts| parts.get(name)).is_some() {
-            return None;
-        }
-        let types = media::list(declared.as_str()?);
-        (needs_part_media(&types) && types.iter().all(|text| Media::parse(text).is_some())
-            && first_part_media(name, Some(&entry), rules).is_none()).then(|| Defect {
-            rule: "OA31-078",
-            sentence: format!("The multipart member {} has a contentType with no concrete type. A matching partMedia entry admits this member (OA31-078, OA31-132).", quoted(name)),
-            body_unusable: true,
+    form.encoding
+        .and_then(Value::members)?
+        .find_map(|(name, entry)| {
+            let declared = entry
+                .get("contentType")
+                .filter(|_| !rules.styled(Some(&entry)))?;
+            if form.part_media.and_then(|parts| parts.get(name)).is_some() {
+                return None;
+            }
+            let types = media::list(declared.as_str()?);
+            (needs_part_media(&types)
+                && types.iter().all(|text| Media::parse(text).is_some())
+                && first_part_media(name, Some(&entry), rules).is_none())
+            .then(|| Defect {
+                rule: "OA31-078",
+                sentence: Message::from("The multipart member ")
+                    .value(quoted(name))
+                    .fixed(concat!(
+                        " has a contentType with no concrete type. A binding whose ",
+                        "partMedia names a concrete type matching the range for ",
+                        "this member admits it (OA31-078, OA31-132).",
+                    )),
+                body_unusable: true,
+                needs_part_media: true,
+            })
         })
-    })
 }
 
 /// The first defect a kind rule decides in a form body under its Media Type Object `form`,
@@ -2291,6 +2344,7 @@ pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
             rule: "OA31-078",
             sentence,
             body_unusable: true,
+            needs_part_media: false,
         });
     }
     if multipart && let Some(defect) = range_only_part(form) {
@@ -2325,11 +2379,14 @@ pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
             if needs_part_media(&items) {
                 return Some(Defect {
                     rule: "OA31-078",
-                    sentence: format!(
-                        "The Encoding Object of the form member {} has a contentType that is a list or a range, which the kind excludes, so that member cannot be sent (OA31-078).",
-                        quoted(name)
-                    ),
+                    sentence: Message::from("The Encoding Object of the form member ")
+                        .value(quoted(name))
+                        .fixed(concat!(
+                            " has a contentType that is a list or a range, which the ",
+                            "kind excludes, so that member cannot be sent (OA31-078).",
+                        )),
                     body_unusable: needed(name),
+                    needs_part_media: false,
                 });
             }
         }
@@ -2340,12 +2397,16 @@ pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
                 {
                     return Some(Defect {
                         rule: "OA31-083",
-                        sentence: format!(
-                            "The Encoding Object of the multipart member {} requires the part header {}, which nothing supplies, so the request body is unusable (OA31-083).",
-                            quoted(name),
-                            quoted(header)
-                        ),
+                        sentence: Message::from("The Encoding Object of the multipart member ")
+                            .value(quoted(name))
+                            .fixed(" requires the part header ")
+                            .value(quoted(header))
+                            .fixed(concat!(
+                                ", which nothing supplies, so the request body is unusable ",
+                                "(OA31-083).",
+                            )),
                         body_unusable: true,
+                        needs_part_media: false,
                     });
                 }
             }
@@ -2379,11 +2440,15 @@ pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
             };
             return Some(Defect {
                 rule,
-                sentence: format!(
-                    "The multipart member {}'s schema declares {declares}, so its part cannot be sent ({rule}).",
-                    quoted(name)
-                ),
+                sentence: Message::from("The multipart member ")
+                    .value(quoted(name))
+                    .fixed("'s schema declares ")
+                    .fixed(declares)
+                    .fixed(", so its part cannot be sent (")
+                    .fixed(rule)
+                    .fixed(")."),
                 body_unusable: needed(name),
+                needs_part_media: false,
             });
         }
     }
@@ -2543,15 +2608,22 @@ fn member_octets(
         Kind::Json => compact(value, chars, limits.depth, remaining)
             .map(String::into_bytes)
             .map_err(|stopped| match stopped {
-                Unwritten::Depth => ValueProblem::limited("limits.depth", format!(
-                    "its JSON text is nested deeper than the client's limits.depth, {}",
-                    limits.depth
-                )),
+                Unwritten::Depth => ValueProblem::limited(
+                    "limits.depth",
+                    Message::from(
+                        "its JSON text is nested deeper than the client's limits.depth, ",
+                    )
+                    .value(limits.depth),
+                ),
                 Unwritten::Length => past("limits.body_bytes", limits.body_bytes),
-                Unwritten::Numeral => ValueProblem::limited("limits.number_conversion_chars", format!(
-                    "a number's numeral is longer than the client's limits.number_conversion_chars, {}",
-                    limits.number_conversion_chars
-                )),
+                Unwritten::Numeral => ValueProblem::limited(
+                    "limits.number_conversion_chars",
+                    Message::from(concat!(
+                        "a number's numeral is longer than the client's ",
+                        "limits.number_conversion_chars, ",
+                    ))
+                    .value(limits.number_conversion_chars),
+                ),
                 Unwritten::Undecoded => crate::request::SURROGATE.into(),
             }),
         Kind::Text => {
@@ -2563,9 +2635,15 @@ fn member_octets(
                     );
                 }
                 _ => scalar(value, chars).ok_or_else(|| {
-                    ValueProblem::limited("limits.number_conversion_chars", format!(
-                        "its number has more than the client's limits.number_conversion_chars, {chars}, characters"
-                    ))
+                    ValueProblem::limited(
+                        "limits.number_conversion_chars",
+                        Message::from(concat!(
+                            "its number has more than the client's ",
+                            "limits.number_conversion_chars, ",
+                        ))
+                        .value(chars)
+                        .fixed(", characters"),
+                    )
                 })?,
             };
             let text = if urlencoded && text.contains(['\r', '\n']) {

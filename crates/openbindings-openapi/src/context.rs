@@ -7,6 +7,7 @@
 //! of an origin as the URL Standard's parser and serializer give it: lowercase scheme and
 //! host, IDNA A-labels, a bracketed IPv6 address, and no port when it is the scheme's
 //! default. A key in any other form refuses, so a misspelled origin never counts as absent.
+use crate::Message;
 use crate::{
     request::decodes,
     stop::{Stop, refused_because},
@@ -58,9 +59,9 @@ impl<'c> Supplied<'c> {
         if context.bytes().len() > context_bytes {
             return Err(refused_because(
                 "context-limit",
-                format!(
-                    "The context passes this host's Options.context_bytes, {context_bytes}, so it is not read."
-                ),
+                Message::from("The context passes this host's Options.context_bytes, ")
+                    .value(context_bytes)
+                    .fixed(", so it is not read."),
             ));
         }
         let root = context.view();
@@ -73,7 +74,7 @@ impl<'c> Supplied<'c> {
             .get("security")
             .map(|names| {
                 let refused =
-                    || refused_because("context-security-invalid", SECURITY_INVALID.to_owned());
+                    || refused_because("context-security-invalid", SECURITY_INVALID.into());
                 let mut set = BTreeSet::new();
                 for name in names.elements().ok_or_else(refused)? {
                     if !set.insert(name.as_str().ok_or_else(refused)?) {
@@ -85,18 +86,14 @@ impl<'c> Supplied<'c> {
             .transpose()?;
         let credentials = root.get("credentials");
         if let Some(credentials) = credentials {
-            let refused = || {
-                refused_because(
-                    "context-credentials-invalid",
-                    CREDENTIALS_INVALID.to_owned(),
-                )
-            };
+            let refused =
+                || refused_because("context-credentials-invalid", CREDENTIALS_INVALID.into());
             for entry in credentials.members().ok_or_else(refused)? {
                 let origin = entry.name.as_str().ok_or_else(refused)?;
                 if !is_canonical_origin(origin) {
                     return Err(refused_because(
                         "credentials-origin-invalid",
-                        ORIGIN_INVALID.to_owned(),
+                        ORIGIN_INVALID.into(),
                     ));
                 }
                 if entry.value.kind() != JsonKind::Object || !decodes(entry.value) {
@@ -123,7 +120,7 @@ impl<'c> Supplied<'c> {
 /// URL with no userinfo, query or fragment, whose path the URL Standard's parser reads
 /// unchanged; it is returned serialized, with its JSON text as supplied.
 fn check_server(server: JsonRef<'_>) -> Result<Option<(String, &str)>, Stop> {
-    let refused = || refused_because("context-server-invalid", SERVER_INVALID.to_owned());
+    let refused = || refused_because("context-server-invalid", SERVER_INVALID.into());
     let mut names = BTreeSet::new();
     let mut base_url = None;
     for member in server.members().ok_or_else(refused)? {
@@ -137,9 +134,8 @@ fn check_server(server: JsonRef<'_>) -> Result<Option<(String, &str)>, Stop> {
             "url" if member.value.as_str().is_some() => {}
             "baseUrl" => {
                 let written = member.value.as_str().ok_or_else(refused)?;
-                let serialized = crate::server::normalized(written).ok_or_else(|| {
-                    refused_because("base-url-invalid", BASE_URL_INVALID.to_owned())
-                })?;
+                let serialized = crate::server::normalized(written)
+                    .ok_or_else(|| refused_because("base-url-invalid", BASE_URL_INVALID.into()))?;
                 base_url = Some((serialized, member.value.text()));
             }
             "variables" => {

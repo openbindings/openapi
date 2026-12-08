@@ -7,6 +7,7 @@
 //! OpenAPI reference that needs a document base still lacks one. A pull's report names
 //! each unresolved reference and its source pointer where it leaves a target out or a
 //! schema unprojected. Resolved URIs keep the fragment and omit userinfo.
+use crate::Message;
 use crate::{Error, Kind, analysis, check};
 use dynamic_openapi_client::{
     Diagnostic, Document, Operation,
@@ -15,17 +16,42 @@ use dynamic_openapi_client::{
     graph::{ReferenceKind, ResourceNeedKind},
 };
 use openbindings::WorkControl;
-use std::collections::BTreeSet;
+use std::{cmp::Ordering, collections::BTreeSet};
+
+/// Pull lists each distinct fact once, in display order.
+#[derive(Clone, Debug)]
+struct Fact(Message);
+
+impl PartialEq for Fact {
+    fn eq(&self, other: &Self) -> bool {
+        *self.0 == *other.0
+    }
+}
+impl Eq for Fact {}
+impl PartialOrd for Fact {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Fact {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.cmp(&other.0)
+    }
+}
 
 /// The resources and base-less references a set of declarations needs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Needs {
     /// One sentence per source location and cause, including the keyword pointer.
-    facts: BTreeSet<String>,
+    facts: BTreeSet<Fact>,
     /// Fragment-free resource names at unresolved external edges.
     pub(crate) resources: BTreeSet<String>,
 }
 impl Needs {
+    fn fact(&mut self, message: Message) {
+        self.facts.insert(Fact(message));
+    }
+
     /// Record the unresolved reference at its source pointer and any missing resource.
     pub fn note(&mut self, diagnostic: &Diagnostic, reference: Option<&Value>) {
         // A protocol reference may lead through several Reference Objects.
@@ -55,26 +81,29 @@ impl Needs {
             let full = spelling
                 .split_once('#')
                 .map_or(uri.clone(), |(_, fragment)| format!("{uri}#{fragment}"));
-            format!(
-                "The reference {} at {pointer} needs a resource the source did not supply (OA31-016, OA31-020).",
-                crate::stop::quoted(&full)
-            )
+            Message::from("The reference ")
+                .value(crate::stop::quoted(&full))
+                .fixed(" at ")
+                .value(pointer)
+                .fixed(" needs a resource the source did not supply (OA31-016, OA31-020).")
         } else if diagnostic.code() == Code::MissingResourceBase {
             let resource = spelling.split('#').next().unwrap_or_default();
             if !resource.is_empty() {
                 self.resources.insert(without_userinfo(resource));
             }
-            format!(
-                "The relative reference {} at {pointer} has no base (OA31-020).",
-                crate::stop::quoted(&without_userinfo(spelling))
-            )
+            Message::from("The relative reference ")
+                .value(crate::stop::quoted(&without_userinfo(spelling)))
+                .fixed(" at ")
+                .value(pointer)
+                .fixed(" has no base (OA31-020).")
         } else {
-            format!(
-                "The reference {} at {pointer} could not be resolved.",
-                crate::stop::quoted(&without_userinfo(spelling))
-            )
+            Message::from("The reference ")
+                .value(crate::stop::quoted(&without_userinfo(spelling)))
+                .fixed(" at ")
+                .value(pointer)
+                .fixed(" could not be resolved.")
         };
-        self.facts.insert(reason);
+        self.fact(reason);
     }
     /// Explain a failed schema edge in its lexical resource, which may start at an enclosing $id.
     pub fn schema_edge(
@@ -112,30 +141,50 @@ impl Needs {
                 schema.resource().schema_at(&parent).is_ok()
             })
         {
-            self.facts.insert(format!("The reference {} at {pointer} points under definitions. JSON Schema 2020-12 reads schemas under $defs instead. This schema is unchecked (OA31-019).", crate::stop::quoted(spelling)));
+            self.fact(
+                Message::from("The reference ")
+                    .value(crate::stop::quoted(spelling))
+                    .fixed(" at ")
+                    .value(pointer)
+                    .fixed(concat!(
+                        " points under definitions. JSON Schema 2020-12 reads ",
+                        "schemas under $defs instead. This schema is unchecked ",
+                        "(OA31-019).",
+                    )),
+            );
         } else if kind == Kind::OpenApi31
             && spelling.starts_with('#')
             && root.get("$id").is_some()
             && let Some(base) = schema.effective_base()
             && let Ok(full) = dynamic_openapi_client::uri::resolve(spelling, base)
         {
-            self.facts.insert(format!("The enclosing $id sets the reference base to {}. The reference at {pointer} resolves to {}, where no schema was found (OA31-019).",crate::stop::quoted(&without_userinfo(base)),crate::stop::quoted(&without_userinfo(&full))));
+            self.fact(
+                Message::from("The enclosing $id sets the reference base to ")
+                    .value(crate::stop::quoted(&without_userinfo(base)))
+                    .fixed(". The reference at ")
+                    .value(pointer)
+                    .fixed(" resolves to ")
+                    .value(crate::stop::quoted(&without_userinfo(&full)))
+                    .fixed(", where no schema was found (OA31-019)."),
+            );
         } else {
             self.note(diagnostic, Some(&reference));
         }
     }
 
     pub fn text_parameter(&mut self, pointer: &str) {
-        self.facts.insert(format!(
-            "Pull left out the text parameter's schema at {} because its declared values exclude strings (OA31-063).",
-            crate::stop::quoted(pointer)
-        ));
+        self.fact(
+            Message::from("Pull left out the text parameter's schema at ")
+                .value(crate::stop::quoted(pointer))
+                .fixed(" because its declared values exclude strings (OA31-063)."),
+        );
     }
     pub fn omitted(&mut self, pointer: &str) {
-        self.facts.insert(format!(
-            "Pull left out the schema constraint at {}.",
-            crate::stop::quoted(pointer)
-        ));
+        self.fact(
+            Message::from("Pull left out the schema constraint at ")
+                .value(crate::stop::quoted(pointer))
+                .fixed("."),
+        );
     }
     pub fn extend(&mut self, other: &Self) {
         self.facts.extend(other.facts.iter().cloned());
@@ -144,11 +193,11 @@ impl Needs {
     /// Explain the remedy only for an offered input that needs another file.
     pub fn request_bundling(&mut self) {
         if !self.resources.is_empty() {
-            self.facts.insert("This part of the input is unchecked. Bundle the description with the referenced files and pull it again to check the input against the projected schema.".to_owned());
+            self.fact("This part of the input is unchecked. Bundle the description with the referenced files and pull it again to check the input against the projected schema.".into());
         }
     }
-    pub fn sentence(&self) -> Option<String> {
-        (!self.facts.is_empty()).then(|| self.facts.iter().cloned().collect::<Vec<_>>().join(" "))
+    pub fn sentence(&self) -> Option<Message> {
+        (!self.facts.is_empty()).then(|| Message::join(self.facts.iter().map(|f| f.0.clone()), " "))
     }
 }
 

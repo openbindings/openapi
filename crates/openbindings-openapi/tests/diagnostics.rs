@@ -196,9 +196,8 @@ async fn check_pageable(kind: &str, version: &str) {
     let mut constant = binding.clone();
     constant["input"]["query"]["pageable"] = json!({"const":{}});
     let request = sdk::request(kind, &data, &constant, None);
-    let openbindings_openapi::Preflight::Refused(why) = provider
-        .preflight_details(&request, &CancellationToken::new())
-        .unwrap()
+    let openbindings_openapi::Preflight::Refused(why) =
+        sdk::checked_preflight(&provider, &request).unwrap()
     else {
         panic!("expected a refusal of the empty constant");
     };
@@ -456,7 +455,7 @@ async fn preflight_predicts_from_the_binding_and_context_alone() {
         KIND_31,
     );
     assert!(matches!(
-        provider.preflight_details(&bad_destination, &CancellationToken::new()),
+        sdk::checked_preflight(&provider, &bad_destination),
         Ok(openbindings_openapi::Preflight::Refused(_))
     ));
     let bad_token = request(
@@ -464,10 +463,8 @@ async fn preflight_predicts_from_the_binding_and_context_alone() {
         Some(json!({"credentials":{ORIGIN:{"Token":"bad token"}}})),
         KIND_31,
     );
-    assert!(
-        matches!(provider.preflight_details(&bad_token, &CancellationToken::new()),
-        Ok(openbindings_openapi::Preflight::Refused(r)) if r.code() == "credential-unsendable")
-    );
+    assert!(matches!(sdk::checked_preflight(&provider, &bad_token),
+        Ok(openbindings_openapi::Preflight::Refused(r)) if r.code() == "credential-unsendable"));
     // Refusals that hold whatever the input.
     for (binding, context) in [
         (
@@ -572,6 +569,10 @@ async fn three_refusals_name_what_failed_and_never_a_supplied_value() {
                 "requestBody": {"required": true, "content": {"text/csv": {}}},
                 "responses": empty
             }},
+            "/ascii-table": {"put": {
+                "requestBody": {"required": true, "content": {"text/csv; charset=us-ascii": {}}},
+                "responses": empty
+            }},
             "/form": {"post": {
                 "requestBody": {"required": true, "content": {"application/x-www-form-urlencoded": {
                     "schema": {"type": "object", "properties": {"file": {"type": "string"}}},
@@ -662,8 +663,21 @@ async fn three_refusals_name_what_failed_and_never_a_supplied_value() {
     );
     assert_eq!(
         message,
-        "The body at /body cannot be sent as text/csv: it holds non-ASCII text, which needs charset=utf-8 in the media type (OA31-074)."
+        "The body at /body cannot be sent as text/csv: it holds non-ASCII text, which needs charset=utf-8 in the media type (OA31-074). Set the binding's media to \"text/csv; charset=utf-8\" to send this text."
     );
+    let csv_input = Some(r#"{"body":"café"}"#);
+    let explicit = json!({"path":"/table","method":"put","media":"text/csv; charset=utf-8"});
+    assert!(matches!(
+        call(explicit, None, csv_input, Options::default()).await,
+        Ok(Call::Sent)
+    ));
+    let ascii = json!({"path":"/ascii-table","method":"put"});
+    let message = refusal_message(
+        call(ascii, None, csv_input, Options::default()).await,
+        "body-unsendable",
+    );
+    assert!(message.contains("charset=us-ascii cannot carry"));
+    assert!(!message.contains("Set the binding's media"));
     let note = json!({"path": "/note", "method": "put"});
     assert!(matches!(
         call(
@@ -874,10 +888,26 @@ async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
         ),
         (
             "adaptation-unimplemented",
+            json!({"path": "/search", "method": "get", "input": "$.secret"}),
+            None,
+            Some("{}"),
+            r#"The binding's input is a JSONata expression, which this implementation does not evaluate, so it cannot act on the binding. An input member map fills request slots from top-level members or constants and gathers remaining members with "*" (OA31-043). A member map evaluates nothing, so it cannot unwrap a member or compute a value."#,
+            "$.secret",
+        ),
+        (
+            "adaptation-unimplemented",
+            json!({"path": "/search", "method": "get", "failure": "$.secret"}),
+            None,
+            Some("{}"),
+            "The binding's failure is a JSONata expression, which this implementation does not evaluate, so it cannot act on the binding.",
+            "$.secret",
+        ),
+        (
+            "adaptation-unimplemented",
             json!({"path": "/search", "method": "get", "output": "$.secret"}),
             None,
             Some("{}"),
-            "The binding's output is a JSONata expression, which this implementation does not evaluate, so it cannot act on the binding.",
+            "The binding's output is a JSONata expression, which this implementation does not evaluate, so it cannot act on the binding. An output member map places the response value under a member, spreads an object's members with \"*\", and takes header members (OA31-045). A member map evaluates nothing, so it cannot unwrap a member or compute a value.",
             "$.secret",
         ),
         (
@@ -958,4 +988,76 @@ async fn a_call_of_a_target_with_no_usable_security_alternative_says_why_each_is
         r#"Every security alternative is unusable under OA31-098, so no call can elect one. "Login" and "Token": two of its credentials go in the header "authorization"; "CookieKey": the API key "CookieKey" goes in the header "Cookie", which an API key cannot use (OA31-104, OA31-108, OA31-114)."#
     );
     assert!(!message.contains("secret-token"));
+}
+
+#[tokio::test]
+async fn every_supplied_value_for_a_parameter_without_a_description_is_refused() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let mut doc = document();
+        doc["openapi"] = json!(version);
+        for (location, name) in [("query", "q"), ("header", "X-Filter"), ("cookie", "sid")] {
+            doc["paths"]["/items/mine"]["get"]["parameters"] =
+                json!([{"name":name, "in":location, "type":"string"}]);
+            let binding = json!({"path":"/items/mine","method":"get"});
+            let request = sdk::request(kind, &sdk::source_data(&doc, None), &binding, None);
+            let provider = OpenApi::default();
+            assert!(matches!(
+                provider.call_result(&request, None).await.unwrap(),
+                Call::Sent
+            ));
+            for value in [Value::Null, json!([]), json!({}), json!("word")] {
+                let key = if location == "header" {
+                    "x-filter"
+                } else {
+                    name
+                };
+                let input = JsonValue::parse(json!({location:{key:value}}).to_string()).unwrap();
+                let Call::Refused(why) =
+                    provider.call_result(&request, Some(&input)).await.unwrap()
+                else {
+                    panic!("expected refusal for {input:?}")
+                };
+                assert_eq!(why.code(), "parameter-unsendable");
+                assert_eq!(
+                    why.class(),
+                    Some(openbindings_openapi::RefusalClass::CannotBeSent)
+                );
+                assert_eq!(
+                    why.message().unwrap(),
+                    format!(
+                        "The {location} parameter \"{name}\" is declared, but a value for it cannot be sent: it declares neither schema nor content (OA31-023). Leave it out of the request."
+                    )
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_binding_members_named_in_an_expression_refusal_are_fixed_words() {
+    for names in [
+        &["input"][..],
+        &["output", "failure"],
+        &["input", "output", "failure"],
+    ] {
+        let mut binding = json!({"path":"/items/mine","method":"get"});
+        for name in names {
+            binding[*name] = json!("$.value");
+        }
+        let request = request(binding, None, KIND_31);
+        let Call::Refused(why) = OpenApi::default()
+            .call_result(&request, None)
+            .await
+            .unwrap()
+        else {
+            panic!("expression must refuse")
+        };
+        assert_eq!(why.code(), "adaptation-unimplemented");
+        assert!(
+            why.message_spans()
+                .unwrap()
+                .iter()
+                .all(|s| matches!(s, openbindings_openapi::MessageSpan::Fixed(_)))
+        );
+    }
 }
