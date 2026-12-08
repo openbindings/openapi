@@ -572,6 +572,10 @@ async fn three_refusals_name_what_failed_and_never_a_supplied_value() {
                 "requestBody": {"required": true, "content": {"text/csv": {}}},
                 "responses": empty
             }},
+            "/ascii-table": {"put": {
+                "requestBody": {"required": true, "content": {"text/csv; charset=us-ascii": {}}},
+                "responses": empty
+            }},
             "/form": {"post": {
                 "requestBody": {"required": true, "content": {"application/x-www-form-urlencoded": {
                     "schema": {"type": "object", "properties": {"file": {"type": "string"}}},
@@ -664,6 +668,19 @@ async fn three_refusals_name_what_failed_and_never_a_supplied_value() {
         message,
         "The body at /body cannot be sent as text/csv: it holds non-ASCII text, which needs charset=utf-8 in the media type (OA31-074). Set the binding's media to \"text/csv; charset=utf-8\" to send this text."
     );
+    let csv_input = Some(r#"{"body":"café"}"#);
+    let explicit = json!({"path":"/table","method":"put","media":"text/csv; charset=utf-8"});
+    assert!(matches!(
+        call(explicit, None, csv_input, Options::default()).await,
+        Ok(Call::Sent)
+    ));
+    let ascii = json!({"path":"/ascii-table","method":"put"});
+    let message = refusal_message(
+        call(ascii, None, csv_input, Options::default()).await,
+        "body-unsendable",
+    );
+    assert!(message.contains("charset=us-ascii cannot carry"));
+    assert!(!message.contains("Set the binding's media"));
     let note = json!({"path": "/note", "method": "put"});
     assert!(matches!(
         call(
@@ -871,6 +888,22 @@ async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
             Some("{}"),
             "The source has no operation at the binding's path \"/gone\" and method get.",
             "secret",
+        ),
+        (
+            "adaptation-unimplemented",
+            json!({"path": "/search", "method": "get", "input": "$.secret"}),
+            None,
+            Some("{}"),
+            r#"The binding's input is a JSONata expression, which this implementation does not evaluate, so it cannot act on the binding. An input member map fills request slots from top-level members or constants and gathers remaining members with "*" (OA31-043). A member map evaluates nothing, so it cannot unwrap a member or compute a value."#,
+            "$.secret",
+        ),
+        (
+            "adaptation-unimplemented",
+            json!({"path": "/search", "method": "get", "failure": "$.secret"}),
+            None,
+            Some("{}"),
+            "The binding's failure is a JSONata expression, which this implementation does not evaluate, so it cannot act on the binding.",
+            "$.secret",
         ),
         (
             "adaptation-unimplemented",
