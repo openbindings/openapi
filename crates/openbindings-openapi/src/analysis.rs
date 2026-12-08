@@ -411,6 +411,22 @@ pub(crate) fn declaration_defect(
                         )),
                 );
             }
+            if let Some(content) = parameter.get("content")
+                && let Some(cause) = content_parameter_defect(&parameter, &content)
+            {
+                return defect(
+                    DECLARATION_UNUSABLE,
+                    Message::from("The ")
+                        .value(location)
+                        .fixed(" parameter ")
+                        .value(quoted(&name))
+                        .fixed(" at ")
+                        .part(&at)
+                        .fixed(" ")
+                        .part(&cause)
+                        .fixed(", so the target is unusable (OA31-023)."),
+                );
+            }
             if location != "path" {
                 continue;
             }
@@ -443,6 +459,31 @@ pub(crate) fn declaration_defect(
         }
     }
     Ok(None)
+}
+
+/// A parameter's content must name exactly one media type and takes the place of schema.
+fn content_parameter_defect(parameter: &Value, content: &Value) -> Option<Message> {
+    use crate::stop::quoted;
+    let mut keys = content.members()?.map(|(key, _)| key);
+    if parameter.get("schema").is_some() {
+        return Some(
+            Message::from("declares both schema and content with keys ")
+                .part(&Message::list(keys.map(quoted), ", ")),
+        );
+    }
+    if keys.len() != 1 {
+        return Some(
+            Message::from("must declare exactly one media type in content, but its keys are ")
+                .part(&Message::list(keys.map(quoted), ", ")),
+        );
+    }
+    let key = keys.next()?;
+    let media = crate::media::Media::parse(key)?;
+    (media.is_range()).then(|| {
+        Message::from("declares the media range ")
+            .value(quoted(key))
+            .fixed(" where content requires a media type")
+    })
 }
 
 /// A schema-style cookie whose only non-null declared type is array. Follow

@@ -147,6 +147,9 @@ impl Media {
     fn readable_key(&self) -> bool {
         self.client_reads() || self.suffix_key() && !self.repeated
     }
+    pub fn is_range(&self) -> bool {
+        self.kind == "*" || self.subtype == "*" || self.suffix_key()
+    }
     fn suffix_key(&self) -> bool {
         self.kind != "*"
             && !self.kind.contains('*')

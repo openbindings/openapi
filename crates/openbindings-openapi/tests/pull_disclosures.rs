@@ -1922,3 +1922,59 @@ async fn a_reference_in_place_of_a_30_operation_names_its_file() {
             .contains("$ref")
     );
 }
+
+#[tokio::test]
+async fn malformed_content_parameters_name_the_declaration_and_allow_a_complete_pull() {
+    for (kind, version) in [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")] {
+        for (content, schema, cause) in [
+            (
+                json!({"application/*":{}}),
+                false,
+                r#"media range "application/*""#,
+            ),
+            (json!({"*/*":{}}), false, r#"media range "*/*""#),
+            (json!({"text/plain":{}}), true, "both schema and content"),
+            (
+                json!({"text/plain":{},"application/json":{}}),
+                false,
+                "exactly one media type",
+            ),
+        ] {
+            let mut param = json!({"in":"query","name":"filter","content":content});
+            if schema {
+                param["schema"] = json!({});
+            }
+            let document = description(
+                version,
+                json!({"/items":{"get":{"parameters":[param],"responses":empty()}}}),
+                json!({}),
+            );
+            let pulled = sdk::pull_new(
+                &OpenApi::default(),
+                kind,
+                &sdk::source_data(&document, None),
+            )
+            .await
+            .unwrap();
+            let row = omitted(
+                &sdk::result_json(&pulled.result)["report"],
+                "/paths/~1items/get",
+            );
+            assert_eq!(row["status"], "excluded", "{row}");
+            assert_eq!(row["rule"], "OA31-023");
+            assert_eq!(
+                row["reasonCode"],
+                "openbindings.openapi.parameter-declaration-unusable"
+            );
+            let message = row["message"].as_str().unwrap();
+            assert!(
+                message.contains(r#"query parameter "filter""#) && message.contains(cause),
+                "{row}"
+            );
+            for key in content.as_object().unwrap().keys() {
+                assert!(message.contains(key), "{row}");
+            }
+            assert!(pulled.complete());
+        }
+    }
+}
