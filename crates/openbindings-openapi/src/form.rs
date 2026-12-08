@@ -2275,6 +2275,7 @@ pub(crate) struct Defect {
     pub rule: &'static str,
     pub sentence: Message,
     pub body_unusable: bool,
+    pub needs_part_media: bool,
 }
 
 /// A multipart declaration for which pull cannot supply a concrete choice.
@@ -2289,8 +2290,9 @@ pub(crate) fn range_only_part(form: Form<'_>) -> Option<Defect> {
         (needs_part_media(&types) && types.iter().all(|text| Media::parse(text).is_some())
             && first_part_media(name, Some(&entry), rules).is_none()).then(|| Defect {
             rule: "OA31-078",
-            sentence: Message::from("The multipart member ").value(quoted(name)).fixed(" has a contentType with no concrete type. No binding is written for this operation. A binding whose partMedia names a concrete type matching the range for this member admits it (OA31-078, OA31-132)."),
+            sentence: Message::from("The multipart member ").value(quoted(name)).fixed(" has a contentType with no concrete type. A binding whose partMedia names a concrete type matching the range for this member admits it (OA31-078, OA31-132)."),
             body_unusable: true,
+            needs_part_media: true,
         })
     })
 }
@@ -2311,6 +2313,7 @@ pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
             rule: "OA31-078",
             sentence,
             body_unusable: true,
+            needs_part_media: false,
         });
     }
     if multipart && let Some(defect) = range_only_part(form) {
@@ -2347,6 +2350,7 @@ pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
                     rule: "OA31-078",
                     sentence: Message::from("The Encoding Object of the form member ").value(quoted(name)).fixed(" has a contentType that is a list or a range, which the kind excludes, so that member cannot be sent (OA31-078)."),
                     body_unusable: needed(name),
+                    needs_part_media: false,
                 });
             }
         }
@@ -2359,6 +2363,7 @@ pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
                         rule: "OA31-083",
                         sentence: Message::from("The Encoding Object of the multipart member ").value(quoted(name)).fixed(" requires the part header ").value(quoted(header)).fixed(", which nothing supplies, so the request body is unusable (OA31-083)."),
                         body_unusable: true,
+                        needs_part_media: false,
                     });
                 }
             }
@@ -2400,6 +2405,7 @@ pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
                     .fixed(rule)
                     .fixed(")."),
                 body_unusable: needed(name),
+                needs_part_media: false,
             });
         }
     }

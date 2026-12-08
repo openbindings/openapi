@@ -893,9 +893,15 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
         let omitted = report(kind, &api).await["omitted"][0].clone();
         assert_eq!(omitted["status"], "excluded", "{omitted}");
         assert_eq!(omitted["rule"], "OA31-078");
-        assert!(omitted["message"].as_str().unwrap().contains(
-            "The multipart member \"photo\" has a contentType with no concrete type. No binding is written for this operation. A binding whose partMedia names a concrete type matching the range for this member admits it (OA31-078, OA31-132)."
-        ), "{omitted}");
+        let range_message = concat!(
+            "The required form body has a contentType declaration that needs a correction or a multipart media choice (OA31-078). ",
+            "The multipart member \"photo\" has a contentType with no concrete type. ",
+            "A binding whose partMedia names a concrete type matching the range for this member admits it (OA31-078, OA31-132)."
+        );
+        assert_eq!(
+            omitted["message"],
+            format!("{range_message} No binding is written for this operation.")
+        );
 
         obi["sources"][sdk::SOURCE]["data"]["document"] = api;
         obi["bindings"]["upload.api"]["data"]
@@ -911,6 +917,13 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
         obi["bindings"]["jsonUpload.api"]["operation"] = json!("jsonUpload");
         obi["bindings"]["jsonUpload.api"]["data"]["partMedia"]["photo"] =
             json!("application/sample+json");
+        obi["operations"]["noChoice"] = obi["operations"]["upload"].clone();
+        obi["bindings"]["noChoice.api"] = obi["bindings"]["upload.api"].clone();
+        obi["bindings"]["noChoice.api"]["operation"] = json!("noChoice");
+        obi["bindings"]["noChoice.api"]["data"]
+            .as_object_mut()
+            .unwrap()
+            .remove("partMedia");
         let recheck = sdk::pull_document(
             &OpenApi::default(),
             sdk::conformant(&obi.to_string()),
@@ -921,6 +934,12 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
         .unwrap();
         let result = sdk::result_json(&recheck.result);
         let rows = result["report"]["existing"].as_array().unwrap();
+        let no_choice = rows
+            .iter()
+            .find(|row| row["binding"] == "noChoice.api")
+            .unwrap();
+        assert_eq!(no_choice["status"], "unassessed");
+        assert_eq!(no_choice["message"], range_message);
         let proposal =
             |binding: &str| &rows.iter().find(|row| row["binding"] == binding).unwrap()["proposal"];
         let json_proposal = proposal("jsonUpload.api");
@@ -985,10 +1004,12 @@ async fn renamed_multipart_targets_project_authored_choices_and_explain_remainin
             media["encoding"]["cover"] = json!({"contentType":"image/*"});
             let row = refresh(obi.clone()).await;
             assert_eq!(row["status"], "unassessed", "{row}");
-            let message = row["message"].as_str().unwrap();
-            assert!(
-                message.contains("\"cover\"") && !message.contains("\"photo\""),
-                "{message}"
+            assert_eq!(
+                row["message"],
+                concat!(
+                    "The multipart member \"cover\" has a contentType with no concrete type. ",
+                    "A binding whose partMedia names a concrete type matching the range for this member admits it (OA31-078, OA31-132)."
+                )
             );
             obi["bindings"]["upload.api"]["data"]["partMedia"]["photo"] = json!("text/plain");
             let row = refresh(obi).await;

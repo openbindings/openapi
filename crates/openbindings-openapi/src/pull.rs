@@ -2410,7 +2410,7 @@ impl<'a> Pull<'a> {
             }
             (Err(reason), _) | (Ok(_), Some(Err(projection::Omission { code: reason, .. }))) => {
                 let (message, needs) =
-                    explain_with_resources(self.prepared, unit, reason, self.control)?;
+                    explain_with_resources(self.prepared, unit, reason, self.control, true)?;
                 self.missing_files.extend(needs.resources.iter().cloned());
                 return self.omit_with_details(
                     key,
@@ -3293,7 +3293,7 @@ pub(crate) fn explained(
     reason: &str,
     control: &dyn WorkControl,
 ) -> Result<Message, Error> {
-    explain_with_resources(prepared, unit, reason, control).map(|(message, _)| message)
+    explain_with_resources(prepared, unit, reason, control, false).map(|(message, _)| message)
 }
 
 fn explain_with_resources(
@@ -3301,6 +3301,7 @@ fn explain_with_resources(
     unit: &analysis::Unit,
     reason: &str,
     control: &dyn WorkControl,
+    omitting: bool,
 ) -> Result<(Message, crate::needs::Needs), Error> {
     let document = &prepared.document;
     let operation = &unit.operation;
@@ -3438,7 +3439,12 @@ fn explain_with_resources(
         match reason {
             FORM_CONTENT_TYPE | FORM_HEADER | FORM_PART | projection::FORM_UNIMPLEMENTED => {
                 match body.form_defect(None, None) {
-                    Some(defect) => add(&defect.sentence),
+                    Some(mut defect) => {
+                        if omitting && defect.needs_part_media {
+                            defect.sentence.push_str(" No binding is written for this operation.");
+                        }
+                        add(&defect.sentence);
+                    }
                     None => {
                         if let Some(said) = body.form_unprojected(None, None) {
                             add(&said);
