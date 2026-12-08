@@ -1890,12 +1890,25 @@ async fn styled_inputs_only_offer_sendable_nested_members() {
 async fn a_reference_in_place_of_a_30_operation_names_its_file() {
     let api = description(
         "3.0.4",
-        json!({"/jobs":{"get":{"$ref":"jobs.yaml#/list"}},"/other":{"get":{}}}),
+        json!({"/jobs":{"get":{"$ref":"jobs.yaml#/list"}},"/private":{"get":{"$ref":"https://reader:secret@docs.example.test/a@b.yaml#/list"}},"/other":{"get":{}}}),
         json!({}),
     );
     let report = report(KIND_30, &api).await;
     let row = omitted(&report, "/paths/~1jobs/get");
     assert_eq!(row["rule"], "OA30-009");
+    let private = omitted(&report, "/paths/~1private/get");
+    let plain = omitted(&report, "/paths/~1other/get");
+    for entry in [&row, &private, &plain] {
+        assert_eq!(
+            entry["reasonCode"],
+            "openbindings.openapi.operation-responses-absent"
+        );
+        assert_eq!(entry["rule"], "OA30-009");
+    }
+    assert_eq!(
+        private["message"],
+        r#"The Operation Object holds "$ref": "https://docs.example.test/a@b.yaml#/list", which OpenAPI 3.0 does not define there, so it is ignored and the operation lacks its required responses field (OA30-009)."#
+    );
     let message = row["message"].as_str().unwrap();
     assert!(
         message
