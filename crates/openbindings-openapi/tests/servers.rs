@@ -1635,7 +1635,21 @@ async fn each_failed_server_retains_its_cause_at_election() {
             CannotBeSent,
             "OA31-093",
         ),
-        (json!({"url":"https://host.test/?q"}), Unusable, "OA31-093"),
+        (
+            json!({"url":"https://host.test/{suffix}", "variables":{"suffix":{"default":"?q"}}}),
+            Unusable,
+            "its URL with its defaults holds a query or fragment (OA31-090)",
+        ),
+        (
+            json!({"url":"https://host.test/#fragment"}),
+            Unusable,
+            "its URL with its defaults holds a query or fragment (OA31-090)",
+        ),
+        (
+            json!({"url":"https://host.test/{"}),
+            Unusable,
+            "its URL is not a well-formed template (OA31-023)",
+        ),
         (json!({"url":"ftp://host.test"}), Excluded, "OA31-093"),
         (
             json!({"url":"https://{host}"}),

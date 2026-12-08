@@ -839,19 +839,21 @@ fn declare(
             && absolute.as_deref().is_none_or(|url| {
                 url::Url::parse(url).is_ok_and(|u| !matches!(u.scheme(), "http" | "https"))
             });
-        server.refusal_class = if server.excluded {
-            crate::RefusalClass::Excluded
+        (server.refusal_class, server.unusable) = if server.excluded {
+            (
+                crate::RefusalClass::Excluded,
+                "its scheme is neither http nor https, which the kind excludes (OA31-093)",
+            )
         } else if resolved.contains(['?', '#']) {
-            // A query or fragment after default substitution invalidates the declaration.
-            crate::RefusalClass::Unusable
+            (
+                crate::RefusalClass::Unusable,
+                "its URL with its defaults holds a query or fragment (OA31-090)",
+            )
         } else {
-            // A rejected URL, userinfo or a changed target cannot be sent (OA31-091, OA31-093).
-            crate::RefusalClass::CannotBeSent
-        };
-        server.unusable = if server.excluded {
-            "its scheme is neither http nor https, which the kind excludes (OA31-093)"
-        } else {
-            "its URL with its defaults does not resolve to an http or https URL with no userinfo, query or fragment that the URL parser leaves unchanged (OA31-091, OA31-093)"
+            (
+                crate::RefusalClass::CannotBeSent,
+                "its URL with its defaults does not resolve to an http or https URL with no userinfo, query or fragment that the URL parser leaves unchanged (OA31-091, OA31-093)",
+            )
         };
         return Ok(server);
     };
