@@ -297,12 +297,14 @@ impl Media {
         self.canonical_with(|_| true)
     }
     pub fn canonical_with(&self, keep: impl Fn(&str) -> bool) -> String {
+        self.canonical_parameters(self.parameters().filter(|(name, _)| keep(name)))
+    }
+    fn canonical_parameters<'a>(
+        &self,
+        parameters: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> String {
         let mut out = format!("{}/{}", self.kind, self.subtype);
-        let mut parameters: Vec<_> = self
-            .parameters
-            .iter()
-            .filter(|(name, _)| keep(name))
-            .collect();
+        let mut parameters: Vec<_> = parameters.collect();
         parameters.sort();
         for (name, value) in parameters {
             out.push_str("; ");
@@ -944,10 +946,8 @@ impl RequestMedia {
         if self.keys[index].media.parameter("charset").is_some() {
             return None;
         }
-        let selector = format!(
-            "{}; charset=utf-8",
-            sent.canonical_with(|name| name != "charset")
-        );
+        let parameters = sent.parameters().filter(|(name, _)| *name != "charset");
+        let selector = sent.canonical_parameters(parameters.chain([("charset", "utf-8")]));
         self.elect_key(Some(&selector))
             .filter(|(_, key)| *key == index)?;
         Some(selector)
@@ -1383,6 +1383,22 @@ mod tests {
             profiles.sent(Some("application/ld+json; profile=\"https://a.test/p\"")),
             Some("application/ld+json; profile=\"https://a.test/p\"")
         );
+    }
+
+    #[test]
+    fn a_csv_remedy_orders_the_charset_with_the_other_parameters() {
+        let declared = media(&["text/csv"]);
+        for sent in [
+            "text/csv; version=2; a=1",
+            "text/csv; version=2; charset=us-ascii; a=1",
+        ] {
+            assert_eq!(
+                declared
+                    .utf8_csv(Some(sent), &Media::parse(sent).unwrap())
+                    .as_deref(),
+                Some("text/csv; a=1; charset=utf-8; version=2")
+            );
+        }
     }
 
     #[test]
