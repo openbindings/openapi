@@ -2,9 +2,16 @@
 
 ## Working draft
 
+- Host refusal classes identify the cause of an unsendable parameter, form or request.
+  A body needing a media choice gives `cannotBeSent`; a binding selecting no matching
+  declared media gives `unusable` (OA31-033, OA31-132, OA31-135).
+
 - Pull excludes malformed parameter content declarations under OA31-023. When no effective server can be used, the omission names the servers and their causes (O14, O15).
+
 - A JSON cookie refusal explains a quotation mark it cannot carry and identifies an optional input the caller can omit. A query style refusal identifies the input and the condition that failed (A2, A6).
+
 - Pull discloses nested members an object style cannot write and collection values a schema-style cookie cannot send (A7, OA31-059, OA31-072).
+
 - Missing schema resources on added and existing bindings share the `referenced-resource-missing` code (O6).
 
 - An empty response labelled with a content coding is read like any other empty response,
@@ -24,7 +31,7 @@
 
 - The range-only multipart exclusion explains that pull writes no binding and that a matching concrete `partMedia` choice admits the member (O7, OA31-078).
 
-- A non-ASCII text body refusal names a UTF-8 binding `media` when the selected declaration accepts it (O29, A5, OA31-074).
+- A non-ASCII text body refusal names a UTF-8 binding `media` when the selected declaration accepts it (OA31-074).
 
 - A refused JSONata input or output expression describes what a member map in that position can express (O26, OA31-043, OA31-045).
 
@@ -32,7 +39,7 @@
 
 - Pull bounds reference layout rebuilds, skips Operation Objects used as reference targets, and keeps independent operations when inferred layouts reach the client limit (A4, OA31-020).
 
-- OpenAPI 3.1 Base64 form inputs respect null exclusions in authored `enum`, `const`, and `not` assertions, including on array items (A5).
+- OpenAPI 3.1 Base64 form inputs respect null exclusions in authored `enum`, `const`, and `not` assertions, including on array items.
 
 - A response missing a selected charset names the shorter `responseMedia` to set. An unreadable text charset names OA31-121. Matching parameters stay in the selector (A3, A4, OA31-105).
 
@@ -50,7 +57,7 @@
 
 - Count JSON values in response content without counting object names. A refused response names the maximum number of values (O38, AL-119).
 
-- OpenAPI 3.1 Base64 form inputs keep an admitted null member or item. The octet notice explains when null contributes nothing (A5, OA31-079, OA31-080).
+- OpenAPI 3.1 Base64 form inputs keep an admitted null member or item. The octet notice explains when null contributes nothing (OA31-079, OA31-080).
 
 - In the entry document and supplied resources, a local protocol reference gives an untyped object its use site’s kind. Pull names the reference when a parameter target is missing or malformed (A4, OA31-020, OA31-023).
 
