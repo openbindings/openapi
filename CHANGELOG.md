@@ -2,6 +2,13 @@
 
 ## Working draft
 
+- Pin openapi-client to `3b6da262` so an optional OpenAPI 3.x parameter with neither `schema` nor
+  `content` can be inspected and omitted when preparing a request (openapi-client#112).
+
+- Pin openapi-client to `1e578948` for opt-in native gzip decoding and the connection-closure detail (openapi-client#111).
+
+- Pin the SDK to `82fac725` for branch evidence within the shared problem budget on failed anyOf and oneOf unions (sdk#140).
+
 - Pull distinguishes the client's refusal of an optional parameter with neither `schema` nor `content` from the kind's exclusion for an unusable declaration (A4, OA31-023).
 
 - OpenAPI invocation diagnostics and refusals expose fixed words and UTF-8 value ranges for host masking (O36, panel 11 row 9).
@@ -51,7 +58,7 @@
   The default in 3.1.2 remains text. Pull gives the legacy binary note only
   when the annotated string or array item takes the text default.
 
-- Pin openapi-client to `1e578948` for opt-in native gzip decoding and the connection-closure detail (openapi-client#111).
+- Pin openapi-client to `add4b6be` for its exact parser with `serde_json` 1.0.157 (openapi-client#110).
 
 - Lock `serde_json` to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
 
@@ -250,7 +257,7 @@
   and qualifies a parameter named `payload` by location. An existing
   `"body": "body"` map is kept and judged as authored.
 
-- Pin the SDK to `82fac725` for branch evidence within the shared problem budget on failed anyOf and oneOf unions (sdk#140).
+- Pin the SDK to `10ac6642` for its `serde_json` 1.0.157 lockfile update (sdk#139).
 
 - For an unmatched target, pull lists new bindings with the same input and output
   in `details.renameCandidates`. Adding a candidate's operation key as an alias
