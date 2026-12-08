@@ -139,6 +139,8 @@ pub enum ResponseReason {
     MalformedJson,
     /// The received media does not match the binding's selected successful response media.
     ResponseMediaMismatch,
+    /// No media declaration for this status covers the received type.
+    ResponseMediaUndeclared,
 }
 impl ResponseReason {
     /// Stable reason code for a host diagnostic.
@@ -146,6 +148,7 @@ impl ResponseReason {
         match self {
             Self::MalformedJson => "malformed-json",
             Self::ResponseMediaMismatch => "response-media-mismatch",
+            Self::ResponseMediaUndeclared => "response-media-undeclared",
         }
     }
 }
@@ -259,7 +262,7 @@ pub(crate) fn content(
     head: bool,
     selected: Option<&crate::media::Media>,
     limits: &Limits,
-    mismatch: impl FnOnce(&[u8]) -> Message,
+    mismatch: impl FnOnce(&[u8]) -> (ResponseReason, Message),
 ) -> Result<Option<JsonValue>, Unread> {
     let failed = InvocationError::execution_failed;
     let headers = outcome.headers().ok_or_else(failed)?;
@@ -460,7 +463,7 @@ fn value(
     content: &[u8],
     selected: Option<&crate::media::Media>,
     limits: &Limits,
-    mismatch: impl FnOnce(&[u8]) -> Message,
+    mismatch: impl FnOnce(&[u8]) -> (ResponseReason, Message),
 ) -> Result<JsonValue, Unread> {
     let mut fields = headers
         .iter()
@@ -514,6 +517,7 @@ fn value(
             .fixed(" does not match the binding's responseMedia ")
             .value(crate::stop::quoted(&selected.canonical()))
             .fixed(" (OA31-117)");
+        let mut reason = ResponseReason::ResponseMediaMismatch;
         if !media.is_json()
             && let Some(reason) = media.unreadable_charset()
         {
@@ -530,9 +534,11 @@ fn value(
             );
         } else {
             why.push_str(". ");
-            why.push(&mismatch(received));
+            let (cause, remedy) = mismatch(received);
+            reason = cause;
+            why.push(&remedy);
         }
-        return Err(Unread::Content(ResponseReason::ResponseMediaMismatch, why));
+        return Err(Unread::Content(reason, why));
     }
     if media.is_json() {
         json(content, limits).map_err(|unread| match unread {

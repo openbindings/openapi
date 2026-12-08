@@ -84,8 +84,9 @@ client identifies the cause. Other connect-stage failures share one sentence.
 
 For an unmapped status or an unreadable final response, `response()` gives the
 OA31-134 facts. For a successful response, `OpenApiDiagnostic::response_reason()`
-distinguishes `ResponseReason::MalformedJson` and `ResponseReason::ResponseMediaMismatch`.
-Their codes are `malformed-json` and `response-media-mismatch`. A complete redirect
+distinguishes malformed JSON (`malformed-json`), a mismatch with declared media
+(`response-media-mismatch`), and a type the description does not declare for that status
+(`response-media-undeclared`). A complete redirect
 at the redirect limit also supplies its response.
 
 - `status()` gives the final status. `origin()` names the canonical origin the

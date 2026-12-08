@@ -2,6 +2,9 @@
 
 ## Working draft
 
+- A response media type missing from the description for that status has its own reason,
+  `response-media-undeclared`. The diagnostic explains how a corrected description can admit it.
+
 - Required content parameters report why they cannot be sent. A server URL with
   a query or fragment after default substitution cites OA31-090. Form refusals distinguish
   excluded multipart media and referenced part headers from malformed declarations.

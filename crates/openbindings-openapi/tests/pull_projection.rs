@@ -3236,7 +3236,7 @@ async fn a_media_mismatch_uses_the_status_declaration_and_the_projected_outputs(
         let profile = format!(
             r#"Set responseMedia to "{declared}; profile=v2" and check the operation's output."#
         );
-        let undeclared = "The service sent a media type its description does not declare for this status. Changing the binding cannot supply that declaration (OA31-105).";
+        let undeclared = "The service sent a media type its description does not declare for this status. Changing the binding cannot supply that declaration (OA31-105). A description that declares this media type for this status lets a binding select it.";
         for (path, status, selected, received, remedy) in [
             (
                 "same",
@@ -3331,7 +3331,11 @@ async fn a_media_mismatch_uses_the_status_declaration_and_the_projected_outputs(
             let diagnostic = diagnostic.unwrap();
             assert_eq!(
                 sdk::openapi(&diagnostic).response_reason().unwrap().code(),
-                "response-media-mismatch"
+                if remedy == undeclared {
+                    "response-media-undeclared"
+                } else {
+                    "response-media-mismatch"
+                }
             );
             let message = diagnostic.to_string();
             assert!(
@@ -3375,7 +3379,7 @@ async fn a_single_json_success_refuses_html_and_proposes_the_selector_on_refresh
         let why = why.unwrap();
         assert_eq!(
             sdk::openapi(&why).response_reason().unwrap().code(),
-            "response-media-mismatch"
+            "response-media-undeclared"
         );
         let broken = OpenApi::default().with_transport(self::host(
             Seen::default(),

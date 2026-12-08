@@ -233,14 +233,19 @@ impl<T: Transport> InvocationFuture<'_, T> {
     }
 
     /// The next step after a service answers with a different type or subtype.
-    fn media_mismatch(&self, plan: &Plan, status: u16, received: &[u8]) -> Message {
+    fn media_mismatch(
+        &self,
+        plan: &Plan,
+        status: u16,
+        received: &[u8],
+    ) -> (response::ResponseReason, Message) {
         let options = &self.provider.options;
         let unit = &plan.prepared.units[plan.unit];
         let profile = unit.profile.as_ref().expect("prepared request's profile");
         let Some(selector) =
             response::declared_representation(received, &profile.responses, status)
         else {
-            return "The service sent a media type its description does not declare for this status. Changing the binding cannot supply that declaration (OA31-105)".into();
+            return (response::ResponseReason::ResponseMediaUndeclared, "The service sent a media type its description does not declare for this status. Changing the binding cannot supply that declaration (OA31-105). A description that declares this media type for this status lets a binding select it".into());
         };
         let mut projector = crate::projection::Projector::new(
             &plan.prepared,
@@ -249,7 +254,7 @@ impl<T: Transport> InvocationFuture<'_, T> {
             options.result_bytes,
             &options.limits,
         );
-        if projector.shared_response(unit, &selector) {
+        let remedy = if projector.shared_response(unit, &selector) {
             "The description declares this media type for this status. Remove responseMedia to accept the declared media that share this output".into()
         } else {
             Message::from(
@@ -259,7 +264,8 @@ impl<T: Transport> InvocationFuture<'_, T> {
                 selector.parameter(name).is_some_and(|v| !v.contains('*'))
             })))
             .fixed(" and check the operation's output")
-        }
+        };
+        (response::ResponseReason::ResponseMediaMismatch, remedy)
     }
 
     /// The outcome of a complete final response of `status`.
