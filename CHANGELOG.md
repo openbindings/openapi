@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- A host-like relative server URL names `server.baseUrl` when callers can set another base.
+
 - When a proposal removes a schema keyword named `nullable`, the comparison explains how a JSON Schema type admits null.
 
 - A delimiter refusal tells the caller to send the value without the character (OA31-067).

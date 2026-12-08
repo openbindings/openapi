@@ -232,6 +232,7 @@ fn exclusion(reason: &str) -> Option<(&'static str, &'static str)> {
         .find(|(excluded, ..)| *excluded == reason)
         .map(|(_, rule, message)| (*rule, *message))
 }
+const CALLER_BASE_URL: &str = " The context member server.baseUrl sets another base URL.";
 const KEY_UNRESOLVED: &str = "No generated operation key is unique for this target; the target is not declared invalid or excluded by a kind rule";
 const COMPARISON: &str =
     "The operation's schemas could not be compared with what the source offers.";
@@ -2576,10 +2577,13 @@ impl<'a> Pull<'a> {
             for note in &style_notes {
                 entries.push(style_notice(note, data.view(), "reasonCode")?);
             }
-            for (code, message) in &notes {
+            for (code, mut message) in notes {
+                if code == "relative-server-url" && self.options.caller_base_url {
+                    message.push_str(CALLER_BASE_URL);
+                }
                 entries.push(object(BTreeMap::from([
                     ("reasonCode", text(&crate::qualified(code))?),
-                    ("message", text(message)?),
+                    ("message", text(&message)?),
                 ]))?);
             }
             for choice in &part_choices {
@@ -3001,7 +3005,7 @@ impl<'a> Pull<'a> {
                 "The only effective server for {scope} is {base}, on this machine. The description came from {origin}."
             );
             if self.options.caller_base_url {
-                message.push_str(" The context member server.baseUrl sets another base URL.");
+                message.push_str(CALLER_BASE_URL);
             }
             let operations = array(
                 units

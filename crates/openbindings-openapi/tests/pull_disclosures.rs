@@ -1642,20 +1642,37 @@ async fn a_host_like_relative_server_is_named() {
     );
     doc["servers"] =
         json!([{"url":"api.example.test/api/v1"},{"url":"../v1"},{"url":"./api.test/v2"}]);
-    let row = added(&report(KIND_31, &doc).await, "get_items");
-    let notes: Vec<_> = row["lossy"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|r| r["reasonCode"] == "openbindings.openapi.relative-server-url")
-        .collect();
-    assert_eq!(notes.len(), 1);
-    assert!(
-        notes[0]["message"]
-            .as_str()
+    for caller_base_url in [true, false] {
+        let mut options = openbindings_openapi::Options::default();
+        options.caller_base_url = caller_base_url;
+        let pull = sdk::pulled(
+            &OpenApi::new(options).unwrap(),
+            KIND_31,
+            &sdk::source_data(&doc, None),
+        )
+        .await;
+        let row = added(&sdk::result_json(&pull)["report"], "get_items");
+        let notes: Vec<_> = row["lossy"]
+            .as_array()
             .unwrap()
-            .contains("api.example.test/api/v1")
-    );
+            .iter()
+            .filter(|r| r["reasonCode"] == "openbindings.openapi.relative-server-url")
+            .collect();
+        assert_eq!(notes.len(), 1);
+        assert!(
+            notes[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("api.example.test/api/v1")
+        );
+        assert_eq!(
+            notes[0]["message"]
+                .as_str()
+                .unwrap()
+                .ends_with(" The context member server.baseUrl sets another base URL."),
+            caller_base_url
+        );
+    }
 }
 
 #[tokio::test]
