@@ -340,42 +340,50 @@ pub(crate) fn declaration_defect(
                     _ => continue,
                 },
             };
-            let via = entry
-                .get("$ref")
-                .and_then(|v| {
-                    v.as_str().map(|s| {
-                        Message::from(" referenced by ")
-                            .value(quoted(&crate::needs::without_userinfo(s)))
+            let via = || {
+                entry
+                    .get("$ref")
+                    .and_then(|v| {
+                        v.as_str().map(|s| {
+                            Message::from(" referenced by ")
+                                .value(quoted(&crate::needs::without_userinfo(s)))
+                        })
                     })
-                })
-                .unwrap_or_default();
-            let at = Message::default()
-                .value(quoted(&parameter.location().pointer))
-                .part(&via);
+                    .unwrap_or_default()
+            };
+            let at = || {
+                Message::default()
+                    .value(quoted(&parameter.location().pointer))
+                    .part(&via())
+            };
             if parameter.kind() != ValueKind::Object {
                 return defect(
                     DECLARATION_UNUSABLE,
-                    Message::from("The parameter at ").part(&at).fixed(concat!(
-                        " is not an object, so the declaration is unusable and the ",
-                        "target with it (OA31-023).",
-                    )),
+                    Message::from("The parameter at ")
+                        .part(&at())
+                        .fixed(concat!(
+                            " is not an object, so the declaration is unusable and the ",
+                            "target with it (OA31-023).",
+                        )),
                 );
             }
             let (Some(location), Some(name)) = (field(&parameter, "in"), field(&parameter, "name"))
             else {
                 return defect(
                     DECLARATION_UNUSABLE,
-                    Message::from("The parameter at ").part(&at).fixed(concat!(
-                        " lacks a string name or in, so the declaration is unusable ",
-                        "and the target with it (OA31-023).",
-                    )),
+                    Message::from("The parameter at ")
+                        .part(&at())
+                        .fixed(concat!(
+                            " lacks a string name or in, so the declaration is unusable ",
+                            "and the target with it (OA31-023).",
+                        )),
                 );
             };
             if !matches!(location.as_str(), "path" | "query" | "header" | "cookie") {
                 return defect(
                     DECLARATION_UNUSABLE,
                     Message::from("The parameter at ")
-                        .part(&at)
+                        .part(&at())
                         .fixed(" has in ")
                         .value(quoted(&location))
                         .fixed(concat!(
@@ -406,7 +414,7 @@ pub(crate) fn declaration_defect(
                         .value(location)
                         .fixed(" parameter ")
                         .value(quoted(&name))
-                        .part(&via)
+                        .part(&via())
                         .fixed(concat!(
                             " declares neither schema nor content, so the target is ",
                             "unusable (OA31-023).",
@@ -423,7 +431,7 @@ pub(crate) fn declaration_defect(
                         .fixed(" parameter ")
                         .value(quoted(&name))
                         .fixed(" at ")
-                        .part(&at)
+                        .part(&at())
                         .fixed(" ")
                         .part(&cause)
                         .fixed(", so the target is unusable (OA31-023)."),
@@ -438,7 +446,7 @@ pub(crate) fn declaration_defect(
                     Message::from("The path parameter ")
                         .value(quoted(&name))
                         .fixed(" at ")
-                        .part(&at)
+                        .part(&at())
                         .fixed(concat!(
                             " does not declare required: true, which OAS requires of ",
                             "every path parameter, so the declaration is malformed and ",
@@ -452,7 +460,7 @@ pub(crate) fn declaration_defect(
                     Message::from("The path parameter ")
                         .value(quoted(&name))
                         .fixed(" at ")
-                        .part(&at)
+                        .part(&at())
                         .fixed(" appears in no template expression of the path ")
                         .value(quoted(operation.path()))
                         .fixed(", so the target is unusable (OA31-031)."),
@@ -466,14 +474,20 @@ pub(crate) fn declaration_defect(
 /// A parameter's content must name exactly one media type and takes the place of schema.
 fn content_parameter_defect(parameter: &Value, content: &Value) -> Option<Message> {
     use crate::stop::quoted;
-    let mut keys = content.members()?.map(|(key, _)| key);
+    let keys = content.members().map(|members| members.map(|(key, _)| key));
     if parameter.get("schema").is_some() {
-        return Some(
-            Message::from("declares both schema and content with keys ")
-                .part(&Message::list(keys.map(quoted), ", ")),
-        );
+        let mut message = Message::from("declares both schema and content");
+        if let Some(keys) = keys.filter(|keys| keys.len() > 0) {
+            message = message
+                .fixed(" with keys ")
+                .part(&Message::list(keys.map(quoted), ", "));
+        }
+        return Some(message);
     }
-    if keys.len() != 1 {
+    let Some(mut keys) = keys.filter(|keys| keys.len() > 0) else {
+        return Some("declares no media type in content".into());
+    };
+    if keys.len() > 1 {
         return Some(
             Message::from("must declare exactly one media type in content, but its keys are ")
                 .part(&Message::list(keys.map(quoted), ", ")),

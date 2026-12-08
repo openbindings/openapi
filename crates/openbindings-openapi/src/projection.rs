@@ -2207,6 +2207,16 @@ impl<'a> Projector<'a> {
         let mut value = schema.clone();
         for _ in 0..self.limits.schema_fact_depth {
             let reference = value.get("$ref").is_some();
+            if !reference
+                && value.get("type").is_some_and(|t| {
+                    matches!(
+                        t.as_str(),
+                        Some("boolean" | "integer" | "number" | "string" | "null")
+                    )
+                })
+            {
+                break;
+            }
             let items = value.get("items");
             let properties = value.get("properties");
             let extra = value.get("additionalProperties");
@@ -2237,7 +2247,9 @@ impl<'a> Projector<'a> {
             }
             // A required member can rule out the whole parameter only if every
             // defined value must be an object. Otherwise narrow just its object branch.
-            if properties.is_none() && extra.is_none() {
+            if (properties.is_none() && extra.is_none())
+                || (!deep && self.excludes_type(&value, "object", ValueKind::Object)?)
+            {
                 break;
             }
             let object_only =

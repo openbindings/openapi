@@ -1934,6 +1934,9 @@ async fn malformed_content_parameters_name_the_declaration_and_allow_a_complete_
             ),
             (json!({"*/*":{}}), false, r#"media range "*/*""#),
             (json!({"text/plain":{}}), true, "both schema and content"),
+            (json!({}), true, "declares both schema and content,"),
+            (json!(null), true, "declares both schema and content,"),
+            (json!({}), false, "declares no media type in content"),
             (
                 json!({"text/plain":{},"application/json":{}}),
                 false,
@@ -1971,7 +1974,7 @@ async fn malformed_content_parameters_name_the_declaration_and_allow_a_complete_
                 message.contains(r#"query parameter "filter""#) && message.contains(cause),
                 "{row}"
             );
-            for key in content.as_object().unwrap().keys() {
+            for key in content.as_object().into_iter().flat_map(|map| map.keys()) {
                 assert!(message.contains(key), "{row}");
             }
             assert!(pulled.complete());
@@ -2006,10 +2009,16 @@ async fn an_omission_explains_the_unusable_effective_servers() {
 #[tokio::test]
 async fn pull_discloses_unsendable_object_members_for_each_query_style() {
     for (kind, version) in [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")] {
-        let parameters: Vec<_> = ["form", "spaceDelimited", "pipeDelimited", "deepObject"].iter().map(|style| json!({
-            "name":style,"in":"query","style":style,"explode":*style=="deepObject",
-            "schema":{"type":"object","properties":{"sort":{"type":"array","items":{"type":"string"}},"page":{"type":"integer"}}}
-        })).collect();
+        let mut parameters: Vec<_> = ["form", "spaceDelimited", "pipeDelimited", "deepObject"]
+            .into_iter()
+            .map(|style| json!({
+                "name":style,"in":"query","style":style,"explode":style=="deepObject",
+                "schema":{"type":"object","properties":{"sort":{"type":"array","items":{"type":"string"}},"page":{"type":"integer"}}}
+            }))
+            .collect();
+        parameters.push(json!({"in":"query","name":"tag","schema":{
+            "type":"string","properties":{"sort":{"type":"array","items":{"type":"string"}}}
+        }}));
         let document = description(
             version,
             json!({"/pages":{"get":{"operationId":"pages","parameters":parameters,"responses":empty()}}}),
@@ -2024,6 +2033,11 @@ async fn pull_discloses_unsendable_object_members_for_each_query_style() {
         let result = sdk::result_json(&pulled);
         let added = added(&result["report"], "pages");
         let notes = added["lossy"].as_array().unwrap();
+        assert!(
+            notes
+                .iter()
+                .all(|n| n["details"]["inputPointer"] != "/tag/sort")
+        );
         for style in ["form", "spaceDelimited", "pipeDelimited", "deepObject"] {
             let note = notes
                 .iter()
