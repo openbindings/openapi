@@ -122,11 +122,24 @@ impl BindingData<'_> {
         match &profile.body {
             None => Some((
                 "media-unmatched",
-                Message::from("The binding names the request media ").value(quoted).fixed(", and the operation declares no request body (OA31-024); remove media."),
+                Message::from("The binding names the request media ")
+                    .value(quoted)
+                    .fixed(concat!(
+                        ", and the operation declares no request body (OA31-024); ",
+                        "remove media.",
+                    )),
             )),
             Some(body) if profile.body_required && !body.matches(media) => Some((
                 "media-unmatched",
-                Message::from("The binding's media ").value(quoted).fixed(" matches no declared request media key, or two equally specific ones, so the required body cannot be sent (OA31-033); the keys are ").part(&body.keys()).fixed("."),
+                Message::from("The binding's media ")
+                    .value(quoted)
+                    .fixed(concat!(
+                        " matches no declared request media key, or two equally ",
+                        "specific ones, so the required body cannot be sent ",
+                        "(OA31-033); the keys are ",
+                    ))
+                    .part(&body.keys())
+                    .fixed("."),
             )),
             Some(_) => None,
         }

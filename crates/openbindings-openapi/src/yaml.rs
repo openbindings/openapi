@@ -140,7 +140,18 @@ pub(crate) fn check_keys(
                 .fixed(" plain, untagged YAML keys \"<<\", the first")
         };
         return Err(Error {
-            message: Some(Message::from("The description has ").part(&keys).fixed(" at line ").value(line).fixed(", path ").value(crate::stop::quoted(&pointer)).fixed(" (OA31-012, OA30-008). Expand the merge or quote the literal key as \"<<\".")),
+            message: Some(
+                Message::from("The description has ")
+                    .part(&keys)
+                    .fixed(" at line ")
+                    .value(line)
+                    .fixed(", path ")
+                    .value(crate::stop::quoted(&pointer))
+                    .fixed(concat!(
+                        " (OA31-012, OA30-008). Expand the merge or quote the ",
+                        "literal key as \"<<\".",
+                    )),
+            ),
             ..Error::new(ErrorKind::InvalidInput, "yaml-merge-key")
         });
     }

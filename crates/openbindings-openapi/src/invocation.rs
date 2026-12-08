@@ -1107,7 +1107,13 @@ fn content<'p>(
         .ok_or_else(|| {
             refused_because(
                 "request-media-unimplemented",
-                Message::from("The request media ").value(quoted(sent)).fixed(" is one the client cannot read as a media type, such as one holding * in a token, so this implementation does not send it; name another declared key in the binding's media."),
+                Message::from("The request media ")
+                    .value(quoted(sent))
+                    .fixed(concat!(
+                        " is one the client cannot read as a media type, such as ",
+                        "one holding * in a token, so this implementation does not ",
+                        "send it; name another declared key in the binding's media.",
+                    )),
             )
         })?;
     let multipart = parsed.is("multipart", "form-data");
@@ -1141,7 +1147,13 @@ fn content<'p>(
     {
         return Err(refused_because(
             crate::pull::BODY_DIALECT,
-            Message::from("A member of the form under ").value(quoted(sent)).fixed(" has a property schema of a dialect other than OAS's own or JSON Schema 2020-12, which makes the request body unusable (OA31-079)."),
+            Message::from("A member of the form under ")
+                .value(quoted(sent))
+                .fixed(concat!(
+                    " has a property schema of a dialect other than OAS's own ",
+                    "or JSON Schema 2020-12, which makes the request body ",
+                    "unusable (OA31-079).",
+                )),
         ));
     }
     // A string or member name holding an unpaired surrogate cannot be sent under any media
@@ -1373,7 +1385,16 @@ fn concrete_target<'c>(
 fn collision(path: &str, values: &'static str, key: &str) -> Stop {
     refused_because(
         "path-concrete-collision",
-        Message::from("The binding's path ").value(quoted(path)).fixed(" expands, with ").fixed(values).fixed(", to the path of the Paths key ").value(quoted(key)).fixed(", which has no templates and which OAS matches first, so it cannot be sent (OA31-092)."),
+        Message::from("The binding's path ")
+            .value(quoted(path))
+            .fixed(" expands, with ")
+            .fixed(values)
+            .fixed(", to the path of the Paths key ")
+            .value(quoted(key))
+            .fixed(concat!(
+                ", which has no templates and which OAS matches first, so ",
+                "it cannot be sent (OA31-092).",
+            )),
     )
 }
 

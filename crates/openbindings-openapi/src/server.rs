@@ -173,7 +173,18 @@ impl Server {
     fn unsendable(&self, target_bytes: usize) -> Stop {
         refused_because(
             "server-url-unsendable",
-            Message::from("The server ").value(quoted(&self.url)).fixed(" with the variables chosen does not resolve to an http or https URL with no userinfo, query or fragment, within limits.target_bytes, ").value(target_bytes).fixed(", so no request can be sent to it (OA31-091, OA31-093); choose other values or another server."),
+            Message::from("The server ")
+                .value(quoted(&self.url))
+                .fixed(concat!(
+                    " with the variables chosen does not resolve to an http or ",
+                    "https URL with no userinfo, query or fragment, within ",
+                    "limits.target_bytes, ",
+                ))
+                .value(target_bytes)
+                .fixed(concat!(
+                    ", so no request can be sent to it (OA31-091, OA31-093); ",
+                    "choose other values or another server.",
+                )),
         )
     }
     /// The server URL this choice elects, after substitution and resolution, as the URL

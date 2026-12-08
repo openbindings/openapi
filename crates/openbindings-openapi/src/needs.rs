@@ -141,7 +141,17 @@ impl Needs {
                 schema.resource().schema_at(&parent).is_ok()
             })
         {
-            self.fact(Message::from("The reference ").value(crate::stop::quoted(spelling)).fixed(" at ").value(pointer).fixed(" points under definitions. JSON Schema 2020-12 reads schemas under $defs instead. This schema is unchecked (OA31-019)."));
+            self.fact(
+                Message::from("The reference ")
+                    .value(crate::stop::quoted(spelling))
+                    .fixed(" at ")
+                    .value(pointer)
+                    .fixed(concat!(
+                        " points under definitions. JSON Schema 2020-12 reads ",
+                        "schemas under $defs instead. This schema is unchecked ",
+                        "(OA31-019).",
+                    )),
+            );
         } else if kind == Kind::OpenApi31
             && spelling.starts_with('#')
             && root.get("$id").is_some()

@@ -280,7 +280,17 @@ fn collision<'p>(profile: &'p Profile, index: usize, emitted: &BTreeSet<&str>) -
 pub(crate) fn credential_collision(name: &str) -> Stop {
     refused_because(
         "credential-collision",
-        Message::from("A credential of the elected security alternative goes in the query ").value(quoted(name)).fixed(", which a member of an exploded form parameter in the request also names, so the request cannot be sent (OA31-099); rename that member, or elect another alternative with context security."),
+        Message::from(concat!(
+            "A credential of the elected security alternative goes in ",
+            "the query ",
+        ))
+        .value(quoted(name))
+        .fixed(concat!(
+            ", which a member of an exploded form parameter in the ",
+            "request also names, so the request cannot be sent ",
+            "(OA31-099); rename that member, or elect another ",
+            "alternative with context security.",
+        )),
     )
 }
 
@@ -528,7 +538,13 @@ pub(crate) fn select<'p>(
     if profile.trace {
         return Err(refused_because(
             crate::analysis::TRACE_UNSENDABLE,
-            Message::from("The security alternative elected, ").part(&Message::list(names.iter().map(|n| quoted(n)), " and ")).fixed(", needs a credential, and a TRACE request carries none (OA31-109); elect the anonymous alternative with context security [] where the operation declares one."),
+            Message::from("The security alternative elected, ")
+                .part(&Message::list(names.iter().map(|n| quoted(n)), " and "))
+                .fixed(concat!(
+                    ", needs a credential, and a TRACE request carries none ",
+                    "(OA31-109); elect the anonymous alternative with context ",
+                    "security [] where the operation declares one.",
+                )),
         ));
     }
     let alternative = &profile.security[index].schemes;

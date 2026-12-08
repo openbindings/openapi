@@ -402,7 +402,14 @@ pub(crate) fn unusable(map: JsonRef<'_>, profile: &Profile) -> Option<Message> {
         .required()
         .find(|(location, name)| !slots.contains(&(*location, Cow::Borrowed(*name))))
         .map(|(location, name)| {
-            Message::from("The ").value(location).fixed(" parameter ").value(quoted(profile.declared_name(location, name))).fixed(" is required, and the binding's member map has no slot for it, so no call could send it (OA31-055); add a slot.")
+            Message::from("The ")
+                .value(location)
+                .fixed(" parameter ")
+                .value(quoted(profile.declared_name(location, name)))
+                .fixed(concat!(
+                    " is required, and the binding's member map has no slot for ",
+                    "it, so no call could send it (OA31-055); add a slot.",
+                ))
         })
 }
 
@@ -507,7 +514,14 @@ impl serde::Serialize for HeaderParameter<'_> {
 fn input_limit(limits: &Limits) -> Stop {
     refused_because(
         "input-limit",
-        Message::from("The request's values, with the context's, pass what the client takes in one request: limits.document_bytes, ").value(limits.document_bytes).fixed(", of text and limits.nodes, ").value(limits.nodes).fixed(", of JSON values."),
+        Message::from(concat!(
+            "The request's values, with the context's, pass what the ",
+            "client takes in one request: limits.document_bytes, ",
+        ))
+        .value(limits.document_bytes)
+        .fixed(", of text and limits.nodes, ")
+        .value(limits.nodes)
+        .fixed(", of JSON values."),
     )
 }
 
@@ -713,7 +727,12 @@ fn checked<'n>(
         {
             return Err(refused_because(
                 "parameter-unsendable",
-                Message::from("The cookie parameter ").value(quoted(name)).fixed(" is given an array or object, and a cookie parameter is one name=value pair, which carries one scalar (OA31-072)."),
+                Message::from("The cookie parameter ")
+                    .value(quoted(name))
+                    .fixed(concat!(
+                        " is given an array or object, and a cookie parameter is ",
+                        "one name=value pair, which carries one scalar (OA31-072).",
+                    )),
             ));
         }
         let slot = values
@@ -762,7 +781,12 @@ fn checked<'n>(
         {
             return Err(refused_because(
                 "path-segment-empty",
-                Message::from("The path parameter ").value(quoted(name)).fixed(" expands to an empty segment, which names another resource, so it cannot be sent (OA31-068)."),
+                Message::from("The path parameter ")
+                    .value(quoted(name))
+                    .fixed(concat!(
+                        " expands to an empty segment, which names another ",
+                        "resource, so it cannot be sent (OA31-068).",
+                    )),
             ));
         }
         // A query value holding its style's delimiter cannot be sent, and under
@@ -983,7 +1007,13 @@ pub(crate) fn expanded_path(
     {
         return Err(refused_because(
             "path-dot-segment",
-            Message::from("The path ").value(quoted(template)).fixed(" expands, with the values given, to a path with a . or .. segment, which would be removed, so it cannot be sent (OA31-068)."),
+            Message::from("The path ")
+                .value(quoted(template))
+                .fixed(concat!(
+                    " expands, with the values given, to a path with a . or .. ",
+                    "segment, which would be removed, so it cannot be sent ",
+                    "(OA31-068).",
+                )),
         ));
     }
     Ok(Some(out.text))
@@ -1319,7 +1349,19 @@ fn canonical<'v>(
             JsonKind::Number => numeral(limits),
             JsonKind::String => SURROGATE.into(),
             _ => match member {
-                Some(name) => ValueProblem::excluded(Message::from("the object member ").value(quoted(name)).fixed(" has no serialization under a style because its value is an array, an object or null (OA31-059). If the operation's input allows it, leave ").value(quoted(name)).fixed(" out of ").value(quoted(parameter)).fixed(" to send the remaining members")),
+                Some(name) => ValueProblem::excluded(
+                    Message::from("the object member ")
+                        .value(quoted(name))
+                        .fixed(concat!(
+                            " has no serialization under a style because its value is ",
+                            "an array, an object or null (OA31-059). If the operation's ",
+                            "input allows it, leave ",
+                        ))
+                        .value(quoted(name))
+                        .fixed(" out of ")
+                        .value(quoted(parameter))
+                        .fixed(" to send the remaining members"),
+                ),
                 None => ValueProblem::excluded(NESTED),
             },
         })?;

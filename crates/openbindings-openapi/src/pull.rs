@@ -3322,7 +3322,15 @@ fn explain_with_resources(
                 && let Some(spelling) = reference.as_str()
             {
                 return Ok((
-                    Message::from(r#"The Operation Object holds "$ref": "#).value(crate::stop::quoted(&crate::needs::without_userinfo(spelling))).fixed(r#", which OpenAPI 3.0 does not define there, so it is ignored and the operation lacks its required responses field (OA30-009)."#),
+                    Message::from(r#"The Operation Object holds "$ref": "#)
+                        .value(crate::stop::quoted(&crate::needs::without_userinfo(
+                            spelling,
+                        )))
+                        .fixed(concat!(
+                            ", which OpenAPI 3.0 does not define there, so it is ",
+                            "ignored and the operation lacks its required responses ",
+                            "field (OA30-009).",
+                        )),
                     needs,
                 ));
             }
@@ -3330,7 +3338,10 @@ fn explain_with_resources(
         "path-template-ambiguous" => {
             if let Some(paths) = &unit.conflicting_paths {
                 return Ok((
-                    Message::from("The Paths keys ").part(paths).fixed(" are equal once template names are disregarded. No binding can call these paths (OA31-027)."),
+                    Message::from("The Paths keys ").part(paths).fixed(concat!(
+                        " are equal once template names are disregarded. No binding ",
+                        "can call these paths (OA31-027).",
+                    )),
                     needs,
                 ));
             }
@@ -3441,7 +3452,9 @@ fn explain_with_resources(
                 match body.form_defect(None, None) {
                     Some(mut defect) => {
                         if omitting && defect.needs_part_media {
-                            defect.sentence.push_str(" No binding is written for this operation.");
+                            defect
+                                .sentence
+                                .push_str(" No binding is written for this operation.");
                         }
                         add(&defect.sentence);
                     }
@@ -3454,11 +3467,18 @@ fn explain_with_resources(
             }
             CHARSET_UNSENDABLE => {
                 if let Some(key) = body.unsendable_charset() {
-                    add(&Message::from("The first such key is ").value(crate::stop::quoted(key)).fixed("."));
+                    add(&Message::from("The first such key is ")
+                        .value(crate::stop::quoted(key))
+                        .fixed("."));
                 }
             }
             "request-media-unchosen" | MEDIA_UNUSABLE => return Ok((body.unchosen(None), needs)),
-            "request-media-unimplemented" => add(&Message::from("The client cannot read one of its keys as a media type, such as one holding * in a token; the keys are ").part(&body.keys()).fixed(".")),
+            "request-media-unimplemented" => add(&Message::from(concat!(
+                "The client cannot read one of its keys as a media type, ",
+                "such as one holding * in a token; the keys are ",
+            ))
+            .part(&body.keys())
+            .fixed(".")),
             _ => {}
         }
     }

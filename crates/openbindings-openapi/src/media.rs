@@ -811,7 +811,14 @@ impl RequestMedia {
             _ => return None,
         };
         if multipart && !crate::form::client_charset(sent) {
-            return Some(Message::from("The media type ").value(crate::stop::quoted(sent)).fixed(" names a charset other than UTF-8, and the client writes multipart content only in UTF-8."));
+            return Some(
+                Message::from("The media type ")
+                    .value(crate::stop::quoted(sent))
+                    .fixed(concat!(
+                        " names a charset other than UTF-8, and the client writes ",
+                        "multipart content only in UTF-8.",
+                    )),
+            );
         }
         let mut form = self.form(index);
         form.part_media = parts;
@@ -891,11 +898,31 @@ impl RequestMedia {
                 .fixed(".");
         }
         if self.unusable {
-            return Message::from("A key of the request body's content is not a media type, carries boundary, holds CR or LF, or equals another, so no body can be sent (OA31-035); the keys are ").part(&keys).fixed(".");
+            return Message::from(concat!(
+                "A key of the request body's content is not a media type, ",
+                "carries boundary, holds CR or LF, or equals another, so no ",
+                "body can be sent (OA31-035); the keys are ",
+            ))
+            .part(&keys)
+            .fixed(".");
         }
         match media {
-            Some(media) => Message::from("The binding's media ").value(crate::stop::quoted(media)).fixed(" matches no declared request media key, or two equally specific ones (OA31-033); the keys are ").part(&keys).fixed("."),
-            None => Message::from("The request body's media keys do not decide the media type: there is neither a sole concrete key nor exactly one concrete JSON type (OA31-033); name one in the binding's media. The keys are ").part(&keys).fixed("."),
+            Some(media) => Message::from("The binding's media ")
+                .value(crate::stop::quoted(media))
+                .fixed(concat!(
+                    " matches no declared request media key, or two equally ",
+                    "specific ones (OA31-033); the keys are ",
+                ))
+                .part(&keys)
+                .fixed("."),
+            None => Message::from(concat!(
+                "The request body's media keys do not decide the media ",
+                "type: there is neither a sole concrete key nor exactly one ",
+                "concrete JSON type (OA31-033); name one in the binding's ",
+                "media. The keys are ",
+            ))
+            .part(&keys)
+            .fixed("."),
         }
     }
     pub fn retained_bytes(&self) -> usize {
