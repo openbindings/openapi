@@ -650,18 +650,13 @@ fn unacted_refusal(data: openbindings::JsonRef<'_>, unacted: Unacted) -> Stop {
     let input = members.contains(&"input");
     let output = members.contains(&"output");
     let (members, verb) = match members.as_slice() {
-        [one] => (Message::default().value(one), "is a JSONata expression"),
+        [one] => (Message::from(*one), "is a JSONata expression"),
         [first, second] => (
-            Message::default().value(first).fixed(" and ").value(second),
+            Message::from(*first).fixed(" and ").fixed(second),
             "are JSONata expressions",
         ),
         _ => (
-            Message::default()
-                .value("input")
-                .fixed(", ")
-                .value("output")
-                .fixed(" and ")
-                .value("failure"),
+            Message::from("input, output and failure"),
             "are JSONata expressions",
         ),
     };
@@ -1052,15 +1047,7 @@ fn prepare_request<T>(
             "a header carries only a field value: visible US-ASCII characters, space and tab, not beginning or ending with space or tab (OA31-071)",
         ));
     }
-    // The target URL is the URL Standard's serialization of the URL built, so every host
-    // sends the same target. The server URL is already serialized, so a target the parser
-    // would still change has a path or query it would change, which cannot be sent.
-    if url::Url::parse(prepared.target()).map_or(true, |url| url.as_str() != prepared.target()) {
-        return Err(refused_because(
-            "target-unserialized",
-            "The target URL the client built for these values is one the URL parser would still change, so hosts would not all send it alike and it cannot be sent (OA31-091).".into(),
-        ));
-    }
+    check_serialized_target(prepared.target())?;
     let reauthentication =
         security::reauthenticates(profile, &destination, options).then_some(Reauthentication {
             destination,
@@ -1351,6 +1338,19 @@ fn unbuildable(diagnostic: &dynamic_openapi_client::Diagnostic) -> Stop {
     .with_limit(crate::diagnostic::client_limit(diagnostic))
 }
 
+fn check_serialized_target(target: &str) -> Result<(), Stop> {
+    // The target URL is the URL Standard's serialization of the URL built, so every host
+    // sends the same target. The server URL is already serialized, so a target the parser
+    // would still change has a path or query it would change, which cannot be sent.
+    if url::Url::parse(target).map_or(true, |url| url.as_str() != target) {
+        return Err(refused_because(
+            "target-unserialized",
+            "The target URL the client built for these values is one the URL parser would still change, so hosts would not all send it alike and it cannot be sent (OA31-091).".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// The Paths key without templates whose path, with the same base URL, is a target's path:
 /// the base URL's path, less one trailing `/`, followed by one of `concrete`.
 fn concrete_target<'c>(
@@ -1375,4 +1375,42 @@ fn collision(path: &str, values: &'static str, key: &str) -> Stop {
         "path-concrete-collision",
         Message::from("The binding's path ").value(quoted(path)).fixed(" expands, with ").fixed(values).fixed(", to the path of the Paths key ").value(quoted(key)).fixed(", which has no templates and which OAS matches first, so it cannot be sent (OA31-092)."),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_target_that_would_be_reserialized_has_a_fixed_reason() {
+        let Err(Stop::Refused(why)) = check_serialized_target("https://example.test/a b") else {
+            panic!("expected target refusal")
+        };
+        assert_eq!(why.code(), "target-unserialized");
+        assert!(crate::test_reason::refusal_values(&why).is_empty());
+    }
+
+    #[test]
+    fn an_unbuildable_request_marks_the_native_diagnostic_and_its_setting() {
+        let document = dynamic_openapi_client::Document::parse(
+            r#"{"openapi":"3.1.2","servers":[{"url":"https://example.test/{zone}",
+                "variables":{"zone":{"default":"{invalid}"}}}],
+                "paths":{"/":{"get":{"operationId":"read"}}}}"#,
+            None,
+            crate::Limits::default(),
+        )
+        .unwrap();
+        let request = document.operation_id("read").unwrap().request();
+        let diagnostic = dynamic_openapi_client::advanced::prepare(request)
+            .0
+            .unwrap_err();
+        let Stop::Refused(why) = unbuildable(&diagnostic) else {
+            panic!("expected refusal")
+        };
+        assert_eq!(why.code(), "request-unbuildable");
+        assert_eq!(
+            crate::test_reason::refusal_values(&why),
+            [diagnostic.to_string().as_str(), "server.variables.zone"]
+        );
+    }
 }

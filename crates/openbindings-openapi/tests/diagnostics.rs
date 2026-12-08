@@ -196,9 +196,8 @@ async fn check_pageable(kind: &str, version: &str) {
     let mut constant = binding.clone();
     constant["input"]["query"]["pageable"] = json!({"const":{}});
     let request = sdk::request(kind, &data, &constant, None);
-    let openbindings_openapi::Preflight::Refused(why) = provider
-        .preflight_details(&request, &CancellationToken::new())
-        .unwrap()
+    let openbindings_openapi::Preflight::Refused(why) =
+        sdk::checked_preflight(&provider, &request).unwrap()
     else {
         panic!("expected a refusal of the empty constant");
     };
@@ -456,7 +455,7 @@ async fn preflight_predicts_from_the_binding_and_context_alone() {
         KIND_31,
     );
     assert!(matches!(
-        provider.preflight_details(&bad_destination, &CancellationToken::new()),
+        sdk::checked_preflight(&provider, &bad_destination),
         Ok(openbindings_openapi::Preflight::Refused(_))
     ));
     let bad_token = request(
@@ -464,10 +463,8 @@ async fn preflight_predicts_from_the_binding_and_context_alone() {
         Some(json!({"credentials":{ORIGIN:{"Token":"bad token"}}})),
         KIND_31,
     );
-    assert!(
-        matches!(provider.preflight_details(&bad_token, &CancellationToken::new()),
-        Ok(openbindings_openapi::Preflight::Refused(r)) if r.code() == "credential-unsendable")
-    );
+    assert!(matches!(sdk::checked_preflight(&provider, &bad_token),
+        Ok(openbindings_openapi::Preflight::Refused(r)) if r.code() == "credential-unsendable"));
     // Refusals that hold whatever the input.
     for (binding, context) in [
         (
@@ -1033,5 +1030,34 @@ async fn every_supplied_value_for_a_parameter_without_a_description_is_refused()
                 );
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn the_binding_members_named_in_an_expression_refusal_are_fixed_words() {
+    for names in [
+        &["input"][..],
+        &["output", "failure"],
+        &["input", "output", "failure"],
+    ] {
+        let mut binding = json!({"path":"/items/mine","method":"get"});
+        for name in names {
+            binding[*name] = json!("$.value");
+        }
+        let request = request(binding, None, KIND_31);
+        let Call::Refused(why) = OpenApi::default()
+            .call_result(&request, None)
+            .await
+            .unwrap()
+        else {
+            panic!("expression must refuse")
+        };
+        assert_eq!(why.code(), "adaptation-unimplemented");
+        assert!(
+            why.message_spans()
+                .unwrap()
+                .iter()
+                .all(|s| matches!(s, openbindings_openapi::MessageSpan::Fixed(_)))
+        );
     }
 }

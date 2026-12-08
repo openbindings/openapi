@@ -2,7 +2,8 @@
 use std::fmt;
 
 /// One part of a displayed OpenAPI reason, in sentence order.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum MessageSpan {
     /// Adapter wording. This text is always static.
     Fixed(&'static str),
@@ -15,7 +16,7 @@ pub enum MessageSpan {
     },
 }
 
-#[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Message {
     text: String,
     spans: Vec<MessageSpan>,

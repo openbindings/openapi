@@ -16,17 +16,42 @@ use dynamic_openapi_client::{
     graph::{ReferenceKind, ResourceNeedKind},
 };
 use openbindings::WorkControl;
-use std::collections::BTreeSet;
+use std::{cmp::Ordering, collections::BTreeSet};
+
+/// Pull lists each distinct fact once, in display order.
+#[derive(Clone, Debug)]
+struct Fact(Message);
+
+impl PartialEq for Fact {
+    fn eq(&self, other: &Self) -> bool {
+        *self.0 == *other.0
+    }
+}
+impl Eq for Fact {}
+impl PartialOrd for Fact {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Fact {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.cmp(&other.0)
+    }
+}
 
 /// The resources and base-less references a set of declarations needs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Needs {
     /// One sentence per source location and cause, including the keyword pointer.
-    facts: BTreeSet<Message>,
+    facts: BTreeSet<Fact>,
     /// Fragment-free resource names at unresolved external edges.
     pub(crate) resources: BTreeSet<String>,
 }
 impl Needs {
+    fn fact(&mut self, message: Message) {
+        self.facts.insert(Fact(message));
+    }
+
     /// Record the unresolved reference at its source pointer and any missing resource.
     pub fn note(&mut self, diagnostic: &Diagnostic, reference: Option<&Value>) {
         // A protocol reference may lead through several Reference Objects.
@@ -78,7 +103,7 @@ impl Needs {
                 .value(pointer)
                 .fixed(" could not be resolved.")
         };
-        self.facts.insert(reason);
+        self.fact(reason);
     }
     /// Explain a failed schema edge in its lexical resource, which may start at an enclosing $id.
     pub fn schema_edge(
@@ -116,14 +141,14 @@ impl Needs {
                 schema.resource().schema_at(&parent).is_ok()
             })
         {
-            self.facts.insert(Message::from("The reference ").value(crate::stop::quoted(spelling)).fixed(" at ").value(pointer).fixed(" points under definitions. JSON Schema 2020-12 reads schemas under $defs instead. This schema is unchecked (OA31-019)."));
+            self.fact(Message::from("The reference ").value(crate::stop::quoted(spelling)).fixed(" at ").value(pointer).fixed(" points under definitions. JSON Schema 2020-12 reads schemas under $defs instead. This schema is unchecked (OA31-019)."));
         } else if kind == Kind::OpenApi31
             && spelling.starts_with('#')
             && root.get("$id").is_some()
             && let Some(base) = schema.effective_base()
             && let Ok(full) = dynamic_openapi_client::uri::resolve(spelling, base)
         {
-            self.facts.insert(
+            self.fact(
                 Message::from("The enclosing $id sets the reference base to ")
                     .value(crate::stop::quoted(&without_userinfo(base)))
                     .fixed(". The reference at ")
@@ -138,14 +163,14 @@ impl Needs {
     }
 
     pub fn text_parameter(&mut self, pointer: &str) {
-        self.facts.insert(
+        self.fact(
             Message::from("Pull left out the text parameter's schema at ")
                 .value(crate::stop::quoted(pointer))
                 .fixed(" because its declared values exclude strings (OA31-063)."),
         );
     }
     pub fn omitted(&mut self, pointer: &str) {
-        self.facts.insert(
+        self.fact(
             Message::from("Pull left out the schema constraint at ")
                 .value(crate::stop::quoted(pointer))
                 .fixed("."),
@@ -158,11 +183,11 @@ impl Needs {
     /// Explain the remedy only for an offered input that needs another file.
     pub fn request_bundling(&mut self) {
         if !self.resources.is_empty() {
-            self.facts.insert("This part of the input is unchecked. Bundle the description with the referenced files and pull it again to check the input against the projected schema.".into());
+            self.fact("This part of the input is unchecked. Bundle the description with the referenced files and pull it again to check the input against the projected schema.".into());
         }
     }
     pub fn sentence(&self) -> Option<Message> {
-        (!self.facts.is_empty()).then(|| Message::join(self.facts.iter().cloned(), " "))
+        (!self.facts.is_empty()).then(|| Message::join(self.facts.iter().map(|f| f.0.clone()), " "))
     }
 }
 

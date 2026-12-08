@@ -554,30 +554,39 @@ pub(crate) fn select<'p>(
     // and a preflight predicts the refusal every call meets.
     check_totals(adds(Some(index)))?;
     for (name, family) in alternative {
-        let value = credential(name).ok_or_else(|| {
-            refused_because(
-                "credential-absent",
-                Message::from("Context holds no credential for the security scheme ")
-                    .value(quoted(name))
-                    .fixed(" at the destination."),
-            )
-        })?;
-        // The client releases the credential to the destination origin alone, and checks
-        // the actual request target against it.
-        let origins = vec![destination.client.clone()];
-        let value = family.credential(value, origins).ok_or_else(|| {
-            refused_because(
-                "credential-unsendable",
-                Message::from("The credential context gives for the security scheme ")
-                    .value(quoted(name))
-                    .fixed(" cannot be sent: ")
-                    .fixed(family.unsendable())
-                    .fixed(" (OA31-101)."),
-            )
-        })?;
+        let value = selected_credential(*family, name, credential(name), &destination.client)?;
         selected.credentials.push((name.as_str(), value));
     }
     Ok(selected)
+}
+
+fn selected_credential(
+    family: Family,
+    name: &str,
+    value: Option<JsonRef<'_>>,
+    origin: &str,
+) -> Result<Credential, Stop> {
+    let value = value.ok_or_else(|| {
+        refused_because(
+            "credential-absent",
+            Message::from("Context holds no credential for the security scheme ")
+                .value(quoted(name))
+                .fixed(" at the destination."),
+        )
+    })?;
+    // The client releases the credential to the destination origin alone, and checks
+    // the actual request target against it.
+    let origins = vec![origin.to_owned()];
+    family.credential(value, origins).ok_or_else(|| {
+        refused_because(
+            "credential-unsendable",
+            Message::from("The credential context gives for the security scheme ")
+                .value(quoted(name))
+                .fixed(" cannot be sent: ")
+                .fixed(family.unsendable())
+                .fixed(" (OA31-101)."),
+        )
+    })
 }
 
 /// Whether a final 401 to the first request asks for credentials: the target has a usable
@@ -687,6 +696,17 @@ mod tests {
     use super::*;
     use crate::{Kind, analysis};
     use openbindings::JsonValue;
+
+    #[test]
+    fn an_absent_selected_credential_marks_the_scheme_name() {
+        let Err(Stop::Refused(why)) =
+            selected_credential(Family::Bearer, "clé", None, "https://example.test")
+        else {
+            panic!("expected credential refusal")
+        };
+        assert_eq!(why.code(), "credential-absent");
+        assert_eq!(crate::test_reason::refusal_values(&why), [r#""clé""#]);
+    }
 
     #[test]
     fn a_call_lists_the_alternatives_in_linear_work() {

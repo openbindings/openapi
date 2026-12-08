@@ -478,7 +478,11 @@ mod tests {
         let full = e.to_json().unwrap();
         let n = full.get("data").expect("challenge data").text().len();
         assert!(challenge(n).is_ok());
-        assert_eq!(challenge(n - 1).unwrap_err().code(), "ERR_REFUSED");
+        let Stop::Refused(why) = offered(challenge(n - 1)) else {
+            panic!("expected a challenge limit");
+        };
+        assert_eq!(why.code(), "challenge-limit");
+        assert!(crate::test_reason::refusal_values(&why).is_empty());
     }
     #[test]
     fn a_single_alternative_is_the_schema_itself() {

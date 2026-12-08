@@ -467,6 +467,10 @@ pub fn satisfies(schema: &JsonValue, value: &str) -> bool {
     }
 }
 
+use openbindings_openapi::{MessageSpan, Refusal};
+#[path = "reason.rs"]
+pub mod reason;
+
 pub type Diagnostic = std::sync::Arc<dyn std::error::Error + Send + Sync>;
 pub fn openapi(diagnostic: &Diagnostic) -> &openbindings_openapi::OpenApiDiagnostic {
     let why = diagnostic.downcast_ref().expect("OpenAPI diagnostic");
@@ -484,22 +488,18 @@ pub fn check_reason(why: &openbindings_openapi::OpenApiDiagnostic) {
         assert_eq!(refusal.message(), Some(text.as_str()));
         assert_eq!(refusal.message_spans(), Some(spans));
     }
-    let mut cursor = 0;
-    for span in spans {
-        match *span {
-            openbindings_openapi::MessageSpan::Fixed(words) => {
-                let fixed: &'static str = words;
-                assert_eq!(text.get(cursor..cursor + fixed.len()), Some(fixed));
-                cursor += fixed.len();
-            }
-            openbindings_openapi::MessageSpan::Value { start, end } => {
-                assert_eq!(cursor, start);
-                assert!(text.get(start..end).is_some());
-                cursor = end;
-            }
-        }
+    reason::values(&text, spans);
+}
+
+pub fn checked_preflight<T>(
+    provider: &openbindings_openapi::OpenApi<T>,
+    request: &BindingRequest,
+) -> Result<openbindings_openapi::Preflight, InvocationError> {
+    let result = provider.preflight_details(request, &CancellationToken::new())?;
+    if let openbindings_openapi::Preflight::Refused(why) = &result {
+        reason::refusal_values(why);
     }
-    assert_eq!(cursor, text.len());
+    Ok(result)
 }
 
 /// Drive the call to its terminal and read the diagnostic from that attempt.

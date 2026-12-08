@@ -3467,9 +3467,7 @@ async fn an_unmatched_response_media_has_a_repair_and_a_refusal_notice() {
         )],
     );
     let request = openbindings_invocation::BindingRequest::new(held.clone(), "book.api");
-    let preflight = OpenApi::default()
-        .preflight_details(&request, &openbindings_invocation::CancellationToken::new())
-        .unwrap();
+    let preflight = sdk::checked_preflight(&OpenApi::default(), &request).unwrap();
     let openbindings_openapi::Preflight::Refused(refusal) = preflight else {
         panic!("expected OA31-105 refusal");
     };

@@ -110,7 +110,7 @@ impl OpenApiDiagnostic {
     }
 
     /// The fixed words and the value ranges in the displayed reason, in display order.
-    /// Mask an unstructured reason as a whole.
+    /// Every adapter reason has spans. A client diagnostic quoted in the reason is a value.
     pub fn message_spans(&self) -> Option<&[crate::MessageSpan]> {
         match &self.reason {
             Reason::Refusal(r) => r.message_spans(),

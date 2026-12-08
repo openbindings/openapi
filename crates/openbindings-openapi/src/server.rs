@@ -1451,10 +1451,14 @@ mod tests {
             shared[0].undecided(&choice, 200 * 24).unwrap(),
             Vec::<&str>::new()
         );
-        assert!(matches!(
-            shared[0].undecided(&choice, 200 * 24 - 1),
-            Err(Stop::Refused(r)) if r.code() == "target-limit"
-        ));
+        let Err(Stop::Refused(why)) = shared[0].undecided(&choice, 200 * 24 - 1) else {
+            panic!("expected target limit")
+        };
+        assert_eq!(why.code(), "target-limit");
+        assert_eq!(
+            crate::test_reason::refusal_values(&why),
+            [r#""https://h.example.test/{v}""#, "4799"]
+        );
         // Without it the first two differ, and only they are built.
         let none = Choice {
             url: None,

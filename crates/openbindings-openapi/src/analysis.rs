@@ -2262,11 +2262,10 @@ pub(crate) fn unusable_security(
     let mut said = Vec::new();
     for (alternative, defects) in &security {
         check(control)?;
-        let names: Vec<String> = alternative.schemes.keys().map(|n| quoted(n)).collect();
-        let names = Message::list(names, " and ");
-        if !seen.insert(names.clone()) {
+        if !seen.insert(alternative.schemes.keys().collect::<Vec<_>>()) {
             continue;
         }
+        let names = Message::list(alternative.schemes.keys().map(|n| quoted(n)), " and ");
         let phrases: Vec<Message> = defects.iter().map(Defect::phrase).collect();
         said.push(
             Message::default()

@@ -110,8 +110,9 @@ starts after the code and its separator in the refusal's Display. Copy each
 query values to each `MessageSpan::Value { start, end }`. The offsets index UTF-8 bytes
 in the original sentence. For example, a sent value of `userinfo` stays masked in a
 received scheme while the fixed words `Location contains userinfo` remain readable.
-Apply whole-message masking when spans are absent or downcasting fails, including for
-native client error text. Search the whole message for credential material even when spans
+Apply whole-message masking when downcasting fails, the spans are absent, or a span is
+unrecognized. When the adapter quotes native client error text, it marks that text as a
+value. Search the whole message for credential material even when spans
 are available. Redact response facts separately (§14).
 
 A `CONTEXT_REQUIRED` after credentials were supplied means the server rejected

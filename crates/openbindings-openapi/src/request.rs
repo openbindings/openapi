@@ -1713,10 +1713,11 @@ mod tests {
         };
         // The expansion would be 133,120 bytes; it refuses at the budget instead of being
         // built, and one that fits is written in full.
-        assert!(matches!(
-            expanded_path(&template, &native, profile, &limits),
-            Err(Stop::Refused(r)) if r.code() == "target-limit"
-        ));
+        let Err(Stop::Refused(why)) = expanded_path(&template, &native, profile, &limits) else {
+            panic!("expected target limit")
+        };
+        assert_eq!(why.code(), "target-limit");
+        assert_eq!(crate::test_reason::refusal_values(&why), ["4096"]);
         let fits = Limits {
             target_bytes: 2048 * 65,
             ..Limits::default()

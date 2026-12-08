@@ -1032,17 +1032,7 @@ async fn a_stopped_redirect_reports_the_cause_and_only_the_origin() {
         let why = sdk::openapi(reported.as_ref().unwrap());
         assert!(why.to_string().contains(cause) && !why.to_string().contains("secret"));
         let sentence = why.to_string();
-        let values: Vec<_> = why
-            .message_spans()
-            .unwrap()
-            .iter()
-            .filter_map(|span| match *span {
-                openbindings_openapi::MessageSpan::Fixed(_) => None,
-                openbindings_openapi::MessageSpan::Value { start, end } => {
-                    Some(&sentence[start..end])
-                }
-            })
-            .collect();
+        let values = sdk::reason::values(&sentence, why.message_spans().unwrap());
         let mut expected = vec!["307"];
         if let Some(scheme) = cause.strip_suffix(" scheme") {
             expected.push(scheme);

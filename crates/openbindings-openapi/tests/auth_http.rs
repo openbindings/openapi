@@ -148,9 +148,8 @@ fn the_hosts_token_request_goes_to_the_elected_server() {
             &json!({"path":"/items","method":"get"}),
             Some(&json!({"server":{"url": server}})),
         );
-        let openbindings_openapi::Preflight::Challenge(prompt) = provider
-            .preflight_details(&call, &openbindings_invocation::CancellationToken::new())
-            .unwrap()
+        let openbindings_openapi::Preflight::Challenge(prompt) =
+            sdk::checked_preflight(&provider, &call).unwrap()
         else {
             panic!("expected a credential challenge");
         };
