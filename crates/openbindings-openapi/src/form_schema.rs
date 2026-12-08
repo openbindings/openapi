@@ -20,12 +20,19 @@ pub(crate) struct Reader<'a> {
 
 enum Issue {
     Unreadable,
+    Unsupported,
     Dialect,
     Stopped(Error),
 }
 impl From<Diagnostic> for Issue {
     fn from(d: Diagnostic) -> Self {
-        analysis::stopped(&d, "description-limit").map_or(Self::Unreadable, Self::Stopped)
+        analysis::stopped(&d, "description-limit").map_or_else(
+            || match analysis::declaration_class(&d) {
+                Some(crate::RefusalClass::NotSupported) => Self::Unsupported,
+                _ => Self::Unreadable,
+            },
+            Self::Stopped,
+        )
     }
 }
 impl From<Error> for Issue {
@@ -52,7 +59,7 @@ pub(crate) enum Schema {
         conflicts: BTreeMap<String, Conflict>,
         adapter_framed: bool,
     },
-    Unreadable,
+    Unreadable(crate::RefusalClass),
     /// A 3.1 property belongs to a dialect outside OA31-079.
     Dialect,
 }
@@ -107,7 +114,8 @@ impl Reader<'_> {
         match read {
             Ok(schema) => Ok(schema),
             Err(Issue::Dialect) => Ok(Schema::Dialect),
-            Err(Issue::Unreadable) => Ok(Schema::Unreadable),
+            Err(Issue::Unreadable) => Ok(Schema::Unreadable(crate::RefusalClass::Unusable)),
+            Err(Issue::Unsupported) => Ok(Schema::Unreadable(crate::RefusalClass::NotSupported)),
             Err(Issue::Stopped(error)) => Err(error),
         }
     }
@@ -127,10 +135,10 @@ impl Reader<'_> {
                 } else if form && (position != Position::Body || declares_property(value)) {
                     Err(Issue::Dialect)
                 } else {
-                    Err(Issue::Unreadable)
+                    Err(Issue::Unsupported)
                 }
             }
-            _ => Err(Issue::Unreadable),
+            _ => Err(Issue::Unsupported),
         }
     }
 
@@ -202,7 +210,7 @@ impl Reader<'_> {
                 .ok_or_else(|| Error::new(ErrorKind::Limit, "description-limit"))?;
             if !self.openapi30 {
                 if value.get("$dynamicRef").is_some() {
-                    return Err(Issue::Unreadable);
+                    return Err(Issue::Unsupported);
                 }
                 if ["$id", "$schema", "$anchor", "$dynamicAnchor"]
                     .iter()
@@ -421,7 +429,7 @@ impl View<'_, '_> {
                         {
                             // Agreeing nullable forms give the same wire type (OA31-079).
                             if key != "type" || !same_type(&previous, &v) {
-                                return Err(Issue::Unreadable);
+                                return Err(Issue::Unsupported);
                             }
                         }
                     }
@@ -670,7 +678,9 @@ impl View<'_, '_> {
                 }
                 // In 3.0 an unresolved member affects that member alone. Keep its
                 // reference so the writer can refuse it if a value actually uses it.
-                Err(Issue::Unreadable) if self.reader.openapi30 && root.get("$ref").is_some() => {
+                Err(Issue::Unreadable | Issue::Unsupported)
+                    if self.reader.openapi30 && root.get("$ref").is_some() =>
+                {
                     self.charge(root.raw().len())?;
                     return Ok(J::Raw(root.raw().to_owned()));
                 }

@@ -29,8 +29,7 @@ fn identifier(text: &str) -> &str {
     text[..end].rsplit("::").next().unwrap_or("")
 }
 
-#[test]
-fn the_package_guide_lists_every_refusal_code() {
+fn direct_codes(include_classified: bool) -> BTreeSet<String> {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
     let mut sources = Vec::new();
     let mut pending = vec![std::path::PathBuf::from(dir)];
@@ -63,8 +62,9 @@ fn the_package_guide_lists_every_refusal_code() {
     let mut codes = BTreeSet::new();
     for text in &sources {
         // `refused_because(<code>, ...)`, the code a literal or a constant.
-        for rest in ["refused_because(", "classified(", "Refusal::new("]
+        for rest in ["refused_because(", "Refusal::new("]
             .into_iter()
+            .chain(include_classified.then_some("classified("))
             .flat_map(|prefix| text.split(prefix).skip(1))
         {
             match literal(rest) {
@@ -91,6 +91,12 @@ fn the_package_guide_lists_every_refusal_code() {
             }
         }
     }
+    codes
+}
+
+#[test]
+fn the_package_guide_lists_every_refusal_code() {
+    let codes = direct_codes(true);
     let readme =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md")).unwrap();
     let start = readme.find("| Code | What the message names |").unwrap();
@@ -107,4 +113,113 @@ fn the_package_guide_lists_every_refusal_code() {
         missing.is_empty() && extra.is_empty(),
         "the package guide's table lacks {missing:?} and lists {extra:?}, which no refusal names"
     );
+}
+
+/// Source admission and target preparation forward their reasons through the call driver.
+/// Read their producers too, including the security alternative elected by analysis.
+fn forwarded_codes() -> BTreeSet<&'static str> {
+    let mut codes = BTreeSet::from([
+        crate::analysis::TRACE_UNSENDABLE,
+        crate::analysis::PARAMETER_REPEATED,
+        crate::analysis::TEMPLATE_UNMATCHED,
+        crate::analysis::DECLARATION_UNUSABLE,
+        crate::pull::MEDIA_EXCLUDED,
+    ]);
+    for source in [
+        include_str!("../../src/analysis.rs"),
+        include_str!("../../src/form_schema.rs"),
+        include_str!("../../src/lib.rs"),
+        include_str!("../../src/media.rs"),
+        include_str!("../../src/server.rs"),
+        include_str!("../../src/yaml.rs"),
+    ] {
+        let source = source.split("#[cfg(test)]\nmod tests").next().unwrap();
+        for marker in ["Error::new(", "stopped(", "admission_failure("] {
+            for rest in source.split(marker).skip(1) {
+                if let Some((_, second)) = rest.split_once(',')
+                    && let Some(value) = literal(second).filter(|v| code(v))
+                {
+                    codes.insert(value);
+                }
+            }
+        }
+        for marker in [
+            "error.code = ",
+            "code: ",
+            "Err(",
+            "map_err(|()| ",
+            ": &str = ",
+        ] {
+            codes.extend(
+                source
+                    .split(marker)
+                    .skip(1)
+                    .filter_map(literal)
+                    .filter(|v| code(v)),
+            );
+        }
+        // Bare branches converted to ProfileFailure, including its struct-update syntax.
+        for (at, _) in source.match_indices("\".into()") {
+            if let Some((_, value)) = source[..at].rsplit_once('"')
+                && code(value)
+            {
+                codes.insert(value);
+            }
+        }
+    }
+    let analysis = include_str!("../../src/analysis.rs");
+    let (_, security) = analysis.split_once("fn unusable(security:").unwrap();
+    codes.extend(
+        security
+            .split_once("\n}")
+            .unwrap()
+            .0
+            .lines()
+            .filter_map(literal)
+            .filter(|v| code(v)),
+    );
+    codes
+}
+
+#[test]
+fn every_refusal_code_has_a_host_class_or_a_documented_undetermined_cause() {
+    use crate::{OpenApiDiagnostic, stop::Refusal, test_reason};
+    let fixed = direct_codes(false);
+    let direct = direct_codes(true);
+    // These direct sites always pass the class of the actual cause. A new plain
+    // refused_because call using one of them must still pass the fixed-code check.
+    let by_cause = [
+        "body-unsendable",
+        "parameter-value-unsendable",
+        "request-media-unchosen",
+    ];
+    for code in direct.difference(&fixed) {
+        assert!(
+            by_cause.contains(&code.as_str()),
+            "cover the class set at the {code} site"
+        );
+    }
+    let table = include_str!("../../README.md")
+        .split_once("| Code | What the message names |")
+        .unwrap()
+        .1
+        .lines()
+        .skip(2)
+        .take_while(|line| line.starts_with('|'))
+        .filter_map(|line| line.split('`').nth(1))
+        .filter(|code| fixed.contains(*code));
+    let forwarded = forwarded_codes();
+    // A required content parameter passes the class of its declaration into the host
+    // diagnostic. Both branches are exercised in refusal_reasons.
+    assert!(forwarded.contains("content-parameter-unusable"));
+    for code in table.chain(
+        forwarded
+            .into_iter()
+            .filter(|c| *c != "content-parameter-unusable"),
+    ) {
+        let why = Refusal::new(code, "test".into());
+        let host = OpenApiDiagnostic::from(why);
+        test_reason::check_class(host.refusal().unwrap());
+        assert_eq!(host.class(), host.refusal().unwrap().class());
+    }
 }

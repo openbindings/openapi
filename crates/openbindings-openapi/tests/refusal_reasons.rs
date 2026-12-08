@@ -307,7 +307,14 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
                 other => panic!("{code} {version}: {other:?}"),
             };
             assert_eq!(refusal.code(), *code, "{version} {refusal}");
-            if matches!(*code, "body-unsendable" | "parameter-value-unsendable") {
+            if matches!(
+                *code,
+                "body-unsendable"
+                    | "parameter-value-unsendable"
+                    | "parameter-unsendable"
+                    | "request-media-unchosen"
+                    | "trace-unsendable"
+            ) {
                 let expected = if binding["path"] == "/charges" {
                     openbindings_openapi::RefusalClass::Excluded
                 } else {
@@ -554,4 +561,131 @@ async fn a_query_style_refusal_identifies_a_constant_in_binding_data() {
         ),
         "{why}"
     );
+}
+
+#[tokio::test]
+async fn form_body_and_optional_parameter_refusals_keep_their_causes() {
+    use openbindings_openapi::RefusalClass::{CannotBeSent, Excluded};
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        for media in ["application/x-www-form-urlencoded", "multipart/form-data"] {
+            let mut api = document(version);
+            api["paths"]["/json"]["post"]["requestBody"]["content"] =
+                json!({(media):{"schema":{"type":"object"}}});
+            let request = sdk::request(
+                kind,
+                &sdk::source_data(&api, None),
+                &json!({"path":"/json","method":"post"}),
+                None,
+            );
+            let Ok(Call::Refused(why)) = OpenApi::default()
+                .call_result(&request, Some(&sdk::value(&json!({"body":"text"}))))
+                .await
+            else {
+                panic!("expected form refusal")
+            };
+            assert_eq!(
+                (why.code(), why.class()),
+                ("body-unsendable", Some(CannotBeSent)),
+                "{why}"
+            );
+        }
+        for (location, name, decl, value, class) in [
+            (
+                "cookie",
+                "sid",
+                json!({"schema":{}}),
+                json!({"id":1}),
+                CannotBeSent,
+            ),
+            (
+                "cookie",
+                "bad name",
+                json!({"schema":{}}),
+                json!("id"),
+                CannotBeSent,
+            ),
+            (
+                "header",
+                "bad name",
+                json!({"schema":{}}),
+                json!("id"),
+                CannotBeSent,
+            ),
+            (
+                "query",
+                "p[",
+                json!({"style":"deepObject","explode":true,"schema":{}}),
+                json!({"x":1}),
+                CannotBeSent,
+            ),
+            (
+                "query",
+                "p",
+                json!({"content":{"text/plain; charset=iso-8859-1":{}}}),
+                json!("id"),
+                Excluded,
+            ),
+            (
+                "query",
+                "p",
+                json!({"style":"pipeDelimited","explode":true,"schema":{}}),
+                json!([1]),
+                Excluded,
+            ),
+        ] {
+            let mut api = document(version);
+            let mut param = decl;
+            param["in"] = json!(location);
+            param["name"] = json!(name);
+            api["paths"]["/labels"]["get"]["parameters"] = json!([param]);
+            let request = sdk::request(
+                kind,
+                &sdk::source_data(&api, None),
+                &json!({"path":"/labels","method":"get"}),
+                None,
+            );
+            let input = sdk::value(&json!({(location):{(name):value}}));
+            let Ok(Call::Refused(why)) =
+                OpenApi::default().call_result(&request, Some(&input)).await
+            else {
+                panic!("expected {location} refusal")
+            };
+            assert_eq!(
+                (why.code(), why.class()),
+                ("parameter-unsendable", Some(class)),
+                "{why}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_required_content_parameter_preserves_its_declaration_class() {
+    use openbindings_openapi::RefusalClass::{Excluded, Unusable};
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        for (media, class) in [
+            ("application/x-www-form-urlencoded", Unusable),
+            ("text/plain; charset=iso-8859-1", Excluded),
+        ] {
+            let mut api = document(version);
+            api["paths"]["/labels"]["get"]["parameters"] = json!([{
+                "name":"p","in":"query","required":true,"content":{(media): {}}
+            }]);
+            let request = sdk::request(
+                kind,
+                &sdk::source_data(&api, None),
+                &json!({"path":"/labels","method":"get"}),
+                None,
+            );
+            let Ok(Call::Refused(why)) = OpenApi::default().call_result(&request, None).await
+            else {
+                panic!("expected a declaration refusal for {media}")
+            };
+            assert_eq!(
+                (why.code(), why.class()),
+                ("content-parameter-unusable", Some(class)),
+                "{why}"
+            );
+        }
+    }
 }

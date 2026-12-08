@@ -297,7 +297,7 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus runs beside
 it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 476 vectors give 409 passes and 66 refusals, with 1 known difference,
+the 3.1 corpus's 476 vectors give 410 passes and 66 refusals,
 and the 3.0 delta corpus's 83 vectors give 81 passes and 2 refusals. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` or `tests/fixtures/conformance-30/COVERAGE.txt`.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what

@@ -227,6 +227,7 @@ pub enum ErrorKind {
 /// pull. Interface failures map it into their own vocabulary.
 #[derive(Clone, Debug)]
 pub struct Error {
+    refusal_class: Option<RefusalClass>,
     kind: ErrorKind,
     code: &'static str,
     message: Option<Message>,
@@ -245,6 +246,7 @@ impl Error {
         Self {
             kind,
             code,
+            refusal_class: stop::default_class(code),
             message: None,
             limit: None,
         }

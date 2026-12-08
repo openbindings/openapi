@@ -43,6 +43,7 @@ pub(crate) struct Server {
     usable: bool,
     /// Why it cannot, as a refusal says it, when it cannot.
     unusable: &'static str,
+    refusal_class: Option<crate::RefusalClass>,
     /// Whether the URL is relative with no base, or resolves against its base to a URL
     /// that is not `http` or `https`: only a base URL of the caller's own can stand for it.
     needs_base: bool,
@@ -493,20 +494,26 @@ impl Lists {
                     Err(diagnostic) => {
                         match crate::analysis::stopped(&diagnostic, "description-limit") {
                             Some(error) => return Err(error),
-                            None => Err("operation-description-unavailable"),
+                            None => Err(crate::analysis::ProfileFailure {
+                                class: crate::analysis::declaration_class(&diagnostic),
+                                .."operation-description-unavailable".into()
+                            }),
                         }
                     }
                 }
             }
             // A list a later level supplies because an earlier one is empty. The client
             // elects the first list present, so its Server Objects are read here.
-            Some(list) => declared(&list),
+            Some(list) => declared(&list).map_err(|code| crate::analysis::ProfileFailure {
+                class: Some(crate::RefusalClass::Unusable),
+                ..code.into()
+            }),
         };
         let analyzed = match declarations {
             Ok(declarations) => {
                 self.analyze(document, &declaring, declarations, budget, control)?
             }
-            Err(reason) => Err(reason.into()),
+            Err(failure) => Err(failure),
         };
         self.analyzed.insert(key, analyzed.clone());
         Ok(analyzed)
@@ -630,6 +637,7 @@ impl Lists {
                 }
                 Some(None) => {
                     server.usable = false;
+                    server.refusal_class = Some(crate::RefusalClass::Unusable);
                     server.unusable = "a later declaration of the same URL has variables that are not Server Variable Objects (OA31-023)";
                 }
             }
@@ -666,6 +674,11 @@ impl Lists {
                 );
                 charge(budget, message.len())?;
                 Err(crate::analysis::ProfileFailure {
+                    // Several effective declarations can fail for different causes.
+                    class: servers
+                        .first()
+                        .and_then(|first| first.refusal_class)
+                        .filter(|class| servers.iter().all(|s| s.refusal_class == Some(*class))),
                     code: "server-profile-unimplemented",
                     message: Some(Arc::new(message)),
                 })
@@ -773,6 +786,7 @@ fn declare(
         target: None,
         usable: false,
         unusable: "",
+        refusal_class: Some(crate::RefusalClass::Unusable),
         needs_base: false,
         excluded: false,
         live: false,
@@ -796,7 +810,8 @@ fn declare(
     server.variables = declared;
     let (resolved, templated) = match resolved? {
         Ok(result) => result,
-        Err(reason) => {
+        Err((reason, class)) => {
+            server.refusal_class = class;
             server.unusable = reason;
             return Ok(server);
         }
@@ -820,6 +835,15 @@ fn declare(
             && absolute.as_deref().is_none_or(|url| {
                 url::Url::parse(url).is_ok_and(|u| !matches!(u.scheme(), "http" | "https"))
             });
+        server.refusal_class = Some(if server.excluded {
+            crate::RefusalClass::Excluded
+        } else if resolved.contains(['?', '#']) {
+            // A query or fragment after default substitution invalidates the declaration.
+            crate::RefusalClass::Unusable
+        } else {
+            // A rejected URL, userinfo or a changed target cannot be sent (OA31-091, OA31-093).
+            crate::RefusalClass::CannotBeSent
+        });
         server.unusable = if server.excluded {
             "its scheme is neither http nor https, which the kind excludes (OA31-093)"
         } else {
@@ -834,6 +858,8 @@ fn declare(
     }
     Ok(server)
 }
+type DefaultUrl<'a> = Result<(Cow<'a, str>, bool), (&'static str, Option<crate::RefusalClass>)>;
+
 /// The URL with every variable at its default, and whether it has variables. Each
 /// variable the template uses is marked used. A bad template or default gives the
 /// reason the URL is unusable. An expansion longer than `target_bytes` exhausts the
@@ -842,18 +868,21 @@ fn with_defaults<'u>(
     url: &'u str,
     declared: &mut BTreeMap<String, Variable>,
     target_bytes: usize,
-) -> Result<Result<(Cow<'u, str>, bool), &'static str>, Error> {
+) -> Result<DefaultUrl<'u>, Error> {
     const INVALID_TEMPLATE: &str = "its URL is not a template whose every expression names a declared variable (OA31-023, OA31-089)";
     if !url.contains(['{', '}']) {
         return Ok(Ok((Cow::Borrowed(url), false)));
     }
     let Some(pieces) = pieces(url) else {
-        return Ok(Err(INVALID_TEMPLATE));
+        return Ok(Err((INVALID_TEMPLATE, Some(crate::RefusalClass::Unusable))));
     };
     for piece in &pieces {
         if let Piece::Variable(name) = piece {
             let Some(variable) = declared.get_mut(*name) else {
-                return Ok(Err(INVALID_TEMPLATE));
+                return Ok(Err((
+                    INVALID_TEMPLATE,
+                    Some(crate::RefusalClass::CannotBeSent),
+                )));
             };
             variable.used = true;
         }
@@ -865,9 +894,10 @@ fn with_defaults<'u>(
         target_bytes,
     ) {
         Ok(url) => Ok(Ok((Cow::Owned(url), true))),
-        Err(Unjoined::Unusable) => Ok(Err(
+        Err(Unjoined::Unusable) => Ok(Err((
             "a server variable default contains a brace (OA31-091, OA31-093)",
-        )),
+            None,
+        ))),
         Err(Unjoined::TooLong) => Err(Error::new(ErrorKind::Limit, "target-limit")),
     }
 }
@@ -1228,7 +1258,7 @@ pub(crate) fn choose<'s, 'c>(
         return Ok(Chosen::BaseUrl);
     }
     if !server.usable {
-        return Err(refused_because(
+        return Err(crate::stop::Refusal::new(
             "server-unusable",
             Message::from("The server ")
                 .value(quoted(&server.url))
@@ -1239,7 +1269,8 @@ pub(crate) fn choose<'s, 'c>(
                     server.unusable
                 })
                 .fixed("; name another effective server with server.url."),
-        ));
+        )
+        .with_class(server.refusal_class));
     }
     Ok(Chosen::Server(server, Choice { url, variables }))
 }

@@ -768,13 +768,16 @@ fn elect(
 fn unprofiled(
     p: &analysis::Prepared,
     unit: &analysis::Unit,
-    code: &'static str,
+    failure: &analysis::ProfileFailure,
     control: &CancellationToken,
 ) -> Stop {
+    let code = failure.code;
     match crate::pull::explained(p, unit, code, control) {
-        Ok(message) => refused_because(code, message),
+        Ok(message) => Refusal::new(code, message).with_class(failure.class),
         Err(_) if control.is_cancelled() => InvocationError::cancelled().into(),
-        Err(_) => refused_because(code, crate::pull::profile_message(code).into()),
+        Err(_) => {
+            Refusal::new(code, crate::pull::profile_message(code).into()).with_class(failure.class)
+        }
     }
 }
 
@@ -815,7 +818,8 @@ fn bound<'d, T>(
             if control.is_cancelled() {
                 Stop::from(InvocationError::cancelled())
             } else {
-                refused_because(error.code(), crate::description::source_message(&error))
+                Refusal::new(error.code(), crate::description::source_message(&error))
+                    .with_class(error.refusal_class)
                     .with_limit(error.limit)
             }
         })?;
@@ -834,7 +838,7 @@ fn bound<'d, T>(
     let profile = unit
         .profile
         .as_ref()
-        .map_err(|failure| unprofiled(&p, unit, failure.code, control))?;
+        .map_err(|failure| unprofiled(&p, unit, failure, control))?;
     // Check the static slots and any media match already required by the declaration.
     if let Some((reason, said)) = data.unusable_because(profile) {
         return Err(refused_because(reason, said));
@@ -887,7 +891,7 @@ fn preflight<T>(
     let profile = unit
         .profile
         .as_ref()
-        .map_err(|failure| unprofiled(&p, unit, failure.code, control))?;
+        .map_err(|failure| unprofiled(&p, unit, failure, control))?;
     // A member map's constants are in every call, so one a call refuses at step 3
     // refuses them all.
     let (emitted, mut totals) = constant_defects(&data, &p, profile, options, control)?;
@@ -929,7 +933,7 @@ fn prepare_request<T>(
     let profile = unit
         .profile
         .as_ref()
-        .map_err(|failure| unprofiled(&p, unit, failure.code, control))?;
+        .map_err(|failure| unprofiled(&p, unit, failure, control))?;
     // The native request, and every check that needs no context, come before any
     // challenge: a request that can be refused is refused, never challenged first.
     let native = match data.input {
@@ -1097,9 +1101,16 @@ fn content<'p>(
         .as_ref()
         .ok_or_else(|| request::body_undeclared(what))?;
     let media = data.media;
-    let (sent, mut form) = declared
-        .elect(media)
-        .ok_or_else(|| refused_because("request-media-unchosen", declared.unchosen(media)))?;
+    let (sent, mut form) = declared.elect(media).ok_or_else(|| {
+        // An invalid declaration or a mismatched binding selector is unusable.
+        // Without a selector, a supplied body can require a choice (OA31-033).
+        let class = if declared.unusable() || media.is_some() {
+            crate::RefusalClass::Unusable
+        } else {
+            crate::RefusalClass::CannotBeSent
+        };
+        crate::stop::classified("request-media-unchosen", declared.unchosen(media), class)
+    })?;
     // A media type the client's parser cannot read, such as `application/x*y`, which RFC
     // 9110 admits, is this implementation's limit.
     let parsed = crate::media::Media::parse(sent)
@@ -1185,10 +1196,7 @@ fn content<'p>(
                     .fixed(" to send this text."),
             );
         }
-        let stop = match why.class {
-            Some(class) => crate::stop::classified("body-unsendable", message, class),
-            None => refused_because("body-unsendable", message),
-        };
+        let stop = crate::stop::classified("body-unsendable", message, why.reason.class);
         stop.with_limit(why.reason.limit)
     };
     let content = crate::content::content(sent, body.view(), form, limits).map_err(unsendable)?;
@@ -1341,13 +1349,68 @@ fn unbuildable(diagnostic: &dynamic_openapi_client::Diagnostic) -> Stop {
                 .fixed(".")
         })
         .unwrap_or_default();
-    refused_because(
+    use crate::RefusalClass::*;
+    use crate::diagnostics::{Code, DiagnosticReason};
+    use dynamic_openapi_client::form::FormReason;
+    let class = match (diagnostic.code(), diagnostic.reason()) {
+        (
+            _,
+            Some(
+                DiagnosticReason::UnsupportedStyleCombination
+                | DiagnosticReason::Form(FormReason::PartMediaRequired),
+            ),
+        ) => Some(Excluded),
+        (_, Some(DiagnosticReason::Form(FormReason::PartMediaMismatch))) => Some(Unusable),
+        (
+            _,
+            Some(DiagnosticReason::Form(
+                FormReason::EmptyMultipart | FormReason::DuplicateField | FormReason::UnknownField,
+            )),
+        ) => Some(CannotBeSent),
+        (
+            _,
+            Some(
+                DiagnosticReason::AmbiguousStyleDelimiter
+                | DiagnosticReason::UnknownParameter
+                | DiagnosticReason::DuplicateParameter
+                | DiagnosticReason::MissingParameterValueDescription,
+            ),
+        ) => Some(CannotBeSent),
+        (
+            Code::Limit | Code::HostCapability | Code::UnsupportedSchema | Code::UnsupportedMedia,
+            _,
+        ) => Some(NotSupported),
+        (
+            Code::MissingInput
+            | Code::MissingBody
+            | Code::InvalidQuery
+            | Code::InvalidCredential
+            | Code::CredentialCollision
+            | Code::MissingCredential
+            | Code::CredentialOrigin
+            | Code::InvalidSelection
+            | Code::InvalidDestination,
+            _,
+        ) => Some(CannotBeSent),
+        (
+            Code::MissingReference
+            | Code::InvalidReference
+            | Code::WrongReferenceKind
+            | Code::ReferenceCycle,
+            _,
+        ) => Some(Unusable),
+        // Some client codes, such as UnsupportedValue, cover both a kind exclusion and
+        // a limitation of its writer. They do not identify one OA31-135 cause.
+        _ => None,
+    };
+    Refusal::new(
         "request-unbuildable",
         Message::from("The client cannot build the request from the values given: it reports \"")
             .value(diagnostic)
             .fixed("\".")
             .part(&setting),
     )
+    .with_class(class)
     .with_limit(crate::diagnostic::client_limit(diagnostic))
 }
 
@@ -1413,6 +1476,23 @@ mod tests {
     }
 
     #[test]
+    fn client_preparation_reports_known_limits_and_preserves_an_undetermined_cause() {
+        use crate::{Diagnostic, RefusalClass, diagnostics::Code};
+        for (code, expected) in [
+            (Code::Limit, Some(RefusalClass::NotSupported)),
+            (Code::MissingInput, Some(RefusalClass::CannotBeSent)),
+            (Code::MissingReference, Some(RefusalClass::Unusable)),
+            (Code::UnsupportedValue, None),
+        ] {
+            let Stop::Refused(why) = unbuildable(&Diagnostic::new(code)) else {
+                panic!("expected a preparation refusal")
+            };
+            assert_eq!(why.class(), expected);
+            crate::test_reason::check_class(&why);
+        }
+    }
+
+    #[test]
     fn an_unbuildable_request_marks_the_native_diagnostic_and_its_setting() {
         let document = dynamic_openapi_client::Document::parse(
             r#"{"openapi":"3.1.2","servers":[{"url":"https://example.test/{zone}",
@@ -1430,6 +1510,7 @@ mod tests {
             panic!("expected refusal")
         };
         assert_eq!(why.code(), "request-unbuildable");
+        assert_eq!(why.class(), Some(crate::RefusalClass::CannotBeSent));
         assert_eq!(
             crate::test_reason::refusal_values(&why),
             [diagnostic.to_string().as_str(), "server.variables.zone"]

@@ -729,7 +729,7 @@ fn checked<'n>(
                         .fixed(" cannot be sent because ")
                         .fixed(unsent.why)
                         .fixed("."),
-                    crate::RefusalClass::Excluded,
+                    unsent.class,
                 ));
             }
             let reason = Message::from("The ")
@@ -739,17 +739,11 @@ fn checked<'n>(
                 .fixed(" is declared, but a value for it cannot be sent: ")
                 .fixed(unsent.why)
                 .fixed(". Leave it out of the request.");
-            if matches!(
-                *unsent,
-                crate::analysis::UNSENT_CODING_HEADER | crate::analysis::UNSENT_MISSING_DESCRIPTION
-            ) {
-                return Err(crate::stop::classified(
-                    "parameter-unsendable",
-                    reason,
-                    crate::RefusalClass::CannotBeSent,
-                ));
-            }
-            return Err(refused_because("parameter-unsendable", reason));
+            return Err(crate::stop::classified(
+                "parameter-unsendable",
+                reason,
+                unsent.class,
+            ));
         }
         if content.is_none()
             && *location == "cookie"

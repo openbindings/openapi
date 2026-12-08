@@ -374,9 +374,8 @@ pub(crate) fn urlencoded(
         match plan {
             Plan::Styled(encoding) => {
                 if styled_fields(name, value, &encoding, limits, &mut out).is_none() {
-                    let why = style_failure(&encoding, value);
-                    let class = why.class;
-                    return Err(failed(&out, why).classified(class));
+                    let why = style_failure(&encoding, value, limits);
+                    return Err(failed(&out, why));
                 }
             }
             Plan::Media { declared, kind, .. } => {
@@ -389,10 +388,7 @@ pub(crate) fn urlencoded(
                         out.budget.remaining(),
                         true,
                     )
-                    .map_err(|reason| {
-                        Unsendable::member(name, reason)
-                            .classified(crate::RefusalClass::CannotBeSent)
-                    })?;
+                    .map_err(|reason| Unsendable::member(name, reason))?;
                     check_text(&piece, name, false)?;
                     let written = out.field().and_then(|()| {
                         out.serialized(name.as_bytes())?;
@@ -414,12 +410,40 @@ fn deep_object(encoding: &Value) -> bool {
         .get("style")
         .is_some_and(|s| s.as_str() == Some("deepObject"))
 }
-fn style_failure(encoding: &Value, value: JsonRef<'_>) -> ValueProblem {
+fn style_failure(encoding: &Value, value: JsonRef<'_>, limits: &Limits) -> ValueProblem {
+    if encoding
+        .get("allowReserved")
+        .is_some_and(|v| v.as_bool().is_none())
+        || encoding
+            .get("explode")
+            .is_some_and(|v| v.as_bool().is_none())
+        || encoding.get("style").is_some_and(|v| {
+            !matches!(
+                v.as_str(),
+                Some("form" | "deepObject" | "spaceDelimited" | "pipeDelimited")
+            )
+        })
+    {
+        return ValueProblem {
+            class: crate::RefusalClass::Unusable,
+            ..STYLED.into()
+        };
+    }
     if deep_object(encoding) && value.kind() != JsonKind::Object {
         return ValueProblem::excluded("deepObject takes an object (OA31-059)");
     }
     let style = encoding.get("style");
     let style = style.as_ref().and_then(Value::as_str).unwrap_or("form");
+    let explode = encoding
+        .get("explode")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(style == "form");
+    if (style == "deepObject" && !explode)
+        || (matches!(style, "pipeDelimited" | "spaceDelimited")
+            && (explode || !matches!(value.kind(), JsonKind::Array | JsonKind::Object)))
+    {
+        return ValueProblem::excluded(STYLED);
+    }
     let nested = |value: JsonRef<'_>| match value.kind() {
         JsonKind::Array => Some("an array"),
         JsonKind::Object => Some("an object"),
@@ -453,6 +477,20 @@ fn style_failure(encoding: &Value, value: JsonRef<'_>) -> ValueProblem {
                     .fixed(" cannot write (OA31-059)"),
             );
         }
+    }
+    let too_long = |v: JsonRef<'_>| {
+        v.as_number()
+            .is_some_and(|n| n.canonical_text(limits.number_conversion_chars).is_none())
+    };
+    if too_long(value)
+        || value
+            .elements()
+            .is_some_and(|mut items| items.any(too_long))
+        || value
+            .members()
+            .is_some_and(|mut members| members.any(|m| too_long(m.value)))
+    {
+        return ValueProblem::limited("limits.number_conversion_chars", STYLED.into());
     }
     STYLED.into()
 }
@@ -508,6 +546,7 @@ pub(crate) fn multipart(
         // Each plan of one of the member's parts reads its Encoding `headers`.
         let (headers, resolved) = encoding_headers(form.encoding, name).ok_or_else(|| {
             Unsendable::member(name, "its Encoding Object's headers is not an object")
+                .classified(crate::RefusalClass::Unusable)
         })?;
         let (declared, kind, client, style_octets) = match plan {
             Plan::Media {
@@ -528,12 +567,10 @@ pub(crate) fn multipart(
                     ascii_default,
                 )
                 .map_err(|reason| match reason {
-                    Some(reason) => Unsendable::member(name, reason)
-                        .classified(crate::RefusalClass::CannotBeSent),
+                    Some(reason) => Unsendable::member(name, reason),
                     None => {
-                        let why = style_failure(&encoding, value);
-                        let class = why.class;
-                        failed(&budget, &charges, why).classified(class)
+                        let why = style_failure(&encoding, value, limits);
+                        failed(&budget, &charges, why)
                     }
                 })?;
                 if let Some(exact) = styled {
@@ -559,7 +596,7 @@ pub(crate) fn multipart(
             }
         };
         if !part_name(name) {
-            return Err(Unsendable::member(name, PART_NAME));
+            return Err(Unsendable::member(name, part_name_problem(name)));
         }
         let mut parts = Vec::new();
         for (item, kind) in items(value, kind) {
@@ -571,15 +608,13 @@ pub(crate) fn multipart(
                 budget.remaining(),
                 false,
             )
-            .map_err(|reason| {
-                Unsendable::member(name, reason).classified(crate::RefusalClass::CannotBeSent)
-            })?;
+            .map_err(|reason| Unsendable::member(name, reason))?;
             check_text(&piece, name, ascii_default)?;
             if !piece.binary() && !client_charset(&piece.media) {
                 return Err(Unsendable::member(
                     name,
                     "the client writes a part's text only in UTF-8, and its media type names another charset",
-                ));
+                ).classified(crate::RefusalClass::NotSupported));
             }
             let media = (!style_octets).then_some(piece.media.as_str());
             let media_len = media.map_or(0, str::len);
@@ -676,7 +711,7 @@ pub(crate) fn multipart(
                     return Err(Unsendable::member(
                         name,
                         "under OAS's default media type, the client would give its part another media type than the kind does",
-                    ));
+                    ).classified(crate::RefusalClass::NotSupported));
                 }
             }
             parts.push(MediaPart {
@@ -1055,6 +1090,14 @@ fn part_name(name: &str) -> bool {
         .all(|b| (0x20..0x7F).contains(&b) && !matches!(b, b'"' | b'\\'))
 }
 
+fn part_name_problem(name: &str) -> ValueProblem {
+    if name.bytes().any(|b| !(0x20..0x7f).contains(&b)) {
+        ValueProblem::excluded(PART_NAME)
+    } else {
+        PART_NAME.into()
+    }
+}
+
 const MULTIPART_ASCII: &str = "it holds non-ASCII text without a charset, and the form's _charset_ sets the default to US-ASCII (OA31-074). Declare charset=utf-8 on the part or use UTF-8 as the form default";
 
 /// A style-branch `multipart/form-data` member's exact value for the client to serialize,
@@ -1066,7 +1109,7 @@ const MULTIPART_ASCII: &str = "it holds non-ASCII text without a charset, and th
 /// pair's value is charged as it is produced, so nothing past a limit is built. Its content
 /// is the value's UTF-8 octets, which a part without `Content-Type` carries in the form's
 /// charset (OA31-077, RFC 7578 sections 4.4 and 5.1.2). `Ok(None)` when the member emits
-/// no pair. The error carries a specific reason for a charset conflict.
+/// no pair. The error identifies a refused part name, charset or client limit when known.
 fn styled_parts(
     name: &str,
     value: JsonRef<'_>,
@@ -1075,7 +1118,7 @@ fn styled_parts(
     budget: &mut Budget<'_>,
     charges: &mut Charges,
     ascii_default: bool,
-) -> Result<Option<Value>, Option<&'static str>> {
+) -> Result<Option<Value>, Option<ValueProblem>> {
     let attempts = limits.boundary_attempts;
     let deep = encoding
         .get("style")
@@ -1084,7 +1127,7 @@ fn styled_parts(
     // 4,096 octets of the name it checks for brackets, charged with the first pair.
     let mut walk = 1usize.saturating_add(if deep { units(name.len()) } else { 0 });
     let mut emitted = false;
-    let mut charset_refused = false;
+    let mut problem = None;
     // The part being charged: its emitted name's octets, its pieces so far, the units of its
     // content's writes, and whether a space or pipe delimiter is looked for in each piece.
     let (mut emitted_name, mut pieces, mut written, mut spaced) = (0usize, 0usize, 0usize, false);
@@ -1097,7 +1140,11 @@ fn styled_parts(
                 ..
             } => {
                 let key_text = key.unwrap_or_default();
-                if !part_name(name) || !part_name(key_text) {
+                if let Some(invalid) = [name, key_text].into_iter().find(|part| !part_name(part)) {
+                    problem = Some(ValueProblem {
+                        message: STYLED.into(),
+                        ..part_name_problem(invalid)
+                    });
                     return None;
                 }
                 let brackets = if key.is_some() { 2 } else { 0 };
@@ -1122,7 +1169,7 @@ fn styled_parts(
             }
             Emitted::Piece(piece, _) => {
                 if ascii_default && !piece.is_ascii() {
-                    charset_refused = true;
+                    problem = Some(MULTIPART_ASCII.into());
                     return None;
                 }
                 // Each piece after the first follows a delimiter, one octet written alone.
@@ -1157,7 +1204,7 @@ fn styled_parts(
         }
         Some(())
     })
-    .ok_or_else(|| charset_refused.then_some(MULTIPART_ASCII))?;
+    .ok_or(problem)?;
     if !emitted {
         return Ok(None);
     }
@@ -1170,10 +1217,25 @@ fn styled_parts(
         limits.depth,
         limits.document_bytes,
     )
-    .map_err(|_| None)?;
+    .map_err(|why| {
+        Some(match why {
+            Unwritten::Depth => ValueProblem::limited("limits.depth", STYLED.into()),
+            Unwritten::Length => ValueProblem::limited("limits.document_bytes", STYLED.into()),
+            Unwritten::Numeral => {
+                ValueProblem::limited("limits.number_conversion_chars", STYLED.into())
+            }
+            Unwritten::Undecoded => STYLED.into(),
+        })
+    })?;
     Value::parse(text.as_bytes(), limits.clone())
         .map(Some)
-        .map_err(|_| None)
+        .map_err(|why| {
+            Some(ValueProblem {
+                class: crate::RefusalClass::NotSupported,
+                limit: crate::diagnostic::client_limit(&why),
+                message: STYLED.into(),
+            })
+        })
 }
 
 /// What a media-branch member contributes in order: an array's items, each with the kind
@@ -1218,8 +1280,10 @@ fn check_text(piece: &Piece, name: &str, ascii_default: bool) -> Result<(), Unse
     if piece.binary() {
         return Ok(());
     }
-    let media = Media::parse(&piece.media)
-        .ok_or_else(|| Unsendable::member(name, "its media type does not parse"))?;
+    let media = Media::parse(&piece.media).ok_or_else(|| {
+        Unsendable::member(name, "its media type does not parse")
+            .classified(crate::RefusalClass::Unusable)
+    })?;
     if media.row() != crate::media::Row::Text {
         return Ok(());
     }
@@ -1250,7 +1314,10 @@ fn plan<'a>(
     let members = body.members().ok_or_else(|| {
         Unsendable::body("a form body is an object, and the body is not one (OA31-073)")
     })?;
-    let (rules, schema, properties) = readable(form, multipart).map_err(Unsendable::body)?;
+    let (rules, schema, properties) = readable(form, multipart).map_err(|reason| {
+        Unsendable::body(reason)
+            .classified(form.unreadable.unwrap_or(crate::RefusalClass::Unusable))
+    })?;
     // Nothing past `form_fields` members that send something is listed.
     let mut sending = Vec::new();
     for member in members {
@@ -1298,12 +1365,24 @@ fn plan<'a>(
             || selected(schema, property.as_ref(), rules),
         )
         .map_err(|why| {
-            let unsendable = Unsendable::member(name, why);
-            match why {
-                CONFLICTED_DEFAULT => unsendable.classified(crate::RefusalClass::CannotBeSent),
-                PART_MEDIA_REQUIRED => unsendable.classified(crate::RefusalClass::Excluded),
-                _ => unsendable,
-            }
+            use crate::RefusalClass::*;
+            let class = match why {
+                CONFLICTED_DEFAULT => CannotBeSent,
+                PART_MEDIA_REQUIRED | CODED | BYTE_FORMAT => Excluded,
+                UNRESOLVED | ENCODINGS => Unusable,
+                CONTENT_TYPE
+                    if form
+                        .encoding
+                        .and_then(|e| e.get(name)?.get("contentType"))
+                        .as_ref()
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| needs_part_media(&media::list(t))) =>
+                {
+                    Excluded
+                }
+                _ => NotSupported,
+            };
+            Unsendable::member(name, why).classified(class)
         })?;
         out.push((name, value, plan));
     }
@@ -1319,7 +1398,7 @@ fn readable(
     multipart: bool,
 ) -> Result<(Rules, Option<&Value>, Option<Value>), &'static str> {
     let rules = form.rules(multipart);
-    if form.unreadable {
+    if form.unreadable.is_some() {
         return Err(UNREAD_SCHEMA);
     }
     if form.schema.is_some_and(|s| referenced(s, form.openapi30)) {
@@ -3171,7 +3250,7 @@ mod tests {
     fn form<'a>(schema: Option<&'a Value>, encoding: Option<&'a Value>) -> Form<'a> {
         Form {
             schema,
-            unreadable: false,
+            unreadable: None,
             dialect: false,
             encoding,
             openapi30: false,
@@ -3195,7 +3274,7 @@ mod tests {
         assert!(
             matches!(&error.subject, crate::content::BodySubject::Member(name) if name == "note")
         );
-        assert_eq!(error.class, Some(crate::RefusalClass::CannotBeSent));
+        assert_eq!(error.reason.class, crate::RefusalClass::CannotBeSent);
         assert!(error.reason.message.contains("_charset_"));
         assert!(urlencoded(body.view(), form(Some(&schema), None), &limits).is_ok());
     }
@@ -3450,7 +3529,7 @@ mod tests {
             let encoding = Value::parse(media["encoding"].to_string(), Limits::default()).unwrap();
             let form = Form {
                 schema: Some(&schema),
-                unreadable: false,
+                unreadable: None,
                 dialect: false,
                 encoding: Some(&encoding),
                 openapi30: version.starts_with("3.0"),
@@ -3494,7 +3573,7 @@ mod tests {
         let empty = Value::parse("{}", Limits::default()).unwrap();
         let form = Form {
             schema: Some(&schema),
-            unreadable: false,
+            unreadable: None,
             dialect: false,
             encoding: Some(&empty),
             openapi30: false,
@@ -3542,7 +3621,7 @@ mod tests {
         let encoding = Value::parse(media["encoding"].to_string(), Limits::default()).unwrap();
         let form = Form {
             schema: Some(&schema),
-            unreadable: false,
+            unreadable: None,
             dialect: false,
             encoding: Some(&encoding),
             openapi30: false,
@@ -3573,7 +3652,7 @@ mod tests {
         .unwrap();
         let coded = Form {
             schema: Some(&coded),
-            unreadable: false,
+            unreadable: None,
             dialect: false,
             encoding: None,
             openapi30: false,

@@ -100,73 +100,7 @@ pub(crate) fn refused_because(reason: &'static str, message: Message) -> Stop {
 
 impl Refusal {
     pub(crate) fn new(reason: &'static str, message: Message) -> Self {
-        use RefusalClass::*;
-        let class = match reason {
-            "binding-data-invalid"
-            | "source-data-invalid"
-            | "document-required"
-            | "location-invalid"
-            | "yaml-merge-key"
-            | "document-admission" => Some(NotValid),
-            "location-document-unusable"
-            | crate::analysis::DECLARATION_UNUSABLE
-            | "target-absent"
-            | "member-map-unusable"
-            | "header-parameter-unusable"
-            | "media-unmatched"
-            | "part-media-unmatched"
-            | "response-media-unmatched"
-            | "security-unusable"
-            | "server-unusable"
-            | crate::pull::BODY_DIALECT => Some(Unusable),
-            "unqualified-description"
-            | "parameter-style-unusable"
-            | "security-scheme-excluded"
-            | "server-scheme-excluded"
-            | crate::pull::MEDIA_EXCLUDED => Some(Excluded),
-            "transport-refused"
-            | "result-limit"
-            | "input-limit"
-            | "target-limit"
-            | "context-limit"
-            | "parameter-limit"
-            | "challenge-limit"
-            | "caller-base-url-refused"
-            | "adaptation-unimplemented"
-            | "request-media-unimplemented"
-            | "server-needs-base-url"
-            | "unsupported-kind"
-            | "document-retrieval-unimplemented"
-            | "location-unsupported"
-            | "source-limit"
-            | "document-limit"
-            | "description-limit" => Some(NotSupported),
-            "second-input"
-            | "input-not-native"
-            | "input-duplicate-name"
-            | "parameter-required-absent"
-            | "body-required-absent"
-            | "body-undeclared"
-            | "parameter-undeclared"
-            | "header-parameter-repeated"
-            | "path-segment-empty"
-            | "path-dot-segment"
-            | "path-concrete-collision"
-            | "target-unserialized"
-            | "context-security-invalid"
-            | "context-credentials-invalid"
-            | "credentials-origin-invalid"
-            | "context-server-invalid"
-            | "base-url-invalid"
-            | "server-variables-unadmitted"
-            | "server-url-unsendable"
-            | "credential-collision"
-            | "credential-form-invalid"
-            | "credential-absent"
-            | "credential-unsendable" => Some(CannotBeSent),
-            // These and client diagnoses can summarize several different causes.
-            _ => None,
-        };
+        let class = default_class(reason);
         Self {
             code: reason,
             class,
@@ -181,16 +115,110 @@ impl Refusal {
             },
         }
     }
+    pub(crate) fn with_class(mut self, class: Option<RefusalClass>) -> Stop {
+        self.class = class;
+        Stop::Refused(self)
+    }
 }
 
+/// The class for a reason whose cause is known without the request.
+pub(crate) fn default_class(reason: &str) -> Option<RefusalClass> {
+    use RefusalClass::*;
+    match reason {
+        "binding-data-invalid"
+        | "missing-source-data"
+        | "expected-object"
+        | "document-invalid"
+        | "duplicate-member"
+        | "invalid-member-name"
+        | "undefined-member"
+        | "source-data-invalid"
+        | "document-required"
+        | "location-invalid"
+        | "yaml-merge-key"
+        | "document-admission" => Some(NotValid),
+        "location-document-unusable"
+        | crate::analysis::DECLARATION_UNUSABLE
+        | crate::analysis::PARAMETER_REPEATED
+        | crate::analysis::TEMPLATE_UNMATCHED
+        | "ambiguous-path-item-merge"
+        | "path-template-ambiguous"
+        | "path-dot-segment-unusable"
+        | "operation-responses-absent"
+        | "response-declaration-unusable"
+        | "response-media-key-unusable"
+        | "cookie-parameter-unusable"
+        | "security-alternative-unusable"
+        | "security-scheme-excluded"
+        | "target-absent"
+        | "member-map-unusable"
+        | "header-parameter-unusable"
+        | "media-unmatched"
+        | "part-media-unmatched"
+        | "response-media-unmatched"
+        | "security-unusable"
+        | "server-unusable"
+        | crate::pull::BODY_DIALECT => Some(Unusable),
+        "unqualified-description"
+        | "parameter-style-unusable"
+        | "server-scheme-excluded"
+        | crate::pull::MEDIA_EXCLUDED => Some(Excluded),
+        "transport-refused"
+        | "result-limit"
+        | "input-limit"
+        | "target-limit"
+        | "context-limit"
+        | "parameter-limit"
+        | "challenge-limit"
+        | "caller-base-url-refused"
+        | "adaptation-unimplemented"
+        | "request-media-unimplemented"
+        | "server-needs-base-url"
+        | "unsupported-kind"
+        | "document-retrieval-unimplemented"
+        | "location-unsupported"
+        | "source-limit"
+        | "document-limit"
+        | "poisoned-cache"
+        | "literal-unicode-path-unimplemented"
+        | "unqualified-method"
+        | "parameter-representation-unimplemented"
+        | "security-unimplemented"
+        | "description-limit" => Some(NotSupported),
+        "second-input"
+        | "path-key-unusable"
+        | "parameter-name-unusable"
+        | "parameter-unsendable"
+        | crate::analysis::TRACE_UNSENDABLE
+        | "input-not-native"
+        | "input-duplicate-name"
+        | "parameter-required-absent"
+        | "body-required-absent"
+        | "body-undeclared"
+        | "parameter-undeclared"
+        | "header-parameter-repeated"
+        | "path-segment-empty"
+        | "path-dot-segment"
+        | "path-concrete-collision"
+        | "target-unserialized"
+        | "context-security-invalid"
+        | "context-credentials-invalid"
+        | "credentials-origin-invalid"
+        | "context-server-invalid"
+        | "base-url-invalid"
+        | "server-variables-unadmitted"
+        | "server-url-unsendable"
+        | "credential-collision"
+        | "credential-form-invalid"
+        | "credential-absent"
+        | "credential-unsendable" => Some(CannotBeSent),
+        // These and client diagnoses can summarize several different causes.
+        _ => None,
+    }
+}
 /// Record a class for a reason shared by refusals with different causes.
 pub(crate) fn classified(reason: &'static str, message: Message, class: RefusalClass) -> Stop {
-    Stop::Refused(Refusal {
-        code: reason,
-        class: Some(class),
-        limit: None,
-        message: Some(message),
-    })
+    Refusal::new(reason, message).with_class(Some(class))
 }
 impl Stop {
     pub(crate) fn with_limit(mut self, limit: Option<&'static str>) -> Self {
@@ -226,3 +254,7 @@ impl From<Stop> for InvocationError {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/refusal_codes.rs"]
+mod refusal_codes;

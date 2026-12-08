@@ -87,7 +87,6 @@ pub(crate) enum BodySubject {
 pub(crate) struct Unsendable {
     pub subject: BodySubject,
     pub reason: ValueProblem,
-    pub class: Option<crate::RefusalClass>,
 }
 impl Unsendable {
     /// The body as a whole cannot be sent.
@@ -95,18 +94,16 @@ impl Unsendable {
         Self {
             subject: BodySubject::Body,
             reason: reason.into(),
-            class: None,
         }
     }
     pub fn empty_multipart() -> Self {
         Self {
             subject: BodySubject::EmptyMultipart,
             reason: "the form has no part".into(),
-            class: Some(crate::RefusalClass::CannotBeSent),
         }
     }
     pub fn classified(mut self, class: crate::RefusalClass) -> Self {
-        self.class = Some(class);
+        self.reason.class = class;
         self
     }
     /// The body member `name` cannot be sent.
@@ -114,7 +111,6 @@ impl Unsendable {
         Self {
             subject: BodySubject::Member(name.to_owned()),
             reason: reason.into(),
-            class: None,
         }
     }
 }
@@ -134,20 +130,21 @@ pub(crate) fn charset(
     charset: Option<&str>,
     ascii: bool,
     utf8_by_default: bool,
-) -> Option<&'static str> {
+) -> Option<ValueProblem> {
     match charset {
         Some("utf-8") => None,
         Some("us-ascii") if ascii => None,
         None if utf8_by_default || ascii => None,
         Some("us-ascii") => {
-            Some("it holds non-ASCII text, which charset=us-ascii cannot carry (OA31-074)")
+            Some("it holds non-ASCII text, which charset=us-ascii cannot carry (OA31-074)".into())
         }
-        None => {
-            Some("it holds non-ASCII text, which needs charset=utf-8 in the media type (OA31-074)")
-        }
-        Some(_) => Some(
-            "its media type names a charset other than utf-8 or us-ascii, which cannot be sent (OA31-074)",
+        None => Some(
+            "it holds non-ASCII text, which needs charset=utf-8 in the media type (OA31-074)"
+                .into(),
         ),
+        Some(_) => Some(ValueProblem::excluded(
+            "its media type names a charset other than utf-8 or us-ascii, which cannot be sent (OA31-074)",
+        )),
     }
 }
 
@@ -190,8 +187,10 @@ pub(crate) fn content(
     form: Form<'_>,
     limits: &Limits,
 ) -> Result<Content, Unsendable> {
-    let media = Media::parse(sent)
-        .ok_or_else(|| Unsendable::body("this implementation does not read its media type"))?;
+    let media = Media::parse(sent).ok_or_else(|| {
+        Unsendable::body("this implementation does not read its media type")
+            .classified(crate::RefusalClass::NotSupported)
+    })?;
     let limit = limits.body_bytes;
     let whole = |reason: ValueProblem| Unsendable::body(reason);
     match row(&media) {
@@ -206,23 +205,17 @@ pub(crate) fn content(
                     Content::Octets(octets)
                 }
             })
-            .map_err(|reason| whole(reason).classified(if body.as_str().is_some_and(|text| text.len() > limit) {
-                crate::RefusalClass::NotSupported
-            } else if media.parameter("charset").is_some_and(|name| !matches!(name, "utf-8" | "us-ascii")) {
-                crate::RefusalClass::Excluded
-            } else {
-                crate::RefusalClass::CannotBeSent
-            })),
+            .map_err(whole),
         Row::Binary => decoded(body, limit, limit)
             .map(Content::Octets)
-            .map_err(|reason| whole(reason).classified(crate::RefusalClass::CannotBeSent)),
+            .map_err(whole),
         Row::Form => crate::form::urlencoded(body, form, limits)
             .map(|text| Content::Octets(text.into_bytes())),
         // The client frames multipart content only in UTF-8.
         Row::Multipart if !crate::form::client_charset(sent) => Err(whole(
             "the client writes multipart content only in UTF-8, and the media type names another charset"
                 .into(),
-        )),
+        ).classified(crate::RefusalClass::NotSupported)),
         Row::Multipart => crate::form::multipart(body, form, limits).map(|(fields, attempt)| {
             if let Some(attempt) = attempt {
                 let (bytes, boundary) = crate::form::frame_parts(fields, attempt);
@@ -253,7 +246,7 @@ fn text(media: &Media, body: JsonRef<'_>, limit: usize) -> Result<Vec<u8>, Value
     }
     let utf8_by_default = unlabelled_utf8(media);
     if let Some(reason) = charset(media.parameter("charset"), text.is_ascii(), utf8_by_default) {
-        return Err(reason.into());
+        return Err(reason);
     }
     if utf8_by_default
         && !text.is_ascii()
