@@ -39,7 +39,7 @@
   The default in 3.1.2 remains text. Pull gives the legacy binary note only
   when the annotated string or array item takes the text default.
 
-- Pin openapi-client to `add4b6be` for its exact parser with `serde_json` 1.0.157 (openapi-client#110).
+- Pin openapi-client to `1e578948` for opt-in native gzip decoding and the connection-closure detail (openapi-client#111).
 
 - Lock `serde_json` to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
 
@@ -238,7 +238,7 @@
   and qualifies a parameter named `payload` by location. An existing
   `"body": "body"` map is kept and judged as authored.
 
-- Pin the SDK to `10ac6642` for its `serde_json` 1.0.157 lockfile update (sdk#139).
+- Pin the SDK to `82fac725` for branch evidence within the shared problem budget on failed anyOf and oneOf unions (sdk#140).
 
 - For an unmatched target, pull lists new bindings with the same input and output
   in `details.renameCandidates`. Adding a candidate's operation key as an alias
