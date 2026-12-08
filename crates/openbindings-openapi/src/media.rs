@@ -436,12 +436,6 @@ impl ResponseMedia {
             .filter_map(|key| {
                 let media = Media::parse(key)?;
                 let rank = media.type_rank(&received)?;
-                if media
-                    .parameter("charset")
-                    .is_some_and(|value| !has_parameter("charset", value))
-                {
-                    return None;
-                }
                 let count = media
                     .parameters()
                     .filter(|(name, value)| has_parameter(name, value))

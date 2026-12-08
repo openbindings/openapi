@@ -3251,8 +3251,18 @@ async fn a_media_mismatch_uses_the_status_declaration_and_the_projected_outputs(
                 "Remove responseMedia to accept the declared media that share this output.",
             ),
             ("same", 200, "text/csv", undeclared),
-            ("charset", 200, "text/plain; charset=iso-8859-1", undeclared),
-            ("charset", 200, "text/plain", undeclared),
+            (
+                "charset",
+                200,
+                "text/plain; charset=iso-8859-1",
+                "its charset is neither utf-8 nor us-ascii (OA31-074) (OA31-121).",
+            ),
+            (
+                "charset",
+                200,
+                "text/plain",
+                r#"Set responseMedia to "text/plain" and check the operation's output."#,
+            ),
             (
                 "profile",
                 200,
@@ -3303,7 +3313,9 @@ async fn a_media_mismatch_uses_the_status_declaration_and_the_projected_outputs(
                 );
                 let message = diagnostic.to_string();
                 assert!(
-                    message.contains(received) && message.ends_with(remedy),
+                    message.contains(received) && message.ends_with(if *selected == "text/plain; charset=utf-8" && received == "text/plain" {
+                        r#"Only the media parameters differ. To accept this response, set responseMedia to "text/plain"."#
+                    } else { remedy }),
                     "{message}"
                 );
             }
@@ -3394,7 +3406,7 @@ async fn pull_keeps_a_broader_response_media_and_the_service_can_send_a_new_prof
             openbindings_openapi::CODE_RESPONSE
         );
         let message = why.unwrap().to_string();
-        assert!(message.contains(&format!(r#"Only the media parameters differ. To accept this response, keep "{shorter}" as the binding's responseMedia"#)), "{message}");
+        assert!(message.contains(&format!(r#"Only the media parameters differ. To accept this response, set responseMedia to "{shorter}""#)), "{message}");
         for choice in [shorter, "application/json"] {
             let held = edit(
                 &doc.document,
