@@ -2048,7 +2048,7 @@ async fn an_omission_explains_the_unusable_effective_servers() {
         let document = description(
             version,
             json!({"/agent":{"get":{"servers":[
-            {"url":"https://{agent_url}","variables":{"agent_url":{"default":"{your-agent-url}"}}},
+            {"url":"https://{agent_url}","variables":{"agent_url":{"default":"agent.test?q"}}},
             {"url":"https://example.test/{unknown}"}
         ],"responses":empty()}}}),
             json!({}),
@@ -2056,7 +2056,7 @@ async fn an_omission_explains_the_unusable_effective_servers() {
         let row = omitted(&report(kind, &document).await, "/paths/~1agent/get");
         let message = row["message"].as_str().unwrap();
         assert!(
-            message.contains(r#"The server "https://{agent_url}" cannot be used: a server variable default contains a brace (OA31-091, OA31-093)."#),
+            message.contains(r#"The server "https://{agent_url}" cannot be used: its URL with its defaults holds a query or fragment (OA31-090)."#),
             "{message}"
         );
         assert!(

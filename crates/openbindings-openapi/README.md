@@ -620,7 +620,11 @@ defect, the default is inserted when nothing is supplied, and a supplied value i
 when the `enum` lists it or it equals the default. An operation none of whose effective servers can be
 used, and none of which needs a base URL, is implementation-unsupported
 (`openbindings.openapi.server-profile-unimplemented`). The omission names each distinct server URL
-and explains which template, variable declaration, default, or URL prevents its use. An exception applies when every one of them names a
+and explains which template, variable declaration, default, or URL prevents its use.
+A well-formed template whose defaults give an unsendable URL is still offered unless the
+default expansion contains a query or fragment (OA31-090). A call using an unsendable
+default names the `server.variables` members that replace the defaults.
+An exception applies when every one of them names a
 scheme other than `http` or `https` as written. The kinds exclude such servers (OA31-132),
 but a caller's `server.baseUrl` replaces the effective servers (OA31-088), so such an
 operation is offered: a call with a base URL of the caller's own goes there, and one

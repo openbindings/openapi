@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- Pull offers a server template whose defaults cannot be sent. The refusal names the context variables that replace the defaults. A default with a query or fragment still makes the server unusable (OA31-090).
+
 - Malformed boolean declarations identify the value read for path parameters, form encodings, and multipart headers.
 
 - Kind descriptions show input and output member maps with a constant query value and a response header.
