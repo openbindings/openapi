@@ -271,9 +271,9 @@ native hosts retain `Send` when their futures and captured state are `Send`.
 
 ## Kind contract
 
-The OpenAPI 3.1 kind follows `openbindings.openapi-3.1@1` at `88c24c66` on the
-specification's `release/0.2` branch (spec#215). The 3.0 kind follows
-`openbindings.openapi-3.0@1` at `e53e557e` (spec#216). Its rule OA30-003 incorporates
+The OpenAPI 3.1 kind follows `openbindings.openapi-3.1@1` at `3c0330ac` on the
+specification's `release/0.2` branch (spec#217). The 3.0 kind follows
+`openbindings.openapi-3.0@1` at `b1056b39` (spec#218). Its rule OA30-003 incorporates
 OA31-003 to OA31-135 from that 3.1 revision, with the differences the 3.0 document
 specifies.
 
@@ -286,8 +286,8 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus runs beside
 it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 472 vectors give 405 passes and 66 refusals, with 1 known difference,
-and the 3.0 delta corpus's 79 vectors give 77 passes and 2 refusals. Every vector that does not pass is listed with its reason in
+the 3.1 corpus's 476 vectors give 408 passes and 67 refusals, with 1 known difference,
+and the 3.0 delta corpus's 83 vectors give 81 passes and 2 refusals. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` or `tests/fixtures/conformance-30/COVERAGE.txt`.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
 the challenge's schema requires, proceeds: it is not refused, and its request goes to the

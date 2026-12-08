@@ -50,8 +50,8 @@ implements no published OpenAPI binding standard. The kinds follow the third rev
 the project's candidate `openbindings.openapi-3.1@1` text, and its conformance corpora run
 as tests, which keep these totals current. The coverage files record profile refusals and
 known differences.
-the 3.1 corpus's 472 vectors give 405 passes and 66 refusals, with 1 known difference,
-and the 3.0 delta corpus's 79 vectors give 77 passes and 2 refusals.
+the 3.1 corpus's 476 vectors give 408 passes and 67 refusals, with 1 known difference,
+and the 3.0 delta corpus's 83 vectors give 81 passes and 2 refusals.
 
 The finite profile admits GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS and anonymous bodyless TRACE for OpenAPI 3.0
 and 3.1, supplied references, declared servers with variables or a caller's base URL,
