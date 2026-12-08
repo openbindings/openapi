@@ -2690,6 +2690,15 @@ impl<'a> Pull<'a> {
                         message.push_str(" The operation's output also leaves out the other declared success response headers.");
                     }
                 }
+                let code = if *code == projection::SCHEMA_LOSS
+                    && needs
+                        .as_ref()
+                        .is_some_and(|needs| !needs.resources.is_empty())
+                {
+                    "referenced-resource-missing"
+                } else {
+                    code
+                };
                 let mut loss = BTreeMap::from([
                     ("reasonCode", text(&crate::qualified(code))?),
                     ("message", text(&message)?),

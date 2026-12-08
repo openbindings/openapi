@@ -1806,8 +1806,8 @@ supplies external resources through `Options::resources` (OA31-016).
 An omission names missing resources for the declarations its target depends on. These
 include its parameters at both levels and their schemas, its request body and its media's
 schemas, its Response Objects and the security schemes its requirements name.
-A `schema-not-projected` disclosure names what the schemas
-it left out need, and a `request-body-not-sendable` one what the request body needs. Each
+A `referenced-resource-missing` disclosure names the files needed to project
+a schema. A `request-body-not-sendable` disclosure names what the request body needs. Each
 resource is named by its absolute URI, resolved against the base of the document or
 schema holding the reference (OA31-019), with its fragment and without userinfo. The report gives the source pointer. Each loss or omission that names missing files also lists
 their fragment-free URIs in `details.inventory.requiredResources`. A relative file with no

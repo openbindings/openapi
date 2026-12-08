@@ -971,7 +971,7 @@ async fn what_an_unresolved_reference_needs_is_named_by_its_absolute_uri() {
             "https://specs.example.test/api/v1/note.json",
             "/paths/~1drafts/post/requestBody/content/multipart~1form-data/schema/properties/text/$ref",
         );
-        let faction_loss = loss(&result, "factions.api", "schema-not-projected");
+        let faction_loss = loss(&result, "factions.api", "referenced-resource-missing");
         let factions = faction_loss["message"].as_str().unwrap();
         assert!(!factions.contains("Bundle the description"));
         once(
@@ -1011,7 +1011,7 @@ async fn what_an_unresolved_reference_needs_is_named_by_its_absolute_uri() {
             "./shared.json#/components/parameters/Min",
             "/paths/~1search/get/parameters/0/$ref",
         );
-        let faction_loss = loss(&result, "factions.api", "schema-not-projected");
+        let faction_loss = loss(&result, "factions.api", "referenced-resource-missing");
         let factions = faction_loss["message"].as_str().unwrap();
         assert!(!factions.contains("Bundle the description"));
         once(
@@ -1291,7 +1291,7 @@ async fn split_description_names_both_missing_files_in_structured_report_details
     let loss = &added["lossy"][0];
     assert_eq!(
         loss["reasonCode"],
-        "openbindings.openapi.schema-not-projected"
+        "openbindings.openapi.referenced-resource-missing"
     );
     assert_eq!(
         files(loss),
