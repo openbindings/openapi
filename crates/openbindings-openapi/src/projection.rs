@@ -2182,7 +2182,7 @@ impl<'a> Projector<'a> {
         let mut properties = Vec::new();
         for name in &shape.nested {
             let message = format!(
-                "The member {} of {label} admits only arrays, objects or null. The deepObject style cannot write it (OA31-059).",
+                "The member {} of {label} admits only arrays, objects or null. A style cannot write that member value (OA31-059).",
                 crate::stop::quoted(name)
             );
             self.charge(message.len())?;
@@ -2208,7 +2208,9 @@ impl<'a> Projector<'a> {
         for _ in 0..self.limits.schema_fact_depth {
             let reference = value.get("$ref").is_some();
             let items = value.get("items");
-            if !deep && !reference && items.is_none() {
+            let properties = value.get("properties");
+            let extra = value.get("additionalProperties");
+            if !deep && !reference && items.is_none() && properties.is_none() && extra.is_none() {
                 break;
             }
             let Some(handle) = self.handle(&value).filter(SchemaHandle::keywords_supported) else {
@@ -2233,10 +2235,13 @@ impl<'a> Projector<'a> {
                 shape.reason = Some("every array item is an array, object or null".into());
                 break;
             }
-            if !deep {
+            // A required member can rule out the whole parameter only if every
+            // defined value must be an object. Otherwise narrow just its object branch.
+            if properties.is_none() && extra.is_none() {
                 break;
             }
-            let properties = value.get("properties");
+            let object_only =
+                deep || crate::form::property_type(Some(&value)).as_deref() == Some("object");
             let mut sendable = false;
             let required = value.get("required");
             let required: BTreeSet<_> = required
@@ -2249,9 +2254,9 @@ impl<'a> Projector<'a> {
                 .flat_map(|p| p.members().into_iter().flatten())
             {
                 if self.excludes_style_scalar(&member)? {
-                    if required.contains(name) && shape.reason.is_none() {
+                    if object_only && required.contains(name) && shape.reason.is_none() {
                         shape.reason = Some(format!(
-                            "the required deepObject member {} admits only arrays, objects or null",
+                            "the required member {} admits only arrays, objects or null",
                             crate::stop::quoted(name)
                         ));
                     }
@@ -2260,13 +2265,14 @@ impl<'a> Projector<'a> {
                     sendable = true;
                 }
             }
-            if shape.reason.is_none()
+            if object_only
+                && shape.reason.is_none()
                 && !sendable
                 && value.get("patternProperties").is_none()
-                && let Some(extra) = value.get("additionalProperties")
+                && let Some(extra) = extra
                 && (extra.as_bool() == Some(false) || self.excludes_style_scalar(&extra)?)
             {
-                shape.reason = Some("no member admits a scalar that deepObject can write".into());
+                shape.reason = Some("no member admits a scalar that a style can write".into());
             }
             break;
         }
@@ -2557,7 +2563,27 @@ impl<'a> Projector<'a> {
             let deep = declaration
                 .get("style")
                 .is_some_and(|s| s.as_str() == Some("deepObject"));
-            let shape = if let Some(schema) = &description {
+            let shape = if location == "cookie"
+                && let Some(schema) = &description
+            {
+                if !self.excludes_type(&schema.value, "array", ValueKind::Array)?
+                    || !self.excludes_type(&schema.value, "object", ValueKind::Object)?
+                {
+                    let message = format!(
+                        "The cookie parameter {} carries one scalar. A non-empty array or object cannot be sent as one cookie pair (OA31-072, OA31-133).",
+                        crate::stop::quoted(param.name())
+                    );
+                    self.charge(message.len())?;
+                    notes.push(StyleNote {
+                        code: "cookie-collection-not-sendable",
+                        message,
+                        location,
+                        name: param.name().to_owned(),
+                        nested: None,
+                    });
+                }
+                StyleShape::default()
+            } else if let Some(schema) = &description {
                 self.style_shape(&schema.value, deep)?
             } else {
                 StyleShape::default()

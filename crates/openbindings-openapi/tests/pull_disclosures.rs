@@ -2002,3 +2002,84 @@ async fn an_omission_explains_the_unusable_effective_servers() {
         );
     }
 }
+
+#[tokio::test]
+async fn pull_discloses_unsendable_object_members_for_each_query_style() {
+    for (kind, version) in [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")] {
+        let parameters: Vec<_> = ["form", "spaceDelimited", "pipeDelimited", "deepObject"].iter().map(|style| json!({
+            "name":style,"in":"query","style":style,"explode":*style=="deepObject",
+            "schema":{"type":"object","properties":{"sort":{"type":"array","items":{"type":"string"}},"page":{"type":"integer"}}}
+        })).collect();
+        let document = description(
+            version,
+            json!({"/pages":{"get":{"operationId":"pages","parameters":parameters,"responses":empty()}}}),
+            json!({}),
+        );
+        let pulled = sdk::pulled(
+            &OpenApi::default(),
+            kind,
+            &sdk::source_data(&document, None),
+        )
+        .await;
+        let result = sdk::result_json(&pulled);
+        let added = added(&result["report"], "pages");
+        let notes = added["lossy"].as_array().unwrap();
+        for style in ["form", "spaceDelimited", "pipeDelimited", "deepObject"] {
+            let note = notes
+                .iter()
+                .find(|n| n["details"]["inputPointer"] == format!("/{style}/sort"))
+                .unwrap_or_else(|| panic!("{added}"));
+            assert_eq!(
+                note["reasonCode"],
+                "openbindings.openapi.style-member-not-sendable"
+            );
+            assert!(note["message"].as_str().unwrap().contains("OA31-059"));
+            assert!(
+                result["additions"]["operations"]["pages"]["input"]["properties"][style]
+                    .to_string()
+                    .contains(r#""sort":false"#)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn schema_cookies_disclose_unsendable_collections() {
+    for (kind, version) in [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")] {
+        let params = json!([
+            {"name":"sid","in":"cookie","schema":{}},
+            {"name":"user","in":"cookie","schema":{"type":"string"}},
+            {"name":"data","in":"cookie","content":{"application/json":{"schema":{}}}}
+        ]);
+        let doc = description(
+            version,
+            json!({"/pages":{"get":{"operationId":"pages","parameters":params,"responses":empty()}}}),
+            json!({}),
+        );
+        let provider = OpenApi::default();
+        let first = sdk::pull_new(&provider, kind, &sdk::source_data(&doc, None))
+            .await
+            .unwrap();
+        let add = added(&sdk::result_json(&first.result)["report"], "pages");
+        let next = sdk::pull_document(&provider, first.document, sdk::SOURCE)
+            .await
+            .unwrap();
+        let checked = &sdk::result_json(&next.result)["report"]["existing"][0];
+        for (notes, field) in [(&add["lossy"], "reasonCode"), (&checked["notices"], "code")] {
+            let notes: Vec<_> = notes
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|note| note[field] == "openbindings.openapi.cookie-collection-not-sendable")
+                .collect();
+            assert_eq!(notes.len(), 1);
+            assert_eq!(notes[0]["details"]["inputPointer"], "/sid");
+            assert!(
+                notes[0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("OA31-072, OA31-133")
+            );
+        }
+    }
+}

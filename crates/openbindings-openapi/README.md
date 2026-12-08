@@ -1795,6 +1795,9 @@ one member from being sent when the body does not require it, and
 When an offered input leaves out an unsendable optional parameter, the added binding's
 `lossy` entry or the existing binding's notice reports `parameter-not-sendable`.
 Its details give the parameter's location, declared name and rule.
+A schema-style cookie parameter that can take an array or object carries a
+`cookie-collection-not-sendable` disclosure at its input pointer. Only a scalar
+can be sent as a cookie pair (OA31-072, OA31-133).
 
 An OpenAPI 3.1 description embedded without `location` has a private base for its
 Schema Objects (OA31-011). Pull can project a schema with a relative `$id` when a
