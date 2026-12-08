@@ -113,7 +113,93 @@ async fn crud_methods_and_empty_success_over_native_http() {
         server.join().unwrap();
     }
 }
+
+#[tokio::test]
+async fn empty_gzip_labelled_responses_over_native_http() {
+    use serde_json_compat::json;
+
+    let cases = [
+        ("/json", 200, ""),
+        ("/empty", 200, ""),
+        ("/json", 404, ""),
+        ("/json", 503, ""),
+        ("/json", 200, "{}"),
+    ];
+    for decode_gzip in [false, true] {
+        let client = dynamic_openapi_client_reqwest::Client::builder()
+            .decode_gzip(decode_gzip)
+            .build()
+            .unwrap();
+        let provider = OpenApi::default().with_transport(
+            move |request: PreparedRequest, cancel: Cancellation| {
+                let client = client.clone();
+                async move {
+                    dynamic_openapi_client_reqwest::advanced::execute(&client, &request, cancel)
+                        .await
+                }
+            },
+        );
+        for encoding in ["", "Content-Encoding: gzip\r\n"] {
+            let replies = cases.map(|(target, status, body)| Reply {
+                method: "GET",
+                target,
+                request: None,
+                status,
+                body,
+            });
+            let (origin, server) = server_with_headers(replies.into(), encoding);
+            let json_response = json!({"description":"JSON","content":{"application/json":{"schema":{"type":"object"}}}});
+            let source = json!({"openapi":"3.1.2","info":{"title":"Responses","version":"1"},
+            "servers":[{"url":origin}],"paths":{
+                "/json":{"get":{"responses":{"200":json_response,"404":json_response}}},
+                "/empty":{"get":{"responses":{"200":{"description":"Empty"}}}}
+            }});
+            let data = sdk::source_data(&source, None);
+            for (path, status, body) in cases {
+                let mut binding = json!({"path":path,"method":"get"});
+                if status == 404 {
+                    binding["failure"] = json!(["404"]);
+                }
+                let request = sdk::request(openbindings_openapi::KIND_31, &data, &binding, None);
+                let (result, diagnostic) = sdk::diagnosed(&provider, request, &["{}"]).await;
+                if status == 503 {
+                    assert_eq!(
+                        result.unwrap_err().code(),
+                        openbindings_openapi::CODE_STATUS
+                    );
+                    let diagnostic = diagnostic.unwrap();
+                    let response = sdk::openapi(&diagnostic).response().unwrap();
+                    assert_eq!(response.content(), Some([].as_slice()));
+                    assert_eq!(response.content_length(), Some(0));
+                } else if body.is_empty() {
+                    assert!(
+                        result.is_ok_and(|values| values.is_empty()),
+                        "{path} {status} {encoding:?} decode_gzip={decode_gzip}: {diagnostic:?}"
+                    );
+                } else if encoding.is_empty() {
+                    assert_eq!(result.unwrap(), ["{}"]);
+                } else {
+                    // The bytes form JSON but cannot be decoded as gzip.
+                    assert_eq!(
+                        result.unwrap_err().code(),
+                        openbindings_openapi::CODE_RESPONSE
+                    );
+                    assert!(diagnostic.unwrap().to_string().contains("OA31-120"));
+                }
+            }
+            server.join().unwrap();
+        }
+    }
+}
+
 fn server(replies: Vec<Reply>) -> (String, thread::JoinHandle<()>) {
+    server_with_headers(replies, "")
+}
+
+fn server_with_headers(
+    replies: Vec<Reply>,
+    headers: &'static str,
+) -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let handle = thread::spawn(move || {
@@ -141,7 +227,7 @@ fn server(replies: Vec<Reply>) -> (String, thread::JoinHandle<()>) {
             };
             write!(
                 socket,
-                "HTTP/1.1 {} Fixture\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {} Fixture\r\n{}{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
                 reply.status,
                 media,
                 reply.body.len(),

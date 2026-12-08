@@ -614,12 +614,12 @@ async fn codings_that_remain_on_the_body_fail() {
                 json("identity", provenance).header("content-encoding", "gzip"),
                 None,
             ),
-            // Zero octets still carry the coding, which cannot be removed.
+            // Zero octets leave nothing to decode.
             (
                 Reply::new(200, "")
                     .header("content-encoding", "gzip")
                     .provenance(provenance),
-                None,
+                Some(""),
             ),
             // A 204 has no content to carry one.
             (

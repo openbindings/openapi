@@ -2,6 +2,9 @@
 
 ## Working draft
 
+- An empty response labelled with a content coding is read like any other empty response,
+  including when the binding maps a failure status (OA31-119, OA31-120).
+
 - Pin openapi-client to `3b6da262` so an optional OpenAPI 3.x parameter with neither `schema` nor
   `content` can be inspected and omitted when preparing a request (openapi-client#112).
 
