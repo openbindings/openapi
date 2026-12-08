@@ -2,6 +2,10 @@
 
 ## Working draft
 
+- Required content parameters report why they cannot be sent. A server URL with
+  a query or fragment after default substitution cites OA31-090. Form refusals distinguish
+  excluded multipart media and referenced part headers from malformed declarations.
+
 - Server refusals omit userinfo and identify missing variables and braces in defaults.
   Required parameters and host limits report the refusal class of their cause.
   A form writer reports the style or media failure at the field that stopped it.
@@ -127,7 +131,7 @@
 
 - Pull discloses nested style values it cannot send, narrows deepObject inputs and omits optional slots with no sendable non-empty value (AL-066).
 
-- Invocation refuses a supplied multipart body that produces no parts before transport (OA31-006).
+- Invocation refuses a supplied multipart body that produces no parts before transport (OA31-082).
 
 - Pull judges a text body as a string when its schema excludes strings and explains the media type's input (AL-041).
 

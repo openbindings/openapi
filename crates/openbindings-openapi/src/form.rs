@@ -730,8 +730,8 @@ pub(crate) fn frame_parts(fields: Vec<Field>, attempt: usize) -> (Vec<u8>, Strin
     (bytes, boundary)
 }
 
-/// Why a part cannot carry a member's name (OA31-084).
-const PART_NAME: &str = "its name cannot name a multipart part: it is not ASCII, or holds a quote, a backslash or a control character (OA31-084)";
+/// Why a part cannot carry a member's name (OA31-082).
+const PART_NAME: &str = "its name cannot name a multipart part: it is not ASCII, or holds a quote, a backslash or a control character (OA31-082)";
 /// Why content cannot be written, when no one limit can be named.
 const LIMITS: FormProblem = FormProblem::new(
     RefusalClass::NotSupported,
@@ -1288,9 +1288,7 @@ fn readable(
     if form.schema.is_some_and(|s| referenced(s, form.openapi30)) {
         return Err(UNRESOLVED);
     }
-    if !encodings_usable(form.encoding, rules).ok_or(ENCODINGS)? {
-        return Err(ENCODINGS);
-    }
+    check_encodings(form.encoding, rules)?;
     Ok((
         rules,
         form.schema,
@@ -1337,9 +1335,13 @@ const UNRESOLVED: FormProblem = FormProblem::new(
     RefusalClass::Unusable,
     "its schema holds a reference that does not resolve here",
 );
-const ENCODINGS: FormProblem = FormProblem::new(
+const MALFORMED_ENCODING: FormProblem = FormProblem::new(
     RefusalClass::Unusable,
-    "an Encoding Object is not an object, gives a contentType that is not a media type, or, in multipart, a header other than Content-Type that is not a Header Object or may be required, which this implementation does not send",
+    "an Encoding Object is not an object (OA31-023)",
+);
+const MALFORMED_CONTENT_TYPE: FormProblem = FormProblem::new(
+    RefusalClass::Unusable,
+    "an Encoding Object has a malformed contentType (OA31-078)",
 );
 const CODED: FormProblem = FormProblem::new(
     RefusalClass::Excluded,
@@ -1363,7 +1365,7 @@ const CONTENT_TYPE_LIST: FormProblem = FormProblem::new(
 );
 const NESTED_FORM: FormProblem = FormProblem::new(
     RefusalClass::NotSupported,
-    "the writer does not support nested form or multipart content (OA31-078)",
+    "the writer does not support nested form content (OA31-078, OA31-135)",
 );
 const PART_MEDIA_REQUIRED: FormProblem = FormProblem::new(
     RefusalClass::Excluded,
@@ -1584,7 +1586,7 @@ fn member(
                 frame_binary_string: false,
             });
         }
-        return encoding.map(Plan::Styled).ok_or(ENCODINGS);
+        return encoding.map(Plan::Styled).ok_or(MALFORMED_ENCODING);
     }
     if encoding
         .as_ref()
@@ -1628,7 +1630,7 @@ fn member(
     } else {
         let declared = match encoding.as_ref().and_then(|e| e.get("contentType")) {
             Some(declared) => {
-                let declared = declared.as_str().ok_or(ENCODINGS)?;
+                let declared = declared.as_str().ok_or(MALFORMED_CONTENT_TYPE)?;
                 if multipart && chosen_media.is_none() && needs_part_media(&media::list(declared)) {
                     return Err(PART_MEDIA_REQUIRED);
                 }
@@ -2096,6 +2098,14 @@ fn first_part_media(name: &str, encoding: Option<&Value>, rules: Rules) -> Optio
     })
 }
 
+fn valid_content_type(declared: &Value) -> bool {
+    declared.as_str().is_some_and(|text| {
+        media::list(text)
+            .iter()
+            .all(|media| Media::parse(media).is_some())
+    })
+}
+
 /// The first malformed media-branch contentType makes the request body unusable.
 pub(crate) fn malformed_content_type(form: Form<'_>, multipart: bool) -> Option<Message> {
     let rules = form.rules(multipart);
@@ -2105,10 +2115,7 @@ pub(crate) fn malformed_content_type(form: Form<'_>, multipart: bool) -> Option<
             let declared = entry
                 .get("contentType")
                 .filter(|_| !rules.styled(Some(&entry)))?;
-            (!declared
-                .as_str()
-                .is_some_and(|text| media::list(text).iter().all(|m| Media::parse(m).is_some())))
-            .then(|| {
+            (!valid_content_type(&declared)).then(|| {
                 Message::from("The Encoding Object of the form member ")
                     .value(quoted(name))
                     .fixed(concat!(
@@ -2499,56 +2506,76 @@ pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
     None
 }
 
-/// Whether every Encoding Object leaves the request body usable, `None` when the encoding
-/// map cannot be read. A media-branch `contentType` that is not one or more media types,
-/// split only at commas outside quoted parameter values, or holds CR or LF, makes it
-/// unusable; in `multipart/form-data` so does a required
-/// Encoding header other than `Content-Type`, and this implementation counts one reached
-/// through `$ref` among them, since it may be required. An entry that is not an object,
-/// and in multipart a header other than `Content-Type` that is not a Header Object (an
-/// object with no `name` or `in`), are not read here, and the client refuses them.
-fn encodings_usable(encoding: Option<&Value>, rules: Rules) -> Option<bool> {
-    let multipart = rules.multipart;
+/// Report the first encoding declaration that prevents writing the body. A multipart
+/// header reference may resolve to a required header, which this writer cannot check.
+fn check_encodings(encoding: Option<&Value>, rules: Rules) -> Result<(), FormProblem> {
     let Some(encoding) = encoding else {
-        return Some(true);
+        return Ok(());
     };
-    for (_, entry) in encoding.members()? {
-        // The client reads an Encoding Object it applies as an object.
+    let entries = encoding.members().ok_or(FormProblem::new(
+        RefusalClass::Unusable,
+        "the encoding map is not an object (OA31-023)",
+    ))?;
+    for (_, entry) in entries {
         if entry.kind() != ValueKind::Object {
-            return Some(false);
+            return Err(MALFORMED_ENCODING);
         }
         if !rules.styled(Some(&entry))
             && let Some(declared) = entry.get("contentType")
+            && !valid_content_type(&declared)
         {
-            let text = declared.as_str()?;
-            if !crate::media::list(text)
-                .into_iter()
-                .all(|media| Media::parse(media).is_some())
-            {
-                return Some(false);
-            }
+            return Err(MALFORMED_CONTENT_TYPE);
         }
-        if multipart && let Some(headers) = entry.get("headers") {
-            for (name, header) in headers.members()? {
-                if name.eq_ignore_ascii_case("content-type") {
-                    continue;
+        if rules.multipart
+            && let Some(headers) = entry.get("headers")
+        {
+            check_part_headers(&headers)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_part_headers(headers: &Value) -> Result<(), FormProblem> {
+    let unusable = |why| FormProblem::new(RefusalClass::Unusable, why);
+    let headers = headers.members().ok_or_else(|| {
+        unusable("an Encoding Object's headers field is not an object (OA31-023)")
+    })?;
+    for (name, header) in headers {
+        if name.eq_ignore_ascii_case("content-type") {
+            continue;
+        }
+        if let Some(reference) = header.get("$ref") {
+            if reference.as_str().is_none() {
+                return Err(unusable("a part header's $ref is not a string (OA31-023)"));
+            }
+            return Err(FormProblem::new(
+                RefusalClass::NotSupported,
+                "this implementation does not resolve part header references (OA31-135)",
+            ));
+        }
+        if header.kind() != ValueKind::Object
+            || header.get("name").is_some()
+            || header.get("in").is_some()
+        {
+            return Err(unusable("a part header is not a Header Object (OA31-023)"));
+        }
+        if let Some(required) = header.get("required") {
+            match required.as_bool() {
+                Some(true) => {
+                    return Err(unusable(
+                        "a part header is required but nothing supplies its value (OA31-083)",
+                    ));
                 }
-                // The client reads each other header as a Header Object: an object with no
-                // `name` or `in`.
-                if header.kind() != ValueKind::Object
-                    || header.get("name").is_some()
-                    || header.get("in").is_some()
-                    || header.get("$ref").is_some()
-                    || header
-                        .get("required")
-                        .is_some_and(|r| r.as_bool() != Some(false))
-                {
-                    return Some(false);
+                None => {
+                    return Err(unusable(
+                        "a part header's required field is not a boolean (OA31-023)",
+                    ));
                 }
+                Some(false) => {}
             }
         }
     }
-    Some(true)
+    Ok(())
 }
 
 /// A media-branch value's field or part: under `declared`, the member's `contentType` as
@@ -2623,22 +2650,25 @@ fn content_type(declared: &str) -> Result<Kind, FormProblem> {
     if crate::media::list(declared).len() > 1 {
         return Err(CONTENT_TYPE_LIST);
     }
-    let media = Media::parse(declared).ok_or(ENCODINGS)?;
+    let media = Media::parse(declared).ok_or(MALFORMED_CONTENT_TYPE)?;
     if media.range() {
         return Err(CONTENT_TYPE_LIST);
     }
     if !media.concrete() {
         return Err(CLIENT_MEDIA);
     }
-    Ok(if media.json() {
-        Kind::Json
-    } else if media.kind() == "multipart" || media.is("application", "x-www-form-urlencoded") {
-        return Err(NESTED_FORM);
-    } else if media.kind() == "text" || media.parameter("charset").is_some() {
-        Kind::Text
-    } else {
-        Kind::Octets
-    })
+    if media.kind() == "multipart" && !media.is("multipart", "form-data") {
+        return Err(FormProblem::new(
+            RefusalClass::Excluded,
+            "its contentType is a multipart type other than multipart/form-data (OA31-073, OA31-132)",
+        ));
+    }
+    match media.row() {
+        media::Row::Json => Ok(Kind::Json),
+        media::Row::Multipart | media::Row::Form => Err(NESTED_FORM),
+        media::Row::Text => Ok(Kind::Text),
+        media::Row::Other => Ok(Kind::Octets),
+    }
 }
 
 /// A media-branch value's octets under a decided `kind`, at most `remaining` of them; in
@@ -3286,10 +3316,28 @@ mod tests {
                 "list or range",
             ),
             (
+                r#"{"contentType":"multipart/mixed"}"#,
+                r#""ok""#,
+                Excluded,
+                "(OA31-073, OA31-132)",
+            ),
+            (
+                r#"{"contentType":"multipart/example+json"}"#,
+                r#""ok""#,
+                Excluded,
+                "(OA31-073, OA31-132)",
+            ),
+            (
+                r#"{"contentType":"multipart/form-data"}"#,
+                r#""ok""#,
+                NotSupported,
+                "nested form content (OA31-078, OA31-135)",
+            ),
+            (
                 r#"{"contentType":"application/x-www-form-urlencoded"}"#,
                 r#""ok""#,
                 NotSupported,
-                "nested form",
+                "nested form content (OA31-078, OA31-135)",
             ),
         ] {
             let encoding = Value::parse(format!(r#"{{"v":{encoding}}}"#), limits.clone()).unwrap();
@@ -3308,6 +3356,92 @@ mod tests {
                 assert_eq!(error.reason.class, Some(class), "{error:?}");
                 assert!(error.reason.message.contains(cause), "{error:?}");
             }
+        }
+    }
+
+    #[test]
+    fn encoding_refusals_identify_the_declaration_or_writer_limit() {
+        use crate::RefusalClass::{NotSupported, Unusable};
+        let limits = Limits::default();
+        let input = JsonValue::parse(r#"{"v":"ok"}"#).unwrap();
+        for (encoding, class, cause) in [
+            (
+                "[]",
+                Unusable,
+                "the encoding map is not an object (OA31-023)",
+            ),
+            (
+                r#"{"v":5}"#,
+                Unusable,
+                "an Encoding Object is not an object (OA31-023)",
+            ),
+            (
+                r#"{"v":{"contentType":5}}"#,
+                Unusable,
+                "a malformed contentType (OA31-078)",
+            ),
+            (
+                r#"{"v":{"contentType":"text/"}}"#,
+                Unusable,
+                "a malformed contentType (OA31-078)",
+            ),
+            (
+                r#"{"v":{"headers":[]}}"#,
+                Unusable,
+                "headers field is not an object (OA31-023)",
+            ),
+            (
+                r#"{"v":{"headers":{"X":5}}}"#,
+                Unusable,
+                "not a Header Object (OA31-023)",
+            ),
+            (
+                r#"{"v":{"headers":{"X":{"in":"header"}}}}"#,
+                Unusable,
+                "not a Header Object (OA31-023)",
+            ),
+            (
+                r#"{"v":{"headers":{"X":{"required":"true"}}}}"#,
+                Unusable,
+                "required field is not a boolean (OA31-023)",
+            ),
+            (
+                r#"{"v":{"headers":{"X":{"required":true}}}}"#,
+                Unusable,
+                "nothing supplies its value (OA31-083)",
+            ),
+            (
+                r#"{"v":{"headers":{"X":{"$ref":5}}}}"#,
+                Unusable,
+                "$ref is not a string (OA31-023)",
+            ),
+            (
+                r##"{"v":{"headers":{"X":{"$ref":"#/components/headers/X"}}}}"##,
+                NotSupported,
+                "does not resolve part header references (OA31-135)",
+            ),
+        ] {
+            let encoding = Value::parse(encoding, limits.clone()).unwrap();
+            let why = multipart(input.view(), form(None, Some(&encoding)), &limits)
+                .err()
+                .expect("expected encoding refusal");
+            assert_eq!(why.reason.class, Some(class), "{why:?}");
+            assert!(why.reason.message.contains(cause), "{why:?}");
+        }
+    }
+
+    #[test]
+    fn projection_cites_the_part_name_rule_in_both_encoding_branches() {
+        let limits = Limits::default();
+        let schema = Value::parse(
+            r#"{"type":"object","properties":{"é":{"type":"string"}}}"#,
+            limits.clone(),
+        )
+        .unwrap();
+        let styled = Value::parse(r#"{"é":{"style":"form"}}"#, limits).unwrap();
+        for encoding in [None, Some(&styled)] {
+            let message = unprojected(form(Some(&schema), encoding), true).unwrap();
+            assert!(message.ends_with("(OA31-082)."), "{message}");
         }
     }
 
