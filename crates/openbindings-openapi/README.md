@@ -94,8 +94,9 @@ at the redirect limit also supplies its response.
   `, ` in delivery order.
 - `content()` gives the first `Options.diagnostic_content_bytes` bytes of delivered
   content, up to 1,024 bytes by default. `content_length()` gives its size before
-  truncation. A 204, a 304, a response to HEAD or content still in a coding the
-  host did not remove gives `None`.
+  truncation. A 204, a 304 or a response to HEAD gives `None`. For other responses,
+  zero delivered bytes give an empty excerpt and length zero, even with
+  `Content-Encoding`. Nonempty content still in a coding the host did not remove gives `None`.
 - `redirect_origin()` identifies the origin that would have received a query
   credential when that stopped a redirect. A stopped redirect with userinfo, a backslash
   or an unsupported scheme identifies the cause and gives the destination origin when it

@@ -64,11 +64,9 @@ impl ResponseDiagnostics {
         let headers = outcome.headers()?;
         let origin = url::Url::parse(request.target()).ok()?.origin();
         let framed = !(head || status == 204 || status == 304);
-        let decoded = matches!(
-            outcome.provenance(),
-            Some(Provenance::Decoded | Provenance::HostDelivered)
-        ) || !coded(headers);
-        let content = outcome.raw().filter(|_| framed && decoded);
+        let content = outcome.raw().filter(|bytes| {
+            framed && (bytes.is_empty() || !needs_decoding(headers, outcome.provenance()))
+        });
         let mut retry_after = None::<String>;
         for field in headers
             .iter()
@@ -117,9 +115,9 @@ impl ResponseDiagnostics {
     }
 
     /// The bounded prefix of the octets the host delivered, once their codings are removed.
-    /// `None` for a response that carries none, a 204, a 304 or a response to HEAD, and for
-    /// content still in a coding the host did not remove. A host keeps at most the bound it
-    /// chooses (OA31-112).
+    /// A 204, a 304 or a response to HEAD gives `None`. For other responses, zero octets
+    /// give an empty slice even with a coding header. Nonempty content still in a coding
+    /// the host did not remove gives `None`. A host chooses its bound (OA31-112).
     pub fn content(&self) -> Option<&[u8]> {
         self.content.as_deref()
     }
@@ -266,28 +264,19 @@ pub(crate) fn content(
     let failed = InvocationError::execution_failed;
     let headers = outcome.headers().ok_or_else(failed)?;
     let content = outcome.raw().ok_or_else(failed)?;
-    // HTTP framing ends a 204, a 304 and a response to HEAD at the header section, so they
-    // carry no content whatever their `Content-Type` or `Content-Encoding` (OA31-119);
-    // delivered bytes there are evidence HTTP cannot produce.
-    if status == 204 || status == 304 || head {
-        return if content.is_empty() {
-            Ok(None)
-        } else {
-            Err(Unread::Framing)
-        };
+    // Zero octets yield no value under OpenAPI 3.1 §10.2 (OA31-119). Even with
+    // Content-Encoding, there are no representation bytes to decode under OA31-120.
+    if content.is_empty() {
+        return Ok(None);
     }
-    // This implementation removes no content coding; a host that removed them says so.
-    if !matches!(
-        outcome.provenance(),
-        Some(Provenance::Decoded | Provenance::HostDelivered)
-    ) && coded(headers)
-    {
+    // HTTP framing ends a 204, a 304 and a response to HEAD at the header section.
+    if status == 204 || status == 304 || head {
+        return Err(Unread::Framing);
+    }
+    if needs_decoding(headers, outcome.provenance()) {
         return Err(unreadable(
             "the host did not remove the content coding (OA31-120)",
         ));
-    }
-    if content.is_empty() {
-        return Ok(None);
     }
     // A server must not generate content on a 205, and HTTP framing does not prevent it.
     if status == 205 {
@@ -449,9 +438,14 @@ pub(crate) fn view(headers: &[Header]) -> std::collections::BTreeMap<String, Str
     view
 }
 
-/// Whether `Content-Encoding` lists a coding other than `identity`. Its field lines form
-/// one comma-separated list of codings in the order applied (RFC 9110 section 8.4).
-fn coded(headers: &[Header]) -> bool {
+/// Whether nonempty content is still in a coding the host did not remove.
+fn needs_decoding(headers: &[Header], provenance: Option<Provenance>) -> bool {
+    if matches!(
+        provenance,
+        Some(Provenance::Decoded | Provenance::HostDelivered)
+    ) {
+        return false;
+    }
     headers
         .iter()
         .filter(|h| h.name().eq_ignore_ascii_case("content-encoding"))
@@ -1145,8 +1139,9 @@ mod tests {
             (true, "[1]", None, Err("ERR_EXECUTION_FAILED")),
             (false, "[1]", None, Ok(Some("[1]"))),
             (false, "", None, Ok(None)),
+            (false, "", Some("gzip"), Ok(None)),
             // A coding this implementation cannot remove leaves content it cannot read.
-            (false, "", Some("gzip"), Err(crate::CODE_RESPONSE)),
+            (false, "[1]", Some("gzip"), Err(crate::CODE_RESPONSE)),
         ] {
             let outcome = request
                 .invoke(
