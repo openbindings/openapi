@@ -2535,7 +2535,7 @@ impl<'a> Projector<'a> {
                     .and_then(|c| c.members()?.next()?.1.get("schema"))
                 && self.json_cookie_unsendable(&schema)?
             {
-                let why = "its JSON representation requires a quotation mark, which a cookie cannot carry (OA31-072)";
+                let why = analysis::QUOTED_JSON_COOKIE;
                 if param.required() {
                     return Ok(Err(Omission {
                         code: "cookie-parameter-unusable",

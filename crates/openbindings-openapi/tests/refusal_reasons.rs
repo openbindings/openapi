@@ -43,6 +43,7 @@ fn document(version: &str) -> Value {
                 "requestBody": {"content": {"application/json": {}}},
                 "responses": empty
             }},
+            "/labels": {"get":{"parameters":[{"name":"tags","in":"query","style":"spaceDelimited","explode":false,"schema":{"type":"array","items":{"type":"string"}}}],"responses":empty}},
             "/cookie": {"get":{"parameters":[{"in":"cookie","name":"prefs","content":{"application/json":{"schema":{"type":"string"}}}}],"responses":empty}},
             "/binary": {"post": {"requestBody":{"content":{"application/octet-stream":{}}},"responses":empty}},
             "/textjson": {"post": {
@@ -88,6 +89,14 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
     let cases: Vec<Case> = vec![
         (
             "parameter-value-unsendable",
+            json!({"path":"/labels","method":"get","input":{"query":{"tags":"labels"}}}),
+            None,
+            Some(r#"{"labels":["hw","urgent fix"]}"#),
+            "/labels/1 holds a space",
+            "urgent fix",
+        ),
+        (
+            "parameter-value-unsendable",
             at("/charges", "get"),
             None,
             Some(r#"{"query":{"expand":["secret-customer"]}}"#),
@@ -99,7 +108,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             at("/cookie", "get"),
             None,
             Some(r#"{"cookie":{"prefs":"secret-cookie"}}"#),
-            "cookie-octets",
+            r#"its JSON representation requires a quotation mark, which a cookie cannot carry (OA31-072). If the operation's input allows it, leave "prefs" out."#,
             "secret-cookie",
         ),
         (
@@ -432,5 +441,92 @@ async fn an_unpaired_surrogate_is_refused_under_every_media_type() {
         .unwrap();
         assert_eq!(seen.borrow().len(), 1);
         seen.borrow_mut().clear();
+    }
+}
+
+#[tokio::test]
+async fn a_quoted_json_cookie_names_the_optional_input_that_can_be_left_out() {
+    for required in [true, false] {
+        let mut api = document("3.1.2");
+        api["paths"]["/cookie"]["get"]["parameters"][0]["required"] = json!(required);
+        let data = sdk::source_data(&api, None);
+        let binding =
+            json!({"path":"/cookie","method":"get","input":{"cookie":{"prefs":"choice"}}});
+        let request = sdk::request(KIND_31, &data, &binding, None);
+        let provider = OpenApi::default();
+        let call = provider
+            .call_result(&request, Some(&sdk::value(&json!({"choice":"private"}))))
+            .await;
+        let Ok(Call::Refused(why)) = call else {
+            panic!("{call:?}")
+        };
+        let message = why.message().unwrap();
+        assert!(message.contains("requires a quotation mark"), "{message}");
+        assert_eq!(message.contains(r#"leave "choice" out"#), !required);
+        assert!(!message.contains("private"));
+        if !required {
+            assert!(matches!(
+                provider
+                    .call_result(&request, Some(&sdk::value(&json!({}))))
+                    .await,
+                Ok(Call::Sent)
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn query_delimiter_refusals_identify_the_one_item_or_member() {
+    for (style, value, problem) in [
+        (
+            "spaceDelimited",
+            json!(["secret%20value"]),
+            "/a~1b/0 holds %20 under allowReserved",
+        ),
+        (
+            "pipeDelimited",
+            json!({"p/q":"secret|value"}),
+            "/a~1b/p~1q holds |",
+        ),
+        (
+            "pipeDelimited",
+            json!({"~key":"secret%7cvalue"}),
+            "/a~1b/~0key holds %7C under allowReserved",
+        ),
+        (
+            "deepObject",
+            json!({"name[":"secret"}),
+            "the member name at /a~1b/name[ holds [",
+        ),
+        (
+            "form",
+            json!({"tag":"secret,value"}),
+            "/a~1b/tag holds a comma under allowReserved",
+        ),
+        (
+            "spaceDelimited",
+            json!("secret"),
+            "the value at /a~1b is a string, and spaceDelimited takes an array or object (OA31-059)",
+        ),
+    ] {
+        let mut api = document("3.1.2");
+        let param = &mut api["paths"]["/labels"]["get"]["parameters"][0];
+        param["style"] = json!(style);
+        param["explode"] = json!(style == "deepObject");
+        param["allowReserved"] = json!(true);
+        let data = sdk::source_data(&api, None);
+        let binding = json!({"path":"/labels","method":"get","input":{"query":{"tags":"a/b"}}});
+        let request = sdk::request(KIND_31, &data, &binding, None);
+        let call = OpenApi::default()
+            .call_result(&request, Some(&sdk::value(&json!({"a/b":value}))))
+            .await;
+        let Ok(Call::Refused(why)) = call else {
+            panic!("{call:?}")
+        };
+        let message = why.message().unwrap();
+        assert!(
+            message.contains(problem) && !message.contains("secret"),
+            "{message}"
+        );
     }
 }

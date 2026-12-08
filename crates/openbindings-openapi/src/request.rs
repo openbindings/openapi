@@ -167,9 +167,34 @@ fn map_invalid() -> Stop {
     )
 }
 
+/// Where a parameter value came from, for a refusal that names its input.
+#[derive(Clone, Copy)]
+enum ParameterInput<'a> {
+    Native,
+    Member(&'a str),
+    Constant,
+}
+impl<'a> ParameterInput<'a> {
+    fn member(self, name: &'a str) -> Option<&'a str> {
+        match self {
+            Self::Native => Some(name),
+            Self::Member(member) => Some(member),
+            Self::Constant => None,
+        }
+    }
+
+    fn query_pointer(self, name: &str) -> String {
+        match self {
+            Self::Native => format!("/query/{}", pointer_token(name)),
+            Self::Member(member) => format!("/{}", pointer_token(member)),
+            Self::Constant => format!("/input/query/{}/const", pointer_token(name)),
+        }
+    }
+}
+
 /// One native request: its parameters in the order it presents them, and its body.
 pub(crate) struct Native<'a> {
-    parameters: Vec<(&'static str, &'a str, JsonRef<'a>)>,
+    parameters: Vec<(&'static str, &'a str, JsonRef<'a>, ParameterInput<'a>)>,
     pub body: Option<Body<'a>>,
     /// Where the body is in the input value, as a JSON Pointer: `/body` for the native
     /// request itself, `/<member>` for the input member a member map names, and the empty
@@ -181,7 +206,7 @@ impl<'a> Native<'a> {
     /// A native request of one parameter and no body.
     pub fn one(location: &'static str, name: &'a str, value: JsonRef<'a>) -> Self {
         Self {
-            parameters: vec![(location, name, value)],
+            parameters: vec![(location, name, value, ParameterInput::Constant)],
             body: None,
             body_at: None,
         }
@@ -238,9 +263,12 @@ pub(crate) fn identity(value: Option<&JsonValue>) -> Result<Native<'_>, Stop> {
                         .fixed(" whose name holds an unpaired surrogate"),
                 ));
             };
-            native
-                .parameters
-                .push((location, parameter_name, parameter.value));
+            native.parameters.push((
+                location,
+                parameter_name,
+                parameter.value,
+                ParameterInput::Native,
+            ));
         }
     }
     Ok(native)
@@ -298,16 +326,18 @@ pub(crate) fn mapped<'a>(
         }
         for slot in location.value.members().ok_or_else(refused)? {
             let parameter = slot.name.as_str().ok_or_else(refused)?;
-            let supplied = match Slot::read(slot.value, false).ok_or_else(refused)? {
+            let (supplied, origin) = match Slot::read(slot.value, false).ok_or_else(refused)? {
                 Slot::Member(name) => {
                     named.insert(name);
-                    member(name)
+                    (member(name), ParameterInput::Member(name))
                 }
-                Slot::Const(value) => Some(value),
+                Slot::Const(value) => (Some(value), ParameterInput::Constant),
                 Slot::Rest => return Err(refused()),
             };
             if let Some(supplied) = supplied {
-                native.parameters.push((location_name, parameter, supplied));
+                native
+                    .parameters
+                    .push((location_name, parameter, supplied, origin));
             }
         }
     }
@@ -421,7 +451,7 @@ pub(crate) fn unusable(map: JsonRef<'_>, profile: &Profile) -> Option<Message> {
 /// (OA31-098). Every other query name is a declared parameter's.
 pub(crate) fn emitted<'a>(native: &Native<'a>, profile: &Profile) -> BTreeSet<&'a str> {
     let mut names = BTreeSet::new();
-    for (location, name, value) in &native.parameters {
+    for (location, name, value, _) in &native.parameters {
         let exploded = *location == "query"
             && profile
                 .query_styles
@@ -547,7 +577,7 @@ pub(crate) fn constants(
     control: &dyn WorkControl,
 ) -> Result<Totals, Stop> {
     let (values, totals) = checked(constants, profile, limits, control, |_, _, _| {})?;
-    for (location, name, _) in &constants.parameters {
+    for (location, name, _, _) in &constants.parameters {
         let compared = if *location == "header" {
             Cow::Owned(name.to_ascii_lowercase())
         } else {
@@ -636,7 +666,7 @@ fn checked<'n>(
     // `document_bytes`. A value is charged its characters, which its serialization never
     // shortens, so nothing past the client's own limits is built.
     let (mut target, mut fields) = (limits.target_bytes, limits.document_bytes);
-    for (location, name, value) in &native.parameters {
+    for (location, name, value, origin) in &native.parameters {
         if control.is_cancelled() {
             return Err(InvocationError::cancelled().into());
         }
@@ -760,8 +790,16 @@ fn checked<'n>(
             ("limits.document_bytes", limits.document_bytes)
         };
         if let Some(Some(content)) = content {
-            let represented = represented(*value, content, location, limits, budget, limit)
-                .and_then(|text| client_value(&text, limits));
+            let optional = || {
+                let required = profile
+                    .parameters
+                    .get(*location)?
+                    .get(slot.key().1.as_ref())?;
+                if *required { None } else { origin.member(name) }
+            };
+            let represented =
+                represented(*value, content, location, limits, budget, limit, optional)
+                    .and_then(|text| client_value(&text, limits));
             let value = represented.map_err(unsendable)?;
             totals.text(name.len());
             totals.value(&value);
@@ -796,8 +834,10 @@ fn checked<'n>(
         } else {
             None
         };
-        if let Some(query) = query.filter(|query| !query_sendable(*value, *query)) {
-            return Err(unsendable(query_why(query, value.kind())));
+        if let Some(query) = query
+            && let Some(why) = query_problem(*value, query, *origin, name)
+        {
+            return Err(unsendable(why));
         }
         let reserved = query.is_some_and(|query| query.reserved);
         let value = canonical(
@@ -908,32 +948,6 @@ fn query_accepts_kind(style: QueryKind, kind: JsonKind) -> bool {
     }
 }
 
-/// Why a query value may be one its style cannot carry ([`query_sendable`]).
-fn query_why(query: QueryStyle, kind: JsonKind) -> ValueProblem {
-    let message = match query.style {
-        QueryKind::DeepObject if kind != JsonKind::Object => {
-            "deepObject takes an object (OA31-059)"
-        }
-        QueryKind::DeepObject => {
-            "a deepObject member name holding [ or ] reads as its delimiter (OA31-067)"
-        }
-        QueryKind::SpaceDelimited => {
-            "spaceDelimited takes an array or object (OA31-059), and an item or member holding a space, or %20 under allowReserved, reads as its delimiter (OA31-067)"
-        }
-        QueryKind::PipeDelimited => {
-            "pipeDelimited takes an array or object (OA31-059), and an item or member holding |, or %7C under allowReserved, reads as its delimiter (OA31-067)"
-        }
-        QueryKind::Form => {
-            "under allowReserved, an item or member of a form value that is not exploded holding , reads as its delimiter (OA31-067)"
-        }
-    };
-    if query_accepts_kind(query.style, kind) {
-        message.into()
-    } else {
-        ValueProblem::excluded(message)
-    }
-}
-
 /// The path a templated Paths key expands to with the native request's path values, each
 /// written as the client writes its style (RFC 6570's `{id}`, `{.id}` and `{;id}`, exploded
 /// or not, OAS section 4.8.12.6): every octet of a name, member name or value outside RFC
@@ -966,8 +980,8 @@ pub(crate) fn expanded_path(
         let Some(value) = native
             .parameters
             .iter()
-            .find(|(location, n, _)| *location == "path" && *n == name)
-            .map(|(_, _, value)| *value)
+            .find(|(location, n, _, _)| *location == "path" && *n == name)
+            .map(|(_, _, value, _)| *value)
         else {
             return Ok(None);
         };
@@ -1239,7 +1253,7 @@ fn text(value: JsonRef<'_>, chars: usize) -> Option<Cow<'_, str>> {
     }
 }
 
-/// Whether a query value can be sent under its style before the client writes it. A value
+/// Why a query value cannot be sent under its style before the client writes it. A value
 /// shape OAS's style table has no row for cannot be (OA31-059): a `deepObject` value that is
 /// not an object, and a `spaceDelimited` or `pipeDelimited` value that is a scalar. Nor can
 /// data whose written form holds the written form of its style's delimiter (OA31-067).
@@ -1250,38 +1264,96 @@ fn text(value: JsonRef<'_>, chars: usize) -> Option<Cow<'_, str>> {
 /// collection that is not exploded holding a `,`, which passes as the delimiter does. A
 /// name is always percent-encoded, so its triples and commas are data. Numbers and booleans
 /// hold none of these.
-fn query_sendable(value: JsonRef<'_>, query: QueryStyle) -> bool {
-    let collection = matches!(value.kind(), JsonKind::Array | JsonKind::Object);
+fn query_problem(
+    value: JsonRef<'_>,
+    query: QueryStyle,
+    origin: ParameterInput<'_>,
+    name: &str,
+) -> Option<ValueProblem> {
+    let style = match query.style {
+        QueryKind::SpaceDelimited => "spaceDelimited",
+        QueryKind::PipeDelimited => "pipeDelimited",
+        QueryKind::DeepObject => "deepObject",
+        QueryKind::Form => "form",
+    };
     if !query_accepts_kind(query.style, value.kind()) {
-        return false;
+        let needs = if query.style == QueryKind::DeepObject {
+            " takes an object"
+        } else {
+            " takes an array or object"
+        };
+        let kind = match value.kind() {
+            JsonKind::Array => "an array",
+            JsonKind::Number => "a number",
+            JsonKind::Boolean => "a boolean",
+            JsonKind::String => "a string",
+            _ => "an undefined value",
+        };
+        return Some(ValueProblem::excluded(
+            Message::from("the value at ")
+                .value(origin.query_pointer(name))
+                .fixed(" is ")
+                .fixed(kind)
+                .fixed(", and ")
+                .fixed(style)
+                .fixed(needs)
+                .fixed(" (OA31-059)"),
+        ));
     }
-    let joined = !query.explode && collection;
     let triple = |text: &str, hex: &[u8]| {
         text.as_bytes()
             .windows(3)
             .any(|w| w[0] == b'%' && w[1..].eq_ignore_ascii_case(hex))
     };
-    let sendable = |text: &str, name: bool| match query.style {
-        QueryKind::SpaceDelimited => {
-            !text.contains(' ') && (name || !query.reserved || !triple(text, b"20"))
+    let delimiter = |text: &str, key: bool| match query.style {
+        QueryKind::SpaceDelimited if text.contains(' ') => Some("a space"),
+        QueryKind::SpaceDelimited if !key && query.reserved && triple(text, b"20") => {
+            Some("%20 under allowReserved")
         }
-        QueryKind::PipeDelimited => {
-            !text.contains('|') && (name || !query.reserved || !triple(text, b"7C"))
+        QueryKind::PipeDelimited if text.contains('|') => Some("|"),
+        QueryKind::PipeDelimited if !key && query.reserved && triple(text, b"7C") => {
+            Some("%7C under allowReserved")
         }
-        QueryKind::DeepObject => !name || !text.contains(['[', ']']),
-        QueryKind::Form => name || !(query.reserved && joined && text.contains(',')),
+        QueryKind::DeepObject if key && text.contains('[') => Some("["),
+        QueryKind::DeepObject if key && text.contains(']') => Some("]"),
+        QueryKind::Form if !key && query.reserved && !query.explode && text.contains(',') => {
+            Some("a comma under allowReserved")
+        }
+        _ => None,
     };
-    let value_sendable = |value: JsonRef<'_>| value.as_str().is_none_or(|v| sendable(v, false));
-    match value.kind() {
-        JsonKind::Array => value
-            .elements()
-            .is_some_and(|mut items| items.all(value_sendable)),
-        JsonKind::Object => value.members().is_some_and(|mut members| {
-            members.all(|m| {
-                m.name.as_str().is_some_and(|n| sendable(n, true)) && value_sendable(m.value)
-            })
-        }),
-        _ => value_sendable(value),
+    let issue = |token: &str, key, delimiter: &'static str| {
+        let lead = if key { "the member name at " } else { "" };
+        Message::from(lead)
+            .value(format!(
+                "{}/{}",
+                origin.query_pointer(name),
+                pointer_token(token)
+            ))
+            .fixed(" holds ")
+            .fixed(delimiter)
+            .fixed(", which reads as a delimiter of ")
+            .fixed(style)
+            .fixed(" (OA31-067)")
+            .into()
+    };
+    if let Some(items) = value.elements() {
+        items.enumerate().find_map(|(i, item)| {
+            let reason = delimiter(item.as_str()?, false)?;
+            Some(issue(&i.to_string(), false, reason))
+        })
+    } else {
+        value.members()?.find_map(|member| {
+            let name = member.name.as_str()?;
+            if let Some(problem) = delimiter(name, true) {
+                Some(issue(name, true, problem))
+            } else {
+                Some(issue(
+                    name,
+                    false,
+                    delimiter(member.value.as_str()?, false)?,
+                ))
+            }
+        })
     }
 }
 
@@ -1481,15 +1553,29 @@ pub(crate) fn ascii_field_value(value: &[u8]) -> bool {
 /// of a string's characters or a number's or boolean's text. The client percent-encodes
 /// the representation once in a path, form-serializes it in a query and sends it as it is
 /// in a header or cookie. `Err` with why it cannot be sent: see [`representation`].
-fn represented(
+fn represented<'a>(
     value: JsonRef<'_>,
     content: Representation,
     location: &str,
     limits: &Limits,
     budget: &mut usize,
     limit: (&'static str, usize),
+    optional: impl FnOnce() -> Option<&'a str>,
 ) -> Result<String, ValueProblem> {
     let (representation, json) = representation(value, content, location, limits, budget, limit)?;
+    if location == "cookie" && !crate::analysis::cookie_octets(&representation) {
+        if json && representation.contains('"') {
+            let mut why = Message::from(crate::analysis::QUOTED_JSON_COOKIE);
+            if let Some(member) = optional() {
+                why = why
+                    .fixed(". If the operation's input allows it, leave ")
+                    .value(quoted(member))
+                    .fixed(" out");
+            }
+            return Err(why.into());
+        }
+        return Err("a cookie carries only cookie-octets: US-ASCII characters other than controls, whitespace, the double quote, comma, semicolon and backslash (OA31-072)".into());
+    }
     Ok(if json {
         representation.into_owned()
     } else {
@@ -1557,13 +1643,10 @@ fn representation<'v>(
         .checked_sub(representation.len())
         .ok_or_else(|| crate::content::past(limit.0, limit.1))?;
     match location {
-        "path" if matches!(representation.as_ref(), "" | "." | "..") => Err(
-            "its representation is empty, . or .., which is no path segment (OA31-068)".into(),
-        ),
+        "path" if matches!(representation.as_ref(), "" | "." | "..") => {
+            Err("its representation is empty, . or .., which is no path segment (OA31-068)".into())
+        }
         "header" if !ascii_field_value(representation.as_bytes()) => Err(FIELD_VALUE.into()),
-        "cookie" if !crate::analysis::cookie_octets(&representation) => Err(
-            "a cookie carries only cookie-octets: US-ASCII characters other than controls, whitespace, the double quote, comma, semicolon and backslash (OA31-072)".into(),
-        ),
         _ => Ok((representation, json)),
     }
 }
@@ -1652,7 +1735,7 @@ mod tests {
             native
                 .parameters
                 .iter()
-                .map(|(l, n, v)| (l.to_string(), n.to_string(), v.text().to_owned()))
+                .map(|(l, n, v, _)| (l.to_string(), n.to_string(), v.text().to_owned()))
                 .collect(),
             native.body.as_ref().map(|b| b.text().to_owned()),
         )

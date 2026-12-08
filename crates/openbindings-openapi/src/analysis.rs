@@ -172,6 +172,8 @@ pub(crate) enum QueryKind {
     PipeDelimited,
     DeepObject,
 }
+pub(crate) const QUOTED_JSON_COOKIE: &str =
+    "its JSON representation requires a quotation mark, which a cookie cannot carry (OA31-072)";
 pub(crate) const TRACE_UNSENDABLE: &str = "trace-unsendable";
 /// The reason a target is unusable when the Path Item's or the Operation's `parameters`
 /// hold one parameter twice, which makes that list unusable (OA31-029).
