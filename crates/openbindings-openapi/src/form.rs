@@ -3060,13 +3060,8 @@ fn styled_pairs<'v>(
         _ => None,
     };
     let collection = matches!(value.kind(), JsonKind::Array | JsonKind::Object);
-    let delimiter_problem = || {
-        ValueProblem::from(
-            Message::from("its data holds a delimiter of ")
-                .value(&style)
-                .fixed(" (OA31-067)"),
-        )
-    };
+    let delimiter_problem =
+        || ValueProblem::delimiter(Message::from("its data holds a delimiter of ").value(&style));
     let member_name = |name: &str| Message::from("the member ").value(quoted(name));
     let item_at = |index: usize| Message::from("item ").value(index);
     // A pair of one scalar's text.

@@ -58,6 +58,10 @@ impl From<&'static str> for ValueProblem {
     }
 }
 impl ValueProblem {
+    pub fn delimiter(cause: impl Into<Message>) -> Self {
+        cause.into().fixed(" (OA31-067). Send it without that character; this style cannot carry it in a value").into()
+    }
+
     pub fn json_limit(cause: &crate::Diagnostic, limits: &Limits) -> Self {
         Self {
             class: Some(crate::RefusalClass::NotSupported),

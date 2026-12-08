@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- A delimiter refusal tells the caller to send the value without the character (OA31-067).
+
 - A response media type missing from the description for that status has its own reason,
   `response-media-undeclared`. The diagnostic explains how a corrected description can admit it.
 
