@@ -3716,7 +3716,11 @@ async fn local_reference_targets_take_the_protocol_kind_of_their_use_site() {
         );
         assert_eq!(offer.operation("search")["output"]["type"], "boolean");
         let row = &offer.result["report"]["omitted"][0];
-        assert_eq!(row["rule"], "OA31-023");
+        assert_eq!(row["status"], "implementation-unsupported");
+        assert_eq!(
+            row["reasonCode"],
+            "openbindings.openapi.optional-parameter-unimplemented"
+        );
         assert!(
             row["message"]
                 .as_str()
