@@ -9,13 +9,26 @@ pub const UNCLASSED: &[&str] = &[
     "graph-admission", // The client's remaining admission diagnoses.
     "operation-description-unavailable", // A declaration the client could not describe.
     "request-unbuildable", // A client preparation diagnosis without a kind-specific cause.
-    "server-profile-unimplemented", // Different causes across servers, or a brace default.
-    "server-unusable", // The selected server's brace default.
+    "server-profile-unimplemented", // Different classes across effective servers.
 ];
 
 pub fn check_class(why: &Refusal) {
+    // A form schema the client cannot diagnose may affect the whole body or,
+    // under 3.0, just the member whose writer reads the unresolved reference.
+    let unread_schema = why.code() == "body-unsendable"
+        && why.message_spans().is_some_and(|spans| {
+            spans.iter().any(|span| {
+                matches!(
+                    span,
+                    MessageSpan::Fixed(
+                        "its Media Type schema is one this implementation does not read"
+                            | "its schema holds a reference that does not resolve here"
+                    )
+                )
+            })
+        });
     assert!(
-        why.class().is_some() || UNCLASSED.contains(&why.code()),
+        why.class().is_some() || UNCLASSED.contains(&why.code()) || unread_schema,
         "unclassed refusal: {why}"
     );
 }

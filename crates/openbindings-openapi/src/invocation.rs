@@ -1210,17 +1210,14 @@ fn content<'p>(
     let content = match content {
         Content::Json => {
             let value = Value::parse(body.text(), limits.clone()).map_err(|diagnostic| {
-                unsendable(crate::content::Unsendable::body(
-                    if diagnostic.code() == dynamic_openapi_client::diagnostics::Code::Limit {
-                        Message::from("the client takes JSON only within limits.depth, ")
-                            .value(limits.depth)
-                            .fixed(", and limits.nodes, ")
-                            .value(limits.nodes)
-                    } else {
-                        Message::from("the client cannot read it as JSON: ").value(&diagnostic)
-                    },
-                ))
-                .with_limit(crate::diagnostic::client_limit(&diagnostic))
+                let why = if diagnostic.code() == dynamic_openapi_client::diagnostics::Code::Limit {
+                    crate::content::ValueProblem::json_limit(&diagnostic, limits)
+                } else {
+                    Message::from("the client cannot read it as JSON: ")
+                        .value(&diagnostic)
+                        .into()
+                };
+                unsendable(crate::content::Unsendable::body(why))
             })?;
             totals.value(&value);
             Sent::Json(value)

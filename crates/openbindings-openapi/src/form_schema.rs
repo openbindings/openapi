@@ -19,18 +19,17 @@ pub(crate) struct Reader<'a> {
 }
 
 enum Issue {
-    Unreadable,
-    Unsupported,
+    Unreadable(Option<crate::RefusalClass>),
     Dialect,
     Stopped(Error),
 }
+const DEFECT: Issue = Issue::Unreadable(Some(crate::RefusalClass::Unusable));
+const UNSUPPORTED: Issue = Issue::Unreadable(Some(crate::RefusalClass::NotSupported));
+
 impl From<Diagnostic> for Issue {
     fn from(d: Diagnostic) -> Self {
         analysis::stopped(&d, "description-limit").map_or_else(
-            || match analysis::declaration_class(&d) {
-                Some(crate::RefusalClass::NotSupported) => Self::Unsupported,
-                _ => Self::Unreadable,
-            },
+            || Self::Unreadable(analysis::declaration_class(&d)),
             Self::Stopped,
         )
     }
@@ -59,7 +58,7 @@ pub(crate) enum Schema {
         conflicts: BTreeMap<String, Conflict>,
         adapter_framed: bool,
     },
-    Unreadable(crate::RefusalClass),
+    Unreadable(Option<crate::RefusalClass>),
     /// A 3.1 property belongs to a dialect outside OA31-079.
     Dialect,
 }
@@ -68,6 +67,8 @@ pub(crate) enum Schema {
 pub(crate) struct Conflict {
     pub property: bool,
     pub items: bool,
+    /// A 3.0 member reference is checked only when the writer needs it.
+    pub unresolved: Option<crate::form::FormProblem>,
 }
 
 const DIALECTS: [&str; 3] = [
@@ -114,8 +115,7 @@ impl Reader<'_> {
         match read {
             Ok(schema) => Ok(schema),
             Err(Issue::Dialect) => Ok(Schema::Dialect),
-            Err(Issue::Unreadable) => Ok(Schema::Unreadable(crate::RefusalClass::Unusable)),
-            Err(Issue::Unsupported) => Ok(Schema::Unreadable(crate::RefusalClass::NotSupported)),
+            Err(Issue::Unreadable(class)) => Ok(Schema::Unreadable(class)),
             Err(Issue::Stopped(error)) => Err(error),
         }
     }
@@ -135,10 +135,10 @@ impl Reader<'_> {
                 } else if form && (position != Position::Body || declares_property(value)) {
                     Err(Issue::Dialect)
                 } else {
-                    Err(Issue::Unsupported)
+                    Err(UNSUPPORTED)
                 }
             }
-            _ => Err(Issue::Unsupported),
+            _ => Err(UNSUPPORTED),
         }
     }
 
@@ -187,7 +187,7 @@ impl Reader<'_> {
         self.document
             .resources()
             .find(|r| r.root().source_context().id == id)
-            .ok_or(Issue::Unreadable)?
+            .ok_or(DEFECT)?
             .schema_at(&value.location().pointer)
             .map_err(Issue::from)
     }
@@ -210,7 +210,7 @@ impl Reader<'_> {
                 .ok_or_else(|| Error::new(ErrorKind::Limit, "description-limit"))?;
             if !self.openapi30 {
                 if value.get("$dynamicRef").is_some() {
-                    return Err(Issue::Unsupported);
+                    return Err(UNSUPPORTED);
                 }
                 if ["$id", "$schema", "$anchor", "$dynamicAnchor"]
                     .iter()
@@ -227,7 +227,7 @@ impl Reader<'_> {
             let id = value.source_context().id;
             let location = value.location();
             if !seen.insert((id, location.start)) {
-                return Err(Issue::Unreadable);
+                return Err(DEFECT);
             }
             if seen.len()
                 > self
@@ -241,7 +241,7 @@ impl Reader<'_> {
                 )));
             }
             let handle = self.handle(&value)?;
-            let edge = handle.references()?.next().ok_or(Issue::Unreadable)?;
+            let edge = handle.references()?.next().ok_or(DEFECT)?;
             let resolved = edge.resolve_static_with_cancellation(self.cancellation)?;
             let target = resolved.target();
             self.profile(target.profile(), &target.authored(), position, true)?;
@@ -354,13 +354,13 @@ impl View<'_, '_> {
                         return if parts.len() == 1 {
                             Ok(J::Bool(false))
                         } else {
-                            Err(Issue::Unreadable)
+                            Err(DEFECT)
                         };
                     }
                     continue;
                 }
                 ValueKind::Object => {}
-                _ => return Err(Issue::Unreadable),
+                _ => return Err(DEFECT),
             }
             for &key in KEYWORDS {
                 let Some(v) = part.get(key) else { continue };
@@ -390,7 +390,7 @@ impl View<'_, '_> {
                         }
                     }
                     "properties" if position == Position::Body => {
-                        for (name, property) in v.members().ok_or(Issue::Unreadable)? {
+                        for (name, property) in v.members().ok_or(DEFECT)? {
                             check(self.reader.control)?;
                             // JSON escaping can expand one control byte to six bytes.
                             self.charge(name.len().saturating_mul(6).saturating_add(64))?;
@@ -429,7 +429,7 @@ impl View<'_, '_> {
                         {
                             // Agreeing nullable forms give the same wire type (OA31-079).
                             if key != "type" || !same_type(&previous, &v) {
-                                return Err(Issue::Unsupported);
+                                return Err(UNSUPPORTED);
                             }
                         }
                     }
@@ -464,7 +464,7 @@ impl View<'_, '_> {
             for (name, roots) in properties {
                 let mut conflict = Conflict::default();
                 let property = self.child(&roots, Position::Property, &mut conflict)?;
-                if conflict.property || conflict.items {
+                if conflict.property || conflict.items || conflict.unresolved.is_some() {
                     self.conflicts.insert(name.clone(), conflict);
                 }
                 fields.push((name, property));
@@ -488,12 +488,12 @@ impl View<'_, '_> {
         const TYPES: [&str; 6] = ["null", "string", "number", "boolean", "object", "array"];
         const ALL: u8 = (1 << TYPES.len()) - 1;
         fn bit(v: &Value) -> Result<u8, Issue> {
-            let name = v.as_str().ok_or(Issue::Unreadable)?;
+            let name = v.as_str().ok_or(DEFECT)?;
             TYPES
                 .iter()
                 .position(|&t| t == name || (t == "number" && name == "integer"))
                 .map(|i| 1 << i)
-                .ok_or(Issue::Unreadable)
+                .ok_or(DEFECT)
         }
         enum Step {
             Read(Value, usize),
@@ -533,7 +533,7 @@ impl View<'_, '_> {
                             continue;
                         }
                         if !crate::form::indexed(&part, false, part.location().pointer.is_empty()) {
-                            return Err(Issue::Unreadable);
+                            return Err(DEFECT);
                         }
                         if let Some(t) = part.get("type") {
                             direct &= if let Some(mut names) = t.elements() {
@@ -576,7 +576,7 @@ impl View<'_, '_> {
                         }
                         for key in ["allOf", "anyOf", "oneOf"] {
                             if let Some(v) = part.get(key) {
-                                let count = v.elements().ok_or(Issue::Unreadable)?.len();
+                                let count = v.elements().ok_or(DEFECT)?.len();
                                 scheduled = scheduled.saturating_add(count);
                                 if scheduled > self.work {
                                     return Err(
@@ -591,7 +591,7 @@ impl View<'_, '_> {
                     masks.push(direct);
                     pending.push(Step::Combine(groups.len() + 1, false));
                     for (union, group) in groups {
-                        let children = group.elements().ok_or(Issue::Unreadable)?;
+                        let children = group.elements().ok_or(DEFECT)?;
                         pending.push(Step::Combine(children.len(), union));
                         pending.extend(children.map(|v| Step::Read(v, depth + 1)));
                     }
@@ -608,7 +608,7 @@ impl View<'_, '_> {
         }
         let mask = masks[0];
         if mask == 0 {
-            return Err(Issue::Unreadable);
+            return Err(DEFECT);
         }
         if mask != ALL {
             let mut names: Vec<_> = TYPES
@@ -660,7 +660,7 @@ impl View<'_, '_> {
                                 part.get("anyOf").is_some() || part.get("oneOf").is_some();
                             if let Some(all_of) = part.get("allOf") {
                                 self.adapter_framed = true;
-                                let children = all_of.elements().ok_or(Issue::Unreadable)?;
+                                let children = all_of.elements().ok_or(DEFECT)?;
                                 if depth >= self.reader.limits.schema_fact_depth
                                     || children.len() > self.work.saturating_sub(pending.len())
                                 {
@@ -678,9 +678,10 @@ impl View<'_, '_> {
                 }
                 // In 3.0 an unresolved member affects that member alone. Keep its
                 // reference so the writer can refuse it if a value actually uses it.
-                Err(Issue::Unreadable | Issue::Unsupported)
+                Err(Issue::Unreadable(class))
                     if self.reader.openapi30 && root.get("$ref").is_some() =>
                 {
+                    conflict.unresolved = Some(crate::form::FormProblem::unresolved(class));
                     self.charge(root.raw().len())?;
                     return Ok(J::Raw(root.raw().to_owned()));
                 }

@@ -534,7 +534,7 @@ pub(crate) struct Form<'a> {
     /// The `schema`, when one is declared that this implementation reads.
     pub schema: Option<&'a Value>,
     /// The refusal class when the declared schema could not be read for a form.
-    pub unreadable: Option<crate::RefusalClass>,
+    pub unreadable: Option<crate::form::FormProblem>,
     /// Whether that is because a member's property schema is of a dialect other than OAS's
     /// own or JSON Schema 2020-12, which makes the request body unusable (OA31-079).
     pub dialect: bool,
@@ -1036,8 +1036,22 @@ impl RequestMedia {
                 adapter_framed,
                 ..
             } => (Some(wire), None, false, Some(conflicts), *adapter_framed),
-            Schema::Unreadable(class) => (None, Some(*class), false, None, false),
-            Schema::Dialect => (None, Some(crate::RefusalClass::Unusable), true, None, false),
+            Schema::Unreadable(class) => (
+                None,
+                Some(crate::form::FormProblem::unread_schema(*class)),
+                false,
+                None,
+                false,
+            ),
+            Schema::Dialect => (
+                None,
+                Some(crate::form::FormProblem::unread_schema(Some(
+                    crate::RefusalClass::Unusable,
+                ))),
+                true,
+                None,
+                false,
+            ),
         };
         Form {
             schema,

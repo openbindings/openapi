@@ -2072,3 +2072,72 @@ async fn a_form_style_refusal_identifies_the_nested_member_and_type() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_json_request_past_a_host_bound_reports_the_limit_class() {
+    let mut options = openbindings_openapi::Options::default();
+    options.limits.depth = 24;
+    let provider = OpenApi::new(options)
+        .unwrap()
+        .with_transport(host(Seen::default()));
+    let request = sdk::request(
+        KIND_31,
+        &sdk::source_data(&document("3.1.2"), None),
+        &json!({"path":"/json","method":"post"}),
+        None,
+    );
+    let input = format!(r#"{{"body":{}0{}}}"#, "[".repeat(32), "]".repeat(32));
+    let (result, why) = sdk::diagnosed(&provider, request, &[&input]).await;
+    assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+    let why = why.unwrap();
+    let why = sdk::openapi(&why);
+    assert_eq!(why.refusal().unwrap().code(), "body-unsendable");
+    assert_eq!(why.limit(), Some("limits.depth"));
+    assert_eq!(
+        why.class(),
+        Some(openbindings_openapi::RefusalClass::NotSupported)
+    );
+}
+
+#[tokio::test]
+async fn form_schema_diagnostics_keep_only_classes_the_client_identifies() {
+    use openbindings_openapi::RefusalClass::{NotSupported, Unusable};
+    for (kind, version) in KINDS {
+        for (schema, class) in [
+            (json!({"$ref":"https://missing.test/schema"}), None),
+            (
+                json!({"$ref":"#/components/schemas/Absent"}),
+                Some(Unusable),
+            ),
+            (
+                json!({"$dynamicRef":"#/components/schemas/Other"}),
+                Some(NotSupported),
+            ),
+        ] {
+            if kind == KIND_30 && schema.get("$dynamicRef").is_some() {
+                continue;
+            }
+            let mut api = document(version);
+            api["paths"]["/json"]["post"]["requestBody"]["content"] = json!({
+                "multipart/form-data":{"schema":{"type":"object","properties":{"n":schema}}}
+            });
+            let provider = OpenApi::default().with_transport(host(Seen::default()));
+            let request = sdk::request(
+                kind,
+                &sdk::source_data(&api, None),
+                &json!({"path":"/json","method":"post"}),
+                None,
+            );
+            let (result, why) =
+                sdk::diagnosed(&provider, request, &[r#"{"body":{"n":"v"}}"#]).await;
+            assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+            let why = why.unwrap();
+            let refusal = sdk::openapi(&why).refusal().unwrap();
+            assert_eq!(
+                (refusal.code(), refusal.class()),
+                ("body-unsendable", class),
+                "{why}"
+            );
+        }
+    }
+}

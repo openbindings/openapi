@@ -923,14 +923,8 @@ fn numeral(limits: &Limits) -> ValueProblem {
 /// The exact value the client takes for a parameter's JSON text, or why it does not take
 /// it: JSON deeper or larger than its limits.
 fn client_value(text: &str, limits: &Limits) -> Result<Value, ValueProblem> {
-    Value::parse(text.as_bytes(), limits.clone()).map_err(|cause| ValueProblem {
-        limit: crate::diagnostic::client_limit(&cause),
-        class: crate::RefusalClass::NotSupported,
-        message: Message::from("the client takes JSON only within limits.depth, ")
-            .value(limits.depth)
-            .fixed(", and limits.nodes, ")
-            .value(limits.nodes),
-    })
+    Value::parse(text.as_bytes(), limits.clone())
+        .map_err(|cause| ValueProblem::json_limit(&cause, limits))
 }
 fn query_accepts_kind(style: QueryKind, kind: JsonKind) -> bool {
     match style {
@@ -1320,11 +1314,15 @@ fn query_problem(
         _ => None,
     };
     let issue = |token: &str, key, delimiter: &'static str| {
-        let lead = match (key, origin) {
-            (true, ParameterInput::Constant) => "the member name in the binding's constant at ",
-            (false, ParameterInput::Constant) => "the item in the binding's constant at ",
-            (true, _) => "the member name at ",
-            (false, _) => "the item at ",
+        let lead = match (key, value.kind(), origin) {
+            (true, _, ParameterInput::Constant) => "the member name in the binding's constant at ",
+            (false, JsonKind::Object, ParameterInput::Constant) => {
+                "the member in the binding's constant at "
+            }
+            (false, _, ParameterInput::Constant) => "the item in the binding's constant at ",
+            (true, _, _) => "the member name at ",
+            (false, JsonKind::Object, _) => "the member at ",
+            (false, _, _) => "the item at ",
         };
         Message::from(lead)
             .value(format!(

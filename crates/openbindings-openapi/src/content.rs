@@ -39,7 +39,7 @@ pub(crate) enum Content {
 /// The reason a request value cannot be sent, with the setting if a bound stopped it.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ValueProblem {
-    pub class: crate::RefusalClass,
+    pub class: Option<crate::RefusalClass>,
     pub message: Message,
     pub limit: Option<&'static str>,
 }
@@ -47,7 +47,7 @@ impl From<Message> for ValueProblem {
     fn from(message: Message) -> Self {
         Self {
             message,
-            class: crate::RefusalClass::CannotBeSent,
+            class: Some(crate::RefusalClass::CannotBeSent),
             limit: None,
         }
     }
@@ -58,17 +58,28 @@ impl From<&'static str> for ValueProblem {
     }
 }
 impl ValueProblem {
+    pub fn json_limit(cause: &crate::Diagnostic, limits: &Limits) -> Self {
+        Self {
+            class: Some(crate::RefusalClass::NotSupported),
+            limit: crate::diagnostic::client_limit(cause),
+            message: Message::from("the client takes JSON only within limits.depth, ")
+                .value(limits.depth)
+                .fixed(", and limits.nodes, ")
+                .value(limits.nodes),
+        }
+    }
+
     pub fn excluded(message: impl Into<Message>) -> Self {
         Self {
             message: message.into(),
             limit: None,
-            class: crate::RefusalClass::Excluded,
+            class: Some(crate::RefusalClass::Excluded),
         }
     }
     pub fn limited(limit: &'static str, message: Message) -> Self {
         Self {
             limit: Some(limit),
-            class: crate::RefusalClass::NotSupported,
+            class: Some(crate::RefusalClass::NotSupported),
             message,
         }
     }
@@ -103,7 +114,7 @@ impl Unsendable {
         }
     }
     pub fn classified(mut self, class: crate::RefusalClass) -> Self {
-        self.reason.class = class;
+        self.reason.class = Some(class);
         self
     }
     /// The body member `name` cannot be sent.

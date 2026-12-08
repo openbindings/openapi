@@ -604,13 +604,16 @@ async fn invoke_with(vector: JsonRef<'_>, answer: Option<&JsonValue>) -> Result<
             .downcast_ref::<OpenApiDiagnostic>()
             .ok_or("wrong diagnostic type")?;
         let refusal = why.refusal().ok_or("missing refusal reason")?;
-        refusal_class = why.class();
-        if let Some(class) = refusal_class
-            && let Some(expected) = vector
-                .get("expected")
-                .and_then(|e| e.get("terminal"))
-                .and_then(|t| t.get("refusal"))
-                .and_then(|c| c.as_str())
+        // Each refusal in the pinned corpus has a determined cause.
+        let class = why
+            .class()
+            .ok_or_else(|| format!("missing OA31-135 class for {refusal}"))?;
+        refusal_class = Some(class);
+        if let Some(expected) = vector
+            .get("expected")
+            .and_then(|e| e.get("terminal"))
+            .and_then(|t| t.get("refusal"))
+            .and_then(|c| c.as_str())
             && class.as_str() != expected
         {
             if class == RefusalClass::NotSupported {

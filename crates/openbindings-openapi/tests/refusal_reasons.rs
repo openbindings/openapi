@@ -498,12 +498,12 @@ async fn query_delimiter_refusals_identify_the_one_item_or_member() {
         (
             "pipeDelimited",
             json!({"p/q":"secret|value"}),
-            "the item at /a~1b/p~1q holds |",
+            "the member at /a~1b/p~1q holds |",
         ),
         (
             "pipeDelimited",
             json!({"~key":"secret%7cvalue"}),
-            "the item at /a~1b/~0key holds %7C under allowReserved",
+            "the member at /a~1b/~0key holds %7C under allowReserved",
         ),
         (
             "deepObject",
@@ -513,7 +513,7 @@ async fn query_delimiter_refusals_identify_the_one_item_or_member() {
         (
             "form",
             json!({"tag":"secret,value"}),
-            "the item at /a~1b/tag holds a comma under allowReserved",
+            "the member at /a~1b/tag holds a comma under allowReserved",
         ),
         (
             "spaceDelimited",
@@ -661,10 +661,10 @@ async fn form_body_and_optional_parameter_refusals_keep_their_causes() {
 
 #[tokio::test]
 async fn a_required_content_parameter_preserves_its_declaration_class() {
-    use openbindings_openapi::RefusalClass::{Excluded, Unusable};
+    use openbindings_openapi::RefusalClass::{CannotBeSent, Excluded};
     for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
         for (media, class) in [
-            ("application/x-www-form-urlencoded", Unusable),
+            ("application/x-www-form-urlencoded", CannotBeSent),
             ("text/plain; charset=iso-8859-1", Excluded),
         ] {
             let mut api = document(version);
@@ -687,5 +687,46 @@ async fn a_required_content_parameter_preserves_its_declaration_class() {
                 "{why}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn required_parameter_names_and_owned_headers_follow_their_rules() {
+    use openbindings_openapi::RefusalClass::{CannotBeSent, Unusable};
+    for (location, name, code, class) in [
+        (
+            "cookie",
+            "bad name",
+            "cookie-parameter-unusable",
+            CannotBeSent,
+        ),
+        (
+            "header",
+            "bad name",
+            "header-parameter-unusable",
+            CannotBeSent,
+        ),
+        (
+            "header",
+            "Content-Length",
+            "header-parameter-unusable",
+            Unusable,
+        ),
+        ("header", "Host", "header-parameter-unusable", Unusable),
+    ] {
+        let mut api = document("3.1.2");
+        api["paths"]["/labels"]["get"]["parameters"] = json!([{
+            "name":name, "in":location, "required":true, "schema":{}
+        }]);
+        let request = sdk::request(
+            KIND_31,
+            &sdk::source_data(&api, None),
+            &json!({"path":"/labels","method":"get"}),
+            None,
+        );
+        let Ok(Call::Refused(why)) = OpenApi::default().call_result(&request, None).await else {
+            panic!("expected refusal for {name}");
+        };
+        assert_eq!((why.code(), why.class()), (code, Some(class)), "{why}");
     }
 }

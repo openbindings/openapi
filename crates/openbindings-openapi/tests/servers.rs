@@ -1615,3 +1615,72 @@ async fn a_target_only_a_callers_base_url_reaches_says_so_in_the_pull_report() {
         }
     }
 }
+
+#[tokio::test]
+async fn each_failed_server_retains_its_cause_at_election() {
+    use openbindings_openapi::RefusalClass::{CannotBeSent, Excluded, Unusable};
+    for (decl, class, rule) in [
+        (
+            json!({"url":"https://private:secret@host.test/"}),
+            CannotBeSent,
+            "OA31-093",
+        ),
+        (
+            json!({"url":"https:///private:secret@host.test"}),
+            CannotBeSent,
+            "OA31-093",
+        ),
+        (json!({"url":"https://host.test/?q"}), Unusable, "OA31-093"),
+        (json!({"url":"ftp://host.test"}), Excluded, "OA31-093"),
+        (
+            json!({"url":"https://{host}"}),
+            CannotBeSent,
+            "declared variable (OA31-089)",
+        ),
+        (
+            json!({"url":"https://{host}", "variables":{"host":{"default":"{here}"}}}),
+            CannotBeSent,
+            "OA31-091, OA31-093",
+        ),
+    ] {
+        // The sole excluded scheme admits a caller base URL. Refusing caller bases
+        // also exercises the profile refusal when there is only one failed server.
+        let mut options = openbindings_openapi::Options::default();
+        options.caller_base_url = false;
+        let provider = OpenApi::new(options).unwrap();
+        for selected in [true, false] {
+            let servers = if selected {
+                json!([decl, {"url":"https://ok.test"}])
+            } else {
+                json!([decl])
+            };
+            let context = selected.then(|| served(json!({"url":decl["url"]})));
+            let src = source(KIND_31, &ping("3.1.2", Some(servers)), None);
+            let request = sdk::request(
+                KIND_31,
+                &src.data,
+                &json!({"path":"/ping","method":"get"}),
+                context.as_ref(),
+            );
+            let Ok(Call::Refused(why)) = provider.call_result(&request, None).await else {
+                panic!("expected server refusal");
+            };
+            let code = if selected {
+                "server-unusable"
+            } else if class == Excluded {
+                "server-scheme-excluded"
+            } else {
+                "server-profile-unimplemented"
+            };
+            assert_eq!((why.code(), why.class()), (code, Some(class)), "{why}");
+            let message = why.message().unwrap();
+            assert!(
+                !message.contains("private") && !message.contains("secret"),
+                "{code} exposed userinfo"
+            );
+            if code != "server-scheme-excluded" {
+                assert!(message.contains(rule), "{why}");
+            }
+        }
+    }
+}

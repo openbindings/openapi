@@ -127,6 +127,7 @@ fn forwarded_codes() -> BTreeSet<&'static str> {
     ]);
     for source in [
         include_str!("../../src/analysis.rs"),
+        include_str!("../../src/description.rs"),
         include_str!("../../src/form_schema.rs"),
         include_str!("../../src/lib.rs"),
         include_str!("../../src/media.rs"),
@@ -192,6 +193,7 @@ fn every_refusal_code_has_a_host_class_or_a_documented_undetermined_cause() {
         "body-unsendable",
         "parameter-value-unsendable",
         "request-media-unchosen",
+        "server-unusable",
     ];
     for code in direct.difference(&fixed) {
         assert!(
@@ -209,14 +211,11 @@ fn every_refusal_code_has_a_host_class_or_a_documented_undetermined_cause() {
         .filter_map(|line| line.split('`').nth(1))
         .filter(|code| fixed.contains(*code));
     let forwarded = forwarded_codes();
-    // A required content parameter passes the class of its declaration into the host
-    // diagnostic. Both branches are exercised in refusal_reasons.
-    assert!(forwarded.contains("content-parameter-unusable"));
-    for code in table.chain(
-        forwarded
-            .into_iter()
-            .filter(|c| *c != "content-parameter-unusable"),
-    ) {
+    // Required content and header parameters carry the class of their declaration.
+    // refusal_reasons exercises each cause through the host.
+    let parameters = ["content-parameter-unusable", "header-parameter-unusable"];
+    assert!(parameters.iter().all(|code| forwarded.contains(code)));
+    for code in table.chain(forwarded.into_iter().filter(|c| !parameters.contains(c))) {
         let why = Refusal::new(code, "test".into());
         let host = OpenApiDiagnostic::from(why);
         test_reason::check_class(host.refusal().unwrap());

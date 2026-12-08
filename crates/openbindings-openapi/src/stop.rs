@@ -147,17 +147,14 @@ pub(crate) fn default_class(reason: &str) -> Option<RefusalClass> {
         | "operation-responses-absent"
         | "response-declaration-unusable"
         | "response-media-key-unusable"
-        | "cookie-parameter-unusable"
         | "security-alternative-unusable"
         | "security-scheme-excluded"
         | "target-absent"
         | "member-map-unusable"
-        | "header-parameter-unusable"
         | "media-unmatched"
         | "part-media-unmatched"
         | "response-media-unmatched"
         | "security-unusable"
-        | "server-unusable"
         | crate::pull::BODY_DIALECT => Some(Unusable),
         "unqualified-description"
         | "parameter-style-unusable"
@@ -187,6 +184,7 @@ pub(crate) fn default_class(reason: &str) -> Option<RefusalClass> {
         | "description-limit" => Some(NotSupported),
         "second-input"
         | "path-key-unusable"
+        | "cookie-parameter-unusable"
         | "parameter-name-unusable"
         | "parameter-unsendable"
         | crate::analysis::TRACE_UNSENDABLE
@@ -217,8 +215,12 @@ pub(crate) fn default_class(reason: &str) -> Option<RefusalClass> {
     }
 }
 /// Record a class for a reason shared by refusals with different causes.
-pub(crate) fn classified(reason: &'static str, message: Message, class: RefusalClass) -> Stop {
-    Refusal::new(reason, message).with_class(Some(class))
+pub(crate) fn classified(
+    reason: &'static str,
+    message: Message,
+    class: impl Into<Option<RefusalClass>>,
+) -> Stop {
+    Refusal::new(reason, message).with_class(class.into())
 }
 impl Stop {
     pub(crate) fn with_limit(mut self, limit: Option<&'static str>) -> Self {

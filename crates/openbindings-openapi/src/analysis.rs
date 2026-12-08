@@ -1785,12 +1785,14 @@ fn profile(
             "cookie" => style == "form",
             _ => style == "simple",
         });
-        // Header names compare ignoring ASCII case. An unsendable required header makes
-        // the target unusable. An optional one may be omitted.
+        // Header names compare ignoring ASCII case. An optional header may be omitted.
         let name = if location == "header" {
             let lower = param.name().to_ascii_lowercase();
-            if header_rule(&lower, param.required()).is_some() {
-                return Err("header-parameter-unusable".into());
+            if let Some(why) = header_rule(&lower, param.required()) {
+                return Err(NoProfile::Unsupported(ProfileFailure {
+                    class: Some(why.class),
+                    .."header-parameter-unusable".into()
+                }));
             }
             if lower != param.name() {
                 header_names.insert(lower.clone(), param.name().to_owned());
@@ -1831,28 +1833,16 @@ fn profile(
                     content.insert((location, name.clone()), Some(representation));
                 }
                 // A form media type, or text in a charset other than UTF-8 or US-ASCII,
-                // cannot be sent: a required parameter makes the target unusable, and a
-                // value for an optional one refuses.
-                Err(rule) if param.required() => {
+                // cannot be sent. An optional parameter can be omitted.
+                Err(why) if param.required() => {
                     return Err(NoProfile::Unsupported(ProfileFailure {
-                        class: Some(if rule == "OA31-074" {
-                            crate::RefusalClass::Excluded
-                        } else {
-                            crate::RefusalClass::Unusable
-                        }),
+                        class: Some(why.class),
                         .."content-parameter-unusable".into()
                     }));
                 }
-                Err(rule) => {
+                Err(why) => {
                     content.insert((location, name.clone()), None);
-                    unsent(
-                        (location, name.clone()),
-                        if rule == "OA31-063" {
-                            UNSENT_FORM_CONTENT
-                        } else {
-                            UNSENT_CHARSET
-                        },
-                    );
+                    unsent((location, name.clone()), why);
                 }
             }
         } else if !styled {
@@ -2015,7 +2005,7 @@ fn profile(
 /// value, one pair in one spelling, as the kinds do (R3-6).
 fn representation(
     declared: &dynamic_openapi_client::exact::Value,
-) -> Result<Result<Representation, &'static str>, NoProfile> {
+) -> Result<Result<Representation, Unsent>, NoProfile> {
     const UNIMPLEMENTED: &str = "parameter-representation-unimplemented";
     let mut keys = declared.members().ok_or(UNIMPLEMENTED)?;
     let (Some((key, _)), None) = (keys.next(), keys.next()) else {
@@ -2029,9 +2019,9 @@ fn representation(
         crate::media::Row::Json if media.client_json() && charset.is_none_or(|c| c == "utf-8") => {
             Ok(Representation::Json)
         }
-        crate::media::Row::Form | crate::media::Row::Multipart => Err("OA31-063"),
+        crate::media::Row::Form | crate::media::Row::Multipart => Err(UNSENT_FORM_CONTENT),
         crate::media::Row::Text if charset.is_some_and(|c| !matches!(c, "utf-8" | "us-ascii")) => {
-            Err("OA31-074")
+            Err(UNSENT_CHARSET)
         }
         crate::media::Row::Text if media.is("text", "plain") && charset != Some("us-ascii") => {
             Ok(Representation::Text {
@@ -2048,9 +2038,15 @@ fn header_rule(lower: &str, required: bool) -> Option<Unsent> {
     if !required {
         None
     } else if coding_header(lower) {
-        Some(UNSENT_CODING_HEADER)
+        Some(Unsent {
+            class: crate::RefusalClass::Unusable,
+            ..UNSENT_CODING_HEADER
+        })
     } else if unsendable_header(lower) {
-        Some(UNSENT_HEADER_FIELD)
+        Some(Unsent {
+            class: crate::RefusalClass::Unusable,
+            ..UNSENT_HEADER_FIELD
+        })
     } else if !token(lower) {
         Some(UNSENT_HEADER_TOKEN)
     } else {
@@ -2130,9 +2126,10 @@ pub(crate) fn unusable_parameter(
             None
         } else {
             match param.resolved().target.get("content") {
-                Some(declared) if param.required() => {
-                    representation(&declared).ok().and_then(Result::err)
-                }
+                Some(declared) if param.required() => representation(&declared)
+                    .ok()
+                    .and_then(Result::err)
+                    .map(|why| why.rule),
                 _ => None,
             }
         };
@@ -2615,6 +2612,21 @@ pub(crate) fn field_value(value: &str) -> bool {
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn resource_and_graph_admission_preserve_the_client_cause() {
+        use crate::RefusalClass::{NotSupported, Unusable};
+        for code in ["resource-admission", "graph-admission"] {
+            for (diagnosis, class) in [
+                (Code::Limit, Some(NotSupported)),
+                (Code::MissingReference, Some(Unusable)),
+                (Code::ResourceUnavailable, None),
+            ] {
+                let error = admission_failure(&Diagnostic::new(diagnosis), code);
+                assert_eq!((error.code(), error.refusal_class), (code, class));
+            }
+        }
+    }
 
     #[test]
     fn a_target_is_found_without_examining_every_operation() {

@@ -517,6 +517,10 @@ async fn a_constant_a_call_would_refuse_stays_a_member_and_is_disclosed() {
                 "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"const": ""}}],
                 "responses": empty()
             }},
+            "/search": {"get": {
+                "parameters": [{"in":"query","name":"tags","required":true,"style":"spaceDelimited","schema":{"const":["a b"]}}],
+                "responses":empty()
+            }},
             "/search/{tags}": {"get": {
                 "parameters": [
                     {"in":"path","name":"tags","required":true,"schema":{"type":"string"}},
@@ -539,6 +543,7 @@ async fn a_constant_a_call_would_refuse_stays_a_member_and_is_disclosed() {
         ("get_params", "mode", "query"),
         ("get_items_id", "id", "path"),
         ("get_search_tags", "tags", "query"),
+        ("get_search", "tags", "query"),
     ] {
         let binding = &wire["additions"]["bindings"][format!("{key}.{}", sdk::SOURCE)];
         let mapped = if key == "get_search_tags" {
@@ -554,12 +559,12 @@ async fn a_constant_a_call_would_refuse_stays_a_member_and_is_disclosed() {
             .iter()
             .find(|l| l["reasonCode"] == "openbindings.openapi.parameter-constant-unsendable")
             .unwrap_or_else(|| panic!("{entry}"));
-        if key == "get_search_tags" {
+        if member == "tags" {
             assert!(
                 loss["message"]
                     .as_str()
                     .unwrap()
-                    .contains("the item at /query_tags/0 holds a space"),
+                    .contains(&format!("the item at /{mapped}/0 holds a space")),
                 "{loss}"
             );
         }
