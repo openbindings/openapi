@@ -992,3 +992,46 @@ async fn a_call_of_a_target_with_no_usable_security_alternative_says_why_each_is
     );
     assert!(!message.contains("secret-token"));
 }
+
+#[tokio::test]
+async fn every_supplied_value_for_a_parameter_without_a_description_is_refused() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+        let mut doc = document();
+        doc["openapi"] = json!(version);
+        for (location, name) in [("query", "q"), ("header", "X-Filter"), ("cookie", "sid")] {
+            doc["paths"]["/items/mine"]["get"]["parameters"] =
+                json!([{"name":name, "in":location, "type":"string"}]);
+            let binding = json!({"path":"/items/mine","method":"get"});
+            let request = sdk::request(kind, &sdk::source_data(&doc, None), &binding, None);
+            let provider = OpenApi::default();
+            assert!(matches!(
+                provider.call_result(&request, None).await.unwrap(),
+                Call::Sent
+            ));
+            for value in [Value::Null, json!([]), json!({}), json!("word")] {
+                let key = if location == "header" {
+                    "x-filter"
+                } else {
+                    name
+                };
+                let input = JsonValue::parse(json!({location:{key:value}}).to_string()).unwrap();
+                let Call::Refused(why) =
+                    provider.call_result(&request, Some(&input)).await.unwrap()
+                else {
+                    panic!("expected refusal for {input:?}")
+                };
+                assert_eq!(why.code(), "parameter-unsendable");
+                assert_eq!(
+                    why.class(),
+                    Some(openbindings_openapi::RefusalClass::CannotBeSent)
+                );
+                assert_eq!(
+                    why.message().unwrap(),
+                    format!(
+                        "The {location} parameter \"{name}\" is declared, but a value for it cannot be sent: it declares neither schema nor content (OA31-023). Leave it out of the request."
+                    )
+                );
+            }
+        }
+    }
+}

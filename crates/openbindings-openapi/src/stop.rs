@@ -132,7 +132,6 @@ impl Refusal {
             | "parameter-limit"
             | "challenge-limit"
             | "caller-base-url-refused"
-            | crate::analysis::OPTIONAL_PARAMETER_UNSUPPORTED
             | "adaptation-unimplemented"
             | "request-media-unimplemented"
             | "server-needs-base-url"

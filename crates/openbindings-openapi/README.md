@@ -295,7 +295,7 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus runs beside
 it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 476 vectors give 407 passes and 68 refusals, with 1 known difference,
+the 3.1 corpus's 476 vectors give 409 passes and 66 refusals, with 1 known difference,
 and the 3.0 delta corpus's 83 vectors give 81 passes and 2 refusals. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` or `tests/fixtures/conformance-30/COVERAGE.txt`.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
@@ -1379,14 +1379,6 @@ allow; none of these leaves a request unrefused that the kinds would refuse. A f
 redirect's next target is no longer among them: the pinned client resolves `Location`
 against the target URL with the URL Standard's parser (`url::Url::join`) and sends its
 serialization, without the fragment, as the kinds do (OA31-114).
-
-- **Optional parameters without a representation.** OA31-023 leaves out an effective
-  optional parameter with neither `schema` nor `content`. A supplied value cannot be
-  sent. The pinned client rejects the whole operation during inspection and request
-  preparation, even when the caller omits that parameter. Pull therefore reports
-  `optional-parameter-unimplemented` with status `implementation-unsupported`, and a
-  call refuses before transport. A required declaration with neither field and an
-  unresolved Parameter reference still exclude the target.
 
 - **Multipart parts.** Under OAS's default the client chooses a part's media type from the
   schema it selects for the part, and by the value's JSON type only where that schema's

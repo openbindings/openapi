@@ -1630,7 +1630,7 @@ async fn a_required_parameter_without_schema_or_content_is_a_groupable_exclusion
 }
 
 #[tokio::test]
-async fn optional_missing_representation_is_reported_as_a_client_limit() {
+async fn only_an_effective_optional_parameter_without_a_representation_can_be_omitted() {
     for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
         let required = json!({"name":"q","in":"query","required":true,"type":"string"});
         let optional = json!({"name":"q","in":"query","type":"string"});
@@ -1644,13 +1644,19 @@ async fn optional_missing_representation_is_reported_as_a_client_limit() {
             json!({}),
         );
         let rows = report(kind, &doc).await;
-        let a = omitted(&rows, "/paths/~1a/get");
-        assert_eq!(a["status"], "implementation-unsupported");
+        let note = &added(&rows, "get_a")["lossy"][0];
         assert_eq!(
-            a["reasonCode"],
-            "openbindings.openapi.optional-parameter-unimplemented"
+            note["reasonCode"],
+            "openbindings.openapi.parameter-not-sendable"
         );
-        assert!(a.get("rule").is_none());
+        assert_eq!(
+            note["details"],
+            json!({"in":"query","name":"q","rule":"OA31-023"})
+        );
+        assert_eq!(
+            note["message"],
+            r#"The optional query parameter "q" cannot be sent: it declares neither schema nor content (OA31-023). The operation's input leaves it out."#
+        );
         for path in ["/paths/~1b/get", "/paths/~1c/get"] {
             assert_eq!(omitted(&rows, path)["status"], "excluded");
             assert_eq!(omitted(&rows, path)["rule"], "OA31-023");

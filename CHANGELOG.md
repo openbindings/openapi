@@ -9,7 +9,8 @@
 
 - Pin the SDK to `82fac725` for branch evidence within the shared problem budget on failed anyOf and oneOf unions (sdk#140).
 
-- Pull distinguishes the client's refusal of an optional parameter with neither `schema` nor `content` from the kind's exclusion for an unusable declaration (A4, OA31-023).
+- Pull keeps the operation and discloses an omitted optional parameter that declares neither
+  `schema` nor `content`. Supplying it refuses the call with class `cannotBeSent` (A4, OA31-023).
 
 - OpenAPI invocation diagnostics and refusals expose fixed words and UTF-8 value ranges for host masking (O36, panel 11 row 9).
 

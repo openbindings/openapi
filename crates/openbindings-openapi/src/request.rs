@@ -659,12 +659,14 @@ fn checked<'n>(
         } else {
             Cow::Borrowed(*name)
         };
-        let content = profile
-            .content
-            .get(&(*location, compared.to_string()))
-            .copied();
+        let slot = (*location, compared.to_string());
+        let content = profile.content.get(&slot).copied();
+        let unsent = profile.unsendable.get(&slot);
         // OA31-061 defines empty values only for the style branch.
-        if content.is_none() && undefined(*value) {
+        if content.is_none()
+            && unsent != Some(&crate::analysis::UNSENT_MISSING_DESCRIPTION)
+            && undefined(*value)
+        {
             if value.kind() == JsonKind::Object {
                 values
                     .entry((*location, compared))
@@ -672,7 +674,7 @@ fn checked<'n>(
             }
             continue;
         }
-        if let Some(unsent) = profile.unsendable.get(&(*location, compared.to_string())) {
+        if let Some(unsent) = unsent {
             if *unsent == crate::analysis::UNSENT_DEEP_OBJECT {
                 return Err(crate::stop::classified(
                     "parameter-unsendable",
@@ -693,7 +695,10 @@ fn checked<'n>(
                 .fixed(" is declared, but a value for it cannot be sent: ")
                 .fixed(unsent.why)
                 .fixed(". Leave it out of the request.");
-            if *unsent == crate::analysis::UNSENT_CODING_HEADER {
+            if matches!(
+                *unsent,
+                crate::analysis::UNSENT_CODING_HEADER | crate::analysis::UNSENT_MISSING_DESCRIPTION
+            ) {
                 return Err(crate::stop::classified(
                     "parameter-unsendable",
                     reason,

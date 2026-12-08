@@ -2818,7 +2818,6 @@ impl<'a> Pull<'a> {
             "operation-description-unavailable"
                 | "response-declaration-unusable"
                 | analysis::DECLARATION_UNUSABLE
-                | analysis::OPTIONAL_PARAMETER_UNSUPPORTED
         ) && let Err(cause) = unit.operation.describe()
             && let Some(at) = cause.location()
         {
@@ -3367,9 +3366,7 @@ fn explain_with_resources(
                 add(&repeated.sentence());
             }
         }
-        analysis::TEMPLATE_UNMATCHED
-        | analysis::DECLARATION_UNUSABLE
-        | analysis::OPTIONAL_PARAMETER_UNSUPPORTED => {
+        analysis::TEMPLATE_UNMATCHED | analysis::DECLARATION_UNUSABLE => {
             if let Some(defect) = analysis::declaration_defect(document, operation, control)? {
                 return Ok((defect.sentence, needs));
             } else if let Ok(d) = operation.describe()

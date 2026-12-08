@@ -184,9 +184,6 @@ pub(crate) const TEMPLATE_UNMATCHED: &str = "path-template-unmatched";
 /// (OA31-023).
 pub(crate) const DECLARATION_UNUSABLE: &str = "parameter-declaration-unusable";
 
-/// The pinned client refuses to compile any request for this otherwise optional slot.
-pub(crate) const OPTIONAL_PARAMETER_UNSUPPORTED: &str = "optional-parameter-unimplemented";
-
 /// Why an optional parameter declared on a target cannot be sent, so a value for it refuses
 /// and a pull leaves it out of the operation's input: the rule, and what a report says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,6 +192,10 @@ pub(crate) struct Unsent {
     /// Why, as a clause naming the rule, such as "its name is not a token (OA31-071)".
     pub why: &'static str,
 }
+pub(crate) const UNSENT_MISSING_DESCRIPTION: Unsent = Unsent {
+    rule: "OA31-023",
+    why: "it declares neither schema nor content (OA31-023)",
+};
 const UNSENT_HEADER_FIELD: Unsent = Unsent {
     rule: "OA31-108",
     why: "it names a field a header parameter cannot be sent as (OA31-108)",
@@ -300,7 +301,6 @@ pub(crate) fn declaration_defect(
         }
     }
     let defect = |code, sentence| Ok(Some(DeclarationDefect { code, sentence }));
-    let mut optional = None;
     for (list, of_operation) in [(lists.path_parameters, false), (lists.parameters, true)] {
         for entry in list.iter().flat_map(|l| l.elements().into_iter().flatten()) {
             check(control)?;
@@ -374,16 +374,7 @@ pub(crate) fn declaration_defect(
                 if location != "path"
                     && required.as_ref().is_none_or(|v| v.as_bool() == Some(false))
                 {
-                    // Keep looking: a required defect still excludes the target under OA31-023.
-                    optional.get_or_insert_with(|| DeclarationDefect {
-                        code: OPTIONAL_PARAMETER_UNSUPPORTED,
-                        sentence: Message::from("The optional ")
-                            .value(&location)
-                            .fixed(" parameter ")
-                            .value(quoted(&name))
-                            .part(&via)
-                            .fixed(" declares neither schema nor content. The client cannot prepare this operation with the parameter omitted (OA31-023)."),
-                    });
+                    // The target does not depend on this optional declaration (OA31-023).
                     continue;
                 }
                 return defect(
@@ -414,7 +405,7 @@ pub(crate) fn declaration_defect(
             }
         }
     }
-    Ok(optional)
+    Ok(None)
 }
 
 /// A schema-style cookie whose only non-null declared type is array. Follow
@@ -1666,6 +1657,12 @@ fn profile(
             }
             param.name().to_owned()
         };
+        if matches!(
+            param.unsupported_reason(),
+            Some(DiagnosticReason::MissingParameterValueDescription)
+        ) {
+            unsent((location, name.clone()), UNSENT_MISSING_DESCRIPTION);
+        }
         if trace && matches!(location, "header" | "cookie") {
             if param.required() {
                 return Err(TRACE_UNSENDABLE.into());

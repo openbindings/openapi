@@ -30,8 +30,6 @@ Q327 profile adaptation-unimplemented
 Q328 profile adaptation-unimplemented
 Q329 profile adaptation-unimplemented
 Q335 profile adaptation-unimplemented -- The string failure is a JSONata expression. This adapter has no expression evaluator.
-Q367 profile optional-parameter-unimplemented -- needs client change: inspection and request preparation reject the effective optional declaration even when its value is absent
-Q368 profile optional-parameter-unimplemented -- needs client change: inspection and request preparation reject the effective optional declaration even when its value is absent
 S027 profile adaptation-unimplemented
 S028 profile adaptation-unimplemented
 S029 profile adaptation-unimplemented

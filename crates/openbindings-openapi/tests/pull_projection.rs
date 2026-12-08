@@ -3715,18 +3715,15 @@ async fn local_reference_targets_take_the_protocol_kind_of_their_use_site() {
             "integer"
         );
         assert_eq!(offer.operation("search")["output"]["type"], "boolean");
-        let row = &offer.result["report"]["omitted"][0];
-        assert_eq!(row["status"], "implementation-unsupported");
-        assert_eq!(
-            row["reasonCode"],
-            "openbindings.openapi.optional-parameter-unimplemented"
-        );
         assert!(
-            row["message"]
-                .as_str()
-                .unwrap()
-                .contains("#%2Fparameters/id"),
-            "{row}"
+            offer.operation("broken")["input"]["properties"]
+                .get("id")
+                .is_none()
+        );
+        assert!(offer.data("broken")["input"]["query"].get("id").is_none());
+        assert_eq!(
+            offer.loss_entries("broken")[0]["details"],
+            json!({"in":"query","name":"id","rule":"OA31-023"})
         );
     }
 }
