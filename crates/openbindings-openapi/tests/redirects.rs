@@ -482,6 +482,32 @@ async fn a_host_limit_above_twenty_is_held_at_twenty() {
 }
 
 #[tokio::test]
+async fn a_body_cut_short_after_the_status_names_the_connection_closure() {
+    let reply = Reply {
+        state: BodyState::Failed,
+        failure: Some("the connection closed before the whole body arrived"),
+        ..Reply::ok()
+    };
+    let (result, log) = run(
+        &source(KIND_31, "3.1.2"),
+        "/items",
+        "get",
+        "{}",
+        None,
+        vec![reply],
+    )
+    .await;
+    failed(result);
+    let diagnostic = log.diagnostic.borrow();
+    let diagnostic = diagnostic.as_ref().unwrap();
+    assert_eq!(
+        diagnostic.to_string(),
+        "The connection closed before the whole body arrived."
+    );
+    assert_eq!(log.dispatched().len(), 1);
+}
+
+#[tokio::test]
 async fn a_redirect_received_with_a_transport_failure_or_truncation_is_not_followed() {
     for (kind, version) in KINDS {
         let src = source(kind, version);

@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- Pin openapi-client to `b4ea6ecb` for the native incomplete-body detail and YAML control character locations (openapi-client#113). A call reports when the connection closed before the whole body arrived.
+
 - A pull adding a binding to a deprecated operation gives the source deprecation notice on the added entry.
 
 - Pull offers a server template whose defaults cannot be sent. The refusal names the context variables that replace the defaults. A default with a query or fragment still makes the server unusable (OA31-090).

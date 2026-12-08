@@ -86,6 +86,9 @@ impl OpenApiDiagnostic {
             Some("response body deadline exceeded") => {
                 "The transport reached its response body deadline.".into()
             }
+            Some("the connection closed before the whole body arrived") => {
+                "The connection closed before the whole body arrived.".into()
+            }
             Some("response body delivery failed") => {
                 "The transport could not deliver the response body.".into()
             }
