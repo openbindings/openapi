@@ -662,7 +662,7 @@ async fn three_refusals_name_what_failed_and_never_a_supplied_value() {
     );
     assert_eq!(
         message,
-        "The body at /body cannot be sent as text/csv: it holds non-ASCII text, which needs charset=utf-8 in the media type (OA31-074)."
+        "The body at /body cannot be sent as text/csv: it holds non-ASCII text, which needs charset=utf-8 in the media type (OA31-074). Set the binding's media to \"text/csv; charset=utf-8\" to send this text."
     );
     let note = json!({"path": "/note", "method": "put"});
     assert!(matches!(

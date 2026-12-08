@@ -1161,7 +1161,18 @@ fn content<'p>(
         ));
     }
     let unsendable = |why: crate::content::Unsendable| {
-        let message = unsendable_message(sent, at, profile.body_required, &why);
+        let mut message = unsendable_message(sent, at, profile.body_required, &why);
+        if body
+            .view()
+            .as_str()
+            .is_some_and(|text| !text.is_ascii() && text.len() <= limits.body_bytes)
+            && let Some(media) = declared.utf8_csv(data.media, &parsed)
+        {
+            message.push_str(&format!(
+                " Set the binding's media to {} to send this text.",
+                quoted(&media)
+            ));
+        }
         let stop = match why.class {
             Some(class) => crate::stop::classified("body-unsendable", message, class),
             None => refused_because("body-unsendable", message),

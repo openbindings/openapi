@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- A non-ASCII CSV body refusal names a UTF-8 binding `media` when the selected declaration accepts it (O29, OA31-074).
+
 - A refused JSONata input or output expression describes what a member map in that position can express (O26, OA31-043, OA31-045).
 
 - When a 3.0 Operation Object holds `$ref` and lacks `responses`, the exclusion names the ignored member and its value in one sentence (O4, OA30-009).

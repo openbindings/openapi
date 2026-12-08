@@ -942,6 +942,23 @@ impl RequestMedia {
         Media::parse(media)
             .is_some_and(|m| m.concrete() && !matches!(self.applicable(&m), Ok(None)))
     }
+    /// A UTF-8 selector for the same CSV declaration, when that key permits it.
+    pub fn utf8_csv(&self, media: Option<&str>, sent: &Media) -> Option<String> {
+        if !sent.is("text", "csv") || sent.parameter("charset") == Some("utf-8") {
+            return None;
+        }
+        let (_, index) = self.elect_key(media)?;
+        if self.keys[index].media.parameter("charset").is_some() {
+            return None;
+        }
+        let selector = format!(
+            "{}; charset=utf-8",
+            sent.canonical_with(|name| name != "charset")
+        );
+        self.elect_key(Some(&selector))
+            .filter(|(_, key)| *key == index)?;
+        Some(selector)
+    }
     /// Whether the binding sends the representation pull projected under the same key.
     /// Parameters may differ, as with `text/plain; charset=utf-8` for `text/plain`.
     pub fn applies_chosen(&self, media: &str, chosen: Option<&str>) -> bool {
