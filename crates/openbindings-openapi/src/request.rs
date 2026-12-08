@@ -1552,7 +1552,7 @@ pub(crate) fn ascii_field_value(value: &[u8]) -> bool {
 /// JSON, its compact JSON text, which the client writes as it is; under text, a JSON string
 /// of a string's characters or a number's or boolean's text. The client percent-encodes
 /// the representation once in a path, form-serializes it in a query and sends it as it is
-/// in a header or cookie. `Err` with why it cannot be sent: see [`representation`].
+/// in a header or cookie. A cookie representation must be cookie-octets (OA31-072).
 fn represented<'a>(
     value: JsonRef<'_>,
     content: Representation,
@@ -1564,17 +1564,19 @@ fn represented<'a>(
 ) -> Result<String, ValueProblem> {
     let (representation, json) = representation(value, content, location, limits, budget, limit)?;
     if location == "cookie" && !crate::analysis::cookie_octets(&representation) {
-        if json && representation.contains('"') {
-            let mut why = Message::from(crate::analysis::QUOTED_JSON_COOKIE);
-            if let Some(member) = optional() {
-                why = why
-                    .fixed(". If the operation's input allows it, leave ")
-                    .value(quoted(member))
-                    .fixed(" out");
-            }
-            return Err(why.into());
+        let cause = if json && representation.contains('"') {
+            crate::analysis::QUOTED_JSON_COOKIE
+        } else {
+            "a cookie carries only cookie-octets: US-ASCII characters other than controls, whitespace, the double quote, comma, semicolon and backslash (OA31-072)"
+        };
+        let mut why = Message::from(cause);
+        if json && let Some(member) = optional() {
+            why = why
+                .fixed(". If the operation's input allows it, leave ")
+                .value(quoted(member))
+                .fixed(" out");
         }
-        return Err("a cookie carries only cookie-octets: US-ASCII characters other than controls, whitespace, the double quote, comma, semicolon and backslash (OA31-072)".into());
+        return Err(why.into());
     }
     Ok(if json {
         representation.into_owned()
@@ -1588,8 +1590,8 @@ fn represented<'a>(
 /// without `charset=utf-8` in a header or cookie (OA31-074; in a path or query, text with no
 /// `charset` is sent as UTF-8, which the URL carries percent-encoded, ruling R3-7), a path
 /// representation that is empty, `.` or `..` (OA31-068), a header representation that is not
-/// a field value a header parameter can carry (OA31-071), or a cookie representation that is
-/// not cookie-octets (OA31-072). In a query, a line break in text is first made CR LF, as a
+/// a field value a header parameter can carry (OA31-071). In a query, a line break in text
+/// is first made CR LF, as a
 /// media-branch form value's is (OA31-081). The representation is charged against `budget`,
 /// standing for `limit`, and JSON text is never written past it nor past the client's depth.
 fn representation<'v>(

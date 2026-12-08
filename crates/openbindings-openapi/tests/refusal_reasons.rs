@@ -454,16 +454,21 @@ async fn a_quoted_json_cookie_names_the_optional_input_that_can_be_left_out() {
             json!({"path":"/cookie","method":"get","input":{"cookie":{"prefs":"choice"}}});
         let request = sdk::request(KIND_31, &data, &binding, None);
         let provider = OpenApi::default();
-        let call = provider
-            .call_result(&request, Some(&sdk::value(&json!({"choice":"private"}))))
-            .await;
-        let Ok(Call::Refused(why)) = call else {
-            panic!("{call:?}")
-        };
-        let message = why.message().unwrap();
-        assert!(message.contains("requires a quotation mark"), "{message}");
-        assert_eq!(message.contains(r#"leave "choice" out"#), !required);
-        assert!(!message.contains("private"));
+        for (value, cause) in [
+            (json!("private"), "requires a quotation mark"),
+            (json!([1, 2]), "carries only cookie-octets"),
+        ] {
+            let call = provider
+                .call_result(&request, Some(&sdk::value(&json!({"choice":value}))))
+                .await;
+            let Ok(Call::Refused(why)) = call else {
+                panic!("{call:?}")
+            };
+            let message = why.message().unwrap();
+            assert!(message.contains(cause), "{message}");
+            assert_eq!(message.contains(r#"leave "choice" out"#), !required);
+            assert!(!message.contains("private"));
+        }
         if !required {
             assert!(matches!(
                 provider
