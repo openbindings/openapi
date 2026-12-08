@@ -3329,9 +3329,12 @@ fn explain_with_resources(
             if let Some(reference) = operation.value().get("$ref")
                 && let Some(spelling) = reference.as_str()
             {
-                add(&format!(
-                    "The Operation Object holds $ref {}. OpenAPI 3.0 does not define $ref on an Operation Object.",
-                    crate::stop::quoted(&crate::needs::without_userinfo(spelling))
+                return Ok((
+                    format!(
+                        r#"The Operation Object holds "$ref": {}, which OpenAPI 3.0 does not define there, so it is ignored and the operation lacks its required responses field (OA30-009)."#,
+                        crate::stop::quoted(&crate::needs::without_userinfo(spelling))
+                    ),
+                    needs,
                 ));
             }
         }

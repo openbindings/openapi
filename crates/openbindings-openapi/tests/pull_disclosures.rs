@@ -1842,7 +1842,8 @@ async fn a_reference_in_place_of_a_30_operation_names_its_file() {
     assert_eq!(row["rule"], "OA30-009");
     let message = row["message"].as_str().unwrap();
     assert!(
-        message.contains("jobs.yaml#/list") && message.contains("Operation Object"),
+        message
+            == r#"The Operation Object holds "$ref": "jobs.yaml#/list", which OpenAPI 3.0 does not define there, so it is ignored and the operation lacks its required responses field (OA30-009)."#,
         "{message}"
     );
     assert!(
