@@ -495,7 +495,7 @@ fn content_parameter_defect(parameter: &Value, content: &Value) -> Option<Messag
     }
     let key = keys.next()?;
     let media = crate::media::Media::parse(key)?;
-    (media.is_range()).then(|| {
+    media.range().then(|| {
         Message::from("declares the media range ")
             .value(quoted(key))
             .fixed(" where content requires a media type")

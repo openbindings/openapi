@@ -1933,6 +1933,11 @@ async fn malformed_content_parameters_name_the_declaration_and_allow_a_complete_
                 r#"media range "application/*""#,
             ),
             (json!({"*/*":{}}), false, r#"media range "*/*""#),
+            (
+                json!({"application/*+json":{}}),
+                false,
+                r#"media range "application/*+json""#,
+            ),
             (json!({"text/plain":{}}), true, "both schema and content"),
             (json!({}), true, "declares both schema and content,"),
             (json!(null), true, "declares both schema and content,"),
