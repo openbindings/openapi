@@ -2141,13 +2141,14 @@ impl<'a> Pull<'a> {
         let unseen = side.unjudged.values().any(|why| *why != Why::Lossy);
         let mut renamed_value = None;
         let mut renamed_targets = BTreeSet::new();
-        if !side.whole
-            && side.unjudged.is_empty()
-            && let Some(held) = self.existing_slot(operation, output)
-        {
+        if !unseen && let Some(held) = self.existing_slot(operation, output) {
             let alignment = self.align_refs(side.value.view(), held.schema().view())?;
             self.observe_refs(&alignment);
-            if verdict == Verdict::Same {
+            if side.whole || !side.unjudged.is_empty() {
+                // The name at a matched reference position is visible even when
+                // some constraints of the referenced schema were unavailable.
+                // Use it for additions without proposing a change to that schema.
+            } else if verdict == Verdict::Same {
                 self.active_renames
                     .borrow_mut()
                     .extend(alignment.retargeted);
@@ -3084,7 +3085,12 @@ impl<'a> Pull<'a> {
             if !listed.insert(to.clone()) {
                 continue;
             }
-            if matches.ambiguous(&from, &to) {
+            let same_named = (from == to).then(|| self.schema_verdict(&from));
+            if matches.ambiguous(&from, &to)
+                && !same_named
+                    .as_ref()
+                    .is_some_and(|(verdict, _)| *verdict == Verdict::Same)
+            {
                 let message = matches.message(&from, &to);
                 schemas.push((to, unassessed(renames::AMBIGUOUS, &message)?));
                 continue;
@@ -3093,11 +3099,8 @@ impl<'a> Pull<'a> {
                 .offer_at(&format!("/schemas/{from}"))
                 .expect("relocated schema");
             let held = self.original.schema(old_schema.json());
-            let (mut verdict, mut leaves) = if from == to {
-                self.schema_verdict(&from)
-            } else {
-                self.compare(Some(&offered), Some(&held))
-            };
+            let (mut verdict, mut leaves) =
+                same_named.unwrap_or_else(|| self.compare(Some(&offered), Some(&held)));
             let mut renamed = None;
             let alignment = self.align_refs(offered.schema().view(), held.schema().view())?;
             if verdict == Verdict::Same {

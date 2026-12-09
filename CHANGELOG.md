@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- New operations use the schema names established by existing bindings even when a nested schema file was not supplied. An unchanged same-named schema stays current when a union's branches move into named schemas (AL-169, AL-178, AL-202).
+
 - Form diagnostics identify empty type sets, invalid type names, unresolved references and dialect declarations. A proved form defect leaves the source inventory exhaustive (AL-063).
 
 - Pull excludes server URLs with unusable fixed text. An authored binding can still use an explicit `server.baseUrl` (AL-192).
