@@ -53,7 +53,9 @@ pub use invocation::{InvocationFuture, Preflight, Transport};
 use openbindings::{JsonValue, WorkControl};
 use openbindings_invocation::CancellationToken;
 pub use remedy::Remedy;
-pub use response::{JsonParsePosition, ResponseDiagnostics, ResponseReason};
+pub use response::{
+    JsonParsePosition, ResponseDiagnostics, ResponseReason, bearer_challenge_has_error,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},

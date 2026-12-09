@@ -8,7 +8,11 @@
 //! octets emit none; content on a 205 cannot become a value. Otherwise the `Content-Type` decides:
 //! JSON media become the JSON value, text a string, and anything else, including no
 //! `Content-Type`, a Base64 string of the octets. Nothing from a header reaches the value.
-use crate::{Message, Remedy};
+use crate::{
+    Message, Remedy,
+    analysis::Profile,
+    security::{Family, credential_pointer},
+};
 use dynamic_openapi_client::{
     Header, Limits, Outcome,
     transport::{HeaderDelivery, PreparedRequest, Provenance},
@@ -45,6 +49,138 @@ pub(crate) fn complete(outcome: &Outcome) -> Result<u16, (&'static str, Remedy)>
     Ok(status)
 }
 
+pub(crate) fn status_guidance(
+    outcome: &Outcome,
+    status: u16,
+    head: bool,
+    sent: &PreparedRequest,
+    profile: Option<&Profile>,
+) -> Unread {
+    if status == 403
+        && let [first, others @ ..] = sent.credential_schemes()
+        && bearer_challenge_has_error(
+            outcome
+                .headers()
+                .into_iter()
+                .flatten()
+                .filter(|field| field.name().eq_ignore_ascii_case("www-authenticate"))
+                .map(|field| field.value()),
+            b"insufficient_scope",
+        )
+        && let Ok(url) = url::Url::parse(sent.target())
+    {
+        // A Bearer challenge refers to the token when the request also carried an API key.
+        let scheme = if others.is_empty() {
+            first
+        } else {
+            profile
+                .into_iter()
+                .flat_map(|p| &p.security)
+                .flat_map(|a| &a.schemes)
+                .find(|(name, family)| {
+                    **family == Family::Bearer
+                        && sent.credential_schemes().binary_search(name).is_ok()
+                })
+                .map_or(first, |(name, _)| name)
+        };
+        return Unread::Status(
+            "The service reported insufficient_scope for the bearer token. Supply a credential with the required scopes.".into(),
+            Remedy::context(credential_pointer(&url.origin().ascii_serialization(), scheme)).stated(),
+        );
+    }
+    let mut target = format!("the response with status {status}");
+    let detail = if head {
+        "A response to HEAD carries no content.".into()
+    } else if !carries_content(status, head) {
+        Message::from("A response with status ")
+            .value(status)
+            .fixed(" carries no content.")
+    } else if outcome.raw().is_some_and(|bytes| !bytes.is_empty()) {
+        target.push_str(" and its content");
+        "The service's response content may explain the status.".into()
+    } else {
+        "The service sent no response content.".into()
+    };
+    Unread::Status(detail, Remedy::service(target).stated())
+}
+
+/// Whether an error value belongs to a Bearer challenge in the supplied
+/// `WWW-Authenticate` field lines. The error value is matched case-sensitively
+/// after removing quotes and interpreting quoted-pairs (RFC 9110 §5.6.4).
+pub fn bearer_challenge_has_error<'a>(
+    fields: impl IntoIterator<Item = &'a [u8]>,
+    expected: &[u8],
+) -> bool {
+    let mut bearer = false;
+    for field in fields {
+        let mut quoted = false;
+        let mut escaped = false;
+        let challenges = field.split(|&byte| {
+            if escaped {
+                escaped = false;
+            } else if quoted && byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                quoted = !quoted;
+            }
+            byte == b',' && !quoted
+        });
+        for part in challenges {
+            let part = part.trim_ascii();
+            if part.is_empty() {
+                continue;
+            }
+            let end = part
+                .iter()
+                .position(|b| b.is_ascii_whitespace() || *b == b'=')
+                .unwrap_or(part.len());
+            let (name, rest) = part.split_at(end);
+            let rest = rest.trim_ascii_start();
+            let param = if rest.starts_with(b"=") {
+                part
+            } else {
+                bearer = name.eq_ignore_ascii_case(b"Bearer");
+                rest
+            };
+            if bearer
+                && let Some(eq) = param.iter().position(|b| *b == b'=')
+                && param[..eq].trim_ascii_end().eq_ignore_ascii_case(b"error")
+            {
+                let value = param[eq + 1..].trim_ascii();
+                if auth_param_matches(value, expected) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn auth_param_matches(value: &[u8], expected: &[u8]) -> bool {
+    let Some(quoted) = value.strip_prefix(b"\"") else {
+        return value == expected;
+    };
+    let Some(quoted) = quoted.strip_suffix(b"\"") else {
+        return false;
+    };
+    let mut bytes = quoted.iter().copied();
+    for &expected in expected {
+        let byte = match bytes.next() {
+            Some(b'\\') => bytes.next(),
+            Some(b'"') => return false,
+            byte => byte,
+        };
+        if byte != Some(expected) {
+            return false;
+        }
+    }
+    bytes.next().is_none()
+}
+
+fn carries_content(status: u16, head: bool) -> bool {
+    !(head || matches!(status, 204 | 304))
+}
+
 /// Diagnostics of the final response of an invocation that completed with
 /// [`CODE_STATUS`](crate::CODE_STATUS), or with [`CODE_RESPONSE`](crate::CODE_RESPONSE)
 /// after a final response, or of the redirect response that exceeded the limit.
@@ -70,9 +206,9 @@ impl ResponseDiagnostics {
         let status = outcome.status()?;
         let headers = outcome.headers()?;
         let origin = url::Url::parse(request.target()).ok()?.origin();
-        let framed = !(head || status == 204 || status == 304);
         let content = outcome.raw().filter(|bytes| {
-            framed && (bytes.is_empty() || !needs_decoding(headers, outcome.provenance()))
+            carries_content(status, head)
+                && (bytes.is_empty() || !needs_decoding(headers, outcome.provenance()))
         });
         let mut retry_after = None::<String>;
         for field in headers
@@ -181,7 +317,9 @@ pub(crate) enum Unread {
     Bound(&'static str, usize),
     ValueLimit(usize),
     /// A final status that the binding does not map.
-    Status,
+    Status(Message, Remedy),
+    /// A proxy's 407 response.
+    ProxyStatus,
     /// Content contrary to HTTP framing.
     Framing,
     /// The first 401 required a challenge larger than the host allows.
@@ -193,7 +331,7 @@ impl Unread {
     pub(crate) fn completion(
         self,
         status: u16,
-        redirect: Option<(&Message, Remedy)>,
+        mut redirect: Option<(&Message, Remedy)>,
     ) -> (InvocationError, Option<crate::OpenApiDiagnostic>) {
         let content_reason = match &self {
             Self::Content(reason, ..) => Some(*reason),
@@ -272,20 +410,24 @@ impl Unread {
                 why.limit = Some(limit);
                 return (InvocationError::execution_failed(), Some(why));
             }
-            Self::Status if status == 407 => (
+            Self::ProxyStatus => (
                 crate::invocation::unmapped(),
                 Message::from("The final status is ")
                     .value(status)
                     .fixed(". It comes from a proxy and cannot be mapped (OA31-117)."),
                 Remedy::implementation("proxy authentication"),
             ),
-            Self::Status => (
-                crate::invocation::unmapped(),
-                Message::from("The final status ").value(status).fixed(
-                    " is not a 2xx, and the binding's failure lists no key for it (OA31-117).",
-                ),
-                Remedy::binding_data("/failure"),
-            ),
+            Self::Status(detail, remedy) => {
+                let (detail, remedy) = redirect.take().unwrap_or((&detail, remedy));
+                (
+                    crate::invocation::unmapped(),
+                    Message::from("The final status ")
+                        .value(status)
+                        .fixed(" is not a 2xx (OA31-117). ")
+                        .part(detail),
+                    remedy,
+                )
+            }
             Self::Framing => (
                 InvocationError::execution_failed(),
                 Message::from("The transport delivered content for a response with status ")
@@ -1059,6 +1201,59 @@ thread_local! {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bearer_error_belongs_to_its_challenge() {
+        use crate::bearer_challenge_has_error;
+
+        for (fields, matched) in [
+            (&[r#"bEaReR ErRoR="insufficient_scope""#][..], true),
+            (
+                &[
+                    r#"Basic realm="one", Bearer realm="two,three""#,
+                    "error = insufficient_scope",
+                ],
+                true,
+            ),
+            (&[r#"Bearer error="insufficient\_scope""#][..], true),
+            (&[r#"Basic error="insufficient_scope""#][..], false),
+            (
+                &[r#"Bearer realm="one", Basic error="insufficient_scope""#][..],
+                false,
+            ),
+            (
+                &[
+                    r#"Bearer realm="quoted \"text, error=insufficient_scope", error="invalid_token""#,
+                ][..],
+                false,
+            ),
+            (&["Bearer error_description=insufficient_scope"][..], false),
+            (&["Bearer error=INSUFFICIENT_SCOPE"][..], false),
+        ] {
+            assert_eq!(
+                bearer_challenge_has_error(
+                    fields.iter().map(|s| s.as_bytes()),
+                    b"insufficient_scope"
+                ),
+                matched,
+                "{fields:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bearer_error_decodes_escaped_quotes_and_backslashes() {
+        use crate::bearer_challenge_has_error;
+
+        assert!(bearer_challenge_has_error(
+            [br#"Bearer error="a\"b\\c""#.as_slice()],
+            br#"a"b\c"#,
+        ));
+        assert!(!bearer_challenge_has_error(
+            [br#"Bearer error="a\"#.as_slice()],
+            b"a",
+        ));
+    }
+
     use super::*;
 
     #[test]

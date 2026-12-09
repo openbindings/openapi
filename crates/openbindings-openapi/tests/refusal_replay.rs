@@ -422,7 +422,13 @@ async fn observe(x: &Value, locator: &Value) -> Value {
     }
     diagnostic.map_or(Value::Null, |d|{
         let why = sdk::openapi(&d);
-        let response = why.response().map(|r| json!({"status":r.status(),"origin":r.origin(),"redirectOrigin":r.redirect_origin(),"contentLength":r.content_length()}));
+        let response = why.response().map(|r| {
+            let mut facts = json!({"status":r.status(),"origin":r.origin(),"redirectOrigin":r.redirect_origin(),"contentLength":r.content_length()});
+            if let Some(retry_after) = r.retry_after() {
+                facts["retryAfter"] = json!(retry_after);
+            }
+            facts
+        });
         let position = why.json_parse_position().map(|p|json!({"line":p.line,"byteColumn":p.byte_column}));
         json!({
             "message":why.to_string(), "class":why.class().map(|c|c.as_str()), "limit":why.limit(), "response":response,
@@ -480,7 +486,7 @@ fn rendered_action(remedy: &Value) -> String {
 
 #[tokio::test]
 async fn each_catalogued_cause_names_the_action() {
-    const PUBLIC_ROWS: usize = 681;
+    const PUBLIC_ROWS: usize = 690;
     let mut catalog = BTreeMap::new();
     for line in include_str!("fixtures/refusal_catalog.jsonl").lines() {
         let (number, name, code): (usize, String, String) =

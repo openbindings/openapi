@@ -1213,10 +1213,14 @@ context challenge appear in its schema.
 | `ruledLimit` | Rule identifier for a limit fixed by the kind. The diagnostic names what the limit stops. |
 | `implementationLimit` | Path to a host-adjustable member of `Options`, such as `limits.body_bytes`. |
 | `implementation` | Feature or representation that requires support from the implementation, including fixed implementation bounds. |
-| `service` | Part of the destination, exchange, or response to check with the service. |
+| `service` | Part of the destination, exchange, or response to check with the service. For an unmapped final status, the target names the response's status and any content sent. A redirect that dropped a credential can be the target instead. |
 
 An empty JSON Pointer identifies the root of the indicated value. A pointer may
 identify a member that must be supplied.
+
+Hosts can use `bearer_challenge_has_error` to match an error value in the
+Bearer challenges of one or more `WWW-Authenticate` field lines. It decodes
+quoted-pairs before comparing the error value.
 
 The adapter reads the delivered bytes itself rather than through the client's
 received-2xx JSON read, which refuses duplicate member names and every media type but

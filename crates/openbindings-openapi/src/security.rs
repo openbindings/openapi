@@ -592,11 +592,7 @@ fn selected_credential(
             Message::from("Context holds no credential for the security scheme ")
                 .value(quoted(name))
                 .fixed(" at the destination."),
-            crate::Remedy::context(format!(
-                "/credentials/{}/{}",
-                crate::request::pointer_token(&destination.canonical),
-                crate::request::pointer_token(name)
-            )),
+            crate::Remedy::context(credential_pointer(&destination.canonical, name)),
         )
     })?;
     // The client releases the credential to the destination origin alone, and checks
@@ -610,13 +606,17 @@ fn selected_credential(
                 .fixed(" cannot be sent: ")
                 .fixed(family.unsendable())
                 .fixed(" (OA31-101)."),
-            crate::Remedy::context(format!(
-                "/credentials/{}/{}",
-                crate::request::pointer_token(&destination.canonical),
-                crate::request::pointer_token(name)
-            )),
+            crate::Remedy::context(credential_pointer(&destination.canonical, name)),
         )
     })
+}
+
+pub(crate) fn credential_pointer(origin: &str, scheme: &str) -> String {
+    format!(
+        "/credentials/{}/{}",
+        crate::request::pointer_token(origin),
+        crate::request::pointer_token(scheme)
+    )
 }
 
 /// Whether a final 401 to the first request asks for credentials: the target has a usable

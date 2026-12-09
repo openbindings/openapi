@@ -2,6 +2,12 @@
 
 ## Working draft
 
+- An unmapped final non-2xx points to the service's response. A 401 after a
+  redirect dropped credentials points to the redirect. A Bearer
+  `insufficient_scope` 403 after sending a credential points to its context
+  member (OA31-115, OA31-117).
+- The public `bearer_challenge_has_error` helper matches errors in Bearer
+  challenges, including quoted-pairs in field values.
 - Pin openapi-client to `d278bbd5` so native callers can use `SendProgress` to tell whether a cancelled request could have been sent (AL-116, openapi-client#115).
 - Refusals name the deciding condition and the action a host can take. Source check data, pull details, challenge schemas and invocation diagnostics expose the remedy as a kind and target. Proved malformed encoding and server declarations are ruled omissions (adoption-loop bar B5).
 - Refusals name the deciding condition and the action a host can take. Source check data, pull details and invocation diagnostics expose the remedy as a kind and target. Challenge schemas name the required context members. Proved malformed encoding and server declarations are ruled omissions. Duplicate-name diagnostics stay within the configured input budgets (adoption-loop bar B5).
