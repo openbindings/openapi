@@ -171,7 +171,7 @@ async fn the_source_data_schema_agrees_with_what_the_kinds_admit() {
             sdk::rejected(&provider, kind, &undefined).await,
             (
                 "openbindings.openapi.undefined-member".to_owned(),
-                "The source data holds a member other than document, location and members beginning x-, so it is not valid under the kind (OA31-010).".to_owned()
+                "Source data member \"/surprise\" is undefined (OA31-010). Remove it or use an x- member for extension data.".to_owned()
             )
         );
         let extended = json!({"document": text, "x-origin": {"tool": "fixture"}}).to_string();
@@ -341,7 +341,6 @@ async fn documents_outside_a_kind_and_missing_location_bytes_have_distinct_rejec
     // Each rejection says what is wrong and what to do: another minor version takes the
     // other kind, and a form this implementation does not read is named as one the kind
     // admits.
-    const INVALID: &str = "The entry document is not an OpenAPI description of this kind's minor version: its openapi member names another version, or it has none. A 3.0 description takes local.openapi-3.0.r3, and a 3.1 description local.openapi-3.1.r3.";
     for (kind, version) in KINDS {
         let other = if version.starts_with("3.1") {
             "3.0.4"
@@ -349,17 +348,26 @@ async fn documents_outside_a_kind_and_missing_location_bytes_have_distinct_rejec
             "3.1.2"
         };
         // Another OpenAPI minor version, no OpenAPI document at all, or Swagger 2.0.
-        for data in [
-            format!(r#"{{"document":{}}}"#, document(other)),
-            r#"{"document":"{}"}"#.to_owned(),
-            r#"{"document":{"swagger":"2.0","info":{"title":"S","version":"1"},"paths":{}}}"#
-                .to_owned(),
+        for (data, cause) in [
+            (
+                format!(r#"{{"document":{}}}"#, document(other)),
+                format!("The entry document declares \"{other}\" at /openapi"),
+            ),
+            (
+                r#"{"document":"{}"}"#.to_owned(),
+                "The entry document lacks /openapi".to_owned(),
+            ),
+            (
+                r#"{"document":{"swagger":"2.0","info":{"title":"S","version":"1"},"paths":{}}}"#
+                    .to_owned(),
+                "The entry document declares a Swagger version at /swagger".to_owned(),
+            ),
         ] {
             assert_eq!(
                 sdk::rejected(&provider, kind, &data).await,
                 (
                     "openbindings.openapi.unqualified-description".to_owned(),
-                    INVALID.to_owned()
+                    format!("{cause}. Supply a description of kind {kind}.")
                 ),
                 "{kind} {data}"
             );
@@ -371,11 +379,11 @@ async fn documents_outside_a_kind_and_missing_location_bytes_have_distinct_rejec
             "openbindings.openapi.document-retrieval-unimplemented"
         );
         assert!(
-            message.contains("the host supplied no entry document"),
+            message.contains(LOCATION) && message.contains("has no supplied entry document"),
             "{message}"
         );
         assert!(
-            message.contains("embed the document beside location"),
+            message.contains("embed the entry document as document"),
             "{message}"
         );
     }
