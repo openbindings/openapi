@@ -163,6 +163,8 @@ pub(crate) fn default_class(reason: &str) -> Option<RefusalClass> {
         | "path-dot-segment-unusable"
         | "operation-responses-absent"
         | "response-declaration-unusable"
+        | "security-declaration-unusable"
+        | crate::needs::PATH_ITEM_RESOURCE_MISSING
         | "response-media-key-unusable"
         | "security-alternative-unusable"
         | "security-scheme-excluded"

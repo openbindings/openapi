@@ -2,8 +2,23 @@
 
 ## Working draft
 
+- Pull and invocation name the missing resource for a binding into an unread
+  Path Item. Pull leaves that binding unassessed (AL-050).
+- A selected form media whose schema excludes objects names both types and points
+  to the binding's `media`. The message gives the omission option for an optional
+  body and names a different declared media when one is usable (AL-191).
+- A non-array effective `security` is a declaration defect. An Authorization
+  collision points to the Security Requirement Object that combines the schemes
+  (AL-063).
+- Pull uses an authored multipart part choice when checking the binding (AL-137)
+  and omits a location map when a proposal moves its last slot (AL-205).
+- Pull suggests recording a keep when it cannot judge the operation's output
+  against a binding's failure map (AL-203, AL-041).
 - A transport can report invalid bytes in a supported response coding. The
   diagnostic points to the service's encoded content (AL-189).
+- Projection notices identify unchecked schema constraints. The wildcard JSON
+  disclosure reports the choice without a repair hint (AL-063, AL-087).
+
 - An unmapped final non-2xx points to the service's response. A 401 after a
   redirect dropped credentials points to the redirect. A Bearer
   `insufficient_scope` 403 after sending a credential points to its context

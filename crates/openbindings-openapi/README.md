@@ -189,6 +189,7 @@ The table lists the refusal codes and the facts each message explains.
 | `server-url-unsendable` | The server whose URL with the chosen variables cannot be sent (OA31-091, OA31-093) |
 | `server-variables-unadmitted` | The server URL as declared and the variable whose value its `enum` excludes, with the values it allows, or the variables a server declares; with several servers, each one's reason (OA31-089) |
 | `target-absent` | The binding's path and method |
+| `path-item-resource-missing` | The binding's path and the resource the Path Item needs |
 | `target-limit` | The client's `limits.target_bytes` |
 | `target-unserialized` | That the target the client built is one the URL parser would change (OA31-091) |
 | `trace-unsendable` | That a TRACE request carries no content or credential, with the alternative elected (OA31-109) |
@@ -1838,6 +1839,9 @@ required field a header parameter cannot be sent as, or `OA31-071` for a require
 that is not a token; and `content-parameter-unusable` under `OA31-063` for a form media
 type or `OA31-074` for a charset other than UTF-8 or US-ASCII. A malformed Response Object, its content map or a Media Type Object is
 excluded under OA31-023 with `response-declaration-unusable` and its declaration pointer.
+An effective `security` value of a type other than array is excluded under OA31-023
+with `security-declaration-unusable` and the deciding declaration's pointer. An
+Authorization collision points to the Security Requirement Object combining the schemes.
 Excluded targets do not keep a pull from being complete. An implementation-unsupported omission says what this
 implementation could not represent: `operation-description-unavailable` identifies a declaration the implementation could not read, with its JSON Pointer
 in `details.declaration`,
@@ -1989,7 +1993,8 @@ The author decides whether to mark an existing operation or binding deprecated
 | Input passed as the native request | `unassessed`, `input-not-mapped` |
 | An author's output member map giving the operation's output | `current` |
 | An author's output member map giving another output | `stale`, proposing that output with its directional change class |
-| An author's output member map with `"*"` where not every success response declares content, or beside header members the content's schema may not admit; or `failure`, with an operation output other than the 2xx's | `unassessed`, `output-adapted`, saying which |
+| An author's output member map with `"*"` where not every success response declares content, or beside header members the content's schema may not admit | `unassessed`, `output-adapted`, saying which |
+| An authored `failure` map with an operation output pull cannot judge against the mapped responses | `unassessed`, `output-adapted`, with an `obiDocument` remedy to record a keep for the binding after review |
 | A side differing only in members pull cannot judge | `unassessed`, `only-unjudged-members`, `judgedPartsCurrent: true`, naming each member |
 | A matching whole-output external reference with current binding data and input, as described above | `unassessed`, `only-unjudged-members`, `judgedPartsCurrent: true`, naming the absolute URI |
 | A side differing in other parts too | `stale`, proposing the side with the operation's own schema for each such member; the message names them |
@@ -1999,6 +2004,8 @@ The author decides whether to mark an existing operation or binding deprecated
 | Data carrying a JSONata expression | `unassessed`, `adaptation-unimplemented` |
 | Data naming a target that is not valid under the kind, such as one with a member the kinds do not define | `unassessed`, `binding-data-invalid` |
 | A binding whose selected success media matches no applicable content key | `stale` with a repair proposal and a `response-media-unmatched` notice explaining that every call is refused under OA31-105 |
+| A binding with selected form media whose body schema excludes objects | `unassessed`, `form-body-non-object`, naming the incompatible types and the binding's `/media` |
+| A binding whose target depends on an unread external Path Item | `unassessed`, `path-item-resource-missing`, with the resource remedy also reported by invocation |
 | A binding for which pull finds no matching target | `unmatched`, `target-absent` |
 | Any other data | `unmatched`, `binding-data-unrecognized` |
 | A target the source marks `deprecated: true` | `notices` includes `openbindings.openapi.deprecated-operation` on added and existing binding entries |

@@ -55,6 +55,12 @@ impl std::ops::Deref for Prepared {
         &self.graph
     }
 }
+impl SourceGraph {
+    pub(crate) fn unread_path_item(&self, path: &str) -> Option<crate::needs::Needs> {
+        let item = self.document.root().get("paths")?.get(path)?;
+        crate::needs::path_item(&self.document, &item)
+    }
+}
 pub(crate) struct Unit {
     pub operation: Operation,
     /// The JSON Pointer of the Operation Object in the entry document.
@@ -1985,6 +1991,31 @@ fn profile(
             if let Some(error) = stopped(&diagnostic, "description-limit") {
                 return Err(NoProfile::Stopped(error));
             }
+            if let Some(security) = operation
+                .value()
+                .get("security")
+                .or_else(|| document.root().get("security"))
+                && security.kind() != ValueKind::Array
+            {
+                let received = match security.kind() {
+                    ValueKind::Null => "null",
+                    ValueKind::Boolean => "a boolean",
+                    ValueKind::Number => "a number",
+                    ValueKind::String => "a string",
+                    ValueKind::Object => "an object",
+                    ValueKind::Array => unreachable!("checked above"),
+                };
+                let pointer = security.location().pointer;
+                return Err(ProfileFailure::explained(
+                    "security-declaration-unusable",
+                    Message::from("The effective security declaration at ")
+                        .value(&pointer)
+                        .fixed(" is ")
+                        .fixed(received)
+                        .fixed(". It must be an array of Security Requirement Objects (OA31-096, OA31-023)."),
+                    Remedy::description(pointer),
+                ));
+            }
             // A list holding one parameter twice is unusable (OA31-029), and so is a
             // parameter declaration a kind rule makes unusable (OA31-023, OA31-031), which
             // the client refuses to describe; any other description it refuses is this
@@ -2806,7 +2837,18 @@ pub(crate) fn unusable_security(
     }
     let mut seen = BTreeSet::new();
     let mut said = Vec::new();
-    let mut pointer = None;
+    let mut pointer = security
+        .iter()
+        .zip(&d.security)
+        .find_map(|((_, defects), alternative)| {
+            defects
+                .iter()
+                .any(|defect| {
+                    matches!(defect,
+                    Defect::Shared("header", name) if name.eq_ignore_ascii_case("authorization"))
+                })
+                .then(|| alternative.authored.location().pointer)
+        });
     for (alternative, defects) in &security {
         check(control)?;
         if !seen.insert(alternative.schemes.keys().collect::<Vec<_>>()) {

@@ -509,7 +509,7 @@ fn rendered_action(remedy: &Value) -> String {
 
 #[tokio::test]
 async fn each_catalogued_cause_names_the_action() {
-    const PUBLIC_ROWS: usize = 692;
+    const PUBLIC_ROWS: usize = 710;
     let mut catalog = BTreeMap::new();
     for line in include_str!("fixtures/refusal_catalog.jsonl").lines() {
         let (number, name, code): (usize, String, String) =
@@ -535,6 +535,12 @@ async fn each_catalogued_cause_names_the_action() {
         count += 1;
         let expected = &row["expect"];
         let mut actual = observe(&row["case"], expected).await;
+        if row["absent"] == true {
+            if !actual.is_null() {
+                failed.push(format!("row {number} {name}: unexpected notice {actual}"));
+            }
+            continue;
+        }
         if expected.get("requiredContext").is_some() {
             let schema = &actual["schema"];
             assert!(
@@ -563,6 +569,20 @@ async fn each_catalogued_cause_names_the_action() {
                 failed.push(format!(
                     "row {number} {name}: missing deciding evidence {fragment:?}"
                 ));
+            }
+        }
+        for fragment in row["notDeciding"].as_array().into_iter().flatten() {
+            let fragment = fragment.as_str().unwrap();
+            if message.contains(fragment) {
+                failed.push(format!(
+                    "row {number} {name}: unexpected advice {fragment:?}"
+                ));
+            }
+        }
+        for field in row["absentFields"].as_array().into_iter().flatten() {
+            let field = field.as_str().unwrap();
+            if let Some(value) = actual.get(field) {
+                failed.push(format!("row {number} {name}: unexpected {field} {value}"));
             }
         }
         for (field, wanted) in expected.as_object().unwrap() {

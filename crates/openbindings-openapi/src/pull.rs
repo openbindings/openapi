@@ -83,7 +83,7 @@ const MEDIA_EXCLUDED_MESSAGE: &str = "The request body is required and declares 
 /// kind incorporates each rule but OA30-009, its own. A reason several rules decide names
 /// the one that applies to the target ([`analysis::unusable_parameter`]); the rule here is
 /// the first of them. With what the report says.
-const EXCLUSIONS: [(&str, &str, &str); 35] = [
+const EXCLUSIONS: [(&str, &str, &str); 36] = [
     (
         "deep-object-shape-unusable",
         "OA31-059",
@@ -105,6 +105,11 @@ const EXCLUSIONS: [(&str, &str, &str); 35] = [
         "security-alternative-unusable",
         "OA31-098",
         SECURITY_UNUSABLE,
+    ),
+    (
+        "security-declaration-unusable",
+        "OA31-023",
+        "The effective security declaration must be an array of Security Requirement Objects (OA31-096, OA31-023).",
     ),
     (
         crate::server::URL_UNUSABLE,
@@ -278,7 +283,7 @@ const STALE: &str = "The binding or its operation differs from what the source n
 const NOT_ASSESSED: &str = "The binding's member map names a slot this implementation does not project, so it does not judge the operation's input.";
 const INPUT_NOT_PROJECTED: &str = "The operation's input differs from what this implementation projects, which does not carry every source constraint.";
 const OUTPUT_NOT_PROJECTED: &str = "The operation's output differs from what this implementation projects, which does not carry every source constraint.";
-const FAILURE: &str = "The binding maps other responses to values with failure, which this implementation does not project, so it does not judge the operation's output.";
+const FAILURE: &str = "Pull can compare success responses, but cannot judge whether the operation's output also accepts values from the binding's failure map. Review the mapped failure values and record a keep for this binding.";
 const INVENTORY: &str = "The supplied resources and implemented interaction profile do not establish every source unit; no empty/full inventory claim is made";
 
 impl<T> SourcePuller for OpenApi<T> {
@@ -614,7 +619,10 @@ fn projects_authored_body(
         // Use this key's defaults so judgment can repair the unmatched part choices.
         data.part_media = None;
     }
-    different_media || data.part_media.is_some() && body.range_only_selection(selected)
+    different_media
+        || data
+            .part_media
+            .is_some_and(|parts| body.chooses_range_part(selected, parts))
 }
 
 /// A comparison's verdict, with the relocated keys it kept as leaves ([`Pull::compare`]).
@@ -1174,6 +1182,16 @@ impl<'a> Pull<'a> {
                     &binding,
                     candidates.remove(binding.key()).unwrap_or_default(),
                 )?,
+                targets::Bound::UnreadPathItem(needs) => {
+                    let data = binding.data().expect("matched binding has target data");
+                    let path = data
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let (message, remedy) = crate::needs::bound_path_item(path, &needs);
+                    self.missing_files.extend(needs.resources.iter().cloned());
+                    unassessed(crate::needs::PATH_ITEM_RESOURCE_MISSING, &message, remedy)?
+                }
                 targets::Bound::Target(index, identity) => {
                     let unit = &self.prepared.units[index];
                     let projection = binding_projections
@@ -1273,14 +1291,17 @@ impl<'a> Pull<'a> {
                                             .and_then(crate::media::Media::parse)
                                             .is_some_and(|m| m.is("application", "json"))
                                     });
-                            if wildcard_json
-                                || matches!(
-                                    *code,
-                                    "security-alternative-unavailable"
-                                        | "response-key-ignored"
-                                        | "text-body-type"
-                                )
-                            {
+                            if wildcard_json {
+                                notices.push(object(BTreeMap::from([
+                                    ("code", text(&crate::qualified(code))?),
+                                    ("message", text(message)?),
+                                ]))?);
+                            } else if matches!(
+                                *code,
+                                "security-alternative-unavailable"
+                                    | "response-key-ignored"
+                                    | "text-body-type"
+                            ) {
                                 let remedy = projection_notice_remedy(
                                     unit,
                                     code,
@@ -1848,10 +1869,22 @@ impl<'a> Pull<'a> {
         let profile = match unit.pull_profile() {
             Ok(profile) => profile,
             Err(reason) => {
+                if let Some(needs) = self.prepared.unread_path_item(data.path) {
+                    let (message, remedy) = crate::needs::bound_path_item(data.path, &needs);
+                    return unassessed(crate::needs::PATH_ITEM_RESOURCE_MISSING, &message, remedy);
+                }
                 let (message, remedy) = explained(self.prepared, unit, reason.code, self.control)?;
                 return unassessed(reason.code, &message, remedy);
             }
         };
+        if (profile.body_required || data.input.is_none_or(|map| map.get("body").is_some()))
+            && let Some((message, remedy)) = profile
+                .body
+                .as_ref()
+                .and_then(|body| body.non_object_form_choice(data.media, profile.body_required))
+        {
+            return unassessed(FORM_NON_OBJECT, &message, remedy);
+        }
         if let Some(message) = data.unmatched_response(profile) {
             notices.push(object(BTreeMap::from([
                 ("code", text(&crate::qualified("response-media-unmatched"))?),
@@ -2200,6 +2233,13 @@ Remedy::binding_data("/input"),
         // to values pull does not project, so beside it only an output equal to what the
         // 2xx gives is judged.
         let failure = raw.get("failure").is_some();
+        let keep_failure = || {
+            Remedy::obi_document(format!(
+                "/bindings/{}",
+                crate::request::pointer_token(binding.key())
+            ))
+            .stated()
+        };
         let offered = projection.output.is_some();
         let existing = operation.output().is_some();
         if own_response
@@ -2217,11 +2257,7 @@ Remedy::binding_data("/responseMedia"),
                 Ok(side) if failure => {
                     let (verdict, leaves) = self.judge_mapped(&operation, &side, true);
                     if verdict != Verdict::Same {
-                        proposal.unassessed(
-                            "output-adapted",
-                            FAILURE,
-                            Remedy::binding_data("/failure"),
-                        );
+                        proposal.unassessed("output-adapted", FAILURE, keep_failure());
                     }
                     self.reached.extend(leaves);
                 }
@@ -2240,7 +2276,7 @@ Remedy::binding_data("/responseMedia"),
             }
         } else if failure {
             if self.judge_slot(&operation, index, true).0 != Verdict::Same {
-                proposal.unassessed("output-adapted", FAILURE, Remedy::binding_data("/failure"));
+                proposal.unassessed("output-adapted", FAILURE, keep_failure());
             }
         } else {
             match (existing, offered) {
@@ -2934,7 +2970,12 @@ Remedy::binding_data("/responseMedia"),
                         " Set the binding's media to another declared concrete type to use it.",
                     );
                 }
-                if code == projection::DEFAULT_ONLY || code == projection::DEFAULT_RESPONSE {
+                if matches!(
+                    code,
+                    projection::DEFAULT_ONLY
+                        | projection::DEFAULT_RESPONSE
+                        | "wildcard-response-json"
+                ) {
                     entries.push(object(BTreeMap::from([
                         ("reasonCode", text(&crate::qualified(code))?),
                         ("message", text(&message)?),
@@ -3081,6 +3122,18 @@ Remedy::binding_data("/responseMedia"),
                     code
                 };
                 let mut details = needs.as_ref().map_or_else(BTreeMap::new, resource_details);
+                if code == projection::SCHEMA_LOSS
+                    && let Some(needs) = needs.as_ref().filter(|needs| needs.omitted_constraint())
+                    && let Some(pointer) = needs.pointer()
+                {
+                    details.insert("declaration", text(pointer)?);
+                    entries.push(object(BTreeMap::from([
+                        ("reasonCode", text(&crate::qualified(code))?),
+                        ("message", text(&message)?),
+                        ("details", object(details)?),
+                    ]))?);
+                    continue;
+                }
                 let remedy = needs
                     .as_ref()
                     .and_then(|n| n.resources.first())
@@ -3126,11 +3179,6 @@ Remedy::binding_data("/responseMedia"),
                         projection::SERVER_LOSS => Remedy::context("/server/baseUrl"),
                         projection::MEDIA_LOSS => {
                             Remedy::implementation("projection of the declared response media")
-                        }
-                        projection::SCHEMA_LOSS
-                            if needs.as_ref().is_some_and(|n| n.omitted_constraint()) =>
-                        {
-                            Remedy::implementation("projection of the omitted schema constraint")
                         }
                         projection::SCHEMA_LOSS => {
                             needs.as_ref().and_then(|n| n.pointer()).map_or_else(
@@ -3709,18 +3757,9 @@ Remedy::binding_data("/responseMedia"),
             if !path.starts_with('/') {
                 continue;
             }
-            let Some(reference) = item.get("$ref") else {
+            let Some(needs) = crate::needs::path_item(&self.prepared.document, &item) else {
                 continue;
             };
-            let Err(diagnostic) = analysis::resolved(
-                &self.prepared.document,
-                &item,
-                dynamic_openapi_client::graph::ReferenceKind::PathItem,
-            ) else {
-                continue;
-            };
-            let mut needs = crate::needs::Needs::default();
-            needs.note(&diagnostic, Some(&reference));
             let Some(uri) = needs.resources.first() else {
                 continue;
             };
@@ -3729,6 +3768,7 @@ Remedy::binding_data("/responseMedia"),
             let mut details = resource_details(&needs);
             details.insert("path", text(path)?);
             details.insert("target", text(&item.location().pointer)?);
+            let reference = item.get("$ref").expect("Path Item reference");
             details.insert("declaration", text(&reference.location().pointer)?);
             details.insert("remedy", Json::serde(&remedy.details()));
             let message = format!(
@@ -3740,7 +3780,7 @@ Remedy::binding_data("/responseMedia"),
                 ("status", text("implementation-unsupported")?),
                 (
                     "reasonCode",
-                    text(&crate::qualified("path-item-resource-missing"))?,
+                    text(&crate::qualified(crate::needs::PATH_ITEM_RESOURCE_MISSING))?,
                 ),
                 ("message", remedy_message(&message, &remedy)?),
                 ("details", object(details)?),
@@ -5185,7 +5225,6 @@ fn projection_notice_remedy(unit: &analysis::Unit, code: &str, caller_base_url: 
         "response-key-ignored" => Remedy::description(format!("{}/responses", unit.source_ref)),
         "security-alternative-unavailable" => Remedy::description(scheme_pointer(unit)),
         "text-body-type" => Remedy::description(format!("{}/requestBody/content", unit.source_ref)),
-        "wildcard-response-json" => Remedy::binding_data("/responseMedia"),
         "parameter-bound-as-constant" => Remedy::binding_data("/input"),
         _ => unreachable!("projection notes have a designated remedy"),
     }

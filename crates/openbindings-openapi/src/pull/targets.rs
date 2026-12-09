@@ -13,6 +13,7 @@ pub(super) struct Matches {
 pub(super) enum Bound {
     Unrecognized,
     Absent,
+    UnreadPathItem(Box<crate::needs::Needs>),
     Target(usize, Identity),
 }
 
@@ -119,6 +120,8 @@ fn find(prepared: &analysis::Prepared, templates: &Templates<'_>, binding: &Bind
     };
     if let Some((index, _)) = prepared.unit(path, method) {
         Bound::Target(index, Identity::Exact)
+    } else if let Some(needs) = prepared.unread_path_item(path) {
+        Bound::UnreadPathItem(Box::new(needs))
     } else if path.contains('{')
         && let Some(&index) = templates.get(&(analysis::hierarchy(path), method))
     {

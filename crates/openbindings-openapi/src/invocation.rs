@@ -960,7 +960,18 @@ fn bound<'d, T>(
         })?;
     let data =
         BindingData::read(data.view()).map_err(|unacted| unacted_refusal(data.view(), unacted))?;
-    let (unit_index, unit) = p.unit(data.path, data.method).ok_or_else(|| {
+    let target = p.unit(data.path, data.method);
+    if target.is_none_or(|(_, unit)| unit.profile.is_err())
+        && let Some(needs) = p.unread_path_item(data.path)
+    {
+        let (message, remedy) = crate::needs::bound_path_item(data.path, &needs);
+        return Err(refused_because(
+            crate::needs::PATH_ITEM_RESOURCE_MISSING,
+            message,
+            remedy,
+        ));
+    }
+    let (unit_index, unit) = target.ok_or_else(|| {
         refused_because(
             "target-absent",
             Message::from("The source has no operation at the binding's path ")
@@ -1298,6 +1309,17 @@ fn content<'p>(
     // 9110 admits, is this implementation's limit.
     let parsed = request_media(sent)?;
     let multipart = parsed.is("multipart", "form-data");
+    if body.view().kind() != openbindings::JsonKind::Object
+        && let Some((sentence, remedy)) =
+            declared.non_object_form_choice(media, profile.body_required)
+    {
+        return Err(crate::stop::classified(
+            "body-unsendable",
+            sentence,
+            crate::RefusalClass::CannotBeSent,
+            remedy,
+        ));
+    }
     if (multipart || parsed.row() == crate::media::Row::Form)
         && let Some((sentence, remedy)) = crate::form::malformed_content_type(form, multipart)
     {

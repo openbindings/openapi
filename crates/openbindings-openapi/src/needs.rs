@@ -18,6 +18,30 @@ use dynamic_openapi_client::{
 use openbindings::WorkControl;
 use std::{cmp::Ordering, collections::BTreeSet};
 
+/// The unavailable resource on the Path Item's reference chain, if any.
+pub(crate) fn path_item(document: &Document, item: &Value) -> Option<Needs> {
+    let reference = item.get("$ref")?;
+    let diagnostic = analysis::resolved(document, item, ReferenceKind::PathItem).err()?;
+    let mut needs = Needs::default();
+    needs.note(&diagnostic, Some(&reference));
+    (!needs.resources.is_empty()).then_some(needs)
+}
+
+pub(crate) const PATH_ITEM_RESOURCE_MISSING: &str = "path-item-resource-missing";
+
+pub(crate) fn bound_path_item(path: &str, needs: &Needs) -> (Message, crate::Remedy) {
+    let uri = needs
+        .baseless_reference
+        .as_ref()
+        .or_else(|| needs.resources.first())
+        .expect("missing Path Item resource");
+    let message = Message::from("The source cannot establish the binding's target at ")
+        .value(crate::stop::quoted(path))
+        .fixed(". ")
+        .part(&needs.sentence().unwrap_or_default());
+    (message, crate::Remedy::resource(uri.clone()))
+}
+
 /// Pull lists each distinct fact once, in display order.
 #[derive(Clone, Debug)]
 struct Fact(Message);
@@ -47,6 +71,7 @@ pub(crate) struct Needs {
     first_pointer: Option<String>,
     omitted_constraint: bool,
     bundling_requested: bool,
+    baseless_reference: Option<String>,
     /// Fragment-free resource names at unresolved external edges.
     pub(crate) resources: BTreeSet<String>,
 }
@@ -96,8 +121,11 @@ impl Needs {
             if !resource.is_empty() {
                 self.resources.insert(without_userinfo(resource));
             }
+            let spelling = without_userinfo(spelling);
+            let quoted = crate::stop::quoted(&spelling);
+            self.baseless_reference.get_or_insert(spelling);
             Message::from("The relative reference ")
-                .value(crate::stop::quoted(&without_userinfo(spelling)))
+                .value(quoted)
                 .fixed(" at ")
                 .value(pointer)
                 .fixed(" has no base (OA31-020).")
@@ -191,7 +219,7 @@ impl Needs {
         self.omitted_constraint = true;
         self.first_pointer.get_or_insert_with(|| pointer.to_owned());
         self.fact(
-            Message::from("Pull left out the schema constraint at ")
+            Message::from("The generated operation does not check the schema constraint at ")
                 .value(crate::stop::quoted(pointer))
                 .fixed("."),
         );
@@ -200,6 +228,10 @@ impl Needs {
         self.facts.extend(other.facts.iter().cloned());
         if self.first_pointer.is_none() {
             self.first_pointer.clone_from(&other.first_pointer);
+        }
+        if self.baseless_reference.is_none() {
+            self.baseless_reference
+                .clone_from(&other.baseless_reference);
         }
         self.omitted_constraint |= other.omitted_constraint;
         self.bundling_requested |= other.bundling_requested;

@@ -1023,7 +1023,7 @@ async fn a_call_of_a_target_with_no_usable_security_alternative_says_why_each_is
     );
     assert_eq!(
         message,
-        r#"Every security alternative is unusable under OA31-098, so no call can elect one. "Login" and "Token": two of its credentials go in the header "authorization"; "CookieKey": the API key "CookieKey" goes in the header "Cookie", which an API key cannot use (OA31-104, OA31-108, OA31-114). Correct the description at /components/securitySchemes/Login."#
+        r#"Every security alternative is unusable under OA31-098, so no call can elect one. "Login" and "Token": two of its credentials go in the header "authorization"; "CookieKey": the API key "CookieKey" goes in the header "Cookie", which an API key cannot use (OA31-104, OA31-108, OA31-114). Correct the description at /paths/~1two/get/security/0."#
     );
     assert!(!message.contains("secret-token"));
 }
