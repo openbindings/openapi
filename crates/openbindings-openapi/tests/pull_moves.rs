@@ -988,3 +988,70 @@ async fn rename_candidates_with_authored_maps_fit_the_pull_budget() {
         }
     }
 }
+
+#[tokio::test]
+async fn an_annotation_only_rename_keeps_its_candidate_even_if_the_target_is_omitted() {
+    let returning = |id: &str, schema: Value| {
+        json!({"get":{"operationId":id,"responses":{"200":{
+            "description":"ok","content":{"application/json":{"schema":schema}}
+        }}}})
+    };
+    let authored = json!({"type":"object","properties":{"id":{"type":"integer"}}});
+    let mut described = authored.clone();
+    described["description"] = json!("Order description");
+    described["examples"] = json!([{"id":7}]);
+    described["properties"]["id"]["xml"] = json!({"attribute":true});
+    let first = document(
+        KIND_31,
+        "3.1.2",
+        json!({"/orders/old":returning("oldOrder",json!({"$ref":"#/components/schemas/Order"}))}),
+    );
+    let mut first = first;
+    first["sources"]["api"]["data"]["document"]["components"] =
+        json!({"schemas":{"Order":authored}});
+    let (_, mut doc, _) = pull(&first, None).await;
+    replace_paths(
+        &mut doc,
+        json!({"/orders/new":returning("newOrder",json!({"$ref":"#/components/schemas/Order"}))}),
+    );
+    let mut openapi = doc["sources"]["api"]["data"]["document"].clone();
+    openapi["components"]["schemas"]["Order"] = described.clone();
+    doc["sources"]["api"]["data"]["document"] = openapi.clone();
+    let (result, _, _) = pull(&doc, None).await;
+    assert_eq!(
+        existing(&result, "oldOrder.api")["details"]["renameCandidates"],
+        json!(["operations/newOrder"]),
+        "{result}"
+    );
+    let omission = result["report"]["omitted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["item"] == "operations/newOrder")
+        .unwrap();
+    assert_eq!(
+        omission["reasonCode"],
+        "openbindings.openapi.schema-conflict"
+    );
+    assert_eq!(omission["existing"], "schemas/Order");
+
+    openapi["paths"]["/orders/new"] = returning("newOrder", described.clone());
+    doc["sources"]["api"]["data"]["document"] = openapi.clone();
+    let (result, _, _) = pull(&doc, None).await;
+    assert_eq!(
+        existing(&result, "oldOrder.api")["details"]["renameCandidates"],
+        json!(["bindings/newOrder.api"]),
+        "{result}"
+    );
+
+    openapi["paths"]["/orders/new"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+        ["properties"]["id"]["type"] = json!("string");
+    doc["sources"]["api"]["data"]["document"] = openapi.clone();
+    let (result, _, _) = pull(&doc, None).await;
+    assert!(
+        existing(&result, "oldOrder.api")["details"]
+            .get("renameCandidates")
+            .is_none(),
+        "{result}"
+    );
+}

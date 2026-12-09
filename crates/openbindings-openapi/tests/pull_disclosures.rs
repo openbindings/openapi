@@ -931,6 +931,7 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
         let omitted = report(kind, &api).await["omitted"][0].clone();
         assert_eq!(omitted["status"], "excluded", "{omitted}");
         assert_eq!(omitted["rule"], "OA31-078");
+        assert_eq!(omitted["details"]["partMediaRequired"], true);
         let range_message = concat!(
             "The required form body has a contentType declaration that needs a correction or a multipart media choice (OA31-078). ",
             "The multipart member \"photo\" has a contentType with no concrete type. ",
@@ -938,7 +939,7 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
         );
         assert_eq!(
             omitted["message"],
-            format!("{range_message} No binding is written for this operation.")
+            format!("{range_message} No binding is written for this operation (OA31-078).")
         );
 
         obi["sources"][sdk::SOURCE]["data"]["document"] = api;
@@ -1040,6 +1041,7 @@ async fn renamed_multipart_targets_project_authored_choices_and_explain_remainin
                 ["requestBody"]["content"]["multipart/form-data"];
             media["schema"]["properties"]["cover"] = json!({"type":"string"});
             media["encoding"]["cover"] = json!({"contentType":"image/*"});
+            media["schema"]["required"] = json!(["cover"]);
             let row = refresh(obi.clone()).await;
             assert_eq!(row["status"], "unassessed", "{row}");
             assert_eq!(
@@ -2247,5 +2249,98 @@ async fn simple_header_and_form_styles_narrow_objects_and_exclude_required_neste
                 "{input}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn unusable_form_schemas_report_the_declaration_and_leave_the_pull_exhaustive() {
+    use openbindings_openapi::RefusalClass;
+    let cases = [
+        (
+            "impossible",
+            json!(false),
+            "admits no JSON type",
+            "/properties/field",
+            "OA31-079",
+        ),
+        (
+            "contradiction",
+            json!({"allOf":[{"type":"string"},{"type":"integer"}]}),
+            "admits no JSON type",
+            "/properties/field",
+            "OA31-079",
+        ),
+        (
+            "broken",
+            json!({"$ref":"#/x-missing"}),
+            "#/x-missing",
+            "/properties/field/$ref",
+            "OA31-023",
+        ),
+        (
+            "misplaced",
+            json!({"$schema":"https://json-schema.org/draft/2020-12/schema","type":"string"}),
+            "resource root",
+            "/properties/field/$schema",
+            "OA31-019",
+        ),
+        (
+            "dialect",
+            json!({"$id":"https://forms.example.test/field","$schema":"https://example.test/other-dialect","type":"string"}),
+            "https://example.test/other-dialect",
+            "/properties/field/$schema",
+            "OA31-079",
+        ),
+        (
+            "type",
+            json!({"type":"unexpected"}),
+            "unexpected",
+            "/properties/field/type",
+            "OA31-079",
+        ),
+        (
+            "composedType",
+            json!({"allOf":[{"type":"unexpected"}]}),
+            "unexpected",
+            "/properties/field/allOf/0/type",
+            "OA31-079",
+        ),
+    ];
+    for (name, field, cause, pointer, rule) in cases {
+        let path = format!("/{name}");
+        let doc = description(
+            "3.1.2",
+            json!({
+                path.clone(): {"post":{"operationId":name,"responses":empty(),"requestBody":{"required":true,
+                    "content":{"multipart/form-data":{"schema":{"type":"object","properties":{"field":field}}}}}}},
+                "/valid": {"get":{"responses":empty()}}
+            }),
+            json!({}),
+        );
+        let data = sdk::source_data(&doc, None);
+        let provider = OpenApi::default();
+        let request = sdk::request(
+            KIND_31,
+            &data,
+            &json!({"path":path,"method":"post", "input":{"body":"payload"}}),
+            None,
+        );
+        let input = sdk::value(&json!({"payload":{"field":"eA=="}}));
+        let Ok(Call::Refused(refusal)) = provider.call_result(&request, Some(&input)).await else {
+            panic!("{name} must refuse");
+        };
+        let message = refusal.message().unwrap();
+        assert!(
+            message.contains(cause) && message.contains(pointer),
+            "{message}"
+        );
+        let result = sdk::pulled(&provider, KIND_31, &data).await;
+        let wire = sdk::result_json(&result);
+        added(&wire["report"], "get_valid");
+        let row = omitted(&wire["report"], &format!("/paths/~1{name}/post"));
+        assert!(row["message"].as_str().unwrap().contains(cause), "{row}");
+        assert_eq!(refusal.class(), Some(RefusalClass::Unusable));
+        assert_eq!(row["rule"], rule);
+        assert!(result.report().is_complete(), "{row}");
     }
 }

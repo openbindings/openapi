@@ -51,7 +51,7 @@ pub use dynamic_openapi_client::{
 pub use invocation::{InvocationFuture, Preflight, Transport};
 use openbindings::{JsonValue, WorkControl};
 use openbindings_invocation::CancellationToken;
-pub use response::{ResponseDiagnostics, ResponseReason};
+pub use response::{JsonParsePosition, ResponseDiagnostics, ResponseReason};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},

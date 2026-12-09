@@ -704,7 +704,7 @@ fn elect(
             refused_because("server-needs-base-url", refused.into())
         }
     };
-    let (server, choice) = match server::choose(&profile.servers, supplied.server)? {
+    let (server, choice) = match server::choose(&profile.servers, supplied.server, base_url)? {
         server::Chosen::Server(server, choice) => (server, choice),
         server::Chosen::Ask(offered, kept) => {
             let declared: Vec<_> = offered.iter().map(|s| s.declared()).collect();
@@ -845,6 +845,15 @@ fn bound<'d, T>(
         .profile
         .as_ref()
         .map_err(|failure| unprofiled(&p, unit, failure, control))?;
+    if let Some(failure) = &profile.server_failure
+        && !(provider.options.caller_base_url
+            && request
+                .context
+                .as_ref()
+                .is_some_and(|context| context.value().value().at("/server/baseUrl").is_some()))
+    {
+        return Err(unprofiled(&p, unit, failure, control));
+    }
     // Check the static slots and any media match already required by the declaration.
     if let Some((reason, said)) = data.unusable_because(profile) {
         return Err(refused_because(reason, said));
@@ -1159,18 +1168,14 @@ fn content<'p>(
     }
     // A form body whose member has a property schema of another dialect than OAS's own or
     // JSON Schema 2020-12 is unusable (OA31-079).
-    if form.dialect
+    if let Some(issue) = form
+        .schema_issue
+        .filter(|issue| issue.reason == crate::pull::BODY_DIALECT)
         && (parsed.row() == crate::media::Row::Form || parsed.is("multipart", "form-data"))
     {
         return Err(refused_because(
             crate::pull::BODY_DIALECT,
-            Message::from("A member of the form under ")
-                .value(quoted(sent))
-                .fixed(concat!(
-                    " has a property schema of a dialect other than OAS's own ",
-                    "or JSON Schema 2020-12, which makes the request body ",
-                    "unusable (OA31-079).",
-                )),
+            issue.message.clone(),
         ));
     }
     // A string or member name holding an unpaired surrogate cannot be sent under any media
@@ -1281,9 +1286,15 @@ fn unsendable_message(
         .part(&what)
         .fixed(" cannot be sent as ")
         .value(sent)
-        .fixed(": ")
-        .part(&why.reason.message)
-        .fixed(".");
+        .fixed(if why.reason.message.starts_with("The ") {
+            ". "
+        } else {
+            ": "
+        })
+        .part(&why.reason.message);
+    if !why.reason.message.ends_with('.') {
+        message.push_str(".");
+    }
     if matches!(why.subject, BodySubject::EmptyMultipart) {
         match at {
             None => message.push_str(

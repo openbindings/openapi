@@ -46,6 +46,8 @@ pub(crate) struct Server {
     /// Why it cannot, as a refusal says it, when it cannot.
     unusable: &'static str,
     refusal_class: crate::RefusalClass,
+    /// The rule that makes this declaration unusable for all variable choices.
+    defect_rule: Option<&'static str>,
     /// Whether the URL is relative with no base, or resolves against its base to a URL
     /// that is not `http` or `https`: only a base URL of the caller's own can stand for it.
     needs_base: bool,
@@ -74,6 +76,22 @@ struct Variable {
 impl Server {
     fn quoted_url(&self) -> String {
         quoted(&crate::needs::without_userinfo(&self.url))
+    }
+
+    fn failure_message(&self) -> Message {
+        let mut message = Message::from("The server ")
+            .value(self.quoted_url())
+            .fixed(" cannot be used: ")
+            .fixed(if self.excluded {
+                SCHEME_EXCLUDED
+            } else {
+                self.unusable
+            })
+            .fixed(".");
+        if !self.excluded && self.defect_rule.is_some() {
+            message.push_str(CORRECT_SERVER);
+        }
+        message
     }
 
     /// A dotted host in the first path segment is a common missing scheme.
@@ -735,17 +753,38 @@ impl Lists {
             // nothing on a call.
             match duplicates
                 .remove(&index)
-                .map(|d| d.into_iter().collect::<Option<Vec<_>>>())
+                .map(|d| d.into_iter().collect::<Result<Vec<_>, _>>())
             {
                 None => {}
-                Some(Some(mut differing)) => {
+                Some(Ok(mut differing)) => {
+                    if differing.iter().any(|later| {
+                        server
+                            .variables
+                            .iter()
+                            .any(|(name, v)| v.used && !later.contains_key(name))
+                    }) {
+                        server.usable = false;
+                        server.needs_base = false;
+                        server.refusal_class = crate::RefusalClass::CannotBeSent;
+                        server.unusable = "a later declaration of the same URL has an expression with no declared variable (OA31-089)";
+                        server.defect_rule = Some("OA31-089");
+                    }
                     differing.retain(|later| !equivalent(&server.variables, later));
                     server.duplicates = differing;
                 }
-                Some(None) => {
+                Some(Err((rule, cause))) => {
                     server.usable = false;
+                    server.needs_base = false;
                     server.refusal_class = crate::RefusalClass::Unusable;
-                    server.unusable = "a later declaration of the same URL has variables that are not Server Variable Objects (OA31-023)";
+                    server.unusable = match cause {
+                        ENUM_WITHOUT_DEFAULT => {
+                            "a later declaration of the same URL has a variable enum that does not contain its default (OA31-089)"
+                        }
+                        _ => {
+                            "a later declaration of the same URL has variables that are not Server Variable Objects (OA31-023)"
+                        }
+                    };
+                    server.defect_rule = Some(rule);
                 }
             }
             server.live = live;
@@ -769,30 +808,41 @@ impl Lists {
             } else if excluded {
                 Err("server-scheme-excluded".into())
             } else {
-                let message = Message::join(
-                    servers.iter().map(|server| {
-                        Message::from("The server ")
-                            .value(server.quoted_url())
-                            .fixed(" cannot be used: ")
-                            .fixed(server.unusable)
-                            .fixed(".")
-                    }),
-                    " ",
-                );
+                let rule = servers
+                    .iter()
+                    .filter(|server| !server.excluded)
+                    .find_map(|server| server.defect_rule)
+                    .filter(|_| {
+                        servers
+                            .iter()
+                            .all(|s| s.excluded || s.defect_rule.is_some())
+                    });
+                let message = Message::join(servers.iter().map(Server::failure_message), " ");
                 charge(budget, message.len())?;
                 Err(crate::analysis::ProfileFailure {
                     // Several effective declarations can fail for different causes.
                     class: servers
                         .first()
                         .map(|first| first.refusal_class)
-                        .filter(|class| servers.iter().all(|s| s.refusal_class == *class)),
-                    code: "server-profile-unimplemented",
+                        .filter(|class| servers.iter().all(|s| s.refusal_class == *class))
+                        .or(rule.map(|_| crate::RefusalClass::Unusable)),
+                    code: if rule.is_some() {
+                        URL_UNUSABLE
+                    } else {
+                        "server-profile-unimplemented"
+                    },
                     message: Some(Arc::new(message)),
+                    rule,
                 })
             },
         )
     }
 }
+pub(crate) const URL_UNUSABLE: &str = "server-url-unusable";
+pub(crate) const BASE_REPAIR: &str = " Supply a base URL of your own in context server.baseUrl.";
+const CORRECT_SERVER: &str = " Correct the server URL in the description.";
+const SCHEME_EXCLUDED: &str =
+    "its scheme is neither http nor https, which the kind excludes (OA31-093)";
 /// Whether a later declaration of a URL elects exactly as the first does: it declares the
 /// same variables, each allowing the same values, and gives each variable the URL uses the
 /// same default. `first` carries which variables the URL uses.
@@ -895,6 +945,7 @@ fn declare(
         unsendable_default: false,
         unusable: "",
         refusal_class: crate::RefusalClass::Unusable,
+        defect_rule: None,
         needs_base: false,
         excluded: false,
         live: false,
@@ -906,21 +957,22 @@ fn declare(
                 .iter()
                 .any(|s| scheme.eq_ignore_ascii_case(s))
         });
-    let Some(mut declared) = declared_variables(variables, openapi30, control)? else {
-        server.unusable = if openapi30 {
-            "its variables are not an object of Server Variable Objects, each with a string default and an enum, when it has one, of strings (OA31-023)"
-        } else {
-            "its variables are not an object of Server Variable Objects, each with a string default and an enum, when it has one, of strings that holds the default (OA31-023, OA31-089)"
-        };
-        return Ok(server);
+    let mut declared = match declared_variables(variables, openapi30, control)? {
+        Ok(declared) => declared,
+        Err((rule, cause)) => {
+            server.defect_rule = Some(rule);
+            server.unusable = cause;
+            return Ok(server);
+        }
     };
     let resolved = with_defaults(&server.url, &mut declared, target_bytes);
     server.variables = declared;
     let (resolved, templated) = match resolved? {
         Ok(result) => result,
-        Err((reason, class)) => {
+        Err((rule, reason, class)) => {
             server.refusal_class = class;
             server.unusable = reason;
+            server.defect_rule = Some(rule);
             return Ok(server);
         }
     };
@@ -943,9 +995,12 @@ fn declare(
             && absolute.as_deref().is_none_or(|url| {
                 url::Url::parse(url).is_ok_and(|u| !matches!(u.scheme(), "http" | "https"))
             });
+        let has_query = resolved.contains(['?', '#']);
+        let fixed_dot_segment = has_fixed_dot_segment(&server.url);
         if templated
             && !server.excluded
-            && !resolved.contains(['?', '#'])
+            && !has_query
+            && !fixed_dot_segment
             && !server.needs_base
             && server.has_sendable_substitution(base.as_deref(), target_bytes, control)?
         {
@@ -954,20 +1009,26 @@ fn declare(
             server.base = base;
             return Ok(server);
         }
-        (server.refusal_class, server.unusable) = if server.excluded {
-            (
-                crate::RefusalClass::Excluded,
-                "its scheme is neither http nor https, which the kind excludes (OA31-093)",
-            )
-        } else if resolved.contains(['?', '#']) {
+        (server.refusal_class, server.unusable, server.defect_rule) = if server.excluded {
+            (crate::RefusalClass::Excluded, SCHEME_EXCLUDED, None)
+        } else if has_query {
             (
                 crate::RefusalClass::Unusable,
                 "its URL with its defaults holds a query or fragment (OA31-090)",
+                Some("OA31-090"),
+            )
+        } else if fixed_dot_segment {
+            (
+                crate::RefusalClass::CannotBeSent,
+                "its URL path has a fixed dot segment that the URL parser removes (OA31-091)",
+                Some("OA31-091"),
             )
         } else {
             (
                 crate::RefusalClass::CannotBeSent,
                 "its URL with its defaults does not resolve to an http or https URL with no userinfo, query or fragment that the URL parser leaves unchanged (OA31-091, OA31-093)",
+                (!server.needs_base && (!templated || has_unsendable_literal(&server.url)))
+                    .then_some("OA31-091"),
             )
         };
         return Ok(server);
@@ -979,7 +1040,56 @@ fn declare(
     }
     Ok(server)
 }
-type DefaultUrl<'a> = Result<(Cow<'a, str>, bool), (&'static str, crate::RefusalClass)>;
+
+/// Variables cannot remove a literal dot segment in a URL with a fixed HTTP(S) scheme.
+fn has_fixed_dot_segment(url: &str) -> bool {
+    let Some((scheme, tail)) = url.split_once("://") else {
+        return false;
+    };
+    if !["http", "https"]
+        .iter()
+        .any(|s| scheme.eq_ignore_ascii_case(s))
+    {
+        return false;
+    }
+    let Some(parts) = pieces(tail) else {
+        return false;
+    };
+    // Replace variables with one ordinary character so only complete literal segments
+    // can match, even when a variable name itself contains a slash.
+    let shape: String = parts
+        .into_iter()
+        .map(|piece| match piece {
+            Piece::Literal(text) => text,
+            Piece::Variable(_) => "x",
+        })
+        .collect();
+    shape.split('/').skip(1).any(|segment| {
+        [".", "..", "%2e", ".%2e", "%2e.", "%2e%2e"]
+            .iter()
+            .any(|dot| segment.eq_ignore_ascii_case(dot))
+    })
+}
+
+fn has_unsendable_literal(url: &str) -> bool {
+    let Some(parts) = pieces(url) else {
+        return false;
+    };
+    parts
+        .iter()
+        .any(|piece| matches!(piece, Piece::Literal(text) if text.contains([' ', '\\', '?', '#'])))
+        || url.split_once("://").is_some_and(|(scheme, rest)| {
+            ["http", "https"]
+                .iter()
+                .any(|s| scheme.eq_ignore_ascii_case(s))
+                && rest
+                    .split(['/', '{', '?', '#'])
+                    .next()
+                    .is_some_and(|prefix| prefix.contains('@'))
+        })
+}
+type DefaultUrl<'a> =
+    Result<(Cow<'a, str>, bool), (&'static str, &'static str, crate::RefusalClass)>;
 
 /// The URL with every variable at its default, and whether it has variables. Each
 /// variable the template uses is marked used. A bad template or default gives the
@@ -995,12 +1105,17 @@ fn with_defaults<'u>(
         return Ok(Ok((Cow::Borrowed(url), false)));
     }
     let Some(pieces) = pieces(url) else {
-        return Ok(Err((INVALID_TEMPLATE, crate::RefusalClass::Unusable)));
+        return Ok(Err((
+            "OA31-023",
+            INVALID_TEMPLATE,
+            crate::RefusalClass::Unusable,
+        )));
     };
     for piece in &pieces {
         if let Piece::Variable(name) = piece {
             let Some(variable) = declared.get_mut(*name) else {
                 return Ok(Err((
+                    "OA31-089",
                     "its URL has an expression with no declared variable (OA31-089)",
                     crate::RefusalClass::CannotBeSent,
                 )));
@@ -1023,49 +1138,65 @@ fn with_defaults<'u>(
 /// strings. Under the 3.1 kind it must also be nonempty and contain the default (OA31-089).
 /// Under the 3.0 kind (`openapi30`) it limits only supplied values, so an empty `enum`, or
 /// a default outside it, is no defect, and a supplied value equal to the default is allowed
-/// beside the listed ones (OA30-021). `Ok(None)` means the declarations are unusable.
+/// beside the listed ones (OA30-021).
+type VariableDefect = (&'static str, &'static str);
+type Variables = BTreeMap<String, Variable>;
+const MALFORMED_VARIABLES: VariableDefect = (
+    "OA31-023",
+    "its variables are not an object of Server Variable Objects, each with a string default and an enum, when it has one, of strings (OA31-023)",
+);
+const ENUM_WITHOUT_DEFAULT: &str =
+    "it has a variable enum that does not contain its default (OA31-089)";
+
 fn declared_variables(
     variables: Option<&Value>,
     openapi30: bool,
     control: &dyn WorkControl,
-) -> Result<Option<BTreeMap<String, Variable>>, Error> {
+) -> Result<Result<Variables, VariableDefect>, Error> {
     let Some(variables) = variables else {
-        return Ok(Some(BTreeMap::new()));
+        return Ok(Ok(BTreeMap::new()));
     };
     let Some(members) = variables.members() else {
-        return Ok(None);
+        return Ok(Err(MALFORMED_VARIABLES));
     };
     let mut declared = BTreeMap::new();
     for (name, declaration) in members {
         check(control)?;
-        let Some(variable) = variable(&declaration, openapi30) else {
-            return Ok(None);
+        let variable = match variable(&declaration, openapi30) {
+            Ok(variable) => variable,
+            Err(defect) => return Ok(Err(defect)),
         };
         // The document repeats no member name, so each variable is declared once.
         declared.entry(name.to_owned()).or_insert(variable);
     }
-    Ok(Some(declared))
+    Ok(Ok(declared))
 }
-fn variable(declaration: &Value, openapi30: bool) -> Option<Variable> {
-    let default = declaration.get("default")?.as_str()?.to_owned();
+fn variable(declaration: &Value, openapi30: bool) -> Result<Variable, VariableDefect> {
+    let default = declaration
+        .get("default")
+        .as_ref()
+        .and_then(Value::as_str)
+        .ok_or(MALFORMED_VARIABLES)?
+        .to_owned();
     let allowed = match declaration.get("enum") {
         None => None,
         Some(list) => {
             // Each value at its first position; a repeat adds nothing.
             let mut values = BTreeMap::new();
-            for (position, value) in list.elements()?.enumerate() {
-                values.entry(value.as_str()?.to_owned()).or_insert(position);
+            for (position, value) in list.elements().ok_or(MALFORMED_VARIABLES)?.enumerate() {
+                let name = value.as_str().ok_or(MALFORMED_VARIABLES)?;
+                values.entry(name.to_owned()).or_insert(position);
             }
             if openapi30 {
                 let after = values.len();
                 values.entry(default.clone()).or_insert(after);
             } else if !values.contains_key(&default) {
-                return None;
+                return Err(("OA31-089", ENUM_WITHOUT_DEFAULT));
             }
             Some(values)
         }
     };
-    Some(Variable {
+    Ok(Variable {
         default,
         allowed,
         used: false,
@@ -1275,7 +1406,7 @@ pub(crate) enum Chosen<'s, 'c> {
 /// with its default variables.
 pub(crate) fn sole_loopback(servers: &[Server], target_bytes: usize) -> Option<String> {
     let [_] = servers else { return None };
-    let Chosen::Server(server, choice) = choose(servers, None).ok()? else {
+    let Chosen::Server(server, choice) = choose(servers, None, false).ok()? else {
         return None;
     };
     if !server.undecided(&choice, target_bytes).ok()?.is_empty() {
@@ -1294,6 +1425,7 @@ pub(crate) fn sole_loopback(servers: &[Server], target_bytes: usize) -> Option<S
 pub(crate) fn choose<'s, 'c>(
     servers: &'s [Server],
     point: Option<JsonRef<'c>>,
+    caller_base_url: bool,
 ) -> Result<Chosen<'s, 'c>, Stop> {
     if !servers.is_empty() && servers.iter().all(|s| s.excluded) {
         return Err(refused_because(
@@ -1375,6 +1507,19 @@ pub(crate) fn choose<'s, 'c>(
         return Ok(Chosen::BaseUrl);
     }
     if !server.usable {
+        if !server.excluded && server.defect_rule.is_some() {
+            let mut message = server
+                .failure_message()
+                .fixed(" Name another effective server with server.url.");
+            if caller_base_url {
+                message.push_str(BASE_REPAIR);
+            }
+            return Err(crate::stop::classified(
+                "server-unusable",
+                message,
+                server.refusal_class,
+            ));
+        }
         return Err(crate::stop::classified(
             "server-unusable",
             Message::from("The server ")
@@ -1690,7 +1835,7 @@ mod tests {
         );
         let point = JsonValue::parse(json!({"variables": supplied}).to_string()).unwrap();
         let servers = [server];
-        let Ok(Chosen::Server(chosen, choice)) = choose(&servers, Some(point.view())) else {
+        let Ok(Chosen::Server(chosen, choice)) = choose(&servers, Some(point.view()), true) else {
             panic!("the one server is chosen");
         };
         assert_eq!(

@@ -343,9 +343,9 @@ impl Omission {
     }
 }
 
-/// A styled slot and the nested member, if any, the style cannot send.
+/// A notice about an input slot or one of its members.
 #[derive(Clone)]
-pub(crate) struct StyleNote {
+pub(crate) struct InputNote {
     pub code: &'static str,
     pub message: String,
     pub location: &'static str,
@@ -389,7 +389,7 @@ pub(crate) struct Projection {
     pub legacy_binary: Vec<String>,
     pub body_reason: Option<String>,
     pub notes: Vec<(&'static str, String)>,
-    pub style_notes: Vec<StyleNote>,
+    pub input_notes: Vec<InputNote>,
     pub part_choices: Vec<crate::form::PartChoice>,
     /// The context guidance when a success response declares `Set-Cookie`.
     pub cookie_context: Option<&'static str>,
@@ -440,6 +440,15 @@ struct SuccessView {
 
 /// A schema's identity in the resource graph: its resource's position and its pointer.
 type Identity = (usize, String);
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ReferenceReach {
+    Assertions,
+    Annotations,
+}
+
+/// A schema's resource, source identity, offset in that source, and the edges to follow.
+type ReachNode = (usize, usize, usize, ReferenceReach);
 
 /// What a pull needs to know about one relocated schema before writing it.
 struct Facts {
@@ -554,7 +563,7 @@ pub(crate) struct Projector<'a> {
     resources: Vec<ResourceHandle>,
     control: &'a dyn WorkControl,
     cancellation: &'a Cancellation,
-    /// What remains of the bytes the projection may write.
+    /// What remains of the budget for the projection's output and reference analysis.
     budget: usize,
     /// The request prefix. Claims use the source's keys and emission applies the prefix.
     key_prefix: &'a str,
@@ -568,6 +577,8 @@ pub(crate) struct Projector<'a> {
     bases: BTreeMap<Identity, String>,
     variants: BTreeMap<(Identity, Side), String>,
     facts: BTreeMap<Identity, Facts>,
+    /// Whether a schema reaches an unread reference along either kind of edge.
+    reference_losses: BTreeMap<ReachNode, bool>,
     /// Whether each relocated schema's side differs from it, by side, once settled.
     differs: [BTreeMap<Identity, bool>; 2],
     /// Keys claimed and not yet written, with what they relocate.
@@ -611,6 +622,7 @@ impl<'a> Projector<'a> {
             bases: BTreeMap::new(),
             variants: BTreeMap::new(),
             facts: BTreeMap::new(),
+            reference_losses: BTreeMap::new(),
             differs: Default::default(),
             pending: Vec::new(),
             relocated: BTreeMap::new(),
@@ -643,7 +655,7 @@ impl<'a> Projector<'a> {
         self
     }
 
-    /// Charge `bytes` written to the projection's budget.
+    /// Charge output bytes or reference-analysis work to the projection's budget.
     fn charge(&mut self, bytes: usize) -> Result<(), Error> {
         self.budget = self
             .budget
@@ -1228,6 +1240,16 @@ impl<'a> Projector<'a> {
         let nullable = thirty && value.get("nullable").and_then(|v| v.as_bool()) == Some(true);
         let example = value.get("example");
         let mut members: Vec<(String, J)> = Vec::new();
+        let conditional_lost = !thirty && self.keyword_reference_loss(value, "if", resource)?;
+        let contains_widened = !thirty
+            && value.get("maxContains").is_some()
+            && self.keyword_reference_loss(value, "contains", resource)?;
+        let annotations_lost = !thirty
+            && (value.get("unevaluatedProperties").is_some()
+                || value.get("unevaluatedItems").is_some())
+            && self.reference_loss(value, resource, ReferenceReach::Annotations)?;
+        let mut conditional = [None, None, None];
+        let mut conjuncts = Vec::new();
         for (name, member) in value.members().into_iter().flatten() {
             self.charge(name.len())?;
             if thirty && !OAS30.contains(&name) && !name.starts_with("x-") {
@@ -1315,9 +1337,57 @@ impl<'a> Projector<'a> {
                     Some(written) => members.push((name.into(), written)),
                     None => emit.omit(&member),
                 },
+                "maxContains" if contains_widened => {}
                 _ if SCHEMA_KEYWORDS.contains(&name) => {
                     if matches!(member.kind(), ValueKind::Object | ValueKind::Boolean) {
-                        let written = self.emit(&member, resource, side, emit, depth + 1, true)?;
+                        let mut written =
+                            self.emit(&member, resource, side, emit, depth + 1, true)?;
+                        if annotations_lost
+                            && matches!(name, "unevaluatedProperties" | "unevaluatedItems")
+                        {
+                            continue;
+                        }
+                        if conditional_lost {
+                            let index = match name {
+                                "if" => Some(0),
+                                "then" => Some(1),
+                                "else" => Some(2),
+                                _ => None,
+                            };
+                            if let Some(index) = index {
+                                conditional[index] = Some(written);
+                                continue;
+                            }
+                        }
+                        if name == "not"
+                            && self.reference_loss(&member, resource, ReferenceReach::Assertions)?
+                        {
+                            // In a plain disjunction, each known branch is still forbidden.
+                            if let (Some(items), J::Obj(fields)) = (
+                                member.get("anyOf").as_ref().and_then(Value::elements),
+                                &mut written,
+                            ) && member.members().is_some_and(|m| m.len() == 1)
+                                && let [(_, J::Arr(branches))] = fields.as_mut_slice()
+                            {
+                                let mut known = Vec::new();
+                                for (item, branch) in items.zip(std::mem::take(branches)) {
+                                    if !self.reference_loss(
+                                        &item,
+                                        resource,
+                                        ReferenceReach::Assertions,
+                                    )? {
+                                        known.push(branch);
+                                    }
+                                }
+                                if !known.is_empty() {
+                                    members.push((
+                                        "not".into(),
+                                        J::obj(vec![("anyOf", J::Arr(known))]),
+                                    ));
+                                }
+                            }
+                            continue;
+                        }
                         members.push((name.into(), written));
                     } else {
                         emit.omit(&member);
@@ -1357,10 +1427,31 @@ impl<'a> Projector<'a> {
                         continue;
                     }
                     let mut written = Vec::with_capacity(items.len());
+                    let mut known = Vec::new();
                     for item in items {
+                        if name == "oneOf"
+                            && !self.reference_loss(&item, resource, ReferenceReach::Assertions)?
+                        {
+                            known.push(written.len());
+                        }
                         written.push(self.emit(&item, resource, side, emit, depth + 1, true)?);
                     }
-                    members.push((name.into(), J::Arr(written)));
+                    if name == "oneOf" && known.len() != written.len() {
+                        // Widening a branch can make a second branch match. Keep the
+                        // requirement that some branch matches. If any known branch
+                        // matches, exactly one known branch must match.
+                        if known.len() > 1 {
+                            let known: Vec<_> =
+                                known.into_iter().map(|i| written[i].clone()).collect();
+                            conjuncts.push(J::obj(vec![
+                                ("if", J::obj(vec![("anyOf", J::Arr(known.clone()))])),
+                                ("then", J::obj(vec![("oneOf", J::Arr(known))])),
+                            ]));
+                        }
+                        conjuncts.push(J::obj(vec![("anyOf", J::Arr(written))]));
+                    } else {
+                        members.push((name.into(), J::Arr(written)));
+                    }
                 }
                 _ => {
                     if admitted(name, &member) {
@@ -1372,7 +1463,133 @@ impl<'a> Projector<'a> {
                 }
             }
         }
+        if let [Some(predicate), then, otherwise] = conditional {
+            // The weakened predicate can still establish the positive case. A
+            // match no longer rules out the else case.
+            let positive = match then {
+                Some(then) => J::obj(vec![("allOf", J::Arr(vec![predicate, then]))]),
+                None => predicate,
+            };
+            conjuncts.push(J::obj(vec![(
+                "anyOf",
+                J::Arr(vec![positive, otherwise.unwrap_or_else(J::any)]),
+            )]));
+        }
+        if !conjuncts.is_empty() {
+            if let Some((_, J::Arr(items))) = members.iter_mut().find(|(key, _)| key == "allOf") {
+                items.extend(conjuncts);
+            } else {
+                members.push(("allOf".into(), J::Arr(conjuncts)));
+            }
+        }
         Ok(J::Obj(members))
+    }
+
+    fn keyword_reference_loss(
+        &mut self,
+        schema: &Value,
+        name: &str,
+        resource: usize,
+    ) -> Result<bool, Error> {
+        match schema.get(name) {
+            Some(child) => self.reference_loss(&child, resource, ReferenceReach::Assertions),
+            None => Ok(false),
+        }
+    }
+
+    /// Settle every reachable position at once by spreading reference loss back to
+    /// its predecessors. Emission still visits the positions and records the notices.
+    fn reference_loss(
+        &mut self,
+        value: &Value,
+        resource: usize,
+        reach: ReferenceReach,
+    ) -> Result<bool, Error> {
+        fn node(value: &Value, resource: usize, reach: ReferenceReach) -> ReachNode {
+            let offset = value.raw().as_ptr().addr() - value.source().as_ptr().addr();
+            (resource, value.source_context().id, offset, reach)
+        }
+        if value.kind() != ValueKind::Object {
+            return Ok(false);
+        }
+        let root = node(value, resource, reach);
+        if let Some(loss) = self.reference_losses.get(&root) {
+            return Ok(*loss);
+        }
+        let mut work = vec![(root, value.clone())];
+        let mut visited = BTreeSet::new();
+        let mut predecessors = BTreeMap::<_, Vec<_>>::new();
+        let mut spread = Vec::new();
+        while let Some((at, value)) = work.pop() {
+            check(self.control)?;
+            self.charge(1)?;
+            #[cfg(test)]
+            {
+                self.steps += 1;
+            }
+            if let Some(loss) = self.reference_losses.get(&at) {
+                if *loss {
+                    spread.push(at);
+                }
+                continue;
+            }
+            if !visited.insert(at) {
+                continue;
+            }
+            let (resource, _, _, reach) = at;
+            let mut edge = |child: Value, resource, reach| {
+                if child.kind() == ValueKind::Object {
+                    let next = node(&child, resource, reach);
+                    predecessors.entry(next).or_default().push(at);
+                    work.push((next, child));
+                }
+            };
+            let reference = value.get("$ref").is_some();
+            let dynamic = value.get("$dynamicRef").is_some();
+            if reference || dynamic {
+                let target = match self.handle_at(resource, &value) {
+                    Some(handle) => self.target(&handle)?,
+                    None => None,
+                };
+                match target.filter(SchemaHandle::keywords_supported) {
+                    Some(target) if !(reference && dynamic) => {
+                        edge(target.authored(), self.resource(&target), reach);
+                    }
+                    _ => spread.push(at),
+                }
+            }
+            if !(reference && self.kind == Kind::OpenApi30) {
+                let conditional = value.get("if").is_some();
+                let children = self.subschemas(&value);
+                self.charge(children.len())?;
+                for (name, child) in children {
+                    let next = match (reach, name.as_str()) {
+                        (_, "contentSchema") => continue,
+                        (ReferenceReach::Assertions, _) | (_, "if") => ReferenceReach::Assertions,
+                        (_, "then" | "else") if !conditional => continue,
+                        (_, "allOf" | "anyOf" | "oneOf" | "then" | "else" | "dependentSchemas") => {
+                            ReferenceReach::Annotations
+                        }
+                        // Child-instance keywords mark the member or index itself.
+                        // Negation and propertyNames contribute no evaluated locations.
+                        _ => continue,
+                    };
+                    edge(child, resource, next);
+                }
+            }
+        }
+        let mut lost = BTreeSet::new();
+        while let Some(at) = spread.pop() {
+            check(self.control)?;
+            self.charge(1)?;
+            if lost.insert(at) {
+                spread.extend(predecessors.get(&at).into_iter().flatten().copied());
+            }
+        }
+        let loss = lost.contains(&root);
+        self.reference_losses
+            .extend(visited.into_iter().map(|at| (at, lost.contains(&at))));
+        Ok(loss)
     }
 
     /// The single value a parameter's schema admits, through the references it starts with:
@@ -1511,7 +1728,7 @@ impl<'a> Projector<'a> {
         let mut part_choices = Vec::new();
         let mut body_reason = None;
         let mut notes = Vec::new();
-        let mut style_notes = Vec::new();
+        let mut input_notes = Vec::new();
         for key in &d.ignored_response_keys {
             let message = format!(
                 "Pull ignores the undefined Responses Object key {} (OA31-023).",
@@ -1636,8 +1853,10 @@ impl<'a> Projector<'a> {
                     crate::pull::CHARSET_UNSENDABLE
                 } else if requested.unreadable() {
                     "request-media-unimplemented"
-                } else if requested.forms_dialect() {
-                    crate::pull::BODY_DIALECT
+                } else if let Some(issue) =
+                    requested.form_schema_issue(binding.and_then(|b| b.media))
+                {
+                    issue.reason
                 } else if requested.range_only_part().is_some() {
                     crate::pull::FORM_CONTENT_TYPE
                 } else {
@@ -1653,24 +1872,20 @@ impl<'a> Projector<'a> {
                 requested.projected_with_parts(written.as_deref(), parts)
             });
             if projected.is_none() && declared.required {
-                // A form a property schema of another dialect makes unusable names its rule
-                // (OA31-079).
-                let dialect = chosen.as_ref().is_some_and(|(_, index, row)| {
-                    matches!(row, Row::Form | Row::Multipart) && requested.dialect(*index)
-                });
-                // A form a kind rule makes unusable names that rule.
                 let written = chosen.as_ref().and_then(|(written, ..)| written.as_deref());
-                return Ok(Err((if dialect {
-                    crate::pull::BODY_DIALECT
-                } else {
-                    match requested.form_defect(written, parts) {
-                        Some(defect) if defect.body_unusable => {
-                            crate::pull::form_reason(defect.rule)
+                return Ok(Err(
+                    (if let Some(issue) = requested.form_schema_issue(written) {
+                        issue.reason
+                    } else {
+                        match requested.form_defect(written, parts) {
+                            Some(defect) if defect.body_unusable => {
+                                crate::pull::form_reason(defect.rule)
+                            }
+                            _ => FORM_UNIMPLEMENTED,
                         }
-                        _ => FORM_UNIMPLEMENTED,
-                    }
-                })
-                .into()));
+                    })
+                    .into(),
+                ));
             }
             let (written, index, row) = chosen.unwrap_or((None, usize::MAX, Row::Other));
             if binding.is_none()
@@ -1747,6 +1962,17 @@ impl<'a> Projector<'a> {
                     if !body_octets.is_empty() {
                         losses.insert(OCTETS_LOSS);
                     }
+                    for name in form.missing_part_media {
+                        let message = String::from(crate::form::multipart_media_choice(&name));
+                        self.charge(message.len())?;
+                        input_notes.push(InputNote {
+                            code: "form-part-media-required",
+                            message,
+                            location: "body",
+                            name,
+                            nested: None,
+                        });
+                    }
                     let mut excluded = Vec::new();
                     for (i, deep, required) in form.styled_members {
                         let (name, kind) = &mut form.members[i];
@@ -1769,7 +1995,7 @@ impl<'a> Projector<'a> {
                                     )
                                 };
                                 self.charge(message.len())?;
-                                style_notes.push(StyleNote {
+                                input_notes.push(InputNote {
                                     code: "form-member-not-sendable",
                                     message,
                                     location: "body",
@@ -1782,7 +2008,7 @@ impl<'a> Projector<'a> {
                                 break;
                             }
                             if let Some(rule) =
-                                self.style_restriction(&shape, "body", name, &mut style_notes)?
+                                self.style_restriction(&shape, "body", name, &mut input_notes)?
                             {
                                 excluded.push(J::obj(vec![(
                                     "properties",
@@ -1855,7 +2081,7 @@ impl<'a> Projector<'a> {
             body.is_some(),
             &mut input_emit,
             (&mut dropped, &mut unsent_constants),
-            &mut style_notes,
+            &mut input_notes,
         )?;
         let (members, slots) = match parameters {
             Ok(parts) => parts,
@@ -2080,7 +2306,7 @@ impl<'a> Projector<'a> {
             legacy_binary,
             body_reason,
             notes,
-            style_notes,
+            input_notes,
             part_choices,
             cookie_context,
             other_success_headers,
@@ -2154,7 +2380,7 @@ impl<'a> Projector<'a> {
         shape: &StyleShape,
         location: &'static str,
         slot: &str,
-        notes: &mut Vec<StyleNote>,
+        notes: &mut Vec<InputNote>,
     ) -> Result<Option<J>, Error> {
         if shape.reason.is_none() && shape.nested.is_empty() {
             return Ok(None);
@@ -2171,7 +2397,7 @@ impl<'a> Projector<'a> {
                 "A non-empty value satisfying the schema of {label} cannot be sent because {reason} (OA31-059)."
             );
             self.charge(message.len())?;
-            notes.push(StyleNote {
+            notes.push(InputNote {
                 code: "style-member-not-sendable",
                 message,
                 location,
@@ -2187,7 +2413,7 @@ impl<'a> Projector<'a> {
                 crate::stop::quoted(name)
             );
             self.charge(message.len())?;
-            notes.push(StyleNote {
+            notes.push(InputNote {
                 code: "style-member-not-sendable",
                 message,
                 location,
@@ -2493,7 +2719,7 @@ impl<'a> Projector<'a> {
         body: bool,
         emit: &mut Emit,
         (dropped, unsent_constants): (&mut Vec<Dropped>, &mut Vec<Dropped>),
-        notes: &mut Vec<StyleNote>,
+        notes: &mut Vec<InputNote>,
     ) -> Result<
         Result<
             (
@@ -2588,7 +2814,7 @@ impl<'a> Projector<'a> {
                         crate::stop::quoted(param.name())
                     );
                     self.charge(message.len())?;
-                    notes.push(StyleNote {
+                    notes.push(InputNote {
                         code: "cookie-collection-not-sendable",
                         message,
                         location,
@@ -3713,6 +3939,53 @@ mod tests {
             "{} steps for a chain of {CHAIN}",
             projector.steps
         );
+    }
+
+    #[test]
+    fn a_missing_reference_at_the_end_of_a_long_chain_is_settled_in_linear_steps() {
+        const CHAIN: usize = 2_000;
+        let schemas = (0..CHAIN)
+            .map(|i| {
+                let next = if i + 1 == CHAIN {
+                    "missing.json#/End".to_owned()
+                } else {
+                    format!("#/components/schemas/S{}", i + 1)
+                };
+                (
+                    format!("S{i}"),
+                    json!({"type":"object","properties":{"v":{
+                        "oneOf":[{"$ref":next},{"type":"null"}]
+                    }}}),
+                )
+            })
+            .collect();
+        let prepared = prepared(&posting(json!({"$ref":"#/components/schemas/S0"}), schemas));
+        let (projector, projection) = project(&prepared);
+        assert!(projection.losses.contains(&SCHEMA_LOSS));
+        assert_eq!(projector.relocated.len(), CHAIN);
+        assert!(projector.reference_losses.len() >= CHAIN);
+        assert!(
+            projector.steps <= 16 * CHAIN,
+            "{} steps for a chain of {CHAIN}",
+            projector.steps,
+        );
+
+        let root = prepared.document.entry_resource().root();
+        let first = root
+            .get("components")
+            .unwrap()
+            .get("schemas")
+            .unwrap()
+            .get("S0")
+            .unwrap();
+        let cancellation = Cancellation::default();
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let mut short =
+            Projector::new(&prepared, &never, &cancellation, CHAIN, &Default::default());
+        let err = short
+            .reference_loss(&first, 0, ReferenceReach::Assertions)
+            .unwrap_err();
+        assert_eq!(err.code(), "pull-result-limit");
     }
 
     #[test]

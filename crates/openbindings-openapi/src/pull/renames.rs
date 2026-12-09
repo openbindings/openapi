@@ -2,6 +2,7 @@
 //! Unambiguous pairs also supply the document names used by new operations and schemas.
 use crate::{Error, ErrorKind, check};
 use openbindings::{JsonRef, JsonValue, WorkControl};
+use openbindings_schema_comparison::ComparisonContext;
 use std::{
     borrow::Cow,
     cell::Cell,
@@ -10,6 +11,150 @@ use std::{
 };
 
 pub(super) type Pair = (String, String);
+
+/// The comparison already ignores JSON Schema annotations. Remove the OpenAPI
+/// annotations it treats as unknown keywords, only at actual schema positions.
+/// The comparison can still follow references to any operation or named schema.
+pub(super) fn annotation_context(
+    document: JsonRef<'_>,
+    control: &dyn WorkControl,
+) -> Result<ComparisonContext, Error> {
+    let mut out = String::from(r#"{"openbindings":"0.2.0","schemas":"#);
+    write_members(document.get("schemas"), &mut out, |schema, out| {
+        write_schema(schema, out, control)
+    })?;
+    out.push_str(r#","operations":"#);
+    write_members(document.get("operations"), &mut out, |operation, out| {
+        out.push('{');
+        let mut first = true;
+        for slot in ["input", "output"] {
+            if let Some(schema) = operation.get(slot) {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                out.push('"');
+                out.push_str(slot);
+                out.push_str("\":");
+                write_schema(schema, out, control)?;
+            }
+        }
+        out.push('}');
+        Ok(())
+    })?;
+    out.push('}');
+    Ok(ComparisonContext::new(parsed(out)?))
+}
+
+pub(super) fn without_openapi_annotations(
+    schema: JsonRef<'_>,
+    control: &dyn WorkControl,
+) -> Result<JsonValue, Error> {
+    let mut out = String::new();
+    write_schema(schema, &mut out, control)?;
+    parsed(out)
+}
+
+fn parsed(out: String) -> Result<JsonValue, Error> {
+    JsonValue::parse_owned_with_limits(out.into_bytes(), crate::admitted_json_limits())
+        .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))
+}
+
+fn write_members(
+    value: Option<JsonRef<'_>>,
+    out: &mut String,
+    mut write: impl FnMut(JsonRef<'_>, &mut String) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let Some(value) = value else {
+        out.push_str("{}");
+        return Ok(());
+    };
+    let Some(members) = value.members() else {
+        out.push_str(value.text());
+        return Ok(());
+    };
+    out.push('{');
+    for (index, member) in members.enumerate() {
+        if index != 0 {
+            out.push(',');
+        }
+        out.push_str(member.name.text());
+        out.push(':');
+        write(member.value, out)?;
+    }
+    out.push('}');
+    Ok(())
+}
+
+fn write_schema<'a>(
+    schema: JsonRef<'a>,
+    out: &mut String,
+    control: &dyn WorkControl,
+) -> Result<(), Error> {
+    #[derive(Clone, Copy)]
+    enum Write<'a> {
+        Schema(JsonRef<'a>),
+        Map(JsonRef<'a>),
+        Array(JsonRef<'a>),
+        Text(&'a str),
+    }
+    let mut pending = vec![Write::Schema(schema)];
+    while let Some(next) = pending.pop() {
+        check(control)?;
+        match next {
+            Write::Text(text) => out.push_str(text),
+            Write::Array(value) => {
+                let Some(items) = value.elements() else {
+                    out.push_str(value.text());
+                    continue;
+                };
+                out.push('[');
+                pending.push(Write::Text("]"));
+                let start = pending.len();
+                for (index, item) in items.enumerate() {
+                    check(control)?;
+                    if index != 0 {
+                        pending.push(Write::Text(","));
+                    }
+                    pending.push(Write::Schema(item));
+                }
+                pending[start..].reverse();
+            }
+            Write::Schema(value) | Write::Map(value) => {
+                let Some(fields) = value.members() else {
+                    out.push_str(value.text());
+                    continue;
+                };
+                out.push('{');
+                pending.push(Write::Text("}"));
+                let start = pending.len();
+                for field in fields {
+                    check(control)?;
+                    let name = field.name.as_str().unwrap_or_default();
+                    let value = field.value;
+                    let action = match next {
+                        Write::Map(_) => Write::Schema(value),
+                        _ if matches!(name, "xml" | "externalDocs" | "example") => continue,
+                        _ if MAPS.contains(&name) => Write::Map(value),
+                        _ if CHILDREN.contains(&name) => Write::Schema(value),
+                        _ if COMBINATORS.contains(&name) || name == "prefixItems" => {
+                            Write::Array(value)
+                        }
+                        _ => Write::Text(value.text()),
+                    };
+                    if pending.len() != start {
+                        pending.push(Write::Text(","));
+                    }
+                    pending.push(Write::Text(field.name.text()));
+                    pending.push(Write::Text(":"));
+                    pending.push(action);
+                }
+                pending[start..].reverse();
+            }
+        }
+    }
+    Ok(())
+}
 
 const MAPS: [&str; 4] = [
     "properties",
@@ -377,4 +522,38 @@ fn walk_refs<'a>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn annotation_comparison_visits_deep_stored_schemas_on_a_small_stack() {
+        let depth = 2 * dynamic_openapi_client::Limits::default().depth.max(4_096);
+        let schema = format!(
+            r#"{}{{"xml":{{"name":"removed"}},"const":{{"xml":true}}}}{}"#,
+            r#"{"items":"#.repeat(depth),
+            "}".repeat(depth),
+        );
+        let schema = parsed(schema).unwrap();
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let stripped = without_openapi_annotations(
+                    schema.view(),
+                    &std::sync::atomic::AtomicBool::new(false),
+                )
+                .unwrap();
+                let mut leaf = stripped.view();
+                for _ in 0..depth {
+                    leaf = leaf.get("items").unwrap();
+                }
+                assert!(leaf.get("xml").is_none());
+                assert_eq!(leaf.get("const").unwrap().text(), r#"{"xml":true}"#);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }

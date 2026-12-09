@@ -67,11 +67,18 @@ async fn needs_base_url(src: &Source, context: Option<&Value>) {
 }
 async fn unsupported(src: &Source, reason: &str) {
     let result = sdk::pulled(&OpenApi::default(), &src.kind, &src.data).await;
-    assert!(sdk::omissions(&result).contains(&(
-        "/paths/~1ping/get".to_owned(),
-        "implementation-unsupported".to_owned(),
-        format!("openbindings.openapi.{reason}")
-    )));
+    assert!(
+        sdk::omissions(&result).contains(&(
+            "/paths/~1ping/get".to_owned(),
+            if reason == "server-url-unusable" {
+                "excluded"
+            } else {
+                "implementation-unsupported"
+            }
+            .to_owned(),
+            format!("openbindings.openapi.{reason}")
+        ))
+    );
     assert_eq!(
         targets(src, "/ping", "get", None).await.unwrap_err().code(),
         "ERR_REFUSED"
@@ -716,11 +723,7 @@ async fn several_servers_are_chosen_by_url_at_the_server_point() {
                 {"url": "https://{host}.example.test", "variables": {"host": {"enum": []}}}
             ])),
         );
-        unsupported(
-            &source(kind, &document, None),
-            "server-profile-unimplemented",
-        )
-        .await;
+        unsupported(&source(kind, &document, None), "server-url-unusable").await;
     }
 }
 
@@ -793,7 +796,7 @@ async fn server_declarations_this_implementation_cannot_send_to_are_refused() {
             json!([{"url": "https://{host.example.test", "variables": {"host": {"default": "a"}}}]),
         ] {
             let src = source(kind, &ping(version, Some(servers.clone())), Some(LOCATION));
-            unsupported(&src, "server-profile-unimplemented").await;
+            unsupported(&src, "server-url-unusable").await;
         }
         // Beside a usable server, an unusable one is no choice.
         let document = ping(
@@ -918,7 +921,7 @@ async fn a_target_whose_every_server_is_another_protocols_needs_a_callers_base_u
         let servers =
             json!([{"url": "ftp://files.example.test"}, {"url": "https://q.example.test/?a=1"}]);
         let src = source(kind, &ping(version, Some(servers)), Some(LOCATION));
-        unsupported(&src, "server-profile-unimplemented").await;
+        unsupported(&src, "server-url-unusable").await;
         // Beside a usable one, such a server is no choice.
         let servers =
             json!([{"url": "ftp://files.example.test"}, {"url": "https://plain.example.test"}]);
@@ -945,7 +948,7 @@ async fn an_enum_limits_supplied_values_in_30_and_holds_the_default_in_31() {
         let servers =
             json!([{"url": "https://api.example.test/{v}", "variables": {"v": variable}}]);
         let src = source(KIND_31, &ping("3.1.2", Some(servers.clone())), None);
-        unsupported(&src, "server-profile-unimplemented").await;
+        unsupported(&src, "server-url-unusable").await;
         let src = source(KIND_30, &ping("3.0.4", Some(servers)), None);
         let supplied = |value: &str| served(json!({"variables": {"v": value}}));
         assert_eq!(
@@ -1164,7 +1167,7 @@ async fn a_server_url_is_sent_as_the_url_standard_serializes_it() {
             "https://api.example.test/v1/../v2",
         ] {
             let src = source(kind, &ping(version, Some(json!([{"url": url}]))), None);
-            unsupported(&src, "server-profile-unimplemented").await;
+            unsupported(&src, "server-url-unusable").await;
         }
         // A template's chosen value is substituted before the URL is read.
         let document = ping(
@@ -1671,10 +1674,13 @@ async fn pull_omits_a_template_without_a_sendable_substitution() {
             let pull = sdk::pulled(&provider, kind, &src.data).await;
             assert!(sdk::added(&pull).is_empty(), "{version} {url}");
             let entry = &sdk::result_json(&pull)["report"]["omitted"][0];
-            assert_eq!(
-                entry["reasonCode"],
+            let fixed = url.contains('@');
+            let reason = if fixed {
+                "openbindings.openapi.server-url-unusable"
+            } else {
                 "openbindings.openapi.server-profile-unimplemented"
-            );
+            };
+            assert_eq!(entry["reasonCode"], reason);
             assert!(entry["message"].as_str().unwrap().contains(
                 "its URL with its defaults does not resolve to an http or https URL with no userinfo, query or fragment that the URL parser leaves unchanged (OA31-091, OA31-093)"
             ), "{entry}");
@@ -1809,7 +1815,7 @@ async fn each_failed_server_retains_its_cause_at_election() {
             } else if class == Excluded {
                 "server-scheme-excluded"
             } else {
-                "server-profile-unimplemented"
+                "server-url-unusable"
             };
             assert_eq!((why.code(), why.class()), (code, Some(class)), "{why}");
             let message = why.message().unwrap();
@@ -1820,6 +1826,166 @@ async fn each_failed_server_retains_its_cause_at_election() {
             if code != "server-scheme-excluded" {
                 assert!(message.contains(rule), "{why}");
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_fixed_invalid_server_is_excluded_but_an_authored_binding_accepts_a_base() {
+    for (kind, version) in KINDS {
+        let src = source(
+            kind,
+            &ping(
+                version,
+                Some(json!([{
+                    "url":"http://bad host.invalid:{port}/f", "variables":{"port":{"default":"80"}}
+                }])),
+            ),
+            None,
+        );
+        let provider = OpenApi::default();
+        let pull = sdk::pulled(&provider, kind, &src.data).await;
+        assert!(pull.report().is_complete());
+        let entry = &sdk::result_json(&pull)["report"]["omitted"][0];
+        assert_eq!(entry["status"], "excluded", "{entry}");
+        assert_eq!(entry["rule"], "OA31-091");
+        assert!(
+            entry["message"]
+                .as_str()
+                .unwrap()
+                .contains("bad host.invalid")
+        );
+        let base = served(json!({"baseUrl":"https://api.example.test/v1"}));
+        let request = sdk::request(
+            kind,
+            &src.data,
+            &json!({"path":"/ping","method":"get"}),
+            Some(&base),
+        );
+        assert!(matches!(
+            sdk::checked_preflight(&provider, &request).unwrap(),
+            openbindings_openapi::Preflight::Ready
+        ));
+        assert_eq!(
+            targets(&src, "/ping", "get", Some(&base)).await.unwrap(),
+            "https://api.example.test/v1/ping"
+        );
+    }
+}
+
+#[tokio::test]
+async fn defective_server_declarations_are_exhaustive_and_accept_an_explicit_base() {
+    for (kind, version) in KINDS {
+        for (server, rule, cause) in [
+            (
+                json!({"url":"https://{host}.test/v1"}),
+                "OA31-089",
+                "no declared variable",
+            ),
+            (
+                json!({"url":"https://{host.test/v1"}),
+                "OA31-023",
+                "not a well-formed template",
+            ),
+            (
+                json!({"url":"https://{host}.test/v1/%2e./v2","variables":{"host":{"default":"api"}}}),
+                "OA31-091",
+                "fixed dot segment",
+            ),
+            (
+                json!({"url":"https://host.test/{path}","variables":{"path":{"default":"?a=1"}}}),
+                "OA31-090",
+                "holds a query or fragment",
+            ),
+            (
+                json!({"url":"https://{host}.test","variables":{"host":{"default":"a","enum":["b"]}}}),
+                "OA31-089",
+                "enum that does not contain its default",
+            ),
+        ] {
+            if kind == KIND_30 && server["variables"]["host"].get("enum").is_some() {
+                continue;
+            }
+            let src = source(
+                kind,
+                &ping(version, Some(json!([server, {"url":"ftp://files.test"}]))),
+                None,
+            );
+            let provider = OpenApi::default();
+            let pull = sdk::pulled(&provider, kind, &src.data).await;
+            assert!(pull.report().is_complete(), "{server}");
+            let report = sdk::result_json(&pull);
+            let entry = &report["report"]["omitted"][0];
+            assert_eq!(entry["status"], "excluded", "{entry}");
+            assert_eq!(
+                entry["reasonCode"], "openbindings.openapi.server-url-unusable",
+                "{entry}"
+            );
+            assert_eq!(entry["rule"], rule, "{entry}");
+            let message = entry["message"].as_str().unwrap();
+            assert!(message.contains(cause), "{message}");
+            let (defect, scheme) = message
+                .split_once("The server \"ftp://files.test\"")
+                .unwrap();
+            assert!(defect.contains("Correct the server URL in the description."));
+            assert!(!scheme.contains("Correct the server URL in the description."));
+
+            let binding = json!({"path":"/ping","method":"get"});
+            let request = sdk::request(kind, &src.data, &binding, None);
+            let Ok(Call::Refused(refusal)) = provider.call_result(&request, None).await else {
+                panic!("the defective server must refuse without a base");
+            };
+            assert_eq!(refusal.code(), "server-url-unusable");
+            let message = refusal.message().unwrap();
+            assert!(
+                message.contains("server.baseUrl") && message.contains(cause),
+                "{message}"
+            );
+            let pull = sdk::pull_document(&provider, request.interface, sdk::SOURCE)
+                .await
+                .unwrap();
+            let report = sdk::result_json(&pull.result);
+            let existing = &report["report"]["existing"][0];
+            assert_eq!(existing["status"], "unassessed", "{existing}");
+            assert!(
+                existing["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("server.baseUrl"),
+                "{existing}"
+            );
+
+            let mixed = source(
+                kind,
+                &ping(version, Some(json!([server, {"url":"https://good.test"}]))),
+                None,
+            );
+            let choice = served(json!({"url":server["url"]}));
+            let request = sdk::request(kind, &mixed.data, &binding, Some(&choice));
+            let Ok(Call::Refused(refusal)) = provider.call_result(&request, None).await else {
+                panic!("an explicit choice of a defective server must refuse");
+            };
+            assert_eq!(refusal.code(), "server-unusable");
+            let message = refusal.message().unwrap();
+            assert!(
+                message.contains("Correct the server URL in the description.")
+                    && message.contains("server.baseUrl"),
+                "{message}"
+            );
+
+            let base = served(json!({"baseUrl":"https://api.example.test/v1"}));
+            assert_eq!(
+                targets(&src, "/ping", "get", Some(&base)).await.unwrap(),
+                "https://api.example.test/v1/ping"
+            );
+            let invalid = served(json!({"baseUrl":"https://api.example.test/v1?bad"}));
+            assert_eq!(
+                targets(&src, "/ping", "get", Some(&invalid))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "ERR_REFUSED"
+            );
         }
     }
 }

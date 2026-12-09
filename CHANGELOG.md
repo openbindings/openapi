@@ -2,6 +2,22 @@
 
 ## Working draft
 
+- Empty required styled query objects show an example value. An optional schema-style cookie refusal names the input member that can be left out. A range-only multipart omission ends with its rule and includes a `partMediaRequired` detail (AL-135, AL-193, AL-137).
+
+- Malformed JSON response diagnostics expose the parser's line and byte column (AL-145).
+
+- Pull reports rename candidates when only schema annotations differ. It links omitted candidates to their omission entries (AL-044).
+
+- New operations use the schema names established by existing bindings even when a nested schema file was not supplied. An unchanged same-named schema stays current when a union's branches move into named schemas (AL-169, AL-178, AL-202).
+
+- Form diagnostics identify empty type sets, invalid type names, unresolved references and dialect declarations. A proved form defect, including a misplaced `$schema`, leaves the source inventory exhaustive (AL-063).
+
+- Pull excludes server declarations with a missing variable, an invalid template or variable declaration, an unusable query or fragment, or fixed URL text that cannot be sent. It names the rule and the publisher's correction. An authored binding can use an explicit `server.baseUrl`, which its refusal names when callers can set one (AL-192).
+
+- Pull relaxes schema constraints that an unresolved reference would make stricter, including `unevaluatedProperties` and `unevaluatedItems` when annotations may be missing. It keeps exclusivity among known `oneOf` branches and negation of known branches in a plain `anyOf`. Reference reachability is settled once per schema for each kind of check, and pull still reports the missing reference (AL-075).
+
+- Pull offers a multipart body when its optional range-only parts can be left out and another part can be sent. The notice names the member that needs a `partMedia` choice. An optional range-only part no longer masks another member's refusal (AL-137).
+
 - Pin the SDK to `46d3775f` so an added pull entry's notices are admitted and read (sdk#141).
 
 - Pin openapi-client to `b4ea6ecb` for the native incomplete-body detail and YAML control character locations (openapi-client#113). A call reports when the connection closed before the whole body arrived.

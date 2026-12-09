@@ -495,16 +495,22 @@ pub(crate) fn parameters(
             Some(Presence::EmptyObject) => "an empty object sends nothing under a style",
             None => "the request gives it no value",
         };
-        return Err(refused_because(
-            "parameter-required-absent",
-            Message::from("The ")
-                .value(location)
-                .fixed(" parameter ")
-                .value(quoted(profile.declared_name(location, name)))
-                .fixed(" is required, and ")
-                .fixed(cause)
-                .fixed(" (OA31-055, OA31-061)."),
-        ));
+        let mut message = Message::from("The ")
+            .value(location)
+            .fixed(" parameter ")
+            .value(quoted(profile.declared_name(location, name)))
+            .fixed(" is required, and ")
+            .fixed(cause)
+            .fixed(" (OA31-055, OA31-061).");
+        if location == "query"
+            && matches!(
+                values.get(&(location, Cow::Borrowed(name))),
+                Some(Presence::EmptyObject)
+            )
+        {
+            message.push_str(NONEMPTY_QUERY_EXAMPLE);
+        }
+        return Err(refused_because("parameter-required-absent", message));
     }
     match (&native.body, &profile.body, input) {
         (Some(_), None, _) => Err(body_undeclared("The request gives a body")),
@@ -598,16 +604,17 @@ pub(crate) fn constants(
             Some(Presence::EmptyObject) => "an empty object, which sends nothing under a style",
             None => "a constant that gives no value: null, [] or {}",
         };
-        return Err(refused_because(
-            "parameter-required-absent",
-            Message::from("The binding's member map gives the required ")
-                .value(location)
-                .fixed(" parameter ")
-                .value(quoted(profile.declared_name(location, &slot.1)))
-                .fixed(" ")
-                .fixed(cause)
-                .fixed(" (OA31-055, OA31-061)."),
-        ));
+        let mut message = Message::from("The binding's member map gives the required ")
+            .value(location)
+            .fixed(" parameter ")
+            .value(quoted(profile.declared_name(location, &slot.1)))
+            .fixed(" ")
+            .fixed(cause)
+            .fixed(" (OA31-055, OA31-061).");
+        if *location == "query" && matches!(values.get(&slot), Some(Presence::EmptyObject)) {
+            message.push_str(NONEMPTY_QUERY_EXAMPLE);
+        }
+        return Err(refused_because("parameter-required-absent", message));
     }
     match (&constants.body, &profile.body) {
         (Some(_), None) => Err(body_undeclared(
@@ -621,6 +628,8 @@ enum Presence {
     Defined,
     EmptyObject,
 }
+
+const NONEMPTY_QUERY_EXAMPLE: &str = r#" Supply a nonempty object with a scalar member the parameter schema admits, such as {"page":0} when it declares a numeric page member."#;
 
 /// The parameters that contribute something or supply an empty style object, by location
 /// and the name they compare by.
@@ -749,15 +758,26 @@ fn checked<'n>(
             && *location == "cookie"
             && matches!(value.kind(), JsonKind::Array | JsonKind::Object)
         {
-            return Err(refused_because(
-                "parameter-unsendable",
-                Message::from("The cookie parameter ")
-                    .value(quoted(name))
-                    .fixed(concat!(
-                        " is given an array or object, and a cookie parameter is ",
-                        "one name=value pair, which carries one scalar (OA31-072).",
-                    )),
-            ));
+            let mut message = Message::from("The cookie parameter ")
+                .value(quoted(name))
+                .fixed(concat!(
+                    " is given an array or object, and a cookie parameter is ",
+                    "one name=value pair, which carries one scalar (OA31-072).",
+                ));
+            if profile
+                .parameters
+                .get("cookie")
+                .and_then(|slots| slots.get(*name))
+                == Some(&false)
+                && let Some(member) = origin.member(name)
+            {
+                message.push(
+                    &Message::from(" Supply a scalar the schema admits, or leave ")
+                        .value(quoted(member))
+                        .fixed(" out if the operation's input allows it."),
+                );
+            }
+            return Err(refused_because("parameter-unsendable", message));
         }
         let slot = values
             .entry((*location, compared))

@@ -10,6 +10,7 @@ use std::{error::Error, fmt};
 pub struct OpenApiDiagnostic {
     reason: Reason,
     pub(crate) response_reason: Option<crate::ResponseReason>,
+    pub(crate) json_parse_position: Option<crate::JsonParsePosition>,
     pub(crate) response: Option<ResponseDiagnostics>,
     pub(crate) cause: Option<Box<Diagnostic>>,
     pub(crate) limit: Option<&'static str>,
@@ -28,6 +29,7 @@ impl OpenApiDiagnostic {
             cause: None,
             response: None,
             response_reason: None,
+            json_parse_position: None,
             limit: None,
         }
     }
@@ -152,6 +154,11 @@ impl OpenApiDiagnostic {
         self.response_reason
     }
 
+    /// The parser coordinates of malformed JSON response content, when available.
+    pub fn json_parse_position(&self) -> Option<crate::JsonParsePosition> {
+        self.json_parse_position
+    }
+
     /// Facts about the response that ended the call (OA31-134).
     pub fn response(&self) -> Option<&ResponseDiagnostics> {
         self.response.as_ref()
@@ -165,6 +172,7 @@ impl From<Refusal> for OpenApiDiagnostic {
             reason: Reason::Refusal(refusal),
             response: None,
             response_reason: None,
+            json_parse_position: None,
             cause: None,
         }
     }

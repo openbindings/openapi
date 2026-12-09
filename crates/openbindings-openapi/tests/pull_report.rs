@@ -1855,3 +1855,76 @@ async fn additions_use_the_schema_names_established_by_existing_bindings() {
     );
     assert!(result["additions"].get("schemas").is_none(), "{result}");
 }
+
+#[tokio::test]
+async fn a_new_operation_follows_an_authored_schema_name_through_a_missing_reference() {
+    let get = |name| {
+        json!({"get":{"operationId":name,"responses":{"200":{"description":"ok","content":{
+            "application/json":{"schema":{"$ref":"#/components/schemas/Product"}}
+        }}}}})
+    };
+    let source = json!({"openapi":"3.1.2","info":{"title":"Catalog","version":"1"},
+        "components":{"schemas":{"Product":{"type":"object","properties":{"price":{"$ref":"price.json"}}}}},
+        "paths":{"/product":get("product"),"/featured":get("featured")}});
+    let doc = json!({"openbindings":"0.2.0","sources":{"api":{"kind":KIND_31,"data":{
+        "document":source,"location":"https://example.test/catalog.json"}}},
+        "operations":{"product":{"input":{"type":"object","additionalProperties":false,"properties":{}},
+            "output":{"$ref":"#/schemas/CatalogItem"}}},
+        "bindings":{"product.api":{"operation":"product","source":"api","data":{"path":"/product","method":"get","input":{},"responseMedia":"application/json"}}},
+        "schemas":{"CatalogItem":{"type":"object","properties":{"price":{"type":"number"}}}}});
+    let (result, _) = report(sdk::conformant(&doc.to_string())).await;
+    assert_eq!(
+        result["additions"]["operations"]["featured"]["output"],
+        json!({"$ref":"#/schemas/CatalogItem"}),
+        "{result}"
+    );
+    assert!(result["additions"].get("schemas").is_none(), "{result}");
+    let added = result["report"]["added"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["operation"] == "featured")
+        .unwrap();
+    assert!(added["lossy"].to_string().contains("price.json"), "{added}");
+    let existing = result["report"]["existing"].as_array().unwrap();
+    assert!(
+        existing
+            .iter()
+            .any(|row| row["binding"] == "product.api" && row["status"] == "unassessed"),
+        "{result}"
+    );
+    assert!(
+        !existing
+            .iter()
+            .any(|row| row["schema"] == "CatalogItem" && row["status"] == "current"),
+        "{result}"
+    );
+}
+
+#[tokio::test]
+async fn extracted_union_branches_do_not_obscure_an_unchanged_named_schema() {
+    let branch = |kind| json!({"type":"object","properties":{"kind":{"const":kind},"status":{"$ref":"#/components/schemas/Status"}}});
+    let get = |name, schema| json!({"get":{"operationId":name,"responses":{"200":{"description":"ok","content":{"application/json":{"schema":schema}}}}}});
+    let same = json!({"type":"string","enum":["open","doing","done"]});
+    let status = json!({"$ref":"#/components/schemas/Status"});
+    let first = json!({"openapi":"3.1.2","info":{"title":"Tasks","version":"1"},"components":{"schemas":{"Status":same}},
+        "paths":{"/events":get("events",json!({"oneOf":[branch("task"),branch("status")]})),"/status":get("status",status.clone())}});
+    let initial = sdk::pull_new(&OpenApi::default(), KIND_31, &data(&first.to_string()))
+        .await
+        .ok()
+        .unwrap();
+    let mut doc: Value = serde_json_compat::from_str(&initial.text()).unwrap();
+    let mut refreshed = first;
+    refreshed["components"]["schemas"]["TaskEvent"] = branch("task");
+    refreshed["components"]["schemas"]["StatusEvent"] = branch("status");
+    refreshed["paths"]["/events"] = get(
+        "events",
+        json!({"oneOf":[{"$ref":"#/components/schemas/TaskEvent"},{"$ref":"#/components/schemas/StatusEvent"}]}),
+    );
+    doc["sources"]["api"]["data"]["document"] = refreshed;
+    let (result, _) = report(sdk::conformant(&doc.to_string())).await;
+    let rows = result["report"]["existing"].as_array().unwrap();
+    let status = rows.iter().find(|row| row["schema"] == "Status").unwrap();
+    assert_eq!(status["status"], "current", "{result}");
+    assert!(status.get("proposal").is_none());
+}

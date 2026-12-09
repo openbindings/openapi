@@ -535,9 +535,7 @@ pub(crate) struct Form<'a> {
     pub schema: Option<&'a Value>,
     /// The refusal class when the declared schema could not be read for a form.
     pub unreadable: Option<crate::form::FormProblem>,
-    /// Whether that is because a member's property schema is of a dialect other than OAS's
-    /// own or JSON Schema 2020-12, which makes the request body unusable (OA31-079).
-    pub dialect: bool,
+    pub schema_issue: Option<&'a crate::form_schema::SchemaIssue>,
     pub encoding: Option<&'a Value>,
     pub part_media: Option<openbindings::JsonRef<'a>>,
     /// Whether the body is read under the 3.0 kind, whose form rules differ (OA30-014 to
@@ -697,13 +695,6 @@ impl RequestMedia {
     pub fn unreadable(&self) -> bool {
         self.keys.iter().any(|key| !key.media.readable_key())
     }
-    /// Whether a form body under the key at `index` is unusable because a member's property
-    /// schema is of another dialect than OAS's own or JSON Schema 2020-12 (OA31-079).
-    pub fn dialect(&self, index: usize) -> bool {
-        self.keys
-            .get(index)
-            .is_some_and(|key| matches!(key.schema, Schema::Dialect))
-    }
     /// Whether the form's root leaves every JSON type available under its type declaration.
     pub fn form_all_types(&self, index: usize) -> bool {
         let Some(ty) = self.form(index).schema.and_then(|s| s.get("type")) else {
@@ -718,24 +709,33 @@ impl RequestMedia {
                 .all(|name| names.contains(*name))
         })
     }
-    /// Whether every declared key that could carry the body is one a property schema of
-    /// another dialect makes unusable (OA31-079), and there is one: every key the client
-    /// reads, a range a binding's `media` may apply included, but a `multipart` type other
-    /// than `multipart/form-data`, which the kinds exclude. When no media can be chosen for
-    /// the body, that rule alone is then why none could be; any other key, such as a
-    /// `multipart/*` or `image/*` range over a schema read here, could carry it.
-    pub fn forms_dialect(&self) -> bool {
-        let mut carriers = self
-            .keys
-            .iter()
-            .filter(|key| {
-                key.media.readable_key()
-                    && !(key.media.concrete()
-                        && key.media.kind == "multipart"
-                        && key.media.subtype != "form-data")
+    /// The selected form's schema problem, or one shared by every eligible media key.
+    pub fn form_schema_issue(
+        &self,
+        media: Option<&str>,
+    ) -> Option<&crate::form_schema::SchemaIssue> {
+        if let Some((sent, index)) = self.elect_key(media) {
+            return (form_read(&Media::parse(sent)?))
+                .then(|| self.form(index).schema_issue)
+                .flatten();
+        }
+        if media.is_some() || self.unusable {
+            return None;
+        }
+        let mut carriers = self.keys.iter().enumerate().filter(|(_, key)| {
+            key.media.readable_key()
+                && !(key.media.concrete()
+                    && key.media.kind == "multipart"
+                    && key.media.subtype != "form-data")
+        });
+        let first = self.form(carriers.next()?.0).schema_issue?;
+        carriers
+            .all(|(index, _)| {
+                self.form(index)
+                    .schema_issue
+                    .is_some_and(|issue| issue.reason == first.reason)
             })
-            .peekable();
-        carriers.peek().is_some() && carriers.all(|key| matches!(key.schema, Schema::Dialect))
+            .then_some(first)
     }
     /// OA31-073 leaves no choice when every representation is a form whose
     /// schema excludes objects. A range may still admit another representation.
@@ -1028,35 +1028,27 @@ impl RequestMedia {
     /// The key at `index` as a form body reads it.
     fn form(&self, index: usize) -> Form<'_> {
         let key = &self.keys[index];
-        let (schema, unreadable, dialect, conflicts, adapter_framed) = match &key.schema {
-            Schema::Absent => (None, None, false, None, false),
+        let (schema, unreadable, schema_issue, conflicts, adapter_framed) = match &key.schema {
+            Schema::Absent => (None, None, None, None, false),
             Schema::Readable {
                 wire,
                 conflicts,
                 adapter_framed,
                 ..
-            } => (Some(wire), None, false, Some(conflicts), *adapter_framed),
+            } => (Some(wire), None, None, Some(conflicts), *adapter_framed),
             Schema::Unreadable(class) => (
                 None,
                 Some(crate::form::FormProblem::unread_schema(*class)),
-                false,
+                None,
                 None,
                 false,
             ),
-            Schema::Dialect => (
-                None,
-                Some(crate::form::FormProblem::unread_schema(Some(
-                    crate::RefusalClass::Unusable,
-                ))),
-                true,
-                None,
-                false,
-            ),
+            Schema::Detailed(issue) => (None, None, Some(issue.as_ref()), None, false),
         };
         Form {
             schema,
             unreadable,
-            dialect,
+            schema_issue,
             encoding: key.encoding.as_ref(),
             part_media: None,
             openapi30: self.openapi30,

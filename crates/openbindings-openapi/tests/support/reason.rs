@@ -23,6 +23,7 @@ pub fn check_class(why: &Refusal) {
                     MessageSpan::Fixed(
                         "its Media Type schema is one this implementation does not read"
                             | "its schema holds a reference that does not resolve here"
+                            | " needs a resource the source did not supply (OA31-016, OA31-020)."
                     )
                 )
             })

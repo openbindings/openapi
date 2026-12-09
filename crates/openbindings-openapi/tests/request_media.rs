@@ -2141,3 +2141,50 @@ async fn form_schema_diagnostics_keep_only_classes_the_client_identifies() {
         }
     }
 }
+
+#[tokio::test]
+async fn misplaced_form_schema_dialect_is_a_document_defect() {
+    let mut api = document("3.1.2");
+    api["paths"]["/json"]["post"]["requestBody"]["required"] = json!(true);
+    api["paths"]["/json"]["post"]["requestBody"]["content"] = json!({
+        "multipart/form-data":{"schema":{"type":"object","properties":{
+            "n":{"type":"string","$schema":"https://json-schema.org/draft/2020-12/schema"}
+        }}}
+    });
+    let provider = OpenApi::default().with_transport(host(Seen::default()));
+    let data = sdk::source_data(&api, None);
+    let pull = sdk::pulled(&provider, KIND_31, &data).await;
+    assert!(pull.report().exhaustive());
+    let report = sdk::result_json(&pull);
+    let entry = report["report"]["omitted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["details"]["target"] == "/paths/~1json/post")
+        .unwrap();
+    assert_eq!(entry["status"], "excluded", "{entry}");
+    assert_eq!(entry["rule"], "OA31-019", "{entry}");
+    let request = sdk::request(
+        KIND_31,
+        &data,
+        &json!({"path":"/json","method":"post"}),
+        None,
+    );
+    let (result, why) = sdk::diagnosed(&provider, request, &[r#"{"body":{"n":"v"}}"#]).await;
+    assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+    let why = why.unwrap();
+    let refusal = sdk::openapi(&why).refusal().unwrap();
+    assert_eq!(
+        refusal.class(),
+        Some(openbindings_openapi::RefusalClass::Unusable)
+    );
+    let message = refusal.message().unwrap();
+    assert!(
+        message.contains("multipart/form-data. The $schema"),
+        "{message}"
+    );
+    assert!(
+        message.contains("/properties/n/$schema") && message.contains("OA31-019"),
+        "{message}"
+    );
+}

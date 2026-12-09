@@ -31,6 +31,7 @@ pub(crate) struct SourceGraph {
 pub(crate) struct Prepared {
     pub graph: Arc<SourceGraph>,
     pub target_only: bool,
+    pub caller_base_url: bool,
     pub units: Vec<Unit>,
     /// Each unit's position, ordered by its binding data's path and method, so a target
     /// is found by binary search however many operations the source has.
@@ -73,6 +74,14 @@ pub(crate) struct Unit {
     pub metadata: Metadata,
 }
 impl Unit {
+    pub(crate) fn pull_profile(&self) -> Result<&Profile, &ProfileFailure> {
+        let profile = self.profile.as_ref()?;
+        match &profile.server_failure {
+            Some(failure) => Err(failure),
+            None => Ok(profile),
+        }
+    }
+
     /// Whether the source marks this operation deprecated, including unsupported targets.
     pub(crate) fn deprecated(&self) -> bool {
         self.operation
@@ -777,9 +786,11 @@ pub(crate) fn resolved(
 pub(crate) struct Profile {
     /// OA31-109 permits only anonymous TRACE without content, cookies or header parameters.
     pub trace: bool,
-    /// The effective servers, one per distinct URL, at least one of them usable, shared
+    /// The effective servers, one per distinct URL, shared
     /// with every operation whose effective list they are and charged once with it.
     pub servers: Arc<[crate::server::Server]>,
+    /// The fixed server defect a caller's explicit base URL can bypass.
+    pub server_failure: Option<ProfileFailure>,
     /// Each location's declared parameters by name, with whether each is required. Header
     /// names are kept in lowercase, as they compare ignoring ASCII case.
     pub parameters: BTreeMap<&'static str, BTreeMap<String, bool>>,
@@ -1518,6 +1529,7 @@ pub(crate) fn prepare_operations(
     Ok(Prepared {
         graph,
         target_only: target.is_some(),
+        caller_base_url: options.caller_base_url,
         units,
         index,
         exhaustive,
@@ -1640,6 +1652,7 @@ pub(crate) struct ProfileFailure {
     pub class: Option<crate::RefusalClass>,
     pub code: &'static str,
     pub message: Option<Arc<Message>>,
+    pub rule: Option<&'static str>,
 }
 impl From<&'static str> for ProfileFailure {
     fn from(code: &'static str) -> Self {
@@ -1647,6 +1660,7 @@ impl From<&'static str> for ProfileFailure {
             code,
             class: crate::stop::default_class(code),
             message: None,
+            rule: None,
         }
     }
 }
@@ -1749,7 +1763,7 @@ fn profile(
         return Err(TEMPLATE_UNMATCHED.into());
     }
     let security = alternatives(&d, document)?;
-    let servers = servers
+    let analyzed_servers = servers
         .effective(
             document,
             operation,
@@ -1758,8 +1772,14 @@ fn profile(
             stop.control,
             stop.cancellation,
         )
-        .map_err(NoProfile::Stopped)?
-        .map_err(NoProfile::Unsupported)?;
+        .map_err(NoProfile::Stopped)?;
+    let (servers, server_failure) = match analyzed_servers {
+        Ok(servers) => (servers, None),
+        Err(failure) if failure.code == crate::server::URL_UNUSABLE => {
+            (Arc::from([]), Some(failure))
+        }
+        Err(failure) => return Err(NoProfile::Unsupported(failure)),
+    };
     let mut parameters: BTreeMap<&'static str, BTreeMap<String, bool>> = BTreeMap::new();
     let mut header_names = BTreeMap::new();
     let trace = operation.method() == Method::Trace;
@@ -2004,6 +2024,7 @@ fn profile(
         body,
         responses,
         servers,
+        server_failure,
         parameters,
         header_names,
         unsendable,
