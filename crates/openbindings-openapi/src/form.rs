@@ -1280,13 +1280,13 @@ fn plan<'a>(
 fn readable(
     form: Form<'_>,
     multipart: bool,
-) -> Result<(Rules, Option<&Value>, Option<Value>), FormProblem> {
+) -> Result<(Rules, Option<&Value>, Option<Value>), ValueProblem> {
     let rules = form.rules(multipart);
     if let Some(problem) = form.unreadable {
-        return Err(problem);
+        return Err(problem.into());
     }
     if form.schema.is_some_and(|s| referenced(s, form.openapi30)) {
-        return Err(UNRESOLVED);
+        return Err(UNRESOLVED.into());
     }
     check_encodings(form.encoding, rules)?;
     Ok((
@@ -1940,12 +1940,12 @@ pub(crate) fn unprojected(form: Form<'_>, multipart: bool) -> Option<Message> {
                 .fixed(" member ")
                 .value(crate::stop::quoted(&name))
                 .fixed(" cannot be sent here: ")
-                .fixed(why)
+                .part(&why)
                 .fixed("."),
             None => Message::from("The ")
                 .fixed(kind)
                 .fixed(" body cannot be sent here: ")
-                .fixed(why)
+                .part(&why)
                 .fixed("."),
         })
 }
@@ -1955,16 +1955,16 @@ pub(crate) fn unprojected(form: Form<'_>, multipart: bool) -> Option<Message> {
 fn projection(
     form: Form<'_>,
     multipart: bool,
-) -> Result<FormProjection, (Option<String>, &'static str)> {
+) -> Result<FormProjection, (Option<String>, Message)> {
     if excludes_object(form) {
-        return Err((None, "its schema admits no object (OA31-073)"));
+        return Err((None, "its schema admits no object (OA31-073)".into()));
     }
     let (rules, schema, properties) =
         readable(form, multipart).map_err(|why| (None, why.message))?;
     let declared = match properties.as_ref().map(Value::members) {
         Some(Some(declared)) if declared.len() > 0 => declared,
         Some(None) if multipart => {
-            return Err((None, "its schema's properties is not an object"));
+            return Err((None, "its schema's properties is not an object".into()));
         }
         Some(None) => return Ok(FormProjection::default()),
         // With no member declared, every member a body holds is one whose value chooses its
@@ -1972,17 +1972,17 @@ fn projection(
         _ => {
             if multipart {
                 let additional =
-                    selected(schema, None, rules).map_err(|why| (None, why.message))?;
+                    selected(schema, None, rules).map_err(|why| (None, why.message.into()))?;
                 let array = rules.property_type(additional.as_ref()) == Some("array");
                 member(None, None, array, rules, None, None, || Ok(additional))
-                    .map_err(|why| (None, why.message))?;
+                    .map_err(|why| (None, why.message.into()))?;
             }
             return Ok(FormProjection::default());
         }
     };
     let mut out = FormProjection::default();
     for (name, property) in declared {
-        let fault = |why| (Some(name.to_owned()), why);
+        let fault = |why: &'static str| (Some(name.to_owned()), why.into());
         let encoding = form.encoding.and_then(|e| e.get(name));
         let array = rules.property_type(Some(&property)) == Some("array");
         let conflict = form.conflicts.and_then(|conflicts| conflicts.get(name));
@@ -2508,7 +2508,7 @@ pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
 
 /// Report the first encoding declaration that prevents writing the body. A multipart
 /// header reference may resolve to a required header, which this writer cannot check.
-fn check_encodings(encoding: Option<&Value>, rules: Rules) -> Result<(), FormProblem> {
+fn check_encodings(encoding: Option<&Value>, rules: Rules) -> Result<(), ValueProblem> {
     let Some(encoding) = encoding else {
         return Ok(());
     };
@@ -2518,13 +2518,13 @@ fn check_encodings(encoding: Option<&Value>, rules: Rules) -> Result<(), FormPro
     ))?;
     for (_, entry) in entries {
         if entry.kind() != ValueKind::Object {
-            return Err(MALFORMED_ENCODING);
+            return Err(MALFORMED_ENCODING.into());
         }
         if !rules.styled(Some(&entry))
             && let Some(declared) = entry.get("contentType")
             && !valid_content_type(&declared)
         {
-            return Err(MALFORMED_CONTENT_TYPE);
+            return Err(MALFORMED_CONTENT_TYPE.into());
         }
         if rules.multipart
             && let Some(headers) = entry.get("headers")
@@ -2535,8 +2535,19 @@ fn check_encodings(encoding: Option<&Value>, rules: Rules) -> Result<(), FormPro
     Ok(())
 }
 
-fn check_part_headers(headers: &Value) -> Result<(), FormProblem> {
-    let unusable = |why| FormProblem::new(RefusalClass::Unusable, why);
+fn boolean_field(field: &'static str, value: &Value) -> ValueProblem {
+    ValueProblem {
+        class: Some(RefusalClass::Unusable),
+        message: Message::from(field)
+            .fixed(" is ")
+            .part(&crate::analysis::non_boolean(value))
+            .fixed(", but must be a boolean (OA31-023)"),
+        limit: None,
+    }
+}
+
+fn check_part_headers(headers: &Value) -> Result<(), ValueProblem> {
+    let unusable = |why| ValueProblem::from(FormProblem::new(RefusalClass::Unusable, why));
     let headers = headers.members().ok_or_else(|| {
         unusable("an Encoding Object's headers field is not an object (OA31-023)")
     })?;
@@ -2551,7 +2562,8 @@ fn check_part_headers(headers: &Value) -> Result<(), FormProblem> {
             return Err(FormProblem::new(
                 RefusalClass::NotSupported,
                 "this implementation does not resolve part header references (OA31-135)",
-            ));
+            )
+            .into());
         }
         if header.kind() != ValueKind::Object
             || header.get("name").is_some()
@@ -2567,9 +2579,7 @@ fn check_part_headers(headers: &Value) -> Result<(), FormProblem> {
                     ));
                 }
                 None => {
-                    return Err(unusable(
-                        "a part header's required field is not a boolean (OA31-023)",
-                    ));
+                    return Err(boolean_field("a part header's required field", &required));
                 }
                 Some(false) => {}
             }
@@ -3017,9 +3027,10 @@ fn styled_pairs<'v>(
     // `allowReserved` changes only percent-encoding, which a multipart part never has.
     let reserved = match encoding.get("allowReserved") {
         Some(reserved) => {
-            reserved.as_bool().ok_or_else(|| {
-                bad_encoding("its Encoding Object's allowReserved must be a boolean (OA31-023)")
-            })? && !multipart
+            reserved
+                .as_bool()
+                .ok_or_else(|| boolean_field("its Encoding Object's allowReserved", &reserved))?
+                && !multipart
         }
         None => false,
     };
@@ -3031,9 +3042,9 @@ fn styled_pairs<'v>(
         None => "form".to_owned(),
     };
     let explode = match encoding.get("explode") {
-        Some(explode) => explode.as_bool().ok_or_else(|| {
-            bad_encoding("its Encoding Object's explode must be a boolean (OA31-023)")
-        })?,
+        Some(explode) => explode
+            .as_bool()
+            .ok_or_else(|| boolean_field("its Encoding Object's explode", &explode))?,
         None => style == "form",
     };
     // Undefined values contribute nothing.
@@ -3060,13 +3071,8 @@ fn styled_pairs<'v>(
         _ => None,
     };
     let collection = matches!(value.kind(), JsonKind::Array | JsonKind::Object);
-    let delimiter_problem = || {
-        ValueProblem::from(
-            Message::from("its data holds a delimiter of ")
-                .value(&style)
-                .fixed(" (OA31-067)"),
-        )
-    };
+    let delimiter_cause = || Message::from("its data holds a delimiter of ").value(&style);
+    let delimiter_problem = || ValueProblem::delimiter(delimiter_cause());
     let member_name = |name: &str| Message::from("the member ").value(quoted(name));
     let item_at = |index: usize| Message::from("item ").value(index);
     // A pair of one scalar's text.
@@ -3180,7 +3186,7 @@ fn styled_pairs<'v>(
         }
         ("deepObject", true) => {
             if name.contains(['[', ']']) {
-                return Err(delimiter_problem());
+                return Err(delimiter_cause().fixed(" (OA31-067)").into());
             }
             for member in members
                 .ok_or_else(|| ValueProblem::excluded("deepObject takes an object (OA31-059)"))?
@@ -3295,7 +3301,7 @@ mod tests {
                 r#"{"style":"pipeDelimited"}"#,
                 r#"["bad|item", []]"#,
                 CannotBeSent,
-                "delimiter",
+                "its data holds a delimiter of pipeDelimited (OA31-067). Send it without that character; this style cannot carry it in a value",
             ),
             (
                 r#"{"style":"pipeDelimited"}"#,
@@ -3360,6 +3366,32 @@ mod tests {
     }
 
     #[test]
+    fn deep_object_delimiter_remedy_applies_to_data_keys() {
+        let limits = Limits::default();
+        for (name, key, reason) in [
+            (
+                "f[x]",
+                "a",
+                "its data holds a delimiter of deepObject (OA31-067)",
+            ),
+            (
+                "f",
+                "a[x]",
+                "its data holds a delimiter of deepObject (OA31-067). Send it without that character; this style cannot carry it in a value",
+            ),
+        ] {
+            let encoding = Value::parse(
+                format!(r#"{{"{name}":{{"style":"deepObject","explode":true}}}}"#),
+                limits.clone(),
+            )
+            .unwrap();
+            let input = JsonValue::parse(format!(r#"{{"{name}":{{"{key}":"1"}}}}"#)).unwrap();
+            let why = urlencoded(input.view(), form(None, Some(&encoding)), &limits).unwrap_err();
+            assert_eq!(&*why.reason.message, reason);
+        }
+    }
+
+    #[test]
     fn encoding_refusals_identify_the_declaration_or_writer_limit() {
         use crate::RefusalClass::{NotSupported, Unusable};
         let limits = Limits::default();
@@ -3386,6 +3418,16 @@ mod tests {
                 "a malformed contentType (OA31-078)",
             ),
             (
+                r#"{"v":{"explode":"yes"}}"#,
+                Unusable,
+                r#"its Encoding Object's explode is the string "yes", but must be a boolean (OA31-023)"#,
+            ),
+            (
+                r#"{"v":{"allowReserved":1}}"#,
+                Unusable,
+                "its Encoding Object's allowReserved is 1, but must be a boolean (OA31-023)",
+            ),
+            (
                 r#"{"v":{"headers":[]}}"#,
                 Unusable,
                 "headers field is not an object (OA31-023)",
@@ -3403,7 +3445,7 @@ mod tests {
             (
                 r#"{"v":{"headers":{"X":{"required":"true"}}}}"#,
                 Unusable,
-                "required field is not a boolean (OA31-023)",
+                r#"required field is the string "true", but must be a boolean (OA31-023)"#,
             ),
             (
                 r#"{"v":{"headers":{"X":{"required":true}}}}"#,

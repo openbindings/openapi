@@ -903,12 +903,12 @@ pub(crate) fn value_unsendable(location: &str, name: &str, why: impl Into<ValueP
 }
 /// Why an exploded `label` path value cannot be sent.
 const LABEL_DOT: &str =
-    "under the exploded label style, an item or member holding . reads as its delimiter (OA31-067)";
+    "under the exploded label style, an item or member holding . reads as its delimiter";
 /// Why an item or member value under a style cannot be sent.
 const NESTED: &str = "an array item or object member that is itself an array, an object or null has no serialization under a style (OA31-059)";
 /// Why a header item or member holding a delimiter cannot be sent.
 const HEADER_DELIMITER: &str =
-    "an item or member holding , or = reads as a delimiter of the header's value (OA31-067)";
+    "an item or member holding , or = reads as a delimiter of the header's value";
 /// Why a header value that is not a field value cannot be sent.
 const FIELD_VALUE: &str = "a header carries only a field value: visible US-ASCII characters, space and tab, not beginning or ending with space or tab (OA31-071)";
 /// Why a number whose numeral is too long cannot be sent.
@@ -1118,7 +1118,11 @@ impl PathWriter {
                     return Ok(false);
                 }
                 if items.iter().any(|item| dotted(item)) {
-                    return Err(value_unsendable("path", name, LABEL_DOT));
+                    return Err(value_unsendable(
+                        "path",
+                        name,
+                        ValueProblem::delimiter(LABEL_DOT),
+                    ));
                 }
                 match path.style {
                     Style::Matrix if explode => {
@@ -1167,7 +1171,11 @@ impl PathWriter {
                     return Ok(false);
                 }
                 if members.iter().any(|(k, v)| dotted(k) || dotted(v)) {
-                    return Err(value_unsendable("path", name, LABEL_DOT));
+                    return Err(value_unsendable(
+                        "path",
+                        name,
+                        ValueProblem::delimiter(LABEL_DOT),
+                    ));
                 }
                 members.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
                 match path.style {
@@ -1324,18 +1332,18 @@ fn query_problem(
             (false, JsonKind::Object, _) => "the member at ",
             (false, _, _) => "the item at ",
         };
-        Message::from(lead)
-            .value(format!(
-                "{}/{}",
-                origin.query_pointer(name),
-                pointer_token(token)
-            ))
-            .fixed(" holds ")
-            .fixed(delimiter)
-            .fixed(", which reads as a delimiter of ")
-            .fixed(style)
-            .fixed(" (OA31-067)")
-            .into()
+        ValueProblem::delimiter(
+            Message::from(lead)
+                .value(format!(
+                    "{}/{}",
+                    origin.query_pointer(name),
+                    pointer_token(token)
+                ))
+                .fixed(" holds ")
+                .fixed(delimiter)
+                .fixed(", which reads as a delimiter of ")
+                .fixed(style),
+        )
     };
     if let Some(items) = value.elements() {
         items.enumerate().find_map(|(i, item)| {
@@ -1463,7 +1471,7 @@ fn canonical<'v>(
                     text.push(',');
                 }
                 if item.as_str().is_some_and(delimited) {
-                    return Err(HEADER_DELIMITER.into());
+                    return Err(ValueProblem::delimiter(HEADER_DELIMITER));
                 }
                 let (scalar, json) = scalar_of(item, None)?;
                 charge(&scalar)?;
@@ -1480,7 +1488,7 @@ fn canonical<'v>(
             for member in &members {
                 let name = member.name.as_str().ok_or(SURROGATE)?;
                 if delimited(name) || member.value.as_str().is_some_and(delimited) {
-                    return Err(HEADER_DELIMITER.into());
+                    return Err(ValueProblem::delimiter(HEADER_DELIMITER));
                 }
             }
             members.sort_by(|a, b| {

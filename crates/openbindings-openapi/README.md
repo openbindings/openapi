@@ -84,8 +84,9 @@ client identifies the cause. Other connect-stage failures share one sentence.
 
 For an unmapped status or an unreadable final response, `response()` gives the
 OA31-134 facts. For a successful response, `OpenApiDiagnostic::response_reason()`
-distinguishes `ResponseReason::MalformedJson` and `ResponseReason::ResponseMediaMismatch`.
-Their codes are `malformed-json` and `response-media-mismatch`. A complete redirect
+distinguishes malformed JSON (`malformed-json`), a mismatch with declared media
+(`response-media-mismatch`), and a type the description does not declare for that status
+(`response-media-undeclared`). A complete redirect
 at the redirect limit also supplies its response.
 
 - `status()` gives the final status. `origin()` names the canonical origin the
@@ -619,7 +620,8 @@ defect, the default is inserted when nothing is supplied, and a supplied value i
 when the `enum` lists it or it equals the default. An operation none of whose effective servers can be
 used, and none of which needs a base URL, is implementation-unsupported
 (`openbindings.openapi.server-profile-unimplemented`). The omission names each distinct server URL
-and explains which template, variable declaration, default, or URL prevents its use. An exception applies when every one of them names a
+and explains which template, variable declaration, default, or URL prevents its use.
+An exception applies when every one of them names a
 scheme other than `http` or `https` as written. The kinds exclude such servers (OA31-132),
 but a caller's `server.baseUrl` replaces the effective servers (OA31-088), so such an
 operation is offered: a call with a base URL of the caller's own goes there, and one
@@ -627,6 +629,11 @@ without refuses (`server-scheme-excluded`), since it cannot be sent (OA31-093) a
 of OA31-130 asks for one (the corpus's Q096). Only a host with `Options.caller_base_url =
 false` leaves it outside the kind, and a pull then reports it `excluded` under `OA31-093`
 (`openbindings.openapi.server-scheme-excluded`).
+
+Pull offers a well-formed template with an unsendable default when substituting admitted
+variable values gives a URL the adapter can send. A default expansion with a query or
+fragment makes the server unusable (OA31-090). A call using an unsendable default names
+the `server.variables` members that can replace defaults.
 
 The target sent is the URL Standard's serialization of the URL built: lowercase scheme
 and host, the default port dropped, IDNA A-labels, IPv4 and IPv6 in their one spelling.
@@ -1955,7 +1962,7 @@ The author decides whether to mark an existing operation or binding deprecated
 | A binding whose selected success media matches no applicable content key | `stale` with a repair proposal and a `response-media-unmatched` notice explaining that every call is refused under OA31-105 |
 | A binding for which pull finds no matching target | `unmatched`, `target-absent` |
 | Any other data | `unmatched`, `binding-data-unrecognized` |
-| A target the source marks `deprecated: true` | `notices` includes `openbindings.openapi.deprecated-operation` |
+| A target the source marks `deprecated: true` | `notices` includes `openbindings.openapi.deprecated-operation` on added and existing binding entries |
 | An authored member map that leaves out declared parameters | `notices` includes one `openbindings.openapi.parameters-not-mapped` notice listing the parameters by location and name |
 | A target whose success response declares `Set-Cookie` | `notices` includes `openbindings.openapi.response-cookie-not-projected`. If the output map already names `Set-Cookie`, `openbindings.openapi.output-header-unexposed` carries the context guidance. |
 

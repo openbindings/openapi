@@ -176,6 +176,18 @@ async fn a_path_template_and_its_parameters_must_correspond() {
 }
 
 #[tokio::test]
+async fn a_path_parameter_reports_its_string_required_value() {
+    let document = description(
+        "3.1.2",
+        json!({"/items/{id}":{"get":{"parameters":[{"in":"path","name":"id","required":"yes","schema":{}}],"responses":empty()}}}),
+        json!({}),
+    );
+    let rows = report(KIND_31, &document).await;
+    let row = omitted(&rows, "/paths/~1items~1{id}/get");
+    assert!(row["message"].as_str().unwrap().contains(r#"declares required as the string "yes", not true, and OAS requires required: true of every path parameter"#), "{row}");
+}
+
+#[tokio::test]
 async fn a_malformed_parameter_declaration_is_excluded_naming_it() {
     // OA31-023: a path parameter without required true, and a reference to a missing
     // component, make the declaration unusable and the target with it.
@@ -1642,20 +1654,37 @@ async fn a_host_like_relative_server_is_named() {
     );
     doc["servers"] =
         json!([{"url":"api.example.test/api/v1"},{"url":"../v1"},{"url":"./api.test/v2"}]);
-    let row = added(&report(KIND_31, &doc).await, "get_items");
-    let notes: Vec<_> = row["lossy"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|r| r["reasonCode"] == "openbindings.openapi.relative-server-url")
-        .collect();
-    assert_eq!(notes.len(), 1);
-    assert!(
-        notes[0]["message"]
-            .as_str()
+    for caller_base_url in [true, false] {
+        let mut options = openbindings_openapi::Options::default();
+        options.caller_base_url = caller_base_url;
+        let pull = sdk::pulled(
+            &OpenApi::new(options).unwrap(),
+            KIND_31,
+            &sdk::source_data(&doc, None),
+        )
+        .await;
+        let row = added(&sdk::result_json(&pull)["report"], "get_items");
+        let notes: Vec<_> = row["lossy"]
+            .as_array()
             .unwrap()
-            .contains("api.example.test/api/v1")
-    );
+            .iter()
+            .filter(|r| r["reasonCode"] == "openbindings.openapi.relative-server-url")
+            .collect();
+        assert_eq!(notes.len(), 1);
+        assert!(
+            notes[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("api.example.test/api/v1")
+        );
+        assert_eq!(
+            notes[0]["message"]
+                .as_str()
+                .unwrap()
+                .ends_with(" The context member server.baseUrl sets another base URL."),
+            caller_base_url
+        );
+    }
 }
 
 #[tokio::test]
@@ -2019,7 +2048,7 @@ async fn an_omission_explains_the_unusable_effective_servers() {
         let document = description(
             version,
             json!({"/agent":{"get":{"servers":[
-            {"url":"https://{agent_url}","variables":{"agent_url":{"default":"{your-agent-url}"}}},
+            {"url":"https://{agent_url}","variables":{"agent_url":{"default":"agent.test?q"}}},
             {"url":"https://example.test/{unknown}"}
         ],"responses":empty()}}}),
             json!({}),
@@ -2027,7 +2056,7 @@ async fn an_omission_explains_the_unusable_effective_servers() {
         let row = omitted(&report(kind, &document).await, "/paths/~1agent/get");
         let message = row["message"].as_str().unwrap();
         assert!(
-            message.contains(r#"The server "https://{agent_url}" cannot be used: a server variable default contains a brace (OA31-091, OA31-093)."#),
+            message.contains(r#"The server "https://{agent_url}" cannot be used: its URL with its defaults holds a query or fragment (OA31-090)."#),
             "{message}"
         );
         assert!(

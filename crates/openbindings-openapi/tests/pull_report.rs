@@ -58,6 +58,26 @@ fn existing(result: &Value) -> Vec<(String, String, Option<String>)> {
 }
 
 #[tokio::test]
+async fn source_deprecation_is_reported_on_addition() {
+    let description = json!({"openapi":"3.1.2","info":{"title":"Pins","version":"1"},
+        "paths":{"/pins/{id}":{"put":{"operationId":"pinNote","deprecated":true,
+        "parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"string"}}],
+        "responses":{"204":{"description":"Done"}}}}}});
+    let result = sdk::pulled(
+        &OpenApi::default(),
+        KIND_31,
+        &sdk::source_data(&description, None),
+    )
+    .await;
+    let added = sdk::added(&result);
+    assert_eq!(added[0]["binding"], "pinNote.api");
+    assert_eq!(
+        added[0]["notices"],
+        json!([{"code":"openbindings.openapi.deprecated-operation","message":"The source marks PUT /pins/{id} deprecated."}])
+    );
+}
+
+#[tokio::test]
 async fn source_deprecation_is_a_notice_on_each_matched_binding() {
     let description = json!({"openapi":"3.1.0","info":{"title":"Reports","version":"1"},
         "paths":{"/read":{"get":{"operationId":"read","responses":{"204":{"description":"Done"}}}}}});

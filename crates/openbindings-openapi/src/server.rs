@@ -41,6 +41,8 @@ pub(crate) struct Server {
     target: Option<Destination>,
     /// Whether this implementation can send to this declaration at all.
     usable: bool,
+    /// A used variable needs another value for the default expansion to be sent.
+    unsendable_default: bool,
     /// Why it cannot, as a refusal says it, when it cannot.
     unusable: &'static str,
     refusal_class: crate::RefusalClass,
@@ -172,25 +174,37 @@ impl Server {
         }
         self.url(choice, target_bytes)
             .and_then(Destination::of)
-            .ok_or_else(|| self.unsendable(target_bytes))
+            .ok_or_else(|| self.unsendable(choice, target_bytes))
     }
     /// The refusal of a choice of this server whose URL cannot be sent.
-    fn unsendable(&self, target_bytes: usize) -> Stop {
-        refused_because(
-            "server-url-unsendable",
-            Message::from("The server ")
-                .value(self.quoted_url())
-                .fixed(concat!(
-                    " with the variables chosen does not resolve to an http or ",
-                    "https URL with no userinfo, query or fragment, within ",
-                    "limits.target_bytes, ",
-                ))
-                .value(target_bytes)
-                .fixed(concat!(
-                    ", so no request can be sent to it (OA31-091, OA31-093); ",
-                    "choose other values or another server.",
-                )),
-        )
+    fn unsendable(&self, choice: &Choice<'_>, target_bytes: usize) -> Stop {
+        let mut message = Message::from("The server ")
+            .value(self.quoted_url())
+            .fixed(concat!(
+                " with the variables chosen does not resolve to an http or ",
+                "https URL with no userinfo, query or fragment, within ",
+                "limits.target_bytes, ",
+            ))
+            .value(target_bytes)
+            .fixed(", so no request can be sent to it (OA31-091, OA31-093)");
+        let mut defaults = self
+            .variables
+            .iter()
+            .filter(|(name, v)| {
+                self.unsendable_default && v.used && choice.supplied(name).is_none()
+            })
+            .peekable();
+        if defaults.peek().is_some() {
+            message.push_str(". To replace the default values, set ");
+            message.push(&Message::join(
+                defaults.map(|(name, _)| Message::from("server.variables.").value(name)),
+                ", ",
+            ));
+            message.push_str(".");
+        } else {
+            message.push_str("; choose other values or another server.");
+        }
+        refused_because("server-url-unsendable", message)
     }
     /// The server URL this choice elects, after substitution and resolution, as the URL
     /// Standard serializes it, or `None` when it cannot be sent.
@@ -208,6 +222,95 @@ impl Server {
         )?;
         resolved(&url, self.base.as_deref()).and_then(|url| normalized(&url))
     }
+    /// Try a plain value in each template position. For an enum, try its
+    /// admitted values in the actual URL, keeping each choice for repeated
+    /// occurrences. This probes one enum at a time, without multiplying them.
+    fn has_sendable_substitution(
+        &self,
+        base: Option<&str>,
+        target_bytes: usize,
+        control: &dyn WorkControl,
+    ) -> Result<bool, Error> {
+        let parts = pieces(&self.url).expect("with_defaults checked the template");
+        let mut values = BTreeMap::new();
+        for (index, piece) in parts.iter().enumerate() {
+            let Piece::Variable(name) = piece else {
+                continue;
+            };
+            let first = index == 1 && self.url.starts_with('{');
+            let plain =
+                if first && matches!(parts[index + 1], Piece::Literal(s) if s.starts_with("://")) {
+                    "https"
+                } else if first && base.is_none() {
+                    "https://a"
+                } else if matches!(parts[index - 1], Piece::Literal(s) if s.ends_with(':')) {
+                    "1"
+                } else {
+                    "a"
+                };
+            let chosen = values.entry(*name).or_insert(plain);
+            // A digit also works for a name reused in a host or path.
+            if *chosen == "a" && plain == "1" {
+                *chosen = plain;
+            }
+        }
+        let sendable = |values: &BTreeMap<&str, &str>| {
+            join(
+                &parts,
+                |name| {
+                    values
+                        .get(name)
+                        .copied()
+                        .filter(|v| !v.contains(['{', '}']))
+                },
+                target_bytes,
+            )
+            .ok()
+            .and_then(|url| resolved(&url, base))
+            .and_then(|url| normalized(&url))
+            .and_then(Destination::of)
+            .is_some()
+        };
+        let mut valid = sendable(&values);
+        let enums: Vec<_> = values
+            .keys()
+            .copied()
+            .filter_map(|name| {
+                let variable = &self.variables[name];
+                Some((name, variable.allowed.as_ref()?, variable.default.as_str()))
+            })
+            .collect();
+        if enums.is_empty() {
+            return Ok(valid);
+        }
+        // First preserve every enum default: a plain value for an unrestricted
+        // variable may already fix the URL.
+        let mut defaults = values.clone();
+        defaults.extend(enums.iter().map(|&(name, _, default)| (name, default)));
+        if sendable(&defaults) {
+            return Ok(true);
+        }
+        for (name, allowed, _) in enums {
+            if valid && allowed.contains_key(values[name]) {
+                continue;
+            }
+            valid = false;
+            for candidate in allowed.keys() {
+                check(control)?;
+                if candidate.len() <= target_bytes && !candidate.contains(['{', '}']) {
+                    values.insert(name, candidate);
+                    if sendable(&values) {
+                        valid = true;
+                        break;
+                    }
+                }
+            }
+            if !valid {
+                return Ok(false);
+            }
+        }
+        Ok(valid)
+    }
     /// The variables a choice must still supply, when this URL is declared more than once
     /// with different variables and the supplied values leave the declarations expanding to
     /// different URLs: then no server is elected, and these are asked for. Empty when the
@@ -220,7 +323,7 @@ impl Server {
         if self.duplicates.is_empty() {
             return Ok(Vec::new());
         }
-        let pieces = pieces(&self.url).ok_or_else(|| self.unsendable(target_bytes))?;
+        let pieces = pieces(&self.url).ok_or_else(|| self.unsendable(choice, target_bytes))?;
         let mut remaining = target_bytes;
         let mut expand = |declared: &BTreeMap<String, Variable>| {
             let value = |name: &str| {
@@ -789,6 +892,7 @@ fn declare(
         base: None,
         target: None,
         usable: false,
+        unsendable_default: false,
         unusable: "",
         refusal_class: crate::RefusalClass::Unusable,
         needs_base: false,
@@ -827,11 +931,11 @@ fn declare(
     let base = if relative || templated { base() } else { None };
     // A URL without variables is checked once here; a template, once its values are known.
     let absolute = self::resolved(&resolved, base.as_deref());
-    let Some(target) = absolute
+    let target = absolute
         .as_deref()
         .and_then(normalized)
-        .and_then(Destination::of)
-    else {
+        .and_then(Destination::of);
+    if target.is_none() {
         // A relative URL with no base, or one resolving to another scheme, needs a base URL.
         server.needs_base = relative
             && fluent_uri::UriRef::parse(resolved.as_ref())
@@ -839,6 +943,17 @@ fn declare(
             && absolute.as_deref().is_none_or(|url| {
                 url::Url::parse(url).is_ok_and(|u| !matches!(u.scheme(), "http" | "https"))
             });
+        if templated
+            && !server.excluded
+            && !resolved.contains(['?', '#'])
+            && !server.needs_base
+            && server.has_sendable_substitution(base.as_deref(), target_bytes, control)?
+        {
+            server.usable = true;
+            server.unsendable_default = true;
+            server.base = base;
+            return Ok(server);
+        }
         (server.refusal_class, server.unusable) = if server.excluded {
             (
                 crate::RefusalClass::Excluded,
@@ -856,11 +971,11 @@ fn declare(
             )
         };
         return Ok(server);
-    };
+    }
     server.base = base;
     server.usable = true;
     if !templated {
-        server.target = Some(target);
+        server.target = target;
     }
     Ok(server)
 }
@@ -900,10 +1015,7 @@ fn with_defaults<'u>(
         target_bytes,
     ) {
         Ok(url) => Ok(Ok((Cow::Owned(url), true))),
-        Err(Unjoined::Unusable) => Ok(Err((
-            "a server variable default contains a brace (OA31-091, OA31-093)",
-            crate::RefusalClass::CannotBeSent,
-        ))),
+        Err(Unjoined::Unusable) => unreachable!("every variable has a declared default"),
         Err(Unjoined::TooLong) => Err(Error::new(ErrorKind::Limit, "target-limit")),
     }
 }
@@ -974,7 +1086,7 @@ enum Piece<'a> {
 }
 /// Why a template has no substitution.
 enum Unjoined {
-    /// A variable has no value, or its value holds a brace.
+    /// A variable has no value to substitute.
     Unusable,
     /// The substitution would be longer than the request-target budget.
     TooLong,
@@ -996,7 +1108,7 @@ fn pieces(template: &str) -> Option<Vec<Piece<'_>>> {
         .all(|p| !matches!(p, Piece::Literal(text) if text.contains('}')))
         .then_some(pieces)
 }
-/// Substitute each variable; a value holding a brace cannot be substituted. The URL is
+/// Substitute each variable with the value the caller admits. The URL is
 /// never longer than `target_bytes`: each piece is checked before it is copied, so a
 /// value repeated many times cannot build more. The client refuses a longer target too.
 fn join<'a>(
@@ -1008,13 +1120,7 @@ fn join<'a>(
     for piece in pieces {
         let text = match piece {
             Piece::Literal(text) => text,
-            Piece::Variable(name) => {
-                let replacement = value(name).ok_or(Unjoined::Unusable)?;
-                if replacement.contains(['{', '}']) {
-                    return Err(Unjoined::Unusable);
-                }
-                replacement
-            }
+            Piece::Variable(name) => value(name).ok_or(Unjoined::Unusable)?,
         };
         if out
             .len()
@@ -1032,7 +1138,12 @@ fn substitute<'a>(
     value: impl Fn(&str) -> Option<&'a str>,
     target_bytes: usize,
 ) -> Option<String> {
-    join(&pieces(template)?, value, target_bytes).ok()
+    join(
+        &pieces(template)?,
+        |name| value(name).filter(|v| !v.contains(['{', '}'])),
+        target_bytes,
+    )
+    .ok()
 }
 /// A resolved server URL as the URL Standard's parser reads it and its serializer writes it,
 /// which is what the target URL starts with: lowercase scheme and host, IDNA A-labels, IPv4

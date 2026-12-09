@@ -211,6 +211,25 @@ async fn the_binding_data_schema_agrees_with_what_invocation_admits() {
     let schema = describe(&provider, KIND_31).await.binding_data().unwrap();
     let target = json!({"path": "/ping", "method": "get"});
     assert!(satisfies(&schema, &target.to_string()));
+    for (member, example) in [
+        (
+            "input",
+            r#"{"path": {"id": "id"}, "query": {"view": {"const": "brief"}}}"#,
+        ),
+        ("output", r#"{"body": "item", "header": {"ETag": "etag"}}"#),
+    ] {
+        let description = schema
+            .get("properties")
+            .unwrap()
+            .get(member)
+            .unwrap()
+            .get("description")
+            .unwrap();
+        assert!(description.as_str().unwrap().contains(example));
+        let mut binding = json!({"path":"/items/{id}","method":"get"});
+        binding[member] = serde_json_compat::from_str(example).unwrap();
+        assert!(satisfies(&schema, &binding.to_string()));
+    }
     let refuser = || {
         OpenApi::default().with_transport(
             |_: dynamic_openapi_client::transport::PreparedRequest, _| async {

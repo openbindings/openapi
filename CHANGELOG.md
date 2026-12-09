@@ -2,6 +2,27 @@
 
 ## Working draft
 
+- Pin the SDK to `46d3775f` so an added pull entry's notices are admitted and read (sdk#141).
+
+- Pin openapi-client to `b4ea6ecb` for the native incomplete-body detail and YAML control character locations (openapi-client#113). A call reports when the connection closed before the whole body arrived.
+
+- A pull adding a binding to a deprecated operation gives the source deprecation notice on the added entry.
+
+- Pull offers a server template whose defaults cannot be sent when admitted variable values produce a sendable URL. The refusal names the context variables that replace the defaults. A default with a query or fragment still makes the server unusable (OA31-090).
+
+- Malformed boolean declarations identify the value read for path parameters, form encodings, and multipart headers.
+
+- Kind descriptions show input and output member maps with a constant query value and a response header.
+
+- A host-like relative server URL names `server.baseUrl` when callers can set another base.
+
+- When a proposal removes a schema keyword named `nullable`, the comparison explains how a JSON Schema type admits null.
+
+- A delimiter in caller data prompts the caller to send the value without the character (OA31-067). A bracket in a declared deepObject form member name gives the cause alone.
+
+- A response media type missing from the description for that status has its own reason,
+  `response-media-undeclared`. The diagnostic explains how a corrected description can admit it.
+
 - Required content parameters report why they cannot be sent. A server URL with
   a query or fragment after default substitution cites OA31-090. Form refusals distinguish
   excluded multipart media and referenced part headers from malformed declarations.

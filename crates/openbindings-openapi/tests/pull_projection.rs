@@ -3210,6 +3210,32 @@ async fn the_stale_row_keeps_authored_annotations_and_reports_properties_named_l
 }
 
 #[tokio::test]
+async fn a_removed_nullable_keyword_explains_how_the_schema_admits_null() {
+    let mut api = parse(STORAGE);
+    api["components"]["schemas"]["Sku"] =
+        json!({"type":"object","properties":{"isbn":{"type":"string"}}});
+    let document = adopted(KIND_31, &api.to_string()).await;
+    for (path, extra, keyword) in [
+        (
+            vec!["schemas", "Sku", "properties", "isbn", "nullable"],
+            json!(true),
+            true,
+        ),
+        (
+            vec!["schemas", "Sku", "properties", "nullable"],
+            json!({"type":"string"}),
+            false,
+        ),
+    ] {
+        let held = edit(&document, &[Edit::set(&path, value(&extra))]);
+        let (result, _) = report(held).await;
+        let message = entry(&result, "Sku")["message"].as_str().unwrap();
+        assert!(message.contains("removes"), "{message}");
+        assert_eq!(message.ends_with(r#""nullable" is not a JSON Schema keyword, so it has no effect in this schema; a type that lists "null" admits null."#), keyword, "{message}");
+    }
+}
+
+#[tokio::test]
 async fn a_media_mismatch_uses_the_status_declaration_and_the_projected_outputs() {
     for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
         let declared = "application/vnd.stock+json";
@@ -3236,7 +3262,7 @@ async fn a_media_mismatch_uses_the_status_declaration_and_the_projected_outputs(
         let profile = format!(
             r#"Set responseMedia to "{declared}; profile=v2" and check the operation's output."#
         );
-        let undeclared = "The service sent a media type its description does not declare for this status. Changing the binding cannot supply that declaration (OA31-105).";
+        let undeclared = "The service sent a media type its description does not declare for this status. Changing the binding cannot supply that declaration (OA31-105). A description that declares this media type for this status lets a binding select it.";
         for (path, status, selected, received, remedy) in [
             (
                 "same",
@@ -3331,7 +3357,11 @@ async fn a_media_mismatch_uses_the_status_declaration_and_the_projected_outputs(
             let diagnostic = diagnostic.unwrap();
             assert_eq!(
                 sdk::openapi(&diagnostic).response_reason().unwrap().code(),
-                "response-media-mismatch"
+                if remedy == undeclared {
+                    "response-media-undeclared"
+                } else {
+                    "response-media-mismatch"
+                }
             );
             let message = diagnostic.to_string();
             assert!(
@@ -3375,7 +3405,7 @@ async fn a_single_json_success_refuses_html_and_proposes_the_selector_on_refresh
         let why = why.unwrap();
         assert_eq!(
             sdk::openapi(&why).response_reason().unwrap().code(),
-            "response-media-mismatch"
+            "response-media-undeclared"
         );
         let broken = OpenApi::default().with_transport(self::host(
             Seen::default(),

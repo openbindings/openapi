@@ -232,6 +232,7 @@ fn exclusion(reason: &str) -> Option<(&'static str, &'static str)> {
         .find(|(excluded, ..)| *excluded == reason)
         .map(|(_, rule, message)| (*rule, *message))
 }
+const CALLER_BASE_URL: &str = " The context member server.baseUrl sets another base URL.";
 const KEY_UNRESOLVED: &str = "No generated operation key is unique for this target; the target is not declared invalid or excluded by a kind rule";
 const COMPARISON: &str =
     "The operation's schemas could not be compared with what the source offers.";
@@ -1153,19 +1154,7 @@ impl<'a> Pull<'a> {
                         ]))?);
                     }
                     if unit.deprecated() {
-                        let (path, method) = unit.target();
-                        let notice = object(BTreeMap::from([
-                            ("code", text(&crate::qualified("deprecated-operation"))?),
-                            (
-                                "message",
-                                text(&format!(
-                                    "The source marks {} {path} deprecated.",
-                                    method.to_ascii_uppercase()
-                                ))?,
-                            ),
-                            ("details", Json(unit.binding.text().to_owned())),
-                        ]))?;
-                        notices.push(notice);
+                        notices.push(deprecation_notice(unit, true)?);
                     }
                     if let Some(Ok(projection)) = &self.projections[index] {
                         if let Ok(profile) = &unit.profile
@@ -2544,6 +2533,9 @@ impl<'a> Pull<'a> {
             ("binding", text(&binding_key)?),
             ("operation", text(&realized)?),
         ]);
+        if unit.deprecated() {
+            entry.insert("notices", array(vec![deprecation_notice(unit, false)?])?);
+        }
         if reused {
             entry.insert("reused", Json::boolean(true));
         }
@@ -2576,10 +2568,13 @@ impl<'a> Pull<'a> {
             for note in &style_notes {
                 entries.push(style_notice(note, data.view(), "reasonCode")?);
             }
-            for (code, message) in &notes {
+            for (code, mut message) in notes {
+                if code == "relative-server-url" && self.options.caller_base_url {
+                    message.push_str(CALLER_BASE_URL);
+                }
                 entries.push(object(BTreeMap::from([
                     ("reasonCode", text(&crate::qualified(code))?),
-                    ("message", text(message)?),
+                    ("message", text(&message)?),
                 ]))?);
             }
             for choice in &part_choices {
@@ -3001,7 +2996,7 @@ impl<'a> Pull<'a> {
                 "The only effective server for {scope} is {base}, on this machine. The description came from {origin}."
             );
             if self.options.caller_base_url {
-                message.push_str(" The context member server.baseUrl sets another base URL.");
+                message.push_str(CALLER_BASE_URL);
             }
             let operations = array(
                 units
@@ -3732,6 +3727,24 @@ fn schema_changes(
     schema_differences(&format!("The operation's {side}"), old, new, control)
 }
 
+fn deprecation_notice(unit: &analysis::Unit, include_target: bool) -> Result<Json, Error> {
+    let (path, method) = unit.target();
+    let mut notice = BTreeMap::from([
+        ("code", text(&crate::qualified("deprecated-operation"))?),
+        (
+            "message",
+            text(&format!(
+                "The source marks {} {path} deprecated.",
+                method.to_ascii_uppercase()
+            ))?,
+        ),
+    ]);
+    if include_target {
+        notice.insert("details", Json(unit.binding.text().to_owned()));
+    }
+    object(notice)
+}
+
 /// Report JSON Pointers relative to the two schemas. Keep the changed required
 /// names beside their keyword. The stack visits only corresponding objects.
 fn schema_differences(
@@ -3756,6 +3769,7 @@ fn schema_differences(
     };
     let mut work = vec![(String::new(), Some(old.view()), Some(new))];
     let mut changes = Vec::new();
+    let mut removed_nullable = false;
     while let Some((path, old, new)) = work.pop() {
         if changes.len() > 6 {
             break;
@@ -3847,6 +3861,13 @@ fn schema_differences(
                 } else {
                     "changes"
                 };
+                if b.is_none()
+                    && changes.len() < 6
+                    && let Some(parent) = path.strip_suffix("/nullable")
+                    && schema_position(parent)
+                {
+                    removed_nullable = true;
+                }
                 changes.push(format!(
                     "{verb} {}",
                     if path.is_empty() {
@@ -3861,13 +3882,18 @@ fn schema_differences(
     if changes.is_empty() {
         return format!("{subject} differs from the existing schema.");
     }
-    if changes.len() > 6 {
-        return format!(
+    let mut message = if changes.len() > 6 {
+        format!(
             "{subject} {} and has other differences.",
             changes[..6].join(", ")
-        );
+        )
+    } else {
+        format!("{subject} {}.", changes.join(", "))
+    };
+    if removed_nullable {
+        message.push_str(r#" "nullable" is not a JSON Schema keyword, so it has no effect in this schema; a type that lists "null" admits null."#);
     }
-    format!("{subject} {}.", changes.join(", "))
+    message
 }
 
 /// Whether a member map is one pull writes for some state of the target: `body` names

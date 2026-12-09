@@ -147,7 +147,7 @@ fn binding_data() -> Value {
             },
             "input": {
                 "title": "Input",
-                "description": "How the operation's input becomes the native request. Without it, the input is the native request.",
+                "description": r#"How the operation's input becomes the native request. Without it, the input is the native request. A member map names the input member that fills each request part, or gives a fixed value as {"const": VALUE}, and "*" in the body slot takes the members no other slot names, such as {"path": {"id": "id"}, "query": {"view": {"const": "brief"}}}."#,
                 "oneOf": [
                     {
                         "title": "Member map",
@@ -167,7 +167,7 @@ fn binding_data() -> Value {
             },
             "output": {
                 "title": "Output",
-                "description": "How a final 2xx response becomes the output value. Without it, the content's value is the output value.",
+                "description": r#"How a final 2xx response becomes the output value. Without it, the content's value is the output value. A member map puts the body in a member, or spreads it with "*", and response headers in members, such as {"body": "item", "header": {"ETag": "etag"}}."#,
                 "oneOf": [
                     {
                         "title": "Member map",
