@@ -455,6 +455,29 @@ fn required_context(
     }
 }
 
+// A case with a centrally rendered repair must end with the same action
+// as its structured remedy, including the exact pointer or setting.
+fn rendered_action(remedy: &Value) -> String {
+    let target = match remedy["target"].as_str().unwrap() {
+        "" => "the root value",
+        target => target,
+    };
+    let prefix = match remedy["kind"].as_str().unwrap() {
+        "description" => "Correct the description at",
+        "sourceData" => "Correct source data at",
+        "bindingData" => "Correct binding data at",
+        "obiDocument" => "Correct the OBI document at",
+        "input" => "Correct the invocation input at",
+        "context" => "Set context at",
+        "resource" => "Supply the resource at",
+        "implementationLimit" => "Reduce the work or raise",
+        "implementation" => "Use an implementation that supports",
+        "service" => return format!("Check {target} with the service."),
+        kind => panic!("no rendered repair rule for {kind}"),
+    };
+    format!("{prefix} {target}.")
+}
+
 #[tokio::test]
 async fn each_catalogued_cause_names_the_action() {
     const PUBLIC_ROWS: usize = 681;
@@ -494,6 +517,17 @@ async fn each_catalogued_cause_names_the_action() {
             actual["requiredContext"] = Value::Object(required);
         }
         let message = actual["message"].as_str().unwrap_or_default();
+        if row["rendered"] == true {
+            let remedy = expected
+                .get("remedy")
+                .unwrap_or(&expected["details"]["remedy"]);
+            let suffix = rendered_action(remedy);
+            if !message.ends_with(&suffix) {
+                failed.push(format!(
+                    "row {number} {name}: missing remedy suffix {suffix:?}"
+                ));
+            }
+        }
         for fragment in row["deciding"].as_array().into_iter().flatten() {
             let fragment = fragment.as_str().unwrap();
             if !message.contains(fragment) {
