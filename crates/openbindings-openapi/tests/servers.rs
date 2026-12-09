@@ -1854,7 +1854,7 @@ async fn a_fixed_invalid_server_is_excluded_but_an_authored_binding_accepts_a_ba
         );
         let provider = OpenApi::default();
         let pull = sdk::pulled(&provider, kind, &src.data).await;
-        assert!(pull.report().exhaustive());
+        assert!(pull.report().is_complete());
         let entry = &sdk::result_json(&pull)["report"]["omitted"][0];
         assert_eq!(entry["status"], "excluded", "{entry}");
         assert_eq!(entry["rule"], "OA31-091");

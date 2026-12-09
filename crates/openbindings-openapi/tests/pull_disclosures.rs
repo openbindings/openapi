@@ -2344,7 +2344,7 @@ async fn unusable_form_schemas_report_the_declaration_and_leave_the_pull_exhaust
         } else {
             assert_eq!(refusal.class(), Some(RefusalClass::Unusable));
             assert_eq!(row["rule"], rule);
-            assert!(result.report().exhaustive(), "{row}");
+            assert!(result.report().is_complete(), "{row}");
         }
     }
 }

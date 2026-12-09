@@ -1267,7 +1267,18 @@ fn plan<'a>(
             form.part_media.and_then(|parts| parts.get(name)?.as_str()),
             || selected(schema, property.as_ref(), rules),
         )
-        .map_err(|why| Unsendable::member(name, why))?;
+        .map_err(|why| {
+            Unsendable::member(
+                name,
+                part_schema_problem(
+                    why,
+                    schema,
+                    property.as_ref(),
+                    value.kind() == JsonKind::Array,
+                    rules,
+                ),
+            )
+        })?;
         out.push((name, value, plan));
     }
     Ok(out)
@@ -1337,6 +1348,37 @@ impl From<FormProblem> for ValueProblem {
             limit: None,
         }
     }
+}
+fn part_schema_problem(
+    problem: FormProblem,
+    schema: Option<&Value>,
+    property: Option<&Value>,
+    array: bool,
+    rules: Rules,
+) -> ValueProblem {
+    if !rules.openapi30
+        && (problem.message == UNINDEXED.message || problem.message == PART_SCHEMA.message)
+    {
+        let selected = property
+            .cloned()
+            .or_else(|| schema?.get("additionalProperties"));
+        let items = selected
+            .as_ref()
+            .filter(|_| array)
+            .and_then(|property| property.get("items"));
+        if let Some(declaration) = selected.iter().chain(items.iter()).find_map(|schema| {
+            schema
+                .get("$schema")
+                .filter(|_| schema.get("$id").is_none())
+        }) {
+            return ValueProblem {
+                message: crate::form_schema::misplaced_dialect_message(&declaration),
+                class: problem.class,
+                limit: None,
+            };
+        }
+    }
+    problem.into()
 }
 const UNRESOLVED: FormProblem = FormProblem::new(
     RefusalClass::Unusable,
@@ -1979,11 +2021,19 @@ fn projection(
         // media type, so in multipart the client must select a schema it reads for it.
         _ => {
             if multipart {
-                let additional =
-                    selected(schema, None, rules).map_err(|why| (None, why.message.into()))?;
+                let additional = selected(schema, None, rules).map_err(|why| {
+                    (
+                        None,
+                        part_schema_problem(why, schema, None, false, rules).message,
+                    )
+                })?;
                 let array = rules.property_type(additional.as_ref()) == Some("array");
-                member(None, None, array, rules, None, None, || Ok(additional))
-                    .map_err(|why| (None, why.message.into()))?;
+                member(None, None, array, rules, None, None, || Ok(additional)).map_err(|why| {
+                    (
+                        None,
+                        part_schema_problem(why, schema, None, array, rules).message,
+                    )
+                })?;
             }
             return Ok(FormProjection::default());
         }
@@ -2076,7 +2126,12 @@ fn projection(
                 out.members.push((name.to_owned(), Projected::AsDeclared));
                 continue;
             }
-            Err(why) if multipart => return Err(fault(why.message)),
+            Err(why) if multipart => {
+                return Err((
+                    Some(name.to_owned()),
+                    part_schema_problem(why, schema, Some(&property), array, rules).message,
+                ));
+            }
             Err(_) => Projected::AsDeclared,
         };
         can_send_part |= property_type != Some("null");

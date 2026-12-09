@@ -2020,12 +2020,16 @@ async fn unresolved_or_conflicting_form_references_refuse_before_any_challenge()
             .await;
             assert!(offered_without_body(&target).await, "{name}");
             target["paths"]["/upload"]["post"]["requestBody"]["required"] = json!(true);
+            let reason = if n.get("type").and_then(Value::as_str) == Some("integer") {
+                "openbindings.openapi.form-property-schema-unusable"
+            } else if n.get("$dynamicRef").is_some() {
+                "openbindings.openapi.form-body-unimplemented"
+            } else {
+                "openbindings.openapi.form-schema-declaration-unusable"
+            };
             assert_eq!(
                 omitted(&target).await,
-                [(
-                    "/paths/~1upload/post".to_owned(),
-                    "openbindings.openapi.form-body-unimplemented".to_owned()
-                )],
+                [("/paths/~1upload/post".to_owned(), reason.to_owned())],
                 "{name}"
             );
         }

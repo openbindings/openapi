@@ -48,10 +48,11 @@ impl SchemaIssue {
     }
 
     fn misplaced_dialect(declaration: &Value) -> Issue {
-        Self::issue(crate::projection::FORM_UNIMPLEMENTED, RefusalClass::NotSupported,
-            Message::from("The $schema declaration at ")
-                .value(crate::stop::quoted(&declaration.location().pointer))
-                .fixed(" is outside a schema resource root. Move it to the Media Type schema or give its schema a resource $id (OA31-019)."))
+        Self::issue(
+            crate::projection::FORM_UNIMPLEMENTED,
+            RefusalClass::NotSupported,
+            misplaced_dialect_message(declaration),
+        )
     }
 
     fn dialect(value: &Value, dialect: &str) -> Issue {
@@ -100,6 +101,12 @@ impl SchemaIssue {
         };
         Self::issue(reason, RefusalClass::Unusable, message.fixed(remedy))
     }
+}
+
+pub(crate) fn misplaced_dialect_message(declaration: &Value) -> Message {
+    Message::from("The $schema declaration at ")
+        .value(crate::stop::quoted(&declaration.location().pointer))
+        .fixed(" is outside a schema resource root. Move it to the Media Type schema or give its schema a resource $id (OA31-019).")
 }
 
 impl From<Diagnostic> for Issue {
@@ -260,7 +267,7 @@ impl Reader<'_> {
                 if self.openapi30 && schema.get("$ref").is_some() {
                     continue;
                 }
-                if !self.openapi30 {
+                if !self.openapi30 && schema.get("$id").is_some() {
                     check_child_dialect(schema)?;
                 }
                 if let Some(ty) = schema.get("type") {
