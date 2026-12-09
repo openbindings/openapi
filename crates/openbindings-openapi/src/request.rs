@@ -317,6 +317,29 @@ pub(crate) struct Native<'a> {
     pub body_at: Option<String>,
 }
 impl<'a> Native<'a> {
+    pub(crate) fn parameter_remedy(&self, location: &str, name: Option<&str>) -> Remedy {
+        let mut supplied = self.parameters.iter().filter(|(at, key, _, _)| {
+            *at == location
+                && name.is_none_or(|name| {
+                    name == *key || location == "header" && name.eq_ignore_ascii_case(key)
+                })
+        });
+        if let Some((_, key, _, origin)) = supplied.next() {
+            let first = origin.remedy(location, key);
+            if supplied.all(|(_, key, _, origin)| origin.remedy(location, key) == first) {
+                return first;
+            }
+        }
+        if let Some(name) = name {
+            return self.required_input(location, name);
+        }
+        if self.input_map.is_some() {
+            Remedy::input("")
+        } else {
+            Remedy::input(format!("/{location}"))
+        }
+    }
+
     fn required_input(&self, location: &str, name: &str) -> Remedy {
         let slot = self
             .input_map
@@ -1084,7 +1107,12 @@ pub(crate) fn value_unsendable(location: &str, name: &str, why: impl Into<ValueP
     )
 }
 
-fn value_problem(location: &str, name: &str, why: ValueProblem, mut remedy: Remedy) -> Stop {
+pub(crate) fn value_problem(
+    location: &str,
+    name: &str,
+    why: ValueProblem,
+    mut remedy: Remedy,
+) -> Stop {
     if let Some(setting) = why.limit {
         remedy = Remedy::implementation_limit(setting);
     } else if let Some(action) = why.remedy.as_deref() {
@@ -1901,6 +1929,16 @@ mod tests {
         };
         assert_eq!(duplicate.code(), "input-duplicate-name");
         assert_eq!(duplicate.remedy().target(), "/body/a~1b~0c/0/x");
+
+        let siblings = vec!["[]"; 2_000].join(",");
+        let long = "a".repeat(1024);
+        let wide = JsonValue::parse(format!(
+            r#"{{"body":{{"{long}":[{siblings}],"d":{{"x":1,"x":2}}}}}}"#
+        ))
+        .unwrap();
+        let start = std::time::Instant::now();
+        assert_eq!(duplicate_pointer(wide.view()), "/body/d/x");
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
 
         for (limits, setting) in [
             (

@@ -294,6 +294,26 @@ impl Error {
                 .fixed(work)
                 .fixed(" requires at least ")
                 .value(actual)
+                .fixed(match setting {
+                    "limits.descriptor_work" => " units of descriptor work",
+                    "limits.schema_fact_work" => " units of schema fact work",
+                    "limits.schema_fact_depth" | "limits.depth" => " levels of nesting",
+                    "limits.nodes" | "graph_limits.nodes" => " nodes",
+                    "graph_limits.resources" => " resources",
+                    "graph_limits.identities" => " resource identities",
+                    "graph_limits.reference_edges" => " reference edges",
+                    "graph_limits.layout_roots" => " layout roots",
+                    "limits.reference_steps" => " reference steps",
+                    "limits.document_bytes"
+                    | "graph_limits.original_bytes"
+                    | "graph_limits.retained_bytes"
+                    | "graph_limits.metadata_bytes"
+                        if work == "description analysis" =>
+                    {
+                        " bytes"
+                    }
+                    _ => "",
+                })
                 .fixed(", exceeding ")
                 .fixed(setting)
                 .fixed(" (maximum ")
@@ -474,14 +494,14 @@ impl<T> OpenApi<T> {
             Error::new(
                 ErrorKind::Unsupported,
                 "unsupported-kind",
-                crate::Remedy::implementation("the requested kind").stated(),
+                crate::Remedy::implementation("the requested kind"),
             )
         })?;
         let data = data.ok_or_else(|| {
             Error::new(
                 ErrorKind::InvalidInput,
                 "missing-source-data",
-                crate::Remedy::source_data("/data"),
+                crate::Remedy::source_data(""),
             )
         })?;
         if data.bytes().len() > self.options.source_bytes {

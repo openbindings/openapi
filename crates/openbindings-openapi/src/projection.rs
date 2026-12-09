@@ -1671,7 +1671,12 @@ impl<'a> Projector<'a> {
             JsonValue::parse_with_limits(value.text(), crate::admitted_json_limits()).ok()?;
         let native = crate::request::Native::one(location, name, member, value.view());
         match crate::request::constants(&native, profile, &self.limits, self.control) {
-            Err(crate::stop::Stop::Refused(refusal)) => Some(refusal.sentence()),
+            Err(crate::stop::Stop::Refused(refusal)) => {
+                let cause = refusal.cause();
+                // The input value here comes from a schema. There is no caller input to edit.
+                Some(cause.strip_suffix(" Send it without that character; this style cannot carry it in a value.")
+                    .unwrap_or(cause).to_owned())
+            }
             _ => None,
         }
     }

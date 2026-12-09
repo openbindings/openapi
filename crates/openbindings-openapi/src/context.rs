@@ -15,7 +15,7 @@ use crate::{
 
 /// Why a key of context `credentials` is refused. It never repeats the key, which the caller
 /// supplied.
-const ORIGIN_INVALID: &str = "A key of context credentials is not a canonical origin: the ASCII serialization of an origin, with its scheme and host in lowercase, IDNA A-labels, a bracketed IPv6 address, no port when it is the scheme's default and no path, such as https://api.example.com (OA31-129).";
+const ORIGIN_INVALID: &str = "Use the ASCII serialization of the origin as the credentials key, with lowercase scheme and host, IDNA A-labels, brackets around IPv6, no default port and no path, such as https://api.example.com.";
 /// What a refusal of context `server.baseUrl` says. It never repeats the URL.
 pub(crate) const BASE_URL_INVALID: &str = "Context server.baseUrl is not an absolute http or https URL with no userinfo, query or fragment whose path the URL parser reads unchanged, so it cannot replace the servers (OA31-088).";
 use openbindings::{JsonKind, JsonRef, JsonValue};
@@ -209,7 +209,7 @@ fn check_server(server: JsonRef<'_>) -> Result<Option<(String, &str)>, Stop> {
                     refused_because(
                         "base-url-invalid",
                         BASE_URL_INVALID.into(),
-                        Remedy::context(pointer).stated(),
+                        Remedy::context(pointer),
                     )
                 })?;
                 base_url = Some((serialized, member.value.text()));
@@ -244,9 +244,10 @@ fn check_server(server: JsonRef<'_>) -> Result<Option<(String, &str)>, Stop> {
         }
     }
     if base_url.is_some() && names.len() > 1 {
-        return Err(invalid(
-            "/server",
-            "Context server combines baseUrl with a declared server selection. Choose one",
+        return Err(refused_because(
+            "context-server-invalid",
+            "Context server combines baseUrl with a declared server selection (OA31-126, OA31-127). Choose one selection in context server.".into(),
+            Remedy::context("/server").stated(),
         ));
     }
     Ok(base_url)

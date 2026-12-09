@@ -696,7 +696,7 @@ async fn a_success_cookie_has_one_disclosure_with_or_without_a_cookie_api_key() 
             .unwrap();
         let has_cookie_key = context.starts_with("A cookie API key");
         let (action, kind, target) = if has_cookie_key {
-            ("", "context", "/credentials")
+            (" Set context at /credentials.", "context", "/credentials")
         } else {
             (
                 " Correct the description at /components/securitySchemes.",
@@ -1696,7 +1696,7 @@ async fn a_host_like_relative_server_is_named() {
             notes[0]["message"]
                 .as_str()
                 .unwrap()
-                .ends_with(" The context member server.baseUrl sets another base URL."),
+                .ends_with(" Set context at /server/baseUrl."),
             caller_base_url
         );
     }

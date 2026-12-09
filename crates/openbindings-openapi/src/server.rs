@@ -92,16 +92,25 @@ impl Server {
             .fixed(".");
         if let Some(name) = &self.missing_variable {
             message.push(
-                &Message::from(" Declare the variable ")
+                &Message::from(" The undeclared variable is ")
                     .value(quoted(name))
-                    .fixed(" with a string default."),
+                    .fixed("."),
             );
-        } else if let Some(pointer) = &self.defect_pointer {
-            message = crate::Remedy::description(pointer.clone()).render(message);
-        } else if !self.excluded && self.defect_rule.is_some() {
-            message.push_str(CORRECT_SERVER);
         }
         message
+    }
+
+    fn defect_remedy(&self) -> Option<crate::Remedy> {
+        self.defect_pointer.as_ref().map(|pointer| {
+            let target = if let (Some(name), Some(server)) =
+                (&self.missing_variable, pointer.strip_suffix("/url"))
+            {
+                format!("{server}/variables/{}", crate::request::pointer_token(name))
+            } else {
+                pointer.clone()
+            };
+            crate::Remedy::description(target)
+        })
     }
 
     /// A dotted host in the first path segment is a common missing scheme.
@@ -232,7 +241,7 @@ impl Server {
             ));
             message.push_str(".");
         } else {
-            message.push_str("; choose other values or another server.");
+            message.push_str(". Change the values in context server.variables or choose another server with server.url.");
         }
         refused_because(
             "server-url-unsendable",
@@ -745,14 +754,14 @@ impl Lists {
         for (index, differing) in consistent.iter().enumerate() {
             for later in differing.iter().flatten() {
                 check(control)?;
-                duplicates
-                    .entry(index)
-                    .or_insert_with(Vec::new)
-                    .push(declared_variables(
+                duplicates.entry(index).or_insert_with(Vec::new).push(
+                    declared_variables(
                         described[*later].variables.as_ref(),
                         self.openapi30,
                         control,
-                    )?);
+                    )?
+                    .map(|variables| (described[*later].url_pointer.clone(), variables)),
+                );
             }
         }
         for ((index, declaration), consistent) in described.into_iter().enumerate().zip(consistent)
@@ -781,29 +790,28 @@ impl Lists {
                 .map(|d| d.into_iter().collect::<Result<Vec<_>, _>>())
             {
                 None => {}
-                Some(Ok(mut differing)) => {
-                    if differing.iter().any(|later| {
+                Some(Ok(differing)) => {
+                    if let Some((pointer, name)) = differing.iter().find_map(|(pointer, later)| {
                         server
                             .variables
                             .iter()
-                            .any(|(name, v)| v.used && !later.contains_key(name))
+                            .find(|(name, variable)| variable.used && !later.contains_key(*name))
+                            .map(|(name, _)| (pointer, name))
                     }) {
                         server.usable = false;
                         server.needs_base = false;
                         server.refusal_class = crate::RefusalClass::CannotBeSent;
                         server.unusable = "a later declaration of the same URL has an expression with no declared variable (OA31-089)";
                         server.defect_rule = Some("OA31-089");
-                        server.missing_variable = server
-                            .variables
-                            .iter()
-                            .find(|(name, variable)| {
-                                variable.used
-                                    && differing.iter().any(|later| !later.contains_key(*name))
-                            })
-                            .map(|(name, _)| name.clone());
+                        server.defect_pointer = Some(pointer.clone());
+                        server.missing_variable = Some(name.clone());
                     }
-                    differing.retain(|later| !equivalent(&server.variables, later));
-                    server.duplicates = differing;
+                    server.duplicates = differing
+                        .into_iter()
+                        .filter_map(|(_, later)| {
+                            (!equivalent(&server.variables, &later)).then_some(later)
+                        })
+                        .collect();
                 }
                 Some(Err((rule, cause, pointer))) => {
                     server.usable = false;
@@ -867,10 +875,7 @@ impl Lists {
                     },
                     message: Some(Arc::new(message)),
                     rule,
-                    remedy: servers
-                        .iter()
-                        .find_map(|server| server.defect_pointer.clone())
-                        .map(|pointer| Box::new(crate::Remedy::description(pointer).stated())),
+                    remedy: servers.iter().find_map(Server::defect_remedy).map(Box::new),
                 })
             },
         )
@@ -878,7 +883,6 @@ impl Lists {
 }
 pub(crate) const URL_UNUSABLE: &str = "server-url-unusable";
 pub(crate) const BASE_REPAIR: &str = " Supply a base URL of your own in context server.baseUrl.";
-const CORRECT_SERVER: &str = " Correct the server URL in the description.";
 const SCHEME_EXCLUDED: &str =
     "its scheme is neither http nor https, which the kind excludes (OA31-093)";
 /// Whether a later declaration of a URL elects exactly as the first does: it declares the
@@ -1069,6 +1073,15 @@ fn declare(
                 },
                 Some("OA31-090"),
             )
+        } else if absolute
+            .as_ref()
+            .is_some_and(|url| matches!(url::Url::parse(url), Err(url::ParseError::InvalidPort)))
+        {
+            (
+                crate::RefusalClass::CannotBeSent,
+                "its URL with its defaults has an invalid port (OA31-091, OA31-093)",
+                Some("OA31-093"),
+            )
         } else if fixed_dot_segment {
             (
                 crate::RefusalClass::CannotBeSent,
@@ -1177,7 +1190,7 @@ fn with_defaults<'u>(
                 return Ok(Err((
                     "OA31-089",
                     "its URL has an expression with no declared variable (OA31-089)",
-                    crate::RefusalClass::Unusable,
+                    crate::RefusalClass::CannotBeSent,
                     Some(*name),
                 )));
             };
@@ -1518,9 +1531,8 @@ pub(crate) fn choose<'s, 'c>(
         return Err(refused_because(
             "server-scheme-excluded",
             "Every effective server's scheme is neither http nor https, which the kind excludes (OA31-093); only a base URL of the caller's own in context server.baseUrl, where this host accepts one, can stand for them.".into(),
-
-crate::Remedy::description("/servers"),
-));
+            crate::Remedy::description("/servers"),
+        ));
     }
     let url = point.and_then(|p| p.get("url")).and_then(|u| u.as_str());
     let variables = point.and_then(|p| p.get("variables"));
@@ -1598,33 +1610,21 @@ crate::Remedy::description("/servers"),
         return Ok(Chosen::BaseUrl);
     }
     if !server.usable {
-        if !server.excluded && server.defect_rule.is_some() {
-            let mut message = server
-                .failure_message()
-                .fixed(" Name another effective server with server.url.");
-            if caller_base_url {
-                message.push_str(BASE_REPAIR);
-            }
-            return Err(crate::stop::classified(
-                "server-unusable",
-                message,
-                server.refusal_class,
-                crate::Remedy::context("/server/url").stated(),
-            ));
-        }
+        let mut message = server.failure_message();
+        let remedy = if caller_base_url {
+            message.push_str(BASE_REPAIR);
+            crate::Remedy::context("/server/baseUrl").stated()
+        } else if let Some(remedy) = server.defect_remedy() {
+            remedy
+        } else {
+            message.push_str(" Name another effective server with context server.url.");
+            crate::Remedy::context("/server/url").stated()
+        };
         return Err(crate::stop::classified(
             "server-unusable",
-            Message::from("The server ")
-                .value(server.quoted_url())
-                .fixed(" cannot be used: ")
-                .fixed(if server.unusable.is_empty() {
-                    "this implementation cannot send to it"
-                } else {
-                    server.unusable
-                })
-                .fixed("; name another effective server with server.url."),
+            message,
             server.refusal_class,
-            crate::Remedy::context("/server/url"),
+            remedy,
         ));
     }
     Ok(Chosen::Server(server, Choice { url, variables }))

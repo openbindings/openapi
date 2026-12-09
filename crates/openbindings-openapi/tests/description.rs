@@ -348,26 +348,34 @@ async fn documents_outside_a_kind_and_missing_location_bytes_have_distinct_rejec
             "3.1.2"
         };
         // Another OpenAPI minor version, no OpenAPI document at all, or Swagger 2.0.
-        for (data, cause) in [
+        let other_kind = if kind == KIND_31 { KIND_30 } else { KIND_31 };
+        for (data, cause, action) in [
             (
                 format!(r#"{{"document":{}}}"#, document(other)),
                 format!("The entry document declares \"{other}\" at /openapi"),
+                format!("Use source kind {other_kind} or supply a description of kind {kind}."),
             ),
             (
                 r#"{"document":"{}"}"#.to_owned(),
                 "The entry document lacks /openapi".to_owned(),
+                format!(
+                    "A 3.0 description takes local.openapi-3.0.r3 and a 3.1 description takes local.openapi-3.1.r3. Supply a description of kind {kind}."
+                ),
             ),
             (
                 r#"{"document":{"swagger":"2.0","info":{"title":"S","version":"1"},"paths":{}}}"#
                     .to_owned(),
                 "The entry document declares a Swagger version at /swagger".to_owned(),
+                format!(
+                    "A 3.0 description takes local.openapi-3.0.r3 and a 3.1 description takes local.openapi-3.1.r3. Supply a description of kind {kind}."
+                ),
             ),
         ] {
             assert_eq!(
                 sdk::rejected(&provider, kind, &data).await,
                 (
                     "openbindings.openapi.unqualified-description".to_owned(),
-                    format!("{cause}. Supply a description of kind {kind}.")
+                    format!("{cause}. {action}")
                 ),
                 "{kind} {data}"
             );

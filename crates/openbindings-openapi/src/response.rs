@@ -178,7 +178,7 @@ pub(crate) enum Unread {
     Content(ResponseReason, Message, Remedy),
     MalformedJson(Message, Option<JsonParsePosition>),
     /// It exceeds a bound this implementation keeps, a host policy: an exchange failure.
-    Bound(&'static str),
+    Bound(&'static str, usize),
     ValueLimit(usize),
     /// A final status that the binding does not map.
     Status,
@@ -244,14 +244,30 @@ impl Unread {
                 why.limit = Some("limits.nodes");
                 return (InvocationError::execution_failed(), Some(why));
             }
-            Self::Bound(limit) => {
+            Self::Bound(limit, maximum) => {
+                let fixed = limit.starts_with("JsonLimits.");
+                let bound = match limit {
+                    "JsonLimits.max_bytes" | "limits.body_bytes" => " bytes of JSON",
+                    "JsonLimits.max_depth" | "limits.depth" => " nested JSON containers",
+                    _ => " JSON tokens",
+                };
                 let mut why = crate::OpenApiDiagnostic::failure(
-                    Message::from("The response with status ")
+                    Message::from("Decoding the response with status ")
                         .value(status)
                         .fixed(" exceeds ")
                         .fixed(limit)
-                        .fixed("."),
-                    Remedy::implementation_limit(limit),
+                        .fixed(" (maximum ")
+                        .value(maximum)
+                        .fixed(bound)
+                        .fixed(")."),
+                    if fixed {
+                        Remedy::service(match limit {
+                            "JsonLimits.max_depth" => "the nesting of the response body",
+                            _ => "the size of the response body",
+                        })
+                    } else {
+                        Remedy::implementation_limit(limit)
+                    },
                 );
                 why.limit = Some(limit);
                 return (InvocationError::execution_failed(), Some(why));
@@ -432,14 +448,14 @@ impl Output {
         // names again must not impose a smaller bound on a mapped response.
         let mut limits = JsonLimits::default();
         limits.max_nodes = limits.max_nodes.max(text.len());
-        JsonValue::parse_with_limits(text, limits).map_err(sdk_value_error)
+        JsonValue::parse_with_limits(text, limits).map_err(|error| sdk_value_error(error, limits))
     }
 }
-fn sdk_value_error(error: openbindings::InputError) -> Unread {
+fn sdk_value_error(error: openbindings::InputError, limits: JsonLimits) -> Unread {
     match error.code() {
-        "byte-limit" => Unread::Bound("JsonLimits.max_bytes"),
-        "depth-limit" => Unread::Bound("JsonLimits.max_depth"),
-        "node-limit" => Unread::Bound("JsonLimits.max_nodes"),
+        "byte-limit" => Unread::Bound("JsonLimits.max_bytes", limits.max_bytes),
+        "depth-limit" => Unread::Bound("JsonLimits.max_depth", limits.max_depth),
+        "node-limit" => Unread::Bound("JsonLimits.max_nodes", limits.max_nodes),
         _ => InvocationError::execution_failed().into(),
     }
 }
@@ -610,7 +626,7 @@ fn value(
                 Remedy::service("the response charset"),
             )
         })?;
-        JsonValue::string(text).map_err(sdk_value_error)
+        JsonValue::string(text).map_err(|error| sdk_value_error(error, JsonLimits::default()))
     } else {
         base64(content)
     }
@@ -779,14 +795,18 @@ fn json(content: &[u8], limits: &Limits) -> Result<JsonValue, Unread> {
     json_limits.max_depth = limits.depth.min(sdk.max_depth);
     json_limits.max_nodes = values.saturating_mul(2);
     let value = JsonValue::parse_with_limits(content, json_limits).map_err(|e| match e.kind() {
-        InputErrorKind::Limit => Unread::Bound(match e.code() {
-            "byte-limit" if limits.body_bytes <= sdk.max_bytes => "limits.body_bytes",
-            "byte-limit" => "JsonLimits.max_bytes",
-            "depth-limit" if limits.depth <= sdk.max_depth => "limits.depth",
-            "depth-limit" => "JsonLimits.max_depth",
-            "node-limit" => return Unread::ValueLimit(values),
-            _ => return InvocationError::execution_failed().into(),
-        }),
+        InputErrorKind::Limit => match e.code() {
+            "byte-limit" if limits.body_bytes <= sdk.max_bytes => {
+                Unread::Bound("limits.body_bytes", limits.body_bytes)
+            }
+            "byte-limit" => Unread::Bound("JsonLimits.max_bytes", sdk.max_bytes),
+            "depth-limit" if limits.depth <= sdk.max_depth => {
+                Unread::Bound("limits.depth", limits.depth)
+            }
+            "depth-limit" => Unread::Bound("JsonLimits.max_depth", sdk.max_depth),
+            "node-limit" => Unread::ValueLimit(values),
+            _ => InvocationError::execution_failed().into(),
+        },
         _ => Unread::MalformedJson(
             Message::from("the JSON content is not well-formed JSON: it fails at line ")
                 .value(e.line())
@@ -948,16 +968,16 @@ fn base64(content: &[u8]) -> Result<JsonValue, Unread> {
         .div_ceil(3)
         .checked_mul(4)
         .and_then(|n| n.checked_add(2))
-        .ok_or(Unread::Bound("JsonLimits.max_bytes"))?;
+        .ok_or(Unread::Bound("JsonLimits.max_bytes", limits.max_bytes))?;
     if length > limits.max_bytes {
-        return Err(Unread::Bound("JsonLimits.max_bytes"));
+        return Err(Unread::Bound("JsonLimits.max_bytes", limits.max_bytes));
     }
     let mut out = Vec::with_capacity(length);
     out.push(b'"');
     base64_into(content, &mut out);
     out.push(b'"');
     JsonValue::parse_owned_with_limits(out, limits)
-        .map_err(|_| Unread::Bound("JsonLimits.max_bytes"))
+        .map_err(|_| Unread::Bound("JsonLimits.max_bytes", limits.max_bytes))
 }
 fn base64_into(content: &[u8], out: &mut Vec<u8>) {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

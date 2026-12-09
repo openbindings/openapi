@@ -43,6 +43,9 @@ impl Unacted {
         }
     }
 }
+const MEMBERS: &str = "the member is undefined. The defined members are path, method, media, partMedia, responseMedia, input, output, failure and members beginning x-";
+const INPUT_SHAPE: &str = "the input location must be an object of parameter slots. The map uses path, query, header and cookie objects keyed by parameter name, and one body slot. Each slot names an input member or gives a {\"const\": value} literal, and body also accepts \"*\". Header names must be distinct ignoring case";
+const OUTPUT_SHAPE: &str = "output header slots must form an object of field names mapped to output member names. Field names are HTTP tokens distinct ignoring case. The body slot takes an output member's name or \"*\", and no output member may be named twice";
 const NOT_OBJECT: Unacted = Unacted::invalid("the binding data is not an object", "");
 const NAME: Unacted = Unacted::invalid("a member name holds an unpaired surrogate", "");
 const PATH: Unacted = Unacted::invalid(
@@ -232,7 +235,7 @@ impl<'a> OutputMap<'a> {
                     for field in slot
                         .value
                         .members()
-                        .ok_or_else(|| invalid_header("output header slots must form an object"))?
+                        .ok_or_else(|| invalid_header(OUTPUT_SHAPE))?
                     {
                         let name = field.name.as_str().ok_or_else(|| {
                             invalid_header("an output header name has an unpaired surrogate")
@@ -373,7 +376,7 @@ impl<'a> BindingData<'a> {
                     _ => return Err(FAILURE),
                 },
                 _ if name.starts_with("x-") => {}
-                _ => return Err(Unacted::member("the member is undefined", "", name)),
+                _ => return Err(Unacted::member(MEMBERS, "", name)),
             }
         }
         let (Some(path), Some(method)) = (path, method) else {
@@ -455,10 +458,7 @@ fn member_map(map: JsonRef<'_>) -> Result<(), Unacted> {
             continue;
         }
         let mut slots = BTreeSet::new();
-        let parameters = member
-            .value
-            .members()
-            .ok_or_else(|| invalid("the input location must be an object of parameter slots"))?;
+        let parameters = member.value.members().ok_or_else(|| invalid(INPUT_SHAPE))?;
         for slot in parameters {
             let parameter = slot
                 .name
@@ -586,7 +586,7 @@ mod tests {
         // An invalid member outranks an expression.
         assert_eq!(
             read(r#"{"path":"/a","method":"get","output":"$","other":1}"#),
-            Err(Unacted::member("the member is undefined", "", "other"))
+            Err(Unacted::member(MEMBERS, "", "other"))
         );
     }
 

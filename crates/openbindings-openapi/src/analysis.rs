@@ -936,13 +936,13 @@ fn source_members(value: JsonRef<'_>) -> Result<(), Error> {
         Error::new(
             ErrorKind::InvalidInput,
             "expected-object",
-            crate::Remedy::source_data("/data"),
+            crate::Remedy::source_data(""),
         )
     })?;
     let mut names = BTreeSet::new();
     for (index, member) in members.enumerate() {
         let name = member.name.as_str().ok_or_else(|| {
-            Error::new(ErrorKind::InvalidInput, "invalid-member-name", Remedy::source_data("/data").stated())
+            Error::new(ErrorKind::InvalidInput, "invalid-member-name", Remedy::source_data("").stated())
                 .with_message(Message::from("Source data member ")
                     .value(index + 1)
                     .fixed(" has an unpaired surrogate in its name (OA31-010). Replace it with a Unicode scalar value."))
@@ -1381,6 +1381,9 @@ pub(crate) fn admit(
     let edition = document.edition();
     if edition.as_ref().ok() != Some(&kind.edition()) {
         use dynamic_openapi_client::diagnostics::VersionReason;
+        let declared_kind = Kind::ALL
+            .into_iter()
+            .find(|known| edition.as_ref().ok() == Some(&known.edition()));
         let mut cause = match edition.err().as_ref().and_then(Diagnostic::reason) {
             Some(DiagnosticReason::Version(VersionReason::Missing)) => {
                 Message::from("The entry document lacks /openapi")
@@ -1398,19 +1401,24 @@ pub(crate) fn admit(
                 None => Message::from("The entry document declares a Swagger version at /swagger"),
             },
         };
-        cause = cause
-            .fixed(". Supply a description of kind ")
-            .value(kind.label())
-            .fixed(if embedded.is_none() {
-                " for that URI."
-            } else {
-                "."
-            });
+        if let Some(declared_kind) = declared_kind {
+            cause = cause
+                .fixed(". Use source kind ")
+                .fixed(declared_kind.label())
+                .fixed(" or supply a description of kind ");
+        } else {
+            cause = cause.fixed(". A 3.0 description takes local.openapi-3.0.r3 and a 3.1 description takes local.openapi-3.1.r3. Supply a description of kind ");
+        }
+        cause = cause.fixed(kind.label()).fixed(if embedded.is_none() {
+            " for that URI."
+        } else {
+            "."
+        });
         return Err(entry_error(
             Error::new(
                 ErrorKind::InvalidInput,
                 "unqualified-description",
-                Remedy::description("/openapi").stated(),
+                Remedy::description("").stated(),
             )
             .with_message(cause),
         ));
@@ -1768,15 +1776,25 @@ fn admission_cause(
         Code::ResourceLayoutRequired => {
             "needs a resource layout for the expected OpenAPI object kind"
         }
-        _ => "failed admission",
+        Code::ResourceUnavailable => "requires resource bytes that have not been supplied",
+        Code::ConflictingObjectContext => {
+            "assigns incompatible OpenAPI object kinds to one declaration"
+        }
+        Code::ReferencedEditionMismatch => {
+            "references a declaration from an incompatible OpenAPI edition"
+        }
+        Code::InvalidResourceUri => "has a resource URI that does not meet admission rules",
+        Code::UnsupportedVersion => "declares an OpenAPI version the adapter does not implement",
+        Code::InvalidDeclaration => "has a declaration with invalid structure or missing fields",
+        Code::UnsupportedSchema => "uses schema semantics outside the implemented dialect",
+        _ => {
+            return (
+                Message::from(subject).fixed(": ").value(diagnostic),
+                fallback.to_owned(),
+            );
+        }
     };
     let mut cause = Message::from(subject).fixed(" ").fixed(failure);
-    if failure == "failed admission" {
-        cause = cause
-            .fixed(" (")
-            .value(format_args!("{:?}", diagnostic.code()))
-            .fixed(")");
-    }
     if let Some(DiagnosticReason::YamlSyntax { message }) = diagnostic.reason() {
         cause = cause.fixed(": ").value(message);
     }
@@ -1835,21 +1853,20 @@ pub(crate) fn stopped(diagnostic: &Diagnostic, code: &'static str) -> Option<Err
             ..Error::limited(code, setting, "description analysis", *maximum, *actual)
         });
     }
-    let name = setting
-        .or_else(|| diagnostic.setting())
-        .unwrap_or("description analysis limits");
+    let (cause, remedy) = if diagnostic.setting() == Some("source_identities") {
+        (
+            "The client exhausted its source identifier counter (the maximum platform-sized unsigned integer) while assigning the description an identity.",
+            Remedy::implementation("additional source identities"),
+        )
+    } else {
+        (
+            "A client resource bound stopped description analysis. The client did not identify which resource was exhausted.",
+            Remedy::implementation("description analysis with named resource bounds"),
+        )
+    };
     Some(Error {
         refusal_class: Some(crate::RefusalClass::NotSupported),
-        ..Error::new(
-            ErrorKind::Limit,
-            code,
-            Remedy::implementation_limit(name.to_owned()),
-        )
-        .with_message(
-            Message::from("Description analysis reached ")
-                .value(name)
-                .fixed("."),
-        )
+        ..Error::new(ErrorKind::Limit, code, remedy).with_message(cause.into())
     })
 }
 /// A client diagnostic of the caller's cancellation, as this adapter's.
@@ -2403,7 +2420,7 @@ pub(crate) fn unusable_parameter(
     operation: &Operation,
     reason: &str,
     control: &dyn WorkControl,
-) -> Result<Option<(&'static str, Message)>, Error> {
+) -> Result<Option<(&'static str, Message, String)>, Error> {
     use crate::stop::quoted;
     if !matches!(
         reason,
@@ -2436,7 +2453,11 @@ pub(crate) fn unusable_parameter(
                         .fixed(" cannot be sent because ")
                         .fixed(UNSENT_DEEP_OBJECT.why)
                         .fixed(".");
-                    return Ok(Some((UNSENT_DEEP_OBJECT.rule, said)));
+                    return Ok(Some((
+                        UNSENT_DEEP_OBJECT.rule,
+                        said,
+                        raw.location().pointer,
+                    )));
                 }
                 Some("spaceDelimited" | "pipeDelimited") if explode => return Ok(None),
                 _ => continue,
@@ -2454,7 +2475,11 @@ pub(crate) fn unusable_parameter(
                 .fixed(" cannot be sent: ")
                 .fixed(why.why)
                 .fixed(".");
-                return Ok(Some((why.rule, said)));
+                return Ok(Some((
+                    why.rule,
+                    said,
+                    param.resolved().target.location().pointer,
+                )));
             }
         } else if param.required()
             && let Some(declared) = param.resolved().target.get("content")
@@ -2467,7 +2492,11 @@ pub(crate) fn unusable_parameter(
                 .fixed(" cannot be sent because ")
                 .fixed(why.why)
                 .fixed(".");
-            return Ok(Some((why.rule, said)));
+            return Ok(Some((
+                why.rule,
+                said,
+                param.resolved().target.location().pointer,
+            )));
         }
     }
     Ok(None)
@@ -2745,7 +2774,7 @@ pub(crate) fn unusable_security(
     operation: &Operation,
     reason: &str,
     control: &dyn WorkControl,
-) -> Result<Option<Message>, Error> {
+) -> Result<Option<(Message, String)>, Error> {
     use crate::stop::quoted;
     check(control)?;
     let Ok(d) = operation.describe() else {
@@ -2777,10 +2806,41 @@ pub(crate) fn unusable_security(
     }
     let mut seen = BTreeSet::new();
     let mut said = Vec::new();
+    let mut pointer = None;
     for (alternative, defects) in &security {
         check(control)?;
         if !seen.insert(alternative.schemes.keys().collect::<Vec<_>>()) {
             continue;
+        }
+        if pointer.is_none() {
+            pointer = defects.iter().find_map(|defect| {
+                let scheme = match defect {
+                    Defect::Excluded(name, _)
+                    | Defect::Certificate(name)
+                    | Defect::Undefined30(name)
+                    | Defect::Undefined(name)
+                    | Defect::KeyName(name)
+                    | Defect::KeyHeader(name, _) => name,
+                    Defect::Parameter(location, name) => {
+                        let name = if *location == "header" {
+                            name.to_ascii_lowercase()
+                        } else {
+                            name.clone()
+                        };
+                        let parameter = declared.get(&(*location, name))?;
+                        return d
+                            .parameters
+                            .iter()
+                            .find(|p| p.name() == *parameter)
+                            .map(|p| p.resolved().target.location().pointer);
+                    }
+                    Defect::Shared(_, _) => alternative.schemes.keys().next()?,
+                };
+                Some(format!(
+                    "/components/securitySchemes/{}",
+                    crate::request::pointer_token(scheme)
+                ))
+            });
         }
         let names = Message::list(alternative.schemes.keys().map(|n| quoted(n)), " and ");
         let phrases: Vec<Message> = defects.iter().map(Defect::phrase).collect();
@@ -2791,11 +2851,12 @@ pub(crate) fn unusable_security(
                 .part(&Message::join(phrases, ", and ")),
         );
     }
-    Ok(Some(
+    Ok(Some((
         Message::default()
             .part(&Message::join(said, "; "))
             .fixed("."),
-    ))
+        pointer.unwrap_or_else(|| "/components/securitySchemes".into()),
+    )))
 }
 
 /// Header names an API key cannot be sent at: connection-specific fields, framing and
@@ -2953,15 +3014,15 @@ mod tests {
                 assert_eq!(
                     error.remedy().unwrap().kind(),
                     if diagnosis == Code::Limit {
-                        "implementationLimit"
+                        "implementation"
                     } else {
                         "description"
                     }
                 );
                 assert!(error.to_string().contains(match diagnosis {
-                    Code::Limit => "reached description analysis limits",
+                    Code::Limit => "did not identify which resource was exhausted",
                     Code::MissingReference => "whose target is absent",
-                    _ => "ResourceUnavailable",
+                    _ => "requires resource bytes that have not been supplied",
                 }));
             }
         }

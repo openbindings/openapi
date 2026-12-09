@@ -44,7 +44,8 @@ impl Ord for Fact {
 pub(crate) struct Needs {
     /// One sentence per source location and cause, including the keyword pointer.
     facts: BTreeSet<Fact>,
-    pointers: BTreeSet<String>,
+    first_pointer: Option<String>,
+    omitted_constraint: bool,
     bundling_requested: bool,
     /// Fragment-free resource names at unresolved external edges.
     pub(crate) resources: BTreeSet<String>,
@@ -74,7 +75,7 @@ impl Needs {
         };
         let at = reference.location().pointer;
         let pointer = crate::stop::quoted(&at);
-        self.pointers.insert(at);
+        self.first_pointer.get_or_insert(at);
         let reason = if let Some(uri) = diagnostic
             .resource_need()
             .filter(|need| need.kind() == ResourceNeedKind::Bytes)
@@ -122,7 +123,7 @@ impl Needs {
         let root = schema.schema_resource_root();
         let at = reference.location().pointer;
         let pointer = crate::stop::quoted(&at);
-        self.pointers.insert(at);
+        self.first_pointer.get_or_insert(at);
         // A private schema base has no URI the client can give the host in a
         // Bytes need. Keep the fragment-free name from the authored reference.
         if diagnostic.code() == Code::MissingReference
@@ -179,7 +180,7 @@ impl Needs {
     }
 
     pub fn text_parameter(&mut self, pointer: &str) {
-        self.pointers.insert(pointer.to_owned());
+        self.first_pointer.get_or_insert_with(|| pointer.to_owned());
         self.fact(
             Message::from("Pull left out the text parameter's schema at ")
                 .value(crate::stop::quoted(pointer))
@@ -187,7 +188,8 @@ impl Needs {
         );
     }
     pub fn omitted(&mut self, pointer: &str) {
-        self.pointers.insert(pointer.to_owned());
+        self.omitted_constraint = true;
+        self.first_pointer.get_or_insert_with(|| pointer.to_owned());
         self.fact(
             Message::from("Pull left out the schema constraint at ")
                 .value(crate::stop::quoted(pointer))
@@ -196,7 +198,10 @@ impl Needs {
     }
     pub fn extend(&mut self, other: &Self) {
         self.facts.extend(other.facts.iter().cloned());
-        self.pointers.extend(other.pointers.iter().cloned());
+        if self.first_pointer.is_none() {
+            self.first_pointer.clone_from(&other.first_pointer);
+        }
+        self.omitted_constraint |= other.omitted_constraint;
         self.bundling_requested |= other.bundling_requested;
         self.resources.extend(other.resources.iter().cloned());
     }
@@ -210,8 +215,14 @@ impl Needs {
     pub fn bundling_requested(&self) -> bool {
         self.bundling_requested
     }
+    pub fn deciding_pointer(&mut self, pointer: String) {
+        self.first_pointer = Some(pointer);
+    }
     pub fn pointer(&self) -> Option<&str> {
-        self.pointers.first().map(String::as_str)
+        self.first_pointer.as_deref()
+    }
+    pub fn omitted_constraint(&self) -> bool {
+        self.omitted_constraint
     }
     pub fn sentence(&self) -> Option<Message> {
         (!self.facts.is_empty()).then(|| Message::join(self.facts.iter().map(|f| f.0.clone()), " "))

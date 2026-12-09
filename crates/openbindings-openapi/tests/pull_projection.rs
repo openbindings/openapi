@@ -2747,7 +2747,7 @@ async fn only_wildcards_elected_as_json_have_the_same_groupable_notice_on_pull_a
             ("get_d", None),
         ] {
             let current = entry(&check, &format!("{key}.api"));
-            let expected = range.map(|r| format!(r#"The only success media is "{r}". Pull reads the output as application/json and names application/json in Accept."#));
+            let expected = range.map(|r| format!(r#"The only success media is "{r}". Pull reads the output as application/json and names application/json in Accept. Correct binding data at /responseMedia."#));
             for (notes, field) in [
                 (offer.loss_entries(key), "reasonCode"),
                 (

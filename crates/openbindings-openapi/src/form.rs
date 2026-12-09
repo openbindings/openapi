@@ -1262,16 +1262,24 @@ fn plan<'a>(
             || selected(schema, property.as_ref(), rules),
         )
         .map_err(|why| {
-            Unsendable::member(
-                name,
+            let problem = if why.message == PART_MEDIA_REQUIRED.message {
+                ValueProblem::from(why).with_remedy(
+                    crate::Remedy::binding_data(format!(
+                        "/partMedia/{}",
+                        crate::request::pointer_token(name)
+                    ))
+                    .stated(),
+                )
+            } else {
                 part_schema_problem(
                     why,
                     schema,
                     property.as_ref(),
                     value.kind() == JsonKind::Array,
                     rules,
-                ),
-            )
+                )
+            };
+            Unsendable::member(name, problem)
         })?;
         out.push((name, value, plan));
     }

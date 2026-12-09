@@ -276,7 +276,7 @@ impl<T: Slot> KindDescriptor for OpenApi<T> {
                     Error::new(
                         ErrorKind::Unsupported,
                         "unsupported-kind",
-                        crate::Remedy::implementation("the requested kind").stated(),
+                        crate::Remedy::implementation("the requested kind"),
                     )
                 })?;
             describe::<T>(kind, self.options.caller_base_url)

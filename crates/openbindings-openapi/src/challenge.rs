@@ -29,10 +29,9 @@ pub(crate) fn offered(built: Result<InvocationError, InvocationError>) -> Stop {
         Ok(challenge) => Stop::Ended(challenge),
         Err(error) if error.code() == "ERR_REFUSED" => refused_because(
             "challenge-limit",
-            "The context challenge this call needs does not fit within this host's Options.result_bytes, and a challenge is never sent truncated; supply the server and credentials it would ask for in context.".into(),
-
-crate::Remedy::implementation_limit("result_bytes").stated(),
-),
+            "The context challenge this call needs does not fit within this host's Options.result_bytes, and a challenge is never sent truncated.".into(),
+            crate::Remedy::implementation_limit("result_bytes"),
+        ),
         Err(error) => Stop::Ended(error),
     }
 }
@@ -282,10 +281,7 @@ impl Bounded {
     fn envelope(&mut self, cause: &str, remedy: Remedy) -> Result<(), InvocationError> {
         self.raw("{\"message\":")?;
         self.string(&remedy.render(Message::default().value(cause)))?;
-        self.raw(",\"schema\":{\"x-openbindings-openapi-remedy\":")?;
-        serde_json_compat::to_writer(&mut *self, &remedy.details())
-            .map_err(|_| InvocationError::refused())?;
-        self.raw(",")
+        self.raw(",\"schema\":{")
     }
 
     fn raw(&mut self, s: &str) -> Result<(), InvocationError> {
@@ -509,7 +505,6 @@ mod tests {
             schema,
             json!({
                 "title": "Token",
-                "x-openbindings-openapi-remedy": {"kind": "context", "target": "/credentials"},
                 "type": "object",
                 "properties": {
                     "security": {"type": "array", "uniqueItems": true, "minItems": 1, "maxItems": 1, "items": {"enum": ["Token"]}},

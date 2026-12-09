@@ -291,7 +291,7 @@ pub(crate) fn credential_collision(name: &str) -> Stop {
             "(OA31-099); rename that member, or elect another ",
             "alternative with context security.",
         )),
-        crate::Remedy::context("/security"),
+        crate::Remedy::context("/security").stated(),
     )
 }
 
@@ -548,7 +548,7 @@ pub(crate) fn select<'p>(
                     "(OA31-109); elect the anonymous alternative with context ",
                     "security [] where the operation declares one.",
                 )),
-            crate::Remedy::ruled_limit("OA31-109"),
+            crate::Remedy::context("/security").stated(),
         ));
     }
     let alternative = &profile.security[index].schemes;
@@ -574,7 +574,7 @@ pub(crate) fn select<'p>(
     // and a preflight predicts the refusal every call meets.
     check_totals(adds(Some(index)))?;
     for (name, family) in alternative {
-        let value = selected_credential(*family, name, credential(name), &destination.client)?;
+        let value = selected_credential(*family, name, credential(name), destination)?;
         selected.credentials.push((name.as_str(), value));
     }
     Ok(selected)
@@ -584,7 +584,7 @@ fn selected_credential(
     family: Family,
     name: &str,
     value: Option<JsonRef<'_>>,
-    origin: &str,
+    destination: &Destination,
 ) -> Result<Credential, Stop> {
     let value = value.ok_or_else(|| {
         refused_because(
@@ -592,12 +592,16 @@ fn selected_credential(
             Message::from("Context holds no credential for the security scheme ")
                 .value(quoted(name))
                 .fixed(" at the destination."),
-            crate::Remedy::context("/credentials").stated(),
+            crate::Remedy::context(format!(
+                "/credentials/{}/{}",
+                crate::request::pointer_token(&destination.canonical),
+                crate::request::pointer_token(name)
+            )),
         )
     })?;
     // The client releases the credential to the destination origin alone, and checks
     // the actual request target against it.
-    let origins = vec![origin.to_owned()];
+    let origins = vec![destination.client.clone()];
     family.credential(value, origins).ok_or_else(|| {
         refused_because(
             "credential-unsendable",
@@ -606,7 +610,11 @@ fn selected_credential(
                 .fixed(" cannot be sent: ")
                 .fixed(family.unsendable())
                 .fixed(" (OA31-101)."),
-            crate::Remedy::context("/credentials"),
+            crate::Remedy::context(format!(
+                "/credentials/{}/{}",
+                crate::request::pointer_token(&destination.canonical),
+                crate::request::pointer_token(name)
+            )),
         )
     })
 }
@@ -727,13 +735,19 @@ mod tests {
 
     #[test]
     fn an_absent_selected_credential_marks_the_scheme_name() {
-        let Err(Stop::Refused(why)) =
-            selected_credential(Family::Bearer, "clé", None, "https://example.test")
-        else {
+        let Err(Stop::Refused(why)) = selected_credential(
+            Family::Bearer,
+            "clé",
+            None,
+            &Destination::of("https://example.test".into()).unwrap(),
+        ) else {
             panic!("expected credential refusal")
         };
         assert_eq!(why.code(), "credential-absent");
-        assert_eq!(crate::test_reason::refusal_values(&why), [r#""clé""#]);
+        assert_eq!(
+            crate::test_reason::refusal_values(&why),
+            [r#""clé""#, "/credentials/https:~1~1example.test/clé"]
+        );
     }
 
     #[test]

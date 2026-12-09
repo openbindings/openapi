@@ -372,7 +372,7 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                             "second-input",
                             "The call received a second input value. Supply at most one value (OA31-037).".into(),
 
-crate::Remedy::ruled_limit("OA31-037").stated(),
+                            Remedy::input("").stated(),
 ))));
                     }
                     this.value = Some(value);
@@ -453,7 +453,7 @@ crate::Remedy::ruled_limit("OA31-037").stated(),
                             Message::from("The response would require following more than ")
                                 .value(maximum)
                                 .fixed(if maximum == redirect::MAX {
-                                    " redirects, the ceiling for following redirects (OA31-113)."
+                                    " redirects, the ceiling for following redirects (OA31-113). Shorten the service's redirect chain."
                                 } else {
                                     " redirects, exceeding limits.redirects."
                                 }),
@@ -638,7 +638,7 @@ fn admit(request: &BindingRequest) -> Result<(), Stop> {
                 .fixed(" and ")
                 .fixed(crate::KIND_30)
                 .fixed("."),
-            crate::Remedy::implementation("the binding’s kind").stated(),
+            crate::Remedy::implementation("the binding's kind"),
         )
     })?;
     let data = binding.data().ok_or_else(data_absent)?;
@@ -653,7 +653,7 @@ fn data_absent() -> Stop {
         "binding-data-invalid",
         "The binding has no data; the kind requires an object naming the target by path and method (OA31-024).".into(),
 
-crate::Remedy::binding_data("/data"),
+crate::Remedy::binding_data(""),
 )
 }
 
@@ -710,9 +710,9 @@ pub(crate) fn unacted_refusal(data: openbindings::JsonRef<'_>, unacted: Unacted)
         unacted.reason(),
         message,
         if input && !output {
-            Remedy::binding_data("/input").stated()
+            Remedy::binding_data("/input")
         } else if output && !input {
-            Remedy::binding_data("/output").stated()
+            Remedy::binding_data("/output")
         } else {
             Remedy::implementation("JSONata expressions")
         },
@@ -741,8 +741,8 @@ fn elect(
         } else {
             refused_because(
                 "server-needs-base-url",
-                refused.into(),
-                crate::Remedy::implementation("server.baseUrl"),
+                Message::from(refused).fixed(" On a host that accepts it, supply an absolute HTTP(S) URL in context server.baseUrl."),
+                Remedy::context("/server/baseUrl").stated(),
             )
         }
     };
@@ -829,7 +829,7 @@ fn unprofiled(
         Err(_) => Refusal::new(
             code,
             crate::pull::profile_message(code).into(),
-            crate::pull::profile_remedy(p, unit, code),
+            crate::pull::profile_remedy(unit, code),
         )
         .with_class(failure.class),
     }
@@ -932,17 +932,15 @@ fn destination(
         Some(_) if !options.caller_base_url => Err(refused_because(
             "caller-base-url-refused",
             "Context gives server.baseUrl, and this host accepts no base URL of the caller's own; name a declared server with server.url instead.".into(),
-
-crate::Remedy::context("/server/url").stated(),
-)),
+            Remedy::context("/server/url").stated(),
+        )),
         Some((base, written)) => {
             let destination = Destination::of(base.clone()).ok_or_else(|| {
                 refused_because(
                     "base-url-invalid",
                     crate::context::BASE_URL_INVALID.into(),
-
-crate::Remedy::context("/server/baseUrl").stated(),
-)
+                    Remedy::context("/server/baseUrl"),
+                )
             })?;
             let applied = format!("{{\"baseUrl\":{written}}}");
             Ok((destination, Some(applied)))
@@ -1032,7 +1030,7 @@ fn prepare_request<T>(
             data.path,
             "the input's values",
             key,
-            Remedy::input("/path"),
+            native.parameter_remedy("path", None),
         ));
     }
     // The body becomes content under the media type chosen, by the content table's first
@@ -1112,7 +1110,7 @@ fn prepare_request<T>(
     // given.
     let prepared = dynamic_openapi_client::advanced::prepare(input)
         .0
-        .map_err(|diagnostic| unbuildable(&diagnostic))?;
+        .map_err(|diagnostic| unbuildable(&diagnostic, &native))?;
     // The checks made before context was read, on what the client built.
     if templated
         && let Some(key) = concrete_target(prepared.target(), &destination.base, p.concrete_paths())
@@ -1121,7 +1119,7 @@ fn prepare_request<T>(
             data.path,
             "the values given",
             key,
-            Remedy::input("/path"),
+            native.parameter_remedy("path", None),
         ));
     }
     // A header parameter is one field line whose value is visible US-ASCII, space and tab,
@@ -1131,13 +1129,16 @@ fn prepare_request<T>(
         .iter()
         .find(|h| profile.declares("header", h.name()) && !request::ascii_field_value(h.value()))
     {
-        return Err(request::value_unsendable(
+        let lower = header.name().to_ascii_lowercase();
+        let name = profile.declared_name("header", &lower);
+        return Err(request::value_problem(
             "header",
-            profile.declared_name("header", &header.name().to_ascii_lowercase()),
-            "a header carries only a field value: visible US-ASCII characters, space and tab, not beginning or ending with space or tab (OA31-071)",
+            name,
+            "a header carries only a field value: visible US-ASCII characters, space and tab, not beginning or ending with space or tab (OA31-071)".into(),
+            native.parameter_remedy("header", Some(name)),
         ));
     }
-    check_serialized_target(prepared.target())?;
+    check_serialized_target(prepared.target(), &native)?;
     let reauthentication =
         security::reauthenticates(profile, &destination, options).then_some(Reauthentication {
             destination,
@@ -1175,10 +1176,15 @@ fn content<'p>(
     if profile.trace {
         return Err(refused_because(
             analysis::TRACE_UNSENDABLE,
-            "A TRACE request carries no content (OA31-109), and the request gives a body; leave it out.".into(),
-
-crate::Remedy::ruled_limit("OA31-109").stated(),
-));
+            Message::from(
+                "A TRACE request carries no content (OA31-109), and the request gives a body; leave it out.",
+            ),
+            match at {
+                Some(at) => Remedy::input(at.to_owned()),
+                None => Remedy::binding_data("/input/body/const"),
+            }
+            .stated(),
+        ));
     }
     let what = match at {
         Some(_) => "The request gives a body",
@@ -1502,32 +1508,36 @@ pub(crate) fn constant_defects<'d>(
 
 /// The refusal of a request the client cannot build from what it was given, saying what
 /// the client reports and the setting that would admit it, when one would. It names no value.
-fn unbuildable(diagnostic: &dynamic_openapi_client::Diagnostic) -> Stop {
-    use crate::RefusalClass::*;
-    use crate::diagnostics::DiagnosticReason;
+fn unbuildable(
+    diagnostic: &dynamic_openapi_client::Diagnostic,
+    native: &request::Native<'_>,
+) -> Stop {
+    use crate::diagnostics::DiagnosticContext;
+    use dynamic_openapi_client::ParameterLocation;
     let class = unbuildable_class(diagnostic.code(), diagnostic.reason());
-    let limit = crate::diagnostic::client_limit(diagnostic);
-    let remedy = if let Some(setting) = limit.or_else(|| diagnostic.setting()) {
-        Remedy::implementation_limit(setting.to_owned())
-    } else if matches!(
-        diagnostic.reason(),
-        Some(DiagnosticReason::Form(
-            dynamic_openapi_client::form::FormReason::PartMediaRequired
-                | dynamic_openapi_client::form::FormReason::PartMediaMismatch
-        ))
-    ) {
-        Remedy::binding_data("/partMedia")
-    } else {
-        match class {
-            Some(Unusable | Excluded) => Remedy::description(
-                diagnostic
-                    .location()
-                    .map_or_else(String::new, |at| at.pointer.clone()),
-            ),
-            Some(NotSupported) => Remedy::implementation("the request representation"),
-            _ => Remedy::input(""),
+    let remedy = match diagnostic.context() {
+        Some(DiagnosticContext::Parameter { location, name, .. })
+            if matches!(class, Some(crate::RefusalClass::CannotBeSent))
+                || diagnostic.code() == crate::diagnostics::Code::UnsupportedValue =>
+        {
+            let location = match location {
+                ParameterLocation::Path => "path",
+                ParameterLocation::Query => "query",
+                ParameterLocation::Header => "header",
+                ParameterLocation::Cookie => "cookie",
+            };
+            native.parameter_remedy(location, Some(name))
         }
+        _ => crate::diagnostic::preparation_remedy(diagnostic),
     };
+    unbuildable_refusal(diagnostic, class, remedy)
+}
+
+fn unbuildable_refusal(
+    diagnostic: &dynamic_openapi_client::Diagnostic,
+    class: Option<crate::RefusalClass>,
+    remedy: Remedy,
+) -> Stop {
     Refusal::new(
         "request-unbuildable",
         Message::from("Request preparation stopped: ")
@@ -1599,7 +1609,7 @@ fn unbuildable_class(
     }
 }
 
-fn check_serialized_target(target: &str) -> Result<(), Stop> {
+fn check_serialized_target(target: &str, native: &request::Native<'_>) -> Result<(), Stop> {
     // The target URL is the URL Standard's serialization of the URL built, so every host
     // sends the same target. The server URL is already serialized, so a target the parser
     // would still change has a path or query it would change, which cannot be sent.
@@ -1608,7 +1618,7 @@ fn check_serialized_target(target: &str) -> Result<(), Stop> {
             "target-unserialized",
             "The target URL the client built for these values is one the URL parser would still change, so hosts would not all send it alike and it cannot be sent (OA31-091).".into(),
 
-crate::Remedy::input("/path"),
+native.parameter_remedy("path", None),
 ));
     }
     Ok(())
@@ -1654,6 +1664,10 @@ fn collision(path: &str, values: &'static str, key: &str, remedy: Remedy) -> Sto
 mod tests {
     use super::*;
 
+    fn empty_native() -> request::Native<'static> {
+        request::identity(None, &crate::Limits::default()).unwrap()
+    }
+
     #[test]
     fn preparation_checks_the_admitted_media_and_json_representation() {
         let Err(Stop::Refused(media)) = request_media("application/x*y") else {
@@ -1681,7 +1695,7 @@ mod tests {
                 Code::UnsupportedMedia,
                 Some(RefusalClass::NotSupported),
                 "implementation",
-                "the request representation",
+                "the selected request media",
             ),
             (
                 Code::MissingReference,
@@ -1692,12 +1706,13 @@ mod tests {
             (
                 Code::CredentialCollision,
                 Some(RefusalClass::CannotBeSent),
-                "input",
-                "",
+                "context",
+                "/security",
             ),
             (Code::UnsupportedValue, None, "input", ""),
         ] {
-            let Stop::Refused(why) = unbuildable(&crate::Diagnostic::new(code)) else {
+            let Stop::Refused(why) = unbuildable(&crate::Diagnostic::new(code), &empty_native())
+            else {
                 panic!("preparation failed before dispatch");
             };
             assert_eq!(why.class(), class);
@@ -1738,7 +1753,9 @@ mod tests {
 
     #[test]
     fn a_target_that_would_be_reserialized_has_a_fixed_reason() {
-        let Err(Stop::Refused(why)) = check_serialized_target("https://example.test/a b") else {
+        let Err(Stop::Refused(why)) =
+            check_serialized_target("https://example.test/a b", &empty_native())
+        else {
             panic!("expected target refusal")
         };
         assert_eq!(why.code(), "target-unserialized");
@@ -1746,7 +1763,7 @@ mod tests {
             (why.remedy().kind(), why.remedy().target()),
             ("input", "/path")
         );
-        assert!(crate::test_reason::refusal_values(&why).is_empty());
+        assert_eq!(crate::test_reason::refusal_values(&why), ["/path"]);
     }
 
     #[test]
@@ -1758,7 +1775,7 @@ mod tests {
             (Code::MissingReference, Some(RefusalClass::Unusable)),
             (Code::UnsupportedValue, None),
         ] {
-            let Stop::Refused(why) = unbuildable(&Diagnostic::new(code)) else {
+            let Stop::Refused(why) = unbuildable(&Diagnostic::new(code), &empty_native()) else {
                 panic!("expected a preparation refusal")
             };
             assert_eq!(why.class(), expected);
@@ -1780,14 +1797,18 @@ mod tests {
         let diagnostic = dynamic_openapi_client::advanced::prepare(request)
             .0
             .unwrap_err();
-        let Stop::Refused(why) = unbuildable(&diagnostic) else {
+        let Stop::Refused(why) = unbuildable(&diagnostic, &empty_native()) else {
             panic!("expected refusal")
         };
         assert_eq!(why.code(), "request-unbuildable");
         assert_eq!(why.class(), Some(crate::RefusalClass::CannotBeSent));
         assert_eq!(
+            (why.remedy().kind(), why.remedy().target()),
+            ("context", "/server/variables/zone")
+        );
+        assert_eq!(
             crate::test_reason::refusal_values(&why),
-            [diagnostic.to_string().as_str(), "server.variables.zone"]
+            [diagnostic.to_string().as_str(), "/server/variables/zone"]
         );
     }
 }

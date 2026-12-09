@@ -51,6 +51,7 @@ pub(crate) const MEDIA_UNUSABLE: &str = "request-media-unusable";
 /// which makes the body unusable (OA31-079).
 pub(crate) const BODY_DIALECT: &str = "request-body-dialect-unusable";
 pub(crate) const FORM_SCHEMA: &str = "form-property-schema-unusable";
+pub(crate) const FORM_ENCODING: &str = "form-encoding-declaration-unusable";
 pub(crate) const FORM_DECLARATION: &str = "form-schema-declaration-unusable";
 pub(crate) const FORM_MISPLACED_DIALECT: &str = "form-schema-dialect-misplaced";
 /// The reason a target is not offered when every key of its required request body is text
@@ -67,7 +68,7 @@ pub(crate) const FORM_PART: &str = "form-part-unsendable";
 pub(crate) fn form_reason(rule: &str) -> &'static str {
     match rule {
         "OA31-019" => FORM_MISPLACED_DIALECT,
-        "OA31-023" => FORM_DECLARATION,
+        "OA31-023" => FORM_ENCODING,
         "OA31-078" => FORM_CONTENT_TYPE,
         "OA31-083" => FORM_HEADER,
         _ => FORM_PART,
@@ -82,7 +83,7 @@ const MEDIA_EXCLUDED_MESSAGE: &str = "The request body is required and declares 
 /// kind incorporates each rule but OA30-009, its own. A reason several rules decide names
 /// the one that applies to the target ([`analysis::unusable_parameter`]); the rule here is
 /// the first of them. With what the report says.
-const EXCLUSIONS: [(&str, &str, &str); 34] = [
+const EXCLUSIONS: [(&str, &str, &str); 35] = [
     (
         "deep-object-shape-unusable",
         "OA31-059",
@@ -196,6 +197,11 @@ const EXCLUSIONS: [(&str, &str, &str); 34] = [
         "A form property schema makes the required request body unusable (OA31-079).",
     ),
     (
+        FORM_ENCODING,
+        "OA31-023",
+        "A defective form encoding makes the required request body unusable (OA31-023).",
+    ),
+    (
         FORM_DECLARATION,
         "OA31-023",
         "A defective form schema declaration makes the required request body unusable (OA31-023).",
@@ -259,8 +265,10 @@ fn exclusion(reason: &str) -> Option<(&'static str, &'static str)> {
 }
 const CALLER_BASE_URL: &str = " The context member server.baseUrl sets another base URL.";
 const KEY_UNRESOLVED: &str = "No generated operation key is unique for this target; the target is not declared invalid or excluded by a kind rule";
-const COMPARISON: &str =
-    "The operation's schemas could not be compared with what the source offers.";
+const COMPARISON: &str = concat!(
+    "The operation's schemas could not be compared with what the source offers. ",
+    "Schema comparison allows 128 levels of nesting and reserves up to 64 MiB for intermediate storage."
+);
 const CONFLICT: &str =
     "The document already identifies an operation by this key, with other schemas.";
 const SCHEMA_CONFLICT: &str =
@@ -1160,7 +1168,7 @@ impl<'a> Pull<'a> {
                 targets::Bound::Unrecognized => unmatched(
                     "binding-data-unrecognized",
                     "The binding's data is not a target of this kind.",
-                    Remedy::binding_data("/data"),
+                    Remedy::binding_data(""),
                 )?,
                 targets::Bound::Absent => self.absent(
                     &binding,
@@ -1237,7 +1245,7 @@ impl<'a> Pull<'a> {
                             if let Some(rule) = dropped.rule {
                                 details.insert("rule", text(rule)?);
                             }
-                            let remedy = parameter_remedy(unit, dropped, false);
+                            let remedy = parameter_remedy(unit, dropped);
                             details.insert("remedy", Json::serde(&remedy.details()));
                             notices.push(object(BTreeMap::from([
                                 ("code", text(&crate::qualified(projection::PARAMETER_LOSS))?),
@@ -1840,11 +1848,8 @@ impl<'a> Pull<'a> {
         let profile = match unit.pull_profile() {
             Ok(profile) => profile,
             Err(reason) => {
-                return unassessed(
-                    reason.code,
-                    &self.explained(unit, reason.code)?,
-                    profile_remedy(self.prepared, unit, reason.code).stated(),
-                );
+                let (message, remedy) = explained(self.prepared, unit, reason.code, self.control)?;
+                return unassessed(reason.code, &message, remedy);
             }
         };
         if let Some(message) = data.unmatched_response(profile) {
@@ -1910,11 +1915,20 @@ impl<'a> Pull<'a> {
             Some(Err(reason)) => {
                 return match &reason.message {
                     Some(message) => unassessed(reason.code, message, reason.remedy.clone()),
-                    None => unassessed(
-                        reason.code,
-                        &self.explained(unit, reason.code)?,
-                        reason.remedy.clone().stated(),
-                    ),
+                    None => {
+                        let (message, needs) = explain_with_resources(
+                            self.prepared,
+                            unit,
+                            reason.code,
+                            self.control,
+                            false,
+                        )?;
+                        let remedy = needs.resources.first().map_or_else(
+                            || reason.remedy.clone(),
+                            |uri| Remedy::resource(uri.clone()),
+                        );
+                        unassessed(reason.code, &message, remedy)
+                    }
                 };
             }
             None => unreachable!("every available profile has a projection attempt"),
@@ -2415,7 +2429,7 @@ Remedy::binding_data("/responseMedia"),
                     proposal.unassessed(
                         renames::AMBIGUOUS,
                         renames::AMBIGUITY,
-                        Remedy::binding_data("/data").stated(),
+                        Remedy::obi_document("/schemas").stated(),
                     );
                     return Ok((leaves, false));
                 }
@@ -2424,7 +2438,7 @@ Remedy::binding_data("/responseMedia"),
                         proposal.unassessed(
                             "comparison-unavailable",
                             COMPARISON,
-                            Remedy::implementation_limit("schema comparison limits"),
+                            Remedy::implementation("comparison of the held and offered schemas"),
                         );
                         return Ok((leaves, false));
                     }
@@ -2442,7 +2456,7 @@ Remedy::binding_data("/responseMedia"),
                 proposal.unassessed(
                     "comparison-unavailable",
                     COMPARISON,
-                    Remedy::implementation_limit("schema comparison limits"),
+                    Remedy::implementation("comparison of the held and offered schemas"),
                 );
                 return Ok((leaves, false));
             }
@@ -2478,7 +2492,7 @@ Remedy::binding_data("/responseMedia"),
                 proposal.unassessed(
                     renames::AMBIGUOUS,
                     renames::AMBIGUITY,
-                    Remedy::binding_data("/data").stated(),
+                    Remedy::obi_document("/schemas").stated(),
                 );
                 return Ok((kept, false));
             }
@@ -2486,8 +2500,11 @@ Remedy::binding_data("/responseMedia"),
                 if !notes.is_empty() {
                     proposal.unassessed(
                         "comparison-around-members-unavailable",
-                        "Pull could not compare the schemas around the unjudged members.",
-                        Remedy::implementation_limit("schema comparison limits"),
+                        concat!(
+                            "Pull could not compare the schemas around the unjudged members. ",
+                            "Schema comparison allows 128 levels of nesting and reserves up to 64 MiB for intermediate storage."
+                        ),
+                        Remedy::implementation("comparison of the held and offered schemas"),
                     );
                 } else {
                     let message = if output {
@@ -2734,7 +2751,7 @@ Remedy::binding_data("/responseMedia"),
                     key,
                     unit,
                     failure.code,
-                    profile_remedy(self.prepared, unit, failure.code),
+                    profile_remedy(unit, failure.code),
                 );
             }
             (Ok(_), Some(Ok(projection))) => projection,
@@ -2762,7 +2779,7 @@ Remedy::binding_data("/responseMedia"),
                 "binding-key-occupied",
                 &message,
                 unit,
-                Remedy::binding_data(format!(
+                Remedy::obi_document(format!(
                     "/bindings/{}",
                     crate::request::pointer_token(&binding_key)
                 )),
@@ -2807,7 +2824,9 @@ Remedy::binding_data("/responseMedia"),
                                 "comparison-unavailable",
                                 COMPARISON,
                                 unit,
-                                Remedy::implementation_limit("schema comparison limits"),
+                                Remedy::implementation(
+                                    "comparison of the held and offered schemas",
+                                ),
                             );
                         }
                     }
@@ -2849,7 +2868,9 @@ Remedy::binding_data("/responseMedia"),
                                 "comparison-unavailable",
                                 COMPARISON,
                                 unit,
-                                Remedy::implementation_limit("schema comparison limits"),
+                                Remedy::implementation(
+                                    "comparison of the held and offered schemas",
+                                ),
                             );
                         }
                     }
@@ -2908,9 +2929,6 @@ Remedy::binding_data("/responseMedia"),
                 entries.push(input_notice(note, data.view(), "reasonCode")?);
             }
             for (code, mut message) in notes {
-                if code == "relative-server-url" && self.options.caller_base_url {
-                    message.push_str(CALLER_BASE_URL);
-                }
                 if code == "request-media-chosen" {
                     message.push_str(
                         " Set the binding's media to another declared concrete type to use it.",
@@ -3001,7 +3019,7 @@ Remedy::binding_data("/responseMedia"),
                         if let Some(rule) = parameter.rule {
                             details.insert("rule", text(rule)?);
                         }
-                        let remedy = parameter_remedy(unit, parameter, constant);
+                        let remedy = parameter_remedy(unit, parameter);
                         details.insert("remedy", Json::serde(&remedy.details()));
                         entries.push(object(BTreeMap::from([
                             ("reasonCode", text(&crate::qualified(code))?),
@@ -3105,19 +3123,30 @@ Remedy::binding_data("/responseMedia"),
                                 Remedy::binding_data("/output/header")
                             }
                         }
-                        projection::SERVER_LOSS => Remedy::context("/server/baseUrl").stated(),
+                        projection::SERVER_LOSS => Remedy::context("/server/baseUrl"),
                         projection::MEDIA_LOSS => {
-                            Remedy::description(format!("{}/responses", unit.source_ref))
+                            Remedy::implementation("projection of the declared response media")
+                        }
+                        projection::SCHEMA_LOSS
+                            if needs.as_ref().is_some_and(|n| n.omitted_constraint()) =>
+                        {
+                            Remedy::implementation("projection of the omitted schema constraint")
                         }
                         projection::SCHEMA_LOSS => {
                             needs.as_ref().and_then(|n| n.pointer()).map_or_else(
-                                || Remedy::description(unit.source_ref.clone()),
+                                || Remedy::implementation("projection of the omitted schema"),
                                 |at| Remedy::description(at.to_owned()),
                             )
                         }
-                        _ => Remedy::description(unit.source_ref.clone()).stated(),
+                        projection::CALLBACKS_LOSS => Remedy::implementation("OpenAPI callbacks"),
+                        _ => unreachable!("separately reported projection losses"),
                     });
                 if let Some(needs) = needs {
+                    if needs.omitted_constraint()
+                        && let Some(pointer) = needs.pointer()
+                    {
+                        details.insert("declaration", text(pointer)?);
+                    }
                     self.missing_files.extend(needs.resources.iter().cloned());
                 }
                 details.insert("remedy", Json::serde(&remedy.details()));
@@ -3170,7 +3199,7 @@ Remedy::binding_data("/responseMedia"),
         if let Some(output) = &projection.output {
             offered.insert("output", Json(output.clone()));
         }
-        let remedy = Remedy::binding_data(format!(
+        let remedy = Remedy::obi_document(format!(
             "/operations/{}",
             crate::request::pointer_token(existing.key())
         ));
@@ -3197,7 +3226,7 @@ Remedy::binding_data("/responseMedia"),
             .map(|r| r.schema.clone())
             .unwrap_or_else(|| "{}".into());
         self.room(offered.len())?;
-        let remedy = Remedy::binding_data(format!(
+        let remedy = Remedy::obi_document(format!(
             "/schemas/{}",
             crate::request::pointer_token(schema)
         ));
@@ -3220,10 +3249,6 @@ Remedy::binding_data("/responseMedia"),
     /// declarations show of it: the parameter a list holds twice, what makes each security
     /// alternative unusable, and what the declarations it depends on need that this
     /// implementation was not given.
-    fn explained(&self, unit: &analysis::Unit, reason: &str) -> Result<Message, Error> {
-        explained(self.prepared, unit, reason, self.control)
-            .map(|(message, remedy)| remedy.render(message))
-    }
     fn omit_profile(
         &mut self,
         key: Option<&str>,
@@ -3234,10 +3259,22 @@ Remedy::binding_data("/responseMedia"),
         let (message, needs) =
             explain_with_resources(self.prepared, unit, reason, self.control, true)?;
         self.missing_files.extend(needs.resources.iter().cloned());
-        let remedy = needs
-            .resources
-            .first()
-            .map_or(remedy, |uri| Remedy::resource(uri.clone()));
+        let remedy = if let Some(uri) = needs.resources.first() {
+            Remedy::resource(uri.clone())
+        } else if let Some(pointer) = needs.pointer().filter(|_| {
+            matches!(
+                reason,
+                "header-parameter-unusable"
+                    | "content-parameter-unusable"
+                    | "parameter-style-unusable"
+                    | "security-alternative-unusable"
+                    | "security-scheme-excluded"
+            )
+        }) {
+            Remedy::description(pointer.to_owned())
+        } else {
+            remedy
+        };
         self.omit_with_details(
             key,
             reason,
@@ -3345,7 +3382,7 @@ Remedy::binding_data("/responseMedia"),
         {
             return Ok(rule);
         }
-        if let Some((rule, _)) =
+        if let Some((rule, _, _)) =
             analysis::unusable_parameter(&unit.operation, reason, self.control)?
         {
             return Ok(rule);
@@ -3560,7 +3597,7 @@ Remedy::binding_data("/responseMedia"),
                     unassessed(
                         renames::AMBIGUOUS,
                         &message,
-                        Remedy::binding_data("/data").stated(),
+                        Remedy::obi_document("/schemas").stated(),
                     )?,
                 ));
                 continue;
@@ -3582,7 +3619,7 @@ Remedy::binding_data("/responseMedia"),
                         unassessed(
                             renames::AMBIGUOUS,
                             renames::AMBIGUITY,
-                            Remedy::binding_data("/data").stated(),
+                            Remedy::obi_document("/schemas").stated(),
                         )?,
                     ));
                     continue;
@@ -3602,7 +3639,7 @@ Remedy::binding_data("/responseMedia"),
                 Verdict::Unassessed => unassessed(
                     "comparison-unavailable",
                     COMPARISON,
-                    Remedy::implementation_limit("schema comparison limits"),
+                    Remedy::implementation("comparison of the held and offered schemas"),
                 )?,
                 Verdict::Different => {
                     let (schema, refs) = if let Some(side) = &renamed {
@@ -3720,7 +3757,7 @@ Remedy::binding_data("/responseMedia"),
                 (
                     "message",
                     text(&format!(
-                        "The webhook {} describes requests the API makes. Only a Paths operation can be a binding target (OA31-025).",
+                        "The webhook {} describes requests the API makes. Only a Paths operation can be a binding target (OA31-025). Use an operation declared under paths.",
                         crate::stop::quoted(name)
                     ))?,
                 ),
@@ -3823,8 +3860,19 @@ pub(crate) fn explained(
         || {
             if reason == crate::server::URL_UNUSABLE && prepared.caller_base_url {
                 Remedy::context("/server/baseUrl").stated()
+            } else if let Some(pointer) = needs.pointer().filter(|_| {
+                matches!(
+                    reason,
+                    "header-parameter-unusable"
+                        | "content-parameter-unusable"
+                        | "parameter-style-unusable"
+                        | "security-alternative-unusable"
+                        | "security-scheme-excluded"
+                )
+            }) {
+                Remedy::description(pointer.to_owned())
             } else {
-                profile_remedy(prepared, unit, reason)
+                profile_remedy(unit, reason)
             }
         },
         |uri| Remedy::resource(uri.clone()),
@@ -3841,7 +3889,7 @@ fn explain_with_resources(
 ) -> Result<(Message, crate::needs::Needs), Error> {
     let document = &prepared.document;
     let operation = &unit.operation;
-    let needs = crate::needs::of_target(document, operation, prepared.kind, control)?;
+    let mut needs = crate::needs::of_target(document, operation, prepared.kind, control)?;
     if reason == "operation-description-unavailable"
         && let Some(cause) = needs.sentence()
     {
@@ -3930,7 +3978,7 @@ fn explain_with_resources(
             } else if let Ok(d) = operation.describe()
                 && let Some(said) = analysis::unmatched_template(operation.path(), &d.parameters)
             {
-                add(&said);
+                return Ok((said, needs));
             }
         }
         "cookie-array-unusable" => {
@@ -3980,13 +4028,17 @@ fn explain_with_resources(
             }
         }
         "security-alternative-unusable" | "security-scheme-excluded" | "security-unimplemented" => {
-            if let Some(said) = analysis::unusable_security(document, operation, reason, control)? {
+            if let Some((said, pointer)) =
+                analysis::unusable_security(document, operation, reason, control)?
+            {
                 add(&said);
+                needs.deciding_pointer(pointer);
             }
         }
         _ => {}
     }
-    if let Some((_, said)) = analysis::unusable_parameter(operation, reason, control)? {
+    if let Some((_, said, pointer)) = analysis::unusable_parameter(operation, reason, control)? {
+        needs.deciding_pointer(pointer);
         return Ok((said, needs));
     }
     // The request media or form at fault, by the target's profile.
@@ -4005,6 +4057,11 @@ fn explain_with_resources(
                     .form_defect(None, None)
                     .filter(|d| d.rule == "OA31-019")
                 {
+                    return Ok((defect.sentence, needs));
+                }
+            }
+            FORM_ENCODING => {
+                if let Some(defect) = body.form_defect(None, None) {
                     return Ok((defect.sentence, needs));
                 }
             }
@@ -4052,11 +4109,7 @@ fn explain_with_resources(
 const WEBHOOK_RULE: &str = "OA31-025";
 
 /// The declaration or setting that a refusal about this target asks the reader to change.
-pub(crate) fn profile_remedy(
-    prepared: &analysis::Prepared,
-    unit: &analysis::Unit,
-    reason: &str,
-) -> Remedy {
+pub(crate) fn profile_remedy(unit: &analysis::Unit, reason: &str) -> Remedy {
     if let Ok(profile) = unit.pull_profile()
         && let Some(body) = &profile.body
     {
@@ -4068,14 +4121,11 @@ pub(crate) fn profile_remedy(
         }
         if matches!(
             reason,
-            FORM_CONTENT_TYPE | FORM_HEADER | FORM_PART | FORM_DECLARATION | FORM_MISPLACED_DIALECT
+            FORM_CONTENT_TYPE | FORM_HEADER | FORM_PART | FORM_ENCODING | FORM_MISPLACED_DIALECT
         ) && let Some(defect) = body.form_defect(None, None)
         {
             return defect.remedy;
         }
-    }
-    if reason == crate::server::URL_UNUSABLE && prepared.caller_base_url {
-        return Remedy::context("/server/baseUrl").stated();
     }
     if let Some(remedy) = unit
         .pull_profile()
@@ -4094,9 +4144,7 @@ pub(crate) fn profile_remedy(
             .rsplit_once('/')
             .map_or(unit.source_ref.as_str(), |(path, _)| path)
             .to_owned(),
-        crate::server::URL_UNUSABLE => {
-            return Remedy::description(format!("{}/servers", unit.source_ref)).stated();
-        }
+        crate::server::URL_UNUSABLE => format!("{}/servers", unit.source_ref),
         "operation-responses-absent" | "response-declaration-unusable" => {
             format!("{}/responses", unit.source_ref)
         }
@@ -4108,7 +4156,7 @@ pub(crate) fn profile_remedy(
             return Remedy::implementation("the declared server profile");
         }
         "security-alternative-unusable" | "security-scheme-excluded" => {
-            return Remedy::description("/components/securitySchemes");
+            return Remedy::description(scheme_pointer(unit));
         }
         "security-unimplemented" => {
             return Remedy::implementation("the declared security alternative");
@@ -4972,11 +5020,20 @@ fn checked_repair(data: &str, profile: &analysis::Profile) -> Result<JsonValue, 
                 );
             }
         };
+        let limits = openbindings::JsonLimits::default();
+        let (maximum, unit) = match setting {
+            "JsonLimits.max_bytes" => (limits.max_bytes, " bytes of JSON"),
+            "JsonLimits.max_depth" => (limits.max_depth, " nested JSON containers"),
+            _ => (limits.max_nodes, " JSON tokens"),
+        };
         (
             Message::from("Reading the proposed binding data reached ")
                 .fixed(setting)
-                .fixed("."),
-            Remedy::implementation_limit(setting),
+                .fixed(" (maximum ")
+                .value(maximum)
+                .fixed(unit)
+                .fixed(")."),
+            Remedy::implementation("admission of larger binding data"),
         )
     })?;
     let data = match BindingData::read(value.view()) {
@@ -5056,11 +5113,7 @@ fn limitation(prepared: &analysis::Prepared, missing: &BTreeSet<String>) -> Resu
         "details": {"inventory": {"requiredResources": resources}, "remedy": remedy.details()}
     })))
 }
-fn parameter_remedy(
-    unit: &analysis::Unit,
-    parameter: &projection::Dropped,
-    constant: bool,
-) -> Remedy {
+fn parameter_remedy(unit: &analysis::Unit, parameter: &projection::Dropped) -> Remedy {
     let pointer = unit
         .operation
         .describe()
@@ -5083,36 +5136,52 @@ fn parameter_remedy(
                 .map(|p| p.resolved().target.location().pointer)
         })
         .unwrap_or_else(|| format!("{}/parameters", unit.source_ref));
-    let remedy = Remedy::description(pointer);
-    if constant
-        || parameter.rule == Some("OA31-059")
-            && parameter
-                .why
-                .starts_with("its deepObject serialization is undefined")
-    {
-        remedy.stated()
-    } else {
-        remedy
-    }
+    Remedy::description(pointer)
 }
 
 fn cookie_remedy(context: &str) -> Remedy {
     if context == projection::COOKIE_API_KEY {
-        Remedy::context("/credentials").stated()
+        Remedy::context("/credentials")
     } else {
         Remedy::description("/components/securitySchemes")
     }
+}
+
+fn scheme_pointer(unit: &analysis::Unit) -> String {
+    unit.operation
+        .describe()
+        .ok()
+        .and_then(|description| {
+            description.security.iter().find_map(|alternative| {
+                alternative
+                    .authored
+                    .members()
+                    .into_iter()
+                    .flatten()
+                    .next()
+                    .map(|(name, _)| {
+                        format!(
+                            "/components/securitySchemes/{}",
+                            crate::request::pointer_token(name)
+                        )
+                    })
+            })
+        })
+        .unwrap_or_else(|| "/components/securitySchemes".into())
 }
 
 fn projection_notice_remedy(unit: &analysis::Unit, code: &str, caller_base_url: bool) -> Remedy {
     match code {
         "request-media-chosen" => Remedy::binding_data("/media").stated(),
         "response-media-chosen" => Remedy::binding_data("/responseMedia").stated(),
-        "relative-server-url" if caller_base_url => Remedy::context("/server/baseUrl").stated(),
+        "relative-server-url" if caller_base_url => Remedy::context("/server/baseUrl"),
         "relative-server-url" => Remedy::description("/servers"),
         "response-key-ignored" => Remedy::description(format!("{}/responses", unit.source_ref)),
-        "security-alternative-unavailable" => Remedy::description("/components/securitySchemes"),
-        _ => Remedy::description(unit.source_ref.clone()).stated(),
+        "security-alternative-unavailable" => Remedy::description(scheme_pointer(unit)),
+        "text-body-type" => Remedy::description(format!("{}/requestBody/content", unit.source_ref)),
+        "wildcard-response-json" => Remedy::binding_data("/responseMedia"),
+        "parameter-bound-as-constant" => Remedy::binding_data("/input"),
+        _ => unreachable!("projection notes have a designated remedy"),
     }
 }
 
@@ -5128,8 +5197,16 @@ fn input_notice(
             crate::request::pointer_token(&note.name)
         ))
         .stated(),
-        "form-member-not-sendable" => Remedy::description("/requestBody/content"),
-        _ => Remedy::input(pointer.clone().unwrap_or_default()).stated(),
+        "form-member-not-sendable" => {
+            Remedy::implementation("the declared form member's serialization")
+        }
+        "style-member-not-sendable" | "cookie-collection-not-sendable" => {
+            pointer.as_ref().map_or_else(
+                || Remedy::binding_data("/input"),
+                |at| Remedy::input(at.clone()),
+            )
+        }
+        _ => unreachable!("input notes have a designated remedy"),
     };
     let mut details = BTreeMap::from([("remedy", Json::serde(&remedy.details()))]);
     if let Some(pointer) = pointer {

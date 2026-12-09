@@ -2419,7 +2419,7 @@ async fn a_multipart_schema_or_encoding_the_client_refuses_is_refused_first() {
                                 })
                         })
                 }) {
-                    "openbindings.openapi.form-schema-declaration-unusable"
+                    "openbindings.openapi.form-encoding-declaration-unusable"
                 } else {
                     "openbindings.openapi.form-body-unimplemented"
                 };

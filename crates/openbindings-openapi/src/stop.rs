@@ -74,6 +74,13 @@ impl Refusal {
     pub fn remedy(&self) -> &Remedy {
         &self.remedy
     }
+    /// The cause before a centrally rendered action was appended.
+    pub(crate) fn cause(&self) -> &str {
+        let message = self.message().unwrap_or(self.code);
+        let action = self.remedy.render(Message::default());
+        message.strip_suffix(&*action).unwrap_or(message).trim_end()
+    }
+
     /// The message, or the code when there is none.
     pub(crate) fn sentence(&self) -> String {
         self.message().unwrap_or(self.code).to_owned()

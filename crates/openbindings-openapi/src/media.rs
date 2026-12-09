@@ -918,7 +918,13 @@ impl RequestMedia {
             None if self.all_media_unreadable() => {
                 Message::from("The request body declares ")
                     .part(&keys)
-                    .fixed(", whose type or subtype contains a literal asterisk. This implementation cannot send that media.")
+                    .fixed(if self.keys.iter().all(|key| key.media.repeated) {
+                        ", whose media types repeat a parameter. This implementation cannot send that media."
+                    } else if self.keys.iter().any(|key| key.media.repeated) {
+                        ", whose media types repeat a parameter or contain a literal asterisk in their type or subtype. This implementation cannot send that media."
+                    } else {
+                        ", whose type or subtype contains a literal asterisk. This implementation cannot send that media."
+                    })
             }
             None => Message::from(concat!(
                 "The request body's media keys do not decide the media ",

@@ -416,7 +416,15 @@ impl Reader<'_> {
                             crate::projection::FORM_UNIMPLEMENTED
                         };
                     let remedy = needs.resources.first().map_or_else(
-                        || crate::Remedy::description(edge.authored().location().pointer).stated(),
+                        || {
+                            let remedy =
+                                crate::Remedy::description(edge.authored().location().pointer);
+                            if reason == crate::pull::FORM_DECLARATION {
+                                remedy.stated()
+                            } else {
+                                remedy
+                            }
+                        },
                         |uri| crate::Remedy::resource(uri.clone()),
                     );
                     SchemaIssue::issue(reason, class, message, remedy)

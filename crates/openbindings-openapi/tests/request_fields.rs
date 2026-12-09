@@ -161,7 +161,7 @@ async fn an_operation_whose_only_alternative_has_an_unsendable_api_key_is_unusab
             );
             assert_eq!(
                 entry["details"]["remedy"]["target"],
-                "/components/securitySchemes"
+                "/components/securitySchemes/Key"
             );
             let seen = Seen::default();
             let provider = OpenApi::default().with_transport(host(seen.clone()));

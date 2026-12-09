@@ -813,7 +813,7 @@ async fn a_renumbered_operation_leaves_the_old_binding_key_occupied() {
         assert_eq!(row["status"], "implementation-unsupported");
         assert_eq!(
             row["message"],
-            "The generated binding key list_1.api is already held by a binding of source api. Correct binding data at /bindings/list_1.api."
+            "The generated binding key list_1.api is already held by a binding of source api. Correct the OBI document at /bindings/list_1.api."
         );
         let (prefixed, _, _) = pull(&doc, Some("new_")).await;
         assert!(
