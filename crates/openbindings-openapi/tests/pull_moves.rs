@@ -486,10 +486,13 @@ async fn rename_candidates_are_new_bindings_an_alias_would_reuse() {
             assert_eq!(row["reasonCode"], "openbindings.openapi.target-absent");
             assert!(row.get("proposal").is_none());
             if count == 0 {
-                assert!(row.get("details").is_none(), "{row}");
+                assert!(row["details"].get("renameCandidates").is_none(), "{row}");
                 continue;
             }
-            assert_eq!(row["details"], json!({"renameCandidates":expected}));
+            assert_eq!(
+                row["details"],
+                json!({"renameCandidates":expected,"remedy":{"kind":"bindingData","target":"/path"}})
+            );
             if count == 2 {
                 assert!(
                     row["message"]
@@ -511,7 +514,7 @@ async fn rename_candidates_are_new_bindings_an_alias_would_reuse() {
             assert_eq!(reused["operation"], "count");
             let after = existing(&again, "count.api");
             if count == 1 {
-                assert!(after.get("details").is_none());
+                assert!(after["details"].get("renameCandidates").is_none());
             } else {
                 assert_eq!(
                     after["details"]["renameCandidates"],
@@ -535,7 +538,7 @@ async fn equality_of_empty_operations_gives_no_rename_evidence() {
         assert!(result["additions"]["bindings"]["new.api"].is_object());
         let row = existing(&result, "old.api");
         assert_eq!(row["reasonCode"], "openbindings.openapi.target-absent");
-        assert!(row.get("details").is_none());
+        assert!(row["details"].get("renameCandidates").is_none());
     }
 }
 
@@ -577,7 +580,7 @@ fn assert_unstable_repair(result: &Value) {
     );
     assert_eq!(
         row["message"],
-        "After the path rename, the next pull would treat the repaired member map as generated and change its input member names or slots."
+        "After the path rename, the next pull would treat the repaired member map as generated and change its input member names or slots. Correct binding data at /input/path."
     );
     assert!(row.get("proposal").is_none());
     assert_eq!(result["additions"], json!({}));
@@ -810,7 +813,7 @@ async fn a_renumbered_operation_leaves_the_old_binding_key_occupied() {
         assert_eq!(row["status"], "implementation-unsupported");
         assert_eq!(
             row["message"],
-            "The generated binding key list_1.api is already held by a binding of source api."
+            "The generated binding key list_1.api is already held by a binding of source api. Correct binding data at /bindings/list_1.api."
         );
         let (prefixed, _, _) = pull(&doc, Some("new_")).await;
         assert!(

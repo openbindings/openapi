@@ -793,7 +793,7 @@ async fn a_parameter_list_holding_one_parameter_twice_is_unusable_and_named() {
             assert_eq!(entry["rule"], "OA31-029", "{version}");
             let message = entry["message"].as_str().unwrap();
             assert!(message.contains("(OA31-029)"), "{version}: {message}");
-            assert!(message.ends_with(named), "{version}: {message}");
+            assert!(message.contains(named), "{version}: {message}");
             assert!(!message.contains("not declared invalid"), "{version}: {message}");
         }
         assert!(sdk::binding_for(&result, "/kept/{slug}", "get").is_some());
@@ -938,7 +938,15 @@ async fn what_an_unresolved_reference_needs_is_named_by_its_absolute_uri() {
         let search = message(&omitted, "/paths/~1search/get");
         let once = |message: &str, reference: &str, pointer: &str| {
             assert_eq!(
-                message.matches(reference).count(),
+                message
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .split(" Supply the resource at ")
+                    .next()
+                    .unwrap()
+                    .matches(reference)
+                    .count(),
                 1,
                 "{version}: {message}"
             );
@@ -1185,10 +1193,7 @@ async fn a_target_a_kind_rule_makes_unusable_is_excluded_under_the_rule_that_app
         assert_eq!(entry["rule"], rule, "{path}");
         let message = entry["message"].as_str().unwrap();
         assert!(message.contains(named), "{path}: {message}");
-        assert!(
-            message.ends_with(&format!("({rule}).")),
-            "{path}: {message}"
-        );
+        assert!(message.contains(&format!("({rule}).")), "{path}: {message}");
         if reason == "header-parameter-unusable" {
             assert!(
                 message.starts_with("No binding can call this target"),

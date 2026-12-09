@@ -1907,7 +1907,9 @@ async fn authored_maps_are_judged_around_what_pull_cannot_carry() {
     );
     assert_eq!(
         upload["message"],
-        format!("Pull found no difference outside the unjudged members. {unsent} {lossy}")
+        format!(
+            "Pull found no difference outside the unjudged members. {unsent} {lossy} Use an implementation that supports the unjudged members."
+        )
     );
     assert!(!pulled.complete());
     // A change to what it can judge is proposed, keeping the operation's own schema for
@@ -2023,7 +2025,7 @@ async fn an_output_map_gives_an_object_of_the_content_and_header_fields() {
     assert_eq!(notices[0]["details"]["header"], "Set-Cookie");
     assert_eq!(
         notices[0]["message"],
-        "The output map names the header \"Set-Cookie\". The response view always omits this field, so it cannot supply the output member \"cookie\" (OA31-123). The description declares no cookie API key, so a call has no way to send the cookie back."
+        "The output map names the header \"Set-Cookie\". The response view always omits this field, so it cannot supply the output member \"cookie\" (OA31-123). The description declares no cookie API key, so a call has no way to send the cookie back. Correct binding data at /output/header/Set-Cookie."
     );
     assert_eq!(
         entry(&result, "spread.api")["notices"][0]["code"],
@@ -3273,7 +3275,7 @@ async fn a_media_mismatch_uses_the_status_declaration_and_the_projected_outputs(
         let profile = format!(
             r#"Set responseMedia to "{declared}; profile=v2" and check the operation's output."#
         );
-        let undeclared = "The service sent a media type its description does not declare for this status. Changing the binding cannot supply that declaration (OA31-105). A description that declares this media type for this status lets a binding select it.";
+        let undeclared = "The service sent a media type its description does not declare for this status. Changing the binding cannot supply that declaration (OA31-105). Declare this media type for the status so a binding can select it.";
         for (path, status, selected, received, remedy) in [
             (
                 "same",
@@ -3295,7 +3297,7 @@ async fn a_media_mismatch_uses_the_status_declaration_and_the_projected_outputs(
                 200,
                 "application/json",
                 "text/plain; charset=iso-8859-1",
-                "its charset is neither utf-8 nor us-ascii (OA31-121).",
+                "its charset is neither utf-8 nor us-ascii (OA31-121). Check the response charset with the service.",
             ),
             (
                 "charset",
@@ -3339,7 +3341,7 @@ async fn a_media_mismatch_uses_the_status_declaration_and_the_projected_outputs(
                 200,
                 "text/plain; charset=utf-8",
                 "text/plain; charset=iso-8859-1",
-                "its charset is neither utf-8 nor us-ascii (OA31-121).",
+                "its charset is neither utf-8 nor us-ascii (OA31-121). Check the response charset with the service.",
             ),
             (
                 "charset",
@@ -3801,7 +3803,7 @@ async fn local_reference_targets_take_the_protocol_kind_of_their_use_site() {
         assert!(offer.data("broken")["input"]["query"].get("id").is_none());
         assert_eq!(
             offer.loss_entries("broken")[0]["details"],
-            json!({"in":"query","name":"id","rule":"OA31-023"})
+            json!({"in":"query","name":"id","rule":"OA31-023","remedy":{"kind":"description","target":"/parameters/id"}})
         );
     }
 }

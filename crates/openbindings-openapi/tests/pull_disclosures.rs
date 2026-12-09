@@ -294,7 +294,7 @@ paths:
                 assert!(
                     notes.iter().any(|note| note[code]
                         == "openbindings.openapi.response-key-ignored"
-                        && note["message"] == message),
+                        && note["message"].as_str().unwrap().starts_with(&message)),
                     "{notes:?}"
                 );
             }
@@ -379,7 +379,7 @@ async fn an_unrecognized_description_failure_reports_an_implementation_limit() {
     assert!(row.get("rule").is_none());
     assert_eq!(
         row["message"],
-        "This implementation could not read a declaration the operation depends on."
+        "This implementation could not read a declaration the operation depends on. Correct the description at /paths/~1input/post/requestBody."
     );
     assert_eq!(
         row["details"]["declaration"],
@@ -682,7 +682,8 @@ async fn a_success_cookie_has_one_disclosure_with_or_without_a_cookie_api_key() 
             added(&report_with_trace, "signIn")["lossy"],
             json!([{
                 "reasonCode":"openbindings.openapi.response-headers-not-projected",
-                "message":format!("{omitted} {context} The operation's output also leaves out the other declared success response headers.")
+                "message":format!("{omitted} {context} The operation's output also leaves out the other declared success response headers. Correct binding data at /output/header."),
+                "details":{"remedy":{"kind":"bindingData","target":"/output/header"}}
             }])
         );
         assert!(added(&report_with_trace, "failure").get("lossy").is_none());
@@ -693,12 +694,23 @@ async fn a_success_cookie_has_one_disclosure_with_or_without_a_cookie_api_key() 
             .await
             .ok()
             .unwrap();
+        let has_cookie_key = context.starts_with("A cookie API key");
+        let (action, kind, target) = if has_cookie_key {
+            ("", "context", "/credentials")
+        } else {
+            (
+                " Correct the description at /components/securitySchemes.",
+                "description",
+                "/components/securitySchemes",
+            )
+        };
         let first_report = sdk::result_json(&first.result);
         assert_eq!(
             added(&first_report["report"], "signIn")["lossy"],
             json!([{
                 "reasonCode":"openbindings.openapi.response-headers-not-projected",
-                "message":format!("{omitted} {context}")
+                "message":format!("{omitted} {context}{action}"),
+                "details":{"remedy":{"kind":kind,"target":target}}
             }])
         );
         let second = sdk::pull_document(&OpenApi::default(), first.document, sdk::SOURCE)
@@ -717,7 +729,8 @@ async fn a_success_cookie_has_one_disclosure_with_or_without_a_cookie_api_key() 
             sign_in["notices"],
             json!([{
                 "code":"openbindings.openapi.response-cookie-not-projected",
-                "message":format!("{omitted} {context}")
+                "message":format!("{omitted} {context}{action}"),
+                "details":{"remedy":{"kind":kind,"target":target}}
             }])
         );
         assert!(second.complete());
@@ -1098,7 +1111,7 @@ async fn optional_kind_owned_headers_are_disclosed_and_required_ones_exclude_the
             assert!(
                 disclosures.iter().any(|note| {
                     note["reasonCode"] == "openbindings.openapi.parameter-not-sendable"
-                        && note["details"] == json!({"in":"header","name":name,"rule":"OA31-104"})
+                        && note["details"] == json!({"in":"header","name":name,"rule":"OA31-104","remedy":{"kind":"description","target":format!("/paths/~1record/put/parameters/{index}")}})
                 }),
                 "{row}"
             );
@@ -1152,7 +1165,7 @@ async fn a_parameter_pull_leaves_out_is_named_on_every_pull() {
     );
     assert_eq!(
         loss["details"],
-        json!({"in": "header", "name": "Connection", "rule": "OA31-108"})
+        json!({"in": "header", "name": "Connection", "rule": "OA31-108", "remedy":{"kind":"description","target":"/paths/~1items/get/parameters/0"}})
     );
     assert!(
         loss["message"]
@@ -1482,7 +1495,7 @@ async fn a_response_media_exclusion_names_its_key() {
     let row = omitted(&report(KIND_31, &doc).await, "/paths/~1gz/get");
     assert_eq!(
         row["message"],
-        r#"Response 200 declares the unusable media key "gzip" (OA31-105)."#
+        r#"Response 200 declares the unusable media key "gzip" (OA31-105). Correct the description at /paths/~1gz/get."#
     );
 }
 
@@ -1501,7 +1514,7 @@ async fn array_cookies_are_excluded_or_disclosed_on_pull() {
     let loss = &added(&report, "get_optional")["lossy"][0];
     assert_eq!(
         loss["details"],
-        json!({"rule":"OA31-072","in":"cookie","name":"ids"})
+        json!({"rule":"OA31-072","in":"cookie","name":"ids","remedy":{"kind":"description","target":"/paths/~1optional/get/parameters/0"}})
     );
 }
 
@@ -1520,7 +1533,7 @@ async fn a_request_media_note_names_the_implicit_choice_and_the_other_media() {
     );
     assert_eq!(
         note["message"],
-        r#"Pull chose "application/json" for the request body. The other declared media are "text/csv"."#
+        r#"Pull chose "application/json" for the request body. The other declared media are "text/csv". Set the binding's media to another declared concrete type to use it."#
     );
 }
 
@@ -1698,7 +1711,15 @@ async fn a_required_parameter_without_schema_or_content_is_a_groupable_exclusion
     let b = omitted(&rows, "/paths/~1b/get");
     assert_eq!(a["status"], "excluded");
     assert_eq!(a["rule"], "OA31-023");
-    assert_eq!(a["message"], b["message"]);
+    assert_eq!(a["reasonCode"], b["reasonCode"]);
+    assert_eq!(
+        a["details"]["remedy"]["target"],
+        "/paths/~1a/get/parameters/0"
+    );
+    assert_eq!(
+        b["details"]["remedy"]["target"],
+        "/paths/~1b/get/parameters/0"
+    );
     assert!(
         a["message"]
             .as_str()
@@ -1729,11 +1750,11 @@ async fn only_an_effective_optional_parameter_without_a_representation_can_be_om
         );
         assert_eq!(
             note["details"],
-            json!({"in":"query","name":"q","rule":"OA31-023"})
+            json!({"in":"query","name":"q","rule":"OA31-023","remedy":{"kind":"description","target":"/paths/~1a/get/parameters/0"}})
         );
         assert_eq!(
             note["message"],
-            r#"The optional query parameter "q" cannot be sent: it declares neither schema nor content (OA31-023). The operation's input leaves it out."#
+            r#"The optional query parameter "q" cannot be sent: it declares neither schema nor content (OA31-023). The operation's input leaves it out. Correct the description at /paths/~1a/get/parameters/0."#
         );
         for path in ["/paths/~1b/get", "/paths/~1c/get"] {
             assert_eq!(omitted(&rows, path)["status"], "excluded");
@@ -1794,7 +1815,7 @@ async fn malformed_request_media_are_listed_beside_valid_keys() {
     );
     let row = omitted(&report(KIND_31, &doc).await, "/paths/~1a/post");
     assert_eq!(row["rule"], "OA31-035");
-    assert!(row["message"].as_str().unwrap().ends_with(
+    assert!(row["message"].as_str().unwrap().contains(
         r#"The declared keys are "audio/ogg", "codecs=opus", "text/plain; utf-8", "video/mp4"."#
     ));
     for key in ["codecs=opus", "text/plain; utf-8", "audio/ogg"] {
@@ -1964,12 +1985,12 @@ async fn a_reference_in_place_of_a_30_operation_names_its_file() {
     }
     assert_eq!(
         private["message"],
-        r#"The Operation Object holds "$ref": "https://docs.example.test/a@b.yaml#/list", which OpenAPI 3.0 does not define there, so it is ignored and the operation lacks its required responses field (OA30-009)."#
+        r#"The Operation Object holds "$ref": "https://docs.example.test/a@b.yaml#/list", which OpenAPI 3.0 does not define there, so it is ignored and the operation lacks its required responses field (OA30-009). Correct the description at /paths/~1private/get/responses."#
     );
     let message = row["message"].as_str().unwrap();
     assert!(
         message
-            == r#"The Operation Object holds "$ref": "jobs.yaml#/list", which OpenAPI 3.0 does not define there, so it is ignored and the operation lacks its required responses field (OA30-009)."#,
+            == r#"The Operation Object holds "$ref": "jobs.yaml#/list", which OpenAPI 3.0 does not define there, so it is ignored and the operation lacks its required responses field (OA30-009). Correct the description at /paths/~1jobs/get/responses."#,
         "{message}"
     );
     assert!(
@@ -2058,7 +2079,7 @@ async fn an_omission_explains_the_unusable_effective_servers() {
         let row = omitted(&report(kind, &document).await, "/paths/~1agent/get");
         let message = row["message"].as_str().unwrap();
         assert!(
-            message.contains(r#"The server "https://{agent_url}" cannot be used: its URL with its defaults holds a query or fragment (OA31-090)."#),
+            message.contains(r#"The server "https://{agent_url}" cannot be used: its URL with its defaults holds a query (OA31-090)."#),
             "{message}"
         );
         assert!(
