@@ -45,6 +45,96 @@ pub(crate) fn complete(outcome: &Outcome) -> Result<u16, (&'static str, Remedy)>
     Ok(status)
 }
 
+pub(crate) fn status_guidance(outcome: &Outcome, status: u16, head: bool) -> Unread {
+    if status == 403
+        && bearer_challenge_has_error(
+            outcome
+                .headers()
+                .into_iter()
+                .flatten()
+                .filter(|field| field.name().eq_ignore_ascii_case("www-authenticate"))
+                .map(|field| field.value()),
+            b"insufficient_scope",
+        )
+    {
+        return Unread::Status(
+            "The service reported insufficient_scope for the bearer token. Supply a credential with the required scopes.".into(),
+            Remedy::context("/credentials").stated(),
+        );
+    }
+    let has_content =
+        carries_content(status, head) && outcome.raw().is_some_and(|bytes| !bytes.is_empty());
+    let detail = if has_content {
+        "The service's response content may explain the status."
+    } else {
+        "The service sent no response content."
+    };
+    Unread::Status(
+        detail.into(),
+        Remedy::service(format!("the response with status {status} and its content")).stated(),
+    )
+}
+
+/// Whether an error value belongs to a Bearer challenge in the supplied
+/// `WWW-Authenticate` field lines. The error value is matched case-sensitively.
+pub fn bearer_challenge_has_error<'a>(
+    fields: impl IntoIterator<Item = &'a [u8]>,
+    expected: &[u8],
+) -> bool {
+    let mut bearer = false;
+    for field in fields {
+        let mut quoted = false;
+        let mut escaped = false;
+        let challenges = field.split(|&byte| {
+            if escaped {
+                escaped = false;
+            } else if quoted && byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                quoted = !quoted;
+            }
+            byte == b',' && !quoted
+        });
+        for part in challenges {
+            let part = part.trim_ascii();
+            if part.is_empty() {
+                continue;
+            }
+            let end = part
+                .iter()
+                .position(|b| b.is_ascii_whitespace() || *b == b'=')
+                .unwrap_or(part.len());
+            let (name, rest) = part.split_at(end);
+            let rest = rest.trim_ascii_start();
+            let param = if rest.starts_with(b"=") {
+                part
+            } else {
+                bearer = name.eq_ignore_ascii_case(b"Bearer");
+                rest
+            };
+            if bearer
+                && let Some(eq) = param.iter().position(|b| *b == b'=')
+                && param[..eq].trim_ascii_end().eq_ignore_ascii_case(b"error")
+            {
+                let value = param[eq + 1..].trim_ascii();
+                if value == expected
+                    || value
+                        .strip_prefix(b"\"")
+                        .and_then(|v| v.strip_suffix(b"\""))
+                        == Some(expected)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn carries_content(status: u16, head: bool) -> bool {
+    !(head || matches!(status, 204 | 304))
+}
+
 /// Diagnostics of the final response of an invocation that completed with
 /// [`CODE_STATUS`](crate::CODE_STATUS), or with [`CODE_RESPONSE`](crate::CODE_RESPONSE)
 /// after a final response, or of the redirect response that exceeded the limit.
@@ -70,9 +160,9 @@ impl ResponseDiagnostics {
         let status = outcome.status()?;
         let headers = outcome.headers()?;
         let origin = url::Url::parse(request.target()).ok()?.origin();
-        let framed = !(head || status == 204 || status == 304);
         let content = outcome.raw().filter(|bytes| {
-            framed && (bytes.is_empty() || !needs_decoding(headers, outcome.provenance()))
+            carries_content(status, head)
+                && (bytes.is_empty() || !needs_decoding(headers, outcome.provenance()))
         });
         let mut retry_after = None::<String>;
         for field in headers
@@ -181,7 +271,9 @@ pub(crate) enum Unread {
     Bound(&'static str, usize),
     ValueLimit(usize),
     /// A final status that the binding does not map.
-    Status,
+    Status(Message, Remedy),
+    /// A proxy's 407 response.
+    ProxyStatus,
     /// Content contrary to HTTP framing.
     Framing,
     /// The first 401 required a challenge larger than the host allows.
@@ -193,7 +285,7 @@ impl Unread {
     pub(crate) fn completion(
         self,
         status: u16,
-        redirect: Option<(&Message, Remedy)>,
+        mut redirect: Option<(&Message, Remedy)>,
     ) -> (InvocationError, Option<crate::OpenApiDiagnostic>) {
         let content_reason = match &self {
             Self::Content(reason, ..) => Some(*reason),
@@ -272,20 +364,24 @@ impl Unread {
                 why.limit = Some(limit);
                 return (InvocationError::execution_failed(), Some(why));
             }
-            Self::Status if status == 407 => (
+            Self::ProxyStatus => (
                 crate::invocation::unmapped(),
                 Message::from("The final status is ")
                     .value(status)
                     .fixed(". It comes from a proxy and cannot be mapped (OA31-117)."),
                 Remedy::implementation("proxy authentication"),
             ),
-            Self::Status => (
-                crate::invocation::unmapped(),
-                Message::from("The final status ").value(status).fixed(
-                    " is not a 2xx, and the binding's failure lists no key for it (OA31-117).",
-                ),
-                Remedy::binding_data("/failure"),
-            ),
+            Self::Status(detail, remedy) => {
+                let (detail, remedy) = redirect.take().unwrap_or((&detail, remedy));
+                (
+                    crate::invocation::unmapped(),
+                    Message::from("The final status ")
+                        .value(status)
+                        .fixed(" is not a 2xx (OA31-117). ")
+                        .part(detail),
+                    remedy,
+                )
+            }
             Self::Framing => (
                 InvocationError::execution_failed(),
                 Message::from("The transport delivered content for a response with status ")

@@ -1213,7 +1213,8 @@ context challenge appear in its schema.
 | `ruledLimit` | Rule identifier for a limit fixed by the kind. The diagnostic names what the limit stops. |
 | `implementationLimit` | Path to a host-adjustable member of `Options`, such as `limits.body_bytes`. |
 | `implementation` | Feature or representation that requires support from the implementation, including fixed implementation bounds. |
-| `service` | Part of the destination, exchange, or response to check with the service. |
+| `redirect` | The redirect destination to call directly when the followed redirect dropped a credential. |
+| `service` | Part of the destination, exchange, or response to check with the service. For an unmapped final status, the target names the response's status and content. |
 
 An empty JSON Pointer identifies the root of the indicated value. A pointer may
 identify a member that must be supplied.

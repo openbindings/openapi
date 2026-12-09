@@ -189,6 +189,8 @@ pub struct InvocationFuture<'a, T: Transport> {
     hops: usize,
     /// Whether any followed redirect left the destination origin (OA31-115).
     left_origin: bool,
+    /// Number of credential schemes applied to the initial request.
+    initial_credentials: usize,
     emitting: Option<Emit>,
     control: openbindings_invocation::Cancellation,
     cancellation: Cancellation,
@@ -203,6 +205,9 @@ impl<T: Transport> InvocationFuture<'_, T> {
     /// Enter the transport with `request`, a separate call per hop, keeping the request
     /// for the redirect step, which needs the request that produced each outcome.
     fn send(&mut self, request: PreparedRequest) {
+        if self.hops == 0 {
+            self.initial_credentials = request.credential_schemes().len();
+        }
         self.head = matches!(request.method(), Method::Head);
         self.safe = matches!(
             request.method(),
@@ -275,6 +280,7 @@ impl<T: Transport> InvocationFuture<'_, T> {
     /// The outcome of a complete final response of `status`.
     fn conclude(
         &self,
+        sent: &PreparedRequest,
         outcome: &Outcome,
         status: u16,
     ) -> Result<Option<JsonValue>, response::Unread> {
@@ -333,10 +339,29 @@ impl<T: Transport> InvocationFuture<'_, T> {
             });
         }
         // A 407 comes from a proxy, not the API, and is never mapped.
-        if status != 407 && plan.maps(status) {
+        if status == 407 {
+            return Err(response::Unread::ProxyStatus);
+        }
+        if plan.maps(status) {
             return content();
         }
-        Err(response::Unread::Status)
+        if status == 401
+            && self.hops != 0
+            && sent.credential_schemes().len() < self.initial_credentials
+        {
+            // On the same origin only query credentials can disappear. Across
+            // origins the redirect rules prevent sending any credential.
+            let detail = if self.left_origin {
+                "Credentials are not sent after a redirect to another origin (OA31-115). Use a binding for the redirect destination directly and supply credentials for that origin."
+            } else {
+                "Query credentials are not sent again after a redirect (OA31-115). Use a binding for the redirect destination directly, or ask the service to avoid the redirect when it requires a query credential."
+            };
+            return Err(response::Unread::Status(
+                detail.into(),
+                Remedy::redirect("the redirect destination").stated(),
+            ));
+        }
+        Err(response::status_guidance(outcome, status, self.head))
     }
 }
 impl<T: Transport> Unpin for InvocationFuture<'_, T> {}
@@ -485,7 +510,7 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         break Poll::Ready(Err(InvocationError::execution_failed()));
                     }
                 };
-                match this.conclude(&outcome, status) {
+                match this.conclude(&sent, &outcome, status) {
                     Ok(Some(value)) => {
                         this.emitting =
                             Some(emit(this.output.take().expect("one output owner"), value));
@@ -549,6 +574,7 @@ impl<T: Transport> BindingInvoker for OpenApi<T> {
             plan: None,
             hops: 0,
             left_origin: false,
+            initial_credentials: 0,
             emitting: None,
             control: work.cancelled(),
             cancellation: Cancellation::default(),
