@@ -46,6 +46,8 @@ pub(crate) struct Server {
     /// Why it cannot, as a refusal says it, when it cannot.
     unusable: &'static str,
     refusal_class: crate::RefusalClass,
+    /// The URL fails because of its fixed text, whatever its variable values.
+    fixed_url_unusable: bool,
     /// Whether the URL is relative with no base, or resolves against its base to a URL
     /// that is not `http` or `https`: only a base URL of the caller's own can stand for it.
     needs_base: bool,
@@ -769,7 +771,9 @@ impl Lists {
             } else if excluded {
                 Err("server-scheme-excluded".into())
             } else {
-                let message = Message::join(
+                let fixed = !servers.is_empty()
+                    && servers.iter().all(|s| s.excluded || s.fixed_url_unusable);
+                let mut message = Message::join(
                     servers.iter().map(|server| {
                         Message::from("The server ")
                             .value(server.quoted_url())
@@ -779,20 +783,29 @@ impl Lists {
                     }),
                     " ",
                 );
+                if fixed {
+                    message.push_str(" Correct the server URL in the description.");
+                }
                 charge(budget, message.len())?;
                 Err(crate::analysis::ProfileFailure {
                     // Several effective declarations can fail for different causes.
                     class: servers
                         .first()
                         .map(|first| first.refusal_class)
-                        .filter(|class| servers.iter().all(|s| s.refusal_class == *class)),
-                    code: "server-profile-unimplemented",
+                        .filter(|class| servers.iter().all(|s| s.refusal_class == *class))
+                        .or(fixed.then_some(crate::RefusalClass::Unusable)),
+                    code: if fixed {
+                        FIXED_URL_UNUSABLE
+                    } else {
+                        "server-profile-unimplemented"
+                    },
                     message: Some(Arc::new(message)),
                 })
             },
         )
     }
 }
+pub(crate) const FIXED_URL_UNUSABLE: &str = "server-url-unusable";
 /// Whether a later declaration of a URL elects exactly as the first does: it declares the
 /// same variables, each allowing the same values, and gives each variable the URL uses the
 /// same default. `first` carries which variables the URL uses.
@@ -895,6 +908,7 @@ fn declare(
         unsendable_default: false,
         unusable: "",
         refusal_class: crate::RefusalClass::Unusable,
+        fixed_url_unusable: false,
         needs_base: false,
         excluded: false,
         live: false,
@@ -970,6 +984,9 @@ fn declare(
                 "its URL with its defaults does not resolve to an http or https URL with no userinfo, query or fragment that the URL parser leaves unchanged (OA31-091, OA31-093)",
             )
         };
+        server.fixed_url_unusable = !server.excluded
+            && !server.needs_base
+            && (!templated || has_unsendable_literal(&server.url));
         return Ok(server);
     }
     server.base = base;
@@ -978,6 +995,22 @@ fn declare(
         server.target = target;
     }
     Ok(server)
+}
+
+fn has_unsendable_literal(url: &str) -> bool {
+    let Some(parts) = pieces(url) else {
+        return false;
+    };
+    parts
+        .iter()
+        .any(|piece| matches!(piece, Piece::Literal(text) if text.contains([' ', '\\', '?', '#'])))
+        || url.split_once("://").is_some_and(|(scheme, rest)| {
+            matches!(scheme, "http" | "https")
+                && rest
+                    .split(['/', '{', '?', '#'])
+                    .next()
+                    .is_some_and(|prefix| prefix.contains('@'))
+        })
 }
 type DefaultUrl<'a> = Result<(Cow<'a, str>, bool), (&'static str, crate::RefusalClass)>;
 

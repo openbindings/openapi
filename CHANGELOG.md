@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- Pull excludes server URLs with unusable fixed text. An authored binding can still use an explicit `server.baseUrl` (AL-192).
+
 - Pull relaxes schema constraints that an unresolved reference would make stricter and still reports the reference (AL-075).
 
 - Pull offers a multipart body when its optional range-only parts can be left out and another part can be sent. The notice names the member that needs a `partMedia` choice (AL-137).

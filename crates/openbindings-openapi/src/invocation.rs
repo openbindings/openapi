@@ -845,6 +845,15 @@ fn bound<'d, T>(
         .profile
         .as_ref()
         .map_err(|failure| unprofiled(&p, unit, failure, control))?;
+    if let Some(failure) = &profile.server_failure
+        && !(provider.options.caller_base_url
+            && request
+                .context
+                .as_ref()
+                .is_some_and(|context| context.value().value().at("/server/baseUrl").is_some()))
+    {
+        return Err(unprofiled(&p, unit, failure, control));
+    }
     // Check the static slots and any media match already required by the declaration.
     if let Some((reason, said)) = data.unusable_because(profile) {
         return Err(refused_because(reason, said));

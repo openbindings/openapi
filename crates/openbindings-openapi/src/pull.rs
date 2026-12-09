@@ -77,7 +77,7 @@ const MEDIA_EXCLUDED_MESSAGE: &str = "The request body is required and declares 
 /// kind incorporates each rule but OA30-009, its own. A reason several rules decide names
 /// the one that applies to the target ([`analysis::unusable_parameter`]); the rule here is
 /// the first of them. With what the report says.
-const EXCLUSIONS: [(&str, &str, &str); 30] = [
+const EXCLUSIONS: [(&str, &str, &str); 31] = [
     (
         "deep-object-shape-unusable",
         "OA31-059",
@@ -99,6 +99,11 @@ const EXCLUSIONS: [(&str, &str, &str); 30] = [
         "security-alternative-unusable",
         "OA31-098",
         SECURITY_UNUSABLE,
+    ),
+    (
+        crate::server::FIXED_URL_UNUSABLE,
+        "OA31-091",
+        "The fixed text of the effective server URL cannot be sent (OA31-091, OA31-093). Correct the server URL in the description.",
     ),
     (
         "server-scheme-excluded",
@@ -312,7 +317,7 @@ impl<T> OpenApi<T> {
         let mut projections = Vec::with_capacity(prepared.units.len());
         for unit in &prepared.units {
             check(control)?;
-            projections.push(match &unit.profile {
+            projections.push(match unit.pull_profile() {
                 Ok(profile) => {
                     let projection = projector.project(unit, profile, None, None)?;
                     #[cfg(test)]
@@ -342,7 +347,9 @@ impl<T> OpenApi<T> {
             }) else {
                 continue;
             };
-            let Ok(profile) = &unit.profile else { continue };
+            let Ok(profile) = unit.pull_profile() else {
+                continue;
+            };
             let repaired = rename_part(&mut projector, binding, &raw, unit, profile)?;
             let renamed = repaired.is_some();
             let raw = if let Some(repaired) = repaired {
@@ -1157,7 +1164,7 @@ impl<'a> Pull<'a> {
                         notices.push(deprecation_notice(unit, true)?);
                     }
                     if let Some(Ok(projection)) = &self.projections[index] {
-                        if let Ok(profile) = &unit.profile
+                        if let Ok(profile) = unit.pull_profile()
                             && let Some(data) = binding.data()
                             && let Ok(data) = BindingData::read(data.view())
                             && let Some(map) = data.input
@@ -1496,9 +1503,11 @@ impl<'a> Pull<'a> {
         scratch: &Cell<usize>,
     ) -> Result<Option<JsonValue>, Error> {
         let unit = &self.prepared.units[index];
-        let (Ok(profile), Some(Ok(projection)), Some(raw)) =
-            (&unit.profile, &self.projections[index], binding.data())
-        else {
+        let (Ok(profile), Some(Ok(projection)), Some(raw)) = (
+            unit.pull_profile(),
+            &self.projections[index],
+            binding.data(),
+        ) else {
             return Ok(None);
         };
         let Ok(original) = BindingData::read(raw.view()) else {
@@ -1618,7 +1627,7 @@ impl<'a> Pull<'a> {
             }
             Ok(data) => data,
         };
-        let profile = match &unit.profile {
+        let profile = match unit.pull_profile() {
             Ok(profile) => profile,
             Err(reason) => return unassessed(reason.code, &self.explained(unit, reason.code)?),
         };
@@ -2392,7 +2401,7 @@ impl<'a> Pull<'a> {
             key => key.map(Cow::Borrowed),
         };
         let key = key.as_deref();
-        let projection = match (&unit.profile, &self.projections[index]) {
+        let projection = match (unit.pull_profile(), &self.projections[index]) {
             (Ok(_), Some(Err(reason))) if reason.message.is_some() => {
                 let message = reason.message.clone().unwrap();
                 return self.omit(key, reason.code, &message, unit);
@@ -2964,7 +2973,7 @@ impl<'a> Pull<'a> {
         let mut bytes = 0usize;
         for unit in &self.prepared.units {
             check(self.control)?;
-            if let Ok(profile) = &unit.profile
+            if let Ok(profile) = unit.pull_profile()
                 && let Some(base) =
                     crate::server::sole_loopback(&profile.servers, self.options.limits.target_bytes)
             {
@@ -3317,8 +3326,7 @@ fn explain_with_resources(
         return Ok((cause, needs));
     }
     let mut message = unit
-        .profile
-        .as_ref()
+        .pull_profile()
         .err()
         .filter(|failure| failure.code == reason)
         .and_then(|failure| failure.message.as_deref())
@@ -3456,7 +3464,7 @@ fn explain_with_resources(
         return Ok((said, needs));
     }
     // The request media or form at fault, by the target's profile.
-    if let Ok(profile) = &unit.profile
+    if let Ok(profile) = unit.pull_profile()
         && let Some(body) = &profile.body
     {
         match reason {
