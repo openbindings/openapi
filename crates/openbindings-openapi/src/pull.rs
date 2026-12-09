@@ -50,6 +50,8 @@ pub(crate) const MEDIA_UNUSABLE: &str = "request-media-unusable";
 /// member has a property schema of another dialect than OAS's own or JSON Schema 2020-12,
 /// which makes the body unusable (OA31-079).
 pub(crate) const BODY_DIALECT: &str = "request-body-dialect-unusable";
+pub(crate) const FORM_SCHEMA: &str = "form-property-schema-unusable";
+pub(crate) const FORM_DECLARATION: &str = "form-schema-declaration-unusable";
 /// The reason a target is not offered when every key of its required request body is text
 /// in a charset other than UTF-8 or US-ASCII, which cannot be sent (OA31-074).
 pub(crate) const CHARSET_UNSENDABLE: &str = "request-charset-unsendable";
@@ -77,7 +79,7 @@ const MEDIA_EXCLUDED_MESSAGE: &str = "The request body is required and declares 
 /// kind incorporates each rule but OA30-009, its own. A reason several rules decide names
 /// the one that applies to the target ([`analysis::unusable_parameter`]); the rule here is
 /// the first of them. With what the report says.
-const EXCLUSIONS: [(&str, &str, &str); 31] = [
+const EXCLUSIONS: [(&str, &str, &str); 33] = [
     (
         "deep-object-shape-unusable",
         "OA31-059",
@@ -184,6 +186,16 @@ const EXCLUSIONS: [(&str, &str, &str); 31] = [
         MEDIA_UNUSABLE,
         "OA31-035",
         "A key of the required request body is not a media type, carries boundary, holds CR or LF, or equals another, which makes the body unusable (OA31-035).",
+    ),
+    (
+        FORM_SCHEMA,
+        "OA31-079",
+        "A form property schema makes the required request body unusable (OA31-079).",
+    ),
+    (
+        FORM_DECLARATION,
+        "OA31-023",
+        "A defective form schema declaration makes the required request body unusable (OA31-023).",
     ),
     (
         BODY_DIALECT,
@@ -3467,6 +3479,12 @@ fn explain_with_resources(
     if let Ok(profile) = unit.pull_profile()
         && let Some(body) = &profile.body
     {
+        if let Some(issue) = body
+            .form_schema_issue(None)
+            .filter(|issue| issue.reason == reason)
+        {
+            return Ok((issue.message.clone(), needs));
+        }
         match reason {
             FORM_CONTENT_TYPE | FORM_HEADER | FORM_PART | projection::FORM_UNIMPLEMENTED => {
                 match body.form_defect(None, None) {

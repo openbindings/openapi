@@ -1168,19 +1168,12 @@ fn content<'p>(
     }
     // A form body whose member has a property schema of another dialect than OAS's own or
     // JSON Schema 2020-12 is unusable (OA31-079).
-    if form.dialect
+    if let Some(issue) = form
+        .schema_issue
+        .filter(|issue| issue.reason == crate::pull::BODY_DIALECT)
         && (parsed.row() == crate::media::Row::Form || parsed.is("multipart", "form-data"))
     {
-        return Err(refused_because(
-            crate::pull::BODY_DIALECT,
-            Message::from("A member of the form under ")
-                .value(quoted(sent))
-                .fixed(concat!(
-                    " has a property schema of a dialect other than OAS's own ",
-                    "or JSON Schema 2020-12, which makes the request body ",
-                    "unusable (OA31-079).",
-                )),
-        ));
+        return Err(refused_because(issue.reason, issue.message.clone()));
     }
     // A string or member name holding an unpaired surrogate cannot be sent under any media
     // type (OA31-053), whatever the media's own serializer would do with it.
@@ -1291,8 +1284,10 @@ fn unsendable_message(
         .fixed(" cannot be sent as ")
         .value(sent)
         .fixed(": ")
-        .part(&why.reason.message)
-        .fixed(".");
+        .part(&why.reason.message);
+    if !why.reason.message.ends_with('.') {
+        message.push_str(".");
+    }
     if matches!(why.subject, BodySubject::EmptyMultipart) {
         match at {
             None => message.push_str(

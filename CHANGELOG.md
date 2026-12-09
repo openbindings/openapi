@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- Form diagnostics identify empty type sets, invalid type names, unresolved references and dialect declarations. A proved form defect leaves the source inventory exhaustive (AL-063).
+
 - Pull excludes server URLs with unusable fixed text. An authored binding can still use an explicit `server.baseUrl` (AL-192).
 
 - Pull relaxes schema constraints that an unresolved reference would make stricter and still reports the reference (AL-075).

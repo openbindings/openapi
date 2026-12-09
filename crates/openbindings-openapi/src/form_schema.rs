@@ -1,7 +1,9 @@
 //! The three schema positions a form reads: its object, each named property, and its
 //! items. Resolve references in the client's immutable resource graph, before extracting
 //! wire facts. The original schemas remain available for pull and for the client's writer.
-use crate::{Error, ErrorKind, analysis, check, form::referenced, projection::J};
+use crate::{
+    Error, ErrorKind, Message, RefusalClass, analysis, check, form::referenced, projection::J,
+};
 use dynamic_openapi_client::{
     Cancellation, Diagnostic, Document, Limits,
     exact::{Value, ValueKind},
@@ -20,11 +22,85 @@ pub(crate) struct Reader<'a> {
 
 enum Issue {
     Unreadable(Option<crate::RefusalClass>),
-    Dialect,
+    Detailed(Box<SchemaIssue>),
     Stopped(Error),
 }
 const DEFECT: Issue = Issue::Unreadable(Some(crate::RefusalClass::Unusable));
 const UNSUPPORTED: Issue = Issue::Unreadable(Some(crate::RefusalClass::NotSupported));
+
+pub(crate) struct SchemaIssue {
+    pub reason: &'static str,
+    pub class: Option<RefusalClass>,
+    pub message: Message,
+}
+
+impl SchemaIssue {
+    fn issue(
+        reason: &'static str,
+        class: impl Into<Option<RefusalClass>>,
+        message: Message,
+    ) -> Issue {
+        Issue::Detailed(Box::new(Self {
+            reason,
+            class: class.into(),
+            message,
+        }))
+    }
+
+    fn misplaced_dialect(declaration: &Value) -> Issue {
+        Self::issue(crate::projection::FORM_UNIMPLEMENTED, RefusalClass::NotSupported,
+            Message::from("The $schema declaration at ")
+                .value(crate::stop::quoted(&declaration.location().pointer))
+                .fixed(" is outside a schema resource root. Move it to the Media Type schema or give its schema a resource $id (OA31-019)."))
+    }
+
+    fn dialect(value: &Value, dialect: &str) -> Issue {
+        let at = value.get("$schema").unwrap_or_else(|| value.clone());
+        Self::issue(crate::pull::BODY_DIALECT, RefusalClass::Unusable,
+            Message::from("The form schema at ")
+                .value(crate::stop::quoted(&at.location().pointer))
+                .fixed(" uses dialect ")
+                .value(crate::stop::quoted(dialect))
+                .fixed(". Use an OpenAPI 3.1 dialect or JSON Schema 2020-12 for the property schema (OA31-079)."))
+    }
+
+    fn empty_types(value: &Value) -> Issue {
+        let subject = if value.as_bool() == Some(false) {
+            "The false form schema at "
+        } else {
+            "The composed form schema at "
+        };
+        Self::issue(crate::pull::FORM_SCHEMA, RefusalClass::Unusable,
+            Message::from(subject).value(crate::stop::quoted(&value.location().pointer))
+                .fixed(" admits no JSON type. Correct the property or item schema so it admits a type (OA31-079)."))
+    }
+
+    fn invalid_type(value: &Value, openapi30: bool) -> Issue {
+        let mut message = Message::from("The form schema type at ")
+            .value(crate::stop::quoted(&value.location().pointer));
+        if let Some(name) = value.as_str() {
+            message.push(
+                &Message::from(" is ")
+                    .value(crate::stop::quoted(name))
+                    .fixed(", which is not a defined type name"),
+            );
+        } else {
+            message.push_str(" must name a defined type");
+        }
+        let (reason, remedy) = if openapi30 {
+            (
+                crate::pull::FORM_DECLARATION,
+                ". Set type to an OpenAPI 3.0 type name (OA30-017, OA31-023).",
+            )
+        } else {
+            (
+                crate::pull::FORM_SCHEMA,
+                ". Set type to a JSON Schema type name (OA31-079).",
+            )
+        };
+        Self::issue(reason, RefusalClass::Unusable, message.fixed(remedy))
+    }
+}
 
 impl From<Diagnostic> for Issue {
     fn from(d: Diagnostic) -> Self {
@@ -59,8 +135,7 @@ pub(crate) enum Schema {
         adapter_framed: bool,
     },
     Unreadable(Option<crate::RefusalClass>),
-    /// A 3.1 property belongs to a dialect outside OA31-079.
-    Dialect,
+    Detailed(Box<SchemaIssue>),
 }
 
 #[derive(Default)]
@@ -83,11 +158,30 @@ fn declares_property(schema: &Value) -> bool {
         .is_some_and(|p| p.members().is_some_and(|mut m| m.next().is_some()))
 }
 
-fn other_dialect(schema: &Value) -> bool {
-    schema.get("$id").is_some()
-        && schema
-            .get("$schema")
-            .is_some_and(|d| !d.as_str().is_some_and(|d| DIALECTS.contains(&d)))
+const TYPE_NAMES: [&str; 6] = ["null", "string", "number", "boolean", "object", "array"];
+
+fn type_bit(value: &Value, openapi30: bool) -> Result<u8, Issue> {
+    let Some(name) = value.as_str().filter(|name| !openapi30 || *name != "null") else {
+        return Err(SchemaIssue::invalid_type(value, openapi30));
+    };
+    TYPE_NAMES
+        .iter()
+        .position(|&ty| ty == name || (ty == "number" && name == "integer"))
+        .map(|index| 1 << index)
+        .ok_or_else(|| SchemaIssue::invalid_type(value, openapi30))
+}
+
+fn check_child_dialect(schema: &Value) -> Result<(), Issue> {
+    if let Some(declaration) = schema.get("$schema") {
+        if schema.get("$id").is_none() && !schema.location().pointer.is_empty() {
+            return Err(SchemaIssue::misplaced_dialect(&declaration));
+        }
+        let dialect = declaration.as_str().ok_or(DEFECT)?;
+        if !DIALECTS.contains(&dialect) {
+            return Err(SchemaIssue::dialect(schema, dialect));
+        }
+    }
+    Ok(())
 }
 
 impl Reader<'_> {
@@ -114,7 +208,12 @@ impl Reader<'_> {
         })();
         match read {
             Ok(schema) => Ok(schema),
-            Err(Issue::Dialect) => Ok(Schema::Dialect),
+            Err(Issue::Detailed(issue)) => {
+                *budget = budget
+                    .checked_sub(issue.message.len())
+                    .ok_or_else(|| Error::new(ErrorKind::Limit, "result-limit"))?;
+                Ok(Schema::Detailed(issue))
+            }
             Err(Issue::Unreadable(class)) => Ok(Schema::Unreadable(class)),
             Err(Issue::Stopped(error)) => Err(error),
         }
@@ -133,7 +232,7 @@ impl Reader<'_> {
                 if DIALECTS.contains(&dialect_uri.as_str()) {
                     Ok(())
                 } else if form && (position != Position::Body || declares_property(value)) {
-                    Err(Issue::Dialect)
+                    Err(SchemaIssue::dialect(value, dialect_uri))
                 } else {
                     Err(UNSUPPORTED)
                 }
@@ -157,10 +256,24 @@ impl Reader<'_> {
         {
             check(self.control)?;
             let items = property.get("items");
-            if !self.openapi30
-                && (other_dialect(&property) || items.as_ref().is_some_and(other_dialect))
-            {
-                return Err(Issue::Dialect);
+            for schema in std::iter::once(&property).chain(items.iter()) {
+                if self.openapi30 && schema.get("$ref").is_some() {
+                    continue;
+                }
+                if !self.openapi30 {
+                    check_child_dialect(schema)?;
+                }
+                if let Some(ty) = schema.get("type") {
+                    if !self.openapi30
+                        && let Some(types) = ty.elements()
+                    {
+                        for name in types {
+                            type_bit(&name, false)?;
+                        }
+                    } else {
+                        type_bit(&ty, self.openapi30)?;
+                    }
+                }
             }
             let resolve_facts = |schema: &Value| {
                 referenced(schema, self.openapi30)
@@ -242,7 +355,29 @@ impl Reader<'_> {
             }
             let handle = self.handle(&value)?;
             let edge = handle.references()?.next().ok_or(DEFECT)?;
-            let resolved = edge.resolve_static_with_cancellation(self.cancellation)?;
+            let resolved = edge
+                .resolve_static_with_cancellation(self.cancellation)
+                .map_err(|diagnostic| {
+                    if self.openapi30
+                        || analysis::stopped(&diagnostic, "description-limit").is_some()
+                    {
+                        return diagnostic.into();
+                    }
+                    let mut needs = crate::needs::Needs::default();
+                    needs.schema_edge(&diagnostic, &edge, crate::Kind::OpenApi31);
+                    let Some(mut message) = needs.sentence() else {
+                        return diagnostic.into();
+                    };
+                    let class = analysis::declaration_class(&diagnostic);
+                    let reason =
+                        if class == Some(RefusalClass::Unusable) && needs.resources.is_empty() {
+                            message.push_str(" Correct the reference target (OA31-023).");
+                            crate::pull::FORM_DECLARATION
+                        } else {
+                            crate::projection::FORM_UNIMPLEMENTED
+                        };
+                    SchemaIssue::issue(reason, class, message)
+                })?;
             let target = resolved.target();
             self.profile(target.profile(), &target.authored(), position, true)?;
             if !self.openapi30 && value.members().is_some_and(|m| m.len() > 1) {
@@ -366,7 +501,8 @@ impl View<'_, '_> {
                 let Some(v) = part.get(key) else { continue };
                 match key {
                     "allOf" | "oneOf" | "anyOf" if compose => {}
-                    "type" if compose && v.as_str().is_some() => {
+                    "type" if compose => {
+                        type_bit(&v, true)?;
                         let previous = facts.get(key).and_then(Value::as_str);
                         match (previous, v.as_str()) {
                             (None, _) | (Some("number"), Some("integer")) => {
@@ -485,16 +621,7 @@ impl View<'_, '_> {
     /// anyOf or oneOf, union the types first. Items and coding annotations are
     /// collected at the original locations before writing the compact wire view.
     fn child31(&mut self, roots: &[Value], position: Position) -> Result<J, Issue> {
-        const TYPES: [&str; 6] = ["null", "string", "number", "boolean", "object", "array"];
-        const ALL: u8 = (1 << TYPES.len()) - 1;
-        fn bit(v: &Value) -> Result<u8, Issue> {
-            let name = v.as_str().ok_or(DEFECT)?;
-            TYPES
-                .iter()
-                .position(|&t| t == name || (t == "number" && name == "integer"))
-                .map(|i| 1 << i)
-                .ok_or(DEFECT)
-        }
+        const ALL: u8 = (1 << TYPE_NAMES.len()) - 1;
         enum Step {
             Read(Value, usize),
             Combine(usize, bool),
@@ -532,15 +659,17 @@ impl View<'_, '_> {
                             }
                             continue;
                         }
+                        check_child_dialect(&part)?;
                         if !crate::form::indexed(&part, false, part.location().pointer.is_empty()) {
                             return Err(DEFECT);
                         }
                         if let Some(t) = part.get("type") {
                             direct &= if let Some(mut names) = t.elements() {
-                                names
-                                    .try_fold(0, |bits, name| Ok::<_, Issue>(bits | bit(&name)?))?
+                                names.try_fold(0, |bits, name| {
+                                    Ok::<_, Issue>(bits | type_bit(&name, false)?)
+                                })?
                             } else {
-                                bit(&t)?
+                                type_bit(&t, false)?
                             };
                         }
                         if let Some(coding) = part.get("contentEncoding") {
@@ -608,10 +737,10 @@ impl View<'_, '_> {
         }
         let mask = masks[0];
         if mask == 0 {
-            return Err(DEFECT);
+            return Err(SchemaIssue::empty_types(&roots[0]));
         }
         if mask != ALL {
-            let mut names: Vec<_> = TYPES
+            let mut names: Vec<_> = TYPE_NAMES
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| mask & (1 << i) != 0)

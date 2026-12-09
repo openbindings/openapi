@@ -1751,8 +1751,10 @@ impl<'a> Projector<'a> {
                     crate::pull::CHARSET_UNSENDABLE
                 } else if requested.unreadable() {
                     "request-media-unimplemented"
-                } else if requested.forms_dialect() {
-                    crate::pull::BODY_DIALECT
+                } else if let Some(issue) =
+                    requested.form_schema_issue(binding.and_then(|b| b.media))
+                {
+                    issue.reason
                 } else if requested.range_only_part().is_some() {
                     crate::pull::FORM_CONTENT_TYPE
                 } else {
@@ -1768,24 +1770,20 @@ impl<'a> Projector<'a> {
                 requested.projected_with_parts(written.as_deref(), parts)
             });
             if projected.is_none() && declared.required {
-                // A form a property schema of another dialect makes unusable names its rule
-                // (OA31-079).
-                let dialect = chosen.as_ref().is_some_and(|(_, index, row)| {
-                    matches!(row, Row::Form | Row::Multipart) && requested.dialect(*index)
-                });
-                // A form a kind rule makes unusable names that rule.
                 let written = chosen.as_ref().and_then(|(written, ..)| written.as_deref());
-                return Ok(Err((if dialect {
-                    crate::pull::BODY_DIALECT
-                } else {
-                    match requested.form_defect(written, parts) {
-                        Some(defect) if defect.body_unusable => {
-                            crate::pull::form_reason(defect.rule)
+                return Ok(Err(
+                    (if let Some(issue) = requested.form_schema_issue(written) {
+                        issue.reason
+                    } else {
+                        match requested.form_defect(written, parts) {
+                            Some(defect) if defect.body_unusable => {
+                                crate::pull::form_reason(defect.rule)
+                            }
+                            _ => FORM_UNIMPLEMENTED,
                         }
-                        _ => FORM_UNIMPLEMENTED,
-                    }
-                })
-                .into()));
+                    })
+                    .into(),
+                ));
             }
             let (written, index, row) = chosen.unwrap_or((None, usize::MAX, Row::Other));
             if binding.is_none()

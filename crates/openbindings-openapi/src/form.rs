@@ -1282,6 +1282,13 @@ fn readable(
     multipart: bool,
 ) -> Result<(Rules, Option<&Value>, Option<Value>), ValueProblem> {
     let rules = form.rules(multipart);
+    if let Some(issue) = form.schema_issue {
+        return Err(ValueProblem {
+            message: issue.message.clone(),
+            class: issue.class,
+            limit: None,
+        });
+    }
     if let Some(problem) = form.unreadable {
         return Err(problem.into());
     }
@@ -3578,7 +3585,7 @@ mod tests {
         Form {
             schema,
             unreadable: None,
-            dialect: false,
+            schema_issue: None,
             encoding,
             openapi30: false,
             ..Form::default()
@@ -3857,7 +3864,7 @@ mod tests {
             let form = Form {
                 schema: Some(&schema),
                 unreadable: None,
-                dialect: false,
+                schema_issue: None,
                 encoding: Some(&encoding),
                 openapi30: version.starts_with("3.0"),
                 ..Form::default()
@@ -3901,7 +3908,7 @@ mod tests {
         let form = Form {
             schema: Some(&schema),
             unreadable: None,
-            dialect: false,
+            schema_issue: None,
             encoding: Some(&empty),
             openapi30: false,
             ..Form::default()
@@ -3949,7 +3956,7 @@ mod tests {
         let form = Form {
             schema: Some(&schema),
             unreadable: None,
-            dialect: false,
+            schema_issue: None,
             encoding: Some(&encoding),
             openapi30: false,
             ..Form::default()
@@ -3980,7 +3987,7 @@ mod tests {
         let coded = Form {
             schema: Some(&coded),
             unreadable: None,
-            dialect: false,
+            schema_issue: None,
             encoding: None,
             openapi30: false,
             ..Form::default()
