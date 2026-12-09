@@ -441,6 +441,15 @@ struct SuccessView {
 /// A schema's identity in the resource graph: its resource's position and its pointer.
 type Identity = (usize, String);
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ReferenceReach {
+    Assertions,
+    Annotations,
+}
+
+/// A schema's resource, source identity, offset in that source, and the edges to follow.
+type ReachNode = (usize, usize, usize, ReferenceReach);
+
 /// What a pull needs to know about one relocated schema before writing it.
 struct Facts {
     /// Whether a property or its requirement changes locally on each side.
@@ -554,7 +563,7 @@ pub(crate) struct Projector<'a> {
     resources: Vec<ResourceHandle>,
     control: &'a dyn WorkControl,
     cancellation: &'a Cancellation,
-    /// What remains of the bytes the projection may write.
+    /// What remains of the budget for the projection's output and reference analysis.
     budget: usize,
     /// The request prefix. Claims use the source's keys and emission applies the prefix.
     key_prefix: &'a str,
@@ -568,8 +577,8 @@ pub(crate) struct Projector<'a> {
     bases: BTreeMap<Identity, String>,
     variants: BTreeMap<(Identity, Side), String>,
     facts: BTreeMap<Identity, Facts>,
-    /// Schemas already checked for unresolved references beneath a widening-sensitive assertion.
-    complete_references: BTreeSet<Identity>,
+    /// Whether a schema reaches an unread reference along either kind of edge.
+    reference_losses: BTreeMap<ReachNode, bool>,
     /// Whether each relocated schema's side differs from it, by side, once settled.
     differs: [BTreeMap<Identity, bool>; 2],
     /// Keys claimed and not yet written, with what they relocate.
@@ -613,7 +622,7 @@ impl<'a> Projector<'a> {
             bases: BTreeMap::new(),
             variants: BTreeMap::new(),
             facts: BTreeMap::new(),
-            complete_references: BTreeSet::new(),
+            reference_losses: BTreeMap::new(),
             differs: Default::default(),
             pending: Vec::new(),
             relocated: BTreeMap::new(),
@@ -646,7 +655,7 @@ impl<'a> Projector<'a> {
         self
     }
 
-    /// Charge `bytes` written to the projection's budget.
+    /// Charge output bytes or reference-analysis work to the projection's budget.
     fn charge(&mut self, bytes: usize) -> Result<(), Error> {
         self.budget = self
             .budget
@@ -1231,11 +1240,14 @@ impl<'a> Projector<'a> {
         let nullable = thirty && value.get("nullable").and_then(|v| v.as_bool()) == Some(true);
         let example = value.get("example");
         let mut members: Vec<(String, J)> = Vec::new();
-        let conditional_lost =
-            !thirty && self.keyword_reference_loss(value, "if", resource, depth + 1)?;
+        let conditional_lost = !thirty && self.keyword_reference_loss(value, "if", resource)?;
         let contains_widened = !thirty
             && value.get("maxContains").is_some()
-            && self.keyword_reference_loss(value, "contains", resource, depth + 1)?;
+            && self.keyword_reference_loss(value, "contains", resource)?;
+        let annotations_lost = !thirty
+            && (value.get("unevaluatedProperties").is_some()
+                || value.get("unevaluatedItems").is_some())
+            && self.reference_loss(value, resource, ReferenceReach::Annotations)?;
         let mut conditional = [None, None, None];
         let mut conjuncts = Vec::new();
         for (name, member) in value.members().into_iter().flatten() {
@@ -1328,7 +1340,13 @@ impl<'a> Projector<'a> {
                 "maxContains" if contains_widened => {}
                 _ if SCHEMA_KEYWORDS.contains(&name) => {
                     if matches!(member.kind(), ValueKind::Object | ValueKind::Boolean) {
-                        let written = self.emit(&member, resource, side, emit, depth + 1, true)?;
+                        let mut written =
+                            self.emit(&member, resource, side, emit, depth + 1, true)?;
+                        if annotations_lost
+                            && matches!(name, "unevaluatedProperties" | "unevaluatedItems")
+                        {
+                            continue;
+                        }
                         if conditional_lost {
                             let index = match name {
                                 "if" => Some(0),
@@ -1341,7 +1359,33 @@ impl<'a> Projector<'a> {
                                 continue;
                             }
                         }
-                        if name == "not" && self.reference_loss(&member, resource, depth + 1)? {
+                        if name == "not"
+                            && self.reference_loss(&member, resource, ReferenceReach::Assertions)?
+                        {
+                            // In a plain disjunction, each known branch is still forbidden.
+                            if let (Some(items), J::Obj(fields)) = (
+                                member.get("anyOf").as_ref().and_then(Value::elements),
+                                &mut written,
+                            ) && member.members().is_some_and(|m| m.len() == 1)
+                                && let [(_, J::Arr(branches))] = fields.as_mut_slice()
+                            {
+                                let mut known = Vec::new();
+                                for (item, branch) in items.zip(std::mem::take(branches)) {
+                                    if !self.reference_loss(
+                                        &item,
+                                        resource,
+                                        ReferenceReach::Assertions,
+                                    )? {
+                                        known.push(branch);
+                                    }
+                                }
+                                if !known.is_empty() {
+                                    members.push((
+                                        "not".into(),
+                                        J::obj(vec![("anyOf", J::Arr(known))]),
+                                    ));
+                                }
+                            }
                             continue;
                         }
                         members.push((name.into(), written));
@@ -1383,16 +1427,27 @@ impl<'a> Projector<'a> {
                         continue;
                     }
                     let mut written = Vec::with_capacity(items.len());
-                    let mut exclusive = name == "oneOf";
+                    let mut known = Vec::new();
                     for item in items {
-                        if exclusive && self.reference_loss(&item, resource, depth + 1)? {
-                            exclusive = false;
+                        if name == "oneOf"
+                            && !self.reference_loss(&item, resource, ReferenceReach::Assertions)?
+                        {
+                            known.push(written.len());
                         }
                         written.push(self.emit(&item, resource, side, emit, depth + 1, true)?);
                     }
-                    if name == "oneOf" && !exclusive {
+                    if name == "oneOf" && known.len() != written.len() {
                         // Widening a branch can make a second branch match. Keep the
-                        // requirement that some branch matches, without exclusivity.
+                        // requirement that some branch matches. If any known branch
+                        // matches, exactly one known branch must match.
+                        if known.len() > 1 {
+                            let known: Vec<_> =
+                                known.into_iter().map(|i| written[i].clone()).collect();
+                            conjuncts.push(J::obj(vec![
+                                ("if", J::obj(vec![("anyOf", J::Arr(known.clone()))])),
+                                ("then", J::obj(vec![("oneOf", J::Arr(known))])),
+                            ]));
+                        }
                         conjuncts.push(J::obj(vec![("anyOf", J::Arr(written))]));
                     } else {
                         members.push((name.into(), J::Arr(written)));
@@ -1435,59 +1490,106 @@ impl<'a> Projector<'a> {
         schema: &Value,
         name: &str,
         resource: usize,
-        depth: usize,
     ) -> Result<bool, Error> {
         match schema.get(name) {
-            Some(child) => self.reference_loss(&child, resource, depth),
+            Some(child) => self.reference_loss(&child, resource, ReferenceReach::Assertions),
             None => Ok(false),
         }
     }
 
-    /// Check below an assertion whose meaning can become stricter when a child widens.
-    /// Emission still visits the child and records every missing reference it reaches.
+    /// Settle every reachable position at once by spreading reference loss back to
+    /// its predecessors. Emission still visits the positions and records the notices.
     fn reference_loss(
         &mut self,
         value: &Value,
         resource: usize,
-        depth: usize,
+        reach: ReferenceReach,
     ) -> Result<bool, Error> {
-        let mut work = vec![(value.clone(), resource, depth)];
+        fn node(value: &Value, resource: usize, reach: ReferenceReach) -> ReachNode {
+            let offset = value.raw().as_ptr().addr() - value.source().as_ptr().addr();
+            (resource, value.source_context().id, offset, reach)
+        }
+        if value.kind() != ValueKind::Object {
+            return Ok(false);
+        }
+        let root = node(value, resource, reach);
+        if let Some(loss) = self.reference_losses.get(&root) {
+            return Ok(*loss);
+        }
+        let mut work = vec![(root, value.clone())];
         let mut visited = BTreeSet::new();
-        while let Some((value, resource, depth)) = work.pop() {
+        let mut predecessors = BTreeMap::<_, Vec<_>>::new();
+        let mut spread = Vec::new();
+        while let Some((at, value)) = work.pop() {
             check(self.control)?;
-            if value.kind() != ValueKind::Object {
+            self.charge(1)?;
+            #[cfg(test)]
+            {
+                self.steps += 1;
+            }
+            if let Some(loss) = self.reference_losses.get(&at) {
+                if *loss {
+                    spread.push(at);
+                }
                 continue;
             }
+            if !visited.insert(at) {
+                continue;
+            }
+            let (resource, _, _, reach) = at;
+            let mut edge = |child: Value, resource, reach| {
+                if child.kind() == ValueKind::Object {
+                    let next = node(&child, resource, reach);
+                    predecessors.entry(next).or_default().push(at);
+                    work.push((next, child));
+                }
+            };
             let reference = value.get("$ref").is_some();
             let dynamic = value.get("$dynamicRef").is_some();
             if reference || dynamic {
-                let Some(handle) = self.handle_at(resource, &value) else {
-                    return Ok(true);
+                let target = match self.handle_at(resource, &value) {
+                    Some(handle) => self.target(&handle)?,
+                    None => None,
                 };
-                let Some(target) = self.target(&handle)? else {
-                    return Ok(true);
-                };
-                if !target.keywords_supported() || reference && dynamic {
-                    return Ok(true);
-                }
-                let identity = self.identity(&target);
-                if !self.complete_references.contains(&identity) && visited.insert(identity.clone())
-                {
-                    work.push((target.authored(), identity.0, 0));
+                match target.filter(SchemaHandle::keywords_supported) {
+                    Some(target) if !(reference && dynamic) => {
+                        edge(target.authored(), self.resource(&target), reach);
+                    }
+                    _ => spread.push(at),
                 }
             }
-            if depth <= self.limits.depth && !(reference && self.kind == Kind::OpenApi30) {
-                work.extend(
-                    self.subschemas(&value)
-                        .into_iter()
-                        .filter_map(|(name, child)| {
-                            (name != "contentSchema").then_some((child, resource, depth + 1))
-                        }),
-                );
+            if !(reference && self.kind == Kind::OpenApi30) {
+                let conditional = value.get("if").is_some();
+                let children = self.subschemas(&value);
+                self.charge(children.len())?;
+                for (name, child) in children {
+                    let next = match (reach, name.as_str()) {
+                        (_, "contentSchema") => continue,
+                        (ReferenceReach::Assertions, _) | (_, "if") => ReferenceReach::Assertions,
+                        (_, "then" | "else") if !conditional => continue,
+                        (_, "allOf" | "anyOf" | "oneOf" | "then" | "else" | "dependentSchemas") => {
+                            ReferenceReach::Annotations
+                        }
+                        // Child-instance keywords mark the member or index itself.
+                        // Negation and propertyNames contribute no evaluated locations.
+                        _ => continue,
+                    };
+                    edge(child, resource, next);
+                }
             }
         }
-        self.complete_references.extend(visited);
-        Ok(false)
+        let mut lost = BTreeSet::new();
+        while let Some(at) = spread.pop() {
+            check(self.control)?;
+            self.charge(1)?;
+            if lost.insert(at) {
+                spread.extend(predecessors.get(&at).into_iter().flatten().copied());
+            }
+        }
+        let loss = lost.contains(&root);
+        self.reference_losses
+            .extend(visited.into_iter().map(|at| (at, lost.contains(&at))));
+        Ok(loss)
     }
 
     /// The single value a parameter's schema admits, through the references it starts with:
@@ -3837,6 +3939,53 @@ mod tests {
             "{} steps for a chain of {CHAIN}",
             projector.steps
         );
+    }
+
+    #[test]
+    fn a_missing_reference_at_the_end_of_a_long_chain_is_settled_in_linear_steps() {
+        const CHAIN: usize = 2_000;
+        let schemas = (0..CHAIN)
+            .map(|i| {
+                let next = if i + 1 == CHAIN {
+                    "missing.json#/End".to_owned()
+                } else {
+                    format!("#/components/schemas/S{}", i + 1)
+                };
+                (
+                    format!("S{i}"),
+                    json!({"type":"object","properties":{"v":{
+                        "oneOf":[{"$ref":next},{"type":"null"}]
+                    }}}),
+                )
+            })
+            .collect();
+        let prepared = prepared(&posting(json!({"$ref":"#/components/schemas/S0"}), schemas));
+        let (projector, projection) = project(&prepared);
+        assert!(projection.losses.contains(&SCHEMA_LOSS));
+        assert_eq!(projector.relocated.len(), CHAIN);
+        assert!(projector.reference_losses.len() >= CHAIN);
+        assert!(
+            projector.steps <= 16 * CHAIN,
+            "{} steps for a chain of {CHAIN}",
+            projector.steps,
+        );
+
+        let root = prepared.document.entry_resource().root();
+        let first = root
+            .get("components")
+            .unwrap()
+            .get("schemas")
+            .unwrap()
+            .get("S0")
+            .unwrap();
+        let cancellation = Cancellation::default();
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let mut short =
+            Projector::new(&prepared, &never, &cancellation, CHAIN, &Default::default());
+        let err = short
+            .reference_loss(&first, 0, ReferenceReach::Assertions)
+            .unwrap_err();
+        assert_eq!(err.code(), "pull-result-limit");
     }
 
     #[test]

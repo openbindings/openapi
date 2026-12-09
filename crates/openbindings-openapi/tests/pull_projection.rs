@@ -4177,6 +4177,78 @@ async fn missing_references_relax_only_the_constraints_that_can_become_stricter(
             "[7,8]",
             "[7]",
         ),
+        (
+            "unevaluatedAllOf",
+            json!({"type":"object","minProperties":1,"allOf":[{"$ref":"a.json"}],"unevaluatedProperties":false}),
+            r#"{"x":1}"#,
+            "{}",
+        ),
+        (
+            "unevaluatedRefSibling",
+            json!({"$ref":"a.json","type":"object","unevaluatedProperties":false}),
+            r#"{"x":1}"#,
+            "5",
+        ),
+        (
+            "unevaluatedItems",
+            json!({"type":"array","minItems":1,"oneOf":[{"$ref":"a.json"},{"type":"null"}],"unevaluatedItems":false}),
+            "[1]",
+            "[]",
+        ),
+        (
+            "unevaluatedLocal",
+            json!({"type":"object","anyOf":[{"$ref":"#/components/schemas/IncompleteObject"}],"unevaluatedProperties":false}),
+            r#"{"x":1}"#,
+            "5",
+        ),
+        (
+            "unevaluatedThen",
+            json!({"type":"object","if":{"type":"object"},"then":{"$ref":"a.json"},"unevaluatedProperties":false}),
+            r#"{"x":1}"#,
+            "5",
+        ),
+        (
+            "unevaluatedElse",
+            json!({"type":"object","if":false,"else":{"$ref":"a.json"},"unevaluatedProperties":false}),
+            r#"{"x":1}"#,
+            "5",
+        ),
+        (
+            "unevaluatedDependent",
+            json!({"type":"object","properties":{"x":{}},"dependentSchemas":{"x":{"$ref":"a.json"}},"unevaluatedProperties":false}),
+            r#"{"x":1,"y":2}"#,
+            "5",
+        ),
+        (
+            "unevaluatedIndependent",
+            json!({"type":"object","allOf":[{"properties":{"x":{"$ref":"a.json"}}}],"unevaluatedProperties":false}),
+            r#"{"x":1}"#,
+            r#"{"y":2}"#,
+        ),
+        (
+            "exclusiveKnownOverlap",
+            json!({"oneOf":[{"type":"number"},{"minimum":0},{"type":"boolean"},{"$ref":"a.json"}]}),
+            "-1",
+            "5",
+        ),
+        (
+            "negatedDisjunction",
+            json!({"not":{"anyOf":[{"$ref":"a.json"},{"type":"string"}]}}),
+            "5",
+            r#""s""#,
+        ),
+        (
+            "additionalPropertiesIndependent",
+            json!({"type":"object","properties":{"x":{}},"allOf":[{"$ref":"a.json"}],"additionalProperties":false}),
+            r#"{"x":1}"#,
+            r#"{"y":2}"#,
+        ),
+        (
+            "itemsIndependent",
+            json!({"type":"array","prefixItems":[{"$ref":"a.json"}],"items":false}),
+            "[1]",
+            "[1,2]",
+        ),
     ];
     let paths: serde_json_compat::Map<String, Value> = cases
         .iter()
@@ -4190,8 +4262,11 @@ async fn missing_references_relax_only_the_constraints_that_can_become_stricter(
         })
         .collect();
     let description = json!({"openapi":"3.1.2","info":{"title":"Partial","version":"1"},
-        "servers":[{"url":"https://example.test"}],"paths":paths,
-        "components":{"schemas":{"Incomplete":{"allOf":[{"$ref":"a.json"},{"type":"number"}]}}}});
+    "servers":[{"url":"https://example.test"}],"paths":paths,
+    "components":{"schemas":{
+        "Incomplete":{"allOf":[{"$ref":"a.json"},{"type":"number"}]},
+        "IncompleteObject":{"allOf":[{"$ref":"a.json"}]}
+    }}});
     let pulled = sdk::pull_new(
         &OpenApi::default(),
         KIND_31,
