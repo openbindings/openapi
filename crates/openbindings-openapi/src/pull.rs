@@ -104,9 +104,9 @@ const EXCLUSIONS: [(&str, &str, &str); 34] = [
         SECURITY_UNUSABLE,
     ),
     (
-        crate::server::FIXED_URL_UNUSABLE,
+        crate::server::URL_UNUSABLE,
         "OA31-091",
-        "The fixed text of the effective server URL cannot be sent (OA31-091, OA31-093). Correct the server URL in the description.",
+        "The effective server URL cannot be used. Correct the server URL in the description.",
     ),
     (
         "server-scheme-excluded",
@@ -3007,6 +3007,12 @@ impl<'a> Pull<'a> {
         reason: &str,
         first: &'static str,
     ) -> Result<&'static str, Error> {
+        if let Err(failure) = unit.pull_profile()
+            && failure.code == reason
+            && let Some(rule) = failure.rule
+        {
+            return Ok(rule);
+        }
         if let Some((rule, _)) =
             analysis::unusable_parameter(&unit.operation, reason, self.control)?
         {
@@ -3468,6 +3474,9 @@ fn explain_with_resources(
         .and_then(|failure| failure.message.as_deref())
         .cloned()
         .unwrap_or_else(|| Message::from(profile_message(reason)));
+    if reason == crate::server::URL_UNUSABLE && !omitting && prepared.caller_base_url {
+        message.push_str(crate::server::BASE_REPAIR);
+    }
     let mut add = |said: &Message| {
         message.push_str(" ");
         message.push(said);

@@ -704,7 +704,7 @@ fn elect(
             refused_because("server-needs-base-url", refused.into())
         }
     };
-    let (server, choice) = match server::choose(&profile.servers, supplied.server)? {
+    let (server, choice) = match server::choose(&profile.servers, supplied.server, base_url)? {
         server::Chosen::Server(server, choice) => (server, choice),
         server::Chosen::Ask(offered, kept) => {
             let declared: Vec<_> = offered.iter().map(|s| s.declared()).collect();

@@ -31,6 +31,7 @@ pub(crate) struct SourceGraph {
 pub(crate) struct Prepared {
     pub graph: Arc<SourceGraph>,
     pub target_only: bool,
+    pub caller_base_url: bool,
     pub units: Vec<Unit>,
     /// Each unit's position, ordered by its binding data's path and method, so a target
     /// is found by binary search however many operations the source has.
@@ -1528,6 +1529,7 @@ pub(crate) fn prepare_operations(
     Ok(Prepared {
         graph,
         target_only: target.is_some(),
+        caller_base_url: options.caller_base_url,
         units,
         index,
         exhaustive,
@@ -1650,6 +1652,7 @@ pub(crate) struct ProfileFailure {
     pub class: Option<crate::RefusalClass>,
     pub code: &'static str,
     pub message: Option<Arc<Message>>,
+    pub rule: Option<&'static str>,
 }
 impl From<&'static str> for ProfileFailure {
     fn from(code: &'static str) -> Self {
@@ -1657,6 +1660,7 @@ impl From<&'static str> for ProfileFailure {
             code,
             class: crate::stop::default_class(code),
             message: None,
+            rule: None,
         }
     }
 }
@@ -1771,7 +1775,7 @@ fn profile(
         .map_err(NoProfile::Stopped)?;
     let (servers, server_failure) = match analyzed_servers {
         Ok(servers) => (servers, None),
-        Err(failure) if failure.code == crate::server::FIXED_URL_UNUSABLE => {
+        Err(failure) if failure.code == crate::server::URL_UNUSABLE => {
             (Arc::from([]), Some(failure))
         }
         Err(failure) => return Err(NoProfile::Unsupported(failure)),
