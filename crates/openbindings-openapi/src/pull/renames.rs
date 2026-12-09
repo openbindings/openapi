@@ -2,6 +2,7 @@
 //! Unambiguous pairs also supply the document names used by new operations and schemas.
 use crate::{Error, ErrorKind, check};
 use openbindings::{JsonRef, JsonValue, WorkControl};
+use openbindings_schema_comparison::ComparisonContext;
 use std::{
     borrow::Cow,
     cell::Cell,
@@ -10,6 +11,129 @@ use std::{
 };
 
 pub(super) type Pair = (String, String);
+
+/// The comparison already ignores JSON Schema annotations. Remove the OpenAPI
+/// annotations it treats as unknown keywords, only at actual schema positions.
+/// The comparison can still follow references to any operation or named schema.
+pub(super) fn annotation_context(
+    document: JsonRef<'_>,
+    control: &dyn WorkControl,
+) -> Result<ComparisonContext, Error> {
+    let mut out = String::from(r#"{"openbindings":"0.2.0","schemas":"#);
+    write_members(document.get("schemas"), &mut out, |schema, out| {
+        write_schema(schema, out, control)
+    })?;
+    out.push_str(r#","operations":"#);
+    write_members(document.get("operations"), &mut out, |operation, out| {
+        out.push('{');
+        let mut first = true;
+        for slot in ["input", "output"] {
+            if let Some(schema) = operation.get(slot) {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                out.push('"');
+                out.push_str(slot);
+                out.push_str("\":");
+                write_schema(schema, out, control)?;
+            }
+        }
+        out.push('}');
+        Ok(())
+    })?;
+    out.push('}');
+    Ok(ComparisonContext::new(parsed(out)?))
+}
+
+pub(super) fn without_openapi_annotations(
+    schema: JsonRef<'_>,
+    control: &dyn WorkControl,
+) -> Result<JsonValue, Error> {
+    let mut out = String::new();
+    write_schema(schema, &mut out, control)?;
+    parsed(out)
+}
+
+fn parsed(out: String) -> Result<JsonValue, Error> {
+    JsonValue::parse_owned_with_limits(out.into_bytes(), crate::admitted_json_limits())
+        .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))
+}
+
+fn write_members(
+    value: Option<JsonRef<'_>>,
+    out: &mut String,
+    mut write: impl FnMut(JsonRef<'_>, &mut String) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let Some(value) = value else {
+        out.push_str("{}");
+        return Ok(());
+    };
+    let Some(members) = value.members() else {
+        out.push_str(value.text());
+        return Ok(());
+    };
+    out.push('{');
+    for (index, member) in members.enumerate() {
+        if index != 0 {
+            out.push(',');
+        }
+        out.push_str(member.name.text());
+        out.push(':');
+        write(member.value, out)?;
+    }
+    out.push('}');
+    Ok(())
+}
+
+fn write_schema(
+    schema: JsonRef<'_>,
+    out: &mut String,
+    control: &dyn WorkControl,
+) -> Result<(), Error> {
+    check(control)?;
+    let Some(members) = schema.members() else {
+        out.push_str(schema.text());
+        return Ok(());
+    };
+    out.push('{');
+    let mut first = true;
+    for field in members {
+        let name = field.name.as_str().unwrap_or_default();
+        if matches!(name, "xml" | "externalDocs" | "example") {
+            continue;
+        }
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str(field.name.text());
+        out.push(':');
+        let value = field.value;
+        if MAPS.contains(&name) {
+            write_members(Some(value), out, |schema, out| {
+                write_schema(schema, out, control)
+            })?;
+        } else if CHILDREN.contains(&name) {
+            write_schema(value, out, control)?;
+        } else if (COMBINATORS.contains(&name) || name == "prefixItems")
+            && let Some(items) = value.elements()
+        {
+            out.push('[');
+            for (index, item) in items.enumerate() {
+                if index != 0 {
+                    out.push(',');
+                }
+                write_schema(item, out, control)?;
+            }
+            out.push(']');
+        } else {
+            out.push_str(value.text());
+        }
+    }
+    out.push('}');
+    Ok(())
+}
 
 const MAPS: [&str; 4] = [
     "properties",

@@ -43,8 +43,10 @@ method. If only the path template names changed, it proposes the new path and ke
 the input member at each position. If the target moved elsewhere, the generated
 binding key can identify it by its `operationId`. Pull proposes the new path and method
 and reports any changes to the operation's input and output. An unmatched binding's
-`details.renameCandidates` lists newly added bindings whose input and output would
-allow reuse through an alias. An empty input with no output gives no rename evidence.
+`details.renameCandidates` lists new bindings whose input and output would allow reuse
+through an alias. Schema annotations do not affect this match. A matching target that
+pull omits appears by its operation key, with the reason in the omission entry.
+An empty input with no output gives no rename evidence.
 Reloaded documents must pass SDK validation before invocation. It
 implements no published OpenAPI binding standard. The kinds follow the third revision of
 the project's candidate `openbindings.openapi-3.1@1` text, and its conformance corpora run

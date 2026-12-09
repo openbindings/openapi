@@ -450,7 +450,16 @@ impl<T> OpenApi<T> {
         for index in 0..prepared.units.len() {
             check(control)?;
             if !matches.bound.contains(&index) {
+                let omitted = pull.omitted.len();
                 pull.offer(index, &unmatched)?;
+                if !unmatched.is_empty()
+                    && pull.omitted.len() > omitted
+                    && matches!(pull.projections[index], Some(Ok(_)))
+                    && let Some(key) = prepared.units[index].key.as_deref()
+                {
+                    pull.omitted_operations
+                        .insert(format!("{key_prefix}{key}"), index);
+                }
             }
         }
         let matched = std::mem::take(&mut pull.existing);
@@ -586,6 +595,7 @@ fn projects_authored_body(
 
 /// A comparison's verdict, with the relocated keys it kept as leaves ([`Pull::compare`]).
 type Judged = (Verdict, BTreeSet<String>);
+type RenameContexts = std::cell::OnceCell<(ComparisonContext, ComparisonContext)>;
 struct RenamedSide {
     value: JsonValue,
     verdict: Verdict,
@@ -780,6 +790,8 @@ struct Pull<'a> {
     offered_context: ComparisonContext,
     /// Newly added operations and their source unit indices for rename comparisons.
     operations: BTreeMap<String, (usize, Json)>,
+    /// Omitted targets with an operation key and a projected contract to compare.
+    omitted_operations: BTreeMap<String, usize>,
     names: BTreeMap<String, String>,
     bindings: BTreeMap<String, Json>,
     added: Vec<Json>,
@@ -873,6 +885,7 @@ impl<'a> Pull<'a> {
             offered_context: ComparisonContext::new(offered.clone()),
             offered,
             operations: BTreeMap::new(),
+            omitted_operations: BTreeMap::new(),
             names: BTreeMap::new(),
             bindings: BTreeMap::new(),
             added: Vec::new(),
@@ -1398,6 +1411,7 @@ impl<'a> Pull<'a> {
         let mut pairs = Vec::new();
         let mut old_best = BTreeMap::new();
         let mut new_best = BTreeMap::new();
+        let contexts = std::cell::OnceCell::new();
         for (binding, target) in bindings {
             if !matches!(target, targets::Bound::Absent) {
                 continue;
@@ -1408,7 +1422,15 @@ impl<'a> Pull<'a> {
             };
             let operation = binding.operation();
             let held = operation.input().map(|s| s.json());
-            for (key, (index, _)) in &self.operations {
+            let additions = self
+                .operations
+                .iter()
+                .map(|(key, (index, _))| (key, *index, false));
+            let omissions = self
+                .omitted_operations
+                .iter()
+                .map(|(key, index)| (key, *index, true));
+            for (key, index, omitted) in additions.chain(omissions) {
                 check(self.control)?;
                 let offered = self
                     .offered
@@ -1421,11 +1443,16 @@ impl<'a> Pull<'a> {
                 if offered.get("output").is_none() && properties.is_none_or(|p| p.len() == 0) {
                     continue;
                 }
-                if (!different_properties(offered.get("input"), held.as_ref().map(JsonValue::view))
-                    && self.reuse(&operation, *index).0 == Verdict::Same)
-                    || self.mapped_candidate(binding, *index)?.is_some()
+                let direct =
+                    !different_properties(offered.get("input"), held.as_ref().map(JsonValue::view))
+                        && ((!omitted && self.reuse(&operation, index).0 == Verdict::Same)
+                            || self.rename_slots_match(&operation, index, &contexts)?);
+                if direct
+                    || self
+                        .mapped_candidate_with(binding, index, Some((&contexts, omitted)))?
+                        .is_some()
                 {
-                    let (path, method) = self.prepared.units[*index].target();
+                    let (path, method) = self.prepared.units[index].target();
                     let rank = (
                         method == data.method,
                         path.split('/')
@@ -1445,23 +1472,85 @@ impl<'a> Pull<'a> {
                         std::mem::size_of_val(pairs.as_slice())
                             .saturating_add(std::mem::size_of_val(&(old, key, rank))),
                     )?;
-                    pairs.push((old, key, rank));
+                    pairs.push((old, key, rank, omitted));
                 }
             }
         }
         let mut result = BTreeMap::<String, Vec<String>>::new();
         let mut bytes = 0usize;
-        for (old, key, rank) in pairs {
+        for (old, key, rank, omitted) in pairs {
             if rank == old_best[old] && rank == new_best[key] {
                 bytes = bytes.saturating_add(key.len() + self.source.len() + "bindings/.".len());
                 self.room(bytes)?;
-                result
-                    .entry(old.to_owned())
-                    .or_default()
-                    .push(format!("bindings/{key}.{}", self.source));
+                result.entry(old.to_owned()).or_default().push(if omitted {
+                    format!("operations/{key}")
+                } else {
+                    format!("bindings/{key}.{}", self.source)
+                });
             }
         }
         Ok(result)
+    }
+
+    fn rename_slots_match(
+        &self,
+        operation: &openbindings::Operation,
+        index: usize,
+        contexts: &RenameContexts,
+    ) -> Result<bool, Error> {
+        for output in [false, true] {
+            if !self.compare_rename_slots(
+                self.offered_slot(index, output).as_ref(),
+                self.existing_slot(operation, output).as_ref(),
+                contexts,
+            )? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn compare_rename_slots(
+        &self,
+        offered: Option<&SchemaInput>,
+        existing: Option<&SchemaInput>,
+        contexts: &RenameContexts,
+    ) -> Result<bool, Error> {
+        let (Some(offer), Some(held)) = (offered, existing) else {
+            return Ok(offered.is_none() == existing.is_none());
+        };
+        let (original, projected) = match contexts.get() {
+            Some(pair) => pair,
+            None => {
+                let original =
+                    renames::annotation_context(self.original.document().view(), self.control)?;
+                let projected = renames::annotation_context(self.offered.view(), self.control)?;
+                contexts.get_or_init(|| (original, projected))
+            }
+        };
+        let offer_context = if offer.document().text().as_ptr() == self.offered.text().as_ptr() {
+            projected
+        } else {
+            original
+        };
+        let offer = offer_context.schema(renames::without_openapi_annotations(
+            offer.schema().view(),
+            self.control,
+        )?);
+        let held = original.schema(renames::without_openapi_annotations(
+            held.schema().view(),
+            self.control,
+        )?);
+        // Candidate evidence must compare the actual targets, including a named
+        // schema that may be the reason pull omitted an operation.
+        Ok(identical_with_references_and_control(
+            Some(&offer),
+            Some(&held),
+            &|_| false,
+            &ComparisonLimits::default(),
+            self.control,
+        )
+        .unwrap_or(false))
     }
 
     fn absent(&self, candidates: Vec<String>) -> Result<BTreeMap<&'static str, Json>, Error> {
@@ -1499,10 +1588,19 @@ impl<'a> Pull<'a> {
         binding: &openbindings::Binding,
         index: usize,
     ) -> Result<Option<JsonValue>, Error> {
+        self.mapped_candidate_with(binding, index, None)
+    }
+
+    fn mapped_candidate_with(
+        &self,
+        binding: &openbindings::Binding,
+        index: usize,
+        rename: Option<(&RenameContexts, bool)>,
+    ) -> Result<Option<JsonValue>, Error> {
         // Trial projections are discarded. A single comparison is bounded like a
         // projected side, but its copies never consume the report's side budget.
         let scratch = Cell::new(self.options.result_bytes);
-        match self.try_mapped_candidate(binding, index, &scratch) {
+        match self.try_mapped_candidate(binding, index, &scratch, rename) {
             Err(e) if e.code() == "pull-result-limit" => Ok(None),
             result => result,
         }
@@ -1513,6 +1611,7 @@ impl<'a> Pull<'a> {
         binding: &openbindings::Binding,
         index: usize,
         scratch: &Cell<usize>,
+        rename: Option<(&RenameContexts, bool)>,
     ) -> Result<Option<JsonValue>, Error> {
         let unit = &self.prepared.units[index];
         let (Ok(profile), Some(Ok(projection)), Some(raw)) = (
@@ -1604,8 +1703,15 @@ impl<'a> Pull<'a> {
             } else {
                 None
             };
-            if self.compare(side.as_ref(), held.as_ref()).0 != Verdict::Same {
-                return Ok(None);
+            if !rename.is_some_and(|(_, omitted)| omitted)
+                && self.compare(side.as_ref(), held.as_ref()).0 == Verdict::Same
+            {
+                continue;
+            }
+            match rename {
+                Some((contexts, _))
+                    if self.compare_rename_slots(side.as_ref(), held.as_ref(), contexts)? => {}
+                _ => return Ok(None),
             }
         }
         Ok(Some(fixed))
