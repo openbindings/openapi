@@ -1196,11 +1196,27 @@ using it needs to add nothing; a response that is coded anyway completes unsucce
 
 ## Invocation details
 
-Hosts can read `Refusal::remedy()` and `OpenApiDiagnostic::remedy()` to get the
-action’s kind and target. Native admission errors expose `Error::remedy()`.
-Check rejections place the remedy under `data.remedy`, pull reports under
-`details.remedy`, and context challenges under the schema annotation
-`x-openbindings-openapi-remedy`. An empty JSON Pointer identifies the root value.
+Hosts can read `Refusal::remedy()` and `OpenApiDiagnostic::remedy()` for the action's kind
+and target. Native admission errors expose `Error::remedy()`. Check rejections carry it
+under `data.remedy` and pull reports under `details.remedy`. The required members of a
+context challenge appear in its schema.
+
+| Kind | Target |
+| --- | --- |
+| `description` | JSON Pointer relative to the OpenAPI description or the referenced description resource containing the declaration. |
+| `sourceData` | JSON Pointer relative to the affected source's `data` value. Prefix it with the pointer to that source's `data` to locate it in the OBI document. |
+| `bindingData` | JSON Pointer relative to the affected binding's `data` value. Prefix it with the pointer to that binding's `data` to locate it in the OBI document. |
+| `obiDocument` | JSON Pointer relative to the OBI document, for example a held operation, schema, or binding key. |
+| `input` | JSON Pointer relative to the call's input value. A slot filled by a member map points into the input that the caller supplies. |
+| `context` | JSON Pointer relative to the context object for this invocation. |
+| `resource` | Resource URI or authored reference when a retrieval base is missing. |
+| `ruledLimit` | Rule identifier for a limit fixed by the kind. The diagnostic names what the limit stops. |
+| `implementationLimit` | Path to a host-adjustable member of `Options`, such as `limits.body_bytes`. |
+| `implementation` | Feature or representation that requires support from the implementation, including fixed implementation bounds. |
+| `service` | Part of the destination, exchange, or response to check with the service. |
+
+An empty JSON Pointer identifies the root of the indicated value. A pointer may
+identify a member that must be supplied.
 
 The adapter reads the delivered bytes itself rather than through the client's
 received-2xx JSON read, which refuses duplicate member names and every media type but

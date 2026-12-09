@@ -14,7 +14,7 @@ use openbindings_source_pull::{PullError, PullFailure, PullRequest, SourcePuller
 use serde_json_compat::{Value, json};
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     rc::Rc,
 };
 fn code(s: &str) -> Code {
@@ -188,35 +188,14 @@ fn report_entry(report: Value, locator: &Value) -> Value {
     let want = code(locator);
     let score = |entry: &Value| {
         let got = code(entry);
-        let compatible = want == got
-            || matches!(
-                (want.as_str(), got.as_str()),
-                (
-                    "form-body-unimplemented",
-                    "form-schema-declaration-unusable"
-                        | "form-schema-dialect-misplaced"
-                        | "form-property-schema-unusable"
-                ) | ("server-profile-unimplemented", "server-url-unusable")
-                    | (
-                        "form-schema-declaration-unusable" | "form-property-schema-unusable",
-                        "form-body-unimplemented"
-                    )
-                    | (
-                        "request-body-dialect-unusable",
-                        "form-schema-dialect-misplaced"
-                    )
-            );
         let identity = ["item", "binding", "operation", "schema"]
             .iter()
             .filter(|key| locator.get(**key).is_some())
             .all(|key| locator[*key] == entry[*key]);
-        if !compatible || !identity {
+        if want != got || !identity {
             return 0;
         }
-        let mut score = 1 + u32::from(want == got);
-        if locator["message"] == entry["message"] {
-            score += 32;
-        }
+        let mut score = 1;
         for key in [
             "target",
             "inputPointer",
@@ -455,21 +434,87 @@ async fn observe(x: &Value, locator: &Value) -> Value {
     })
 }
 
+// The challenge schema carries the required context for each alternative.
+fn required_context(
+    schema: &Value,
+    path: &str,
+    required: &mut serde_json_compat::Map<String, Value>,
+) {
+    if let Some(members) = schema.get("required") {
+        required.insert(path.to_owned(), members.clone());
+    }
+    if let Some(properties) = schema["properties"].as_object() {
+        for (name, child) in properties {
+            required_context(child, &format!("{path}/properties/{name}"), required);
+        }
+    }
+    if let Some(alternatives) = schema["oneOf"].as_array() {
+        for (index, child) in alternatives.iter().enumerate() {
+            required_context(child, &format!("{path}/oneOf/{index}"), required);
+        }
+    }
+}
+
 #[tokio::test]
 async fn each_catalogued_cause_names_the_action() {
+    const PUBLIC_ROWS: usize = 681;
+    let mut catalog = BTreeMap::new();
+    for line in include_str!("fixtures/refusal_catalog.jsonl").lines() {
+        let (number, name, code): (usize, String, String) =
+            serde_json_compat::from_str(line).unwrap();
+        assert!(
+            catalog.insert(number, (name, code)).is_none(),
+            "duplicate catalog row {number}"
+        );
+    }
+    assert_eq!(catalog.len(), PUBLIC_ROWS);
+
     let mut failed = Vec::new();
+    let mut count = 0;
     for line in include_str!("fixtures/refusal_replay.jsonl").lines() {
         let row: Value = serde_json_compat::from_str(line).unwrap();
+        let (number, name, code): (usize, String, String) =
+            serde_json_compat::from_value(row["catalog"].clone()).unwrap();
+        assert_eq!(
+            catalog.remove(&number),
+            Some((name.clone(), code)),
+            "invalid catalog row {number}"
+        );
+        count += 1;
         let expected = &row["expect"];
-        let actual = observe(&row["case"], expected).await;
+        let mut actual = observe(&row["case"], expected).await;
+        if expected.get("requiredContext").is_some() {
+            let schema = &actual["schema"];
+            assert!(
+                schema.get("x-openbindings-openapi-remedy").is_none(),
+                "row {number}"
+            );
+            let mut required = serde_json_compat::Map::new();
+            required_context(schema, "", &mut required);
+            actual["requiredContext"] = Value::Object(required);
+        }
+        let message = actual["message"].as_str().unwrap_or_default();
+        for fragment in row["deciding"].as_array().into_iter().flatten() {
+            let fragment = fragment.as_str().unwrap();
+            if !message.contains(fragment) {
+                failed.push(format!(
+                    "row {number} {name}: missing deciding evidence {fragment:?}"
+                ));
+            }
+        }
         for (field, wanted) in expected.as_object().unwrap() {
             if actual.get(field) != Some(wanted) {
                 failed.push(format!(
-                    "{}: {field} expected {wanted}, received {}",
-                    row["name"], actual[field]
+                    "row {number} {name}: {field} expected {wanted}, received {}",
+                    actual[field]
                 ));
             }
         }
     }
+    assert_eq!(count, PUBLIC_ROWS);
+    assert!(
+        catalog.is_empty(),
+        "missing cases for catalog rows {catalog:?}"
+    );
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
