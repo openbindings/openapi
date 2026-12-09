@@ -1715,6 +1715,26 @@ async fn pull_offers_a_template_with_a_sendable_enum_value() {
 }
 
 #[tokio::test]
+async fn a_repeated_variable_can_supply_both_a_host_and_a_port() {
+    for (kind, version) in KINDS {
+        for variable in [
+            json!({"default":"bad host"}),
+            json!({"default":"bad host","enum":["bad host","a","42"]}),
+        ] {
+            let servers = json!([{"url":"https://{part}:{part}/","variables":{"part":variable}}]);
+            let src = source(kind, &ping(version, Some(servers)), None);
+            let pull = sdk::pulled(&OpenApi::default(), kind, &src.data).await;
+            assert_eq!(sdk::added(&pull).len(), 1, "{variable}");
+            let context = served(json!({"variables":{"part":"42"}}));
+            assert_eq!(
+                targets(&src, "/ping", "get", Some(&context)).await.unwrap(),
+                "https://0.0.0.42:42/ping"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn each_failed_server_retains_its_cause_at_election() {
     use openbindings_openapi::RefusalClass::{CannotBeSent, Excluded, Unusable};
     for (decl, class, rule) in [

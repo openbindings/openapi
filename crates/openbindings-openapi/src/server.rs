@@ -233,12 +233,8 @@ impl Server {
     ) -> Result<bool, Error> {
         let parts = pieces(&self.url).expect("with_defaults checked the template");
         let mut values = BTreeMap::new();
-        let mut enums = Vec::new();
         for (index, piece) in parts.iter().enumerate() {
             let Piece::Variable(name) = piece else {
-                continue;
-            };
-            let Entry::Vacant(entry) = values.entry(*name) else {
                 continue;
             };
             let first = index == 1 && self.url.starts_with('{');
@@ -252,12 +248,10 @@ impl Server {
                 } else {
                     "a"
                 };
-            let variable = &self.variables[*name];
-            if let Some(allowed) = &variable.allowed {
-                entry.insert(variable.default.as_str());
-                enums.push((*name, plain, allowed));
-            } else {
-                entry.insert(plain);
+            let chosen = values.entry(*name).or_insert(plain);
+            // A digit also works for a name reused in a host or path.
+            if *chosen == "a" && plain == "1" {
+                *chosen = plain;
             }
         }
         let sendable = |values: &BTreeMap<&str, &str>| {
@@ -277,36 +271,45 @@ impl Server {
             .and_then(Destination::of)
             .is_some()
         };
-        if sendable(&values) {
+        let mut valid = sendable(&values);
+        let enums: Vec<_> = values
+            .keys()
+            .copied()
+            .filter_map(|name| {
+                let variable = &self.variables[name];
+                Some((name, variable.allowed.as_ref()?, variable.default.as_str()))
+            })
+            .collect();
+        if enums.is_empty() {
+            return Ok(valid);
+        }
+        // First preserve every enum default: a plain value for an unrestricted
+        // variable may already fix the URL.
+        let mut defaults = values.clone();
+        defaults.extend(enums.iter().map(|&(name, _, default)| (name, default)));
+        if sendable(&defaults) {
             return Ok(true);
         }
-        if enums.is_empty() {
-            return Ok(false);
-        }
-        for &(name, plain, _) in &enums {
-            values.insert(name, plain);
-        }
-        for (name, plain, allowed) in enums {
-            if allowed.contains_key(plain) {
+        for (name, allowed, _) in enums {
+            if valid && allowed.contains_key(values[name]) {
                 continue;
             }
-            let mut found = false;
+            valid = false;
             for candidate in allowed.keys() {
                 check(control)?;
-                if candidate.len() > target_bytes || candidate.contains(['{', '}']) {
-                    continue;
-                }
-                values.insert(name, candidate);
-                if sendable(&values) {
-                    found = true;
-                    break;
+                if candidate.len() <= target_bytes && !candidate.contains(['{', '}']) {
+                    values.insert(name, candidate);
+                    if sendable(&values) {
+                        valid = true;
+                        break;
+                    }
                 }
             }
-            if !found {
+            if !valid {
                 return Ok(false);
             }
         }
-        Ok(sendable(&values))
+        Ok(valid)
     }
     /// The variables a choice must still supply, when this URL is declared more than once
     /// with different variables and the supplied values leave the declarations expanding to
