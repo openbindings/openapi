@@ -26,6 +26,7 @@ mod needs;
 mod projection;
 mod pull;
 mod redirect;
+mod remedy;
 mod request;
 mod response;
 mod security;
@@ -49,6 +50,7 @@ pub use dynamic_openapi_client::{
     transport,
 };
 pub use invocation::{InvocationFuture, Preflight, Transport};
+pub use remedy::Remedy;
 use openbindings::{JsonValue, WorkControl};
 use openbindings_invocation::CancellationToken;
 pub use response::{JsonParsePosition, ResponseDiagnostics, ResponseReason};
