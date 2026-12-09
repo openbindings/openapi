@@ -657,10 +657,13 @@ impl<'a> Projector<'a> {
 
     /// Charge output bytes or reference-analysis work to the projection's budget.
     fn charge(&mut self, bytes: usize) -> Result<(), Error> {
-        self.budget = self
-            .budget
-            .checked_sub(bytes)
-            .ok_or_else(|| Error::new(ErrorKind::Limit, "pull-result-limit"))?;
+        self.budget = self.budget.checked_sub(bytes).ok_or_else(|| {
+            Error::new(
+                ErrorKind::Limit,
+                "pull-result-limit",
+                crate::Remedy::implementation_limit("result_bytes"),
+            )
+        })?;
         Ok(())
     }
 
@@ -1044,7 +1047,11 @@ impl<'a> Projector<'a> {
             key
         } else {
             if self.key_prefix.len().saturating_add(key.len()) > self.budget {
-                return Err(Error::new(ErrorKind::Limit, "pull-result-limit"));
+                return Err(Error::new(
+                    ErrorKind::Limit,
+                    "pull-result-limit",
+                    crate::Remedy::implementation_limit("result_bytes"),
+                ));
             }
             format!("{}{key}", self.key_prefix)
         };
@@ -1283,7 +1290,13 @@ impl<'a> Projector<'a> {
                             self.charge(list.raw().len())?;
                             let parse = |v: &Value| {
                                 JsonValue::parse_with_limits(v.raw(), crate::admitted_json_limits())
-                                    .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))
+                                    .map_err(|_| {
+                                        Error::new(
+                                            ErrorKind::Limit,
+                                            "pull-result-limit",
+                                            crate::Remedy::implementation_limit("result_bytes"),
+                                        )
+                                    })
                             };
                             let sample = parse(&member)?;
                             for item in items {
@@ -2225,7 +2238,13 @@ impl<'a> Projector<'a> {
         self.charge(data.len())?;
         let data =
             JsonValue::parse_owned_with_limits(data.into_bytes(), crate::admitted_json_limits())
-                .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))?;
+                .map_err(|_| {
+                    Error::new(
+                        ErrorKind::Limit,
+                        "pull-result-limit",
+                        crate::Remedy::implementation_limit("result_bytes"),
+                    )
+                })?;
         let SuccessView {
             content,
             required_headers: headers,
@@ -2609,7 +2628,11 @@ impl<'a> Projector<'a> {
             return Ok(false);
         }
         if active.len() > self.limits.schema_fact_depth || *work == 0 {
-            return Err(Error::new(ErrorKind::Limit, "description-limit"));
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "description-limit",
+                crate::Remedy::implementation_limit("limits.descriptor_work"),
+            ));
         }
         *work -= 1;
         let reference = schema.get("$ref").is_some();
@@ -3193,7 +3216,13 @@ impl<'a> Projector<'a> {
                 if matches!(media, OutputMedia::Common(_)) {
                     let value =
                         JsonValue::parse_with_limits(schema.text(), crate::admitted_json_limits())
-                            .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))?;
+                            .map_err(|_| {
+                                Error::new(
+                                    ErrorKind::Limit,
+                                    "pull-result-limit",
+                                    crate::Remedy::implementation_limit("result_bytes"),
+                                )
+                            })?;
                     if let Some(first) = &common {
                         if first.semantic_eq(&value) != Some(true) {
                             return Ok(None);

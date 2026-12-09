@@ -915,9 +915,13 @@ fn identity(value: &Value) -> (usize, usize) {
     (value.source_context().id, offset)
 }
 fn charge(budget: &mut usize, bytes: usize) -> Result<(), Error> {
-    *budget = budget
-        .checked_sub(bytes)
-        .ok_or_else(|| Error::new(ErrorKind::Limit, "result-limit"))?;
+    *budget = budget.checked_sub(bytes).ok_or_else(|| {
+        Error::new(
+            ErrorKind::Limit,
+            "result-limit",
+            crate::Remedy::implementation_limit("result_bytes"),
+        )
+    })?;
     Ok(())
 }
 fn retrieval(document: &Document, value: &Value) -> Option<String> {
@@ -1131,7 +1135,11 @@ fn with_defaults<'u>(
     ) {
         Ok(url) => Ok(Ok((Cow::Owned(url), true))),
         Err(Unjoined::Unusable) => unreachable!("every variable has a declared default"),
-        Err(Unjoined::TooLong) => Err(Error::new(ErrorKind::Limit, "target-limit")),
+        Err(Unjoined::TooLong) => Err(Error::new(
+            ErrorKind::Limit,
+            "target-limit",
+            crate::Remedy::implementation_limit("limits.target_bytes"),
+        )),
     }
 }
 /// Each declared variable needs a string `default`; a declared `enum` must be a list of

@@ -50,9 +50,9 @@ pub use dynamic_openapi_client::{
     transport,
 };
 pub use invocation::{InvocationFuture, Preflight, Transport};
-pub use remedy::Remedy;
 use openbindings::{JsonValue, WorkControl};
 use openbindings_invocation::CancellationToken;
+pub use remedy::Remedy;
 pub use response::{JsonParsePosition, ResponseDiagnostics, ResponseReason};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -234,6 +234,7 @@ pub struct Error {
     code: &'static str,
     message: Option<Message>,
     limit: Option<&'static str>,
+    remedy: Option<Box<Remedy>>,
 }
 impl Error {
     /// Typed admission category.
@@ -244,14 +245,63 @@ impl Error {
     pub fn code(&self) -> &'static str {
         self.code
     }
-    pub(crate) fn new(kind: ErrorKind, code: &'static str) -> Self {
+    /// The setting that stopped admission, when the budget is known.
+    pub fn limit(&self) -> Option<&str> {
+        self.limit
+    }
+    /// The next action, when admission was denied.
+    pub fn remedy(&self) -> Option<&Remedy> {
+        self.remedy.as_deref()
+    }
+    pub(crate) fn new(kind: ErrorKind, code: &'static str, remedy: Remedy) -> Self {
         Self {
             kind,
             code,
             refusal_class: stop::default_class(code),
             message: None,
             limit: None,
+            remedy: Some(Box::new(remedy)),
         }
+    }
+    pub(crate) fn cancelled() -> Self {
+        Self {
+            kind: ErrorKind::Cancelled,
+            code: "cancelled",
+            refusal_class: None,
+            message: None,
+            limit: None,
+            remedy: None,
+        }
+    }
+    pub(crate) fn with_message(mut self, cause: Message) -> Self {
+        self.message = Some(cause);
+        self
+    }
+    pub(crate) fn limited(
+        code: &'static str,
+        setting: &'static str,
+        work: &'static str,
+        maximum: usize,
+        actual: usize,
+    ) -> Self {
+        let mut error = Self::new(
+            ErrorKind::Limit,
+            code,
+            Remedy::implementation_limit(setting),
+        )
+        .with_message(
+            Message::from("The ")
+                .fixed(work)
+                .fixed(" requires at least ")
+                .value(actual)
+                .fixed(", exceeding ")
+                .fixed(setting)
+                .fixed(" (maximum ")
+                .value(maximum)
+                .fixed(")."),
+        );
+        error.limit = Some(setting);
+        error
     }
     /// The namespaced code reports and rejections carry.
     pub(crate) fn qualified(&self) -> String {
@@ -261,8 +311,8 @@ impl Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "OpenAPI adapter admission: {}", self.code)?;
-        if let Some(message) = &self.message {
-            write!(f, ": {message}")?;
+        if self.kind != ErrorKind::Cancelled {
+            write!(f, ": {}", description::source_message(self))?;
         }
         Ok(())
     }
@@ -332,10 +382,10 @@ impl OpenApi<()> {
     pub fn new(options: Options) -> Result<Self, Error> {
         let mut builder =
             DocumentBuilder::new(options.limits.clone(), options.graph_limits.clone());
-        for resource in &options.resources {
-            builder
-                .add(resource.clone())
-                .map_err(|_| Error::new(ErrorKind::InvalidInput, "resource-admission"))?;
+        for (index, resource) in options.resources.iter().enumerate() {
+            builder.add(resource.clone()).map_err(|diagnostic| {
+                analysis::resource_admission(&diagnostic, index, ErrorKind::InvalidInput)
+            })?;
         }
         Ok(Self {
             options: Arc::new(options),
@@ -422,18 +472,37 @@ impl<T> OpenApi<T> {
         ) -> Result<analysis::Prepared, Error>,
     ) -> Result<Arc<analysis::Prepared>, Error> {
         check(control)?;
-        let kind = Kind::from_label(kind)
-            .ok_or_else(|| Error::new(ErrorKind::Unsupported, "unsupported-kind"))?;
-        let data =
-            data.ok_or_else(|| Error::new(ErrorKind::InvalidInput, "missing-source-data"))?;
+        let kind = Kind::from_label(kind).ok_or_else(|| {
+            Error::new(
+                ErrorKind::Unsupported,
+                "unsupported-kind",
+                crate::Remedy::implementation("the requested kind").stated(),
+            )
+        })?;
+        let data = data.ok_or_else(|| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                "missing-source-data",
+                crate::Remedy::source_data("/data"),
+            )
+        })?;
         if data.bytes().len() > self.options.source_bytes {
-            return Err(Error::new(ErrorKind::Limit, "source-limit"));
+            return Err(Error::limited(
+                "source-limit",
+                "source_bytes",
+                "source data in bytes",
+                self.options.source_bytes,
+                data.bytes().len(),
+            ));
         }
         let (graph, evicted) = {
-            let mut cache = self
-                .cached
-                .lock()
-                .map_err(|_| Error::new(ErrorKind::Unreadable, "poisoned-cache"))?;
+            let mut cache = self.cached.lock().map_err(|_| {
+                Error::new(
+                    ErrorKind::Unreadable,
+                    "poisoned-cache",
+                    crate::Remedy::implementation("source preparation").stated(),
+                )
+            })?;
             check(control)?;
             let same = cache
                 .as_ref()
@@ -458,10 +527,13 @@ impl<T> OpenApi<T> {
         #[cfg(test)]
         self.preparations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut cache = self
-            .cached
-            .lock()
-            .map_err(|_| Error::new(ErrorKind::Unreadable, "poisoned-cache"))?;
+        let mut cache = self.cached.lock().map_err(|_| {
+            Error::new(
+                ErrorKind::Unreadable,
+                "poisoned-cache",
+                crate::Remedy::implementation("source preparation").stated(),
+            )
+        })?;
         check(control)?;
         // A target switch can finish after a full inventory or a source change.
         // Publish it only while its graph is current and still needs a target.
@@ -516,13 +588,19 @@ fn relay(
 }
 fn check(control: &dyn WorkControl) -> Result<(), Error> {
     if control.is_cancelled() {
-        Err(Error::new(ErrorKind::Cancelled, "cancelled"))
+        Err(Error::cancelled())
     } else {
         Ok(())
     }
 }
 fn json(value: &serde_json_compat::Value) -> Result<JsonValue, Error> {
-    JsonValue::parse(value.to_string()).map_err(|_| Error::new(ErrorKind::Limit, "result-limit"))
+    JsonValue::parse(value.to_string()).map_err(|_| {
+        Error::new(
+            ErrorKind::Limit,
+            "result-limit",
+            crate::Remedy::implementation_limit("result_bytes"),
+        )
+    })
 }
 
 /// Limits for reparsing JSON whose bounds were already checked.
@@ -624,7 +702,7 @@ mod cache_tests {
             let error = provider
                 .prepare_with(kind, Some(&value), target, &control, |_, _, _, graph| {
                     assert!(Arc::ptr_eq(&first.graph, &graph.unwrap()));
-                    Err(Error::new(ErrorKind::Cancelled, "cancelled"))
+                    Err(Error::cancelled())
                 })
                 .err()
                 .unwrap();

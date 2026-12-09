@@ -216,9 +216,13 @@ impl Reader<'_> {
         match read {
             Ok(schema) => Ok(schema),
             Err(Issue::Detailed(issue)) => {
-                *budget = budget
-                    .checked_sub(issue.message.len())
-                    .ok_or_else(|| Error::new(ErrorKind::Limit, "result-limit"))?;
+                *budget = budget.checked_sub(issue.message.len()).ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::Limit,
+                        "result-limit",
+                        crate::Remedy::implementation_limit("result_bytes"),
+                    )
+                })?;
                 Ok(Schema::Detailed(issue))
             }
             Err(Issue::Unreadable(class)) => Ok(Schema::Unreadable(class)),
@@ -325,9 +329,13 @@ impl Reader<'_> {
         let mut parts = Vec::new();
         loop {
             check(self.control)?;
-            *work = work
-                .checked_sub(1)
-                .ok_or_else(|| Error::new(ErrorKind::Limit, "description-limit"))?;
+            *work = work.checked_sub(1).ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Limit,
+                    "description-limit",
+                    crate::Remedy::implementation_limit("limits.descriptor_work"),
+                )
+            })?;
             if !self.openapi30 {
                 if position != Position::Body {
                     check_child_dialect(&value)?;
@@ -361,6 +369,7 @@ impl Reader<'_> {
                 return Err(Issue::Stopped(Error::new(
                     ErrorKind::Limit,
                     "description-limit",
+                    crate::Remedy::implementation_limit("limits.descriptor_work"),
                 )));
             }
             let handle = self.handle(&value)?;
@@ -469,10 +478,13 @@ struct View<'a, 'd> {
 }
 impl View<'_, '_> {
     fn charge(&mut self, bytes: usize) -> Result<(), Issue> {
-        *self.budget = self
-            .budget
-            .checked_sub(bytes)
-            .ok_or_else(|| Error::new(ErrorKind::Limit, "result-limit"))?;
+        *self.budget = self.budget.checked_sub(bytes).ok_or_else(|| {
+            Error::new(
+                ErrorKind::Limit,
+                "result-limit",
+                crate::Remedy::implementation_limit("result_bytes"),
+            )
+        })?;
         Ok(())
     }
 
@@ -657,7 +669,12 @@ impl View<'_, '_> {
                 Step::Read(root, depth) => {
                     scheduled -= 1;
                     if depth > self.reader.limits.schema_fact_depth {
-                        return Err(Error::new(ErrorKind::Limit, "description-limit").into());
+                        return Err(Error::new(
+                            ErrorKind::Limit,
+                            "description-limit",
+                            crate::Remedy::implementation_limit("limits.descriptor_work"),
+                        )
+                        .into());
                     }
                     let chain = self.reader.chain(&root, position, &mut self.work)?;
                     let mut direct = ALL;
@@ -717,9 +734,14 @@ impl View<'_, '_> {
                                 let count = v.elements().ok_or(DEFECT)?.len();
                                 scheduled = scheduled.saturating_add(count);
                                 if scheduled > self.work {
-                                    return Err(
-                                        Error::new(ErrorKind::Limit, "description-limit").into()
-                                    );
+                                    return Err(Error::new(
+                                        ErrorKind::Limit,
+                                        "description-limit",
+                                        crate::Remedy::implementation_limit(
+                                            "limits.descriptor_work",
+                                        ),
+                                    )
+                                    .into());
                                 }
                                 groups.push((key != "allOf", v));
                                 composed = true;
@@ -802,9 +824,14 @@ impl View<'_, '_> {
                                 if depth >= self.reader.limits.schema_fact_depth
                                     || children.len() > self.work.saturating_sub(pending.len())
                                 {
-                                    return Err(
-                                        Error::new(ErrorKind::Limit, "description-limit").into()
-                                    );
+                                    return Err(Error::new(
+                                        ErrorKind::Limit,
+                                        "description-limit",
+                                        crate::Remedy::implementation_limit(
+                                            "limits.descriptor_work",
+                                        ),
+                                    )
+                                    .into());
                                 }
                                 let start = pending.len();
                                 pending.extend(children.map(|child| (child, depth + 1)));

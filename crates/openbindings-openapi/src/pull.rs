@@ -314,15 +314,23 @@ impl<T> OpenApi<T> {
                     .filter(|prefix| openbindings::is_valid_name(prefix))
                     .ok_or_else(|| Error {
                         message: Some("keyPrefix must be an OpenBindings name (OBI-04).".into()),
-                        ..Error::new(ErrorKind::InvalidInput, "key-prefix-invalid")
+                        ..Error::new(
+                            ErrorKind::InvalidInput,
+                            "key-prefix-invalid",
+                            crate::Remedy::source_data("/keyPrefix").stated(),
+                        )
                     })
             })
             .transpose()?
             .unwrap_or_default();
         let interface = request.interface();
-        let source = interface
-            .source(request.source())
-            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "missing-source"))?;
+        let source = interface.source(request.source()).ok_or_else(|| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                "missing-source",
+                crate::Remedy::source_data("/source"),
+            )
+        })?;
         let prepared = self.prepare(source.kind(), source.data().as_ref(), control)?;
         let (cancellation, relay) = crate::relay(control);
         let mut projector = Projector::new(
@@ -877,8 +885,13 @@ impl<'a> Pull<'a> {
         }
         text.push_str("}}");
         let unbounded = crate::admitted_json_limits();
-        let offered = JsonValue::parse_with_limits(text.as_bytes(), unbounded)
-            .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))?;
+        let offered = JsonValue::parse_with_limits(text.as_bytes(), unbounded).map_err(|_| {
+            Error::new(
+                ErrorKind::Limit,
+                "pull-result-limit",
+                crate::Remedy::implementation_limit("result_bytes"),
+            )
+        })?;
         let interface = request.interface();
         Ok(Self {
             interface,
@@ -918,7 +931,11 @@ impl<'a> Pull<'a> {
     /// Whether `bytes` more fit the report's budget, checked before they are copied.
     fn room(&self, bytes: usize) -> Result<(), Error> {
         if bytes > self.report {
-            return Err(Error::new(ErrorKind::Limit, "pull-report-limit"));
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "pull-report-limit",
+                crate::Remedy::implementation_limit("result_bytes"),
+            ));
         }
         Ok(())
     }
@@ -1965,7 +1982,13 @@ impl<'a> Pull<'a> {
                 value: self
                     .offered
                     .at(&format!("/operations/u{index}/input"))
-                    .ok_or_else(|| Error::new(ErrorKind::Limit, "result-limit"))?
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorKind::Limit,
+                            "result-limit",
+                            crate::Remedy::implementation_limit("result_bytes"),
+                        )
+                    })?
                     .to_owned(),
                 unjudged: projection
                     .lossy_members
@@ -2004,8 +2027,13 @@ impl<'a> Pull<'a> {
                 }
                 Some(fixed) => {
                     proposal.change(Change::Dangerous);
-                    let value = JsonValue::parse(fixed.as_bytes())
-                        .map_err(|_| Error::new(ErrorKind::Limit, "result-limit"))?;
+                    let value = JsonValue::parse(fixed.as_bytes()).map_err(|_| {
+                        Error::new(
+                            ErrorKind::Limit,
+                            "result-limit",
+                            crate::Remedy::implementation_limit("result_bytes"),
+                        )
+                    })?;
                     proposal.data = Some(fixed);
                     Some(Some(value))
                 }
@@ -2384,8 +2412,13 @@ impl<'a> Pull<'a> {
         };
         through::charge(&self.sides, offered.len() + held.len())?;
         let parse = |text: &str| {
-            JsonValue::parse(text.as_bytes())
-                .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))
+            JsonValue::parse(text.as_bytes()).map_err(|_| {
+                Error::new(
+                    ErrorKind::Limit,
+                    "pull-result-limit",
+                    crate::Remedy::implementation_limit("result_bytes"),
+                )
+            })
         };
         let mut offered = parse(&offered)?;
         let held = self.original.schema(parse(&held)?);
@@ -2422,7 +2455,13 @@ impl<'a> Pull<'a> {
                         .or_else(|| projected(member))
                         .map(|schema| schema.text().to_owned())
                 })
-                .ok_or_else(|| Error::new(ErrorKind::Limit, "pull-result-limit"))?;
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::Limit,
+                        "pull-result-limit",
+                        crate::Remedy::implementation_limit("result_bytes"),
+                    )
+                })?;
                 through::charge(&self.sides, text.len())?;
                 // What it relies on: the judged parts, and each member left unjudged that it
                 // keeps as projected, which the operation does not declare.
@@ -2495,7 +2534,13 @@ impl<'a> Pull<'a> {
             };
             through::charge(&self.sides, old.len().saturating_add(new.len()))?;
             let parse = |s: String| {
-                JsonValue::parse(s).map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))
+                JsonValue::parse(s).map_err(|_| {
+                    Error::new(
+                        ErrorKind::Limit,
+                        "pull-result-limit",
+                        crate::Remedy::implementation_limit("result_bytes"),
+                    )
+                })
             };
             (
                 self.original.schema(parse(old)?),
@@ -3030,7 +3075,11 @@ impl<'a> Pull<'a> {
     fn operation(&self, index: usize) -> Result<Json, Error> {
         let unit = &self.prepared.units[index];
         let Some(Ok(projection)) = &self.projections[index] else {
-            return Err(Error::new(ErrorKind::Limit, "result-limit"));
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "result-limit",
+                crate::Remedy::implementation_limit("result_bytes"),
+            ));
         };
         let metadata = &unit.metadata;
         let mut fields = BTreeMap::new();
@@ -3401,7 +3450,11 @@ impl<'a> Pull<'a> {
         }
         let additions = object(additions)?;
         if additions.0.len() > limit {
-            return Err(Error::new(ErrorKind::Limit, "pull-result-limit"));
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "pull-result-limit",
+                crate::Remedy::implementation_limit("result_bytes"),
+            ));
         }
         let exhaustive = self.prepared.exhaustive && self.missing_files.is_empty();
         let limitation = if exhaustive {
@@ -3424,7 +3477,11 @@ impl<'a> Pull<'a> {
         // encoded report, with its keys, arrays and separators, is held to the budget too.
         let report = object(report)?;
         if report.0.len() > limit {
-            return Err(Error::new(ErrorKind::Limit, "pull-report-limit"));
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "pull-report-limit",
+                crate::Remedy::implementation_limit("result_bytes"),
+            ));
         }
         let result = object(BTreeMap::from([
             ("additions", additions),
@@ -3434,7 +3491,13 @@ impl<'a> Pull<'a> {
         JsonValue::parse(result.0)
             .ok()
             .and_then(|result| PullResult::from_json(result).ok())
-            .ok_or_else(|| Error::new(ErrorKind::Limit, "result-limit"))
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Limit,
+                    "result-limit",
+                    crate::Remedy::implementation_limit("result_bytes"),
+                )
+            })
     }
 }
 
@@ -4188,7 +4251,13 @@ fn meaningful(data: JsonRef<'_>, media: bool, response_media: bool) -> Result<Js
         out.push_str(member.value.text());
     }
     out.push('}');
-    JsonValue::parse(out).map_err(|_| Error::new(ErrorKind::Limit, "result-limit"))
+    JsonValue::parse(out).map_err(|_| {
+        Error::new(
+            ErrorKind::Limit,
+            "result-limit",
+            crate::Remedy::implementation_limit("result_bytes"),
+        )
+    })
 }
 /// What pull would write, keeping the binding's response adaptation and `x-` members, and
 /// its `media` in place of pull's when `media` is the author's, as JSON text.
@@ -4637,7 +4706,11 @@ fn labelled(
     ]))
 }
 fn limit<E>(_: E) -> Error {
-    Error::new(ErrorKind::Limit, "result-limit")
+    Error::new(
+        ErrorKind::Limit,
+        "result-limit",
+        crate::Remedy::implementation_limit("result_bytes"),
+    )
 }
 
 /// The exact JSON text of one part of a pull result. Parts are encoded once and composed

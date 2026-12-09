@@ -56,8 +56,15 @@ pub(super) fn without_openapi_annotations(
 }
 
 fn parsed(out: String) -> Result<JsonValue, Error> {
-    JsonValue::parse_owned_with_limits(out.into_bytes(), crate::admitted_json_limits())
-        .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))
+    JsonValue::parse_owned_with_limits(out.into_bytes(), crate::admitted_json_limits()).map_err(
+        |_| {
+            Error::new(
+                ErrorKind::Limit,
+                "pull-result-limit",
+                crate::Remedy::implementation_limit("result_bytes"),
+            )
+        },
+    )
 }
 
 fn write_members(
@@ -284,8 +291,14 @@ impl Alignment<'_> {
             cursor = range.end;
         }
         text.push_str(&offered[cursor..]);
-        let value = JsonValue::parse_with_limits(text, crate::admitted_json_limits())
-            .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))?;
+        let value =
+            JsonValue::parse_with_limits(text, crate::admitted_json_limits()).map_err(|_| {
+                Error::new(
+                    ErrorKind::Limit,
+                    "pull-result-limit",
+                    crate::Remedy::implementation_limit("result_bytes"),
+                )
+            })?;
         Ok(Some(value))
     }
 }
