@@ -809,6 +809,10 @@ async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
                 "parameters": [
                     {"name": "sort", "in": "query", "style": "spaceDelimited", "explode": false,
                         "schema": {"type": "array", "items": string}},
+                    {"name": "pipes", "in": "query", "style": "pipeDelimited", "explode": false,
+                        "schema": {"type": "array", "items": string}},
+                    {"name": "commas", "in": "query", "style": "form", "explode": false,
+                        "allowReserved": true, "schema": {"type": "array", "items": string}},
                     {"name": "q", "in": "query", "required": true, "schema": string},
                     {"name": "X-Tenant", "in": "header", "schema": {"type": "array"}}
                 ],
@@ -870,6 +874,22 @@ async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
             Some(r#"{"path":{"tags":["secret.three"]}}"#),
             "The path parameter \"tags\" holds a value that cannot be sent: under the exploded label style, an item or member holding . reads as its delimiter (OA31-067). Send it without that character; this style cannot carry it in a value.",
             "secret.three",
+        ),
+        (
+            "parameter-value-unsendable",
+            search.clone(),
+            None,
+            Some(r#"{"query":{"q":"x","pipes":["secret|pipe"]}}"#),
+            "The query parameter \"pipes\" holds a value that cannot be sent: the item at /query/pipes/0 holds |, which reads as a delimiter of pipeDelimited (OA31-067). Send it without that character; this style cannot carry it in a value.",
+            "secret|pipe",
+        ),
+        (
+            "parameter-value-unsendable",
+            search.clone(),
+            None,
+            Some(r#"{"query":{"q":"x","commas":["secret,comma"]}}"#),
+            "The query parameter \"commas\" holds a value that cannot be sent: the item at /query/commas/0 holds a comma under allowReserved, which reads as a delimiter of form (OA31-067). Send it without that character; this style cannot carry it in a value.",
+            "secret,comma",
         ),
         (
             "parameter-required-absent",

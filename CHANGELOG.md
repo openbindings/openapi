@@ -16,7 +16,7 @@
 
 - When a proposal removes a schema keyword named `nullable`, the comparison explains how a JSON Schema type admits null.
 
-- A delimiter refusal tells the caller to send the value without the character (OA31-067).
+- A delimiter in caller data prompts the caller to send the value without the character (OA31-067). A bracket in a declared deepObject form member name gives the cause alone.
 
 - A response media type missing from the description for that status has its own reason,
   `response-media-undeclared`. The diagnostic explains how a corrected description can admit it.

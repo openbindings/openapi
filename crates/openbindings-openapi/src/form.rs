@@ -3071,8 +3071,8 @@ fn styled_pairs<'v>(
         _ => None,
     };
     let collection = matches!(value.kind(), JsonKind::Array | JsonKind::Object);
-    let delimiter_problem =
-        || ValueProblem::delimiter(Message::from("its data holds a delimiter of ").value(&style));
+    let delimiter_cause = || Message::from("its data holds a delimiter of ").value(&style);
+    let delimiter_problem = || ValueProblem::delimiter(delimiter_cause());
     let member_name = |name: &str| Message::from("the member ").value(quoted(name));
     let item_at = |index: usize| Message::from("item ").value(index);
     // A pair of one scalar's text.
@@ -3186,7 +3186,7 @@ fn styled_pairs<'v>(
         }
         ("deepObject", true) => {
             if name.contains(['[', ']']) {
-                return Err(delimiter_problem());
+                return Err(delimiter_cause().fixed(" (OA31-067)").into());
             }
             for member in members
                 .ok_or_else(|| ValueProblem::excluded("deepObject takes an object (OA31-059)"))?
@@ -3301,7 +3301,7 @@ mod tests {
                 r#"{"style":"pipeDelimited"}"#,
                 r#"["bad|item", []]"#,
                 CannotBeSent,
-                "delimiter",
+                "its data holds a delimiter of pipeDelimited (OA31-067). Send it without that character; this style cannot carry it in a value",
             ),
             (
                 r#"{"style":"pipeDelimited"}"#,
@@ -3362,6 +3362,32 @@ mod tests {
                 assert_eq!(error.reason.class, Some(class), "{error:?}");
                 assert!(error.reason.message.contains(cause), "{error:?}");
             }
+        }
+    }
+
+    #[test]
+    fn deep_object_delimiter_remedy_applies_to_data_keys() {
+        let limits = Limits::default();
+        for (name, key, reason) in [
+            (
+                "f[x]",
+                "a",
+                "its data holds a delimiter of deepObject (OA31-067)",
+            ),
+            (
+                "f",
+                "a[x]",
+                "its data holds a delimiter of deepObject (OA31-067). Send it without that character; this style cannot carry it in a value",
+            ),
+        ] {
+            let encoding = Value::parse(
+                format!(r#"{{"{name}":{{"style":"deepObject","explode":true}}}}"#),
+                limits.clone(),
+            )
+            .unwrap();
+            let input = JsonValue::parse(format!(r#"{{"{name}":{{"{key}":"1"}}}}"#)).unwrap();
+            let why = urlencoded(input.view(), form(None, Some(&encoding)), &limits).unwrap_err();
+            assert_eq!(&*why.reason.message, reason);
         }
     }
 
