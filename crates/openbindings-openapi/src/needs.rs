@@ -44,6 +44,8 @@ impl Ord for Fact {
 pub(crate) struct Needs {
     /// One sentence per source location and cause, including the keyword pointer.
     facts: BTreeSet<Fact>,
+    pointers: BTreeSet<String>,
+    bundling_requested: bool,
     /// Fragment-free resource names at unresolved external edges.
     pub(crate) resources: BTreeSet<String>,
 }
@@ -70,7 +72,9 @@ impl Needs {
         let Some(spelling) = reference.as_str() else {
             return;
         };
-        let pointer = crate::stop::quoted(&reference.location().pointer);
+        let at = reference.location().pointer;
+        let pointer = crate::stop::quoted(&at);
+        self.pointers.insert(at);
         let reason = if let Some(uri) = diagnostic
             .resource_need()
             .filter(|need| need.kind() == ResourceNeedKind::Bytes)
@@ -116,7 +120,9 @@ impl Needs {
         let schema = edge.source();
         let spelling = reference.as_str().unwrap_or_default();
         let root = schema.schema_resource_root();
-        let pointer = crate::stop::quoted(&reference.location().pointer);
+        let at = reference.location().pointer;
+        let pointer = crate::stop::quoted(&at);
+        self.pointers.insert(at);
         // A private schema base has no URI the client can give the host in a
         // Bytes need. Keep the fragment-free name from the authored reference.
         if diagnostic.code() == Code::MissingReference
@@ -173,6 +179,7 @@ impl Needs {
     }
 
     pub fn text_parameter(&mut self, pointer: &str) {
+        self.pointers.insert(pointer.to_owned());
         self.fact(
             Message::from("Pull left out the text parameter's schema at ")
                 .value(crate::stop::quoted(pointer))
@@ -180,6 +187,7 @@ impl Needs {
         );
     }
     pub fn omitted(&mut self, pointer: &str) {
+        self.pointers.insert(pointer.to_owned());
         self.fact(
             Message::from("Pull left out the schema constraint at ")
                 .value(crate::stop::quoted(pointer))
@@ -188,13 +196,22 @@ impl Needs {
     }
     pub fn extend(&mut self, other: &Self) {
         self.facts.extend(other.facts.iter().cloned());
+        self.pointers.extend(other.pointers.iter().cloned());
+        self.bundling_requested |= other.bundling_requested;
         self.resources.extend(other.resources.iter().cloned());
     }
     /// Explain the remedy only for an offered input that needs another file.
     pub fn request_bundling(&mut self) {
         if !self.resources.is_empty() {
+            self.bundling_requested = true;
             self.fact("This part of the input is unchecked. Bundle the description with the referenced files and pull it again to check the input against the projected schema.".into());
         }
+    }
+    pub fn bundling_requested(&self) -> bool {
+        self.bundling_requested
+    }
+    pub fn pointer(&self) -> Option<&str> {
+        self.pointers.first().map(String::as_str)
     }
     pub fn sentence(&self) -> Option<Message> {
         (!self.facts.is_empty()).then(|| Message::join(self.facts.iter().map(|f| f.0.clone()), " "))

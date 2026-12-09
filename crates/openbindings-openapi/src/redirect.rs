@@ -11,7 +11,7 @@
 //! `https` to `http`, leave the 3xx as the final response. This module classifies those with
 //! the kinds' URL rules before asking the client's step, so neither a ceiling nor the
 //! client's own reading of a URL changes the outcome.
-use crate::Message;
+use crate::{Message, Remedy};
 use dynamic_openapi_client::{
     Outcome,
     diagnostics::{Code, DiagnosticReason, LimitKind, RedirectRefusal},
@@ -30,6 +30,7 @@ pub(crate) enum End {
     Stopped {
         origin: Option<String>,
         reason: Message,
+        remedy: Remedy,
         cause: Option<Box<dynamic_openapi_client::Diagnostic>>,
     },
     Limit(usize, dynamic_openapi_client::Diagnostic),
@@ -155,12 +156,13 @@ fn unfollowable(sent: &PreparedRequest, outcome: &Outcome) -> Option<End> {
         reason: Message::from("The redirect was not followed because ")
             .part(&reason)
             .fixed(" (OA31-113)."),
+        remedy: Remedy::service("the Location response field"),
         cause: None,
     })
 }
 
 fn credential_stop(origin: String, cause: Option<Box<dynamic_openapi_client::Diagnostic>>) -> End {
-    End::Stopped { origin: Some(origin), cause, reason: "Following the redirect would carry a credential after leaving the destination origin (OA31-115).".into() }
+    End::Stopped { origin: Some(origin), cause, remedy: Remedy::service("the redirect across origins"), reason: "Following the redirect would carry a credential after leaving the destination origin (OA31-115).".into() }
 }
 
 /// The URL a `Location` reference leads to: resolved against the target URL of the request

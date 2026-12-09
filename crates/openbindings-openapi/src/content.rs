@@ -42,6 +42,7 @@ pub(crate) struct ValueProblem {
     pub class: Option<crate::RefusalClass>,
     pub message: Message,
     pub limit: Option<&'static str>,
+    pub remedy: Option<Box<crate::Remedy>>,
 }
 impl From<Message> for ValueProblem {
     fn from(message: Message) -> Self {
@@ -49,6 +50,7 @@ impl From<Message> for ValueProblem {
             message,
             class: Some(crate::RefusalClass::CannotBeSent),
             limit: None,
+            remedy: None,
         }
     }
 }
@@ -58,31 +60,51 @@ impl From<&'static str> for ValueProblem {
     }
 }
 impl ValueProblem {
+    pub fn with_remedy(mut self, remedy: crate::Remedy) -> Self {
+        self.remedy = Some(Box::new(remedy));
+        self
+    }
     pub fn delimiter(cause: impl Into<Message>) -> Self {
-        cause.into().fixed(" (OA31-067). Send it without that character; this style cannot carry it in a value").into()
+        Self::from(cause.into().fixed(
+            " (OA31-067). Send it without that character; this style cannot carry it in a value",
+        ))
+        .with_remedy(crate::Remedy::input("").stated())
     }
 
     pub fn json_limit(cause: &crate::Diagnostic, limits: &Limits) -> Self {
-        Self {
-            class: Some(crate::RefusalClass::NotSupported),
-            limit: crate::diagnostic::client_limit(cause),
-            message: Message::from("the client takes JSON only within limits.depth, ")
-                .value(limits.depth)
-                .fixed(", and limits.nodes, ")
-                .value(limits.nodes),
+        if let (
+            Some(setting),
+            Some(crate::diagnostics::DiagnosticReason::Limit {
+                maximum, actual, ..
+            }),
+        ) = (crate::diagnostic::client_limit(cause), cause.reason())
+        {
+            return Self::limited(
+                setting,
+                Message::from("reading the JSON requires at least ")
+                    .value(actual)
+                    .fixed(", exceeding ")
+                    .fixed(setting)
+                    .fixed(" (maximum ")
+                    .value(maximum)
+                    .fixed(")"),
+            );
         }
+        past("limits.document_bytes", limits.document_bytes)
     }
 
     pub fn excluded(message: impl Into<Message>) -> Self {
         Self {
             message: message.into(),
             limit: None,
+            remedy: None,
             class: Some(crate::RefusalClass::Excluded),
         }
     }
     pub fn limited(limit: &'static str, message: Message) -> Self {
         Self {
             limit: Some(limit),
+            remedy: None,
             class: Some(crate::RefusalClass::NotSupported),
             message,
         }

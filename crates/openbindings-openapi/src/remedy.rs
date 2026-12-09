@@ -74,6 +74,17 @@ impl Remedy {
         self
     }
 
+    pub(crate) fn limit_setting(&self) -> Option<&'static str> {
+        match (self.kind, &self.target) {
+            (Kind::ImplementationLimit, Cow::Borrowed(setting)) => Some(*setting),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_stated(&self) -> bool {
+        self.stated
+    }
+
     pub(crate) fn render(&self, mut cause: Message) -> Message {
         if self.stated {
             return cause;
@@ -93,7 +104,13 @@ impl Remedy {
         if let Some(last) = cause.chars().last() {
             cause.push_str(if ".!?".contains(last) { " " } else { ". " });
         }
-        cause.fixed(prefix).value(&self.target).fixed(suffix)
+        let cause = cause.fixed(prefix);
+        match &self.target {
+            target if target.is_empty() => cause.fixed("the root value"),
+            Cow::Borrowed(target) => cause.fixed(target),
+            Cow::Owned(target) => cause.value(target),
+        }
+        .fixed(suffix)
     }
 
     pub(crate) fn details(&self) -> serde_json_compat::Value {

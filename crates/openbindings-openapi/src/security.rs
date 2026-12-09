@@ -291,6 +291,7 @@ pub(crate) fn credential_collision(name: &str) -> Stop {
             "(OA31-099); rename that member, or elect another ",
             "alternative with context security.",
         )),
+        crate::Remedy::context("/security"),
     )
 }
 
@@ -445,6 +446,7 @@ pub(crate) fn select<'p>(
                             .fixed(" at the destination is not in its scheme's form, ")
                             .fixed(family.form())
                             .fixed(" (OA31-101, OA31-127)."),
+                        crate::Remedy::context("/credentials"),
                     ));
                 }
             }
@@ -459,6 +461,7 @@ pub(crate) fn select<'p>(
             return refused_because(
                 "security-unusable",
                 reason.unwrap_or_else(|| UNUSABLE.into()),
+                crate::Remedy::description("/security"),
             );
         }
         if let Err(stop) = check_totals(
@@ -545,6 +548,7 @@ pub(crate) fn select<'p>(
                     "(OA31-109); elect the anonymous alternative with context ",
                     "security [] where the operation declares one.",
                 )),
+            crate::Remedy::ruled_limit("OA31-109"),
         ));
     }
     let alternative = &profile.security[index].schemes;
@@ -588,6 +592,7 @@ fn selected_credential(
             Message::from("Context holds no credential for the security scheme ")
                 .value(quoted(name))
                 .fixed(" at the destination."),
+            crate::Remedy::context("/credentials").stated(),
         )
     })?;
     // The client releases the credential to the destination origin alone, and checks
@@ -601,6 +606,7 @@ fn selected_credential(
                 .fixed(" cannot be sent: ")
                 .fixed(family.unsendable())
                 .fixed(" (OA31-101)."),
+            crate::Remedy::context("/credentials"),
         )
     })
 }
@@ -657,7 +663,13 @@ fn challenge(
     work: &dyn WorkControl,
 ) -> Result<InvocationError, InvocationError> {
     let message = format!("{message}{}.", destination.canonical);
-    let mut challenge = Challenge::new(&message, server, alternatives.len(), options.result_bytes)?;
+    let mut challenge = Challenge::new(
+        &message,
+        crate::Remedy::context("/security").stated(),
+        server,
+        alternatives.len(),
+        options.result_bytes,
+    )?;
     for (names, index) in alternatives {
         if work.is_cancelled() {
             return Err(InvocationError::cancelled());

@@ -695,6 +695,9 @@ impl RequestMedia {
     pub fn unreadable(&self) -> bool {
         self.keys.iter().any(|key| !key.media.readable_key())
     }
+    pub fn all_media_unreadable(&self) -> bool {
+        !self.keys.is_empty() && self.keys.iter().all(|key| !key.media.readable_key())
+    }
     /// Whether the form's root leaves every JSON type available under its type declaration.
     pub fn form_all_types(&self, index: usize) -> bool {
         let Some(ty) = self.form(index).schema.and_then(|s| s.get("type")) else {
@@ -900,19 +903,28 @@ impl RequestMedia {
             .fixed(".");
         }
         match media {
-            Some(media) => Message::from("The binding's media ")
-                .value(crate::stop::quoted(media))
-                .fixed(concat!(
-                    " matches no declared request media key, or two equally ",
-                    "specific ones (OA31-033); the keys are ",
-                ))
-                .part(&keys)
-                .fixed("."),
+            Some(media) => {
+                let cause = if Media::parse(media).is_some_and(|selected| self.applicable(&selected).is_err()) {
+                    "matches equally specific declared request media keys"
+                } else {
+                    "matches no declared request media key"
+                };
+                Message::from("The binding's media ")
+                    .value(crate::stop::quoted(media))
+                    .fixed(" ").fixed(cause)
+                    .fixed(" (OA31-033). The declared keys are ")
+                    .part(&keys).fixed(".")
+            }
+            None if self.all_media_unreadable() => {
+                Message::from("The request body declares ")
+                    .part(&keys)
+                    .fixed(", whose type or subtype contains a literal asterisk. This implementation cannot send that media.")
+            }
             None => Message::from(concat!(
                 "The request body's media keys do not decide the media ",
                 "type: there is neither a sole concrete key nor exactly one ",
-                "concrete JSON type (OA31-033); name one in the binding's ",
-                "media. The keys are ",
+                "concrete JSON type (OA31-033). Set the binding's media to ",
+                "a concrete type admitted by one of the declared keys: ",
             ))
             .part(&keys)
             .fixed("."),

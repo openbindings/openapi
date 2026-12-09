@@ -216,7 +216,7 @@ fn every_refusal_code_has_a_host_class_or_a_documented_undetermined_cause() {
     let parameters = ["content-parameter-unusable", "header-parameter-unusable"];
     assert!(parameters.iter().all(|code| forwarded.contains(code)));
     for code in table.chain(forwarded.into_iter().filter(|c| !parameters.contains(c))) {
-        let why = Refusal::new(code, "test".into());
+        let why = Refusal::new(code, "test".into(), crate::Remedy::input(""));
         let host = OpenApiDiagnostic::from(why);
         test_reason::check_class(host.refusal().unwrap());
         assert_eq!(host.class(), host.refusal().unwrap().class());

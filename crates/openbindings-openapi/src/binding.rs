@@ -5,9 +5,9 @@
 //! member map (an object) or a JSONata expression (a string); `failure` is an array of
 //! response keys or a JSONata expression. No evaluator is adopted, so the expression forms
 //! are valid data this implementation refuses before any effect.
-use crate::Message;
+use crate::{Message, Remedy, request::pointer_token};
 use openbindings::{JsonKind, JsonRef};
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet};
 
 /// The Path Item method fields a binding's `method` names.
 const METHODS: [&str; 8] = [
@@ -17,55 +17,66 @@ const METHODS: [&str; 8] = [
 pub(crate) const NATIVE: [&str; 5] = ["path", "query", "header", "cookie", "body"];
 
 /// Why binding data cannot be acted on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Unacted {
     /// The data is not valid under the kind: what is wrong, as a clause naming the member
     /// at fault and what the kind admits there.
-    Invalid(&'static str),
+    Invalid(&'static str, Cow<'static, str>),
     /// The data is valid but carries an expression, which needs an evaluator.
     Expression,
 }
 impl Unacted {
+    const fn invalid(cause: &'static str, pointer: &'static str) -> Self {
+        Self::Invalid(cause, Cow::Borrowed(pointer))
+    }
+    fn member(cause: &'static str, parent: &str, name: &str) -> Self {
+        Self::Invalid(
+            cause,
+            Cow::Owned(format!("{parent}/{}", pointer_token(name))),
+        )
+    }
     /// The reason a call refuses such data, as a pull reports it.
-    pub fn reason(self) -> &'static str {
+    pub fn reason(&self) -> &'static str {
         match self {
-            Self::Invalid(_) => "binding-data-invalid",
+            Self::Invalid(..) => "binding-data-invalid",
             Self::Expression => "adaptation-unimplemented",
         }
     }
 }
-const NOT_OBJECT: Unacted = Unacted::Invalid("the binding data is not an object");
-const NAME: Unacted = Unacted::Invalid("a member name holds an unpaired surrogate");
-const REPEATED: Unacted = Unacted::Invalid("a member name is repeated");
-const PATH: Unacted =
-    Unacted::Invalid("path is not a string beginning with /, a key of the Paths Object");
-const METHOD: Unacted = Unacted::Invalid(
+const NOT_OBJECT: Unacted = Unacted::invalid("the binding data is not an object", "");
+const NAME: Unacted = Unacted::invalid("a member name holds an unpaired surrogate", "");
+const PATH: Unacted = Unacted::invalid(
+    "path is not a string beginning with /, a key of the Paths Object",
+    "/path",
+);
+const METHOD: Unacted = Unacted::invalid(
     "method is not one of the lowercase Path Item method keys get, put, post, delete, options, head, patch and trace",
+    "/method",
 );
-const MEDIA: Unacted =
-    Unacted::Invalid("media is not a media type with no *, CR, LF or boundary parameter");
-const PART_MEDIA: Unacted = Unacted::Invalid(
+const MEDIA: Unacted = Unacted::invalid(
+    "media is not a media type with no *, CR, LF or boundary parameter",
+    "/media",
+);
+const PART_MEDIA: Unacted = Unacted::invalid(
     "partMedia must be an object of concrete media types with no *, CR or LF, keyed by distinct form member names",
+    "/partMedia",
 );
-const RESPONSE_MEDIA: Unacted =
-    Unacted::Invalid("responseMedia is not a media type with no *, CR, LF or q parameter");
-const INPUT: Unacted = Unacted::Invalid("input is neither a member map nor a JSONata expression");
-const OUTPUT: Unacted =
-    Unacted::Invalid("output is neither an output member map nor a JSONata expression");
-const FAILURE: Unacted = Unacted::Invalid(
+const RESPONSE_MEDIA: Unacted = Unacted::invalid(
+    "responseMedia is not a media type with no *, CR, LF or q parameter",
+    "/responseMedia",
+);
+const INPUT: Unacted = Unacted::invalid(
+    "input is neither a member map nor a JSONata expression",
+    "/input",
+);
+const OUTPUT: Unacted = Unacted::invalid(
+    "output is neither an output member map nor a JSONata expression",
+    "/output",
+);
+const FAILURE: Unacted = Unacted::invalid(
     "failure is neither a JSONata expression nor an array of distinct non-2xx response keys other than default, such as 404 or 5XX",
+    "/failure",
 );
-const UNDEFINED: Unacted = Unacted::Invalid(
-    "it holds a member the kind does not define. The members are path, method, media, partMedia, responseMedia, input, output, failure and members beginning x-",
-);
-const TARGET: Unacted = Unacted::Invalid("it lacks path or method, which name the target");
-const MAP: Unacted = Unacted::Invalid(
-    "input is not the native request's shape: path, query, header and cookie each an object of slots by parameter name, body one slot, a slot being an input member's name or {\"const\": value}, body also \"*\", and no two header slots equal ignoring case",
-);
-const OUTPUT_MAP: Unacted = Unacted::Invalid(
-    "output is not an output member map: body an output member's name or \"*\", header an object of field names, tokens none repeated ignoring case, to output member names, and no output member named twice",
-);
-
 /// Binding data this implementation can act on, borrowed from the binding.
 pub(crate) struct BindingData<'a> {
     pub path: &'a str,
@@ -92,7 +103,7 @@ impl BindingData<'_> {
     /// (`member-map-unusable`), and a `media` with no body declaration or no match for required content.
     /// A call refuses with this reason, and a pull proposes a repair only where it is `None`.
     pub fn unusable(&self, profile: &crate::analysis::Profile) -> Option<&'static str> {
-        self.unusable_because(profile).map(|(reason, _)| reason)
+        self.unusable_because(profile).map(|(reason, _, _)| reason)
     }
     pub(crate) fn unmatched_response(&self, profile: &crate::analysis::Profile) -> Option<Message> {
         let selected = self.response_media.as_ref()?;
@@ -107,15 +118,19 @@ impl BindingData<'_> {
     pub fn unusable_because(
         &self,
         profile: &crate::analysis::Profile,
-    ) -> Option<(&'static str, Message)> {
-        if let Some(said) = self
+    ) -> Option<(&'static str, Message, Remedy)> {
+        if let Some((said, remedy)) = self
             .input
             .and_then(|map| crate::request::unusable(map, profile))
         {
-            return Some(("member-map-unusable", said));
+            return Some(("member-map-unusable", said, remedy));
         }
         if let Some(said) = self.unmatched_response(profile) {
-            return Some(("response-media-unmatched", said));
+            return Some((
+                "response-media-unmatched",
+                said,
+                Remedy::binding_data("/responseMedia"),
+            ));
         }
         let media = self.media?;
         let quoted = crate::stop::quoted(media);
@@ -128,6 +143,7 @@ impl BindingData<'_> {
                         ", and the operation declares no request body (OA31-024); ",
                         "remove media.",
                     )),
+                Remedy::binding_data("/media").stated(),
             )),
             Some(body) if profile.body_required && !body.matches(media) => Some((
                 "media-unmatched",
@@ -140,6 +156,7 @@ impl BindingData<'_> {
                     ))
                     .part(&body.keys())
                     .fixed("."),
+                Remedy::binding_data("/media"),
             )),
             Some(_) => None,
         }
@@ -178,33 +195,84 @@ impl<'a> OutputMap<'a> {
             header: Vec::new(),
         };
         let mut members = BTreeSet::new();
-        for slot in map.members().ok_or(OUTPUT_MAP)? {
-            match slot.name.as_str() {
-                Some("body") if output.body.is_none() => {
-                    let name = slot.value.as_str().ok_or(OUTPUT_MAP)?;
+        let mut header_seen = false;
+        let parent = |cause| Unacted::invalid(cause, "/output");
+        for slot in map
+            .members()
+            .ok_or_else(|| parent("output must be a member map"))?
+        {
+            let slot_name = slot
+                .name
+                .as_str()
+                .ok_or_else(|| parent("an output location has an unpaired surrogate"))?;
+            match slot_name {
+                "body" if output.body.is_none() => {
+                    let name = slot.value.as_str().ok_or_else(|| {
+                        Unacted::invalid(
+                            "the output body slot must name a member or use \"*\"",
+                            "/output/body",
+                        )
+                    })?;
                     output.body = Some(if name == "*" {
                         Slot::Rest
                     } else {
                         if !members.insert(name) {
-                            return Err(OUTPUT_MAP);
+                            return Err(Unacted::invalid(
+                                "the output member is already used",
+                                "/output/body",
+                            ));
                         }
                         Slot::Member(name)
                     });
                 }
-                Some("header") if output.header.is_empty() => {
+                "header" if !header_seen => {
+                    header_seen = true;
+                    let invalid_header = |cause| Unacted::invalid(cause, "/output/header");
                     let mut fields = BTreeSet::new();
-                    for field in slot.value.members().ok_or(OUTPUT_MAP)? {
-                        let name = field.name.as_str().ok_or(OUTPUT_MAP)?;
-                        let member = field.value.as_str().ok_or(OUTPUT_MAP)?;
+                    for field in slot
+                        .value
+                        .members()
+                        .ok_or_else(|| invalid_header("output header slots must form an object"))?
+                    {
+                        let name = field.name.as_str().ok_or_else(|| {
+                            invalid_header("an output header name has an unpaired surrogate")
+                        })?;
+                        let invalid = |cause| Unacted::member(cause, "/output/header", name);
+                        let member = field
+                            .value
+                            .as_str()
+                            .ok_or_else(|| invalid("the header slot must name an output member"))?;
                         let lower = name.to_ascii_lowercase();
-                        if !token(name) || !fields.insert(lower.clone()) || !members.insert(member)
-                        {
-                            return Err(OUTPUT_MAP);
+                        if !token(name) {
+                            return Err(invalid(
+                                "the output header name is outside the HTTP field name grammar",
+                            ));
+                        }
+                        if !fields.insert(lower.clone()) {
+                            return Err(invalid(
+                                "the output header name repeats another ignoring case",
+                            ));
+                        }
+                        if !members.insert(member) {
+                            return Err(invalid("the output member is already used"));
                         }
                         output.header.push((lower, member));
                     }
                 }
-                _ => return Err(OUTPUT_MAP),
+                "body" | "header" => {
+                    return Err(Unacted::member(
+                        "the output location is repeated",
+                        "/output",
+                        slot_name,
+                    ));
+                }
+                _ => {
+                    return Err(Unacted::member(
+                        "the output location is undefined",
+                        "/output",
+                        slot_name,
+                    ));
+                }
             }
         }
         Ok(output)
@@ -230,7 +298,7 @@ impl<'a> BindingData<'a> {
         for member in members {
             let name = member.name.as_str().ok_or(NAME)?;
             if !names.insert(name) {
-                return Err(REPEATED);
+                return Err(Unacted::member("a member is repeated", "", name));
             }
             let value = member.value;
             match name {
@@ -305,11 +373,15 @@ impl<'a> BindingData<'a> {
                     _ => return Err(FAILURE),
                 },
                 _ if name.starts_with("x-") => {}
-                _ => return Err(UNDEFINED),
+                _ => return Err(Unacted::member("the member is undefined", "", name)),
             }
         }
         let (Some(path), Some(method)) = (path, method) else {
-            return Err(TARGET);
+            return Err(if path.is_none() {
+                Unacted::invalid("the target path is missing", "/path")
+            } else {
+                Unacted::invalid("the target method is missing", "/method")
+            });
         };
         if expression {
             return Err(Unacted::Expression);
@@ -363,26 +435,48 @@ impl<'a> Slot<'a> {
 /// the binding unusable; whether each slot names a declared parameter is the target's.
 fn member_map(map: JsonRef<'_>) -> Result<(), Unacted> {
     let mut names = BTreeSet::new();
-    for member in map.members().ok_or(MAP)? {
-        let name = member.name.as_str().ok_or(MAP)?;
-        if !NATIVE.contains(&name) || !names.insert(name) {
-            return Err(MAP);
+    for member in map.members().ok_or(INPUT)? {
+        let name = member.name.as_str().ok_or_else(|| {
+            Unacted::invalid("an input location has an unpaired surrogate", "/input")
+        })?;
+        let invalid = |cause| Unacted::member(cause, "/input", name);
+        if !NATIVE.contains(&name) {
+            return Err(invalid("the input location is undefined"));
+        }
+        if !names.insert(name) {
+            return Err(invalid("the input location is repeated"));
         }
         if name == "body" {
-            Slot::read(member.value, true).ok_or(MAP)?;
+            Slot::read(member.value, true).ok_or_else(|| {
+                invalid(
+                    "the body slot must be an input member name, \"*\" or a single const member",
+                )
+            })?;
             continue;
         }
         let mut slots = BTreeSet::new();
-        for slot in member.value.members().ok_or(MAP)? {
-            let parameter = slot.name.as_str().ok_or(MAP)?;
-            Slot::read(slot.value, false).ok_or(MAP)?;
+        let parameters = member
+            .value
+            .members()
+            .ok_or_else(|| invalid("the input location must be an object of parameter slots"))?;
+        for slot in parameters {
+            let parameter = slot
+                .name
+                .as_str()
+                .ok_or_else(|| invalid("a parameter slot name has an unpaired surrogate"))?;
+            let invalid_slot = |cause| Unacted::member(cause, &format!("/input/{name}"), parameter);
+            Slot::read(slot.value, false).ok_or_else(|| {
+                invalid_slot(
+                    "the parameter slot must be an input member name or a single const member",
+                )
+            })?;
             let key = if name == "header" {
                 parameter.to_ascii_lowercase()
             } else {
                 parameter.to_owned()
             };
             if !slots.insert(key) {
-                return Err(MAP);
+                return Err(invalid_slot("the parameter slot repeats an earlier slot"));
             }
         }
     }
@@ -480,7 +574,7 @@ mod tests {
             r#"{"path":"/a","method":"get","input":{"header":{"A":"a","a":"b"}}}"#,
             r#"[]"#,
         ] {
-            assert!(matches!(read(text), Err(Unacted::Invalid(_))), "{text}");
+            assert!(matches!(read(text), Err(Unacted::Invalid(..))), "{text}");
         }
         for text in [
             r#"{"path":"/a","method":"get","input":"$"}"#,
@@ -492,7 +586,7 @@ mod tests {
         // An invalid member outranks an expression.
         assert_eq!(
             read(r#"{"path":"/a","method":"get","output":"$","other":1}"#),
-            Err(UNDEFINED)
+            Err(Unacted::member("the member is undefined", "", "other"))
         );
     }
 

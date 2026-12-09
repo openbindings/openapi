@@ -259,7 +259,7 @@ impl Error {
             code,
             refusal_class: stop::default_class(code),
             message: None,
-            limit: None,
+            limit: remedy.limit_setting(),
             remedy: Some(Box::new(remedy)),
         }
     }
@@ -284,7 +284,7 @@ impl Error {
         maximum: usize,
         actual: usize,
     ) -> Self {
-        let mut error = Self::new(
+        Self::new(
             ErrorKind::Limit,
             code,
             Remedy::implementation_limit(setting),
@@ -299,9 +299,7 @@ impl Error {
                 .fixed(" (maximum ")
                 .value(maximum)
                 .fixed(")."),
-        );
-        error.limit = Some(setting);
-        error
+        )
     }
     /// The namespaced code reports and rejections carry.
     pub(crate) fn qualified(&self) -> String {

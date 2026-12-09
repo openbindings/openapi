@@ -8,7 +8,7 @@
 //! octets emit none; content on a 205 cannot become a value. Otherwise the `Content-Type` decides:
 //! JSON media become the JSON value, text a string, and anything else, including no
 //! `Content-Type`, a Base64 string of the octets. Nothing from a header reaches the value.
-use crate::Message;
+use crate::{Message, Remedy};
 use dynamic_openapi_client::{
     Header, Limits, Outcome,
     transport::{HeaderDelivery, PreparedRequest, Provenance},
@@ -20,20 +20,27 @@ use std::{borrow::Cow, collections::BTreeSet};
 const BYTE_ORDER_MARK: &[u8] = b"\xEF\xBB\xBF";
 
 /// The status of a complete final response, or how the exchange failed.
-pub(crate) fn complete(outcome: &Outcome) -> Result<u16, &'static str> {
+pub(crate) fn complete(outcome: &Outcome) -> Result<u16, (&'static str, Remedy)> {
     // The invocation has already checked cancellation, dispatch and transport failures.
-    let status = outcome
-        .status()
-        .ok_or("The transport supplied no response status.")?;
+    let status = outcome.status().ok_or_else(|| {
+        (
+            "The transport supplied no response status.",
+            Remedy::implementation("response status delivery"),
+        )
+    })?;
     if status == 101 {
-        return Err(
-            "The server answered with status 101, but the request did not ask to switch protocols (OA31-117).",
-        );
+        return Err((
+            "The service answered with status 101 to a request for an ordinary HTTP response (OA31-117).",
+            Remedy::service("the unexpected 101 response"),
+        ));
     }
     if outcome.header_delivery() != Some(HeaderDelivery::Complete)
         || outcome.omitted_header_lines() != Some(0)
     {
-        return Err("The transport did not deliver a complete response header section.");
+        return Err((
+            "The transport delivered an incomplete response header section.",
+            Remedy::implementation("complete response headers"),
+        ));
     }
     Ok(status)
 }
@@ -167,8 +174,8 @@ impl ResponseReason {
 #[derive(Debug)]
 pub(crate) enum Unread {
     /// The kinds cannot read it: the response cannot become a value, for this reason.
-    Unreadable(Message),
-    Content(ResponseReason, Message),
+    Unreadable(Message, Remedy),
+    Content(ResponseReason, Message, Remedy),
     MalformedJson(Message, Option<JsonParsePosition>),
     /// It exceeds a bound this implementation keeps, a host policy: an exchange failure.
     Bound(&'static str),
@@ -186,9 +193,10 @@ impl Unread {
     pub(crate) fn completion(
         self,
         status: u16,
+        redirect: Option<(&Message, Remedy)>,
     ) -> (InvocationError, Option<crate::OpenApiDiagnostic>) {
         let content_reason = match &self {
-            Self::Content(reason, _) => Some(*reason),
+            Self::Content(reason, ..) => Some(*reason),
             Self::MalformedJson(..) => Some(ResponseReason::MalformedJson),
             _ => None,
         };
@@ -196,21 +204,30 @@ impl Unread {
             Self::MalformedJson(_, position) => *position,
             _ => None,
         };
-        let (error, sentence) = match self {
-            Self::Unreadable(reason)
-            | Self::Content(_, reason)
-            | Self::MalformedJson(reason, _) => (
+        let (error, mut sentence, mut remedy) = match self {
+            Self::MalformedJson(reason, _) => (
                 crate::invocation::unreadable(),
                 Message::from("The response with status ")
                     .value(status)
                     .fixed(" cannot become a value because ")
                     .part(&reason)
                     .fixed("."),
+                Remedy::service("the JSON response body"),
+            ),
+            Self::Unreadable(reason, remedy) | Self::Content(_, reason, remedy) => (
+                crate::invocation::unreadable(),
+                Message::from("The response with status ")
+                    .value(status)
+                    .fixed(" cannot become a value because ")
+                    .part(&reason)
+                    .fixed("."),
+                remedy,
             ),
             Self::ChallengeLimit => {
                 let mut why = crate::OpenApiDiagnostic::failure(
                     "The credential challenge required by the 401 response exceeds result_bytes."
                         .into(),
+                    Remedy::implementation_limit("result_bytes"),
                 );
                 why.limit = Some("result_bytes");
                 return (InvocationError::execution_failed(), Some(why));
@@ -221,7 +238,8 @@ impl Unread {
                         .value(status)
                         .fixed(" exceeds the limit of ")
                         .value(maximum)
-                        .fixed(" JSON values."),
+                        .fixed(" JSON values (limits.nodes)."),
+                    Remedy::implementation_limit("limits.nodes"),
                 );
                 why.limit = Some("limits.nodes");
                 return (InvocationError::execution_failed(), Some(why));
@@ -233,6 +251,7 @@ impl Unread {
                         .fixed(" exceeds ")
                         .fixed(limit)
                         .fixed("."),
+                    Remedy::implementation_limit(limit),
                 );
                 why.limit = Some(limit);
                 return (InvocationError::execution_failed(), Some(why));
@@ -242,22 +261,30 @@ impl Unread {
                 Message::from("The final status is ")
                     .value(status)
                     .fixed(". It comes from a proxy and cannot be mapped (OA31-117)."),
+                Remedy::implementation("proxy authentication"),
             ),
             Self::Status => (
                 crate::invocation::unmapped(),
                 Message::from("The final status ").value(status).fixed(
                     " is not a 2xx, and the binding's failure lists no key for it (OA31-117).",
                 ),
+                Remedy::binding_data("/failure"),
             ),
             Self::Framing => (
                 InvocationError::execution_failed(),
                 Message::from("The transport delivered content for a response with status ")
                     .value(status)
                     .fixed(" whose HTTP framing allows none."),
+                Remedy::service("the response framing"),
             ),
             Self::Ended(error) => return (error, None),
         };
-        let mut diagnostic = crate::OpenApiDiagnostic::failure(sentence);
+        if let Some((reason, action)) = redirect {
+            sentence.push_str(" ");
+            sentence.push(reason);
+            remedy = action;
+        }
+        let mut diagnostic = crate::OpenApiDiagnostic::failure(sentence, remedy);
         diagnostic.response_reason = content_reason;
         diagnostic.json_parse_position = json_parse_position;
         (error, Some(diagnostic))
@@ -269,8 +296,8 @@ impl From<InvocationError> for Unread {
     }
 }
 /// Content that is not one media type's under its `Content-Type`.
-fn unreadable(reason: impl Into<Message>) -> Unread {
-    Unread::Unreadable(reason.into())
+fn unreadable(reason: impl Into<Message>, remedy: Remedy) -> Unread {
+    Unread::Unreadable(reason.into(), remedy)
 }
 
 /// The value a complete final response of `status` carries, `Ok(None)` for none. `head`
@@ -281,7 +308,7 @@ pub(crate) fn content(
     head: bool,
     selected: Option<&crate::media::Media>,
     limits: &Limits,
-    mismatch: impl FnOnce(&[u8]) -> (ResponseReason, Message),
+    mismatch: impl FnOnce(&[u8]) -> (ResponseReason, Message, Remedy),
 ) -> Result<Option<JsonValue>, Unread> {
     let failed = InvocationError::execution_failed;
     let headers = outcome.headers().ok_or_else(failed)?;
@@ -298,12 +325,14 @@ pub(crate) fn content(
     if needs_decoding(headers, outcome.provenance()) {
         return Err(unreadable(
             "the host did not remove the content coding (OA31-120)",
+            Remedy::implementation("decoding the Content-Encoding response field"),
         ));
     }
     // A server must not generate content on a 205, and HTTP framing does not prevent it.
     if status == 205 {
         return Err(unreadable(
             "a 205 response carries content, which cannot be read (OA31-119)",
+            Remedy::service("the content of the 205 response"),
         ));
     }
     value(
@@ -358,12 +387,13 @@ impl Output {
             }
             (Some(None), Some(value)) => {
                 let spread = value.view().members().ok_or_else(|| {
-                    unreadable("the binding's output spreads the members of the content's value, which is not an object (OA31-045)")
+                    unreadable("the binding's output spreads the members of the content's value, which is not an object (OA31-045)", Remedy::binding_data("/output/body"))
                 })?;
                 for member in spread {
                     let name = member.name.as_str().ok_or_else(|| {
                         unreadable(
                             "a member name of the content's value holds an unpaired surrogate",
+                            Remedy::service("the JSON response body"),
                         )
                     })?;
                     #[cfg(test)]
@@ -371,6 +401,7 @@ impl Output {
                     if self.held.contains(name) {
                         return Err(unreadable(
                             "the binding's output gives a header field and a content member the same name (OA31-045)",
+                            Remedy::binding_data("/output"),
                         ));
                     }
                     members.push((
@@ -482,7 +513,7 @@ fn value(
     content: &[u8],
     selected: Option<&crate::media::Media>,
     limits: &Limits,
-    mismatch: impl FnOnce(&[u8]) -> (ResponseReason, Message),
+    mismatch: impl FnOnce(&[u8]) -> (ResponseReason, Message, Remedy),
 ) -> Result<JsonValue, Unread> {
     let mut fields = headers
         .iter()
@@ -496,6 +527,7 @@ fn value(
     if fields.next().is_some() {
         return Err(unreadable(
             "the response has more than one Content-Type field, so its media type is unknown (OA31-121)",
+            Remedy::service("the Content-Type response field"),
         ));
     }
     // Compare the actual parameter octets. A lossy UTF-8 conversion could make two
@@ -522,7 +554,12 @@ fn value(
             }
         }
     })
-    .ok_or_else(|| unreadable("its Content-Type is not one media type (OA31-121)"))?;
+    .ok_or_else(|| {
+        unreadable(
+            "its Content-Type is not one media type (OA31-121)",
+            Remedy::service("the Content-Type response field"),
+        )
+    })?;
     if let Some(selected) = selected
         && (!needed.is_empty() || !selected.same_type(media.kind, media.subtype))
     {
@@ -537,9 +574,11 @@ fn value(
             .value(crate::stop::quoted(&selected.canonical()))
             .fixed(" (OA31-117)");
         let mut reason = ResponseReason::ResponseMediaMismatch;
+        let mut action = Remedy::binding_data("/responseMedia").stated();
         if !media.is_json()
             && let Some(reason) = media.unreadable_charset()
         {
+            action = Remedy::service("the response charset");
             why.push_str(". The text cannot be decoded: ");
             why.push_str(reason);
             why.push_str(" (OA31-121)");
@@ -553,11 +592,12 @@ fn value(
             );
         } else {
             why.push_str(". ");
-            let (cause, remedy) = mismatch(received);
+            let (cause, sentence, correction) = mismatch(received);
             reason = cause;
-            why.push(&remedy);
+            action = correction;
+            why.push(&sentence);
         }
-        return Err(Unread::Content(reason, why));
+        return Err(Unread::Content(reason, why, action));
     }
     if media.is_json() {
         json(content, limits)
@@ -567,6 +607,7 @@ fn value(
                 Message::from("the text cannot be decoded: ")
                     .fixed(undecoded(&media, content))
                     .fixed(" (OA31-121)"),
+                Remedy::service("the response charset"),
             )
         })?;
         JsonValue::string(text).map_err(sdk_value_error)
@@ -1001,6 +1042,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn complete_response_requires_a_status() {
+        let outcome = Outcome::not_dispatched(
+            crate::Diagnostic::new(crate::diagnostics::Code::TransportFailure),
+            false,
+            None,
+        );
+        let (cause, remedy) = complete(&outcome).unwrap_err();
+        assert_eq!(cause, "The transport supplied no response status.");
+        assert_eq!(
+            (remedy.kind(), remedy.target()),
+            ("implementation", "response status delivery")
+        );
+    }
+
+    #[test]
     fn json_counts_values_without_charging_for_object_keys() {
         let mut limits = Limits::default();
         let count = JsonLimits::default().max_nodes / 3 + 1;
@@ -1214,7 +1270,7 @@ mod tests {
                     content(&outcome, status, head, None, &Limits::default(), |_| {
                         unreachable!("no responseMedia")
                     })
-                    .map_err(|u| u.completion(status).0)
+                    .map_err(|u| u.completion(status, None).0)
                 });
             assert_eq!(
                 read.as_ref()

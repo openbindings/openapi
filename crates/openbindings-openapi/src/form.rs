@@ -267,7 +267,7 @@ impl<'l> Budget<'l> {
         self.failed.map(|(setting, bound)| past(setting, bound))
     }
     fn problem(&self) -> ValueProblem {
-        self.passed().unwrap_or_else(|| LIMITS.into())
+        self.passed().expect("a failed charge names its setting")
     }
 }
 
@@ -397,7 +397,7 @@ pub(crate) fn urlencoded(
                         out.serialized(&piece.octets)
                     });
                     if written.is_none() {
-                        return Err(failed(&out, LIMITS.into()));
+                        return Err(failed(&out, form_work_limit(limits)));
                     }
                 }
             }
@@ -486,7 +486,7 @@ pub(crate) fn multipart(
                     charges.resolutions = charges.resolutions.saturating_add(resolved);
                     charges
                         .field(name, limits)
-                        .ok_or_else(|| failed(&budget, &charges, LIMITS.into()))?;
+                        .ok_or_else(|| failed(&budget, &charges, form_work_limit(limits)))?;
                     fields.push(Field {
                         name: name.to_owned(),
                         content: if adapter_framed {
@@ -557,7 +557,7 @@ pub(crate) fn multipart(
                 })
                 .and_then(|()| charges.part(filename.saturating_add(media_len), limits));
             if charged.is_none() {
-                return Err(failed(&budget, &charges, LIMITS.into()));
+                return Err(failed(&budget, &charges, form_work_limit(limits)));
             }
             // Its headers' and content's writes: the disposition and its closing quote,
             // the name, `filename="blob"` in three, the `Content-Type` line in two, the blank
@@ -573,35 +573,27 @@ pub(crate) fn multipart(
                 charges.collide(media.as_bytes(), limits.boundary_attempts);
             }
             charges.collide(&piece.octets, limits.boundary_attempts);
-            let taken = |cause: Option<&dynamic_openapi_client::Diagnostic>| {
-                Unsendable::member(
-                    name,
-                    ValueProblem {
-                        message: Message::from(
-                            "the client takes its value only within limits.depth, ",
-                        )
-                        .value(limits.depth)
-                        .fixed(", and limits.nodes, ")
-                        .value(limits.nodes),
-                        limit: cause.and_then(crate::diagnostic::client_limit),
-                        class: Some(crate::RefusalClass::NotSupported),
-                    },
-                )
+            let taken = |cause: &dynamic_openapi_client::Diagnostic| {
+                let problem = if cause.code() == dynamic_openapi_client::diagnostics::Code::Limit {
+                    ValueProblem::json_limit(cause, limits)
+                } else {
+                    ValueProblem::from("its JSON representation cannot be read")
+                };
+                Unsendable::member(name, problem)
             };
             let payload = match (adapter_framed || declared.is_some(), piece.kind) {
                 (true, _) | (false, Kind::Octets) => Payload::Octets(piece.octets),
                 (false, Kind::Json) => Payload::Value(
-                    Value::parse(&piece.octets, limits.clone())
-                        .map_err(|cause| taken(Some(&cause)))?,
+                    Value::parse(&piece.octets, limits.clone()).map_err(|cause| taken(&cause))?,
                 ),
                 (false, _) => {
                     let json = std::str::from_utf8(&piece.octets)
                         .ok()
                         .and_then(|text| serde_json_compat::to_string(text).ok())
-                        .ok_or_else(|| taken(None))?;
+                        .ok_or_else(|| Unsendable::member(name, "its text is not UTF-8"))?;
                     Payload::Value(
                         Value::parse(json.as_bytes(), limits.clone())
-                            .map_err(|cause| taken(Some(&cause)))?,
+                            .map_err(|cause| taken(&cause))?,
                     )
                 }
             };
@@ -665,7 +657,7 @@ pub(crate) fn multipart(
             .saturating_add(plans.saturating_mul(resolved));
         charges
             .field(name, limits)
-            .ok_or_else(|| failed(&budget, &charges, LIMITS.into()))?;
+            .ok_or_else(|| failed(&budget, &charges, form_work_limit(limits)))?;
         fields.push(Field {
             name: name.to_owned(),
             content: FieldContent::Parts { parts, array },
@@ -682,7 +674,7 @@ pub(crate) fn multipart(
                 budget
                     .passed()
                     .or_else(|| charges.exceeded(limits))
-                    .unwrap_or_else(|| LIMITS.into()),
+                    .unwrap_or_else(|| form_work_limit(limits)),
             )
         })?;
     Ok((fields, adapter_framed.then_some(boundary)))
@@ -732,12 +724,10 @@ pub(crate) fn frame_parts(fields: Vec<Field>, attempt: usize) -> (Vec<u8>, Strin
 
 /// Why a part cannot carry a member's name (OA31-082).
 const PART_NAME: &str = "its name cannot name a multipart part: it is not ASCII, or holds a quote, a backslash or a control character (OA31-082)";
-/// Why content cannot be written, when no one limit can be named.
-const LIMITS: FormProblem = FormProblem::new(
-    RefusalClass::NotSupported,
-    "it passes one of the client's form limits",
-);
-
+/// A form writer whose work count overflows still refuses under the work bound.
+fn form_work_limit(limits: &Limits) -> ValueProblem {
+    past("limits.form_work", limits.form_work)
+}
 /// The octets the client frames a multipart part with beside its name, media type,
 /// filename and content: the delimiter line, `--`, the boundary and CR LF;
 /// `Content-Disposition: form-data; name="` and the closing `"`; the blank line's CR LF CR
@@ -1096,9 +1086,11 @@ fn styled_parts(
                 charges.collide(piece.as_bytes(), attempts);
                 charges.plan = charges.plan.saturating_add(walk);
                 walk = 0;
-                charges
-                    .within(limits)
-                    .ok_or_else(|| charges.exceeded(limits).unwrap_or_else(|| LIMITS.into()))?;
+                charges.within(limits).ok_or_else(|| {
+                    charges
+                        .exceeded(limits)
+                        .unwrap_or_else(|| form_work_limit(limits))
+                })?;
             }
             Emitted::End => {
                 // Its writes: the disposition and its closing quote, the name, the blank
@@ -1111,9 +1103,11 @@ fn styled_parts(
                 charges.plan = charges.plan.saturating_add(walk);
                 walk = 0;
                 emitted = true;
-                charges
-                    .within(limits)
-                    .ok_or_else(|| charges.exceeded(limits).unwrap_or_else(|| LIMITS.into()))?;
+                charges.within(limits).ok_or_else(|| {
+                    charges
+                        .exceeded(limits)
+                        .unwrap_or_else(|| form_work_limit(limits))
+                })?;
             }
         }
         Ok(())
@@ -1298,6 +1292,7 @@ fn readable(
             message: issue.message.clone(),
             class: issue.class,
             limit: None,
+            remedy: Some(Box::new(issue.remedy.clone())),
         });
     }
     if let Some(problem) = form.unreadable {
@@ -1346,6 +1341,7 @@ impl From<FormProblem> for ValueProblem {
             message: why.message.into(),
             class: why.class,
             limit: None,
+            remedy: None,
         }
     }
 }
@@ -1361,6 +1357,9 @@ fn part_schema_problem(
             message: crate::form_schema::misplaced_dialect_message(&declaration),
             class: Some(RefusalClass::Unusable),
             limit: None,
+            remedy: Some(Box::new(
+                crate::Remedy::description(declaration.location().pointer).stated(),
+            )),
         };
     }
     problem.into()
@@ -2232,7 +2231,10 @@ fn valid_content_type(declared: &Value) -> bool {
 }
 
 /// The first malformed media-branch contentType makes the request body unusable.
-pub(crate) fn malformed_content_type(form: Form<'_>, multipart: bool) -> Option<Message> {
+pub(crate) fn malformed_content_type(
+    form: Form<'_>,
+    multipart: bool,
+) -> Option<(Message, crate::Remedy)> {
     let rules = form.rules(multipart);
     form.encoding
         .and_then(Value::members)?
@@ -2241,12 +2243,19 @@ pub(crate) fn malformed_content_type(form: Form<'_>, multipart: bool) -> Option<
                 .get("contentType")
                 .filter(|_| !rules.styled(Some(&entry)))?;
             (!valid_content_type(&declared)).then(|| {
-                Message::from("The Encoding Object of the form member ")
-                    .value(quoted(name))
-                    .fixed(concat!(
-                        " has a contentType that is not a media type or holds CR or ",
-                        "LF, which makes the request body unusable (OA31-078).",
-                    ))
+                let cause = match declared.as_str() {
+                    None => "must be a string",
+                    Some(text) if text.contains(['\r', '\n']) => "contains CR or LF",
+                    Some(_) => "contains a malformed media type",
+                };
+                (
+                    Message::from("The Encoding Object of the form member ")
+                        .value(quoted(name))
+                        .fixed(" has a contentType that ")
+                        .fixed(cause)
+                        .fixed(", which makes the request body unusable (OA31-078)."),
+                    crate::Remedy::description(declared.location().pointer),
+                )
             })
         })
 }
@@ -2471,6 +2480,7 @@ pub(crate) struct Defect {
     pub sentence: Message,
     pub body_unusable: bool,
     pub needs_part_media: bool,
+    pub remedy: crate::Remedy,
 }
 
 /// A multipart declaration for which pull cannot supply a concrete choice.
@@ -2501,6 +2511,11 @@ pub(crate) fn range_only_part(form: Form<'_>) -> Option<Defect> {
         sentence: multipart_media_choice(name),
         body_unusable: true,
         needs_part_media: true,
+        remedy: crate::Remedy::binding_data(format!(
+            "/partMedia/{}",
+            crate::request::pointer_token(name)
+        ))
+        .stated(),
     })
 }
 
@@ -2537,12 +2552,13 @@ pub(crate) fn multipart_media_choice(name: &str) -> Message {
 /// What is read through a reference is not judged here. `None` when no such defect is found.
 pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
     use crate::stop::quoted;
-    if let Some(sentence) = malformed_content_type(form, multipart) {
+    if let Some((sentence, remedy)) = malformed_content_type(form, multipart) {
         return Some(Defect {
             rule: "OA31-078",
             sentence,
             body_unusable: true,
             needs_part_media: false,
+            remedy,
         });
     }
     if multipart
@@ -2554,6 +2570,7 @@ pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
             sentence: crate::form_schema::misplaced_dialect_message(&at),
             body_unusable: true,
             needs_part_media: false,
+            remedy: crate::Remedy::description(at.location().pointer).stated(),
         });
     }
     if multipart && let Some(defect) = range_only_part(form) {
@@ -2596,6 +2613,7 @@ pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
                         )),
                     body_unusable: needed(name),
                     needs_part_media: false,
+                    remedy: crate::Remedy::description(entry.location().pointer),
                 });
             }
         }
@@ -2616,10 +2634,23 @@ pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
                             )),
                         body_unusable: true,
                         needs_part_media: false,
+                        remedy: crate::Remedy::description(declaration.location().pointer),
                     });
                 }
             }
         }
+    }
+    if let Err(problem) = check_encodings(form.encoding, rules)
+        && problem.class == Some(RefusalClass::Unusable)
+        && let Some(remedy) = problem.remedy
+    {
+        return Some(Defect {
+            rule: "OA31-023",
+            sentence: problem.message,
+            body_unusable: true,
+            needs_part_media: false,
+            remedy: *remedy,
+        });
     }
     if !multipart {
         return None;
@@ -2658,6 +2689,7 @@ pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
                     .fixed(")."),
                 body_unusable: needed(name),
                 needs_part_media: false,
+                remedy: crate::Remedy::description(property.location().pointer),
             });
         }
     }
@@ -2670,13 +2702,17 @@ fn check_encodings(encoding: Option<&Value>, rules: Rules) -> Result<(), ValuePr
     let Some(encoding) = encoding else {
         return Ok(());
     };
-    let entries = encoding.members().ok_or(FormProblem::new(
-        RefusalClass::Unusable,
-        "the encoding map is not an object (OA31-023)",
-    ))?;
+    let entries = encoding.members().ok_or_else(|| {
+        ValueProblem::from(FormProblem::new(
+            RefusalClass::Unusable,
+            "the encoding map is not an object (OA31-023)",
+        ))
+        .with_remedy(crate::Remedy::description(encoding.location().pointer))
+    })?;
     for (_, entry) in entries {
         if entry.kind() != ValueKind::Object {
-            return Err(MALFORMED_ENCODING.into());
+            return Err(ValueProblem::from(MALFORMED_ENCODING)
+                .with_remedy(crate::Remedy::description(entry.location().pointer)));
         }
         if !rules.styled(Some(&entry))
             && let Some(declared) = entry.get("contentType")
@@ -2701,13 +2737,22 @@ fn boolean_field(field: &'static str, value: &Value) -> ValueProblem {
             .part(&crate::analysis::non_boolean(value))
             .fixed(", but must be a boolean (OA31-023)"),
         limit: None,
+        remedy: Some(Box::new(crate::Remedy::description(
+            value.location().pointer,
+        ))),
     }
 }
 
 fn check_part_headers(headers: &Value) -> Result<(), ValueProblem> {
-    let unusable = |why| ValueProblem::from(FormProblem::new(RefusalClass::Unusable, why));
+    let unusable = |at: &Value, why| {
+        ValueProblem::from(FormProblem::new(RefusalClass::Unusable, why))
+            .with_remedy(crate::Remedy::description(at.location().pointer))
+    };
     let headers = headers.members().ok_or_else(|| {
-        unusable("an Encoding Object's headers field is not an object (OA31-023)")
+        unusable(
+            headers,
+            "an Encoding Object's headers field is not an object (OA31-023)",
+        )
     })?;
     for (name, header) in headers {
         if name.eq_ignore_ascii_case("content-type") {
@@ -2715,7 +2760,10 @@ fn check_part_headers(headers: &Value) -> Result<(), ValueProblem> {
         }
         if let Some(reference) = header.get("$ref") {
             if reference.as_str().is_none() {
-                return Err(unusable("a part header's $ref is not a string (OA31-023)"));
+                return Err(unusable(
+                    &reference,
+                    "a part header's $ref is not a string (OA31-023)",
+                ));
             }
             return Err(FormProblem::new(
                 RefusalClass::NotSupported,
@@ -2727,12 +2775,16 @@ fn check_part_headers(headers: &Value) -> Result<(), ValueProblem> {
             || header.get("name").is_some()
             || header.get("in").is_some()
         {
-            return Err(unusable("a part header is not a Header Object (OA31-023)"));
+            return Err(unusable(
+                &header,
+                "a part header is not a Header Object (OA31-023)",
+            ));
         }
         if let Some(required) = header.get("required") {
             match required.as_bool() {
                 Some(true) => {
                     return Err(unusable(
+                        &required,
                         "a part header is required but nothing supplies its value (OA31-083)",
                     ));
                 }
@@ -3427,7 +3479,7 @@ fn styled_fields(
         Some(())
     };
     styled_pairs(name, value, encoding, limits, false, |event| {
-        write(event).ok_or_else(|| LIMITS.into())
+        write(event).ok_or_else(|| form_work_limit(limits))
     })
 }
 
@@ -3449,6 +3501,43 @@ mod tests {
         super::multipart(body, form, limits).map(|(fields, _)| fields)
     }
     use openbindings::JsonValue;
+
+    #[test]
+    fn private_form_converters_identify_the_invalid_media_and_kind() {
+        let invalid_part = Piece {
+            media: "invalid".into(),
+            octets: Vec::new(),
+            kind: Kind::Text,
+        };
+        let problem = check_text(&invalid_part, "photo", false).unwrap_err();
+        assert_eq!(problem.reason.class, Some(RefusalClass::Unusable));
+        assert_eq!(&*problem.reason.message, "its media type does not parse");
+
+        let limits = Limits::default();
+        let value = JsonValue::parse("null").unwrap();
+        let problem = member_octets(
+            value.view(),
+            Kind::ByValue,
+            &limits,
+            limits.body_bytes,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            &*problem.message,
+            "this implementation does not decide how it is written"
+        );
+        let Err(problem) =
+            crate::content::content("invalid", value.view(), form(None, None), &limits)
+        else {
+            panic!("expected failure for an invalid media type");
+        };
+        assert_eq!(problem.reason.class, Some(RefusalClass::NotSupported));
+        assert_eq!(
+            &*problem.reason.message,
+            "this implementation does not read its media type"
+        );
+    }
 
     #[test]
     fn the_form_writer_reports_the_first_cause_that_stops_serialization() {
@@ -3646,9 +3735,9 @@ mod tests {
     }
 
     #[test]
-    fn a_form_limit_without_a_setting_is_still_a_host_bound() {
-        let why = Unsendable::body(LIMITS);
-        assert_eq!(why.reason.limit, None);
+    fn an_overflowing_form_work_count_names_its_bound() {
+        let why = Unsendable::body(form_work_limit(&Limits::default()));
+        assert_eq!(why.reason.limit, Some("limits.form_work"));
         assert_eq!(Some(crate::RefusalClass::NotSupported), why.reason.class);
     }
 

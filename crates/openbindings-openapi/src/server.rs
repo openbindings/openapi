@@ -48,6 +48,8 @@ pub(crate) struct Server {
     refusal_class: crate::RefusalClass,
     /// The rule that makes this declaration unusable for all variable choices.
     defect_rule: Option<&'static str>,
+    defect_pointer: Option<String>,
+    missing_variable: Option<String>,
     /// Whether the URL is relative with no base, or resolves against its base to a URL
     /// that is not `http` or `https`: only a base URL of the caller's own can stand for it.
     needs_base: bool,
@@ -88,7 +90,15 @@ impl Server {
                 self.unusable
             })
             .fixed(".");
-        if !self.excluded && self.defect_rule.is_some() {
+        if let Some(name) = &self.missing_variable {
+            message.push(
+                &Message::from(" Declare the variable ")
+                    .value(quoted(name))
+                    .fixed(" with a string default."),
+            );
+        } else if let Some(pointer) = &self.defect_pointer {
+            message = crate::Remedy::description(pointer.clone()).render(message);
+        } else if !self.excluded && self.defect_rule.is_some() {
             message.push_str(CORRECT_SERVER);
         }
         message
@@ -129,6 +139,8 @@ impl Server {
         });
         let own = self.url.len()
             + self.description.as_ref().map_or(0, String::len)
+            + self.defect_pointer.as_ref().map_or(0, String::len)
+            + self.missing_variable.as_ref().map_or(0, String::len)
             + self
                 .target
                 .as_ref()
@@ -222,7 +234,11 @@ impl Server {
         } else {
             message.push_str("; choose other values or another server.");
         }
-        refused_because("server-url-unsendable", message)
+        refused_because(
+            "server-url-unsendable",
+            message,
+            crate::Remedy::context("/server/variables").stated(),
+        )
     }
     /// The server URL this choice elects, after substitution and resolution, as the URL
     /// Standard serializes it, or `None` when it cannot be sent.
@@ -362,6 +378,7 @@ impl Server {
                         .fixed(" declared more than once pass the client's limits.target_bytes, ")
                         .value(target_bytes)
                         .fixed("."),
+                    crate::Remedy::implementation_limit("limits.target_bytes"),
                 )),
             }
         };
@@ -591,6 +608,7 @@ impl Lists {
         let declarations = match list {
             None => Ok(vec![Declaration {
                 url: "/".to_owned(),
+                url_pointer: "/servers".to_owned(),
                 variables: None,
                 description: None,
             }]),
@@ -611,6 +629,10 @@ impl Lists {
                             .into_iter()
                             .map(|d| Declaration {
                                 description: d.authored.first().and_then(description),
+                                url_pointer: d.authored.first().map_or_else(
+                                    || "/servers".to_owned(),
+                                    |v| format!("{}/url", v.location().pointer),
+                                ),
                                 url: d.url,
                                 variables: d.variables,
                             })
@@ -748,6 +770,9 @@ impl Lists {
                 control,
             )?;
             server.description = declaration.description;
+            if server.defect_rule.is_some() && server.defect_pointer.is_none() {
+                server.defect_pointer = Some(declaration.url_pointer);
+            }
             // A later declaration whose variables cannot be read leaves the URL unusable; one
             // that elects as the first does is the same server, so the common case compares
             // nothing on a call.
@@ -768,11 +793,19 @@ impl Lists {
                         server.refusal_class = crate::RefusalClass::CannotBeSent;
                         server.unusable = "a later declaration of the same URL has an expression with no declared variable (OA31-089)";
                         server.defect_rule = Some("OA31-089");
+                        server.missing_variable = server
+                            .variables
+                            .iter()
+                            .find(|(name, variable)| {
+                                variable.used
+                                    && differing.iter().any(|later| !later.contains_key(*name))
+                            })
+                            .map(|(name, _)| name.clone());
                     }
                     differing.retain(|later| !equivalent(&server.variables, later));
                     server.duplicates = differing;
                 }
-                Some(Err((rule, cause))) => {
+                Some(Err((rule, cause, pointer))) => {
                     server.usable = false;
                     server.needs_base = false;
                     server.refusal_class = crate::RefusalClass::Unusable;
@@ -785,6 +818,7 @@ impl Lists {
                         }
                     };
                     server.defect_rule = Some(rule);
+                    server.defect_pointer = Some(pointer);
                 }
             }
             server.live = live;
@@ -833,6 +867,10 @@ impl Lists {
                     },
                     message: Some(Arc::new(message)),
                     rule,
+                    remedy: servers
+                        .iter()
+                        .find_map(|server| server.defect_pointer.clone())
+                        .map(|pointer| Box::new(crate::Remedy::description(pointer).stated())),
                 })
             },
         )
@@ -862,6 +900,7 @@ fn equivalent(first: &BTreeMap<String, Variable>, later: &BTreeMap<String, Varia
 /// `description`.
 struct Declaration {
     url: String,
+    url_pointer: String,
     variables: Option<Value>,
     description: Option<String>,
 }
@@ -882,6 +921,7 @@ fn declared(list: &Value) -> Result<Vec<Declaration>, &'static str> {
                     .get("url")
                     .and_then(|url| url.as_str().map(str::to_owned))
                     .ok_or(unavailable)?,
+                url_pointer: format!("{}/url", server.location().pointer),
                 variables: server.get("variables"),
                 description: description(&server),
             })
@@ -950,6 +990,8 @@ fn declare(
         unusable: "",
         refusal_class: crate::RefusalClass::Unusable,
         defect_rule: None,
+        defect_pointer: None,
+        missing_variable: None,
         needs_base: false,
         excluded: false,
         live: false,
@@ -963,7 +1005,8 @@ fn declare(
         });
     let mut declared = match declared_variables(variables, openapi30, control)? {
         Ok(declared) => declared,
-        Err((rule, cause)) => {
+        Err((rule, cause, pointer)) => {
+            server.defect_pointer = Some(pointer);
             server.defect_rule = Some(rule);
             server.unusable = cause;
             return Ok(server);
@@ -973,7 +1016,8 @@ fn declare(
     server.variables = declared;
     let (resolved, templated) = match resolved? {
         Ok(result) => result,
-        Err((rule, reason, class)) => {
+        Err((rule, reason, class, missing)) => {
+            server.missing_variable = missing.map(str::to_owned);
             server.refusal_class = class;
             server.unusable = reason;
             server.defect_rule = Some(rule);
@@ -1018,7 +1062,11 @@ fn declare(
         } else if has_query {
             (
                 crate::RefusalClass::Unusable,
-                "its URL with its defaults holds a query or fragment (OA31-090)",
+                if resolved.contains('?') {
+                    "its URL with its defaults holds a query (OA31-090)"
+                } else {
+                    "its URL with its defaults holds a fragment (OA31-090)"
+                },
                 Some("OA31-090"),
             )
         } else if fixed_dot_segment {
@@ -1092,8 +1140,15 @@ fn has_unsendable_literal(url: &str) -> bool {
                     .is_some_and(|prefix| prefix.contains('@'))
         })
 }
-type DefaultUrl<'a> =
-    Result<(Cow<'a, str>, bool), (&'static str, &'static str, crate::RefusalClass)>;
+type DefaultUrl<'a> = Result<
+    (Cow<'a, str>, bool),
+    (
+        &'static str,
+        &'static str,
+        crate::RefusalClass,
+        Option<&'a str>,
+    ),
+>;
 
 /// The URL with every variable at its default, and whether it has variables. Each
 /// variable the template uses is marked used. A bad template or default gives the
@@ -1113,6 +1168,7 @@ fn with_defaults<'u>(
             "OA31-023",
             INVALID_TEMPLATE,
             crate::RefusalClass::Unusable,
+            None,
         )));
     };
     for piece in &pieces {
@@ -1121,7 +1177,8 @@ fn with_defaults<'u>(
                 return Ok(Err((
                     "OA31-089",
                     "its URL has an expression with no declared variable (OA31-089)",
-                    crate::RefusalClass::CannotBeSent,
+                    crate::RefusalClass::Unusable,
+                    Some(*name),
                 )));
             };
             variable.used = true;
@@ -1147,12 +1204,8 @@ fn with_defaults<'u>(
 /// Under the 3.0 kind (`openapi30`) it limits only supplied values, so an empty `enum`, or
 /// a default outside it, is no defect, and a supplied value equal to the default is allowed
 /// beside the listed ones (OA30-021).
-type VariableDefect = (&'static str, &'static str);
+type VariableDefect = (&'static str, &'static str, String);
 type Variables = BTreeMap<String, Variable>;
-const MALFORMED_VARIABLES: VariableDefect = (
-    "OA31-023",
-    "its variables are not an object of Server Variable Objects, each with a string default and an enum, when it has one, of strings (OA31-023)",
-);
 const ENUM_WITHOUT_DEFAULT: &str =
     "it has a variable enum that does not contain its default (OA31-089)";
 
@@ -1165,7 +1218,11 @@ fn declared_variables(
         return Ok(Ok(BTreeMap::new()));
     };
     let Some(members) = variables.members() else {
-        return Ok(Err(MALFORMED_VARIABLES));
+        return Ok(Err((
+            "OA31-023",
+            "its variables member must be an object (OA31-023)",
+            variables.location().pointer,
+        )));
     };
     let mut declared = BTreeMap::new();
     for (name, declaration) in members {
@@ -1184,22 +1241,44 @@ fn variable(declaration: &Value, openapi30: bool) -> Result<Variable, VariableDe
         .get("default")
         .as_ref()
         .and_then(Value::as_str)
-        .ok_or(MALFORMED_VARIABLES)?
+        .ok_or_else(|| {
+            (
+                "OA31-023",
+                "a server variable requires a string default (OA31-023)",
+                format!("{}/default", declaration.location().pointer),
+            )
+        })?
         .to_owned();
     let allowed = match declaration.get("enum") {
         None => None,
         Some(list) => {
             // Each value at its first position; a repeat adds nothing.
             let mut values = BTreeMap::new();
-            for (position, value) in list.elements().ok_or(MALFORMED_VARIABLES)?.enumerate() {
-                let name = value.as_str().ok_or(MALFORMED_VARIABLES)?;
+            for (position, value) in list
+                .elements()
+                .ok_or_else(|| {
+                    (
+                        "OA31-023",
+                        "a server variable enum must be an array (OA31-023)",
+                        list.location().pointer,
+                    )
+                })?
+                .enumerate()
+            {
+                let name = value.as_str().ok_or_else(|| {
+                    (
+                        "OA31-023",
+                        "a server variable enum contains an item that must be a string (OA31-023)",
+                        value.location().pointer,
+                    )
+                })?;
                 values.entry(name.to_owned()).or_insert(position);
             }
             if openapi30 {
                 let after = values.len();
                 values.entry(default.clone()).or_insert(after);
             } else if !values.contains_key(&default) {
-                return Err(("OA31-089", ENUM_WITHOUT_DEFAULT));
+                return Err(("OA31-089", ENUM_WITHOUT_DEFAULT, list.location().pointer));
             }
             Some(values)
         }
@@ -1439,7 +1518,9 @@ pub(crate) fn choose<'s, 'c>(
         return Err(refused_because(
             "server-scheme-excluded",
             "Every effective server's scheme is neither http nor https, which the kind excludes (OA31-093); only a base URL of the caller's own in context server.baseUrl, where this host accepts one, can stand for them.".into(),
-        ));
+
+crate::Remedy::description("/servers"),
+));
     }
     let url = point.and_then(|p| p.get("url")).and_then(|u| u.as_str());
     let variables = point.and_then(|p| p.get("variables"));
@@ -1481,6 +1562,7 @@ pub(crate) fn choose<'s, 'c>(
                         )
                         .part(&Message::join(reasons, " "))
                     },
+                    crate::Remedy::context("/server/variables"),
                 ));
             }
             let kept: Vec<_> = variables
@@ -1509,6 +1591,7 @@ pub(crate) fn choose<'s, 'c>(
                     .value(server.quoted_url())
                     .fixed(" variables it does not admit (OA31-089).")
             }),
+            crate::Remedy::context("/server/variables"),
         ));
     }
     if server.needs_base {
@@ -1526,6 +1609,7 @@ pub(crate) fn choose<'s, 'c>(
                 "server-unusable",
                 message,
                 server.refusal_class,
+                crate::Remedy::context("/server/url").stated(),
             ));
         }
         return Err(crate::stop::classified(
@@ -1540,6 +1624,7 @@ pub(crate) fn choose<'s, 'c>(
                 })
                 .fixed("; name another effective server with server.url."),
             server.refusal_class,
+            crate::Remedy::context("/server/url"),
         ));
     }
     Ok(Chosen::Server(server, Choice { url, variables }))

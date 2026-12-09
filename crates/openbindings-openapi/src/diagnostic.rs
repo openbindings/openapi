@@ -1,6 +1,6 @@
 //! Local evidence from a failed invocation.
-use crate::Message;
 use crate::{Diagnostic, Refusal, RefusalClass, ResponseDiagnostics};
+use crate::{Message, Remedy};
 use std::{error::Error, fmt};
 
 /// Why this invocation failed, reported through the SDK's invocation control.
@@ -19,13 +19,13 @@ pub struct OpenApiDiagnostic {
 #[derive(Debug)]
 enum Reason {
     Refusal(Refusal),
-    Failure(Message),
+    Failure(Message, Remedy),
 }
 
 impl OpenApiDiagnostic {
-    pub(crate) fn failure(sentence: Message) -> Self {
+    pub(crate) fn failure(sentence: Message, remedy: Remedy) -> Self {
         Self {
-            reason: Reason::Failure(sentence),
+            reason: Reason::Failure(remedy.render(sentence), remedy),
             cause: None,
             response: None,
             response_reason: None,
@@ -44,10 +44,24 @@ impl OpenApiDiagnostic {
             }
             None => "The transport did not send the request.".into(),
         };
+        let remedy = outcome.error().map_or_else(
+            || Remedy::implementation("request dispatch"),
+            transport_remedy,
+        );
         let mut why = if first_request {
-            Refusal::new("transport-refused", sentence).into()
+            let mut refusal = Refusal::new("transport-refused", sentence, remedy);
+            if outcome.error().is_some_and(|cause| {
+                matches!(
+                    cause.code(),
+                    crate::diagnostics::Code::CredentialOrigin
+                        | crate::diagnostics::Code::InvalidDestination
+                )
+            }) {
+                refusal.set_class(crate::RefusalClass::CannotBeSent);
+            }
+            refusal.into()
         } else {
-            Self::failure(sentence)
+            Self::failure(sentence, remedy)
         };
         why.limit = outcome.error().and_then(client_limit);
         why.cause = outcome.error().cloned().map(Box::new);
@@ -101,16 +115,38 @@ impl OpenApiDiagnostic {
                     .fixed(".")
             }
         };
-        let mut why = Self::failure(sentence);
+        let remedy = match outcome.host_error_detail() {
+            Some("DNS resolution failed") => Remedy::service("the destination’s DNS records"),
+            Some("connection refused") => Remedy::service("the destination’s listener"),
+            Some("TLS establishment failed") => {
+                Remedy::service("the destination’s TLS configuration")
+            }
+            Some("connection or TLS establishment failed") => {
+                Remedy::service("the destination’s connection and TLS configuration")
+            }
+            Some("request deadline exceeded") => {
+                Remedy::implementation_limit("the request deadline")
+            }
+            Some("response body deadline exceeded") => {
+                Remedy::implementation_limit("the response body deadline")
+            }
+            Some(
+                "the connection closed before the whole body arrived"
+                | "response body delivery failed",
+            ) => Remedy::service("the response body delivery"),
+            _ => transport_remedy(&cause),
+        };
+        let mut why = Self::failure(sentence, remedy);
         why.limit = client_limit(&cause);
         why.cause = Some(Box::new(cause));
         Some(why)
     }
 
-    pub(crate) fn stopped_redirect(&mut self, reason: &Message) {
-        if let Reason::Failure(sentence) = &mut self.reason {
-            sentence.push_str(" ");
-            sentence.push(reason);
+    /// The action a host can take after this diagnostic.
+    pub fn remedy(&self) -> &Remedy {
+        match &self.reason {
+            Reason::Refusal(refusal) => refusal.remedy(),
+            Reason::Failure(_, remedy) => remedy,
         }
     }
 
@@ -119,7 +155,7 @@ impl OpenApiDiagnostic {
     pub fn message_spans(&self) -> Option<&[crate::MessageSpan]> {
         match &self.reason {
             Reason::Refusal(r) => r.message_spans(),
-            Reason::Failure(sentence) => Some(sentence.spans()),
+            Reason::Failure(sentence, _) => Some(sentence.spans()),
         }
     }
 
@@ -135,7 +171,7 @@ impl OpenApiDiagnostic {
     pub fn refusal(&self) -> Option<&Refusal> {
         match &self.reason {
             Reason::Refusal(reason) => Some(reason),
-            Reason::Failure(_) => None,
+            Reason::Failure(..) => None,
         }
     }
 
@@ -182,7 +218,7 @@ impl fmt::Display for OpenApiDiagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.reason {
             Reason::Refusal(r) => f.write_str(r.message().unwrap_or(r.code())),
-            Reason::Failure(sentence) => f.write_str(sentence),
+            Reason::Failure(sentence, _) => f.write_str(sentence),
         }
     }
 }
@@ -190,6 +226,54 @@ impl fmt::Display for OpenApiDiagnostic {
 impl Error for OpenApiDiagnostic {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         self.cause.as_deref().map(|cause| cause as _)
+    }
+}
+
+fn transport_remedy(cause: &Diagnostic) -> Remedy {
+    use crate::diagnostics::{Code, DiagnosticReason, HostRefusal, RedirectRefusal};
+    if let Some(setting) = client_limit(cause) {
+        return Remedy::implementation_limit(setting);
+    }
+    match cause.reason() {
+        Some(DiagnosticReason::Host(HostRefusal::Configuration)) => {
+            return Remedy::implementation("TLS trust configuration").stated();
+        }
+        Some(DiagnosticReason::Host(HostRefusal::Redirects)) => {
+            return Remedy::implementation("explicit redirect handling");
+        }
+        Some(DiagnosticReason::Host(HostRefusal::AmbientAuth)) => {
+            return Remedy::implementation("requests without ambient authentication");
+        }
+        Some(DiagnosticReason::Host(
+            HostRefusal::ExactTargets | HostRefusal::EncodedDotSegment,
+        )) => return Remedy::implementation("exact request targets"),
+        Some(DiagnosticReason::Host(HostRefusal::ForbiddenHeader)) => {
+            return Remedy::implementation("the request header fields");
+        }
+        Some(DiagnosticReason::Host(HostRefusal::Replay)) => {
+            return Remedy::implementation("the request replay policy");
+        }
+        Some(DiagnosticReason::Host(HostRefusal::Method)) => {
+            return Remedy::implementation("the request method");
+        }
+        Some(DiagnosticReason::Host(HostRefusal::RequestBody)) => {
+            return Remedy::implementation("a body for the request method");
+        }
+        Some(DiagnosticReason::Redirect(
+            RedirectRefusal::Location | RedirectRefusal::Downgrade,
+        )) => return Remedy::service("the Location response field"),
+        _ => {}
+    }
+    match cause.code() {
+        Code::HostCapability => Remedy::implementation("faithful request dispatch"),
+        Code::InvalidHostEvidence | Code::IncompleteHeaders => {
+            Remedy::implementation("complete response metadata")
+        }
+        Code::OpaqueRedirect => Remedy::implementation("inspectable redirect responses"),
+        Code::CredentialOrigin => Remedy::context("/credentials"),
+        Code::InvalidDestination => Remedy::context("/server"),
+        Code::IncompleteBody => Remedy::service("the response body delivery"),
+        _ => Remedy::service("the request outcome"),
     }
 }
 

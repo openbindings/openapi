@@ -32,6 +32,7 @@ pub(crate) struct SchemaIssue {
     pub reason: &'static str,
     pub class: Option<RefusalClass>,
     pub message: Message,
+    pub remedy: crate::Remedy,
 }
 
 impl SchemaIssue {
@@ -39,11 +40,13 @@ impl SchemaIssue {
         reason: &'static str,
         class: impl Into<Option<RefusalClass>>,
         message: Message,
+        remedy: crate::Remedy,
     ) -> Issue {
         Issue::Detailed(Box::new(Self {
             reason,
             class: class.into(),
             message,
+            remedy,
         }))
     }
 
@@ -52,6 +55,7 @@ impl SchemaIssue {
             crate::pull::FORM_MISPLACED_DIALECT,
             RefusalClass::Unusable,
             misplaced_dialect_message(declaration),
+            crate::Remedy::description(declaration.location().pointer).stated(),
         )
     }
 
@@ -62,7 +66,7 @@ impl SchemaIssue {
                 .value(crate::stop::quoted(&at.location().pointer))
                 .fixed(" uses dialect ")
                 .value(crate::stop::quoted(dialect))
-                .fixed(". Use an OpenAPI 3.1 dialect or JSON Schema 2020-12 for the property schema (OA31-079)."))
+                .fixed(". Use an OpenAPI 3.1 dialect or JSON Schema 2020-12 for the property schema (OA31-079)."), crate::Remedy::description(at.location().pointer).stated())
     }
 
     fn empty_types(value: &Value) -> Issue {
@@ -73,7 +77,7 @@ impl SchemaIssue {
         };
         Self::issue(crate::pull::FORM_SCHEMA, RefusalClass::Unusable,
             Message::from(subject).value(crate::stop::quoted(&value.location().pointer))
-                .fixed(" admits no JSON type. Correct the property or item schema so it admits a type (OA31-079)."))
+                .fixed(" admits no JSON type. Correct the property or item schema so it admits a type (OA31-079)."), crate::Remedy::description(value.location().pointer).stated())
     }
 
     fn invalid_type(value: &Value, openapi30: bool) -> Issue {
@@ -99,7 +103,12 @@ impl SchemaIssue {
                 ". Set type to a JSON Schema type name (OA31-079).",
             )
         };
-        Self::issue(reason, RefusalClass::Unusable, message.fixed(remedy))
+        Self::issue(
+            reason,
+            RefusalClass::Unusable,
+            message.fixed(remedy),
+            crate::Remedy::description(value.location().pointer).stated(),
+        )
     }
 }
 
@@ -330,10 +339,13 @@ impl Reader<'_> {
         loop {
             check(self.control)?;
             *work = work.checked_sub(1).ok_or_else(|| {
-                Error::new(
-                    ErrorKind::Limit,
+                let maximum = self.limits.schema_fact_work;
+                Error::limited(
                     "description-limit",
-                    crate::Remedy::implementation_limit("limits.descriptor_work"),
+                    "limits.schema_fact_work",
+                    "form schema analysis in steps",
+                    maximum,
+                    maximum.saturating_add(1),
                 )
             })?;
             if !self.openapi30 {
@@ -360,17 +372,25 @@ impl Reader<'_> {
             if !seen.insert((id, location.start)) {
                 return Err(DEFECT);
             }
-            if seen.len()
-                > self
-                    .limits
-                    .reference_steps
-                    .min(self.limits.schema_fact_depth)
-            {
-                return Err(Issue::Stopped(Error::new(
-                    ErrorKind::Limit,
+            if seen.len() > self.limits.reference_steps {
+                return Err(Error::limited(
                     "description-limit",
-                    crate::Remedy::implementation_limit("limits.descriptor_work"),
-                )));
+                    "limits.reference_steps",
+                    "form schema reference traversal in steps",
+                    self.limits.reference_steps,
+                    seen.len(),
+                )
+                .into());
+            }
+            if seen.len() > self.limits.schema_fact_depth {
+                return Err(Error::limited(
+                    "description-limit",
+                    "limits.schema_fact_depth",
+                    "form schema reference depth",
+                    self.limits.schema_fact_depth,
+                    seen.len(),
+                )
+                .into());
             }
             let handle = self.handle(&value)?;
             let edge = handle.references()?.next().ok_or(DEFECT)?;
@@ -395,7 +415,11 @@ impl Reader<'_> {
                         } else {
                             crate::projection::FORM_UNIMPLEMENTED
                         };
-                    SchemaIssue::issue(reason, class, message)
+                    let remedy = needs.resources.first().map_or_else(
+                        || crate::Remedy::description(edge.authored().location().pointer).stated(),
+                        |uri| crate::Remedy::resource(uri.clone()),
+                    );
+                    SchemaIssue::issue(reason, class, message, remedy)
                 })?;
             let target = resolved.target();
             self.profile(target.profile(), &target.authored(), position, true)?;
@@ -669,10 +693,12 @@ impl View<'_, '_> {
                 Step::Read(root, depth) => {
                     scheduled -= 1;
                     if depth > self.reader.limits.schema_fact_depth {
-                        return Err(Error::new(
-                            ErrorKind::Limit,
+                        return Err(Error::limited(
                             "description-limit",
-                            crate::Remedy::implementation_limit("limits.descriptor_work"),
+                            "limits.schema_fact_depth",
+                            "form schema composition depth",
+                            self.reader.limits.schema_fact_depth,
+                            depth,
                         )
                         .into());
                     }
@@ -734,12 +760,14 @@ impl View<'_, '_> {
                                 let count = v.elements().ok_or(DEFECT)?.len();
                                 scheduled = scheduled.saturating_add(count);
                                 if scheduled > self.work {
-                                    return Err(Error::new(
-                                        ErrorKind::Limit,
+                                    let maximum = self.reader.limits.schema_fact_work;
+                                    let actual = maximum.saturating_add(scheduled - self.work);
+                                    return Err(Error::limited(
                                         "description-limit",
-                                        crate::Remedy::implementation_limit(
-                                            "limits.descriptor_work",
-                                        ),
+                                        "limits.schema_fact_work",
+                                        "form schema composition in steps",
+                                        maximum,
+                                        actual,
                                     )
                                     .into());
                                 }
@@ -821,15 +849,27 @@ impl View<'_, '_> {
                             if let Some(all_of) = part.get("allOf") {
                                 self.adapter_framed = true;
                                 let children = all_of.elements().ok_or(DEFECT)?;
-                                if depth >= self.reader.limits.schema_fact_depth
-                                    || children.len() > self.work.saturating_sub(pending.len())
-                                {
-                                    return Err(Error::new(
-                                        ErrorKind::Limit,
+                                let maximum = self.reader.limits.schema_fact_depth;
+                                if depth >= maximum {
+                                    return Err(Error::limited(
                                         "description-limit",
-                                        crate::Remedy::implementation_limit(
-                                            "limits.descriptor_work",
-                                        ),
+                                        "limits.schema_fact_depth",
+                                        "form schema composition depth",
+                                        maximum,
+                                        depth.saturating_add(1),
+                                    )
+                                    .into());
+                                }
+                                let scheduled = children.len().saturating_add(pending.len());
+                                if scheduled > self.work {
+                                    let maximum = self.reader.limits.schema_fact_work;
+                                    let actual = maximum.saturating_add(scheduled - self.work);
+                                    return Err(Error::limited(
+                                        "description-limit",
+                                        "limits.schema_fact_work",
+                                        "form schema composition in steps",
+                                        maximum,
+                                        actual,
                                     )
                                     .into());
                                 }

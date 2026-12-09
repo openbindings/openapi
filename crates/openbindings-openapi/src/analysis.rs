@@ -1820,19 +1820,17 @@ pub(crate) fn stopped(diagnostic: &Diagnostic, code: &'static str) -> Option<Err
         }),
     ) = (setting, diagnostic.reason())
     {
-        return Some(Error::limited(
-            code,
-            setting,
-            "description analysis",
-            *maximum,
-            *actual,
-        ));
+        return Some(Error {
+            refusal_class: Some(crate::RefusalClass::NotSupported),
+            ..Error::limited(code, setting, "description analysis", *maximum, *actual)
+        });
     }
     let name = setting
         .or_else(|| diagnostic.setting())
         .unwrap_or("description analysis limits");
-    Some(
-        Error::new(
+    Some(Error {
+        refusal_class: Some(crate::RefusalClass::NotSupported),
+        ..Error::new(
             ErrorKind::Limit,
             code,
             Remedy::implementation_limit(name.to_owned()),
@@ -1841,12 +1839,12 @@ pub(crate) fn stopped(diagnostic: &Diagnostic, code: &'static str) -> Option<Err
             Message::from("Description analysis reached ")
                 .value(name)
                 .fixed("."),
-        ),
-    )
+        )
+    })
 }
 /// A client diagnostic of the caller's cancellation, as this adapter's.
 fn cancelled(diagnostic: &Diagnostic) -> Option<Error> {
-    (diagnostic.code() == Code::Cancelled).then(|| Error::cancelled())
+    (diagnostic.code() == Code::Cancelled).then(Error::cancelled)
 }
 /// The caller's cancellation in the two forms an analysis observes: checked between the
 /// adapter's own steps, and the client token that follows it into the client's stages.
@@ -1863,6 +1861,7 @@ pub(crate) struct ProfileFailure {
     pub code: &'static str,
     pub message: Option<Arc<Message>>,
     pub rule: Option<&'static str>,
+    pub remedy: Option<Box<Remedy>>,
 }
 impl From<&'static str> for ProfileFailure {
     fn from(code: &'static str) -> Self {
@@ -1871,7 +1870,18 @@ impl From<&'static str> for ProfileFailure {
             class: crate::stop::default_class(code),
             message: None,
             rule: None,
+            remedy: None,
         }
+    }
+}
+
+impl ProfileFailure {
+    fn explained(code: &'static str, cause: Message, remedy: Remedy) -> NoProfile {
+        NoProfile::Unsupported(Self {
+            message: Some(Arc::new(cause)),
+            remedy: Some(Box::new(remedy)),
+            ..code.into()
+        })
     }
 }
 
@@ -1897,7 +1907,14 @@ fn profile(
     stop: Stop<'_>,
 ) -> Result<Profile, NoProfile> {
     if !operation.path().is_ascii() {
-        return Err("literal-unicode-path-unimplemented".into());
+        let path = operation.path();
+        let pointer = format!("/paths/{}", crate::request::pointer_token(path));
+        return Err(ProfileFailure::explained(
+            "literal-unicode-path-unimplemented",
+            Message::from("The Paths key ").value(crate::stop::quoted(path))
+                .fixed(" contains literal non-ASCII text. Use percent-encoded UTF-8 in the Paths key and binding path."),
+            Remedy::description(pointer).stated(),
+        ));
     }
     // A Paths key holding a `.` or `..` segment, plain or percent-encoded, or a `\`, makes
     // its targets unusable: the URL Standard's parser would remove the segment or read the
@@ -2069,12 +2086,41 @@ fn profile(
         }
         if trace && matches!(location, "header" | "cookie") {
             if param.required() {
-                return Err(TRACE_UNSENDABLE.into());
+                return Err(ProfileFailure::explained(
+                    TRACE_UNSENDABLE,
+                    Message::from("TRACE cannot send the required ")
+                        .value(location)
+                        .fixed(" parameter ")
+                        .value(crate::stop::quoted(param.name()))
+                        .fixed(" (OA31-109)."),
+                    Remedy::description(raw.location().pointer),
+                ));
             }
             unsent((location, name.clone()), UNSENT_TRACE);
         }
         if let Some(declared) = raw.get("content") {
-            match representation(&declared)? {
+            match representation(&declared).map_err(|failure| {
+                if let NoProfile::Unsupported(_) = failure {
+                    let keys = declared
+                        .members()
+                        .into_iter()
+                        .flatten()
+                        .map(|(key, _)| crate::stop::quoted(key));
+                    ProfileFailure::explained(
+                        "parameter-representation-unimplemented",
+                        Message::from("The ")
+                            .value(location)
+                            .fixed(" parameter ")
+                            .value(crate::stop::quoted(param.name()))
+                            .fixed(" declares content under ")
+                            .part(&Message::list(keys, ", "))
+                            .fixed(", which this implementation cannot serialize for a parameter."),
+                        Remedy::implementation("the declared parameter media"),
+                    )
+                } else {
+                    failure
+                }
+            })? {
                 Ok(representation) => {
                     content.insert((location, name.clone()), Some(representation));
                 }
@@ -2092,7 +2138,23 @@ fn profile(
                 }
             }
         } else if !styled {
-            return Err("parameter-representation-unimplemented".into());
+            let mut message = Message::from("The ")
+                .value(location)
+                .fixed(" parameter ")
+                .value(crate::stop::quoted(param.name()))
+                .fixed(" declares ");
+            message = match style.as_deref() {
+                Some(style) => message
+                    .fixed("style ")
+                    .value(crate::stop::quoted(style))
+                    .fixed(", which is undefined for that parameter location (OA31-023)."),
+                None => message.fixed("a style that is not a string (OA31-023)."),
+            };
+            return Err(ProfileFailure::explained(
+                DECLARATION_UNUSABLE,
+                message,
+                Remedy::description(format!("{}/style", raw.location().pointer)),
+            ));
         }
         let explode = raw.get("explode").and_then(|v| v.as_bool());
         // `allowReserved` applies to query parameters only (OA31-065); elsewhere it changes
@@ -2201,11 +2263,25 @@ fn profile(
                 Method::Get | Method::Head | Method::Delete | Method::Options | Method::Trace
             )
     });
-    if trace
-        && (request_body.is_some_and(|b| b.required)
-            || (!security.is_empty() && security.iter().all(|a| !a.schemes.is_empty())))
-    {
-        return Err(TRACE_UNSENDABLE.into());
+    if trace {
+        if let Some(body) = request_body.filter(|body| body.required) {
+            return Err(ProfileFailure::explained(
+                TRACE_UNSENDABLE,
+                "TRACE declares a required request body. TRACE cannot send content (OA31-109)."
+                    .into(),
+                Remedy::description(body.declaration.target.location().pointer),
+            ));
+        }
+        if !security.is_empty()
+            && security
+                .iter()
+                .all(|alternative| !alternative.schemes.is_empty())
+        {
+            return Err(ProfileFailure::explained(TRACE_UNSENDABLE,
+                "Every security alternative for TRACE requires credentials. TRACE cannot send credentials (OA31-109).".into(),
+                Remedy::description(format!("{}/security", operation.value().location().pointer)),
+            ));
+        }
     }
     let body = request_body
         .map(|body| {
@@ -2864,6 +2940,19 @@ mod tests {
             ] {
                 let error = admission_failure(&Diagnostic::new(diagnosis), code);
                 assert_eq!((error.code(), error.refusal_class), (code, class));
+                assert_eq!(
+                    error.remedy().unwrap().kind(),
+                    if diagnosis == Code::Limit {
+                        "implementationLimit"
+                    } else {
+                        "description"
+                    }
+                );
+                assert!(error.to_string().contains(match diagnosis {
+                    Code::Limit => "reached description analysis limits",
+                    Code::MissingReference => "whose target is absent",
+                    _ => "ResourceUnavailable",
+                }));
             }
         }
     }
