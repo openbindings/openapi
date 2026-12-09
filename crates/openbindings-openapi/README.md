@@ -1196,6 +1196,12 @@ using it needs to add nothing; a response that is coded anyway completes unsucce
 
 ## Invocation details
 
+Hosts can read `Refusal::remedy()` and `OpenApiDiagnostic::remedy()` to get the
+action’s kind and target. Native admission errors expose `Error::remedy()`.
+Check rejections place the remedy under `data.remedy`, pull reports under
+`details.remedy`, and context challenges under the schema annotation
+`x-openbindings-openapi-remedy`. An empty JSON Pointer identifies the root value.
+
 The adapter reads the delivered bytes itself rather than through the client's
 received-2xx JSON read, which refuses duplicate member names and every media type but
 JSON. Response acceptance requires affirmative `HeaderDelivery::Complete` and zero
