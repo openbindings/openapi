@@ -2402,6 +2402,24 @@ async fn a_multipart_schema_or_encoding_the_client_refuses_is_refused_first() {
             let omission =
                 if part.get("$schema").is_some() || part["items"].get("$schema").is_some() {
                     "openbindings.openapi.form-schema-dialect-misplaced"
+                } else if media["encoding"].get("p").is_some_and(|encoding| {
+                    !encoding.is_object()
+                        || encoding.get("headers").is_some_and(|headers| {
+                            !headers.is_object()
+                                || headers.get("X-Trace").is_some_and(|field| {
+                                    !field.is_object()
+                                        || field.get("name").is_some()
+                                        || field.get("in").is_some()
+                                        || field
+                                            .get("$ref")
+                                            .is_some_and(|reference| !reference.is_string())
+                                        || field
+                                            .get("required")
+                                            .is_some_and(|required| !required.is_boolean())
+                                })
+                        })
+                }) {
+                    "openbindings.openapi.form-schema-declaration-unusable"
                 } else {
                     "openbindings.openapi.form-body-unimplemented"
                 };

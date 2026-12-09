@@ -1,0 +1,475 @@
+//! Replays the refusal audit fixtures through the public carrier for each cause.
+#[path = "support/sdk.rs"]
+mod sdk;
+use openbindings_invocation::{BindingRequest, CancellationToken};
+use openbindings_kind_description::{
+    CheckFailure, CheckResult, CheckSourceRequest, DescribeKindRequest, KindDescriptorExt,
+    KindError, SourceCheckerExt,
+};
+use openbindings_openapi::{
+    Cancellation, Diagnostic, DirectLoopback, Header, OpenApi, Options, Outcome, Preflight,
+    ResourceInput, diagnostics::Code, transport::*,
+};
+use openbindings_source_pull::{PullError, PullFailure, PullRequest, SourcePullerExt};
+use serde_json_compat::{Value, json};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    rc::Rc,
+};
+fn code(s: &str) -> Code {
+    match s {
+        "TransportFailure" => Code::TransportFailure,
+        "InvalidDestination" => Code::InvalidDestination,
+        "Limit" => Code::Limit,
+        "HostCapability" => Code::HostCapability,
+        "OpaqueRedirect" => Code::OpaqueRedirect,
+        "InvalidHostEvidence" => Code::InvalidHostEvidence,
+        "EmptyBody" => Code::EmptyBody,
+        "CredentialOrigin" => Code::CredentialOrigin,
+        "Cancelled" => Code::Cancelled,
+        "IncompleteBody" => Code::IncompleteBody,
+        "IncompleteHeaders" => Code::IncompleteHeaders,
+        _ => panic!("unknown fixture diagnostic code {s}"),
+    }
+}
+fn options(x: &Value) -> Options {
+    let mut o = Options::default();
+    let q = &x["options"];
+    macro_rules! nums{($obj:expr,$val:expr, $($k:ident),+)=>{$(if let Some(n)=$val[stringify!($k)].as_u64(){$obj.$k=n as usize;})+}}
+    nums!(o, q, source_bytes, result_bytes, context_bytes);
+    nums!(
+        o.limits,
+        q["limits"],
+        document_bytes,
+        depth,
+        nodes,
+        operations,
+        reference_steps,
+        descriptor_work,
+        schema_fact_work,
+        schema_fact_depth,
+        body_bytes,
+        form_fields,
+        form_parts,
+        form_metadata_bytes,
+        form_work,
+        boundary_attempts,
+        target_bytes,
+        headers,
+        number_conversion_chars,
+        cached_operations,
+        redirects
+    );
+    nums!(
+        o.graph_limits,
+        q["graph_limits"],
+        resources,
+        original_bytes,
+        retained_bytes,
+        nodes,
+        reference_edges,
+        identities,
+        layout_roots,
+        metadata_bytes
+    );
+    if let Some(b) = q["caller_base_url"].as_bool() {
+        o.caller_base_url = b;
+    }
+    if let Some(d) = q["direct_loopback"].as_str() {
+        if d == "Every" {
+            o.direct_loopback = DirectLoopback::Every
+        } else if d.starts_with("Origins(") {
+            o.direct_loopback = DirectLoopback::Origins(
+                d.split('"').skip(1).step_by(2).map(str::to_owned).collect(),
+            );
+        }
+    }
+    if let Some(ds) = q["location_documents"].as_object() {
+        for (k, v) in ds {
+            o.location_documents
+                .insert(k.clone(), v.as_str().unwrap().as_bytes().into());
+        }
+    }
+    if let Some(resources) = x["resources"].as_array() {
+        for resource in resources {
+            let mut res = ResourceInput::at(
+                resource["uri"].as_str().unwrap(),
+                resource["document"].to_string().into_bytes(),
+            )
+            .unwrap();
+            if let Some(ptr) = resource["path_item"].as_str() {
+                use dynamic_openapi_client::{graph::ReferenceKind, inspect::Edition};
+                let ed = if resource["kind"] == openbindings_openapi::KIND_30 {
+                    Edition::OpenApi30
+                } else {
+                    Edition::OpenApi31
+                };
+                res = res.layout(openbindings_openapi::ResourceLayout::new().protocol(
+                    ptr,
+                    ReferenceKind::PathItem,
+                    ed,
+                ));
+            }
+            o.resources.push(res);
+        }
+    }
+    if x["bad_resource"] == true {
+        o.resources.push(ResourceInput::anonymous(&b"{"[..]));
+    }
+    if x["resource_collision"] == true {
+        o.resources
+            .push(ResourceInput::at("https://example.invalid/doc", &b"{}"[..]).unwrap())
+    }
+    if x["duplicate_identity"] == true {
+        for b in [br#"{"a":1}"#.as_slice(), br#"{"b":2}"#.as_slice()] {
+            o.resources
+                .push(ResourceInput::at("urn:audit:part", b).unwrap());
+        }
+    }
+    o
+}
+fn byte_vec(v: &Value) -> Vec<u8> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_u64)
+        .map(|n| n as u8)
+        .collect()
+}
+
+fn normal_code(code: &str) -> &str {
+    code.strip_prefix("openbindings.openapi.").unwrap_or(code)
+}
+
+fn admission(error: &openbindings_openapi::Error) -> Value {
+    json!({
+        "code": error.code(),
+        "kind": format!("{:?}", error.kind()),
+        "limit": error.limit(),
+        "message": error.to_string(),
+        "remedy": error.remedy().map(|r| json!({"kind":r.kind(),"target":r.target()})),
+    })
+}
+
+fn collect(value: &Value, parent: Option<&Value>, found: &mut Vec<Value>) {
+    if let Some(fields) = value.as_object() {
+        if fields.contains_key("message") {
+            let mut entry = value.clone();
+            for key in ["binding", "operation"] {
+                if entry.get(key).is_none()
+                    && let Some(identity) = parent.and_then(|p| p.get(key))
+                {
+                    entry[key] = identity.clone();
+                }
+            }
+            found.push(entry);
+        }
+        for field in fields.values() {
+            collect(field, Some(value), found);
+        }
+    } else if let Some(entries) = value.as_array() {
+        for entry in entries {
+            collect(entry, parent, found);
+        }
+    }
+}
+fn report_entry(report: Value, locator: &Value) -> Value {
+    let mut found = Vec::new();
+    collect(&report["report"], None, &mut found);
+    let code = |v: &Value| {
+        v["reasonCode"]
+            .as_str()
+            .or_else(|| v["code"].as_str())
+            .map(normal_code)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let want = code(locator);
+    let score = |entry: &Value| {
+        let got = code(entry);
+        let compatible = want == got
+            || matches!(
+                (want.as_str(), got.as_str()),
+                (
+                    "form-body-unimplemented",
+                    "form-schema-declaration-unusable"
+                        | "form-schema-dialect-misplaced"
+                        | "form-property-schema-unusable"
+                ) | ("server-profile-unimplemented", "server-url-unusable")
+                    | (
+                        "form-schema-declaration-unusable" | "form-property-schema-unusable",
+                        "form-body-unimplemented"
+                    )
+                    | (
+                        "request-body-dialect-unusable",
+                        "form-schema-dialect-misplaced"
+                    )
+            );
+        let identity = ["item", "binding", "operation", "schema"]
+            .iter()
+            .filter(|key| locator.get(**key).is_some())
+            .all(|key| locator[*key] == entry[*key]);
+        if !compatible || !identity {
+            return 0;
+        }
+        let mut score = 1 + u32::from(want == got);
+        if locator["message"] == entry["message"] {
+            score += 32;
+        }
+        for key in [
+            "target",
+            "inputPointer",
+            "name",
+            "path",
+            "declaration",
+            "resources",
+        ] {
+            if locator["details"].get(key).is_some()
+                && locator["details"][key] == entry["details"][key]
+            {
+                score += 8;
+            }
+        }
+        score + u32::from(locator["status"] == entry["status"])
+    };
+    found
+        .into_iter()
+        .filter(|e| score(e) > 0)
+        .max_by_key(score)
+        .map_or(Value::Null, |mut entry| {
+            if entry["status"] == "excluded" || entry["status"] == "implementation-unsupported" {
+                entry["exhaustive"] = report["report"]["exhaustive"].clone();
+            }
+            entry
+        })
+}
+async fn exchange(request: PreparedRequest, cancellation: Cancellation, reply: Value) -> Outcome {
+    if reply["dispatch"] == "NotDispatched" {
+        let cause = if reply["config"] == true {
+            Diagnostic::from(openbindings_openapi::diagnostics::HostRefusal::Configuration)
+        } else {
+            Diagnostic::new(code(reply["clientCode"].as_str().unwrap()))
+        };
+        return Outcome::not_dispatched(cause, false, None);
+    }
+    request
+        .invoke(
+            cancellation,
+            &HostCapabilities::programmable(),
+            move |_, _| async move {
+                let response = reply["status"].as_u64().map(|status| {
+                    let headers = reply["headers"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|field| Header::new(field[0].as_str().unwrap(), byte_vec(&field[1])))
+                        .collect();
+                    let state = match reply["bodyState"].as_str() {
+                        Some("Some(Failed)") => BodyState::Failed,
+                        Some("Some(Truncated)") => BodyState::Truncated,
+                        _ => BodyState::Complete,
+                    };
+                    let provenance = match reply["provenance"].as_str() {
+                        Some("Some(Decoded)") => Provenance::Decoded,
+                        Some("Some(Unknown)") => Provenance::Unknown,
+                        Some("Some(HostDelivered)") => Provenance::HostDelivered,
+                        _ => Provenance::Wire,
+                    };
+                    let body = reply["zero_octets"].as_u64().map_or_else(
+                        || byte_vec(&reply["bytes"]),
+                        |count| vec![0; count as usize],
+                    );
+                    let mut received =
+                        ResponseInput::new(status as u16, headers, body.into(), state, provenance);
+                    received.opaque_redirect = reply["clientCode"] == "OpaqueRedirect";
+                    if reply["headerDelivery"] == "Some(Complete)" {
+                        received.header_delivery = HeaderDelivery::Complete;
+                    }
+                    received
+                });
+                let upload = match reply["upload"].as_str() {
+                    Some("Complete") => UploadState::Complete,
+                    Some("Incomplete") => UploadState::Incomplete,
+                    Some("NotStarted") => UploadState::NotStarted,
+                    _ => UploadState::Unknown,
+                };
+                TransportResult {
+                    upload,
+                    response,
+                    error_detail: reply["hostDetail"].as_str().map(Into::into),
+                }
+            },
+        )
+        .await
+}
+
+async fn observe(x: &Value, locator: &Value) -> Value {
+    let o = options(x);
+    let mode = x["mode"].as_str().unwrap();
+    if mode == "yaml" {
+        let mut limits = o.limits;
+        if x["bound"] == "nodes" {
+            limits.nodes = x["maximum"].as_u64().unwrap_or(1) as usize
+        } else if x["bound"] == "document_bytes" {
+            limits.document_bytes = x["maximum"].as_u64().unwrap_or(1) as usize
+        }
+        return openbindings_openapi::check_description_yaml(
+            x["bytes"].as_str().unwrap().as_bytes(),
+            &limits,
+        )
+        .err()
+        .map_or(Value::Null, |e| admission(&e));
+    }
+    let o = match OpenApi::new(o) {
+        Ok(p) => p,
+        Err(e) => return admission(&e),
+    };
+    if mode == "describe" {
+        return match o
+            .describe_kind(
+                DescribeKindRequest::new(x["kind"].as_str().unwrap()).unwrap(),
+                CancellationToken::new(),
+            )
+            .await
+        {
+            Err(KindError::Provider(e)) => admission(&e),
+            _ => Value::Null,
+        };
+    }
+    if mode == "check" {
+        let request = CheckSourceRequest::new(
+            x["kind"].as_str().unwrap(),
+            x["data_raw"]
+                .as_str()
+                .map(|s| openbindings::JsonValue::parse(s).unwrap()),
+            None,
+        )
+        .unwrap();
+        return match o.check_source(request, CancellationToken::new()).await {
+            Ok(CheckResult::Rejected(r)) => {
+                let result: Value = serde_json_compat::from_str(r.value().value().text()).unwrap();
+                let r = &result["rejection"];
+                json!({"code":normal_code(r["code"].as_str().unwrap()),"message":r["message"],
+                       "class":r["data"]["class"],"remedy":r["data"]["remedy"]})
+            }
+            Err(KindError::Provider(CheckFailure::Operational(e))) => admission(&e),
+            _ => Value::Null,
+        };
+    }
+    let Some(raw) = x["obi_raw"].as_str() else {
+        return Value::Null;
+    };
+    let Some(doc) = openbindings::Document::parse(raw)
+        .ok()
+        .and_then(|d| d.validate().ok()?.conformant())
+    else {
+        return Value::Null;
+    };
+    if matches!(mode, "pull" | "pull_error") {
+        let mut request = PullRequest::new(doc, x["source"].as_str().unwrap_or("api"));
+        if let Some(prefix) = x["keyPrefix"].as_str() {
+            request = request.with_key_prefix(prefix).unwrap()
+        }
+        return match o.pull_source(request, CancellationToken::new()).await {
+            Ok(answer) => answer.into_pulled().map_or(Value::Null, |(r, _)| {
+                report_entry(
+                    serde_json_compat::from_str(r.value().value().text()).unwrap(),
+                    locator,
+                )
+            }),
+            Err(PullError::Provider(PullFailure::Operational(e))) => admission(&e),
+            _ => Value::Null,
+        };
+    }
+    let mut req = if let Some(raw) = x["opening_raw"].as_str() {
+        BindingRequest::from_json(&openbindings::JsonValue::parse(raw).unwrap()).unwrap()
+    } else {
+        BindingRequest::new(doc, x["binding"].as_str().unwrap())
+    };
+    if !x["context"].is_null() {
+        req = req.with_context(sdk::context(&x["context"]))
+    }
+    let hops = Rc::new(RefCell::new(
+        x["host"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .collect::<VecDeque<_>>(),
+    ));
+    let transport_calls = Rc::new(Cell::new(0));
+    let counter = Rc::clone(&transport_calls);
+    let provider = o.with_transport(
+        move |request: PreparedRequest, cancellation: Cancellation| {
+            counter.set(counter.get() + 1);
+            let reply = hops.borrow_mut().pop_front().unwrap_or_else(|| {
+                json!({
+                    "status": 204, "upload": "Complete", "headerDelivery": "Some(Complete)"
+                })
+            });
+            exchange(request, cancellation, reply)
+        },
+    );
+
+    if mode == "preflight" {
+        return match provider.preflight_details(&req, &CancellationToken::new()) {
+            Ok(Preflight::Refused(r)) => {
+                json!({"code":r.code(),"message":r.message(),"class":r.class().map(|c|c.as_str()),
+                "remedy":{"kind":r.remedy().kind(),"target":r.remedy().target()}})
+            }
+            _ => Value::Null,
+        };
+    }
+    let input = x["input"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    let (terminal, diagnostic) = sdk::diagnosed(&provider, req, &input).await;
+    let used_hops = transport_calls.get();
+    if mode == "terminal" {
+        return terminal.err().map_or(Value::Null, |e| {
+            let mut result: Value = e.data().map_or(Value::Null, |d| {
+                serde_json_compat::from_str(d.text()).unwrap()
+            });
+            if result.is_object() {
+                result["terminal"] = json!(e.code());
+                result["hops"] = json!(used_hops);
+            }
+            result
+        });
+    }
+    diagnostic.map_or(Value::Null, |d|{
+        let why = sdk::openapi(&d);
+        let response = why.response().map(|r| json!({"status":r.status(),"origin":r.origin(),"redirectOrigin":r.redirect_origin(),"contentLength":r.content_length()}));
+        let position = why.json_parse_position().map(|p|json!({"line":p.line,"byteColumn":p.byte_column}));
+        json!({
+            "message":why.to_string(), "class":why.class().map(|c|c.as_str()), "limit":why.limit(), "response":response,
+            "code":why.refusal().map(|r|r.code()).or_else(||why.response_reason().map(|r|r.code())),
+            "jsonParsePosition":position, "terminal": terminal.err().map(|e|e.code().to_owned()),
+            "remedy":{"kind":why.remedy().kind(),"target":why.remedy().target()},
+            "hops":used_hops
+        })
+    })
+}
+
+#[tokio::test]
+async fn each_catalogued_cause_names_the_action() {
+    let mut failed = Vec::new();
+    for line in include_str!("fixtures/refusal_replay.jsonl").lines() {
+        let row: Value = serde_json_compat::from_str(line).unwrap();
+        let expected = &row["expect"];
+        let actual = observe(&row["case"], expected).await;
+        for (field, wanted) in expected.as_object().unwrap() {
+            if actual.get(field) != Some(wanted) {
+                failed.push(format!(
+                    "{}: {field} expected {wanted}, received {}",
+                    row["name"], actual[field]
+                ));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}

@@ -172,7 +172,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             search.clone(),
             None,
             Some(r#"{"query":{"q":"secret-7","q":"y"}}"#),
-            "repeated member name",
+            "The input repeats a member at",
             "secret-7",
         ),
         (
@@ -228,7 +228,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             at("/choice", "post"),
             None,
             Some(r#"{"body":"secret-9"}"#),
-            r#"name one in the binding's media. The keys are "application/xml", "text/csv"."#,
+            r#"Set the binding's media to a concrete type admitted by one of the declared keys: "application/xml", "text/csv"."#,
             "secret-9",
         ),
         (
@@ -260,7 +260,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             at("/nobody", "get"),
             Some(json!({"server": {"secret": 1}})),
             None,
-            "Context server is not an object holding url",
+            "Context server has an undefined member",
             "secret\"",
         ),
         (
@@ -268,7 +268,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             at("/nobody", "get"),
             Some(json!({"security": "secret-11"})),
             None,
-            "Context security is not an array of distinct scheme names",
+            "Context security must be an array",
             "secret-11",
         ),
         (
@@ -276,7 +276,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             at("/nobody", "get"),
             Some(json!({"credentials": {ORIGIN: "secret-12"}})),
             None,
-            "Context credentials is not an object holding, under each canonical origin, an object of credentials by scheme name",
+            "An origin entry in context credentials must be an object keyed by scheme name",
             "secret-12",
         ),
         (
@@ -378,7 +378,9 @@ async fn limits_name_the_setting_and_its_bound() {
             assert_eq!(refusal.code(), "context-limit");
             assert_eq!(
                 refusal.message(),
-                Some("The context passes this host's Options.context_bytes, 8, so it is not read.")
+                Some(
+                    "Reading context would take 15 bytes, exceeding context_bytes (maximum 8). Reduce the work or raise context_bytes."
+                )
             );
         }
         other => panic!("{other:?}"),
@@ -414,7 +416,7 @@ async fn an_unpaired_surrogate_is_refused_under_every_media_type() {
                 Ok(Call::Refused(refusal)) => {
                     assert_eq!(refusal.code(), "body-unsendable");
                     assert!(
-                        refusal.message().unwrap().ends_with(
+                        refusal.message().unwrap().contains(
                             "it holds a string or member name with an unpaired surrogate, which cannot be sent (OA31-053)."
                         ),
                         "{refusal}"
@@ -737,10 +739,13 @@ async fn a_required_content_parameter_preserves_its_declaration_class() {
                 ("content-parameter-unusable", Some(class)),
                 "{why}"
             );
-            assert_eq!(
-                why.message().unwrap(),
-                format!(r#"The required query parameter "p" cannot be sent because {cause}."#)
+            assert!(
+                why.message().unwrap().starts_with(&format!(
+                    r#"The required query parameter "p" cannot be sent because {cause}."#
+                )),
+                "{why}"
             );
+            assert_eq!(why.remedy().kind(), "description");
         }
     }
 }

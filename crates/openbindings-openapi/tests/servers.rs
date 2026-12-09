@@ -1762,12 +1762,12 @@ async fn each_failed_server_retains_its_cause_at_election() {
         (
             json!({"url":"https://host.test/{suffix}", "variables":{"suffix":{"default":"?q"}}}),
             Unusable,
-            "its URL with its defaults holds a query or fragment (OA31-090)",
+            "its URL with its defaults holds a query (OA31-090)",
         ),
         (
             json!({"url":"https://host.test/#fragment"}),
             Unusable,
-            "its URL with its defaults holds a query or fragment (OA31-090)",
+            "its URL with its defaults holds a fragment (OA31-090)",
         ),
         (
             json!({"url":"https://host.test/{"}),
@@ -1777,7 +1777,7 @@ async fn each_failed_server_retains_its_cause_at_election() {
         (json!({"url":"ftp://host.test"}), Excluded, "OA31-093"),
         (
             json!({"url":"https://{host}"}),
-            CannotBeSent,
+            Unusable,
             "declared variable (OA31-089)",
         ),
         (
@@ -1895,7 +1895,7 @@ async fn defective_server_declarations_are_exhaustive_and_accept_an_explicit_bas
             (
                 json!({"url":"https://host.test/{path}","variables":{"path":{"default":"?a=1"}}}),
                 "OA31-090",
-                "holds a query or fragment",
+                "holds a query",
             ),
             (
                 json!({"url":"https://{host}.test","variables":{"host":{"default":"a","enum":["b"]}}}),
@@ -1927,7 +1927,11 @@ async fn defective_server_declarations_are_exhaustive_and_accept_an_explicit_bas
             let (defect, scheme) = message
                 .split_once("The server \"ftp://files.test\"")
                 .unwrap();
-            assert!(defect.contains("Correct the server URL in the description."));
+            assert!(
+                defect.contains("Correct the description at ")
+                    || defect.contains("with a string default"),
+                "{defect}"
+            );
             assert!(!scheme.contains("Correct the server URL in the description."));
 
             let binding = json!({"path":"/ping","method":"get"});
@@ -1968,7 +1972,8 @@ async fn defective_server_declarations_are_exhaustive_and_accept_an_explicit_bas
             assert_eq!(refusal.code(), "server-unusable");
             let message = refusal.message().unwrap();
             assert!(
-                message.contains("Correct the server URL in the description.")
+                (message.contains("Correct the description at ")
+                    || message.contains("with a string default"))
                     && message.contains("server.baseUrl"),
                 "{message}"
             );

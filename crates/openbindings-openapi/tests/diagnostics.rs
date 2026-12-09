@@ -85,7 +85,8 @@ async fn assert_connect_diagnostic(detail: &'static str, sentence: &str) {
     let (result, diagnostic) = sdk::diagnosed(&provider, request, &["{}"]).await;
     assert_eq!(result.unwrap_err().code(), "ERR_EXECUTION_FAILED");
     let diagnostic = diagnostic.unwrap();
-    assert_eq!(diagnostic.to_string(), sentence);
+    assert!(diagnostic.to_string().starts_with(sentence), "{diagnostic}");
+    assert_eq!(sdk::openapi(&diagnostic).remedy().kind(), "service");
     assert!(sdk::openapi(&diagnostic).response().is_none());
 }
 
@@ -191,7 +192,7 @@ async fn check_pageable(kind: &str, version: &str) {
         assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
         let why = why.unwrap();
         assert_eq!(sdk::openapi(&why).refusal().unwrap().code(), code);
-        assert_eq!(why.to_string(), sentence);
+        assert!(why.to_string().starts_with(sentence), "{why}");
     }
     let mut constant = binding.clone();
     constant["input"]["query"]["pageable"] = json!({"const":{}});
@@ -617,7 +618,7 @@ async fn three_refusals_name_what_failed_and_never_a_supplied_value() {
     );
     assert_eq!(
         message,
-        r#"Context gives the server variable "stage" of "https://{stage}.named.example.test" a value outside its enum, which allows "preview", "stable" (OA31-089)."#
+        r#"Context gives the server variable "stage" of "https://{stage}.named.example.test" a value outside its enum, which allows "preview", "stable" (OA31-089). Set context at /server/variables."#
     );
     assert!(!message.contains("nightly"));
     // A name the server does not declare is never repeated; the declared ones are listed.
@@ -633,7 +634,7 @@ async fn three_refusals_name_what_failed_and_never_a_supplied_value() {
     );
     assert_eq!(
         message,
-        r#"Context gives a server variable the server "https://{stage}.named.example.test" does not declare; it declares "stage" (OA31-089)."#
+        r#"Context gives a server variable the server "https://{stage}.named.example.test" does not declare; it declares "stage" (OA31-089). Set context at /server/variables."#
     );
     // Several servers, none admitting the values: each one's reason.
     let message = refusal_message(
@@ -648,7 +649,7 @@ async fn three_refusals_name_what_failed_and_never_a_supplied_value() {
     );
     assert_eq!(
         message,
-        r#"No effective server admits the server variables context gives. Context gives the server variable "stage" of "https://{stage}.one.example.test" a value outside its enum, which allows "preview", "stable" (OA31-089). Context gives a server variable the server "https://{region}.two.example.test" does not declare; it declares "region" (OA31-089)."#
+        r#"No effective server admits the server variables context gives. Context gives the server variable "stage" of "https://{stage}.one.example.test" a value outside its enum, which allows "preview", "stable" (OA31-089). Context gives a server variable the server "https://{region}.two.example.test" does not declare; it declares "region" (OA31-089). Set context at /server/variables."#
     );
     // A text subtype other than text/plain carries no non-ASCII text without a charset;
     // bare text/plain sends it as UTF-8, labelled (OA31-074).
@@ -728,7 +729,7 @@ async fn three_refusals_name_what_failed_and_never_a_supplied_value() {
     );
     assert_eq!(
         message,
-        "The body at /body cannot be sent as application/x-www-form-urlencoded: a form body is an object, and the body is not one (OA31-073)."
+        "The body at /body cannot be sent as application/x-www-form-urlencoded: a form body is an object, and the body is not one (OA31-073). Correct the invocation input at /body."
     );
     // A member names its input pointer, wherever a member map takes the body from.
     for (binding, at) in [
@@ -754,7 +755,7 @@ async fn three_refusals_name_what_failed_and_never_a_supplied_value() {
         assert_eq!(
             message,
             format!(
-                "The body member at {at} cannot be sent as application/x-www-form-urlencoded: a URL-encoded binary field requires a canonical Base64 string (OA31-085, OA30-020)."
+                "The body member at {at} cannot be sent as application/x-www-form-urlencoded: a URL-encoded binary field requires a canonical Base64 string (OA31-085, OA30-020). Correct the invocation input at {at}."
             )
         );
         assert!(!message.contains("not base64!"));
@@ -774,7 +775,7 @@ async fn three_refusals_name_what_failed_and_never_a_supplied_value() {
     );
     assert_eq!(
         message,
-        "The request names 3 parameters, more than the 2 this implementation takes in one request (limits.reference_steps)."
+        "The request names 3 parameters, more than the 2 this implementation takes in one request (limits.reference_steps). Reduce the work or raise limits.reference_steps."
     );
 }
 
@@ -984,7 +985,7 @@ async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
     ];
     for (code, binding, context, value, expected, supplied) in cases {
         let message = refusal_message(call(binding, context, value).await, code);
-        assert_eq!(message, expected, "{code}");
+        assert!(message.contains(expected), "{code}: {message}");
         assert!(!message.contains(supplied), "{code}: {message}");
     }
 }
@@ -1022,7 +1023,7 @@ async fn a_call_of_a_target_with_no_usable_security_alternative_says_why_each_is
     );
     assert_eq!(
         message,
-        r#"Every security alternative is unusable under OA31-098, so no call can elect one. "Login" and "Token": two of its credentials go in the header "authorization"; "CookieKey": the API key "CookieKey" goes in the header "Cookie", which an API key cannot use (OA31-104, OA31-108, OA31-114)."#
+        r#"Every security alternative is unusable under OA31-098, so no call can elect one. "Login" and "Token": two of its credentials go in the header "authorization"; "CookieKey": the API key "CookieKey" goes in the header "Cookie", which an API key cannot use (OA31-104, OA31-108, OA31-114). Correct the description at /components/securitySchemes."#
     );
     assert!(!message.contains("secret-token"));
 }

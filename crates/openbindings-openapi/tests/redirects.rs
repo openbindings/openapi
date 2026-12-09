@@ -502,7 +502,7 @@ async fn a_body_cut_short_after_the_status_names_the_connection_closure() {
     let diagnostic = diagnostic.as_ref().unwrap();
     assert_eq!(
         diagnostic.to_string(),
-        "The connection closed before the whole body arrived."
+        "The connection closed before the whole body arrived. Check the response body delivery with the service."
     );
     assert_eq!(log.dispatched().len(), 1);
 }
@@ -1014,9 +1014,19 @@ async fn truncated_text_reports_the_body_limit_only_when_the_bound_was_reached()
             let reported = log.diagnostic.take().unwrap();
             let why = sdk::openapi(&reported);
             assert_eq!(why.client_message().as_deref(), Some(message));
+            assert!(
+                why.to_string().starts_with(&format!(
+                    "The HTTP exchange failed. The client reports {message}."
+                )),
+                "{why}"
+            );
             assert_eq!(
-                why.to_string(),
-                format!("The HTTP exchange failed. The client reports {message}.")
+                why.remedy().target(),
+                if body == "four" {
+                    "limits.body_bytes"
+                } else {
+                    "the response body delivery"
+                }
             );
         }
     }
