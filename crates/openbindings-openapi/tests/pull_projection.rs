@@ -1907,9 +1907,7 @@ async fn authored_maps_are_judged_around_what_pull_cannot_carry() {
     );
     assert_eq!(
         upload["message"],
-        format!(
-            "Pull found no difference outside the unjudged members. {unsent} {lossy} Use an implementation that supports the unjudged members."
-        )
+        format!("Pull found no difference outside the unjudged members. {unsent} {lossy}")
     );
     assert!(!pulled.complete());
     // A change to what it can judge is proposed, keeping the operation's own schema for

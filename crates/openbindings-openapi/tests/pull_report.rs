@@ -659,7 +659,7 @@ async fn a_changed_schema_is_proposed_and_what_cannot_be_judged_is_unassessed() 
     );
     assert_eq!(
         entries[3]["message"],
-        "Pull found no difference outside the unjudged members. This implementation does not carry every source constraint of the operation's input member payload, so it leaves it unjudged. Use an implementation that supports the unjudged members."
+        "Pull found no difference outside the unjudged members. This implementation does not carry every source constraint of the operation's input member payload, so it leaves it unjudged."
     );
     // Decision panel row 64. Pull cannot blank an individual member beneath an applicator.
     let composed = edit(
