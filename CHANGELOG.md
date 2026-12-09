@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- Pin the SDK to `46d3775f` so an added pull entry's notices are admitted and read (sdk#141).
+
 - Pin openapi-client to `b4ea6ecb` for the native incomplete-body detail and YAML control character locations (openapi-client#113). A call reports when the connection closed before the whole body arrived.
 
 - A pull adding a binding to a deprecated operation gives the source deprecation notice on the added entry.
