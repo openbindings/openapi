@@ -1327,7 +1327,13 @@ pub(crate) fn admit(
                         .fixed(" has a load defect. ")
                         .part(&cause),
                 );
-                error.remedy = Some(Box::new(Remedy::resource(uri.to_owned())));
+                let remedy = Remedy::resource(uri.to_owned());
+                let remedy = if error.remedy().is_some_and(Remedy::is_stated) {
+                    remedy.stated()
+                } else {
+                    remedy
+                };
+                error.remedy = Some(Box::new(remedy));
             }
         }
         error
@@ -1395,7 +1401,11 @@ pub(crate) fn admit(
         cause = cause
             .fixed(". Supply a description of kind ")
             .value(kind.label())
-            .fixed(".");
+            .fixed(if embedded.is_none() {
+                " for that URI."
+            } else {
+                "."
+            });
         return Err(entry_error(
             Error::new(
                 ErrorKind::InvalidInput,
