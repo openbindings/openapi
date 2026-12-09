@@ -4899,15 +4899,21 @@ fn wire(
                 continue;
             }
             let mut slots = Vec::new();
+            let mut moved = false;
             for slot in member.value.members().into_iter().flatten() {
                 let name = slot.name.as_str().unwrap_or_default();
                 if profile.declares(&location, name) {
                     slots.push((name.to_owned(), J::Raw(slot.value.text().to_owned())));
                 } else {
                     changed = true;
+                    moved |= LOCATIONS
+                        .iter()
+                        .any(|to| moves.contains_key(&(*to, slot_name(to, name))));
                 }
             }
-            locations.push((location, J::Obj(slots)));
+            if !moved || !slots.is_empty() {
+                locations.push((location, J::Obj(slots)));
+            }
         }
         // Each required parameter's slot as pull writes it, from the projected member map.
         let projected = projection.data.get("input");
