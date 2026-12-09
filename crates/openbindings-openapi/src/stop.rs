@@ -155,7 +155,8 @@ pub(crate) fn default_class(reason: &str) -> Option<RefusalClass> {
         | "part-media-unmatched"
         | "response-media-unmatched"
         | "security-unusable"
-        | crate::pull::BODY_DIALECT => Some(Unusable),
+        | crate::pull::BODY_DIALECT
+        | crate::server::FIXED_URL_UNUSABLE => Some(Unusable),
         "unqualified-description"
         | "parameter-style-unusable"
         | "server-scheme-excluded"

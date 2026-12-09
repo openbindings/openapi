@@ -168,15 +168,15 @@ The table lists the refusal codes and the facts each message explains.
 | `media-unmatched` | The binding's `media` and the declared keys it matches none of (OA31-033), or that no request body is declared |
 | `member-map-unusable` | The member map slot naming an undeclared parameter, a `body` slot without a request body (OA31-054), or the required parameter or body it has no slot for (OA31-055) |
 | `parameter-limit` | How many parameters the request names, and `limits.reference_steps` |
-| `parameter-required-absent` | The required parameter given no value, including why an empty object sends nothing under a style (OA31-055, OA31-061) |
+| `parameter-required-absent` | The required parameter given no value, including why an empty object sends nothing under a style and an example for a styled query (OA31-055, OA31-061) |
 | `parameter-undeclared` | The parameter the operation does not declare in that location, and the ones it declares (OA31-053) |
-| `parameter-unsendable` | The optional parameter a value for which cannot be sent, and the rule (OA31-059, OA31-063, OA31-067, OA31-071, OA31-072, OA31-074, OA31-108, OA31-109) |
+| `parameter-unsendable` | The parameter whose value cannot be sent, the rule and the input member an optional schema-style cookie can leave out (OA31-059, OA31-063, OA31-067, OA31-071, OA31-072, OA31-074, OA31-108, OA31-109) |
 | `parameter-value-unsendable` | The parameter by `in` and name, with header names as declared, and the rule or limit and its bound. For a nested object member with no serialization under a style, the message names that member (OA31-059) |
 | `part-media-unmatched` | The binding's `partMedia` entry names no applicable multipart member or chooses a type outside the declared `contentType` (OA31-078) |
 | `path-concrete-collision` | The binding's path and the Paths key without templates its expansion reaches (OA31-092) |
 | `path-dot-segment` | The path whose expansion holds a `.` or `..` segment (OA31-068) |
 | `path-segment-empty` | The path parameter whose expansion is an empty segment (OA31-068) |
-| `request-body-dialect-unusable` | The media type whose form has a property schema of another dialect (OA31-079) |
+| `request-body-dialect-unusable` | The form schema declaration and its unsupported dialect (OA31-079) |
 | `response-media-unmatched` | The selected `responseMedia` matches no applicable 2xx content key (OA31-105) |
 | `request-media-unchosen` | The binding's `media` or the declarations, and the declared keys (OA31-033, OA31-035) |
 | `request-media-unimplemented` | The media type the client cannot read |
@@ -617,10 +617,12 @@ declaration, a declaration without a string `default`, an `enum` that holds a
 non-string, and in the 3.1 kind one that is empty or omits the default. In the 3.0 kind an
 `enum` limits only supplied values (OA30-021): empty, or without the default, it is no
 defect, the default is inserted when nothing is supplied, and a supplied value is accepted
-when the `enum` lists it or it equals the default. An operation none of whose effective servers can be
-used, and none of which needs a base URL, is implementation-unsupported
-(`openbindings.openapi.server-profile-unimplemented`). The omission names each distinct server URL
-and explains which template, variable declaration, default, or URL prevents its use.
+when the `enum` lists it or it equals the default. When the fixed text makes every
+effective server unusable, pull excludes the operation under OA31-091. The
+`openbindings.openapi.server-url-unusable` omission names each server and its cause.
+An authored binding can call it with an explicit `server.baseUrl` (OA31-088).
+When pull cannot establish whether variable values make a usable URL, it reports
+`openbindings.openapi.server-profile-unimplemented` and names the server declaration.
 An exception applies when every one of them names a
 scheme other than `http` or `https` as written. The kinds exclude such servers (OA31-132),
 but a caller's `server.baseUrl` replaces the effective servers (OA31-088), so such an
@@ -1618,8 +1620,11 @@ schema, a string for text, and a string with `contentEncoding: base64` for any o
 The adapter's pull chooses the first concrete type in a multipart member's `contentType`
 list and writes it in `partMedia`. The `part-media-chosen` disclosure names the member,
 the choice and the other declared types. An author can change the choice, and pull keeps
-a matching authored entry on refresh. A range-only declaration needs an authored choice.
-Pull names the member and the required `partMedia` entry when it leaves the body out.
+a matching authored entry on refresh. A range-only declaration needs an authored choice
+when that member is sent. Pull offers a body with an optional range-only member when
+another member can supply a part. The `form-part-media-required` notice gives the
+member's input pointer and the `partMedia` remedy. When the body needs the choice to be
+offered at all, the omission also gives `details.partMediaRequired: true`.
 With a matching entry, pull can propose the body schema and its input map even
 after a template or operationId move. A remaining projection failure identifies the
 unsatisfied choice or form constraint. If one

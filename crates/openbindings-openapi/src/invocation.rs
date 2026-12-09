@@ -1173,7 +1173,10 @@ fn content<'p>(
         .filter(|issue| issue.reason == crate::pull::BODY_DIALECT)
         && (parsed.row() == crate::media::Row::Form || parsed.is("multipart", "form-data"))
     {
-        return Err(refused_because(issue.reason, issue.message.clone()));
+        return Err(refused_because(
+            crate::pull::BODY_DIALECT,
+            issue.message.clone(),
+        ));
     }
     // A string or member name holding an unpaired surrogate cannot be sent under any media
     // type (OA31-053), whatever the media's own serializer would do with it.
