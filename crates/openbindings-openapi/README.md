@@ -1254,6 +1254,14 @@ honest outcome evidence, cancellation and cleanup. A host that refuses a request
 any I/O, by its destination policy for example, reports `Outcome::not_dispatched`, which
 refuses the call when it is the first request.
 
+When a supported content decoder rejects a complete encoded body, implement
+`Transport::execute_with_report` and call `TransportReport::invalid_content_coding`
+at the decoder failure. Return the received status, coding headers and encoded bytes
+with `BodyState::Complete` and `Provenance::Wire`. The response diagnostic names
+`invalid-content-coding` and points to the service's encoded content. A transport
+that cannot remove a coding leaves the report unset. Interrupted or bounded reads,
+cancellation and opaque error strings do not establish invalid encoded content.
+
 The kinds let a request be sent again in two cases only: a request whose method is
 idempotent (RFC 9110 section 9.2.2) when no response to it was received, and any request
 the protocol shows was not processed (an HTTP/2 `REFUSED_STREAM`, or a stream above a

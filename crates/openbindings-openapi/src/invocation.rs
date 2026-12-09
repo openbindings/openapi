@@ -27,7 +27,10 @@ use std::{
     collections::BTreeSet,
     future::{Future, Ready, ready},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
 };
 
@@ -88,6 +91,8 @@ use std::{
 /// [`Provenance::Decoded`] or [`Provenance::HostDelivered`] for delivered bytes whose
 /// codings are removed; a body that still carries a coding listed in `Content-Encoding`,
 /// reported as [`Provenance::Wire`] or [`Provenance::Unknown`], completes unsuccessfully.
+/// Hosts that can distinguish invalid encoded content from an unsupported coding report
+/// it through [`Self::execute_with_report`].
 ///
 /// Implementations must report honest client outcome evidence and own
 /// cancellation/cleanup. No executor or Send bound is imposed. A closure taking
@@ -104,6 +109,36 @@ pub trait Transport {
         Self: 'a;
     /// Execute once; ownership of the plan avoids self-referential futures.
     fn execute(&self, request: PreparedRequest, cancellation: Cancellation) -> Self::Execution<'_>;
+
+    /// Execute once and report any positively identified invalid content coding.
+    fn execute_with_report(
+        &self,
+        request: PreparedRequest,
+        cancellation: Cancellation,
+        _report: TransportReport,
+    ) -> Self::Execution<'_> {
+        self.execute(request, cancellation)
+    }
+}
+
+/// Additional evidence the host can report for a single transport outcome.
+#[derive(Clone, Default)]
+pub struct TransportReport {
+    invalid_content_coding: Arc<AtomicBool>,
+}
+
+impl TransportReport {
+    /// Report that a supported content decoder rejected the complete encoded bytes.
+    /// The outcome must preserve the received status, coding headers and wire body
+    /// with complete delivery. An unsupported coding, incomplete transfer, cancellation
+    /// or configured limit does not establish this reason.
+    pub fn invalid_content_coding(&self) {
+        self.invalid_content_coding.store(true, Ordering::Relaxed);
+    }
+
+    fn has_invalid_content_coding(&self) -> bool {
+        self.invalid_content_coding.load(Ordering::Relaxed)
+    }
 }
 impl<F, Fut> Transport for F
 where
@@ -181,6 +216,7 @@ pub struct InvocationFuture<'a, T: Transport> {
     value: Option<JsonValue>,
     output: Option<ProviderOutput>,
     execution: Option<Pin<Box<T::Execution<'a>>>>,
+    transport_report: TransportReport,
     /// The request the pending execution sends; the redirect step derives the next
     /// request from it and its outcome.
     sent: Option<PreparedRequest>,
@@ -214,11 +250,12 @@ impl<T: Transport> InvocationFuture<'_, T> {
             Method::Get | Method::Head | Method::Options | Method::Trace
         );
         self.sent = Some(request.clone());
-        self.execution = Some(Box::pin(
-            self.provider
-                .transport
-                .execute(request, self.cancellation.clone()),
-        ));
+        self.transport_report = TransportReport::default();
+        self.execution = Some(Box::pin(self.provider.transport.execute_with_report(
+            request,
+            self.cancellation.clone(),
+            self.transport_report.clone(),
+        )));
     }
     fn report(&self, diagnostic: OpenApiDiagnostic) {
         self.output
@@ -293,6 +330,7 @@ impl<T: Transport> InvocationFuture<'_, T> {
                 self.head,
                 plan.response_media.as_ref(),
                 &options.limits,
+                self.transport_report.has_invalid_content_coding(),
                 |received| self.media_mismatch(plan, status, received),
             )
         };
@@ -579,6 +617,7 @@ impl<T: Transport> BindingInvoker for OpenApi<T> {
             value: None,
             output: Some(output),
             execution: None,
+            transport_report: TransportReport::default(),
             sent: None,
             plan: None,
             hops: 0,

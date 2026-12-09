@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- A transport can report invalid bytes in a supported response coding. The
+  diagnostic points to the service's encoded content (AL-189).
 - An unmapped final non-2xx points to the service's response. A 401 after a
   redirect dropped credentials points to the redirect. A Bearer
   `insufficient_scope` 403 after sending a credential points to its context

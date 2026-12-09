@@ -688,3 +688,5 @@
 [721,"openbindings.openapi.status \u00b7 403 \u00b7 Bearer challenge on a request without security or credentials","openbindings.openapi.status"]
 [722,"openbindings.openapi.status \u00b7 404 \u00b7 response to HEAD","openbindings.openapi.status"]
 [723,"openbindings.openapi.status \u00b7 304 \u00b7 status cannot carry content","openbindings.openapi.status"]
+[737,"invalid-content-coding \u00b7 Transport reported invalid gzip","invalid-content-coding"]
+[738,"openbindings.openapi.response \u00b7 Unremoved gzip with no decoder evidence","openbindings.openapi.response"]
