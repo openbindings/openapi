@@ -49,7 +49,7 @@ pub use dynamic_openapi_client::{
     graph::{GraphLimits, ResourceInput, ResourceLayout},
     transport,
 };
-pub use invocation::{InvocationFuture, Preflight, Transport};
+pub use invocation::{InvocationFuture, Preflight, Transport, TransportReport};
 use openbindings::{JsonValue, WorkControl};
 use openbindings_invocation::CancellationToken;
 pub use remedy::Remedy;

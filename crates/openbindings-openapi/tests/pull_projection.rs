@@ -1907,9 +1907,7 @@ async fn authored_maps_are_judged_around_what_pull_cannot_carry() {
     );
     assert_eq!(
         upload["message"],
-        format!(
-            "Pull found no difference outside the unjudged members. {unsent} {lossy} Use an implementation that supports the unjudged members."
-        )
+        format!("Pull found no difference outside the unjudged members. {unsent} {lossy}")
     );
     assert!(!pulled.complete());
     // A change to what it can judge is proposed, keeping the operation's own schema for
@@ -2747,7 +2745,7 @@ async fn only_wildcards_elected_as_json_have_the_same_groupable_notice_on_pull_a
             ("get_d", None),
         ] {
             let current = entry(&check, &format!("{key}.api"));
-            let expected = range.map(|r| format!(r#"The only success media is "{r}". Pull reads the output as application/json and names application/json in Accept. Correct binding data at /responseMedia."#));
+            let expected = range.map(|r| format!(r#"The only success media is "{r}". Pull reads the output as application/json and names application/json in Accept."#));
             for (notes, field) in [
                 (offer.loss_entries(key), "reasonCode"),
                 (

@@ -83,7 +83,7 @@ const MEDIA_EXCLUDED_MESSAGE: &str = "The request body is required and declares 
 /// kind incorporates each rule but OA30-009, its own. A reason several rules decide names
 /// the one that applies to the target ([`analysis::unusable_parameter`]); the rule here is
 /// the first of them. With what the report says.
-const EXCLUSIONS: [(&str, &str, &str); 35] = [
+const EXCLUSIONS: [(&str, &str, &str); 36] = [
     (
         "deep-object-shape-unusable",
         "OA31-059",
@@ -105,6 +105,11 @@ const EXCLUSIONS: [(&str, &str, &str); 35] = [
         "security-alternative-unusable",
         "OA31-098",
         SECURITY_UNUSABLE,
+    ),
+    (
+        "security-declaration-unusable",
+        "OA31-023",
+        "The effective security declaration must be an array of Security Requirement Objects (OA31-096, OA31-023).",
     ),
     (
         crate::server::URL_UNUSABLE,
@@ -278,7 +283,7 @@ const STALE: &str = "The binding or its operation differs from what the source n
 const NOT_ASSESSED: &str = "The binding's member map names a slot this implementation does not project, so it does not judge the operation's input.";
 const INPUT_NOT_PROJECTED: &str = "The operation's input differs from what this implementation projects, which does not carry every source constraint.";
 const OUTPUT_NOT_PROJECTED: &str = "The operation's output differs from what this implementation projects, which does not carry every source constraint.";
-const FAILURE: &str = "The binding maps other responses to values with failure, which this implementation does not project, so it does not judge the operation's output.";
+const FAILURE: &str = "Pull can compare success responses, but cannot judge whether the operation's output also accepts values from the binding's failure map. Review the mapped failure values and record a keep for this binding.";
 const INVENTORY: &str = "The supplied resources and implemented interaction profile do not establish every source unit; no empty/full inventory claim is made";
 
 impl<T> SourcePuller for OpenApi<T> {
@@ -603,6 +608,9 @@ fn projects_authored_body(
     let Some(selected) = body.selection(data.media) else {
         return false;
     };
+    if data.media.is_some() && body.non_object_form(selected).is_some() {
+        return false;
+    }
     let different_media = data.media.is_some()
         && default.is_none_or(|p| {
             let written = p.data.get("media").and_then(|m| m.as_str());
@@ -614,7 +622,10 @@ fn projects_authored_body(
         // Use this key's defaults so judgment can repair the unmatched part choices.
         data.part_media = None;
     }
-    different_media || data.part_media.is_some() && body.range_only_selection(selected)
+    different_media
+        || data
+            .part_media
+            .is_some_and(|parts| body.chooses_range_part(selected, parts))
 }
 
 /// A comparison's verdict, with the relocated keys it kept as leaves ([`Pull::compare`]).
@@ -656,6 +667,8 @@ impl Change {
 /// What a pull proposes for one existing binding, side by side.
 #[derive(Default)]
 struct Proposal {
+    /// The cause and remedy when the binding's form media leaves its body unjudged.
+    form_choice: Option<(Message, Remedy)>,
     /// The proposed binding data, as JSON text.
     data: Option<String>,
     input: Option<String>,
@@ -698,6 +711,10 @@ enum Why {
     Lossy,
     /// Pull cannot project a body under the media selected by this binding.
     Media,
+    /// The selected form excludes objects. Preserve whether the held input requires its member.
+    NonObjectForm {
+        required: bool,
+    },
     PartMedia,
     /// It is an optional request body pull cannot send under its declared media, which it
     /// does not project.
@@ -722,9 +739,24 @@ enum Around {
 }
 
 /// What a report says of each member a side leaves unjudged, grouped by why.
-fn unjudged_notes(unjudged: &BTreeMap<String, Why>, output: bool) -> Vec<(&'static str, String)> {
+fn unjudged_notes(
+    unjudged: &BTreeMap<String, Why>,
+    output: bool,
+    form_choice: Option<&(Message, Remedy)>,
+) -> Vec<(&'static str, String, Remedy)> {
     let side = if output { "output" } else { "input" };
     let mut notes = Vec::new();
+    if let Some((message, remedy)) = form_choice
+        && let Some((member, _)) = unjudged
+            .iter()
+            .find(|(_, why)| matches!(why, Why::NonObjectForm { .. }))
+    {
+        notes.push((
+            FORM_NON_OBJECT,
+            format!("Pull leaves the operation's input member {member} unjudged. {message}"),
+            remedy.clone(),
+        ));
+    }
     for why in [Why::Lossy, Why::Media, Why::PartMedia, Why::Unsent] {
         let names: Vec<&str> = unjudged
             .iter()
@@ -736,7 +768,7 @@ fn unjudged_notes(unjudged: &BTreeMap<String, Why>, output: bool) -> Vec<(&'stat
             [one] => (format!("member {one}"), "it"),
             [first @ .., last] => (format!("members {} and {last}", first.join(", ")), "them"),
         };
-        notes.push(match why {
+        let (reason, message) = match why {
             Why::Lossy => (
                 "schema-contract-not-projected",
                 format!(
@@ -751,7 +783,9 @@ fn unjudged_notes(unjudged: &BTreeMap<String, Why>, output: bool) -> Vec<(&'stat
             ),
             Why::PartMedia => (
                 "input-map-not-assessed",
-                format!("The binding's partMedia choices change the body projection, so pull leaves the operation's input {members} unjudged."),
+                format!(
+                    "The binding's partMedia choices change the body projection, so pull leaves the operation's input {members} unjudged."
+                ),
             ),
             Why::Unsent => (
                 "input-map-not-assessed",
@@ -759,7 +793,13 @@ fn unjudged_notes(unjudged: &BTreeMap<String, Why>, output: bool) -> Vec<(&'stat
                     "This implementation does not project the optional request body, which it cannot send under its declared media, so it leaves the operation's input {members} unjudged."
                 ),
             ),
-        });
+            Why::NonObjectForm { .. } => unreachable!("the form body has its own cause"),
+        };
+        notes.push((
+            reason,
+            message,
+            Remedy::implementation("the unjudged members").stated(),
+        ));
     }
     notes
 }
@@ -1174,6 +1214,16 @@ impl<'a> Pull<'a> {
                     &binding,
                     candidates.remove(binding.key()).unwrap_or_default(),
                 )?,
+                targets::Bound::UnreadPathItem(needs) => {
+                    let data = binding.data().expect("matched binding has target data");
+                    let path = data
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let (message, remedy) = crate::needs::bound_path_item(path, &needs);
+                    self.missing_files.extend(needs.resources.iter().cloned());
+                    unassessed(crate::needs::PATH_ITEM_RESOURCE_MISSING, &message, remedy)?
+                }
                 targets::Bound::Target(index, identity) => {
                     let unit = &self.prepared.units[index];
                     let projection = binding_projections
@@ -1273,14 +1323,17 @@ impl<'a> Pull<'a> {
                                             .and_then(crate::media::Media::parse)
                                             .is_some_and(|m| m.is("application", "json"))
                                     });
-                            if wildcard_json
-                                || matches!(
-                                    *code,
-                                    "security-alternative-unavailable"
-                                        | "response-key-ignored"
-                                        | "text-body-type"
-                                )
-                            {
+                            if wildcard_json {
+                                notices.push(object(BTreeMap::from([
+                                    ("code", text(&crate::qualified(code))?),
+                                    ("message", text(message)?),
+                                ]))?);
+                            } else if matches!(
+                                *code,
+                                "security-alternative-unavailable"
+                                    | "response-key-ignored"
+                                    | "text-body-type"
+                            ) {
                                 let remedy = projection_notice_remedy(
                                     unit,
                                     code,
@@ -1848,10 +1901,33 @@ impl<'a> Pull<'a> {
         let profile = match unit.pull_profile() {
             Ok(profile) => profile,
             Err(reason) => {
+                if let Some(needs) = self.prepared.unread_path_item(unit.target().0) {
+                    let (message, remedy) = crate::needs::bound_path_item(data.path, &needs);
+                    return unassessed(crate::needs::PATH_ITEM_RESOURCE_MISSING, &message, remedy);
+                }
                 let (message, remedy) = explained(self.prepared, unit, reason.code, self.control)?;
                 return unassessed(reason.code, &message, remedy);
             }
         };
+        let body_slot = data
+            .input
+            .and_then(|map| Slot::read(map.get("body")?, true));
+        let form_choice = (profile.body_required || data.input.is_none() || body_slot.is_some())
+            .then(|| {
+                profile.body.as_ref()?.non_object_form_choice(
+                    data.media,
+                    profile.body_required,
+                    || match body_slot {
+                        Some(Slot::Member(name)) => {
+                            Remedy::input(format!("/{}", crate::request::pointer_token(name)))
+                        }
+                        Some(Slot::Rest) => Remedy::input(""),
+                        Some(Slot::Const(_)) => Remedy::binding_data("/input/body/const"),
+                        None => Remedy::input("/body"),
+                    },
+                )
+            })
+            .flatten();
         if let Some(message) = data.unmatched_response(profile) {
             notices.push(object(BTreeMap::from([
                 ("code", text(&crate::qualified("response-media-unmatched"))?),
@@ -1870,6 +1946,14 @@ impl<'a> Pull<'a> {
         }
         let projection = match &self.projections[index] {
             Some(Ok(projection)) => projection,
+            Some(Err(reason))
+                if matches!(
+                    reason.code,
+                    FORM_NON_OBJECT | CHARSET_UNSENDABLE | "request-media-unchosen"
+                ) && let Some((message, remedy)) = form_choice =>
+            {
+                return unassessed(FORM_NON_OBJECT, &message, remedy);
+            }
             Some(Err(reason))
                 if matches!(
                     reason.code,
@@ -1933,7 +2017,17 @@ impl<'a> Pull<'a> {
             }
             None => unreachable!("every available profile has a projection attempt"),
         };
-        let mut proposal = Proposal::default();
+        let mut proposal = Proposal {
+            form_choice,
+            ..Proposal::default()
+        };
+        if !matches!(body_slot, Some(Slot::Member(_)))
+            && let Some((message, remedy)) = &proposal.form_choice
+        {
+            let message = message.to_string();
+            let remedy = remedy.clone();
+            proposal.unassessed(FORM_NON_OBJECT, message, remedy);
+        }
         if renamed.is_some() {
             proposal.data = Some(original.text().to_owned());
             proposal.change(Change::Dangerous);
@@ -2027,7 +2121,17 @@ impl<'a> Pull<'a> {
             chosen
         };
         let parts = part_media_for_pull(&data, projection, profile, media);
-        let body_unjudged = if other_key {
+        let body_unjudged = if proposal.form_choice.is_some() {
+            let required = match (body_slot, operation.input()) {
+                (Some(Slot::Member(member)), Some(input)) => input
+                    .json()
+                    .get("required")
+                    .and_then(|r| r.elements())
+                    .is_some_and(|mut names| names.any(|name| name.as_str() == Some(member))),
+                _ => false,
+            };
+            Some(Why::NonObjectForm { required })
+        } else if other_key {
             Some(Why::Media)
         } else if changes_part_projection(projection, profile, media, &parts) {
             Some(Why::PartMedia)
@@ -2162,9 +2266,8 @@ impl<'a> Pull<'a> {
                     None => proposal.unassessed(
                         "input-not-mapped",
                         "The binding passes its input value as the native request; this implementation writes a member map, so it does not judge the operation's input.",
-
-Remedy::binding_data("/input"),
-),
+                        Remedy::binding_data("/input"),
+                    ),
                     Some(map) => {
                         let side = through::input(
                             map,
@@ -2185,11 +2288,9 @@ Remedy::binding_data("/input"),
                                 }
                                 self.reached.extend(reached);
                             }
-                            Err(message) => {
-                                proposal.unassessed("input-map-not-assessed", message,
-Remedy::binding_data("/input"),
-)
-                            }
+                            Err(message) => proposal.unassessed(
+                                "input-map-not-assessed", message, Remedy::binding_data("/input"),
+                            ),
                         }
                     }
                 }
@@ -2200,6 +2301,13 @@ Remedy::binding_data("/input"),
         // to values pull does not project, so beside it only an output equal to what the
         // 2xx gives is judged.
         let failure = raw.get("failure").is_some();
+        let keep_failure = || {
+            Remedy::obi_document(format!(
+                "/bindings/{}",
+                crate::request::pointer_token(binding.key())
+            ))
+            .stated()
+        };
         let offered = projection.output.is_some();
         let existing = operation.output().is_some();
         if own_response
@@ -2217,11 +2325,7 @@ Remedy::binding_data("/responseMedia"),
                 Ok(side) if failure => {
                     let (verdict, leaves) = self.judge_mapped(&operation, &side, true);
                     if verdict != Verdict::Same {
-                        proposal.unassessed(
-                            "output-adapted",
-                            FAILURE,
-                            Remedy::binding_data("/failure"),
-                        );
+                        proposal.unassessed("output-adapted", FAILURE, keep_failure());
                     }
                     self.reached.extend(leaves);
                 }
@@ -2240,7 +2344,7 @@ Remedy::binding_data("/responseMedia"),
             }
         } else if failure {
             if self.judge_slot(&operation, index, true).0 != Verdict::Same {
-                proposal.unassessed("output-adapted", FAILURE, Remedy::binding_data("/failure"));
+                proposal.unassessed("output-adapted", FAILURE, keep_failure());
             }
         } else {
             match (existing, offered) {
@@ -2308,9 +2412,9 @@ Remedy::binding_data("/responseMedia"),
                 .find(|(reason, _, _)| *reason != ONLY_UNJUDGED_MEMBERS)
                 .or_else(|| proposal.unjudged.first());
             return match decisive {
-                Some((ONLY_UNJUDGED_MEMBERS, _, _)) => judged_parts_current(
+                Some((ONLY_UNJUDGED_MEMBERS, _, remedy)) => judged_parts_current(
                     &proposal.said("Pull found no difference outside the unjudged members."),
-                    Remedy::implementation("the unjudged members"),
+                    remedy.clone(),
                 ),
                 Some((reason, message, remedy)) => {
                     unassessed(reason, &proposal.said(message), remedy.clone())
@@ -2470,7 +2574,11 @@ Remedy::binding_data("/responseMedia"),
         } else {
             Some(self.around(operation, output, side)?)
         };
-        let notes = unjudged_notes(&side.unjudged, output);
+        let notes = unjudged_notes(&side.unjudged, output, proposal.form_choice.as_ref());
+        let preserves_body = side
+            .unjudged
+            .values()
+            .any(|why| matches!(why, Why::NonObjectForm { .. }));
         let (text, refs) = match around {
             None => {
                 let value = renamed_value.unwrap_or_else(|| side.value.clone());
@@ -2479,12 +2587,8 @@ Remedy::binding_data("/responseMedia"),
                 (value.text().to_owned(), refs)
             }
             Some(Around::Agrees(kept)) => {
-                for (_, message) in notes {
-                    proposal.unassessed(
-                        ONLY_UNJUDGED_MEMBERS,
-                        message,
-                        Remedy::implementation("the unjudged members"),
-                    );
+                for (_, message, remedy) in notes {
+                    proposal.unassessed(ONLY_UNJUDGED_MEMBERS, message, remedy);
                 }
                 return Ok((kept, false));
             }
@@ -2496,7 +2600,7 @@ Remedy::binding_data("/responseMedia"),
                 );
                 return Ok((kept, false));
             }
-            Some(Around::Unjudged(kept)) if !anew => {
+            Some(Around::Unjudged(kept)) if !anew || preserves_body => {
                 if !notes.is_empty() {
                     proposal.unassessed(
                         "comparison-around-members-unavailable",
@@ -2518,12 +2622,8 @@ Remedy::binding_data("/responseMedia"),
                         Remedy::implementation("the declared schema constraints"),
                     );
                 }
-                for (reason, message) in notes {
-                    proposal.unassessed(
-                        reason,
-                        message,
-                        Remedy::implementation("the unjudged members"),
-                    );
+                for (reason, message, remedy) in notes {
+                    proposal.unassessed(reason, message, remedy);
                 }
                 return Ok((leaves.into_iter().chain(kept).collect(), false));
             }
@@ -2532,12 +2632,8 @@ Remedy::binding_data("/responseMedia"),
                 through::refs(side.value.view(), &self.relocated),
             ),
             Some(Around::Differs(text, refs)) => {
-                for (reason, message) in notes {
-                    proposal.unassessed(
-                        reason,
-                        message,
-                        Remedy::implementation("the unjudged members"),
-                    );
+                for (reason, message, remedy) in notes {
+                    proposal.unassessed(reason, message, remedy);
                 }
                 (text, refs)
             }
@@ -2567,6 +2663,20 @@ Remedy::binding_data("/responseMedia"),
         } else {
             operation.input()
         };
+        // A proposal must preserve the held body's contract. Without its own property
+        // schema it may have constraints that cannot be copied into the projected input.
+        if side.unjudged.iter().any(|(member, why)| {
+            matches!(why, Why::NonObjectForm { .. })
+                && existing.as_ref().is_none_or(|schema| {
+                    schema
+                        .json()
+                        .get("properties")
+                        .and_then(|p| p.get(member))
+                        .is_none()
+                })
+        }) {
+            return Ok(Around::Unjudged(BTreeSet::new()));
+        }
         let Some(existing) = existing.map(|s| s.json()) else {
             let refs = through::refs(side.value.view(), &self.relocated);
             return Ok(Around::Differs(side.text.to_string(), refs));
@@ -2934,7 +3044,12 @@ Remedy::binding_data("/responseMedia"),
                         " Set the binding's media to another declared concrete type to use it.",
                     );
                 }
-                if code == projection::DEFAULT_ONLY || code == projection::DEFAULT_RESPONSE {
+                if matches!(
+                    code,
+                    projection::DEFAULT_ONLY
+                        | projection::DEFAULT_RESPONSE
+                        | "wildcard-response-json"
+                ) {
                     entries.push(object(BTreeMap::from([
                         ("reasonCode", text(&crate::qualified(code))?),
                         ("message", text(&message)?),
@@ -3081,6 +3196,18 @@ Remedy::binding_data("/responseMedia"),
                     code
                 };
                 let mut details = needs.as_ref().map_or_else(BTreeMap::new, resource_details);
+                if code == projection::SCHEMA_LOSS
+                    && let Some(needs) = needs.as_ref().filter(|needs| needs.omitted_constraint())
+                    && let Some(pointer) = needs.pointer()
+                {
+                    details.insert("declaration", text(pointer)?);
+                    entries.push(object(BTreeMap::from([
+                        ("reasonCode", text(&crate::qualified(code))?),
+                        ("message", text(&message)?),
+                        ("details", object(details)?),
+                    ]))?);
+                    continue;
+                }
                 let remedy = needs
                     .as_ref()
                     .and_then(|n| n.resources.first())
@@ -3126,11 +3253,6 @@ Remedy::binding_data("/responseMedia"),
                         projection::SERVER_LOSS => Remedy::context("/server/baseUrl"),
                         projection::MEDIA_LOSS => {
                             Remedy::implementation("projection of the declared response media")
-                        }
-                        projection::SCHEMA_LOSS
-                            if needs.as_ref().is_some_and(|n| n.omitted_constraint()) =>
-                        {
-                            Remedy::implementation("projection of the omitted schema constraint")
                         }
                         projection::SCHEMA_LOSS => {
                             needs.as_ref().and_then(|n| n.pointer()).map_or_else(
@@ -3709,18 +3831,9 @@ Remedy::binding_data("/responseMedia"),
             if !path.starts_with('/') {
                 continue;
             }
-            let Some(reference) = item.get("$ref") else {
+            let Some(needs) = crate::needs::path_item(&self.prepared.document, &item) else {
                 continue;
             };
-            let Err(diagnostic) = analysis::resolved(
-                &self.prepared.document,
-                &item,
-                dynamic_openapi_client::graph::ReferenceKind::PathItem,
-            ) else {
-                continue;
-            };
-            let mut needs = crate::needs::Needs::default();
-            needs.note(&diagnostic, Some(&reference));
             let Some(uri) = needs.resources.first() else {
                 continue;
             };
@@ -3729,6 +3842,7 @@ Remedy::binding_data("/responseMedia"),
             let mut details = resource_details(&needs);
             details.insert("path", text(path)?);
             details.insert("target", text(&item.location().pointer)?);
+            let reference = item.get("$ref").expect("Path Item reference");
             details.insert("declaration", text(&reference.location().pointer)?);
             details.insert("remedy", Json::serde(&remedy.details()));
             let message = format!(
@@ -3740,7 +3854,7 @@ Remedy::binding_data("/responseMedia"),
                 ("status", text("implementation-unsupported")?),
                 (
                     "reasonCode",
-                    text(&crate::qualified("path-item-resource-missing"))?,
+                    text(&crate::qualified(crate::needs::PATH_ITEM_RESOURCE_MISSING))?,
                 ),
                 ("message", remedy_message(&message, &remedy)?),
                 ("details", object(details)?),
@@ -4899,15 +5013,21 @@ fn wire(
                 continue;
             }
             let mut slots = Vec::new();
+            let mut moved = false;
             for slot in member.value.members().into_iter().flatten() {
                 let name = slot.name.as_str().unwrap_or_default();
                 if profile.declares(&location, name) {
                     slots.push((name.to_owned(), J::Raw(slot.value.text().to_owned())));
                 } else {
                     changed = true;
+                    moved |= LOCATIONS
+                        .iter()
+                        .any(|to| moves.contains_key(&(*to, slot_name(to, name))));
                 }
             }
-            locations.push((location, J::Obj(slots)));
+            if !moved || !slots.is_empty() {
+                locations.push((location, J::Obj(slots)));
+            }
         }
         // Each required parameter's slot as pull writes it, from the projected member map.
         let projected = projection.data.get("input");
@@ -5179,7 +5299,6 @@ fn projection_notice_remedy(unit: &analysis::Unit, code: &str, caller_base_url: 
         "response-key-ignored" => Remedy::description(format!("{}/responses", unit.source_ref)),
         "security-alternative-unavailable" => Remedy::description(scheme_pointer(unit)),
         "text-body-type" => Remedy::description(format!("{}/requestBody/content", unit.source_ref)),
-        "wildcard-response-json" => Remedy::binding_data("/responseMedia"),
         "parameter-bound-as-constant" => Remedy::binding_data("/input"),
         _ => unreachable!("projection notes have a designated remedy"),
     }

@@ -278,6 +278,8 @@ impl std::fmt::Debug for ResponseDiagnostics {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ResponseReason {
+    /// A host decoder rejected the bytes of a supported content coding.
+    InvalidContentCoding,
     /// The received content cannot be read as JSON.
     MalformedJson,
     /// The received media does not match the binding's selected successful response media.
@@ -299,6 +301,7 @@ impl ResponseReason {
     /// Stable reason code for a host diagnostic.
     pub fn code(self) -> &'static str {
         match self {
+            Self::InvalidContentCoding => "invalid-content-coding",
             Self::MalformedJson => "malformed-json",
             Self::ResponseMediaMismatch => "response-media-mismatch",
             Self::ResponseMediaUndeclared => "response-media-undeclared",
@@ -440,7 +443,9 @@ impl Unread {
         if let Some((reason, action)) = redirect {
             sentence.push_str(" ");
             sentence.push(reason);
-            remedy = action;
+            if content_reason != Some(ResponseReason::InvalidContentCoding) {
+                remedy = action;
+            }
         }
         let mut diagnostic = crate::OpenApiDiagnostic::failure(sentence, remedy);
         diagnostic.response_reason = content_reason;
@@ -466,6 +471,7 @@ pub(crate) fn content(
     head: bool,
     selected: Option<&crate::media::Media>,
     limits: &Limits,
+    invalid_content_coding: bool,
     mismatch: impl FnOnce(&[u8]) -> (ResponseReason, Message, Remedy),
 ) -> Result<Option<JsonValue>, Unread> {
     let failed = InvocationError::execution_failed;
@@ -481,6 +487,14 @@ pub(crate) fn content(
         return Err(Unread::Framing);
     }
     if needs_decoding(headers, outcome.provenance()) {
+        if invalid_content_coding {
+            return Err(Unread::Content(
+                ResponseReason::InvalidContentCoding,
+                "the response body does not decode under its declared content coding (OA31-120)"
+                    .into(),
+                Remedy::service("the response's encoded content"),
+            ));
+        }
         return Err(unreadable(
             "the host did not remove the content coding (OA31-120)",
             Remedy::implementation("decoding the Content-Encoding response field"),
@@ -1482,9 +1496,15 @@ mod tests {
             let read = complete(&outcome)
                 .map_err(|_| InvocationError::execution_failed())
                 .and_then(|status| {
-                    content(&outcome, status, head, None, &Limits::default(), |_| {
-                        unreachable!("no responseMedia")
-                    })
+                    content(
+                        &outcome,
+                        status,
+                        head,
+                        None,
+                        &Limits::default(),
+                        false,
+                        |_| unreachable!("no responseMedia"),
+                    )
                     .map_err(|u| u.completion(status, None).0)
                 });
             assert_eq!(

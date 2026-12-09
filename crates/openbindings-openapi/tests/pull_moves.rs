@@ -704,6 +704,31 @@ fn stockroom(parameters: &[(&str, &str)]) -> Value {
 }
 
 #[tokio::test]
+async fn a_warehouse_move_omits_the_query_map_when_it_moves_its_last_slot() {
+    for (kind, version) in KINDS {
+        let paths = stockroom(&[("query", "warehouse")]);
+        let (_, mut doc, _) = pull(&document(kind, version, paths), None).await;
+        let binding = "browseLocation.api";
+        doc["bindings"][binding]["data"]["input"] = json!({"query":{"warehouse":"location"}});
+        doc["operations"]["browseLocation"]["input"]["properties"] =
+            json!({"location":{"type":"string"}});
+
+        replace_paths(&mut doc, stockroom(&[("header", "warehouse")]));
+        let (result, _, _) = pull(&doc, None).await;
+        let row = existing(&result, binding);
+        assert_eq!(
+            row["proposal"]["data"]["input"],
+            json!({"header":{"warehouse":"location"}})
+        );
+        apply(&mut doc, row);
+        assert_eq!(
+            existing(&pull(&doc, None).await.0, binding)["status"],
+            "current"
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_authored_warehouse_slot_follows_its_parameter_to_a_header() {
     for (kind, version) in KINDS {
         for slot in [json!("location"), json!({"const":"east"})] {

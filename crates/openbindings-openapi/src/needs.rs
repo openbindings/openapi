@@ -6,7 +6,8 @@
 //! without `location` has a private base for its 3.1 Schema Objects (OA31-011). A relative
 //! OpenAPI reference that needs a document base still lacks one. A pull's report names
 //! each unresolved reference and its source pointer where it leaves a target out or a
-//! schema unprojected. Resolved URIs keep the fragment and omit userinfo.
+//! schema unprojected. Messages keep the reference fragment. Resource targets and
+//! messages omit userinfo.
 use crate::Message;
 use crate::{Error, Kind, analysis, check};
 use dynamic_openapi_client::{
@@ -17,6 +18,26 @@ use dynamic_openapi_client::{
 };
 use openbindings::WorkControl;
 use std::{cmp::Ordering, collections::BTreeSet};
+
+/// The unavailable resource on the Path Item's reference chain, if any.
+pub(crate) fn path_item(document: &Document, item: &Value) -> Option<Needs> {
+    let reference = item.get("$ref")?;
+    let diagnostic = analysis::resolved(document, item, ReferenceKind::PathItem).err()?;
+    let mut needs = Needs::default();
+    needs.note(&diagnostic, Some(&reference));
+    (!needs.resources.is_empty()).then_some(needs)
+}
+
+pub(crate) const PATH_ITEM_RESOURCE_MISSING: &str = "path-item-resource-missing";
+
+pub(crate) fn bound_path_item(path: &str, needs: &Needs) -> (Message, crate::Remedy) {
+    let uri = needs.resources.first().expect("missing Path Item resource");
+    let message = Message::from("The source cannot establish the binding's target at ")
+        .value(crate::stop::quoted(path))
+        .fixed(". ")
+        .part(&needs.sentence().unwrap_or_default());
+    (message, crate::Remedy::resource(uri.clone()))
+}
 
 /// Pull lists each distinct fact once, in display order.
 #[derive(Clone, Debug)]
@@ -96,8 +117,10 @@ impl Needs {
             if !resource.is_empty() {
                 self.resources.insert(without_userinfo(resource));
             }
+            let spelling = without_userinfo(spelling);
+            let quoted = crate::stop::quoted(&spelling);
             Message::from("The relative reference ")
-                .value(crate::stop::quoted(&without_userinfo(spelling)))
+                .value(quoted)
                 .fixed(" at ")
                 .value(pointer)
                 .fixed(" has no base (OA31-020).")
@@ -191,7 +214,7 @@ impl Needs {
         self.omitted_constraint = true;
         self.first_pointer.get_or_insert_with(|| pointer.to_owned());
         self.fact(
-            Message::from("Pull left out the schema constraint at ")
+            Message::from("The generated operation does not check the schema constraint at ")
                 .value(crate::stop::quoted(pointer))
                 .fixed("."),
         );

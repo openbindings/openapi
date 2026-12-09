@@ -1145,7 +1145,7 @@ async fn a_target_oa31_098_leaves_no_usable_alternative_is_excluded_naming_each_
             );
             assert_eq!(entry["rule"], "OA31-098", "{version} {path}");
             let pointer = match path {
-                "two" => "/components/securitySchemes/Login",
+                "two" => "/paths/~1two/get/security/0",
                 "cookie" => "/components/securitySchemes/CookieKey",
                 "query" => "/paths/~1query/get/parameters/0",
                 "collide" => "/paths/~1collide/get/parameters/0",

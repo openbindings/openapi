@@ -2539,6 +2539,18 @@ fn range_only_encoding(name: &str, entry: &Value, rules: Rules) -> bool {
         })
 }
 
+/// Whether a valid authored choice fills a part's range-only declaration.
+pub(crate) fn chooses_range_part(form: Form<'_>, parts: JsonRef<'_>) -> bool {
+    let rules = form.rules(true);
+    form.encoding
+        .and_then(Value::members)
+        .is_some_and(|mut entries| {
+            entries.any(|(name, entry)| {
+                parts.get(name).is_some() && range_only_encoding(name, &entry, rules)
+            })
+        })
+}
+
 pub(crate) fn multipart_media_choice(name: &str) -> Message {
     Message::from("The multipart member ")
         .value(quoted(name))

@@ -8,13 +8,15 @@ use openbindings_kind_description::{
 };
 use openbindings_openapi::{
     Cancellation, Diagnostic, DirectLoopback, Header, OpenApi, Options, Outcome, Preflight,
-    ResourceInput, diagnostics::Code, transport::*,
+    ResourceInput, Transport, TransportReport, diagnostics::Code, transport::*,
 };
 use openbindings_source_pull::{PullError, PullFailure, PullRequest, SourcePullerExt};
 use serde_json_compat::{Value, json};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
+    future::Future,
+    pin::Pin,
     rc::Rc,
 };
 fn code(s: &str) -> Code {
@@ -283,6 +285,35 @@ async fn exchange(request: PreparedRequest, cancellation: Cancellation, reply: V
         .await
 }
 
+struct FixtureTransport {
+    replies: RefCell<VecDeque<Value>>,
+    calls: Rc<Cell<usize>>,
+}
+
+impl Transport for FixtureTransport {
+    type Execution<'a> = Pin<Box<dyn Future<Output = Outcome> + 'a>>;
+
+    fn execute(&self, request: PreparedRequest, cancellation: Cancellation) -> Self::Execution<'_> {
+        self.execute_with_report(request, cancellation, TransportReport::default())
+    }
+
+    fn execute_with_report(
+        &self,
+        request: PreparedRequest,
+        cancellation: Cancellation,
+        report: TransportReport,
+    ) -> Self::Execution<'_> {
+        self.calls.set(self.calls.get() + 1);
+        let reply = self.replies.borrow_mut().pop_front().unwrap_or_else(
+            || json!({"status": 204, "upload": "Complete", "headerDelivery": "Some(Complete)"}),
+        );
+        if reply["invalidContentCoding"] == true {
+            report.invalid_content_coding();
+        }
+        Box::pin(exchange(request, cancellation, reply))
+    }
+}
+
 async fn observe(x: &Value, locator: &Value) -> Value {
     let o = options(x);
     let mode = x["mode"].as_str().unwrap();
@@ -369,27 +400,19 @@ async fn observe(x: &Value, locator: &Value) -> Value {
     if !x["context"].is_null() {
         req = req.with_context(sdk::context(&x["context"]))
     }
-    let hops = Rc::new(RefCell::new(
+    let replies = RefCell::new(
         x["host"]
             .as_array()
             .cloned()
             .unwrap_or_default()
             .into_iter()
             .collect::<VecDeque<_>>(),
-    ));
-    let transport_calls = Rc::new(Cell::new(0));
-    let counter = Rc::clone(&transport_calls);
-    let provider = o.with_transport(
-        move |request: PreparedRequest, cancellation: Cancellation| {
-            counter.set(counter.get() + 1);
-            let reply = hops.borrow_mut().pop_front().unwrap_or_else(|| {
-                json!({
-                    "status": 204, "upload": "Complete", "headerDelivery": "Some(Complete)"
-                })
-            });
-            exchange(request, cancellation, reply)
-        },
     );
+    let transport_calls = Rc::new(Cell::new(0));
+    let provider = o.with_transport(FixtureTransport {
+        replies,
+        calls: Rc::clone(&transport_calls),
+    });
 
     if mode == "preflight" {
         return match provider.preflight_details(&req, &CancellationToken::new()) {
@@ -486,7 +509,7 @@ fn rendered_action(remedy: &Value) -> String {
 
 #[tokio::test]
 async fn each_catalogued_cause_names_the_action() {
-    const PUBLIC_ROWS: usize = 690;
+    const PUBLIC_ROWS: usize = 722;
     let mut catalog = BTreeMap::new();
     for line in include_str!("fixtures/refusal_catalog.jsonl").lines() {
         let (number, name, code): (usize, String, String) =
@@ -512,6 +535,12 @@ async fn each_catalogued_cause_names_the_action() {
         count += 1;
         let expected = &row["expect"];
         let mut actual = observe(&row["case"], expected).await;
+        if row["absent"] == true {
+            if !actual.is_null() {
+                failed.push(format!("row {number} {name}: unexpected notice {actual}"));
+            }
+            continue;
+        }
         if expected.get("requiredContext").is_some() {
             let schema = &actual["schema"];
             assert!(
@@ -540,6 +569,20 @@ async fn each_catalogued_cause_names_the_action() {
                 failed.push(format!(
                     "row {number} {name}: missing deciding evidence {fragment:?}"
                 ));
+            }
+        }
+        for fragment in row["notDeciding"].as_array().into_iter().flatten() {
+            let fragment = fragment.as_str().unwrap();
+            if message.contains(fragment) {
+                failed.push(format!(
+                    "row {number} {name}: unexpected advice {fragment:?}"
+                ));
+            }
+        }
+        for field in row["absentFields"].as_array().into_iter().flatten() {
+            let field = field.as_str().unwrap();
+            if let Some(value) = actual.get(field) {
+                failed.push(format!("row {number} {name}: unexpected {field} {value}"));
             }
         }
         for (field, wanted) in expected.as_object().unwrap() {
