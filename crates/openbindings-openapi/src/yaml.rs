@@ -25,12 +25,14 @@ pub(crate) fn check_keys(
     control: &dyn WorkControl,
 ) -> Result<(), Error> {
     check(control)?;
-    let limited = |name| Error {
-        limit: Some(name),
-        ..Error::new(ErrorKind::Limit, "document-limit")
-    };
     if bytes.len() > limits.document_bytes {
-        return Err(limited("limits.document_bytes"));
+        return Err(Error::limited(
+            "document-limit",
+            "limits.document_bytes",
+            "description in bytes",
+            limits.document_bytes,
+            bytes.len(),
+        ));
     }
     let Ok(text) = std::str::from_utf8(bytes) else {
         return Ok(());
@@ -69,7 +71,13 @@ pub(crate) fn check_keys(
         }
         nodes += 1;
         if nodes > limits.nodes {
-            return Err(limited("limits.nodes"));
+            return Err(Error::limited(
+                "document-limit",
+                "limits.nodes",
+                "description in nodes",
+                limits.nodes,
+                nodes,
+            ));
         }
         if let Event::Scalar(value, _, anchor, _) = &event
             && *anchor != 0
@@ -92,7 +100,13 @@ pub(crate) fn check_keys(
                                     if pointer.len().saturating_add(segment.len())
                                         > limits.document_bytes
                                     {
-                                        return Err(limited("limits.document_bytes"));
+                                        return Err(Error::limited(
+                                            "document-limit",
+                                            "limits.document_bytes",
+                                            "description path in bytes",
+                                            limits.document_bytes,
+                                            pointer.len().saturating_add(segment.len()),
+                                        ));
                                     }
                                     pointer.push('/');
                                     pointer
@@ -152,7 +166,11 @@ pub(crate) fn check_keys(
                         "literal key as \"<<\".",
                     )),
             ),
-            ..Error::new(ErrorKind::InvalidInput, "yaml-merge-key")
+            ..Error::new(
+                ErrorKind::InvalidInput,
+                "yaml-merge-key",
+                crate::Remedy::description(pointer.clone()).stated(),
+            )
         });
     }
     Ok(())

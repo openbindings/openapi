@@ -1674,16 +1674,24 @@ async fn pull_omits_a_template_without_a_sendable_substitution() {
             let pull = sdk::pulled(&provider, kind, &src.data).await;
             assert!(sdk::added(&pull).is_empty(), "{version} {url}");
             let entry = &sdk::result_json(&pull)["report"]["omitted"][0];
-            let fixed = url.contains('@');
+            let fixed = url.contains('@') || url.contains(":99999");
             let reason = if fixed {
                 "openbindings.openapi.server-url-unusable"
             } else {
                 "openbindings.openapi.server-profile-unimplemented"
             };
             assert_eq!(entry["reasonCode"], reason);
-            assert!(entry["message"].as_str().unwrap().contains(
+            let cause = if url.contains(":99999") {
+                assert_eq!(entry["rule"], "OA31-093");
+                assert_eq!(entry["details"]["remedy"]["target"], "/servers/0/url");
+                "its URL with its defaults has an invalid port (OA31-091, OA31-093)"
+            } else {
                 "its URL with its defaults does not resolve to an http or https URL with no userinfo, query or fragment that the URL parser leaves unchanged (OA31-091, OA31-093)"
-            ), "{entry}");
+            };
+            assert!(
+                entry["message"].as_str().unwrap().contains(cause),
+                "{entry}"
+            );
             let request = sdk::request(
                 kind,
                 &src.data,
@@ -1762,12 +1770,12 @@ async fn each_failed_server_retains_its_cause_at_election() {
         (
             json!({"url":"https://host.test/{suffix}", "variables":{"suffix":{"default":"?q"}}}),
             Unusable,
-            "its URL with its defaults holds a query or fragment (OA31-090)",
+            "its URL with its defaults holds a query (OA31-090)",
         ),
         (
             json!({"url":"https://host.test/#fragment"}),
             Unusable,
-            "its URL with its defaults holds a query or fragment (OA31-090)",
+            "its URL with its defaults holds a fragment (OA31-090)",
         ),
         (
             json!({"url":"https://host.test/{"}),
@@ -1895,7 +1903,7 @@ async fn defective_server_declarations_are_exhaustive_and_accept_an_explicit_bas
             (
                 json!({"url":"https://host.test/{path}","variables":{"path":{"default":"?a=1"}}}),
                 "OA31-090",
-                "holds a query or fragment",
+                "holds a query",
             ),
             (
                 json!({"url":"https://{host}.test","variables":{"host":{"default":"a","enum":["b"]}}}),
@@ -1924,11 +1932,13 @@ async fn defective_server_declarations_are_exhaustive_and_accept_an_explicit_bas
             assert_eq!(entry["rule"], rule, "{entry}");
             let message = entry["message"].as_str().unwrap();
             assert!(message.contains(cause), "{message}");
-            let (defect, scheme) = message
-                .split_once("The server \"ftp://files.test\"")
-                .unwrap();
-            assert!(defect.contains("Correct the server URL in the description."));
-            assert!(!scheme.contains("Correct the server URL in the description."));
+            assert!(message.contains("The server \"ftp://files.test\""));
+            let pointer = entry["details"]["remedy"]["target"].as_str().unwrap();
+            assert!(pointer.starts_with("/servers/0/"), "{pointer}");
+            assert!(
+                message.ends_with(&format!("Correct the description at {pointer}.")),
+                "{message}"
+            );
 
             let binding = json!({"path":"/ping","method":"get"});
             let request = sdk::request(kind, &src.data, &binding, None);
@@ -1967,9 +1977,10 @@ async fn defective_server_declarations_are_exhaustive_and_accept_an_explicit_bas
             };
             assert_eq!(refusal.code(), "server-unusable");
             let message = refusal.message().unwrap();
+            assert_eq!(refusal.remedy().kind(), "context");
+            assert_eq!(refusal.remedy().target(), "/server/baseUrl");
             assert!(
-                message.contains("Correct the server URL in the description.")
-                    && message.contains("server.baseUrl"),
+                message.contains(cause) && message.contains("server.baseUrl"),
                 "{message}"
             );
 

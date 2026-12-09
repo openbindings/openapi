@@ -165,8 +165,8 @@ async fn only_authored_maps_get_one_notice_for_unmapped_parameters() {
         &json!({
             "binding":"searchStock.api", "status":"current", "notices":[{
                 "code":"openbindings.openapi.parameters-not-mapped",
-                "message":"The member map leaves out the declared parameters query \"q\", query \"tag\".",
-                "details":{"parameters":[{"in":"query","name":"q"},{"in":"query","name":"tag"}]}
+                "message":"The member map leaves out the declared parameters query \"q\", query \"tag\". Correct binding data at /input.",
+                "details":{"parameters":[{"in":"query","name":"q"},{"in":"query","name":"tag"}],"remedy":{"kind":"bindingData","target":"/input"}}
             }]
         })
     );
@@ -368,7 +368,7 @@ async fn a_whole_external_output_with_the_same_reference_is_unjudged_and_blocks_
     assert_eq!(
         entry["message"],
         format!(
-            "The whole output refers to \"{FACETS_REFERENCE}\". Pull can see changes to the reference or the response around it. It cannot see changes inside the external file."
+            "The whole output refers to \"{FACETS_REFERENCE}\". Pull can see changes to the reference or the response around it. It cannot see changes inside the external file. Supply the resource at http://127.0.0.1:19732/schemas/common.json."
         )
     );
     assert!(entry.get("proposal").is_none());
@@ -659,7 +659,7 @@ async fn a_changed_schema_is_proposed_and_what_cannot_be_judged_is_unassessed() 
     );
     assert_eq!(
         entries[3]["message"],
-        "Pull found no difference outside the unjudged members. This implementation does not carry every source constraint of the operation's input member payload, so it leaves it unjudged."
+        "Pull found no difference outside the unjudged members. This implementation does not carry every source constraint of the operation's input member payload, so it leaves it unjudged. Use an implementation that supports the unjudged members."
     );
     // Decision panel row 64. Pull cannot blank an individual member beneath an applicator.
     let composed = edit(
@@ -966,7 +966,7 @@ async fn an_occupied_binding_key_is_disclosed_not_renamed() {
     // The report names the binding that holds the key, and its source.
     assert_eq!(
         omitted["message"],
-        "The generated binding key health.api is already held by a binding of source other."
+        "The generated binding key health.api is already held by a binding of source other. Correct the OBI document at /bindings/health.api."
     );
     assert_eq!(omitted["details"]["binding"], "bindings/health.api");
     assert_eq!(sdk::added(&pulled.result).len(), 2);

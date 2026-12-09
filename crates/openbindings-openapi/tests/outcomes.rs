@@ -894,7 +894,7 @@ async fn diagnostics_say_why_a_response_could_not_become_a_value() {
         assert_eq!(result.unwrap_err().code(), CODE_STATUS);
         assert_eq!(
             diagnostic.unwrap().to_string(),
-            "The final status 503 is not a 2xx, and the binding's failure lists no key for it (OA31-117)."
+            "The final status 503 is not a 2xx, and the binding's failure lists no key for it (OA31-117). Correct binding data at /failure."
         );
     }
 }

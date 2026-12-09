@@ -1,0 +1,123 @@
+//! The action a host can take after an OpenAPI refusal.
+use crate::Message;
+use std::borrow::Cow;
+
+/// A machine-readable next step. Targets are JSON Pointers, resource URIs, setting
+/// names, or the names of features or response fields.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Remedy {
+    kind: Kind,
+    target: Cow<'static, str>,
+    stated: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Kind {
+    Description,
+    SourceData,
+    Resource,
+    BindingData,
+    ObiDocument,
+    Context,
+    Input,
+    RuledLimit,
+    ImplementationLimit,
+    Implementation,
+    Service,
+}
+
+macro_rules! remedies {
+    ($($name:ident: $kind:ident),+ $(,)?) => {
+        $(pub(crate) fn $name(target: impl Into<Cow<'static, str>>) -> Self {
+            Self { kind: Kind::$kind, target: target.into(), stated: false }
+        })+
+    };
+}
+
+impl Remedy {
+    remedies! {
+        description: Description,
+        source_data: SourceData,
+        resource: Resource,
+        binding_data: BindingData,
+        obi_document: ObiDocument,
+        context: Context,
+        input: Input,
+        ruled_limit: RuledLimit,
+        implementation_limit: ImplementationLimit,
+        implementation: Implementation,
+        service: Service,
+    }
+
+    /// The kind of action, as used in structured report details.
+    pub fn kind(&self) -> &'static str {
+        match self.kind {
+            Kind::Description => "description",
+            Kind::SourceData => "sourceData",
+            Kind::Resource => "resource",
+            Kind::BindingData => "bindingData",
+            Kind::ObiDocument => "obiDocument",
+            Kind::Context => "context",
+            Kind::Input => "input",
+            Kind::RuledLimit => "ruledLimit",
+            Kind::ImplementationLimit => "implementationLimit",
+            Kind::Implementation => "implementation",
+            Kind::Service => "service",
+        }
+    }
+
+    /// The member, resource, setting, or feature to act on.
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+
+    /// Keep more specific wording already in the message.
+    pub(crate) fn stated(mut self) -> Self {
+        self.stated = true;
+        self
+    }
+
+    pub(crate) fn limit_setting(&self) -> Option<&'static str> {
+        match (self.kind, &self.target) {
+            (Kind::ImplementationLimit, Cow::Borrowed(setting)) => Some(*setting),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_stated(&self) -> bool {
+        self.stated
+    }
+
+    pub(crate) fn render(&self, mut cause: Message) -> Message {
+        if self.stated {
+            return cause;
+        }
+        let (prefix, suffix) = match self.kind {
+            Kind::Description => ("Correct the description at ", "."),
+            Kind::SourceData => ("Correct source data at ", "."),
+            Kind::Resource => ("Supply the resource at ", "."),
+            Kind::BindingData => ("Correct binding data at ", "."),
+            Kind::ObiDocument => ("Correct the OBI document at ", "."),
+            Kind::Context => ("Set context at ", "."),
+            Kind::Input => ("Correct the invocation input at ", "."),
+            Kind::RuledLimit => ("Keep the request within ", "."),
+            Kind::ImplementationLimit => ("Reduce the work or raise ", "."),
+            Kind::Implementation => ("Use an implementation that supports ", "."),
+            Kind::Service => ("Check ", " with the service."),
+        };
+        if let Some(last) = cause.chars().last() {
+            cause.push_str(if ".!?".contains(last) { " " } else { ". " });
+        }
+        let cause = cause.fixed(prefix);
+        match &self.target {
+            target if target.is_empty() => cause.fixed("the root value"),
+            Cow::Borrowed(target) => cause.fixed(target),
+            Cow::Owned(target) => cause.value(target),
+        }
+        .fixed(suffix)
+    }
+
+    pub(crate) fn details(&self) -> serde_json_compat::Value {
+        serde_json_compat::json!({ "kind": self.kind(), "target": self.target() })
+    }
+}

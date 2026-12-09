@@ -60,10 +60,13 @@ const REST: &str = "The binding's body slot gathers the input's other members wi
 /// `Options.result_bytes`, so authored maps naming large schemas from many slots cannot
 /// copy more than it.
 pub(super) fn charge(budget: &Cell<usize>, bytes: usize) -> Result<(), Error> {
-    let left = budget
-        .get()
-        .checked_sub(bytes)
-        .ok_or_else(|| Error::new(ErrorKind::Limit, "pull-result-limit"))?;
+    let left = budget.get().checked_sub(bytes).ok_or_else(|| {
+        Error::new(
+            ErrorKind::Limit,
+            "pull-result-limit",
+            crate::Remedy::implementation_limit("result_bytes"),
+        )
+    })?;
     budget.set(left);
     Ok(())
 }
@@ -168,8 +171,13 @@ fn side(
     let text = written.text();
     // Every schema it copies was charged as it was copied.
     let unbounded = crate::admitted_json_limits();
-    let value = JsonValue::parse_with_limits(text.as_bytes(), unbounded)
-        .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))?;
+    let value = JsonValue::parse_with_limits(text.as_bytes(), unbounded).map_err(|_| {
+        Error::new(
+            ErrorKind::Limit,
+            "pull-result-limit",
+            crate::Remedy::implementation_limit("result_bytes"),
+        )
+    })?;
     let whole = lossy || (spread && !members.unjudged.is_empty());
     Ok(Side {
         text: Cow::Owned(text),

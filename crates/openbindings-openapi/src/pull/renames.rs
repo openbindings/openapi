@@ -56,8 +56,15 @@ pub(super) fn without_openapi_annotations(
 }
 
 fn parsed(out: String) -> Result<JsonValue, Error> {
-    JsonValue::parse_owned_with_limits(out.into_bytes(), crate::admitted_json_limits())
-        .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))
+    JsonValue::parse_owned_with_limits(out.into_bytes(), crate::admitted_json_limits()).map_err(
+        |_| {
+            Error::new(
+                ErrorKind::Limit,
+                "pull-result-limit",
+                crate::Remedy::implementation_limit("result_bytes"),
+            )
+        },
+    )
 }
 
 fn write_members(
@@ -177,7 +184,7 @@ const CHILDREN: [&str; 10] = [
 const COMBINATORS: [&str; 3] = ["allOf", "oneOf", "anyOf"];
 
 pub(super) const AMBIGUOUS: &str = "schema-reference-ambiguous";
-pub(super) const AMBIGUITY: &str = "The document's schema references leave more than one correspondence with the source's schemas. Pull leaves those schema changes unassessed.";
+pub(super) const AMBIGUITY: &str = "The document's schema references leave more than one correspondence with the source's schemas. Use one schema name for each corresponding source schema so pull can assess the changes.";
 
 #[derive(Default, Clone)]
 pub(super) struct Correspondences {
@@ -231,13 +238,13 @@ impl Correspondences {
         };
         if let Some(keys) = self.targets.get(source).filter(|keys| keys.len() > 1) {
             format!(
-                "The source schema {} corresponds to several schema names in the document ({}). Pull cannot choose which schema to update.",
+                "The source schema {} corresponds to several schema names in the document ({}). Use the intended name for every reference to this source schema.",
                 crate::stop::quoted(source),
                 list(keys)
             )
         } else if let Some(keys) = self.sources.get(target).filter(|keys| keys.len() > 1) {
             format!(
-                "The document's schema {} corresponds to several source schemas ({}). Pull cannot choose which shape to propose.",
+                "The document's schema {} corresponds to several source schemas ({}). Give the source schemas distinct names in the interface.",
                 crate::stop::quoted(target),
                 list(keys)
             )
@@ -284,8 +291,14 @@ impl Alignment<'_> {
             cursor = range.end;
         }
         text.push_str(&offered[cursor..]);
-        let value = JsonValue::parse_with_limits(text, crate::admitted_json_limits())
-            .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))?;
+        let value =
+            JsonValue::parse_with_limits(text, crate::admitted_json_limits()).map_err(|_| {
+                Error::new(
+                    ErrorKind::Limit,
+                    "pull-result-limit",
+                    crate::Remedy::implementation_limit("result_bytes"),
+                )
+            })?;
         Ok(Some(value))
     }
 }
@@ -527,6 +540,17 @@ fn walk_refs<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unproved_schema_correspondence_explains_the_edit() {
+        let mut matches = Correspondences::default();
+        let mut alignment = Alignment::default();
+        alignment.uncertain_sources.insert("Source".to_owned());
+        matches.uncertain(&alignment);
+        assert!(matches.ambiguous("Source", "Stored"));
+        assert_eq!(matches.message("Source", "Stored"), AMBIGUITY);
+        assert!(AMBIGUITY.contains("Use one schema name for each corresponding source schema"));
+    }
 
     #[test]
     fn annotation_comparison_visits_deep_stored_schemas_on_a_small_stack() {

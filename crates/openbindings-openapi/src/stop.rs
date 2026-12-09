@@ -6,7 +6,7 @@
 //! [`crate::OpenApiDiagnostic`] gives a host outside that record. Every other early
 //! completion, a context challenge, cancellation or an absent binding, is its portable
 //! error as it is.
-use crate::Message;
+use crate::{Message, Remedy};
 use openbindings_invocation::InvocationError;
 
 /// A host-side refusal class from OA31-135.
@@ -49,6 +49,7 @@ pub struct Refusal {
     code: &'static str,
     class: Option<RefusalClass>,
     message: Option<Message>,
+    remedy: Box<Remedy>,
     pub(crate) limit: Option<&'static str>,
 }
 impl Refusal {
@@ -69,6 +70,17 @@ impl Refusal {
     pub fn message_spans(&self) -> Option<&[crate::MessageSpan]> {
         self.message.as_ref().map(Message::spans)
     }
+    /// The action and its target, independent of the rendered message.
+    pub fn remedy(&self) -> &Remedy {
+        &self.remedy
+    }
+    /// The cause before a centrally rendered action was appended.
+    pub(crate) fn cause(&self) -> &str {
+        let message = self.message().unwrap_or(self.code);
+        let action = self.remedy.render(Message::default());
+        message.strip_suffix(&*action).unwrap_or(message).trim_end()
+    }
+
     /// The message, or the code when there is none.
     pub(crate) fn sentence(&self) -> String {
         self.message().unwrap_or(self.code).to_owned()
@@ -94,26 +106,31 @@ pub(crate) enum Stop {
     Ended(InvocationError),
 }
 /// A refusal before any request, for `reason`, with a message naming what failed.
-pub(crate) fn refused_because(reason: &'static str, message: Message) -> Stop {
-    Stop::Refused(Refusal::new(reason, message))
+pub(crate) fn refused_because(reason: &'static str, message: Message, remedy: Remedy) -> Stop {
+    Stop::Refused(Refusal::new(reason, message, remedy))
 }
 
 impl Refusal {
-    pub(crate) fn new(reason: &'static str, message: Message) -> Self {
+    pub(crate) fn new(reason: &'static str, message: Message, remedy: Remedy) -> Self {
         let class = default_class(reason);
+        let limit = remedy.limit_setting().or(match reason {
+            "source-limit" => Some("source_bytes"),
+            "context-limit" => Some("context_bytes"),
+            "challenge-limit" | "result-limit" => Some("result_bytes"),
+            "parameter-limit" => Some("limits.reference_steps"),
+            "target-limit" => Some("limits.target_bytes"),
+            _ => None,
+        });
         Self {
             code: reason,
             class,
-            message: Some(message),
-            limit: match reason {
-                "source-limit" => Some("source_bytes"),
-                "context-limit" => Some("context_bytes"),
-                "challenge-limit" | "result-limit" => Some("result_bytes"),
-                "parameter-limit" => Some("limits.reference_steps"),
-                "target-limit" => Some("limits.target_bytes"),
-                _ => None,
-            },
+            message: Some(remedy.render(message)),
+            remedy: Box::new(remedy),
+            limit,
         }
+    }
+    pub(crate) fn set_class(&mut self, class: RefusalClass) {
+        self.class = Some(class);
     }
     pub(crate) fn with_class(mut self, class: Option<RefusalClass>) -> Stop {
         self.class = class;
@@ -220,8 +237,9 @@ pub(crate) fn classified(
     reason: &'static str,
     message: Message,
     class: impl Into<Option<RefusalClass>>,
+    remedy: Remedy,
 ) -> Stop {
-    Refusal::new(reason, message).with_class(class.into())
+    Refusal::new(reason, message, remedy).with_class(class.into())
 }
 impl Stop {
     pub(crate) fn with_limit(mut self, limit: Option<&'static str>) -> Self {

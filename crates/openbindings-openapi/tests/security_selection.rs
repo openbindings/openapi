@@ -1144,9 +1144,17 @@ async fn a_target_oa31_098_leaves_no_usable_alternative_is_excluded_naming_each_
                 "{version} {path}"
             );
             assert_eq!(entry["rule"], "OA31-098", "{version} {path}");
+            let pointer = match path {
+                "two" => "/components/securitySchemes/Login",
+                "cookie" => "/components/securitySchemes/CookieKey",
+                "query" => "/paths/~1query/get/parameters/0",
+                "collide" => "/paths/~1collide/get/parameters/0",
+                _ => unreachable!(),
+            };
+            assert_eq!(entry["details"]["remedy"]["target"], pointer);
             assert_eq!(
                 entry["message"],
-                format!("{base} {said}"),
+                format!("{base} {said} Correct the description at {pointer}."),
                 "{version} {path}"
             );
             assert_eq!(
@@ -1215,7 +1223,7 @@ async fn a_name_no_scheme_answers_to_disables_only_its_alternative() {
         assert_eq!(entry["rule"], "OA31-098", "{version}");
         assert_eq!(
             entry["message"],
-            r#"Every security alternative is unusable under OA31-098, so no call can elect one. "Key" and "Missing": "Missing" names no security scheme the document declares (OA31-022)."#,
+            r#"Every security alternative is unusable under OA31-098, so no call can elect one. "Key" and "Missing": "Missing" names no security scheme the document declares (OA31-022). Correct the description at /components/securitySchemes/Missing."#,
             "{version}"
         );
         assert_eq!(

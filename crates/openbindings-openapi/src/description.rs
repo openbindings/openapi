@@ -205,7 +205,13 @@ fn binding_data() -> Value {
 }
 
 fn describe<T: Slot>(kind: Kind, caller_base_url: bool) -> Result<KindDescription, Error> {
-    let limit = |_| Error::new(ErrorKind::Limit, "result-limit");
+    let limit = |_| {
+        Error::new(
+            ErrorKind::Limit,
+            "result-limit",
+            crate::Remedy::implementation_limit("result_bytes"),
+        )
+    };
     let mut builder = KindDescription::builder(kind.label(), kind.description(caller_base_url))
         .supports(supports::<T>())
         .check(CheckDescription::new("Reads the embedded or host-supplied entry document and the configured resources, and returns the source unchanged. It fetches nothing.", false).map_err(limit)?)
@@ -243,7 +249,13 @@ impl<T: Slot> KindDescriptor for OpenApi<T> {
                         .description(format!("OpenAPI {} descriptions.", kind.versions().0))
                         .supports(supports::<T>())
                         .build()
-                        .map_err(|_| Error::new(ErrorKind::Limit, "result-limit"))
+                        .map_err(|_| {
+                            Error::new(
+                                ErrorKind::Limit,
+                                "result-limit",
+                                crate::Remedy::implementation_limit("result_bytes"),
+                            )
+                        })
                 })
                 .collect()
         };
@@ -260,7 +272,13 @@ impl<T: Slot> KindDescriptor for OpenApi<T> {
                 .kind()
                 .as_str()
                 .and_then(Kind::from_label)
-                .ok_or_else(|| Error::new(ErrorKind::Unsupported, "unsupported-kind"))?;
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::Unsupported,
+                        "unsupported-kind",
+                        crate::Remedy::implementation("the requested kind"),
+                    )
+                })?;
             describe::<T>(kind, self.options.caller_base_url)
         };
         ready(described())
@@ -292,7 +310,11 @@ impl<T> SourceChecker for OpenApi<T> {
     }
 }
 fn limit<E>(_: E) -> CheckFailure<Error> {
-    CheckFailure::Operational(Error::new(ErrorKind::Limit, "result-limit"))
+    CheckFailure::Operational(Error::new(
+        ErrorKind::Limit,
+        "result-limit",
+        crate::Remedy::implementation_limit("result_bytes"),
+    ))
 }
 /// A source the kinds or this implementation cannot stand behind is rejected with its
 /// code; an exhausted budget or unreadable resources are operational failures.
@@ -300,7 +322,14 @@ fn failure(error: Error) -> Result<CheckResult, CheckFailure<Error>> {
     match error.kind() {
         ErrorKind::Cancelled => Err(CheckFailure::Cancelled),
         ErrorKind::InvalidInput | ErrorKind::Unsupported => {
-            CheckRejection::new(error.qualified(), source_message(&error), None)
+            let details = error.remedy().and_then(|remedy| {
+                crate::json(&serde_json_compat::json!({
+                    "remedy": remedy.details(),
+                    "class": error.refusal_class.map(|class| class.as_str()),
+                }))
+                .ok()
+            });
+            CheckRejection::new(error.qualified(), source_message(&error), details)
                 .map(CheckResult::Rejected)
                 .map_err(|_| CheckFailure::Operational(error))
         }
@@ -311,24 +340,20 @@ fn failure(error: Error) -> Result<CheckResult, CheckFailure<Error>> {
 /// prepared, says: what is wrong with the source data, the rule, and what to change; or,
 /// for a source within the kind, what this implementation does not support.
 pub(crate) fn source_message(error: &Error) -> Message {
-    if let Some(message) = &error.message {
-        return message.clone();
+    let cause = error.message.clone().unwrap_or_else(|| source_cause(error));
+    match error.remedy() {
+        Some(remedy) => remedy.render(cause),
+        None => cause,
     }
+}
+
+fn source_cause(error: &Error) -> Message {
     let said = match error.code() {
         "unsupported-kind" => {
             "This provider does not read sources of this kind; it reads local.openapi-3.1.r3 and local.openapi-3.0.r3."
         }
         "expected-object" => {
             "The source data is not an object holding document, location or both (OA31-010)."
-        }
-        "invalid-member-name" => {
-            "A member name of the source data holds an unpaired surrogate, so the data is not valid under the kind (OA31-010)."
-        }
-        "duplicate-member" => {
-            "The source data repeats a member name, so it is not valid under the kind (OA31-010)."
-        }
-        "undefined-member" => {
-            "The source data holds a member other than document, location and members beginning x-, so it is not valid under the kind (OA31-010)."
         }
         "document-invalid" => {
             "The source data's document is neither an object nor a string of the entry document's text, so it is not valid under the kind (OA31-010)."
@@ -339,37 +364,25 @@ pub(crate) fn source_message(error: &Error) -> Message {
         "location-invalid" => {
             "The source data's location is not an absolute URI with no fragment and no userinfo, so it is not valid under the kind (OA31-010)."
         }
-        "document-admission" => {
-            "The entry document is not one JSON or YAML text the client admits: it is malformed, repeats a member name, or holds a string with an unpaired surrogate, so it is not valid under the kind (OA31-012)."
-        }
-        "unqualified-description" => {
-            "The entry document is not an OpenAPI description of this kind's minor version: its openapi member names another version, or it has none. A 3.0 description takes local.openapi-3.0.r3, and a 3.1 description local.openapi-3.1.r3."
-        }
-        "location-document-unusable" => {
-            "The entry document supplied for location fails a load gate (OA31-012, OA30-008). Supply a valid OpenAPI description of the kind's minor version."
-        }
-        "document-retrieval-unimplemented" => {
-            "The source gives location alone and the host supplied no entry document for that URI. Supply the original document bytes through the host or embed the document beside location."
-        }
         "location-unsupported" => {
             "The source data's location is an absolute URI the client cannot use as the entry document's identity, which the kind admits and this implementation does not support; give an http or https location, or none."
         }
         "missing-source-data" => {
             "The source has no data; the kind requires an object holding document (OA31-010)."
         }
-        "resource-admission" => {
-            "A resource the host supplied beside the source is not one the client admits."
-        }
-        "graph-admission" => {
-            "The client cannot build the document graph from the entry document and the supplied resources, within its graph limits."
+        "result-limit" => "The result exceeds result_bytes.",
+        "pull-result-limit" => "The proposed pull additions and changes exceed result_bytes.",
+        "pull-report-limit" => "The pull report exceeds result_bytes.",
+        "target-limit" => "The request target exceeds limits.target_bytes.",
+        "missing-source" => "The pull request names a source absent from the interface.",
+        "poisoned-cache" => {
+            "Source preparation stopped while accessing the saved analysis. Create a new provider and retry."
         }
         _ => match error.kind() {
             ErrorKind::Unsupported => {
                 "The source is within the kind, but this implementation does not support it."
             }
-            ErrorKind::Limit => {
-                "The source passes one of this implementation's limits on what it reads; a host can raise the limit in Options."
-            }
+            ErrorKind::Limit => "A budget stopped description analysis.",
             _ => "The source data is not valid under this kind.",
         },
     };

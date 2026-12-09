@@ -15,7 +15,10 @@
 //!
 //! Every challenge is written incrementally through a writer bounded by
 //! `Options.result_bytes`, and none is ever returned truncated.
-use crate::stop::{Stop, refused_because};
+use crate::{
+    Message, Remedy,
+    stop::{Stop, refused_because},
+};
 use openbindings::JsonValue;
 use openbindings_invocation::{ContextChallenge, InvocationError};
 
@@ -26,7 +29,8 @@ pub(crate) fn offered(built: Result<InvocationError, InvocationError>) -> Stop {
         Ok(challenge) => Stop::Ended(challenge),
         Err(error) if error.code() == "ERR_REFUSED" => refused_because(
             "challenge-limit",
-            "The context challenge this call needs does not fit within this host's Options.result_bytes, and a challenge is never sent truncated; supply the server and credentials it would ask for in context.".into(),
+            "The context challenge this call needs does not fit within this host's Options.result_bytes, and a challenge is never sent truncated.".into(),
+            crate::Remedy::implementation_limit("result_bytes"),
         ),
         Err(error) => Stop::Ended(error),
     }
@@ -80,14 +84,13 @@ impl<'u> Challenge<'u> {
     /// the whole schema and requires it itself.
     pub fn new(
         message: &str,
+        remedy: Remedy,
         server: Option<&'u str>,
         branches: usize,
         limit: usize,
     ) -> Result<Self, InvocationError> {
         let mut writer = Bounded::new(limit);
-        writer.raw("{\"message\":")?;
-        writer.string(message)?;
-        writer.raw(",\"schema\":{")?;
+        writer.envelope(message, remedy)?;
         if branches > 1 {
             if let Some(server) = server {
                 writer.raw("\"type\":\"object\",\"properties\":{\"server\":{\"const\":")?;
@@ -194,6 +197,7 @@ pub(crate) struct Variable<'a> {
 /// whole `server` schema.
 pub(crate) fn server(
     message: &str,
+    remedy: Remedy,
     declared: &[Declared<'_>],
     kept: &[(&str, &str)],
     named: &[&str],
@@ -202,9 +206,8 @@ pub(crate) fn server(
 ) -> Stop {
     let built = (|| {
         let mut w = Bounded::new(limit);
-        w.raw("{\"message\":")?;
-        w.string(message)?;
-        w.raw(",\"schema\":{\"type\":\"object\",\"properties\":{\"server\":")?;
+        w.envelope(message, remedy)?;
+        w.raw("\"type\":\"object\",\"properties\":{\"server\":")?;
         let branches = declared.len() + usize::from(base_url);
         if branches > 1 {
             w.raw("{\"oneOf\":[")?;
@@ -232,12 +235,11 @@ pub(crate) fn server(
 
 /// A challenge asking for a base URL of the caller's own, the only server that can stand
 /// for a relative server URL with no base an HTTP request can be sent from.
-pub(crate) fn base_url(message: &str, limit: usize) -> Stop {
+pub(crate) fn base_url(message: &str, remedy: Remedy, limit: usize) -> Stop {
     let built = (|| {
         let mut w = Bounded::new(limit);
-        w.raw("{\"message\":")?;
-        w.string(message)?;
-        w.raw(",\"schema\":{\"type\":\"object\",\"properties\":{\"server\":")?;
+        w.envelope(message, remedy)?;
+        w.raw("\"type\":\"object\",\"properties\":{\"server\":")?;
         w.raw(BASE_URL)?;
         w.raw("},\"required\":[\"server\"]}}")?;
         finish(w)
@@ -276,6 +278,12 @@ impl Bounded {
             limit,
         }
     }
+    fn envelope(&mut self, cause: &str, remedy: Remedy) -> Result<(), InvocationError> {
+        self.raw("{\"message\":")?;
+        self.string(&remedy.render(Message::default().value(cause)))?;
+        self.raw(",\"schema\":{")
+    }
+
     fn raw(&mut self, s: &str) -> Result<(), InvocationError> {
         std::io::Write::write_all(self, s.as_bytes()).map_err(|_| InvocationError::refused())
     }
@@ -460,7 +468,13 @@ mod tests {
         }
     }
     fn challenge(limit: usize) -> Result<InvocationError, InvocationError> {
-        let mut c = Challenge::new("Supply a token.", None, 1, limit)?;
+        let mut c = Challenge::new(
+            "Supply a token.",
+            Remedy::context("/credentials").stated(),
+            None,
+            1,
+            limit,
+        )?;
         let schemes = [("Token", secret("A bearer token."))];
         c.branch(
             "Token",
@@ -511,9 +525,23 @@ mod tests {
     #[test]
     fn server_challenges_are_bounded_and_carry_supplied_variables() {
         let server = |message, urls, kept, named, limit| {
-            InvocationError::from(server(message, urls, kept, named, true, limit))
+            InvocationError::from(server(
+                message,
+                Remedy::context("/server").stated(),
+                urls,
+                kept,
+                named,
+                true,
+                limit,
+            ))
         };
-        let base_url = |message, limit| InvocationError::from(base_url(message, limit));
+        let base_url = |message, limit| {
+            InvocationError::from(base_url(
+                message,
+                Remedy::context("/server/baseUrl").stated(),
+                limit,
+            ))
+        };
         // Two declared servers, in the order given, the second described.
         let declared = [
             Declared {
@@ -652,6 +680,7 @@ mod tests {
         // Without a base URL, a sole declared server is the whole `server` schema.
         let sole = schema(InvocationError::from(super::server(
             "Choose.",
+            Remedy::context("/server").stated(),
             &declared[..1],
             &[],
             &[],
@@ -668,7 +697,14 @@ mod tests {
     #[test]
     fn branches_require_their_exact_scheme_sets_after_the_server_applied() {
         let server = r#"{"url":"https://two.test"}"#;
-        let mut c = Challenge::new("Choose.", Some(server), 2, 4096).unwrap();
+        let mut c = Challenge::new(
+            "Choose.",
+            Remedy::context("/credentials").stated(),
+            Some(server),
+            2,
+            4096,
+        )
+        .unwrap();
         let schemes = [("A", secret("A key."))];
         c.branch(
             "A",
@@ -700,14 +736,28 @@ mod tests {
             json!({"title": "No credentials", "type": "object", "properties": {"security": {"const": []}}, "required": ["security"]})
         );
         // A challenge whose branches were not all written is never offered.
-        let mut short = Challenge::new("Choose.", None, 2, 4096).unwrap();
+        let mut short = Challenge::new(
+            "Choose.",
+            Remedy::context("/credentials").stated(),
+            None,
+            2,
+            4096,
+        )
+        .unwrap();
         short.branch("A", &["A"], None).unwrap();
         assert!(short.finish().is_err());
     }
     #[test]
     fn a_large_server_applied_is_written_once() {
         let large = format!(r#"{{"variables":{{"host":"{}"}}}}"#, "h".repeat(20000));
-        let mut c = Challenge::new("Choose.", Some(&large), 3, 1 << 20).unwrap();
+        let mut c = Challenge::new(
+            "Choose.",
+            Remedy::context("/credentials").stated(),
+            Some(&large),
+            3,
+            1 << 20,
+        )
+        .unwrap();
         for names in [&["A"][..], &["B"], &[]] {
             c.branch("title", names, None).unwrap();
         }

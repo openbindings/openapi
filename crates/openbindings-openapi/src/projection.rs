@@ -219,8 +219,8 @@ impl Side {
 /// A loss of fidelity a pull discloses, by reason code.
 pub(crate) const SCHEMA_LOSS: &str = "schema-not-projected";
 pub(crate) const HEADERS_LOSS: &str = "response-headers-not-projected";
-const DEFAULT_RESPONSE: &str = "default-success-response";
-const DEFAULT_ONLY: &str = "default-only-success-response";
+pub(crate) const DEFAULT_RESPONSE: &str = "default-success-response";
+pub(crate) const DEFAULT_ONLY: &str = "default-only-success-response";
 pub(crate) const MEDIA_LOSS: &str = "response-schema-not-projected";
 pub(crate) const CALLBACKS_LOSS: &str = "callbacks-not-represented";
 pub(crate) const PARAMETER_LOSS: &str = "parameter-not-sendable";
@@ -236,6 +236,8 @@ pub(crate) const SERVER_LOSS: &str = "server-base-url-required";
 /// Why a target whose required form body nothing can be sent under is not offered.
 pub(crate) const FORM_UNIMPLEMENTED: &str = "form-body-unimplemented";
 /// The response view's cookie rule in the success header disclosure.
+pub(crate) const COOKIE_API_KEY: &str =
+    "A cookie API key declared in this description takes the cookie as context.";
 pub(crate) const COOKIE_NOT_PROJECTED: &str =
     "The operation's output never carries the cookie declared by Set-Cookie (OA31-123).";
 /// The message of each disclosure.
@@ -321,24 +323,25 @@ pub(crate) struct Relocated {
 pub(crate) struct Omission {
     pub code: &'static str,
     pub message: Option<String>,
-}
-
-impl From<&'static str> for Omission {
-    fn from(code: &'static str) -> Self {
-        Self {
-            code,
-            message: None,
-        }
-    }
+    pub remedy: crate::Remedy,
 }
 
 impl Omission {
-    fn required_style(label: &str, reason: &str) -> Self {
+    fn new(code: &'static str, remedy: crate::Remedy) -> Self {
+        Self {
+            code,
+            message: None,
+            remedy,
+        }
+    }
+
+    fn required_style(label: &str, reason: &str, pointer: String) -> Self {
         Self {
             code: "required-style-value-unsendable",
             message: Some(format!(
                 "The required {label} cannot be sent because {reason} (OA31-059)."
             )),
+            remedy: crate::Remedy::description(pointer),
         }
     }
 }
@@ -657,10 +660,13 @@ impl<'a> Projector<'a> {
 
     /// Charge output bytes or reference-analysis work to the projection's budget.
     fn charge(&mut self, bytes: usize) -> Result<(), Error> {
-        self.budget = self
-            .budget
-            .checked_sub(bytes)
-            .ok_or_else(|| Error::new(ErrorKind::Limit, "pull-result-limit"))?;
+        self.budget = self.budget.checked_sub(bytes).ok_or_else(|| {
+            Error::new(
+                ErrorKind::Limit,
+                "pull-result-limit",
+                crate::Remedy::implementation_limit("result_bytes"),
+            )
+        })?;
         Ok(())
     }
 
@@ -1044,7 +1050,11 @@ impl<'a> Projector<'a> {
             key
         } else {
             if self.key_prefix.len().saturating_add(key.len()) > self.budget {
-                return Err(Error::new(ErrorKind::Limit, "pull-result-limit"));
+                return Err(Error::new(
+                    ErrorKind::Limit,
+                    "pull-result-limit",
+                    crate::Remedy::implementation_limit("result_bytes"),
+                ));
             }
             format!("{}{key}", self.key_prefix)
         };
@@ -1283,7 +1293,13 @@ impl<'a> Projector<'a> {
                             self.charge(list.raw().len())?;
                             let parse = |v: &Value| {
                                 JsonValue::parse_with_limits(v.raw(), crate::admitted_json_limits())
-                                    .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))
+                                    .map_err(|_| {
+                                        Error::new(
+                                            ErrorKind::Limit,
+                                            "pull-result-limit",
+                                            crate::Remedy::implementation_limit("result_bytes"),
+                                        )
+                                    })
                             };
                             let sample = parse(&member)?;
                             for item in items {
@@ -1655,7 +1671,12 @@ impl<'a> Projector<'a> {
             JsonValue::parse_with_limits(value.text(), crate::admitted_json_limits()).ok()?;
         let native = crate::request::Native::one(location, name, member, value.view());
         match crate::request::constants(&native, profile, &self.limits, self.control) {
-            Err(crate::stop::Stop::Refused(refusal)) => Some(refusal.sentence()),
+            Err(crate::stop::Stop::Refused(refusal)) => {
+                let cause = refusal.cause();
+                // The input value here comes from a schema. There is no caller input to edit.
+                Some(cause.strip_suffix(" Send it without that character; this style cannot carry it in a value.")
+                    .unwrap_or(cause).to_owned())
+            }
             _ => None,
         }
     }
@@ -1686,15 +1707,26 @@ impl<'a> Projector<'a> {
             Err(diagnostic) => {
                 return match analysis::stopped(&diagnostic, "description-limit") {
                     Some(error) => Err(error),
-                    None => Ok(Err("operation-description-unavailable".into())),
+                    None => Ok(Err(Omission::new(
+                        "operation-description-unavailable",
+                        crate::Remedy::description(
+                            diagnostic
+                                .location()
+                                .map_or_else(|| unit.source_ref.clone(), |at| at.pointer.clone()),
+                        ),
+                    ))),
                 };
             }
         };
-        if d.parameters
+        if let Some(parameter) = d
+            .parameters
             .iter()
-            .any(|p| p.required() && analysis::array_cookie(&self.document, self.kind, p))
+            .find(|p| p.required() && analysis::array_cookie(&self.document, self.kind, p))
         {
-            return Ok(Err("cookie-array-unusable".into()));
+            return Ok(Err(Omission::new(
+                "cookie-array-unusable",
+                crate::Remedy::description(parameter.resolved().target.location().pointer),
+            )));
         }
         let mut losses = BTreeSet::new();
         if unit
@@ -1817,6 +1849,7 @@ impl<'a> Projector<'a> {
                             blocked = Some(Omission::required_style(
                                 &format!("form member {}", crate::stop::quoted(name)),
                                 &reason,
+                                property.location().pointer,
                             ));
                             break;
                         }
@@ -1844,25 +1877,41 @@ impl<'a> Projector<'a> {
             }
             let non_object_forms = !requested.unusable() && requested.only_non_object_forms();
             if declared.required && non_object_forms {
-                return Ok(Err(crate::pull::FORM_NON_OBJECT.into()));
+                return Ok(Err(Omission::new(
+                    crate::pull::FORM_NON_OBJECT,
+                    crate::Remedy::description(declared.declaration.target.location().pointer),
+                )));
             }
             if chosen.is_none() && declared.required {
-                return Ok(Err((if requested.unusable() {
-                    crate::pull::MEDIA_UNUSABLE
+                let pointer = declared.declaration.target.location().pointer;
+                let (code, remedy) = if requested.unusable() {
+                    (
+                        crate::pull::MEDIA_UNUSABLE,
+                        crate::Remedy::description(format!("{pointer}/content")),
+                    )
                 } else if requested.charsets_unsendable() {
-                    crate::pull::CHARSET_UNSENDABLE
+                    (
+                        crate::pull::CHARSET_UNSENDABLE,
+                        crate::Remedy::description(format!("{pointer}/content")),
+                    )
                 } else if requested.unreadable() {
-                    "request-media-unimplemented"
+                    (
+                        "request-media-unimplemented",
+                        crate::Remedy::implementation("the declared request media"),
+                    )
                 } else if let Some(issue) =
                     requested.form_schema_issue(binding.and_then(|b| b.media))
                 {
-                    issue.reason
-                } else if requested.range_only_part().is_some() {
-                    crate::pull::FORM_CONTENT_TYPE
+                    (issue.reason, issue.remedy.clone())
+                } else if let Some(defect) = requested.range_only_part() {
+                    (crate::pull::FORM_CONTENT_TYPE, defect.remedy)
                 } else {
-                    "request-media-unchosen"
-                })
-                .into()));
+                    (
+                        "request-media-unchosen",
+                        crate::Remedy::binding_data("/media").stated(),
+                    )
+                };
+                return Ok(Err(Omission::new(code, remedy)));
             }
             // No form body is offered under the chosen media: a required body leaves the
             // target nothing this implementation can call, and an optional one is left out
@@ -1873,19 +1922,20 @@ impl<'a> Projector<'a> {
             });
             if projected.is_none() && declared.required {
                 let written = chosen.as_ref().and_then(|(written, ..)| written.as_deref());
-                return Ok(Err(
-                    (if let Some(issue) = requested.form_schema_issue(written) {
-                        issue.reason
-                    } else {
-                        match requested.form_defect(written, parts) {
-                            Some(defect) if defect.body_unusable => {
-                                crate::pull::form_reason(defect.rule)
-                            }
-                            _ => FORM_UNIMPLEMENTED,
-                        }
-                    })
-                    .into(),
-                ));
+                let (code, remedy) = if let Some(issue) = requested.form_schema_issue(written) {
+                    (issue.reason, issue.remedy.clone())
+                } else if let Some(defect) = requested
+                    .form_defect(written, parts)
+                    .filter(|defect| defect.body_unusable)
+                {
+                    (crate::pull::form_reason(defect.rule), defect.remedy)
+                } else {
+                    (
+                        FORM_UNIMPLEMENTED,
+                        crate::Remedy::implementation("the declared form"),
+                    )
+                };
+                return Ok(Err(Omission::new(code, remedy)));
             }
             let (written, index, row) = chosen.unwrap_or((None, usize::MAX, Row::Other));
             if binding.is_none()
@@ -2225,7 +2275,13 @@ impl<'a> Projector<'a> {
         self.charge(data.len())?;
         let data =
             JsonValue::parse_owned_with_limits(data.into_bytes(), crate::admitted_json_limits())
-                .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))?;
+                .map_err(|_| {
+                    Error::new(
+                        ErrorKind::Limit,
+                        "pull-result-limit",
+                        crate::Remedy::implementation_limit("result_bytes"),
+                    )
+                })?;
         let SuccessView {
             content,
             required_headers: headers,
@@ -2234,7 +2290,7 @@ impl<'a> Projector<'a> {
         } = self.success_view(&d, method == "head")?;
         let cookie_context = if set_cookie {
             Some(if self.has_cookie_api_key()? {
-                "A cookie API key declared in this description takes the cookie as context."
+                COOKIE_API_KEY
             } else {
                 "The description declares no cookie API key, so a call has no way to send the cookie back."
             })
@@ -2608,8 +2664,24 @@ impl<'a> Projector<'a> {
         if !active.insert(id) {
             return Ok(false);
         }
-        if active.len() > self.limits.schema_fact_depth || *work == 0 {
-            return Err(Error::new(ErrorKind::Limit, "description-limit"));
+        if active.len() > self.limits.schema_fact_depth {
+            return Err(Error::limited(
+                "description-limit",
+                "limits.schema_fact_depth",
+                "schema projection depth",
+                self.limits.schema_fact_depth,
+                active.len(),
+            ));
+        }
+        if *work == 0 {
+            let maximum = self.limits.schema_fact_work;
+            return Err(Error::limited(
+                "description-limit",
+                "limits.schema_fact_work",
+                "schema projection in steps",
+                maximum,
+                maximum.saturating_add(1),
+            ));
         }
         *work -= 1;
         let reference = schema.get("$ref").is_some();
@@ -2789,6 +2861,7 @@ impl<'a> Projector<'a> {
                             "The required cookie parameter {} cannot be sent because {why}.",
                             crate::stop::quoted(param.name())
                         )),
+                        remedy: crate::Remedy::description(schema.location().pointer),
                     }));
                 }
                 dropped.push(Dropped {
@@ -2831,11 +2904,18 @@ impl<'a> Projector<'a> {
             if let Some(reason) = &shape.reason {
                 if param.required() {
                     if reason == NO_DEEP_OBJECT {
-                        return Ok(Err("deep-object-shape-unusable".into()));
+                        return Ok(Err(Omission::new(
+                            "deep-object-shape-unusable",
+                            crate::Remedy::description(declaration.location().pointer),
+                        )));
                     }
                     let label =
                         format!("{location} parameter {}", crate::stop::quoted(param.name()));
-                    return Ok(Err(Omission::required_style(&label, reason)));
+                    return Ok(Err(Omission::required_style(
+                        &label,
+                        reason,
+                        declaration.location().pointer,
+                    )));
                 }
                 dropped.push(Dropped {
                     location,
@@ -3193,7 +3273,13 @@ impl<'a> Projector<'a> {
                 if matches!(media, OutputMedia::Common(_)) {
                     let value =
                         JsonValue::parse_with_limits(schema.text(), crate::admitted_json_limits())
-                            .map_err(|_| Error::new(ErrorKind::Limit, "pull-result-limit"))?;
+                            .map_err(|_| {
+                                Error::new(
+                                    ErrorKind::Limit,
+                                    "pull-result-limit",
+                                    crate::Remedy::implementation_limit("result_bytes"),
+                                )
+                            })?;
                     if let Some(first) = &common {
                         if first.semantic_eq(&value) != Some(true) {
                             return Ok(None);

@@ -7,7 +7,7 @@
 //! of an origin as the URL Standard's parser and serializer give it: lowercase scheme and
 //! host, IDNA A-labels, a bracketed IPv6 address, and no port when it is the scheme's
 //! default. A key in any other form refuses, so a misspelled origin never counts as absent.
-use crate::Message;
+use crate::{Message, Remedy};
 use crate::{
     request::decodes,
     stop::{Stop, refused_because},
@@ -15,13 +15,7 @@ use crate::{
 
 /// Why a key of context `credentials` is refused. It never repeats the key, which the caller
 /// supplied.
-const ORIGIN_INVALID: &str = "A key of context credentials is not a canonical origin: the ASCII serialization of an origin, with its scheme and host in lowercase, IDNA A-labels, a bracketed IPv6 address, no port when it is the scheme's default and no path, such as https://api.example.com (OA31-129).";
-/// What a refusal of context `security` says.
-const SECURITY_INVALID: &str = "Context security is not an array of distinct scheme names, each a string with no unpaired surrogate (OA31-126, OA31-127); give the scheme names of one security alternative, or [] for the anonymous one.";
-/// What a refusal of context `credentials` says.
-const CREDENTIALS_INVALID: &str = "Context credentials is not an object holding, under each canonical origin, an object of credentials by scheme name, with no string holding an unpaired surrogate (OA31-126, OA31-127).";
-/// What a refusal of context `server` says.
-const SERVER_INVALID: &str = "Context server is not an object holding url, a string naming a declared server, and variables, an object of strings by name, or holding baseUrl alone, with no string holding an unpaired surrogate (OA31-126, OA31-127).";
+const ORIGIN_INVALID: &str = "Use the ASCII serialization of the origin as the credentials key, with lowercase scheme and host, IDNA A-labels, brackets around IPv6, no default port and no path, such as https://api.example.com.";
 /// What a refusal of context `server.baseUrl` says. It never repeats the URL.
 pub(crate) const BASE_URL_INVALID: &str = "Context server.baseUrl is not an absolute http or https URL with no userinfo, query or fragment whose path the URL parser reads unchanged, so it cannot replace the servers (OA31-088).";
 use openbindings::{JsonKind, JsonRef, JsonValue};
@@ -59,9 +53,12 @@ impl<'c> Supplied<'c> {
         if context.bytes().len() > context_bytes {
             return Err(refused_because(
                 "context-limit",
-                Message::from("The context passes this host's Options.context_bytes, ")
+                Message::from("Reading context would take ")
+                    .value(context.bytes().len())
+                    .fixed(" bytes, exceeding context_bytes (maximum ")
                     .value(context_bytes)
-                    .fixed(", so it is not read."),
+                    .fixed(")."),
+                Remedy::implementation_limit("context_bytes"),
             ));
         }
         let root = context.view();
@@ -70,34 +67,45 @@ impl<'c> Supplied<'c> {
         if base_url.is_some() {
             server = None;
         }
-        let security = root
-            .get("security")
-            .map(|names| {
-                let refused =
-                    || refused_because("context-security-invalid", SECURITY_INVALID.into());
-                let mut set = BTreeSet::new();
-                for name in names.elements().ok_or_else(refused)? {
-                    if !set.insert(name.as_str().ok_or_else(refused)?) {
-                        return Err(refused());
-                    }
-                }
-                Ok(set)
-            })
-            .transpose()?;
+        let security = root.get("security").map(check_security).transpose()?;
         let credentials = root.get("credentials");
         if let Some(credentials) = credentials {
-            let refused =
-                || refused_because("context-credentials-invalid", CREDENTIALS_INVALID.into());
-            for entry in credentials.members().ok_or_else(refused)? {
-                let origin = entry.name.as_str().ok_or_else(refused)?;
+            let invalid = |cause| {
+                refused_because(
+                    "context-credentials-invalid",
+                    Message::from(cause).fixed(" (OA31-126, OA31-127)."),
+                    Remedy::context("/credentials"),
+                )
+            };
+            for (index, entry) in credentials
+                .members()
+                .ok_or_else(|| {
+                    invalid("Context credentials must be an object keyed by canonical origin")
+                })?
+                .enumerate()
+            {
+                let origin = entry.name.as_str().ok_or_else(|| {
+                    invalid("An origin key in context credentials has an unpaired surrogate")
+                })?;
                 if !is_canonical_origin(origin) {
                     return Err(refused_because(
                         "credentials-origin-invalid",
-                        ORIGIN_INVALID.into(),
+                        Message::from("Context credentials entry ")
+                            .value(index + 1)
+                            .fixed(" uses a noncanonical origin (OA31-129). ")
+                            .fixed(ORIGIN_INVALID),
+                        Remedy::context("/credentials").stated(),
                     ));
                 }
-                if entry.value.kind() != JsonKind::Object || !decodes(entry.value) {
-                    return Err(refused());
+                if entry.value.kind() != JsonKind::Object {
+                    return Err(invalid(
+                        "An origin entry in context credentials must be an object keyed by scheme name",
+                    ));
+                }
+                if !decodes(entry.value) {
+                    return Err(invalid(
+                        "A name or string in context credentials has an unpaired surrogate",
+                    ));
                 }
             }
         }
@@ -114,45 +122,133 @@ impl<'c> Supplied<'c> {
     }
 }
 
-/// A `server` the kinds define: `url`, `variables` or both, or `baseUrl` alone;
-/// `variables` maps distinct names to strings. Every string decodes: one holding an unpaired
-/// surrogate refuses, and is never read as absent. A `baseUrl` is an absolute `http` or `https`
-/// URL with no userinfo, query or fragment, whose path the URL Standard's parser reads
-/// unchanged; it is returned serialized, with its JSON text as supplied.
+fn check_security(names: JsonRef<'_>) -> Result<BTreeSet<&str>, Stop> {
+    let items = names.elements().ok_or_else(|| refused_because(
+        "context-security-invalid",
+        "Context security must be an array (OA31-126). Give the scheme names of one security alternative, or [] for the anonymous alternative.".into(),
+        Remedy::context("/security").stated(),
+    ))?;
+    let mut set = BTreeSet::new();
+    for (index, item) in items.enumerate() {
+        let invalid = |reason| {
+            refused_because(
+            "context-security-invalid",
+            Message::from("Context security entry ")
+                .value(index + 1)
+                .fixed(reason)
+                .fixed(" (OA31-126, OA31-127). Give the distinct scheme names of one alternative, or [] for the anonymous alternative."),
+            Remedy::context(format!("/security/{index}")).stated(),
+        )
+        };
+        let name = item.as_str().ok_or_else(|| {
+            invalid(if item.kind() == JsonKind::String {
+                " has an unpaired surrogate"
+            } else {
+                " must be a scheme name string"
+            })
+        })?;
+        if !set.insert(name) {
+            return Err(invalid(" repeats an earlier scheme name"));
+        }
+    }
+    Ok(set)
+}
+
+/// Read the shape of a server selection before using any of its members.
 fn check_server(server: JsonRef<'_>) -> Result<Option<(String, &str)>, Stop> {
-    let refused = || refused_because("context-server-invalid", SERVER_INVALID.into());
+    let invalid = |pointer, cause| {
+        refused_because(
+            "context-server-invalid",
+            Message::from(cause).fixed(" (OA31-126, OA31-127)."),
+            Remedy::context(pointer),
+        )
+    };
+    let members = server
+        .members()
+        .ok_or_else(|| invalid("/server", "Context server must be an object"))?;
     let mut names = BTreeSet::new();
     let mut base_url = None;
-    for member in server.members().ok_or_else(refused)? {
-        let name = member.name.as_str().ok_or_else(refused)?;
+    for member in members {
+        let name = member.name.as_str().ok_or_else(|| {
+            invalid(
+                "/server",
+                "A member name of context server has an unpaired surrogate",
+            )
+        })?;
+        let pointer = match name {
+            "url" => "/server/url",
+            "variables" => "/server/variables",
+            "baseUrl" => "/server/baseUrl",
+            _ => {
+                return Err(invalid(
+                    "/server",
+                    "Context server has an undefined member. The defined members are url, variables and baseUrl",
+                ));
+            }
+        };
         if !names.insert(name) {
-            return Err(refused());
+            return Err(invalid(pointer, "Context server repeats the member"));
         }
         match name {
-            // A string that does not decode, holding an unpaired surrogate, is malformed,
-            // never absent.
-            "url" if member.value.as_str().is_some() => {}
+            "url" => {
+                member.value.as_str().ok_or_else(|| {
+                    invalid(
+                        pointer,
+                        "Context server.url must be a string of Unicode scalar values",
+                    )
+                })?;
+            }
             "baseUrl" => {
-                let written = member.value.as_str().ok_or_else(refused)?;
-                let serialized = crate::server::normalized(written)
-                    .ok_or_else(|| refused_because("base-url-invalid", BASE_URL_INVALID.into()))?;
+                let written = member.value.as_str().ok_or_else(|| {
+                    invalid(
+                        pointer,
+                        "Context server.baseUrl must be a string of Unicode scalar values",
+                    )
+                })?;
+                let serialized = crate::server::normalized(written).ok_or_else(|| {
+                    refused_because(
+                        "base-url-invalid",
+                        BASE_URL_INVALID.into(),
+                        Remedy::context(pointer),
+                    )
+                })?;
                 base_url = Some((serialized, member.value.text()));
             }
-            "variables" => {
+            _ => {
                 let mut variables = BTreeSet::new();
-                for variable in member.value.members().ok_or_else(refused)? {
-                    let variable_name = variable.name.as_str().ok_or_else(refused)?;
-                    if variable.value.as_str().is_none() || !variables.insert(variable_name) {
-                        return Err(refused());
+                for variable in member
+                    .value
+                    .members()
+                    .ok_or_else(|| invalid(pointer, "Context server.variables must be an object"))?
+                {
+                    let name = variable.name.as_str().ok_or_else(|| {
+                        invalid(
+                            pointer,
+                            "A context server.variables key has an unpaired surrogate",
+                        )
+                    })?;
+                    if !variables.insert(name) {
+                        return Err(invalid(
+                            pointer,
+                            "Context server.variables repeats a variable name",
+                        ));
+                    }
+                    if variable.value.as_str().is_none() {
+                        return Err(invalid(
+                            pointer,
+                            "A context server.variables value must be a string of Unicode scalar values",
+                        ));
                     }
                 }
             }
-            _ => return Err(refused()),
         }
     }
-    // A base URL replaces the effective servers, so nothing else may elect one.
     if base_url.is_some() && names.len() > 1 {
-        return Err(refused());
+        return Err(refused_because(
+            "context-server-invalid",
+            "Context server combines baseUrl with a declared server selection (OA31-126, OA31-127). Choose one selection in context server.".into(),
+            Remedy::context("/server").stated(),
+        ));
     }
     Ok(base_url)
 }

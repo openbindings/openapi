@@ -7,8 +7,8 @@
 //! slot whose member is absent is omitted, a member present as `null` supplies `null`, and
 //! members the map does not name never reach the request. No schema of the description is
 //! evaluated either: the value's own JSON type selects how it is written.
-use crate::Message;
 use crate::content::ValueProblem;
+use crate::{Message, Remedy};
 use crate::{
     analysis::{PathStyle, Profile, QueryKind, QueryStyle, Representation, Style},
     binding::{NATIVE, Slot},
@@ -71,14 +71,32 @@ impl Totals {
     }
     /// Whether the client takes values of these totals.
     pub fn check(&self, limits: &Limits) -> Result<(), Stop> {
-        let setting = if self.bytes > limits.document_bytes {
-            "limits.document_bytes"
+        let (setting, actual, maximum, unit) = if self.bytes > limits.document_bytes {
+            (
+                "limits.document_bytes",
+                self.bytes,
+                limits.document_bytes,
+                "bytes",
+            )
         } else if self.nodes > limits.nodes {
-            "limits.nodes"
+            ("limits.nodes", self.nodes, limits.nodes, "JSON values")
         } else {
             return Ok(());
         };
-        Err(input_limit(limits).with_limit(Some(setting)))
+        Err(refused_because(
+            "input-limit",
+            Message::from("Building the request from input and context requires ")
+                .value(actual)
+                .fixed(" ")
+                .fixed(unit)
+                .fixed(", exceeding ")
+                .fixed(setting)
+                .fixed(" (maximum ")
+                .value(maximum)
+                .fixed(")."),
+            Remedy::implementation_limit(setting),
+        )
+        .with_limit(Some(setting)))
     }
 }
 
@@ -149,14 +167,93 @@ fn not_native(what: impl Into<Message>) -> Stop {
             .fixed(" cannot be sent: ")
             .fixed(NOT_NATIVE)
             .fixed("."),
+        crate::Remedy::input(""),
     )
 }
-/// The refusal of an input value holding an object with a repeated member name.
-fn duplicate_name() -> Stop {
+/// Check the full input budget before inspecting a duplicate-bearing value.
+fn duplicate_name(root: JsonRef<'_>, limits: &Limits) -> Stop {
+    let text = root.text();
+    let totals = Totals {
+        bytes: text.len(),
+        nodes: if text.len() <= limits.document_bytes {
+            json_nodes(text)
+        } else {
+            0
+        },
+    };
+    if let Err(stop) = totals.check(limits) {
+        return stop;
+    }
+
+    let target = duplicate_pointer(root);
     refused_because(
         "input-duplicate-name",
-        "The input value holds an object with a repeated member name, which this implementation refuses rather than choose one of the values; send each member once.".into(),
+        Message::from("The input repeats a member at ")
+            .value(quoted(&target))
+            .fixed(". Send that member once."),
+        Remedy::input(target).stated(),
     )
+}
+
+/// Use one path buffer and retain only the iterators for the current ancestors.
+fn duplicate_pointer(root: JsonRef<'_>) -> String {
+    use std::fmt::Write;
+
+    enum Token<'a> {
+        Name(Option<&'a str>),
+        Index(usize),
+    }
+
+    fn children(value: JsonRef<'_>) -> impl Iterator<Item = (Token<'_>, JsonRef<'_>, bool)> {
+        let mut names = BTreeSet::new();
+        let members = value.members().into_iter().flatten().map(move |member| {
+            let repeated = !names.insert(member.name.utf16_units());
+            (Token::Name(member.name.as_str()), member.value, repeated)
+        });
+        let elements = value
+            .elements()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(index, value)| (Token::Index(index), value, false));
+        members.chain(elements)
+    }
+
+    let mut stack = vec![(0, true, children(root))];
+    let mut path = String::new();
+    // An unpaired surrogate cannot be represented in a Unicode JSON Pointer.
+    // Return the addressable ancestor when one occurs on the path.
+    while let Some((parent_len, parent_addressable, current)) = stack.last_mut() {
+        let Some((token, child, repeated)) = current.next() else {
+            stack.pop();
+            continue;
+        };
+        path.truncate(*parent_len);
+        let mut addressable = *parent_addressable;
+        if addressable {
+            match token {
+                Token::Name(Some(name)) => {
+                    path.push('/');
+                    for ch in name.chars() {
+                        match ch {
+                            '~' => path.push_str("~0"),
+                            '/' => path.push_str("~1"),
+                            ch => path.push(ch),
+                        }
+                    }
+                }
+                Token::Name(None) => addressable = false,
+                Token::Index(index) => write!(path, "/{index}").expect("writing to a string"),
+            }
+        }
+        if repeated {
+            return path;
+        }
+        if matches!(child.kind(), JsonKind::Object | JsonKind::Array) {
+            stack.push((path.len(), addressable, children(child)));
+        }
+    }
+    String::new()
 }
 /// The refusal of a member map this implementation cannot read, which the binding data's
 /// reading admitted.
@@ -164,6 +261,7 @@ fn map_invalid() -> Stop {
     refused_because(
         "binding-data-invalid",
         "The binding's member map is not the native request's shape with a member name or a {\"const\": value} literal in each slot (OA31-024, OA31-053).".into(),
+        Remedy::binding_data("/input"),
     )
 }
 
@@ -183,17 +281,32 @@ impl<'a> ParameterInput<'a> {
         }
     }
 
+    fn remedy(self, location: &str, name: &str) -> Remedy {
+        match self {
+            Self::Native => Remedy::input(parameter_pointer(location, name)),
+            Self::Member(member) => Remedy::input(format!("/{}", pointer_token(member))),
+            Self::Constant => {
+                Remedy::binding_data(format!("/input{}/const", parameter_pointer(location, name)))
+            }
+        }
+    }
+
     fn query_pointer(self, name: &str) -> String {
         match self {
-            Self::Native => format!("/query/{}", pointer_token(name)),
+            Self::Native => parameter_pointer("query", name),
             Self::Member(member) => format!("/{}", pointer_token(member)),
             Self::Constant => format!("/input/query/{}/const", pointer_token(name)),
         }
     }
 }
 
+fn parameter_pointer(location: &str, name: &str) -> String {
+    format!("/{location}/{}", pointer_token(name))
+}
+
 /// One native request: its parameters in the order it presents them, and its body.
 pub(crate) struct Native<'a> {
+    input_map: Option<JsonRef<'a>>,
     parameters: Vec<(&'static str, &'a str, JsonRef<'a>, ParameterInput<'a>)>,
     pub body: Option<Body<'a>>,
     /// Where the body is in the input value, as a JSON Pointer: `/body` for the native
@@ -203,10 +316,62 @@ pub(crate) struct Native<'a> {
     pub body_at: Option<String>,
 }
 impl<'a> Native<'a> {
+    pub(crate) fn parameter_remedy(&self, location: &str, name: Option<&str>) -> Remedy {
+        let mut supplied = self.parameters.iter().filter(|(at, key, _, _)| {
+            *at == location
+                && name.is_none_or(|name| {
+                    name == *key || location == "header" && name.eq_ignore_ascii_case(key)
+                })
+        });
+        if let Some((_, key, _, origin)) = supplied.next() {
+            let first = origin.remedy(location, key);
+            if supplied.all(|(_, key, _, origin)| origin.remedy(location, key) == first) {
+                return first;
+            }
+        }
+        if let Some(name) = name {
+            return self.required_input(location, name);
+        }
+        if self.input_map.is_some() {
+            Remedy::input("")
+        } else {
+            Remedy::input(format!("/{location}"))
+        }
+    }
+
+    fn required_input(&self, location: &str, name: &str) -> Remedy {
+        let slot = self
+            .input_map
+            .and_then(|map| map.get(location))
+            .and_then(|slot| {
+                if location == "body" {
+                    Some(slot)
+                } else if location == "header" {
+                    slot.members()?
+                        .find(|member| {
+                            member
+                                .name
+                                .as_str()
+                                .is_some_and(|key| key.eq_ignore_ascii_case(name))
+                        })
+                        .map(|member| member.value)
+                } else {
+                    slot.get(name)
+                }
+            });
+        match slot.and_then(JsonRef::as_str) {
+            Some("*") => Remedy::input(""),
+            Some(member) => Remedy::input(format!("/{}", pointer_token(member))),
+            None if location == "body" => Remedy::input("/body"),
+            None => Remedy::input(parameter_pointer(location, name)),
+        }
+    }
+
     /// A native request of one parameter and no body.
     pub fn one(location: &'static str, name: &'a str, member: &'a str, value: JsonRef<'a>) -> Self {
         Self {
             parameters: vec![(location, name, value, ParameterInput::Member(member))],
+            input_map: None,
             body: None,
             body_at: None,
         }
@@ -216,8 +381,12 @@ impl<'a> Native<'a> {
 /// The input value as the native request. No value is the native request with nothing in
 /// it. Any member outside the native request refuses, and so does a repeated member name
 /// anywhere in the value, which the kinds allow.
-pub(crate) fn identity(value: Option<&JsonValue>) -> Result<Native<'_>, Stop> {
+pub(crate) fn identity<'a>(
+    value: Option<&'a JsonValue>,
+    limits: &Limits,
+) -> Result<Native<'a>, Stop> {
     let mut native = Native {
+        input_map: None,
         parameters: Vec::new(),
         body: None,
         body_at: None,
@@ -226,7 +395,7 @@ pub(crate) fn identity(value: Option<&JsonValue>) -> Result<Native<'_>, Stop> {
         return Ok(native);
     };
     if value.has_duplicate_names() {
-        return Err(duplicate_name());
+        return Err(duplicate_name(value.view(), limits));
     }
     let members = value
         .view()
@@ -285,16 +454,18 @@ pub(crate) fn pointer_token(name: &str) -> String {
 pub(crate) fn mapped<'a>(
     map: JsonRef<'a>,
     value: Option<&'a JsonValue>,
+    limits: &Limits,
 ) -> Result<Native<'a>, Stop> {
     // The map was read as binding data before the input; a shape it cannot have is data the
     // kind does not admit.
     let refused = map_invalid;
-    if value.is_some_and(JsonValue::has_duplicate_names) {
-        return Err(duplicate_name());
+    if let Some(value) = value.filter(|v| v.has_duplicate_names()) {
+        return Err(duplicate_name(value.view(), limits));
     }
     let input = value.and_then(|v| v.view().members().map(|_| v.view()));
     let member = |name: &str| input.and_then(|i| i.get(name));
     let mut native = Native {
+        input_map: Some(map),
         parameters: Vec::new(),
         body: None,
         body_at: None,
@@ -375,22 +546,26 @@ pub(crate) fn mapped<'a>(
 /// value the target requires, with a slot for each required parameter and, for a required
 /// request body, a `body` slot. Without one, no input could make a call of the binding
 /// sendable.
-pub(crate) fn unusable(map: JsonRef<'_>, profile: &Profile) -> Option<Message> {
-    let shape =
-        || Some("The binding's member map is not the native request's shape (OA31-024).".into());
+pub(crate) fn unusable(map: JsonRef<'_>, profile: &Profile) -> Option<(Message, Remedy)> {
+    let shape = || {
+        Some((
+            "The binding's member map is not the native request's shape (OA31-024).".into(),
+            Remedy::binding_data("/input"),
+        ))
+    };
     let Some(locations) = map.members() else {
         return shape();
     };
-    // Each slot by its location and the name it compares by, a header's in lowercase.
     let mut slots = BTreeSet::new();
     let mut body = false;
     for location in locations {
         match location.name.as_str() {
             Some("body") if profile.body.is_some() => body = true,
             Some("body") => {
-                return Some(
-                    "The binding's member map has a body slot, and the operation declares no request body (OA31-054).".into(),
-                );
+                return Some((
+                    "The binding's member map has a body slot, and the operation declares no request body (OA31-054). Remove the body slot.".into(),
+                    Remedy::binding_data("/input/body").stated(),
+                ));
             }
             Some(name @ ("path" | "query" | "header" | "cookie")) => {
                 let Some(members) = location.value.members() else {
@@ -401,7 +576,7 @@ pub(crate) fn unusable(map: JsonRef<'_>, profile: &Profile) -> Option<Message> {
                         return shape();
                     };
                     if !profile.declares(name, parameter) {
-                        return Some(
+                        return Some((
                             Message::from("The binding's member map has a slot for the ")
                                 .value(name)
                                 .fixed(" parameter ")
@@ -409,9 +584,14 @@ pub(crate) fn unusable(map: JsonRef<'_>, profile: &Profile) -> Option<Message> {
                                 .fixed(", which the operation does not declare in ")
                                 .value(name)
                                 .fixed(
-                                    " (OA31-054); remove the slot or name a declared parameter.",
+                                    " (OA31-054). Remove the slot or name a declared parameter.",
                                 ),
-                        );
+                            Remedy::binding_data(format!(
+                                "/input{}",
+                                parameter_pointer(name, parameter)
+                            ))
+                            .stated(),
+                        ));
                     }
                     slots.insert(if name == "header" {
                         (name, Cow::Owned(parameter.to_ascii_lowercase()))
@@ -424,22 +604,24 @@ pub(crate) fn unusable(map: JsonRef<'_>, profile: &Profile) -> Option<Message> {
         }
     }
     if !body && profile.body_required {
-        return Some(
-            "The operation's request body is required, and the binding's member map has no body slot, so no call could send one (OA31-055); add a body slot.".into(),
-        );
+        return Some((
+            "The operation's request body is required, and the binding's member map has no body slot, so no call could send one (OA31-055). Add a body slot.".into(),
+            Remedy::binding_data("/input/body").stated(),
+        ));
     }
     profile
         .required()
         .find(|(location, name)| !slots.contains(&(*location, Cow::Borrowed(*name))))
         .map(|(location, name)| {
-            Message::from("The ")
-                .value(location)
-                .fixed(" parameter ")
-                .value(quoted(profile.declared_name(location, name)))
-                .fixed(concat!(
-                    " is required, and the binding's member map has no slot for ",
-                    "it, so no call could send it (OA31-055); add a slot.",
-                ))
+            let declared = profile.declared_name(location, name);
+            (
+                Message::from("The ")
+                    .value(location)
+                    .fixed(" parameter ")
+                    .value(quoted(declared))
+                    .fixed(" is required, and the binding's member map has no slot for it (OA31-055). Add a slot."),
+                Remedy::binding_data(format!("/input{}", parameter_pointer(location, declared))).stated(),
+            )
         })
 }
 
@@ -502,6 +684,7 @@ pub(crate) fn parameters(
             .fixed(" is required, and ")
             .fixed(cause)
             .fixed(" (OA31-055, OA31-061).");
+        let mut remedy = native.required_input(location, name);
         if location == "query"
             && matches!(
                 values.get(&(location, Cow::Borrowed(name))),
@@ -509,8 +692,13 @@ pub(crate) fn parameters(
             )
         {
             message.push_str(NONEMPTY_QUERY_EXAMPLE);
+            remedy = remedy.stated();
         }
-        return Err(refused_because("parameter-required-absent", message));
+        return Err(refused_because(
+            "parameter-required-absent",
+            message,
+            remedy,
+        ));
     }
     match (&native.body, &profile.body, input) {
         (Some(_), None, _) => Err(body_undeclared("The request gives a body")),
@@ -518,6 +706,7 @@ pub(crate) fn parameters(
             "body-required-absent",
             "The operation's request body is required, and the request gives no body (OA31-055)."
                 .into(),
+            native.required_input("body", ""),
         )),
         (_, _, Some(input)) => Ok((input, totals)),
         (_, _, None) => unreachable!("the builder is taken back after every parameter"),
@@ -545,22 +734,6 @@ impl serde::Serialize for HeaderParameter<'_> {
     }
 }
 
-/// The refusal of a call whose values, with context's, pass what the client takes in one
-/// request ([`Totals`]).
-fn input_limit(limits: &Limits) -> Stop {
-    refused_because(
-        "input-limit",
-        Message::from(concat!(
-            "The request's values, with the context's, pass what the ",
-            "client takes in one request: limits.document_bytes, ",
-        ))
-        .value(limits.document_bytes)
-        .fixed(", of text and limits.nodes, ")
-        .value(limits.nodes)
-        .fixed(", of JSON values."),
-    )
-}
-
 /// The refusal of content for a target without a Request Body Object, which `what` gives.
 pub(crate) fn body_undeclared(what: &'static str) -> Stop {
     refused_because(
@@ -568,6 +741,7 @@ pub(crate) fn body_undeclared(what: &'static str) -> Stop {
         Message::from(what).fixed(
             ", and the operation declares no request body, so it cannot be sent (OA31-055).",
         ),
+        crate::Remedy::input("/body"),
     )
 }
 
@@ -611,10 +785,17 @@ pub(crate) fn constants(
             .fixed(" ")
             .fixed(cause)
             .fixed(" (OA31-055, OA31-061).");
+        let mut remedy =
+            Remedy::binding_data(format!("/input{}/const", parameter_pointer(location, name)));
         if *location == "query" && matches!(values.get(&slot), Some(Presence::EmptyObject)) {
             message.push_str(NONEMPTY_QUERY_EXAMPLE);
+            remedy = remedy.stated();
         }
-        return Err(refused_because("parameter-required-absent", message));
+        return Err(refused_because(
+            "parameter-required-absent",
+            message,
+            remedy,
+        ));
     }
     match (&constants.body, &profile.body) {
         (Some(_), None) => Err(body_undeclared(
@@ -660,6 +841,7 @@ fn checked<'n>(
                 .fixed(" parameters, more than the ")
                 .value(limits.reference_steps)
                 .fixed(" this implementation takes in one request (limits.reference_steps)."),
+            crate::Remedy::implementation_limit("limits.reference_steps"),
         ));
     }
     let mut totals = Totals::default();
@@ -690,6 +872,7 @@ fn checked<'n>(
                     .value(location)
                     .part(&declared_names(profile, location))
                     .fixed(", so it cannot be sent (OA31-053)."),
+                origin.remedy(location, name),
             ));
         }
         if *location == "header" && !headers.insert(name.to_ascii_lowercase()) {
@@ -702,6 +885,7 @@ fn checked<'n>(
                     .fixed(
                         " twice, under names equal ignoring case, so it cannot be sent (OA31-053).",
                     ),
+                origin.remedy(location, name),
             ));
         }
         // Header names compare ignoring ASCII case; a value for a header or cookie parameter
@@ -739,6 +923,7 @@ fn checked<'n>(
                         .fixed(unsent.why)
                         .fixed("."),
                     unsent.class,
+                    origin.remedy(location, name),
                 ));
             }
             let reason = Message::from("The ")
@@ -752,12 +937,14 @@ fn checked<'n>(
                 "parameter-unsendable",
                 reason,
                 unsent.class,
+                origin.remedy(location, name).stated(),
             ));
         }
         if content.is_none()
             && *location == "cookie"
             && matches!(value.kind(), JsonKind::Array | JsonKind::Object)
         {
+            let mut remedy = origin.remedy(location, name);
             let mut message = Message::from("The cookie parameter ")
                 .value(quoted(name))
                 .fixed(concat!(
@@ -771,13 +958,14 @@ fn checked<'n>(
                 == Some(&false)
                 && let Some(member) = origin.member(name)
             {
+                remedy = remedy.stated();
                 message.push(
                     &Message::from(" Supply a scalar the schema admits, or leave ")
                         .value(quoted(member))
                         .fixed(" out if the operation's input allows it."),
                 );
             }
-            return Err(refused_because("parameter-unsendable", message));
+            return Err(refused_because("parameter-unsendable", message, remedy));
         }
         let slot = values
             .entry((*location, compared))
@@ -794,7 +982,9 @@ fn checked<'n>(
         } else {
             &mut fields
         };
-        let unsendable = |why: ValueProblem| value_unsendable(location, declared, why);
+        let unsendable = |why: ValueProblem| {
+            value_problem(location, declared, why, origin.remedy(location, name))
+        };
         if !decodes(*value) {
             return Err(unsendable(SURROGATE.into()));
         }
@@ -839,6 +1029,7 @@ fn checked<'n>(
                         " expands to an empty segment, which names another ",
                         "resource, so it cannot be sent (OA31-068).",
                     )),
+                origin.remedy(location, name),
             ));
         }
         // A query value holding its style's delimiter cannot be sent, and under
@@ -907,7 +1098,29 @@ fn declared_names(profile: &Profile, location: &str) -> Message {
 /// `why` its value cannot be sent. It names the parameter, a header by its declared spelling,
 /// and the rules, never the value.
 pub(crate) fn value_unsendable(location: &str, name: &str, why: impl Into<ValueProblem>) -> Stop {
-    let why = why.into();
+    value_problem(
+        location,
+        name,
+        why.into(),
+        Remedy::input(parameter_pointer(location, name)),
+    )
+}
+
+pub(crate) fn value_problem(
+    location: &str,
+    name: &str,
+    why: ValueProblem,
+    mut remedy: Remedy,
+) -> Stop {
+    if let Some(setting) = why.limit {
+        remedy = Remedy::implementation_limit(setting);
+    } else if let Some(action) = why.remedy.as_deref() {
+        remedy = if action.target().is_empty() && action.is_stated() {
+            remedy.stated()
+        } else {
+            action.clone()
+        };
+    }
     crate::stop::classified(
         "parameter-value-unsendable",
         Message::from("The ")
@@ -918,6 +1131,7 @@ pub(crate) fn value_unsendable(location: &str, name: &str, why: impl Into<ValueP
             .part(&why.message)
             .fixed("."),
         why.class,
+        remedy,
     )
     .with_limit(why.limit)
 }
@@ -1036,6 +1250,7 @@ pub(crate) fn expanded_path(
                     "segment, which would be removed, so it cannot be sent ",
                     "(OA31-068).",
                 )),
+            crate::Remedy::input("/path"),
         ));
     }
     Ok(Some(out.text))
@@ -1061,6 +1276,7 @@ impl PathWriter {
                 )
                 .value(self.limit)
                 .fixed(", so it cannot be sent."),
+                crate::Remedy::implementation_limit("limits.target_bytes"),
             ));
         }
         Ok(())
@@ -1462,7 +1678,8 @@ fn canonical<'v>(
                         .fixed(" out of ")
                         .value(quoted(parameter))
                         .fixed(" to send the remaining members"),
-                ),
+                )
+                .with_remedy(Remedy::input("").stated()),
                 None => ValueProblem::excluded(NESTED),
             },
         })?;
@@ -1604,6 +1821,7 @@ fn represented<'a>(
                 .fixed(". If the operation's input allows it, leave ")
                 .value(quoted(member))
                 .fixed(" out");
+            return Err(ValueProblem::from(why).with_remedy(Remedy::input("").stated()));
         }
         return Err(why.into());
     }
@@ -1703,6 +1921,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn duplicate_pointer_respects_input_budget() {
+        let input = JsonValue::parse(r#"{"body":{"a/b~c":[{"x":1,"x":2}]}}"#).unwrap();
+        let Stop::Refused(duplicate) = duplicate_name(input.view(), &Limits::default()) else {
+            panic!("expected a duplicate-name refusal");
+        };
+        assert_eq!(duplicate.code(), "input-duplicate-name");
+        assert_eq!(duplicate.remedy().target(), "/body/a~1b~0c/0/x");
+
+        let siblings = vec!["[]"; 2_000].join(",");
+        let long = "a".repeat(1024);
+        let wide = JsonValue::parse(format!(
+            r#"{{"body":{{"{long}":[{siblings}],"d":{{"x":1,"x":2}}}}}}"#
+        ))
+        .unwrap();
+        let start = std::time::Instant::now();
+        assert_eq!(duplicate_pointer(wide.view()), "/body/d/x");
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+
+        for (limits, setting) in [
+            (
+                Limits {
+                    nodes: 3,
+                    ..Limits::default()
+                },
+                "limits.nodes",
+            ),
+            (
+                Limits {
+                    document_bytes: 8,
+                    ..Limits::default()
+                },
+                "limits.document_bytes",
+            ),
+        ] {
+            let Stop::Refused(limit) = duplicate_name(input.view(), &limits) else {
+                panic!("expected an input-limit refusal");
+            };
+            assert_eq!(limit.code(), "input-limit");
+            assert_eq!(limit.remedy().target(), setting);
+        }
+    }
+
+    #[test]
     fn required_parameters_are_checked_in_linear_work() {
         use crate::{Kind, Options, analysis};
         // A target requiring 2,000 query parameters, all supplied, under a host that raises
@@ -1738,7 +1999,7 @@ mod tests {
             .collect();
         let input =
             JsonValue::parse(serde_json_compat::json!({"query": query}).to_string()).unwrap();
-        let native = identity(Some(&input)).unwrap();
+        let native = identity(Some(&input), &Limits::default()).unwrap();
         let limits = Limits {
             reference_steps: N,
             ..Limits::default()
@@ -1761,7 +2022,7 @@ mod tests {
     fn native(map: &str, input: Option<&str>) -> (Vec<(String, String, String)>, Option<String>) {
         let map = JsonValue::parse(map).unwrap();
         let input = input.map(|i| JsonValue::parse(i).unwrap());
-        let native = mapped(map.view(), input.as_ref()).unwrap();
+        let native = mapped(map.view(), input.as_ref(), &Limits::default()).unwrap();
         (
             native
                 .parameters
@@ -1862,7 +2123,7 @@ mod tests {
             .unwrap();
         let input =
             JsonValue::parse(format!(r#"{{"path":{{"id":"{}"}}}}"#, "a".repeat(64))).unwrap();
-        let native = identity(Some(&input)).unwrap();
+        let native = identity(Some(&input), &Limits::default()).unwrap();
         let limits = Limits {
             target_bytes: 4096,
             ..Limits::default()
@@ -1959,7 +2220,7 @@ mod tests {
             let profile = unit.profile.as_ref().unwrap();
             for value in values {
                 let input = JsonValue::parse(format!(r#"{{"path":{{"p":{value}}}}}"#)).unwrap();
-                let native = identity(Some(&input)).unwrap();
+                let native = identity(Some(&input), &Limits::default()).unwrap();
                 let control = std::sync::atomic::AtomicBool::new(false);
                 // A value the adapter refuses before expanding, such as an empty `simple`
                 // expansion, is not expanded at all.

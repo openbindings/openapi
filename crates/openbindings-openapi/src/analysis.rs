@@ -1,5 +1,5 @@
 use crate::Message;
-use crate::{Error, ErrorKind, Kind, Options, check, json};
+use crate::{Error, ErrorKind, Kind, Options, Remedy, check, json};
 use dynamic_openapi_client::{
     Cancellation, Diagnostic, Document, Operation, ParameterLocation,
     diagnostics::{Code, DiagnosticReason, LimitKind},
@@ -932,20 +932,40 @@ impl Prepared {
 /// names begin `x-`, which carry no meaning. Any other member makes the data not valid
 /// under the kind.
 fn source_members(value: JsonRef<'_>) -> Result<(), Error> {
-    let members = value
-        .members()
-        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "expected-object"))?;
+    let members = value.members().ok_or_else(|| {
+        Error::new(
+            ErrorKind::InvalidInput,
+            "expected-object",
+            crate::Remedy::source_data(""),
+        )
+    })?;
     let mut names = BTreeSet::new();
-    for member in members {
-        let name = member
-            .name
-            .as_str()
-            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "invalid-member-name"))?;
+    for (index, member) in members.enumerate() {
+        let name = member.name.as_str().ok_or_else(|| {
+            Error::new(ErrorKind::InvalidInput, "invalid-member-name", Remedy::source_data("").stated())
+                .with_message(Message::from("Source data member ")
+                    .value(index + 1)
+                    .fixed(" has an unpaired surrogate in its name (OA31-010). Replace it with a Unicode scalar value."))
+        })?;
         if !names.insert(name) {
-            return Err(Error::new(ErrorKind::InvalidInput, "duplicate-member"));
+            let pointer = format!("/{}", crate::request::pointer_token(name));
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "duplicate-member",
+                Remedy::source_data(pointer.clone()).stated(),
+            )
+            .with_message(
+                Message::from("Source data repeats ")
+                    .value(crate::stop::quoted(&pointer))
+                    .fixed(" (OA31-010). Keep one occurrence."),
+            ));
         }
         if !matches!(name, "document" | "location") && !name.starts_with("x-") {
-            return Err(Error::new(ErrorKind::InvalidInput, "undefined-member"));
+            let pointer = format!("/{}", crate::request::pointer_token(name));
+            return Err(Error::new(ErrorKind::InvalidInput, "undefined-member", Remedy::source_data(pointer.clone()).stated())
+                .with_message(Message::from("Source data member ")
+                    .value(crate::stop::quoted(&pointer))
+                    .fixed(" is undefined (OA31-010). Remove it or use an x- member for extension data.")));
         }
     }
     Ok(())
@@ -953,7 +973,13 @@ fn source_members(value: JsonRef<'_>) -> Result<(), Error> {
 /// The entry document's text: a string's decoded text, or an embedded object's own
 /// exact JSON text. The object is never re-serialized, so its numbers stay exact.
 fn document_text(document: JsonRef<'_>) -> Result<&str, Error> {
-    let invalid = || Error::new(ErrorKind::InvalidInput, "document-invalid");
+    let invalid = || {
+        Error::new(
+            ErrorKind::InvalidInput,
+            "document-invalid",
+            crate::Remedy::source_data("/document"),
+        )
+    };
     match document.kind() {
         JsonKind::String => document.as_str().ok_or_else(invalid),
         JsonKind::Object => Ok(document.text()),
@@ -1252,7 +1278,13 @@ pub(crate) fn admit(
                             && u.authority().is_none_or(|a| a.userinfo().is_none())
                     })
                 })
-                .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "location-invalid"))
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::InvalidInput,
+                        "location-invalid",
+                        crate::Remedy::source_data("/location"),
+                    )
+                })
         })
         .transpose()?;
     let embedded = data.get("document");
@@ -1262,10 +1294,20 @@ pub(crate) fn admit(
         options
             .location_documents
             .get(uri)
-            .ok_or_else(|| Error::new(ErrorKind::Unsupported, "document-retrieval-unimplemented"))?
+            .ok_or_else(|| {
+                let uri = safe_resource_uri(uri);
+                Error::new(ErrorKind::Unsupported, "document-retrieval-unimplemented", Remedy::resource(uri.to_owned()).stated())
+                    .with_message(Message::from("Source location ")
+                        .value(crate::stop::quoted(uri))
+                        .fixed(" has no supplied entry document. Supply the original bytes for that URI or embed the entry document as document."))
+            })?
             .as_ref()
     } else {
-        return Err(Error::new(ErrorKind::InvalidInput, "document-required"));
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "document-required",
+            crate::Remedy::source_data("/document").stated(),
+        ));
     };
     // The kinds follow at most 20 redirects; a lower host setting still applies. Every
     // request prepared from this document, and every hop it leads to, keeps this limit.
@@ -1276,6 +1318,23 @@ pub(crate) fn admit(
         if embedded.is_none() && error.kind() == ErrorKind::InvalidInput {
             error.code = "location-document-unusable";
             error.refusal_class = Some(crate::RefusalClass::Unusable);
+            if let Some(uri) = location {
+                let uri = safe_resource_uri(uri);
+                let cause = error.message.take().unwrap_or_default();
+                error.message = Some(
+                    Message::from("The entry document supplied for ")
+                        .value(crate::stop::quoted(uri))
+                        .fixed(" has a load defect. ")
+                        .part(&cause),
+                );
+                let remedy = Remedy::resource(uri.to_owned());
+                let remedy = if error.remedy().is_some_and(Remedy::is_stated) {
+                    remedy.stated()
+                } else {
+                    remedy
+                };
+                error.remedy = Some(Box::new(remedy));
+            }
         }
         error
     };
@@ -1283,8 +1342,13 @@ pub(crate) fn admit(
     // `location` is the entry document's identity and the base of its relative references
     // and relative server URLs. An absolute URI the client cannot use is unsupported.
     let input = match location {
-        Some(uri) => ResourceInput::at(uri, bytes)
-            .map_err(|_| Error::new(ErrorKind::Unsupported, "location-unsupported"))?,
+        Some(uri) => ResourceInput::at(uri, bytes).map_err(|_| {
+            Error::new(
+                ErrorKind::Unsupported,
+                "location-unsupported",
+                crate::Remedy::source_data("/location").stated(),
+            )
+        })?,
         None => ResourceInput::anonymous(bytes),
     };
     // The client reads every YAML scalar key as its text (OA31-012, OA30-008).
@@ -1293,24 +1357,71 @@ pub(crate) fn admit(
         .add_with_cancellation(input, cancellation)
         .map_err(|diagnostic| {
             stopped(&diagnostic, "document-limit").unwrap_or_else(|| {
-                entry_error(Error::new(ErrorKind::InvalidInput, "document-admission"))
+                let (cause, target) = admission_cause(&diagnostic, "The entry document", "");
+                entry_error(
+                    Error::new(
+                        ErrorKind::InvalidInput,
+                        "document-admission",
+                        Remedy::description(target),
+                    )
+                    .with_message(cause.fixed(" (OA31-012, OA30-008).")),
+                )
             })
         })?;
-    for resource in &options.resources {
+    for (index, resource) in options.resources.iter().enumerate() {
         check(control)?;
         builder
             .add_with_cancellation(resource.clone(), cancellation)
-            .map_err(|diagnostic| admission_failure(&diagnostic, "resource-admission"))?;
+            .map_err(|diagnostic| resource_admission(&diagnostic, index, ErrorKind::Unreadable))?;
     }
     let document = builder
         .build_with_cancellation(entry, cancellation)
         .map_err(|diagnostic| admission_failure(&diagnostic, "graph-admission"))?;
     // A document that is not OpenAPI of the kind's minor version is outside the kind.
-    if document.edition().ok() != Some(kind.edition()) {
-        return Err(entry_error(Error::new(
-            ErrorKind::InvalidInput,
-            "unqualified-description",
-        )));
+    let edition = document.edition();
+    if edition.as_ref().ok() != Some(&kind.edition()) {
+        use dynamic_openapi_client::diagnostics::VersionReason;
+        let declared_kind = Kind::ALL
+            .into_iter()
+            .find(|known| edition.as_ref().ok() == Some(&known.edition()));
+        let mut cause = match edition.err().as_ref().and_then(Diagnostic::reason) {
+            Some(DiagnosticReason::Version(VersionReason::Missing)) => {
+                Message::from("The entry document lacks /openapi")
+            }
+            Some(DiagnosticReason::Version(VersionReason::Conflicting)) => {
+                Message::from("The entry document declares both /openapi and /swagger")
+            }
+            Some(DiagnosticReason::Version(VersionReason::Malformed)) => {
+                Message::from("The entry document has a malformed version at /openapi")
+            }
+            _ => match document.root().get("openapi") {
+                Some(value) => Message::from("The entry document declares ")
+                    .value(crate::stop::quoted(value.as_str().unwrap_or_default()))
+                    .fixed(" at /openapi"),
+                None => Message::from("The entry document declares a Swagger version at /swagger"),
+            },
+        };
+        if let Some(declared_kind) = declared_kind {
+            cause = cause
+                .fixed(". Use source kind ")
+                .fixed(declared_kind.label())
+                .fixed(" or supply a description of kind ");
+        } else {
+            cause = cause.fixed(". A 3.0 description takes local.openapi-3.0.r3 and a 3.1 description takes local.openapi-3.1.r3. Supply a description of kind ");
+        }
+        cause = cause.fixed(kind.label()).fixed(if embedded.is_none() {
+            " for that URI."
+        } else {
+            "."
+        });
+        return Err(entry_error(
+            Error::new(
+                ErrorKind::InvalidInput,
+                "unqualified-description",
+                Remedy::description("").stated(),
+            )
+            .with_message(cause),
+        ));
     }
     let document = referenced_objects(document, kind, options, control, cancellation)?;
     Ok(Arc::new(SourceGraph {
@@ -1447,9 +1558,13 @@ pub(crate) fn prepare_operations(
             .saturating_add(profile.as_ref().map_or(0, Profile::retained_bytes))
             .saturating_add(metadata.retained_bytes())
             .saturating_add(512);
-        remaining = remaining
-            .checked_sub(cost)
-            .ok_or_else(|| Error::new(ErrorKind::Limit, "result-limit"))?;
+        remaining = remaining.checked_sub(cost).ok_or_else(|| {
+            Error::new(
+                ErrorKind::Limit,
+                "result-limit",
+                crate::Remedy::implementation_limit("result_bytes"),
+            )
+        })?;
         if target.is_none() {
             names.push((method, value.get("operationId")));
         }
@@ -1484,7 +1599,13 @@ pub(crate) fn prepare_operations(
         remaining = remaining
             .checked_sub(key.as_ref().map_or(0, String::len))
             .and_then(|n| n.checked_sub(note.as_ref().map_or(0, String::len)))
-            .ok_or_else(|| Error::new(ErrorKind::Limit, "result-limit"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Limit,
+                    "result-limit",
+                    crate::Remedy::implementation_limit("result_bytes"),
+                )
+            })?;
         unit.key = key;
         unit.key_note = note;
     }
@@ -1508,9 +1629,13 @@ pub(crate) fn prepare_operations(
         if paths.len() > 1 {
             check(control)?;
             let names = Message::list(paths.into_iter().map(crate::stop::quoted), ", ");
-            remaining = remaining
-                .checked_sub(names.len())
-                .ok_or_else(|| Error::new(ErrorKind::Limit, "result-limit"))?;
+            remaining = remaining.checked_sub(names.len()).ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Limit,
+                    "result-limit",
+                    crate::Remedy::implementation_limit("result_bytes"),
+                )
+            })?;
             conflicts.insert(template, names.into());
         }
     }
@@ -1603,10 +1728,96 @@ pub(crate) fn uppercase_escapes(path: &str) -> String {
 /// A client limit or reference failure can be classified even when reported under a
 /// shared admission code. Other client diagnoses can describe several kind conditions.
 fn admission_failure(diagnostic: &Diagnostic, code: &'static str) -> Error {
-    cancelled(diagnostic).unwrap_or_else(|| Error {
-        refusal_class: declaration_class(diagnostic),
-        ..Error::new(ErrorKind::Unreadable, code)
+    stopped(diagnostic, code).unwrap_or_else(|| {
+        let (cause, pointer) = admission_cause(diagnostic, "The description graph", "");
+        let remedy = diagnostic
+            .resource_need()
+            .and_then(|need| need.requested_uri())
+            .map_or_else(
+                || Remedy::description(pointer),
+                |uri| Remedy::resource(safe_resource_uri(uri).to_owned()),
+            );
+        Error {
+            refusal_class: declaration_class(diagnostic),
+            ..Error::new(ErrorKind::Unreadable, code, remedy).with_message(cause.fixed("."))
+        }
     })
+}
+
+pub(crate) fn resource_admission(diagnostic: &Diagnostic, index: usize, kind: ErrorKind) -> Error {
+    stopped(diagnostic, "resource-admission").unwrap_or_else(|| {
+        let target = format!("/resources/{index}");
+        let (cause, pointer) = admission_cause(diagnostic, "The supplied resource", &target);
+        Error::new(kind, "resource-admission", Remedy::description(pointer))
+            .with_message(cause.fixed("."))
+    })
+}
+
+fn admission_cause(
+    diagnostic: &Diagnostic,
+    subject: &'static str,
+    fallback: &str,
+) -> (Message, String) {
+    let failure = match diagnostic.code() {
+        Code::InvalidUtf8 => "contains invalid UTF-8",
+        Code::InvalidJson => "has malformed JSON",
+        Code::InvalidYaml => "has malformed YAML",
+        Code::UnsupportedYaml => "uses an excluded YAML construct",
+        Code::UnsupportedString => "contains a string with an unpaired surrogate",
+        Code::DuplicateMember => "repeats a member name",
+        Code::IdentityCollision => "uses a resource identity already assigned to different bytes",
+        Code::IncompleteDiscovery => "has unresolved resource references",
+        Code::AmbiguousReference => "has a reference with more than one target",
+        Code::MissingReference => "has a reference whose target is absent",
+        Code::WrongReferenceKind => "has a reference to the wrong OpenAPI object kind",
+        Code::InvalidReference => "has a malformed reference",
+        Code::ReferenceCycle => "has a cycle of OpenAPI references",
+        Code::MissingResourceBase => "has a relative reference with no base URI",
+        Code::ResourceLayoutRequired => {
+            "needs a resource layout for the expected OpenAPI object kind"
+        }
+        Code::ResourceUnavailable => "requires resource bytes that have not been supplied",
+        Code::ConflictingObjectContext => {
+            "assigns incompatible OpenAPI object kinds to one declaration"
+        }
+        Code::ReferencedEditionMismatch => {
+            "references a declaration from an incompatible OpenAPI edition"
+        }
+        Code::InvalidResourceUri => "has a resource URI that does not meet admission rules",
+        Code::UnsupportedVersion => "declares an OpenAPI version the adapter does not implement",
+        Code::InvalidDeclaration => "has a declaration with invalid structure or missing fields",
+        Code::UnsupportedSchema => "uses schema semantics outside the implemented dialect",
+        _ => {
+            return (
+                Message::from(subject).fixed(": ").value(diagnostic),
+                fallback.to_owned(),
+            );
+        }
+    };
+    let mut cause = Message::from(subject).fixed(" ").fixed(failure);
+    if let Some(DiagnosticReason::YamlSyntax { message }) = diagnostic.reason() {
+        cause = cause.fixed(": ").value(message);
+    }
+    let mut pointer = fallback.to_owned();
+    if let Some(at) = diagnostic.location() {
+        pointer.push_str(&at.pointer);
+        if !pointer.is_empty() {
+            cause = cause.fixed(" at ").value(crate::stop::quoted(&pointer));
+        }
+        cause = cause
+            .fixed(" (bytes ")
+            .value(at.start)
+            .fixed(" through ")
+            .value(at.end)
+            .fixed(")");
+    } else if !pointer.is_empty() {
+        cause = cause.fixed(" at ").value(crate::stop::quoted(&pointer));
+    }
+    (cause, pointer)
+}
+
+fn safe_resource_uri(uri: &str) -> &str {
+    uri.split_once('?').map_or(uri, |(resource, _)| resource)
 }
 
 pub(crate) fn declaration_class(diagnostic: &Diagnostic) -> Option<crate::RefusalClass> {
@@ -1626,17 +1837,41 @@ pub(crate) fn declaration_class(diagnostic: &Diagnostic) -> Option<crate::Refusa
 /// exhausted budget, as this adapter's operational failure with the fixed `code`, or the
 /// caller's cancellation. `None` for any other.
 pub(crate) fn stopped(diagnostic: &Diagnostic, code: &'static str) -> Option<Error> {
-    match diagnostic.code() {
-        Code::Limit => Some(Error {
-            limit: crate::diagnostic::client_limit(diagnostic),
-            ..Error::new(ErrorKind::Limit, code)
-        }),
-        _ => cancelled(diagnostic),
+    if diagnostic.code() != Code::Limit {
+        return cancelled(diagnostic);
     }
+    let setting = crate::diagnostic::client_limit(diagnostic);
+    if let (
+        Some(setting),
+        Some(DiagnosticReason::Limit {
+            maximum, actual, ..
+        }),
+    ) = (setting, diagnostic.reason())
+    {
+        return Some(Error {
+            refusal_class: Some(crate::RefusalClass::NotSupported),
+            ..Error::limited(code, setting, "description analysis", *maximum, *actual)
+        });
+    }
+    let (cause, remedy) = if diagnostic.setting() == Some("source_identities") {
+        (
+            "The client exhausted its source identifier counter (the maximum platform-sized unsigned integer) while assigning the description an identity.",
+            Remedy::implementation("additional source identities"),
+        )
+    } else {
+        (
+            "A client resource bound stopped description analysis. The client did not identify which resource was exhausted.",
+            Remedy::implementation("description analysis with named resource bounds"),
+        )
+    };
+    Some(Error {
+        refusal_class: Some(crate::RefusalClass::NotSupported),
+        ..Error::new(ErrorKind::Limit, code, remedy).with_message(cause.into())
+    })
 }
 /// A client diagnostic of the caller's cancellation, as this adapter's.
 fn cancelled(diagnostic: &Diagnostic) -> Option<Error> {
-    (diagnostic.code() == Code::Cancelled).then(|| Error::new(ErrorKind::Cancelled, "cancelled"))
+    (diagnostic.code() == Code::Cancelled).then(Error::cancelled)
 }
 /// The caller's cancellation in the two forms an analysis observes: checked between the
 /// adapter's own steps, and the client token that follows it into the client's stages.
@@ -1653,6 +1888,7 @@ pub(crate) struct ProfileFailure {
     pub code: &'static str,
     pub message: Option<Arc<Message>>,
     pub rule: Option<&'static str>,
+    pub remedy: Option<Box<Remedy>>,
 }
 impl From<&'static str> for ProfileFailure {
     fn from(code: &'static str) -> Self {
@@ -1661,7 +1897,18 @@ impl From<&'static str> for ProfileFailure {
             class: crate::stop::default_class(code),
             message: None,
             rule: None,
+            remedy: None,
         }
+    }
+}
+
+impl ProfileFailure {
+    fn explained(code: &'static str, cause: Message, remedy: Remedy) -> NoProfile {
+        NoProfile::Unsupported(Self {
+            message: Some(Arc::new(cause)),
+            remedy: Some(Box::new(remedy)),
+            ..code.into()
+        })
     }
 }
 
@@ -1687,7 +1934,14 @@ fn profile(
     stop: Stop<'_>,
 ) -> Result<Profile, NoProfile> {
     if !operation.path().is_ascii() {
-        return Err("literal-unicode-path-unimplemented".into());
+        let path = operation.path();
+        let pointer = format!("/paths/{}", crate::request::pointer_token(path));
+        return Err(ProfileFailure::explained(
+            "literal-unicode-path-unimplemented",
+            Message::from("The Paths key ").value(crate::stop::quoted(path))
+                .fixed(" contains literal non-ASCII text. Use percent-encoded UTF-8 in the Paths key and binding path."),
+            Remedy::description(pointer).stated(),
+        ));
     }
     // A Paths key holding a `.` or `..` segment, plain or percent-encoded, or a `\`, makes
     // its targets unusable: the URL Standard's parser would remove the segment or read the
@@ -1859,12 +2113,41 @@ fn profile(
         }
         if trace && matches!(location, "header" | "cookie") {
             if param.required() {
-                return Err(TRACE_UNSENDABLE.into());
+                return Err(ProfileFailure::explained(
+                    TRACE_UNSENDABLE,
+                    Message::from("TRACE cannot send the required ")
+                        .value(location)
+                        .fixed(" parameter ")
+                        .value(crate::stop::quoted(param.name()))
+                        .fixed(" (OA31-109)."),
+                    Remedy::description(raw.location().pointer),
+                ));
             }
             unsent((location, name.clone()), UNSENT_TRACE);
         }
         if let Some(declared) = raw.get("content") {
-            match representation(&declared)? {
+            match representation(&declared).map_err(|failure| {
+                if let NoProfile::Unsupported(_) = failure {
+                    let keys = declared
+                        .members()
+                        .into_iter()
+                        .flatten()
+                        .map(|(key, _)| crate::stop::quoted(key));
+                    ProfileFailure::explained(
+                        "parameter-representation-unimplemented",
+                        Message::from("The ")
+                            .value(location)
+                            .fixed(" parameter ")
+                            .value(crate::stop::quoted(param.name()))
+                            .fixed(" declares content under ")
+                            .part(&Message::list(keys, ", "))
+                            .fixed(", which this implementation cannot serialize for a parameter."),
+                        Remedy::implementation("the declared parameter media"),
+                    )
+                } else {
+                    failure
+                }
+            })? {
                 Ok(representation) => {
                     content.insert((location, name.clone()), Some(representation));
                 }
@@ -1882,7 +2165,23 @@ fn profile(
                 }
             }
         } else if !styled {
-            return Err("parameter-representation-unimplemented".into());
+            let mut message = Message::from("The ")
+                .value(location)
+                .fixed(" parameter ")
+                .value(crate::stop::quoted(param.name()))
+                .fixed(" declares ");
+            message = match style.as_deref() {
+                Some(style) => message
+                    .fixed("style ")
+                    .value(crate::stop::quoted(style))
+                    .fixed(", which is undefined for that parameter location (OA31-023)."),
+                None => message.fixed("a style that is not a string (OA31-023)."),
+            };
+            return Err(ProfileFailure::explained(
+                DECLARATION_UNUSABLE,
+                message,
+                Remedy::description(format!("{}/style", raw.location().pointer)),
+            ));
         }
         let explode = raw.get("explode").and_then(|v| v.as_bool());
         // `allowReserved` applies to query parameters only (OA31-065); elsewhere it changes
@@ -1991,11 +2290,25 @@ fn profile(
                 Method::Get | Method::Head | Method::Delete | Method::Options | Method::Trace
             )
     });
-    if trace
-        && (request_body.is_some_and(|b| b.required)
-            || (!security.is_empty() && security.iter().all(|a| !a.schemes.is_empty())))
-    {
-        return Err(TRACE_UNSENDABLE.into());
+    if trace {
+        if let Some(body) = request_body.filter(|body| body.required) {
+            return Err(ProfileFailure::explained(
+                TRACE_UNSENDABLE,
+                "TRACE declares a required request body. TRACE cannot send content (OA31-109)."
+                    .into(),
+                Remedy::description(body.declaration.target.location().pointer),
+            ));
+        }
+        if !security.is_empty()
+            && security
+                .iter()
+                .all(|alternative| !alternative.schemes.is_empty())
+        {
+            return Err(ProfileFailure::explained(TRACE_UNSENDABLE,
+                "Every security alternative for TRACE requires credentials. TRACE cannot send credentials (OA31-109).".into(),
+                Remedy::description(format!("{}/security", operation.value().location().pointer)),
+            ));
+        }
     }
     let body = request_body
         .map(|body| {
@@ -2107,7 +2420,7 @@ pub(crate) fn unusable_parameter(
     operation: &Operation,
     reason: &str,
     control: &dyn WorkControl,
-) -> Result<Option<(&'static str, Message)>, Error> {
+) -> Result<Option<(&'static str, Message, String)>, Error> {
     use crate::stop::quoted;
     if !matches!(
         reason,
@@ -2140,7 +2453,11 @@ pub(crate) fn unusable_parameter(
                         .fixed(" cannot be sent because ")
                         .fixed(UNSENT_DEEP_OBJECT.why)
                         .fixed(".");
-                    return Ok(Some((UNSENT_DEEP_OBJECT.rule, said)));
+                    return Ok(Some((
+                        UNSENT_DEEP_OBJECT.rule,
+                        said,
+                        raw.location().pointer,
+                    )));
                 }
                 Some("spaceDelimited" | "pipeDelimited") if explode => return Ok(None),
                 _ => continue,
@@ -2158,7 +2475,11 @@ pub(crate) fn unusable_parameter(
                 .fixed(" cannot be sent: ")
                 .fixed(why.why)
                 .fixed(".");
-                return Ok(Some((why.rule, said)));
+                return Ok(Some((
+                    why.rule,
+                    said,
+                    param.resolved().target.location().pointer,
+                )));
             }
         } else if param.required()
             && let Some(declared) = param.resolved().target.get("content")
@@ -2171,7 +2492,11 @@ pub(crate) fn unusable_parameter(
                 .fixed(" cannot be sent because ")
                 .fixed(why.why)
                 .fixed(".");
-            return Ok(Some((why.rule, said)));
+            return Ok(Some((
+                why.rule,
+                said,
+                param.resolved().target.location().pointer,
+            )));
         }
     }
     Ok(None)
@@ -2449,7 +2774,7 @@ pub(crate) fn unusable_security(
     operation: &Operation,
     reason: &str,
     control: &dyn WorkControl,
-) -> Result<Option<Message>, Error> {
+) -> Result<Option<(Message, String)>, Error> {
     use crate::stop::quoted;
     check(control)?;
     let Ok(d) = operation.describe() else {
@@ -2481,10 +2806,41 @@ pub(crate) fn unusable_security(
     }
     let mut seen = BTreeSet::new();
     let mut said = Vec::new();
+    let mut pointer = None;
     for (alternative, defects) in &security {
         check(control)?;
         if !seen.insert(alternative.schemes.keys().collect::<Vec<_>>()) {
             continue;
+        }
+        if pointer.is_none() {
+            pointer = defects.iter().find_map(|defect| {
+                let scheme = match defect {
+                    Defect::Excluded(name, _)
+                    | Defect::Certificate(name)
+                    | Defect::Undefined30(name)
+                    | Defect::Undefined(name)
+                    | Defect::KeyName(name)
+                    | Defect::KeyHeader(name, _) => name,
+                    Defect::Parameter(location, name) => {
+                        let name = if *location == "header" {
+                            name.to_ascii_lowercase()
+                        } else {
+                            name.clone()
+                        };
+                        let parameter = declared.get(&(*location, name))?;
+                        return d
+                            .parameters
+                            .iter()
+                            .find(|p| p.name() == *parameter)
+                            .map(|p| p.resolved().target.location().pointer);
+                    }
+                    Defect::Shared(_, _) => alternative.schemes.keys().next()?,
+                };
+                Some(format!(
+                    "/components/securitySchemes/{}",
+                    crate::request::pointer_token(scheme)
+                ))
+            });
         }
         let names = Message::list(alternative.schemes.keys().map(|n| quoted(n)), " and ");
         let phrases: Vec<Message> = defects.iter().map(Defect::phrase).collect();
@@ -2495,11 +2851,12 @@ pub(crate) fn unusable_security(
                 .part(&Message::join(phrases, ", and ")),
         );
     }
-    Ok(Some(
+    Ok(Some((
         Message::default()
             .part(&Message::join(said, "; "))
             .fixed("."),
-    ))
+        pointer.unwrap_or_else(|| "/components/securitySchemes".into()),
+    )))
 }
 
 /// Header names an API key cannot be sent at: connection-specific fields, framing and
@@ -2654,6 +3011,19 @@ mod tests {
             ] {
                 let error = admission_failure(&Diagnostic::new(diagnosis), code);
                 assert_eq!((error.code(), error.refusal_class), (code, class));
+                assert_eq!(
+                    error.remedy().unwrap().kind(),
+                    if diagnosis == Code::Limit {
+                        "implementation"
+                    } else {
+                        "description"
+                    }
+                );
+                assert!(error.to_string().contains(match diagnosis {
+                    Code::Limit => "did not identify which resource was exhausted",
+                    Code::MissingReference => "whose target is absent",
+                    _ => "requires resource bytes that have not been supplied",
+                }));
             }
         }
     }

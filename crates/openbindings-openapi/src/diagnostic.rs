@@ -1,6 +1,6 @@
 //! Local evidence from a failed invocation.
-use crate::Message;
 use crate::{Diagnostic, Refusal, RefusalClass, ResponseDiagnostics};
+use crate::{Message, Remedy};
 use std::{error::Error, fmt};
 
 /// Why this invocation failed, reported through the SDK's invocation control.
@@ -19,13 +19,13 @@ pub struct OpenApiDiagnostic {
 #[derive(Debug)]
 enum Reason {
     Refusal(Refusal),
-    Failure(Message),
+    Failure(Message, Remedy),
 }
 
 impl OpenApiDiagnostic {
-    pub(crate) fn failure(sentence: Message) -> Self {
+    pub(crate) fn failure(sentence: Message, remedy: Remedy) -> Self {
         Self {
-            reason: Reason::Failure(sentence),
+            reason: Reason::Failure(remedy.render(sentence), remedy),
             cause: None,
             response: None,
             response_reason: None,
@@ -44,10 +44,24 @@ impl OpenApiDiagnostic {
             }
             None => "The transport did not send the request.".into(),
         };
+        let remedy = outcome.error().map_or_else(
+            || Remedy::implementation("dispatch diagnostics"),
+            |cause| transport_remedy(cause, false),
+        );
         let mut why = if first_request {
-            Refusal::new("transport-refused", sentence).into()
+            let mut refusal = Refusal::new("transport-refused", sentence, remedy);
+            if outcome.error().is_some_and(|cause| {
+                matches!(
+                    cause.code(),
+                    crate::diagnostics::Code::CredentialOrigin
+                        | crate::diagnostics::Code::InvalidDestination
+                )
+            }) {
+                refusal.set_class(crate::RefusalClass::CannotBeSent);
+            }
+            refusal.into()
         } else {
-            Self::failure(sentence)
+            Self::failure(sentence, remedy)
         };
         why.limit = outcome.error().and_then(client_limit);
         why.cause = outcome.error().cloned().map(Box::new);
@@ -101,16 +115,36 @@ impl OpenApiDiagnostic {
                     .fixed(".")
             }
         };
-        let mut why = Self::failure(sentence);
+        let remedy = match outcome.host_error_detail() {
+            Some("DNS resolution failed") => Remedy::service("the destination's DNS records"),
+            Some("connection refused") => Remedy::service("the destination's listener"),
+            Some("TLS establishment failed") => {
+                Remedy::service("the destination's TLS configuration")
+            }
+            Some("connection or TLS establishment failed") => {
+                Remedy::service("the destination's connection and TLS configuration")
+            }
+            Some("request deadline exceeded") => Remedy::service("the destination's response time"),
+            Some("response body deadline exceeded") => {
+                Remedy::service("the response body delivery time")
+            }
+            Some(
+                "the connection closed before the whole body arrived"
+                | "response body delivery failed",
+            ) => Remedy::service("the response body delivery"),
+            _ => transport_remedy(&cause, true),
+        };
+        let mut why = Self::failure(sentence, remedy);
         why.limit = client_limit(&cause);
         why.cause = Some(Box::new(cause));
         Some(why)
     }
 
-    pub(crate) fn stopped_redirect(&mut self, reason: &Message) {
-        if let Reason::Failure(sentence) = &mut self.reason {
-            sentence.push_str(" ");
-            sentence.push(reason);
+    /// The action a host can take after this diagnostic.
+    pub fn remedy(&self) -> &Remedy {
+        match &self.reason {
+            Reason::Refusal(refusal) => refusal.remedy(),
+            Reason::Failure(_, remedy) => remedy,
         }
     }
 
@@ -119,7 +153,7 @@ impl OpenApiDiagnostic {
     pub fn message_spans(&self) -> Option<&[crate::MessageSpan]> {
         match &self.reason {
             Reason::Refusal(r) => r.message_spans(),
-            Reason::Failure(sentence) => Some(sentence.spans()),
+            Reason::Failure(sentence, _) => Some(sentence.spans()),
         }
     }
 
@@ -135,7 +169,7 @@ impl OpenApiDiagnostic {
     pub fn refusal(&self) -> Option<&Refusal> {
         match &self.reason {
             Reason::Refusal(reason) => Some(reason),
-            Reason::Failure(_) => None,
+            Reason::Failure(..) => None,
         }
     }
 
@@ -182,7 +216,7 @@ impl fmt::Display for OpenApiDiagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.reason {
             Reason::Refusal(r) => f.write_str(r.message().unwrap_or(r.code())),
-            Reason::Failure(sentence) => f.write_str(sentence),
+            Reason::Failure(sentence, _) => f.write_str(sentence),
         }
     }
 }
@@ -190,6 +224,81 @@ impl fmt::Display for OpenApiDiagnostic {
 impl Error for OpenApiDiagnostic {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         self.cause.as_deref().map(|cause| cause as _)
+    }
+}
+
+fn transport_remedy(cause: &Diagnostic, dispatched: bool) -> Remedy {
+    use crate::diagnostics::{Code, DiagnosticReason, HostRefusal, RedirectRefusal};
+    if let Some(setting) = client_limit(cause) {
+        return Remedy::implementation_limit(setting);
+    }
+    match cause.reason() {
+        Some(DiagnosticReason::Host(HostRefusal::Configuration)) => {
+            return Remedy::implementation("TLS trust configuration").stated();
+        }
+        Some(DiagnosticReason::Host(HostRefusal::Redirects)) => {
+            return Remedy::implementation("explicit redirect handling");
+        }
+        Some(DiagnosticReason::Host(HostRefusal::AmbientAuth)) => {
+            return Remedy::implementation("requests without ambient authentication");
+        }
+        Some(DiagnosticReason::Host(
+            HostRefusal::ExactTargets | HostRefusal::EncodedDotSegment,
+        )) => return Remedy::implementation("exact request targets"),
+        Some(DiagnosticReason::Host(HostRefusal::ForbiddenHeader)) => {
+            return Remedy::implementation("the request header fields");
+        }
+        Some(DiagnosticReason::Host(HostRefusal::Replay)) => {
+            return Remedy::implementation("the request replay policy");
+        }
+        Some(DiagnosticReason::Host(HostRefusal::Method)) => {
+            return Remedy::implementation("the request method");
+        }
+        Some(DiagnosticReason::Host(HostRefusal::RequestBody)) => {
+            return Remedy::implementation("a body for the request method");
+        }
+        Some(DiagnosticReason::Redirect(
+            RedirectRefusal::Location | RedirectRefusal::Downgrade,
+        )) => return Remedy::service("the Location response field"),
+        Some(DiagnosticReason::Host(HostRefusal::Unavailable)) => {
+            return Remedy::implementation("the transport execution APIs");
+        }
+        Some(DiagnosticReason::Redirect(RedirectRefusal::HeaderDelivery)) => {
+            return Remedy::implementation("complete redirect response headers");
+        }
+        _ => {}
+    }
+    match cause.code() {
+        Code::EmptyBody if !dispatched => {
+            Remedy::implementation("consistent dispatch and response evidence")
+        }
+        Code::HostCapability => Remedy::implementation("faithful request dispatch"),
+        Code::InvalidHostEvidence | Code::IncompleteHeaders => {
+            Remedy::implementation("complete response metadata")
+        }
+        Code::OpaqueRedirect => Remedy::implementation("inspectable redirect responses"),
+        Code::CredentialOrigin => Remedy::context("/credentials"),
+        Code::InvalidDestination => Remedy::context("/server"),
+        Code::IncompleteBody => Remedy::service("the response body delivery"),
+        Code::TransportFailure if dispatched => Remedy::service("whether the request took effect"),
+        Code::TransportFailure => Remedy::service("the connection to the destination"),
+        Code::Limit => {
+            Remedy::implementation("transport diagnostics that identify the exhausted resource")
+        }
+        Code::Cancelled => Remedy::input("").stated(),
+        Code::InvalidHeader => Remedy::implementation("valid HTTP header fields"),
+        Code::InvalidMedia | Code::UnsupportedMedia => {
+            Remedy::service("the Content-Type response field")
+        }
+        Code::UnsupportedCoding => Remedy::service("the Content-Encoding response field"),
+        Code::EmptyBody
+        | Code::InvalidJson
+        | Code::InvalidUtf8
+        | Code::UnsupportedString
+        | Code::DuplicateMember
+        | Code::Deserialization => Remedy::service("the response body representation"),
+        Code::HttpStatus => Remedy::service("the reported HTTP status"),
+        _ => preparation_remedy(cause),
     }
 }
 
@@ -240,8 +349,13 @@ fn client_message(cause: &Diagnostic) -> Message {
         Code::TransportFailure => "the HTTP transport failed",
         Code::CredentialOrigin => "the credential is not authorized for this destination origin",
         Code::InvalidDestination => "the request target is not an admitted HTTP(S) destination",
-        Code::Limit => "a configured resource limit was exceeded",
-        Code::Cancelled => "the local operation was cancelled",
+        Code::Limit => {
+            "a configured resource limit was exceeded, with no resource dimension reported"
+        }
+        Code::EmptyBody => "the response body is empty",
+        Code::Cancelled => {
+            "the local operation was cancelled. Submit the invocation input again in a new attempt"
+        }
         _ => "the client could not complete the request",
     }
     .into()
@@ -249,10 +363,7 @@ fn client_message(cause: &Diagnostic) -> Message {
 
 /// The client reports the dimension even when it supplies no setting hint.
 pub(crate) fn client_limit(error: &Diagnostic) -> Option<&'static str> {
-    use crate::diagnostics::{Code, DiagnosticReason, LimitKind::*};
-    if error.code() == Code::Limit && error.setting() == Some("source_identities") {
-        return Some("source_identities");
-    }
+    use crate::diagnostics::{DiagnosticReason, LimitKind::*};
     let DiagnosticReason::Limit { kind, .. } = error.reason()? else {
         return None;
     };
@@ -284,4 +395,199 @@ pub(crate) fn client_limit(error: &Diagnostic) -> Option<&'static str> {
         Redirects => "limits.redirects",
         _ => return None,
     })
+}
+
+/// The declaration, caller election or client capability identified by a preparation error.
+pub(crate) fn preparation_remedy(cause: &Diagnostic) -> Remedy {
+    use crate::diagnostics::{Code, DiagnosticReason, SelectionKind};
+    use dynamic_openapi_client::form::FormReason;
+    if let Some(setting) = client_limit(cause) {
+        return Remedy::implementation_limit(setting);
+    }
+    let description = || {
+        Remedy::description(
+            cause
+                .location()
+                .map_or_else(String::new, |at| at.pointer.clone()),
+        )
+    };
+    let selected = match cause.context() {
+        Some(crate::diagnostics::DiagnosticContext::Selection { kind, .. }) => Some(*kind),
+        _ => match cause.reason() {
+            Some(DiagnosticReason::Selection(kind)) => Some(*kind),
+            _ => None,
+        },
+    };
+    if let Some(kind) = selected {
+        return match kind {
+            SelectionKind::Server => Remedy::context("/server/url"),
+            SelectionKind::ServerVariable => {
+                let member = match cause.context() {
+                    Some(crate::diagnostics::DiagnosticContext::Selection {
+                        key: Some(key),
+                        ..
+                    }) => Some(key.as_str()),
+                    _ => cause
+                        .setting()
+                        .and_then(|setting| setting.strip_prefix("server.variables.")),
+                };
+                member.map_or_else(
+                    || Remedy::context("/server/variables"),
+                    |key| {
+                        Remedy::context(format!(
+                            "/server/variables/{}",
+                            crate::request::pointer_token(key)
+                        ))
+                    },
+                )
+            }
+            SelectionKind::Media => Remedy::binding_data("/media"),
+            SelectionKind::Security => Remedy::context("/security"),
+            SelectionKind::BaseUrl => Remedy::context("/server/baseUrl"),
+        };
+    }
+    match cause.reason() {
+        Some(DiagnosticReason::Form(reason)) => {
+            return match reason {
+                FormReason::PartMediaRequired | FormReason::PartMediaMismatch => {
+                    Remedy::binding_data("/partMedia")
+                }
+                FormReason::UnknownField
+                | FormReason::DuplicateField
+                | FormReason::EmptyMultipart
+                | FormReason::InvalidMetadata
+                | FormReason::ValueShape => Remedy::input("/body"),
+                FormReason::UnresolvedShape => description(),
+                FormReason::UnsupportedStyle => Remedy::implementation("the declared form style"),
+                FormReason::UnsupportedCoding => {
+                    Remedy::implementation("the declared form content coding")
+                }
+                FormReason::StructuredMultipart => {
+                    Remedy::implementation("nested or positional multipart")
+                }
+                FormReason::UnsupportedHeader
+                | FormReason::FramingConflict
+                | FormReason::DuplicateMetadata => {
+                    Remedy::implementation("the declared multipart metadata")
+                }
+                _ => Remedy::implementation("the reported form serialization"),
+            };
+        }
+        Some(
+            DiagnosticReason::UnsupportedStyleCombination
+            | DiagnosticReason::MissingParameterValueDescription
+            | DiagnosticReason::UndefinedSecurityScheme
+            | DiagnosticReason::UnsupportedReferencePosition
+            | DiagnosticReason::IdentityCollision { .. },
+        ) => return description(),
+        Some(
+            DiagnosticReason::UnsupportedStyleValue
+            | DiagnosticReason::AmbiguousStyleDelimiter
+            | DiagnosticReason::UnknownParameter
+            | DiagnosticReason::DuplicateParameter,
+        ) => {
+            return Remedy::input("");
+        }
+        _ => {}
+    }
+    match cause.code() {
+        Code::UnsupportedSchema => Remedy::implementation("the selected schema dialect"),
+        Code::UnsupportedParameter => {
+            Remedy::implementation("the declared parameter serialization")
+        }
+        Code::UnsupportedMedia => Remedy::implementation("the selected request media"),
+        Code::UnsupportedSecurity => Remedy::implementation("the declared security scheme"),
+        Code::HostCapability => Remedy::implementation("faithful HTTP request dispatch"),
+        Code::MissingBase => Remedy::context("/server/baseUrl"),
+        Code::InvalidDestination => Remedy::context("/server"),
+        Code::CredentialOrigin | Code::MissingCredential | Code::InvalidCredential => {
+            Remedy::context("/credentials")
+        }
+        Code::CredentialCollision => Remedy::context("/security"),
+        Code::MissingInput | Code::UnsupportedValue => Remedy::input(""),
+        Code::InvalidQuery => Remedy::input("/query"),
+        Code::MissingBody => Remedy::input("/body"),
+        Code::InvalidHeader => Remedy::input("/header"),
+        Code::InvalidSelection | Code::AmbiguousSelection => Remedy::binding_data(""),
+        Code::MissingOperation | Code::AmbiguousOperation => Remedy::binding_data("/path"),
+        Code::Limit => {
+            Remedy::implementation("preparation diagnostics that identify the exhausted resource")
+        }
+        Code::Cancelled => Remedy::implementation("cooperative request cancellation"),
+        Code::Serialization | Code::NumericConversion => Remedy::input(""),
+        Code::ResourceUnavailable | Code::ExternalReference | Code::IncompleteDiscovery => cause
+            .resource_need()
+            .and_then(|need| need.requested_uri())
+            .map_or_else(description, |uri| {
+                Remedy::resource(crate::needs::without_userinfo(uri))
+            }),
+        Code::ResourceLayoutRequired => {
+            Remedy::implementation("resource layouts for the referenced object kind")
+        }
+        Code::InvalidDeclaration
+        | Code::InvalidMedia
+        | Code::MissingReference
+        | Code::InvalidReference
+        | Code::WrongReferenceKind
+        | Code::ReferenceCycle
+        | Code::AmbiguousReference
+        | Code::MissingResourceBase
+        | Code::InvalidResourceUri
+        | Code::IdentityCollision
+        | Code::ReferencedEditionMismatch
+        | Code::ConflictingObjectContext
+        | Code::UnsupportedVersion
+        | Code::InvalidPointer
+        | Code::InvalidUtf8
+        | Code::InvalidJson
+        | Code::InvalidYaml
+        | Code::UnsupportedYaml
+        | Code::UnsupportedString
+        | Code::DuplicateMember => description(),
+        Code::SnapshotMismatch => {
+            Remedy::implementation("request preparation from one description snapshot")
+        }
+        // This external enumeration can grow without an adapter release.
+        _ => Remedy::implementation("diagnostics for the reported client failure"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diagnostics::Code;
+
+    #[test]
+    fn transport_remedies_follow_dispatch_evidence() {
+        for (code, dispatched, kind, target) in [
+            (
+                Code::TransportFailure,
+                false,
+                "service",
+                "the connection to the destination",
+            ),
+            (
+                Code::TransportFailure,
+                true,
+                "service",
+                "whether the request took effect",
+            ),
+            (
+                Code::Limit,
+                false,
+                "implementation",
+                "transport diagnostics that identify the exhausted resource",
+            ),
+            (
+                Code::EmptyBody,
+                false,
+                "implementation",
+                "consistent dispatch and response evidence",
+            ),
+            (Code::CredentialOrigin, false, "context", "/credentials"),
+        ] {
+            let remedy = transport_remedy(&Diagnostic::new(code), dispatched);
+            assert_eq!((remedy.kind(), remedy.target()), (kind, target));
+        }
+    }
 }
