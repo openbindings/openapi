@@ -3418,6 +3418,16 @@ mod tests {
                 "a malformed contentType (OA31-078)",
             ),
             (
+                r#"{"v":{"explode":"yes"}}"#,
+                Unusable,
+                r#"its Encoding Object's explode is the string "yes", but must be a boolean (OA31-023)"#,
+            ),
+            (
+                r#"{"v":{"allowReserved":1}}"#,
+                Unusable,
+                "its Encoding Object's allowReserved is 1, but must be a boolean (OA31-023)",
+            ),
+            (
                 r#"{"v":{"headers":[]}}"#,
                 Unusable,
                 "headers field is not an object (OA31-023)",
