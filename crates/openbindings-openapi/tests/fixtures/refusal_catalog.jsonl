@@ -685,3 +685,6 @@
 [718,"openbindings.openapi.status \u00b7 401 \u00b7 query credential dropped on a same-origin redirect","openbindings.openapi.status"]
 [719,"openbindings.openapi.status \u00b7 401 \u00b7 credentials dropped on a cross-origin redirect","openbindings.openapi.status"]
 [720,"openbindings.openapi.status \u00b7 403 \u00b7 Bearer challenge reports insufficient_scope","openbindings.openapi.status"]
+[721,"openbindings.openapi.status \u00b7 403 \u00b7 Bearer challenge on a request without security or credentials","openbindings.openapi.status"]
+[722,"openbindings.openapi.status \u00b7 404 \u00b7 response to HEAD","openbindings.openapi.status"]
+[723,"openbindings.openapi.status \u00b7 304 \u00b7 status cannot carry content","openbindings.openapi.status"]

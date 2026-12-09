@@ -23,7 +23,6 @@ enum Kind {
     RuledLimit,
     ImplementationLimit,
     Implementation,
-    Redirect,
     Service,
 }
 
@@ -47,7 +46,6 @@ impl Remedy {
         ruled_limit: RuledLimit,
         implementation_limit: ImplementationLimit,
         implementation: Implementation,
-        redirect: Redirect,
         service: Service,
     }
 
@@ -64,7 +62,6 @@ impl Remedy {
             Kind::RuledLimit => "ruledLimit",
             Kind::ImplementationLimit => "implementationLimit",
             Kind::Implementation => "implementation",
-            Kind::Redirect => "redirect",
             Kind::Service => "service",
         }
     }
@@ -106,7 +103,6 @@ impl Remedy {
             Kind::RuledLimit => ("Keep the request within ", "."),
             Kind::ImplementationLimit => ("Reduce the work or raise ", "."),
             Kind::Implementation => ("Use an implementation that supports ", "."),
-            Kind::Redirect => ("Use a binding for ", " directly."),
             Kind::Service => ("Check ", " with the service."),
         };
         if let Some(last) = cause.chars().last() {

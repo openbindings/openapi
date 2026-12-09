@@ -8,7 +8,11 @@
 //! octets emit none; content on a 205 cannot become a value. Otherwise the `Content-Type` decides:
 //! JSON media become the JSON value, text a string, and anything else, including no
 //! `Content-Type`, a Base64 string of the octets. Nothing from a header reaches the value.
-use crate::{Message, Remedy};
+use crate::{
+    Message, Remedy,
+    analysis::Profile,
+    security::{Family, credential_pointer},
+};
 use dynamic_openapi_client::{
     Header, Limits, Outcome,
     transport::{HeaderDelivery, PreparedRequest, Provenance},
@@ -45,8 +49,15 @@ pub(crate) fn complete(outcome: &Outcome) -> Result<u16, (&'static str, Remedy)>
     Ok(status)
 }
 
-pub(crate) fn status_guidance(outcome: &Outcome, status: u16, head: bool) -> Unread {
+pub(crate) fn status_guidance(
+    outcome: &Outcome,
+    status: u16,
+    head: bool,
+    sent: &PreparedRequest,
+    profile: Option<&Profile>,
+) -> Unread {
     if status == 403
+        && let [first, others @ ..] = sent.credential_schemes()
         && bearer_challenge_has_error(
             outcome
                 .headers()
@@ -56,27 +67,46 @@ pub(crate) fn status_guidance(outcome: &Outcome, status: u16, head: bool) -> Unr
                 .map(|field| field.value()),
             b"insufficient_scope",
         )
+        && let Ok(url) = url::Url::parse(sent.target())
     {
+        // A Bearer challenge refers to the token when the request also carried an API key.
+        let scheme = if others.is_empty() {
+            first
+        } else {
+            profile
+                .into_iter()
+                .flat_map(|p| &p.security)
+                .flat_map(|a| &a.schemes)
+                .find(|(name, family)| {
+                    **family == Family::Bearer
+                        && sent.credential_schemes().binary_search(name).is_ok()
+                })
+                .map_or(first, |(name, _)| name)
+        };
         return Unread::Status(
             "The service reported insufficient_scope for the bearer token. Supply a credential with the required scopes.".into(),
-            Remedy::context("/credentials").stated(),
+            Remedy::context(credential_pointer(&url.origin().ascii_serialization(), scheme)).stated(),
         );
     }
-    let has_content =
-        carries_content(status, head) && outcome.raw().is_some_and(|bytes| !bytes.is_empty());
-    let detail = if has_content {
-        "The service's response content may explain the status."
+    let mut target = format!("the response with status {status}");
+    let detail = if head {
+        "A response to HEAD carries no content.".into()
+    } else if !carries_content(status, head) {
+        Message::from("A response with status ")
+            .value(status)
+            .fixed(" carries no content.")
+    } else if outcome.raw().is_some_and(|bytes| !bytes.is_empty()) {
+        target.push_str(" and its content");
+        "The service's response content may explain the status.".into()
     } else {
-        "The service sent no response content."
+        "The service sent no response content.".into()
     };
-    Unread::Status(
-        detail.into(),
-        Remedy::service(format!("the response with status {status} and its content")).stated(),
-    )
+    Unread::Status(detail, Remedy::service(target).stated())
 }
 
 /// Whether an error value belongs to a Bearer challenge in the supplied
-/// `WWW-Authenticate` field lines. The error value is matched case-sensitively.
+/// `WWW-Authenticate` field lines. The error value is matched case-sensitively
+/// after removing quotes and interpreting quoted-pairs (RFC 9110 §5.6.4).
 pub fn bearer_challenge_has_error<'a>(
     fields: impl IntoIterator<Item = &'a [u8]>,
     expected: &[u8],
@@ -117,18 +147,34 @@ pub fn bearer_challenge_has_error<'a>(
                 && param[..eq].trim_ascii_end().eq_ignore_ascii_case(b"error")
             {
                 let value = param[eq + 1..].trim_ascii();
-                if value == expected
-                    || value
-                        .strip_prefix(b"\"")
-                        .and_then(|v| v.strip_suffix(b"\""))
-                        == Some(expected)
-                {
+                if auth_param_matches(value, expected) {
                     return true;
                 }
             }
         }
     }
     false
+}
+
+fn auth_param_matches(value: &[u8], expected: &[u8]) -> bool {
+    let Some(quoted) = value.strip_prefix(b"\"") else {
+        return value == expected;
+    };
+    let Some(quoted) = quoted.strip_suffix(b"\"") else {
+        return false;
+    };
+    let mut bytes = quoted.iter().copied();
+    for &expected in expected {
+        let byte = match bytes.next() {
+            Some(b'\\') => bytes.next(),
+            Some(b'"') => return false,
+            byte => byte,
+        };
+        if byte != Some(expected) {
+            return false;
+        }
+    }
+    bytes.next().is_none()
 }
 
 fn carries_content(status: u16, head: bool) -> bool {
@@ -1155,6 +1201,59 @@ thread_local! {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bearer_error_belongs_to_its_challenge() {
+        use crate::bearer_challenge_has_error;
+
+        for (fields, matched) in [
+            (&[r#"bEaReR ErRoR="insufficient_scope""#][..], true),
+            (
+                &[
+                    r#"Basic realm="one", Bearer realm="two,three""#,
+                    "error = insufficient_scope",
+                ],
+                true,
+            ),
+            (&[r#"Bearer error="insufficient\_scope""#][..], true),
+            (&[r#"Basic error="insufficient_scope""#][..], false),
+            (
+                &[r#"Bearer realm="one", Basic error="insufficient_scope""#][..],
+                false,
+            ),
+            (
+                &[
+                    r#"Bearer realm="quoted \"text, error=insufficient_scope", error="invalid_token""#,
+                ][..],
+                false,
+            ),
+            (&["Bearer error_description=insufficient_scope"][..], false),
+            (&["Bearer error=INSUFFICIENT_SCOPE"][..], false),
+        ] {
+            assert_eq!(
+                bearer_challenge_has_error(
+                    fields.iter().map(|s| s.as_bytes()),
+                    b"insufficient_scope"
+                ),
+                matched,
+                "{fields:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bearer_error_decodes_escaped_quotes_and_backslashes() {
+        use crate::bearer_challenge_has_error;
+
+        assert!(bearer_challenge_has_error(
+            [br#"Bearer error="a\"b\\c""#.as_slice()],
+            br#"a"b\c"#,
+        ));
+        assert!(!bearer_challenge_has_error(
+            [br#"Bearer error="a\"#.as_slice()],
+            b"a",
+        ));
+    }
+
     use super::*;
 
     #[test]

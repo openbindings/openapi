@@ -351,17 +351,26 @@ impl<T: Transport> InvocationFuture<'_, T> {
         {
             // On the same origin only query credentials can disappear. Across
             // origins the redirect rules prevent sending any credential.
-            let detail = if self.left_origin {
-                "Credentials are not sent after a redirect to another origin (OA31-115). Use a binding for the redirect destination directly and supply credentials for that origin."
+            let (detail, target) = if self.left_origin {
+                (
+                    "Credentials are not sent after a redirect to another origin (OA31-115). Use a binding for the redirect destination directly and supply credentials for that origin.",
+                    "the redirect across origins",
+                )
             } else {
-                "Query credentials are not sent again after a redirect (OA31-115). Use a binding for the redirect destination directly, or ask the service to avoid the redirect when it requires a query credential."
+                (
+                    "Query credentials are not sent again after a redirect (OA31-115). Use a binding for the redirect destination directly, or ask the service to avoid the redirect when it requires a query credential.",
+                    "the redirect that dropped the query credential",
+                )
             };
             return Err(response::Unread::Status(
                 detail.into(),
-                Remedy::redirect("the redirect destination").stated(),
+                Remedy::service(target).stated(),
             ));
         }
-        Err(response::status_guidance(outcome, status, self.head))
+        let profile = plan.prepared.units[plan.unit].profile.as_ref().ok();
+        Err(response::status_guidance(
+            outcome, status, self.head, sent, profile,
+        ))
     }
 }
 impl<T: Transport> Unpin for InvocationFuture<'_, T> {}
