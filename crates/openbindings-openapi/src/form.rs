@@ -3540,6 +3540,44 @@ mod tests {
     }
 
     #[test]
+    fn a_raw_part_type_and_style_keep_their_own_causes() {
+        let limits = Limits::default();
+        let raw_schema = Value::parse(
+            r#"{"type":"object","properties":{"part":{"type":"unexpected"}}}"#,
+            limits.clone(),
+        )
+        .unwrap();
+        let message = unprojected(form(Some(&raw_schema), None), true).unwrap();
+        assert!(message.contains(PART_TYPE.message), "{message}");
+
+        let schema = Value::parse(
+            r#"{"type":"object","properties":{"part":{"type":"array","items":{"type":"string"}}}}"#,
+            limits.clone(),
+        )
+        .unwrap();
+        let encoding = Value::parse(
+            r#"{"part":{"style":"pipeDelimited","explode":true}}"#,
+            limits,
+        )
+        .unwrap();
+        let message = unprojected(form(Some(&schema), Some(&encoding)), true).unwrap();
+        assert!(message.contains(STYLE), "{message}");
+    }
+
+    #[test]
+    fn converting_a_part_preserves_the_json_budget_that_stopped_it() {
+        let limits = Limits {
+            depth: 1,
+            ..Limits::default()
+        };
+        let cause = Value::parse("[[null]]", limits.clone()).unwrap_err();
+        let problem = ValueProblem::json_limit(&cause, &limits);
+        assert_eq!(problem.limit, Some("limits.depth"));
+        assert_eq!(problem.class, Some(RefusalClass::NotSupported));
+        assert!(problem.message.contains("maximum 1"));
+    }
+
+    #[test]
     fn the_form_writer_reports_the_first_cause_that_stops_serialization() {
         use crate::RefusalClass::{CannotBeSent, Excluded, NotSupported};
         let limits = Limits::default();

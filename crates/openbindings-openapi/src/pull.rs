@@ -1901,10 +1901,10 @@ impl<'a> Pull<'a> {
                 } else {
                     None
                 };
-                let (message, remedy) = described.unwrap_or_else(|| (
-                    "Pull cannot project the form with the binding's selected media and partMedia choices.".into(),
-                    reason.remedy.clone(),
-                ));
+                if let Some((message, remedy)) = described {
+                    return unassessed(reason.code, &message, remedy);
+                }
+                let (message, remedy) = explained(self.prepared, unit, reason.code, self.control)?;
                 return unassessed(reason.code, &message, remedy);
             }
             Some(Err(reason)) => {
@@ -2119,28 +2119,21 @@ impl<'a> Pull<'a> {
                 own_response,
                 !matches!(identity, targets::Identity::Template),
             )? {
-                // A repair is proposed only when a call would admit the binding it leaves.
-                Some(fixed) if !usable(&fixed, profile) => {
-                    proposal.unassessed(
-                        "binding-repair-unavailable",
-                        "The binding no longer fits the target, and this implementation has no repair of its authored member map that a call would admit.",
-
-Remedy::binding_data("/input/path"),
-);
-                    None
-                }
-                Some(fixed) => {
-                    proposal.change(Change::Dangerous);
-                    let value = JsonValue::parse(fixed.as_bytes()).map_err(|_| {
-                        Error::new(
-                            ErrorKind::Limit,
-                            "result-limit",
-                            crate::Remedy::implementation_limit("result_bytes"),
-                        )
-                    })?;
-                    proposal.data = Some(fixed);
-                    Some(Some(value))
-                }
+                Some(fixed) => match checked_repair(&fixed, profile) {
+                    Ok(value) => {
+                        proposal.change(Change::Dangerous);
+                        proposal.data = Some(fixed);
+                        Some(Some(value))
+                    }
+                    Err((message, remedy)) => {
+                        proposal.unassessed(
+                            "binding-repair-unavailable",
+                            String::from(message),
+                            remedy,
+                        );
+                        None
+                    }
+                },
                 None => Some(None),
             };
             if let Some(repaired) = repaired {
@@ -3082,6 +3075,11 @@ Remedy::binding_data("/responseMedia"),
                         }
                     })
                     .unwrap_or_else(|| match code {
+                        projection::BODY_LOSS
+                            if let Some(pointer) = needs.as_ref().and_then(|n| n.pointer()) =>
+                        {
+                            Remedy::description(pointer.to_owned())
+                        }
                         projection::BODY_LOSS => unit
                             .pull_profile()
                             .ok()
@@ -4960,14 +4958,45 @@ fn wire(
     Some(J::Obj(members))
 }
 
-/// Whether a call would admit binding data, given as JSON text, for the target: data the
-/// kind and this implementation act on, which the call then checks against the target as
-/// [`BindingData::unusable`] does, the one test both use, before it reads its input.
-fn usable(data: &str, profile: &analysis::Profile) -> bool {
-    let Ok(value) = JsonValue::parse(data) else {
-        return false;
+/// Check a proposed repair under the same binding and target rules as invocation.
+fn checked_repair(data: &str, profile: &analysis::Profile) -> Result<JsonValue, (Message, Remedy)> {
+    let value = JsonValue::parse(data).map_err(|error| {
+        let setting = match error.code() {
+            "byte-limit" => "JsonLimits.max_bytes",
+            "depth-limit" => "JsonLimits.max_depth",
+            "node-limit" => "JsonLimits.max_nodes",
+            _ => {
+                return (
+                    "The proposed binding data could not be read as JSON.".into(),
+                    Remedy::binding_data(""),
+                );
+            }
+        };
+        (
+            Message::from("Reading the proposed binding data reached ")
+                .fixed(setting)
+                .fixed("."),
+            Remedy::implementation_limit(setting),
+        )
+    })?;
+    let data = match BindingData::read(value.view()) {
+        Ok(data) => data,
+        Err(unacted) => {
+            let crate::stop::Stop::Refused(refusal) =
+                crate::invocation::unacted_refusal(value.view(), unacted)
+            else {
+                unreachable!("binding admission yields a refusal");
+            };
+            return Err((
+                Message::default().value(refusal.sentence()),
+                refusal.remedy().clone().stated(),
+            ));
+        }
     };
-    BindingData::read(value.view()).is_ok_and(|data| data.unusable(profile).is_none())
+    if let Some((_, cause, remedy)) = data.unusable_because(profile) {
+        return Err((cause, remedy));
+    }
+    Ok(value)
 }
 
 /// Whether the target requires a parameter of this name in `location`, a header's name
@@ -5278,6 +5307,27 @@ mod tests {
     }
 
     #[test]
+    fn a_proposed_repair_names_the_slot_that_would_refuse() {
+        let source = JsonValue::parse(r#"{"document":{"openapi":"3.1.2","info":{"title":"Repairs","version":"1"},"paths":{"/item":{"get":{"responses":{"204":{"description":"Empty"}}}}}}}"#).unwrap();
+        let prepared = analysis::prepare(
+            crate::Kind::OpenApi31,
+            &source,
+            &crate::Options::default(),
+            &openbindings::NeverCancelled,
+            &crate::Cancellation::default(),
+        )
+        .unwrap();
+        let profile = prepared.units[0].pull_profile().unwrap();
+        let repair = r#"{"path":"/item","method":"get","input":{"body":"payload"}}"#;
+        let (message, remedy) = checked_repair(repair, profile).unwrap_err();
+        assert!(message.contains("operation declares no request body"));
+        assert_eq!(
+            (remedy.kind(), remedy.target()),
+            ("bindingData", "/input/body")
+        );
+    }
+
+    #[test]
     fn an_input_change_is_classified_once_for_bindings_of_one_operation_and_target() {
         // The closed input has twenty properties equal to what pull writes; the source now
         // adds a twenty-first, optional. Forty bindings realize the operation at the target.
@@ -5475,7 +5525,11 @@ mod tests {
                 false,
             ),
         ] {
-            assert_eq!(usable(data, profile(method)), admitted, "{data}");
+            assert_eq!(
+                checked_repair(data, profile(method)).is_ok(),
+                admitted,
+                "{data}"
+            );
         }
     }
 

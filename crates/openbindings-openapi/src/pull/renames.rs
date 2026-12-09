@@ -542,6 +542,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_unproved_schema_correspondence_explains_the_edit() {
+        let mut matches = Correspondences::default();
+        let mut alignment = Alignment::default();
+        alignment.uncertain_sources.insert("Source".to_owned());
+        matches.uncertain(&alignment);
+        assert!(matches.ambiguous("Source", "Stored"));
+        assert_eq!(matches.message("Source", "Stored"), AMBIGUITY);
+        assert!(AMBIGUITY.contains("Use one schema name for each corresponding source schema"));
+    }
+
+    #[test]
     fn annotation_comparison_visits_deep_stored_schemas_on_a_small_stack() {
         let depth = 2 * dynamic_openapi_client::Limits::default().depth.max(4_096);
         let schema = format!(

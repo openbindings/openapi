@@ -1217,21 +1217,7 @@ crate::Remedy::ruled_limit("OA31-109").stated(),
     })?;
     // A media type the client's parser cannot read, such as `application/x*y`, which RFC
     // 9110 admits, is this implementation's limit.
-    let parsed = crate::media::Media::parse(sent)
-        .filter(crate::media::Media::client_reads)
-        .ok_or_else(|| {
-            refused_because(
-                "request-media-unimplemented",
-                Message::from("The request media ")
-                    .value(quoted(sent))
-                    .fixed(concat!(
-                        " is one the client cannot read as a media type, such as ",
-                        "one holding * in a token, so this implementation does not ",
-                        "send it; name another declared key in the binding's media.",
-                    )),
-                crate::Remedy::binding_data("/media").stated(),
-            )
-        })?;
+    let parsed = request_media(sent)?;
     let multipart = parsed.is("multipart", "form-data");
     if (multipart || parsed.row() == crate::media::Row::Form)
         && let Some((sentence, remedy)) = crate::form::malformed_content_type(form, multipart)
@@ -1323,16 +1309,8 @@ crate::Remedy::ruled_limit("OA31-109").stated(),
     totals.text(sent.len());
     let content = match content {
         Content::Json => {
-            let value = Value::parse(body.text(), limits.clone()).map_err(|diagnostic| {
-                let why = if diagnostic.code() == dynamic_openapi_client::diagnostics::Code::Limit {
-                    crate::content::ValueProblem::json_limit(&diagnostic, limits)
-                } else {
-                    Message::from("the client cannot read it as JSON: ")
-                        .value(&diagnostic)
-                        .into()
-                };
-                unsendable(crate::content::Unsendable::body(why))
-            })?;
+            let value = exact_request_json(body.text(), limits)
+                .map_err(|why| unsendable(crate::content::Unsendable::body(why)))?;
             totals.value(&value);
             Sent::Json(value)
         }
@@ -1360,6 +1338,41 @@ crate::Remedy::ruled_limit("OA31-109").stated(),
         }
     };
     Ok((sent, content, totals))
+}
+
+fn request_media(sent: &str) -> Result<crate::media::Media, Stop> {
+    crate::media::Media::parse(sent)
+        .filter(crate::media::Media::client_reads)
+        .ok_or_else(|| {
+            let cause = if sent.contains('*') {
+                " contains a literal asterisk the request writer cannot carry."
+            } else {
+                " does not parse as an admitted request media type."
+            };
+            refused_because(
+                "request-media-unimplemented",
+                Message::from("The request media ")
+                    .value(quoted(sent))
+                    .fixed(cause)
+                    .fixed(" Name another concrete type the description admits in the binding's media."),
+                Remedy::binding_data("/media").stated(),
+            )
+        })
+}
+
+fn exact_request_json(
+    text: &str,
+    limits: &dynamic_openapi_client::Limits,
+) -> Result<Value, crate::content::ValueProblem> {
+    Value::parse(text, limits.clone()).map_err(|diagnostic| {
+        if diagnostic.code() == dynamic_openapi_client::diagnostics::Code::Limit {
+            crate::content::ValueProblem::json_limit(&diagnostic, limits)
+        } else {
+            Message::from("the request representation contains malformed JSON: ")
+                .value(&diagnostic)
+                .into()
+        }
+    })
 }
 
 fn body_remedy(at: Option<&str>, why: &crate::content::Unsendable) -> Remedy {
@@ -1640,6 +1653,25 @@ fn collision(path: &str, values: &'static str, key: &str, remedy: Remedy) -> Sto
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preparation_checks_the_admitted_media_and_json_representation() {
+        let Err(Stop::Refused(media)) = request_media("application/x*y") else {
+            panic!("expected an unsupported media refusal");
+        };
+        assert_eq!(media.class(), Some(crate::RefusalClass::NotSupported));
+        assert_eq!(
+            (media.remedy().kind(), media.remedy().target()),
+            ("bindingData", "/media")
+        );
+        assert!(media.sentence().contains("literal asterisk"));
+
+        let problem =
+            exact_request_json("{", &dynamic_openapi_client::Limits::default()).unwrap_err();
+        assert!(problem.message.contains("malformed JSON"));
+        let action = body_remedy(Some("/request"), &crate::content::Unsendable::body(problem));
+        assert_eq!((action.kind(), action.target()), ("input", "/request"));
+    }
 
     #[test]
     fn preparation_fallback_keeps_the_class_and_the_action() {
