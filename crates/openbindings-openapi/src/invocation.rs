@@ -652,9 +652,8 @@ fn data_absent() -> Stop {
     refused_because(
         "binding-data-invalid",
         "The binding has no data; the kind requires an object naming the target by path and method (OA31-024).".into(),
-
-crate::Remedy::binding_data(""),
-)
+        Remedy::binding_data(""),
+    )
 }
 
 /// The refusal of binding data a call cannot act on: data not valid under the kind, whose
@@ -1617,9 +1616,8 @@ fn check_serialized_target(target: &str, native: &request::Native<'_>) -> Result
         return Err(refused_because(
             "target-unserialized",
             "The target URL the client built for these values is one the URL parser would still change, so hosts would not all send it alike and it cannot be sent (OA31-091).".into(),
-
-native.parameter_remedy("path", None),
-));
+            native.parameter_remedy("path", None),
+        ));
     }
     Ok(())
 }

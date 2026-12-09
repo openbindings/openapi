@@ -261,9 +261,8 @@ fn map_invalid() -> Stop {
     refused_because(
         "binding-data-invalid",
         "The binding's member map is not the native request's shape with a member name or a {\"const\": value} literal in each slot (OA31-024, OA31-053).".into(),
-
-crate::Remedy::binding_data("/input"),
-)
+        Remedy::binding_data("/input"),
+    )
 }
 
 /// Where a parameter value came from, for a refusal that names its input.
