@@ -49,8 +49,8 @@ impl SchemaIssue {
 
     fn misplaced_dialect(declaration: &Value) -> Issue {
         Self::issue(
-            crate::projection::FORM_UNIMPLEMENTED,
-            RefusalClass::NotSupported,
+            crate::pull::FORM_MISPLACED_DIALECT,
+            RefusalClass::Unusable,
             misplaced_dialect_message(declaration),
         )
     }
@@ -191,6 +191,16 @@ fn check_child_dialect(schema: &Value) -> Result<(), Issue> {
     Ok(())
 }
 
+fn check_additional_dialect(schema: &Value) -> Result<(), Issue> {
+    if let Some(additional) = schema.get("additionalProperties") {
+        check_child_dialect(&additional)?;
+        if let Some(items) = additional.get("items") {
+            check_child_dialect(&items)?;
+        }
+    }
+    Ok(())
+}
+
 impl Reader<'_> {
     pub fn read(
         &self,
@@ -253,6 +263,9 @@ impl Reader<'_> {
         if referenced(root, self.openapi30) {
             return Ok(true);
         }
+        if !self.openapi30 {
+            check_additional_dialect(root)?;
+        }
         let mut resolve = false;
         let properties = root.get("properties");
         for (_, property) in properties
@@ -267,7 +280,7 @@ impl Reader<'_> {
                 if self.openapi30 && schema.get("$ref").is_some() {
                     continue;
                 }
-                if !self.openapi30 && schema.get("$id").is_some() {
+                if !self.openapi30 {
                     check_child_dialect(schema)?;
                 }
                 if let Some(ty) = schema.get("type") {
@@ -329,6 +342,9 @@ impl Reader<'_> {
                 .checked_sub(1)
                 .ok_or_else(|| Error::new(ErrorKind::Limit, "description-limit"))?;
             if !self.openapi30 {
+                if position != Position::Body {
+                    check_child_dialect(&value)?;
+                }
                 if value.get("$dynamicRef").is_some() {
                     return Err(UNSUPPORTED);
                 }
@@ -504,6 +520,9 @@ impl View<'_, '_> {
                 ValueKind::Object => {}
                 _ => return Err(DEFECT),
             }
+            if !self.reader.openapi30 && position == Position::Body {
+                check_additional_dialect(part)?;
+            }
             for &key in KEYWORDS {
                 let Some(v) = part.get(key) else { continue };
                 match key {
@@ -666,7 +685,6 @@ impl View<'_, '_> {
                             }
                             continue;
                         }
-                        check_child_dialect(&part)?;
                         if !crate::form::indexed(&part, false, part.location().pointer.is_empty()) {
                             return Err(DEFECT);
                         }

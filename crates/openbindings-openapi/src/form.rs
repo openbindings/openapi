@@ -1373,7 +1373,7 @@ fn part_schema_problem(
         }) {
             return ValueProblem {
                 message: crate::form_schema::misplaced_dialect_message(&declaration),
-                class: problem.class,
+                class: Some(RefusalClass::Unusable),
                 limit: None,
             };
         }
@@ -1985,6 +1985,7 @@ pub(crate) fn unprojected(form: Form<'_>, multipart: bool) -> Option<Message> {
     projection(form, multipart)
         .err()
         .map(|(member, why)| match member {
+            _ if why.starts_with("The ") => why,
             Some(name) => Message::from("The ")
                 .fixed(kind)
                 .fixed(" member ")
@@ -2436,15 +2437,27 @@ pub(crate) struct Defect {
 /// A multipart declaration for which pull cannot supply a concrete choice.
 pub(crate) fn range_only_part(form: Form<'_>) -> Option<Defect> {
     let rules = form.rules(true);
-    let name = form
+    let (name, _) = form
         .encoding
         .and_then(Value::members)?
         .filter(|(name, entry)| {
             form.part_media.and_then(|parts| parts.get(name)).is_none()
                 && range_only_encoding(name, entry, rules)
         })
-        .min_by_key(|(name, _)| !requires_member(form.schema, name))?
-        .0;
+        .min_by_key(|(name, _)| !requires_member(form.schema, name))?;
+    let optional;
+    let name = if requires_member(form.schema, name) {
+        name
+    } else {
+        // The same check that blocked the offer must identify the media choice
+        // as the cause. Another member may have stopped the projection first.
+        let (member, reason) = projection(form, true).err()?;
+        if *reason != *PART_MEDIA_REQUIRED.message {
+            return None;
+        }
+        optional = member?;
+        &optional
+    };
     Some(Defect {
         rule: "OA31-078",
         sentence: multipart_media_choice(name),

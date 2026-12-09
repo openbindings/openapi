@@ -2282,7 +2282,7 @@ async fn unusable_form_schemas_report_the_declaration_and_leave_the_pull_exhaust
             json!({"$schema":"https://json-schema.org/draft/2020-12/schema","type":"string"}),
             "resource root",
             "/properties/field/$schema",
-            "",
+            "OA31-019",
         ),
         (
             "dialect",
@@ -2339,12 +2339,8 @@ async fn unusable_form_schemas_report_the_declaration_and_leave_the_pull_exhaust
         added(&wire["report"], "get_valid");
         let row = omitted(&wire["report"], &format!("/paths/~1{name}/post"));
         assert!(row["message"].as_str().unwrap().contains(cause), "{row}");
-        if rule.is_empty() {
-            assert_eq!(refusal.class(), Some(RefusalClass::NotSupported));
-        } else {
-            assert_eq!(refusal.class(), Some(RefusalClass::Unusable));
-            assert_eq!(row["rule"], rule);
-            assert!(result.report().is_complete(), "{row}");
-        }
+        assert_eq!(refusal.class(), Some(RefusalClass::Unusable));
+        assert_eq!(row["rule"], rule);
+        assert!(result.report().is_complete(), "{row}");
     }
 }

@@ -52,6 +52,7 @@ pub(crate) const MEDIA_UNUSABLE: &str = "request-media-unusable";
 pub(crate) const BODY_DIALECT: &str = "request-body-dialect-unusable";
 pub(crate) const FORM_SCHEMA: &str = "form-property-schema-unusable";
 pub(crate) const FORM_DECLARATION: &str = "form-schema-declaration-unusable";
+pub(crate) const FORM_MISPLACED_DIALECT: &str = "form-schema-dialect-misplaced";
 /// The reason a target is not offered when every key of its required request body is text
 /// in a charset other than UTF-8 or US-ASCII, which cannot be sent (OA31-074).
 pub(crate) const CHARSET_UNSENDABLE: &str = "request-charset-unsendable";
@@ -79,7 +80,7 @@ const MEDIA_EXCLUDED_MESSAGE: &str = "The request body is required and declares 
 /// kind incorporates each rule but OA30-009, its own. A reason several rules decide names
 /// the one that applies to the target ([`analysis::unusable_parameter`]); the rule here is
 /// the first of them. With what the report says.
-const EXCLUSIONS: [(&str, &str, &str); 33] = [
+const EXCLUSIONS: [(&str, &str, &str); 34] = [
     (
         "deep-object-shape-unusable",
         "OA31-059",
@@ -196,6 +197,11 @@ const EXCLUSIONS: [(&str, &str, &str); 33] = [
         FORM_DECLARATION,
         "OA31-023",
         "A defective form schema declaration makes the required request body unusable (OA31-023).",
+    ),
+    (
+        FORM_MISPLACED_DIALECT,
+        "OA31-019",
+        "A misplaced $schema declaration makes the required form body unusable (OA31-019).",
     ),
     (
         BODY_DIALECT,
@@ -3675,7 +3681,7 @@ const KIND_RULES: [(&str, &str); 4] = [
     ),
     (
         crate::projection::FORM_UNIMPLEMENTED,
-        "No body is offered under the required request body's form media: this implementation offers a form only when it can send every member its schema declares.",
+        "No body is offered under the required request body's form media.",
     ),
     (
         "security-unimplemented",

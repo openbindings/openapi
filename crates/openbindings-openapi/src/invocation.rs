@@ -1286,7 +1286,11 @@ fn unsendable_message(
         .part(&what)
         .fixed(" cannot be sent as ")
         .value(sent)
-        .fixed(": ")
+        .fixed(if why.reason.message.starts_with("The ") {
+            ". "
+        } else {
+            ": "
+        })
         .part(&why.reason.message);
     if !why.reason.message.ends_with('.') {
         message.push_str(".");

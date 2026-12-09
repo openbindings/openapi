@@ -4367,3 +4367,48 @@ async fn a_required_multipart_body_can_send_an_independent_part_without_a_media_
         );
     }
 }
+
+#[tokio::test]
+async fn an_optional_range_only_part_does_not_hide_another_parts_refusal() {
+    for (name, media, cause) in [
+        (
+            "doc",
+            "text/plain; charset=koi8-r",
+            "charset other than UTF-8",
+        ),
+        ("café", "text/plain", "OA31-082"),
+    ] {
+        for with_avatar in [false, true] {
+            let mut form = json!({
+                "schema":{"type":"object", "properties":{}, "required":[name]},
+                "encoding":{}
+            });
+            form["schema"]["properties"][name] = json!({"type":"string"});
+            form["encoding"][name] = json!({"contentType":media});
+            if with_avatar {
+                form["schema"]["properties"]["avatar"] = json!({"type":"string"});
+                form["encoding"]["avatar"] = json!({"contentType":"image/*"});
+            }
+            let api = json!({"openapi":"3.1.2","info":{"title":"Forms","version":"1"},
+                "servers":[{"url":"https://example.test"}],
+                "paths":{"/upload":{"post":{"operationId":"upload",
+                    "requestBody":{"required":true,"content":{"multipart/form-data":form}},
+                    "responses":{"204":{"description":"ok"}}}}}});
+            let result = pulled(KIND_31, &api.to_string()).await;
+            let offer = Offer::new(&result);
+            let entry = &offer.result["report"]["omitted"][0];
+            assert_eq!(entry["status"], "implementation-unsupported", "{entry}");
+            assert_eq!(
+                entry["reasonCode"],
+                "openbindings.openapi.form-body-unimplemented"
+            );
+            assert!(
+                entry["details"].get("partMediaRequired").is_none(),
+                "{entry}"
+            );
+            let message = entry["message"].as_str().unwrap();
+            assert!(message.contains(name) && message.contains(cause), "{entry}");
+            assert!(!message.contains("avatar"), "{entry}");
+        }
+    }
+}
