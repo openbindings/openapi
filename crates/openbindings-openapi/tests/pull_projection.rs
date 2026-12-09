@@ -1196,8 +1196,8 @@ async fn a_multipart_member_a_part_cannot_carry_keeps_its_target_from_being_offe
             "3.0.4",
             properties(json!({"type": "string", "format": "byte"})),
         ),
-        // The client reads no type name `file`, and selects no schema for a member of a
-        // body schema with `patternProperties`.
+        // `file` is an invalid type name. The client selects no schema for a member
+        // of a body schema with `patternProperties`.
         (KIND_31, "3.1.2", properties(json!({"type": "file"}))),
         (
             KIND_31,
@@ -1221,12 +1221,23 @@ async fn a_multipart_member_a_part_cannot_carry_keeps_its_target_from_being_offe
             let pulled = pulled(kind, &description).await;
             let omitted = sdk::omissions(&pulled.result);
             if required {
+                let (status, reason) = if schema["properties"]["m"]["type"] == "file" {
+                    (
+                        "excluded",
+                        "openbindings.openapi.form-property-schema-unusable",
+                    )
+                } else {
+                    (
+                        "implementation-unsupported",
+                        "openbindings.openapi.form-body-unimplemented",
+                    )
+                };
                 assert_eq!(
                     omitted,
                     [(
                         "/paths/~1uploads/post".to_owned(),
-                        "implementation-unsupported".to_owned(),
-                        "openbindings.openapi.form-body-unimplemented".to_owned()
+                        status.to_owned(),
+                        reason.to_owned()
                     )],
                     "{kind} {schema}"
                 );
@@ -3409,17 +3420,25 @@ async fn a_single_json_success_refuses_html_and_proposes_the_selector_on_refresh
         );
         let broken = OpenApi::default().with_transport(self::host(
             Seen::default(),
-            reply(200, Some("application/json"), "{"),
+            reply(200, Some("application/json"), "{\n  \"é\": @\n}"),
         ));
         let (_, bad_json) =
             sdk::diagnosed(&broken, BindingRequest::new(pulled.document, key), &["{}"]).await;
+        let bad_json = bad_json.unwrap();
+        let diagnostic = sdk::openapi(&bad_json);
         assert_eq!(
-            sdk::openapi(&bad_json.unwrap())
-                .response_reason()
-                .unwrap()
-                .code(),
+            diagnostic.response_reason().unwrap().code(),
             "malformed-json"
         );
+        assert_eq!(
+            diagnostic.json_parse_position(),
+            Some(openbindings_openapi::JsonParsePosition {
+                line: 2,
+                byte_column: 9
+            })
+        );
+        assert!(bad_json.to_string().contains("line 2, byte column 9"));
+        assert!(sdk::openapi(&why).json_parse_position().is_none());
 
         assert!(why.to_string().contains(r#"media type "text/html" does not match the binding's responseMedia "application/json""#));
     }

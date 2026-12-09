@@ -2956,6 +2956,15 @@ impl<'a> Pull<'a> {
         {
             details.insert("declaration", text(&at.pointer)?);
         }
+        if reason == FORM_CONTENT_TYPE
+            && let Ok(profile) = unit.pull_profile()
+            && let Some(body) = &profile.body
+            && body
+                .form_defect(None, None)
+                .is_some_and(|defect| defect.needs_part_media)
+        {
+            details.insert("partMediaRequired", Json::boolean(true));
+        }
         details.insert("target", text(&unit.source_ref)?);
         let mut entry = BTreeMap::from([
             (
@@ -3457,6 +3466,7 @@ fn explain_with_resources(
         message.push_str(" ");
         message.push(said);
     };
+    let mut part_media_omission = false;
     match reason {
         "operation-responses-absent" => {
             if let Some(reference) = operation.value().get("$ref")
@@ -3597,12 +3607,8 @@ fn explain_with_resources(
         match reason {
             FORM_CONTENT_TYPE | FORM_HEADER | FORM_PART | projection::FORM_UNIMPLEMENTED => {
                 match body.form_defect(None, None) {
-                    Some(mut defect) => {
-                        if omitting && defect.needs_part_media {
-                            defect
-                                .sentence
-                                .push_str(" No binding is written for this operation.");
-                        }
+                    Some(defect) => {
+                        part_media_omission = omitting && defect.needs_part_media;
                         add(&defect.sentence);
                     }
                     None => {
@@ -3631,6 +3637,9 @@ fn explain_with_resources(
     }
     if let Some(sentence) = needs.sentence() {
         add(&sentence);
+    }
+    if part_media_omission {
+        message.push_str(" No binding is written for this operation (OA31-078).");
     }
     Ok((message, needs))
 }

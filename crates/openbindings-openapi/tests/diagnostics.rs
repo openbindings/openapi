@@ -178,7 +178,7 @@ async fn check_pageable(kind: &str, version: &str) {
         (
             r#"{"pageable":{}}"#,
             "parameter-required-absent",
-            "The query parameter \"pageable\" is required, and an empty object sends nothing under a style (OA31-055, OA31-061).",
+            "The query parameter \"pageable\" is required, and an empty object sends nothing under a style (OA31-055, OA31-061). Supply a nonempty object with a scalar member the parameter schema admits, such as {\"page\":0} when it declares a numeric page member.",
         ),
         (
             r#"{"pageable":{"page":0,"sort":["a,desc","b"]}}"#,
@@ -205,7 +205,7 @@ async fn check_pageable(kind: &str, version: &str) {
     assert_eq!(
         why.message(),
         Some(
-            "The binding's member map gives the required query parameter \"pageable\" an empty object, which sends nothing under a style (OA31-055, OA31-061)."
+            "The binding's member map gives the required query parameter \"pageable\" an empty object, which sends nothing under a style (OA31-055, OA31-061). Supply a nonempty object with a scalar member the parameter schema admits, such as {\"page\":0} when it declares a numeric page member."
         )
     );
     assert!(seen.borrow().is_empty());
@@ -1095,6 +1095,36 @@ async fn the_binding_members_named_in_an_expression_refusal_are_fixed_words() {
                 .unwrap()
                 .iter()
                 .all(|s| matches!(s, openbindings_openapi::MessageSpan::Fixed(_)))
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_optional_schema_cookie_names_the_input_member_to_leave_out() {
+    let mut api = document();
+    let mut cookie = json!({"in":"cookie","name":"sid","schema":{"type":"string"}});
+    for required in [false, true] {
+        cookie["required"] = json!(required);
+        api["paths"]["/items/mine"]["get"]["parameters"] = json!([cookie]);
+        let data = sdk::source_data(&api, None);
+        let request = sdk::request(
+            KIND_31,
+            &data,
+            &json!({"path":"/items/mine","method":"get", "input":{"cookie":{"sid":"session"}}}),
+            None,
+        );
+        let input = JsonValue::parse(r#"{"session":["x"]}"#).unwrap();
+        let Ok(Call::Refused(refusal)) =
+            OpenApi::default().call_result(&request, Some(&input)).await
+        else {
+            panic!("a cookie cannot send an array");
+        };
+        assert_eq!(
+            refusal
+                .message()
+                .unwrap()
+                .contains(r#"leave "session" out"#),
+            !required
         );
     }
 }

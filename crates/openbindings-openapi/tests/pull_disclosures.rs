@@ -931,6 +931,7 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
         let omitted = report(kind, &api).await["omitted"][0].clone();
         assert_eq!(omitted["status"], "excluded", "{omitted}");
         assert_eq!(omitted["rule"], "OA31-078");
+        assert_eq!(omitted["details"]["partMediaRequired"], true);
         let range_message = concat!(
             "The required form body has a contentType declaration that needs a correction or a multipart media choice (OA31-078). ",
             "The multipart member \"photo\" has a contentType with no concrete type. ",
@@ -938,7 +939,7 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
         );
         assert_eq!(
             omitted["message"],
-            format!("{range_message} No binding is written for this operation.")
+            format!("{range_message} No binding is written for this operation (OA31-078).")
         );
 
         obi["sources"][sdk::SOURCE]["data"]["document"] = api;

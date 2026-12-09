@@ -142,6 +142,16 @@ pub enum ResponseReason {
     /// No media declaration for this status covers the received type.
     ResponseMediaUndeclared,
 }
+
+/// A parser location in the JSON response, with one-based lines and byte columns.
+/// A leading UTF-8 byte-order mark is excluded from the column count.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct JsonParsePosition {
+    /// The one-based line reported by the JSON parser.
+    pub line: usize,
+    /// The one-based byte column reported by the JSON parser.
+    pub byte_column: usize,
+}
 impl ResponseReason {
     /// Stable reason code for a host diagnostic.
     pub fn code(self) -> &'static str {
@@ -159,6 +169,7 @@ pub(crate) enum Unread {
     /// The kinds cannot read it: the response cannot become a value, for this reason.
     Unreadable(Message),
     Content(ResponseReason, Message),
+    MalformedJson(Message, Option<JsonParsePosition>),
     /// It exceeds a bound this implementation keeps, a host policy: an exchange failure.
     Bound(&'static str),
     ValueLimit(usize),
@@ -178,10 +189,17 @@ impl Unread {
     ) -> (InvocationError, Option<crate::OpenApiDiagnostic>) {
         let content_reason = match &self {
             Self::Content(reason, _) => Some(*reason),
+            Self::MalformedJson(..) => Some(ResponseReason::MalformedJson),
+            _ => None,
+        };
+        let json_parse_position = match &self {
+            Self::MalformedJson(_, position) => *position,
             _ => None,
         };
         let (error, sentence) = match self {
-            Self::Unreadable(reason) | Self::Content(_, reason) => (
+            Self::Unreadable(reason)
+            | Self::Content(_, reason)
+            | Self::MalformedJson(reason, _) => (
                 crate::invocation::unreadable(),
                 Message::from("The response with status ")
                     .value(status)
@@ -241,6 +259,7 @@ impl Unread {
         };
         let mut diagnostic = crate::OpenApiDiagnostic::failure(sentence);
         diagnostic.response_reason = content_reason;
+        diagnostic.json_parse_position = json_parse_position;
         (error, Some(diagnostic))
     }
 }
@@ -541,13 +560,7 @@ fn value(
         return Err(Unread::Content(reason, why));
     }
     if media.is_json() {
-        json(content, limits).map_err(|unread| match unread {
-            Unread::Unreadable(why) => Unread::Content(
-                ResponseReason::MalformedJson,
-                Message::from("the JSON content ").part(&why),
-            ),
-            other => other,
-        })
+        json(content, limits)
     } else if media.is_text() {
         let text = text(&media, content).ok_or_else(|| {
             unreadable(
@@ -733,17 +746,22 @@ fn json(content: &[u8], limits: &Limits) -> Result<JsonValue, Unread> {
             "node-limit" => return Unread::ValueLimit(values),
             _ => return InvocationError::execution_failed().into(),
         }),
-        _ => unreadable(
-            Message::from("is not well-formed JSON: it fails at line ")
+        _ => Unread::MalformedJson(
+            Message::from("the JSON content is not well-formed JSON: it fails at line ")
                 .value(e.line())
                 .fixed(", byte column ")
                 .value(e.byte_column())
                 .fixed(" (OA31-121)"),
+            Some(JsonParsePosition {
+                line: e.line(),
+                byte_column: e.byte_column(),
+            }),
         ),
     })?;
     if unpaired_surrogate_escape(content) {
-        return Err(unreadable(
-            "holds a JSON escape denoting an unpaired surrogate, which cannot be read (OA31-121)",
+        return Err(Unread::MalformedJson(
+            "the JSON content holds a JSON escape denoting an unpaired surrogate, which cannot be read (OA31-121)".into(),
+            None,
         ));
     }
     if !within_values(value.view(), values) {

@@ -2,6 +2,10 @@
 
 ## Working draft
 
+- Empty required styled query objects show an example value. An optional schema-style cookie refusal names the input member that can be left out. A range-only multipart omission ends with its rule and includes a `partMediaRequired` detail (AL-135, AL-193, AL-137).
+
+- Malformed JSON response diagnostics expose the parser's line and byte column (AL-145).
+
 - Pull reports rename candidates when only schema annotations differ. It links omitted candidates to their omission entries (AL-044).
 
 - New operations use the schema names established by existing bindings even when a nested schema file was not supplied. An unchanged same-named schema stays current when a union's branches move into named schemas (AL-169, AL-178, AL-202).
