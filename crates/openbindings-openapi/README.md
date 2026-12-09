@@ -621,9 +621,6 @@ when the `enum` lists it or it equals the default. An operation none of whose ef
 used, and none of which needs a base URL, is implementation-unsupported
 (`openbindings.openapi.server-profile-unimplemented`). The omission names each distinct server URL
 and explains which template, variable declaration, default, or URL prevents its use.
-A well-formed template whose defaults give an unsendable URL is still offered unless the
-default expansion contains a query or fragment (OA31-090). A call using an unsendable
-default names the `server.variables` members that replace the defaults.
 An exception applies when every one of them names a
 scheme other than `http` or `https` as written. The kinds exclude such servers (OA31-132),
 but a caller's `server.baseUrl` replaces the effective servers (OA31-088), so such an
@@ -632,6 +629,11 @@ without refuses (`server-scheme-excluded`), since it cannot be sent (OA31-093) a
 of OA31-130 asks for one (the corpus's Q096). Only a host with `Options.caller_base_url =
 false` leaves it outside the kind, and a pull then reports it `excluded` under `OA31-093`
 (`openbindings.openapi.server-scheme-excluded`).
+
+Pull offers a well-formed template with an unsendable default when substituting admitted
+variable values gives a URL the adapter can send. A default expansion with a query or
+fragment makes the server unusable (OA31-090). A call using an unsendable default names
+the `server.variables` members that can replace defaults.
 
 The target sent is the URL Standard's serialization of the URL built: lowercase scheme
 and host, the default port dropped, IDNA A-labels, IPv4 and IPv6 in their one spelling.

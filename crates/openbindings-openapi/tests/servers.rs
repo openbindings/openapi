@@ -1655,6 +1655,66 @@ async fn an_unsendable_server_variable_default_can_be_replaced_at_the_call() {
 }
 
 #[tokio::test]
+async fn pull_omits_a_template_without_a_sendable_substitution() {
+    for (kind, version) in KINDS {
+        for (url, variable) in [
+            ("https://user:pw@{host}/", json!({"default":"host.test"})),
+            ("https://{host}:99999/", json!({"default":"host.test"})),
+            (
+                "https://{host}/",
+                json!({"default":"bad host","enum":["bad host","{here}"]}),
+            ),
+        ] {
+            let servers = json!([{"url":url,"variables":{"host":variable}}]);
+            let src = source(kind, &ping(version, Some(servers)), None);
+            let provider = OpenApi::default();
+            let pull = sdk::pulled(&provider, kind, &src.data).await;
+            assert!(sdk::added(&pull).is_empty(), "{version} {url}");
+            let entry = &sdk::result_json(&pull)["report"]["omitted"][0];
+            assert_eq!(
+                entry["reasonCode"],
+                "openbindings.openapi.server-profile-unimplemented"
+            );
+            assert!(entry["message"].as_str().unwrap().contains(
+                "its URL with its defaults does not resolve to an http or https URL with no userinfo, query or fragment that the URL parser leaves unchanged (OA31-091, OA31-093)"
+            ), "{entry}");
+            let request = sdk::request(
+                kind,
+                &src.data,
+                &json!({"path":"/ping","method":"get"}),
+                None,
+            );
+            let Ok(Call::Refused(why)) = provider.call_result(&request, None).await else {
+                panic!("expected refusal for {url}")
+            };
+            assert_eq!(
+                why.class(),
+                Some(openbindings_openapi::RefusalClass::CannotBeSent)
+            );
+            assert!(!why.message().unwrap().contains("server.variables.host"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn pull_offers_a_template_with_a_sendable_enum_value() {
+    for (kind, version) in KINDS {
+        let servers = json!([{"url":"https://{host}:{port}/", "variables":{
+            "host":{"default":"bad host","enum":["bad host","api.example.test"]},
+            "port":{"default":"99999","enum":["99999","99998","8443"]}
+        }}]);
+        let src = source(kind, &ping(version, Some(servers)), None);
+        let pull = sdk::pulled(&OpenApi::default(), kind, &src.data).await;
+        assert_eq!(sdk::added(&pull).len(), 1);
+        let context = served(json!({"variables":{"host":"api.example.test","port":"8443"}}));
+        assert_eq!(
+            targets(&src, "/ping", "get", Some(&context)).await.unwrap(),
+            "https://api.example.test:8443/ping"
+        );
+    }
+}
+
+#[tokio::test]
 async fn each_failed_server_retains_its_cause_at_election() {
     use openbindings_openapi::RefusalClass::{CannotBeSent, Excluded, Unusable};
     for (decl, class, rule) in [

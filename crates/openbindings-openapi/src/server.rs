@@ -222,6 +222,92 @@ impl Server {
         )?;
         resolved(&url, self.base.as_deref()).and_then(|url| normalized(&url))
     }
+    /// Try a plain value in each template position. For an enum, try its
+    /// admitted values in the actual URL, keeping each choice for repeated
+    /// occurrences. This probes one enum at a time, without multiplying them.
+    fn has_sendable_substitution(
+        &self,
+        base: Option<&str>,
+        target_bytes: usize,
+        control: &dyn WorkControl,
+    ) -> Result<bool, Error> {
+        let parts = pieces(&self.url).expect("with_defaults checked the template");
+        let mut values = BTreeMap::new();
+        let mut enums = Vec::new();
+        for (index, piece) in parts.iter().enumerate() {
+            let Piece::Variable(name) = piece else {
+                continue;
+            };
+            let Entry::Vacant(entry) = values.entry(*name) else {
+                continue;
+            };
+            let first = index == 1 && self.url.starts_with('{');
+            let plain =
+                if first && matches!(parts[index + 1], Piece::Literal(s) if s.starts_with("://")) {
+                    "https"
+                } else if first && base.is_none() {
+                    "https://a"
+                } else if matches!(parts[index - 1], Piece::Literal(s) if s.ends_with(':')) {
+                    "1"
+                } else {
+                    "a"
+                };
+            let variable = &self.variables[*name];
+            if let Some(allowed) = &variable.allowed {
+                entry.insert(variable.default.as_str());
+                enums.push((*name, plain, allowed));
+            } else {
+                entry.insert(plain);
+            }
+        }
+        let sendable = |values: &BTreeMap<&str, &str>| {
+            join(
+                &parts,
+                |name| {
+                    values
+                        .get(name)
+                        .copied()
+                        .filter(|v| !v.contains(['{', '}']))
+                },
+                target_bytes,
+            )
+            .ok()
+            .and_then(|url| resolved(&url, base))
+            .and_then(|url| normalized(&url))
+            .and_then(Destination::of)
+            .is_some()
+        };
+        if sendable(&values) {
+            return Ok(true);
+        }
+        if enums.is_empty() {
+            return Ok(false);
+        }
+        for &(name, plain, _) in &enums {
+            values.insert(name, plain);
+        }
+        for (name, plain, allowed) in enums {
+            if allowed.contains_key(plain) {
+                continue;
+            }
+            let mut found = false;
+            for candidate in allowed.keys() {
+                check(control)?;
+                if candidate.len() > target_bytes || candidate.contains(['{', '}']) {
+                    continue;
+                }
+                values.insert(name, candidate);
+                if sendable(&values) {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Ok(false);
+            }
+        }
+        Ok(sendable(&values))
+    }
     /// The variables a choice must still supply, when this URL is declared more than once
     /// with different variables and the supplied values leave the declarations expanding to
     /// different URLs: then no server is elected, and these are asked for. Empty when the
@@ -854,7 +940,12 @@ fn declare(
             && absolute.as_deref().is_none_or(|url| {
                 url::Url::parse(url).is_ok_and(|u| !matches!(u.scheme(), "http" | "https"))
             });
-        if templated && !server.excluded && !resolved.contains(['?', '#']) && !server.needs_base {
+        if templated
+            && !server.excluded
+            && !resolved.contains(['?', '#'])
+            && !server.needs_base
+            && server.has_sendable_substitution(base.as_deref(), target_bytes, control)?
+        {
             server.usable = true;
             server.unsendable_default = true;
             server.base = base;
