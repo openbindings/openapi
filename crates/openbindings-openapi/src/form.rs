@@ -1902,6 +1902,7 @@ pub(crate) struct FormProjection {
     /// Index, deepObject style and required flag of each styled member.
     pub styled_members: Vec<(usize, bool, bool)>,
     pub choices: Vec<PartChoice>,
+    pub missing_part_media: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -1981,10 +1982,12 @@ fn projection(
         }
     };
     let mut out = FormProjection::default();
+    let mut can_send_part = false;
     for (name, property) in declared {
         let fault = |why: &'static str| (Some(name.to_owned()), why.into());
         let encoding = form.encoding.and_then(|e| e.get(name));
-        let array = rules.property_type(Some(&property)) == Some("array");
+        let property_type = rules.property_type(Some(&property));
+        let array = property_type == Some("array");
         let conflict = form.conflicts.and_then(|conflicts| conflicts.get(name));
         let authored = form.part_media.and_then(|parts| parts.get(name)?.as_str());
         let choice = if authored.is_none() && multipart {
@@ -2004,10 +2007,7 @@ fn projection(
         );
         let projected = match plan {
             Ok(Plan::Styled(encoding)) => {
-                let required = schema.and_then(|s| s.get("required")).is_some_and(|r| {
-                    r.elements()
-                        .is_some_and(|mut names| names.any(|n| n.as_str() == Some(name)))
-                });
+                let required = requires_member(schema, name);
                 out.styled_members
                     .push((out.members.len(), deep_object(&encoding), required));
                 if multipart && !part_name(name) {
@@ -2057,13 +2057,36 @@ fn projection(
                     _ => Projected::AsDeclared,
                 }
             }
+            Err(why)
+                if why.message == PART_MEDIA_REQUIRED.message
+                    && !requires_member(schema, name)
+                    && form
+                        .encoding
+                        .and_then(|e| e.get(name))
+                        .is_some_and(|entry| range_only_encoding(name, &entry, rules)) =>
+            {
+                out.missing_part_media.push(name.to_owned());
+                out.members.push((name.to_owned(), Projected::AsDeclared));
+                continue;
+            }
             Err(why) if multipart => return Err(fault(why.message)),
             Err(_) => Projected::AsDeclared,
         };
+        can_send_part |= property_type != Some("null");
         out.members.push((name.to_owned(), projected));
         out.choices.extend(choice);
     }
+    if !can_send_part && let Some(name) = out.missing_part_media.first() {
+        return Err((Some(name.clone()), PART_MEDIA_REQUIRED.message.into()));
+    }
     Ok(out)
+}
+
+fn requires_member(schema: Option<&Value>, name: &str) -> bool {
+    schema.and_then(|s| s.get("required")).is_some_and(|r| {
+        r.elements()
+            .is_some_and(|mut names| names.any(|n| n.as_str() == Some(name)))
+    })
 }
 
 fn needs_part_media(types: &[&str]) -> bool {
@@ -2351,32 +2374,43 @@ pub(crate) struct Defect {
 /// A multipart declaration for which pull cannot supply a concrete choice.
 pub(crate) fn range_only_part(form: Form<'_>) -> Option<Defect> {
     let rules = form.rules(true);
-    form.encoding
+    let name = form
+        .encoding
         .and_then(Value::members)?
-        .find_map(|(name, entry)| {
-            let declared = entry
-                .get("contentType")
-                .filter(|_| !rules.styled(Some(&entry)))?;
-            if form.part_media.and_then(|parts| parts.get(name)).is_some() {
-                return None;
-            }
-            let types = media::list(declared.as_str()?);
-            (needs_part_media(&types)
-                && types.iter().all(|text| Media::parse(text).is_some())
-                && first_part_media(name, Some(&entry), rules).is_none())
-            .then(|| Defect {
-                rule: "OA31-078",
-                sentence: Message::from("The multipart member ")
-                    .value(quoted(name))
-                    .fixed(concat!(
-                        " has a contentType with no concrete type. A binding whose ",
-                        "partMedia names a concrete type matching the range for ",
-                        "this member admits it (OA31-078, OA31-132).",
-                    )),
-                body_unusable: true,
-                needs_part_media: true,
+        .filter(|(name, entry)| {
+            form.part_media.and_then(|parts| parts.get(name)).is_none()
+                && range_only_encoding(name, entry, rules)
+        })
+        .min_by_key(|(name, _)| !requires_member(form.schema, name))?
+        .0;
+    Some(Defect {
+        rule: "OA31-078",
+        sentence: multipart_media_choice(name),
+        body_unusable: true,
+        needs_part_media: true,
+    })
+}
+
+fn range_only_encoding(name: &str, entry: &Value, rules: Rules) -> bool {
+    !rules.styled(Some(entry))
+        && entry.get("contentType").is_some_and(|declared| {
+            declared.as_str().is_some_and(|declared| {
+                let types = media::list(declared);
+                needs_part_media(&types)
+                    && types.iter().all(|text| Media::parse(text).is_some())
+                    && first_part_media(name, Some(entry), rules).is_none()
             })
         })
+}
+
+pub(crate) fn multipart_media_choice(name: &str) -> Message {
+    Message::from("The multipart member ")
+        .value(quoted(name))
+        .fixed(concat!(
+            " has a contentType with no concrete type. A binding whose ",
+            "partMedia names a concrete type matching the range for ",
+            "this member admits it (OA31-078, OA31-132).",
+        ))
 }
 
 /// The first defect a kind rule decides in a form body under its Media Type Object `form`,

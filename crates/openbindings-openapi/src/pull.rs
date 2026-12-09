@@ -1181,8 +1181,8 @@ impl<'a> Pull<'a> {
                             ]))?);
                         }
                         if let Some(data) = binding.data() {
-                            for note in &projection.style_notes {
-                                notices.push(style_notice(note, data.view(), "code")?);
+                            for note in &projection.input_notes {
+                                notices.push(input_notice(note, data.view(), "code")?);
                             }
                         }
                         for (code, message) in &projection.notes {
@@ -2444,7 +2444,7 @@ impl<'a> Pull<'a> {
         let schema_needs = projection.needs.clone();
         let body_reason = projection.body_reason.clone();
         let notes = projection.notes.clone();
-        let style_notes = projection.style_notes.clone();
+        let input_notes = projection.input_notes.clone();
         let part_choices = projection.part_choices.clone();
         let cookie_context = projection.cookie_context;
         let other_success_headers = projection.other_success_headers;
@@ -2540,7 +2540,7 @@ impl<'a> Pull<'a> {
             entry.insert("reused", Json::boolean(true));
         }
         if !notes.is_empty()
-            || !style_notes.is_empty()
+            || !input_notes.is_empty()
             || !part_choices.is_empty()
             || !losses.is_empty()
             || !legacy_binary.is_empty()
@@ -2565,8 +2565,8 @@ impl<'a> Pull<'a> {
                     ("message", text(&note)?),
                 ]))?);
             }
-            for note in &style_notes {
-                entries.push(style_notice(note, data.view(), "reasonCode")?);
+            for note in &input_notes {
+                entries.push(input_notice(note, data.view(), "reasonCode")?);
             }
             for (code, mut message) in notes {
                 if code == "relative-server-url" && self.options.caller_base_url {
@@ -4390,8 +4390,8 @@ fn limitation(prepared: &analysis::Prepared, missing: &BTreeSet<String>) -> Resu
         "details": {"inventory": {"requiredResources": resources}}
     })))
 }
-fn style_notice(
-    note: &projection::StyleNote,
+fn input_notice(
+    note: &projection::InputNote,
     data: JsonRef<'_>,
     field: &'static str,
 ) -> Result<Json, Error> {
@@ -4399,7 +4399,7 @@ fn style_notice(
         (field, text(&crate::qualified(note.code))?),
         ("message", text(&note.message)?),
     ]);
-    if let Some(pointer) = style_pointer(note, data) {
+    if let Some(pointer) = input_pointer(note, data) {
         fields.insert(
             "details",
             object(BTreeMap::from([("inputPointer", text(&pointer)?)]))?,
@@ -4408,7 +4408,7 @@ fn style_notice(
     object(fields)
 }
 
-fn style_pointer(note: &projection::StyleNote, data: JsonRef<'_>) -> Option<String> {
+fn input_pointer(note: &projection::InputNote, data: JsonRef<'_>) -> Option<String> {
     use crate::request::pointer_token;
     let body = note.location == "body";
     let mut pointer = if let Some(map) = data.get("input") {

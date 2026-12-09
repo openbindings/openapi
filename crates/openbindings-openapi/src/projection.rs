@@ -343,9 +343,9 @@ impl Omission {
     }
 }
 
-/// A styled slot and the nested member, if any, the style cannot send.
+/// A notice about an input slot or one of its members.
 #[derive(Clone)]
-pub(crate) struct StyleNote {
+pub(crate) struct InputNote {
     pub code: &'static str,
     pub message: String,
     pub location: &'static str,
@@ -389,7 +389,7 @@ pub(crate) struct Projection {
     pub legacy_binary: Vec<String>,
     pub body_reason: Option<String>,
     pub notes: Vec<(&'static str, String)>,
-    pub style_notes: Vec<StyleNote>,
+    pub input_notes: Vec<InputNote>,
     pub part_choices: Vec<crate::form::PartChoice>,
     /// The context guidance when a success response declares `Set-Cookie`.
     pub cookie_context: Option<&'static str>,
@@ -568,6 +568,8 @@ pub(crate) struct Projector<'a> {
     bases: BTreeMap<Identity, String>,
     variants: BTreeMap<(Identity, Side), String>,
     facts: BTreeMap<Identity, Facts>,
+    /// Schemas already checked for unresolved references beneath a widening-sensitive assertion.
+    complete_references: BTreeSet<Identity>,
     /// Whether each relocated schema's side differs from it, by side, once settled.
     differs: [BTreeMap<Identity, bool>; 2],
     /// Keys claimed and not yet written, with what they relocate.
@@ -611,6 +613,7 @@ impl<'a> Projector<'a> {
             bases: BTreeMap::new(),
             variants: BTreeMap::new(),
             facts: BTreeMap::new(),
+            complete_references: BTreeSet::new(),
             differs: Default::default(),
             pending: Vec::new(),
             relocated: BTreeMap::new(),
@@ -1228,6 +1231,13 @@ impl<'a> Projector<'a> {
         let nullable = thirty && value.get("nullable").and_then(|v| v.as_bool()) == Some(true);
         let example = value.get("example");
         let mut members: Vec<(String, J)> = Vec::new();
+        let conditional_lost =
+            !thirty && self.keyword_reference_loss(value, "if", resource, depth + 1)?;
+        let contains_widened = !thirty
+            && value.get("maxContains").is_some()
+            && self.keyword_reference_loss(value, "contains", resource, depth + 1)?;
+        let mut conditional = [None, None, None];
+        let mut conjuncts = Vec::new();
         for (name, member) in value.members().into_iter().flatten() {
             self.charge(name.len())?;
             if thirty && !OAS30.contains(&name) && !name.starts_with("x-") {
@@ -1315,9 +1325,25 @@ impl<'a> Projector<'a> {
                     Some(written) => members.push((name.into(), written)),
                     None => emit.omit(&member),
                 },
+                "maxContains" if contains_widened => {}
                 _ if SCHEMA_KEYWORDS.contains(&name) => {
                     if matches!(member.kind(), ValueKind::Object | ValueKind::Boolean) {
                         let written = self.emit(&member, resource, side, emit, depth + 1, true)?;
+                        if conditional_lost {
+                            let index = match name {
+                                "if" => Some(0),
+                                "then" => Some(1),
+                                "else" => Some(2),
+                                _ => None,
+                            };
+                            if let Some(index) = index {
+                                conditional[index] = Some(written);
+                                continue;
+                            }
+                        }
+                        if name == "not" && self.reference_loss(&member, resource, depth + 1)? {
+                            continue;
+                        }
                         members.push((name.into(), written));
                     } else {
                         emit.omit(&member);
@@ -1357,10 +1383,20 @@ impl<'a> Projector<'a> {
                         continue;
                     }
                     let mut written = Vec::with_capacity(items.len());
+                    let mut exclusive = name == "oneOf";
                     for item in items {
+                        if exclusive && self.reference_loss(&item, resource, depth + 1)? {
+                            exclusive = false;
+                        }
                         written.push(self.emit(&item, resource, side, emit, depth + 1, true)?);
                     }
-                    members.push((name.into(), J::Arr(written)));
+                    if name == "oneOf" && !exclusive {
+                        // Widening a branch can make a second branch match. Keep the
+                        // requirement that some branch matches, without exclusivity.
+                        conjuncts.push(J::obj(vec![("anyOf", J::Arr(written))]));
+                    } else {
+                        members.push((name.into(), J::Arr(written)));
+                    }
                 }
                 _ => {
                     if admitted(name, &member) {
@@ -1372,7 +1408,86 @@ impl<'a> Projector<'a> {
                 }
             }
         }
+        if let [Some(predicate), then, otherwise] = conditional {
+            // The weakened predicate can still establish the positive case. A
+            // match no longer rules out the else case.
+            let positive = match then {
+                Some(then) => J::obj(vec![("allOf", J::Arr(vec![predicate, then]))]),
+                None => predicate,
+            };
+            conjuncts.push(J::obj(vec![(
+                "anyOf",
+                J::Arr(vec![positive, otherwise.unwrap_or_else(J::any)]),
+            )]));
+        }
+        if !conjuncts.is_empty() {
+            if let Some((_, J::Arr(items))) = members.iter_mut().find(|(key, _)| key == "allOf") {
+                items.extend(conjuncts);
+            } else {
+                members.push(("allOf".into(), J::Arr(conjuncts)));
+            }
+        }
         Ok(J::Obj(members))
+    }
+
+    fn keyword_reference_loss(
+        &mut self,
+        schema: &Value,
+        name: &str,
+        resource: usize,
+        depth: usize,
+    ) -> Result<bool, Error> {
+        match schema.get(name) {
+            Some(child) => self.reference_loss(&child, resource, depth),
+            None => Ok(false),
+        }
+    }
+
+    /// Check below an assertion whose meaning can become stricter when a child widens.
+    /// Emission still visits the child and records every missing reference it reaches.
+    fn reference_loss(
+        &mut self,
+        value: &Value,
+        resource: usize,
+        depth: usize,
+    ) -> Result<bool, Error> {
+        let mut work = vec![(value.clone(), resource, depth)];
+        let mut visited = BTreeSet::new();
+        while let Some((value, resource, depth)) = work.pop() {
+            check(self.control)?;
+            if value.kind() != ValueKind::Object {
+                continue;
+            }
+            let reference = value.get("$ref").is_some();
+            let dynamic = value.get("$dynamicRef").is_some();
+            if reference || dynamic {
+                let Some(handle) = self.handle_at(resource, &value) else {
+                    return Ok(true);
+                };
+                let Some(target) = self.target(&handle)? else {
+                    return Ok(true);
+                };
+                if !target.keywords_supported() || reference && dynamic {
+                    return Ok(true);
+                }
+                let identity = self.identity(&target);
+                if !self.complete_references.contains(&identity) && visited.insert(identity.clone())
+                {
+                    work.push((target.authored(), identity.0, 0));
+                }
+            }
+            if depth <= self.limits.depth && !(reference && self.kind == Kind::OpenApi30) {
+                work.extend(
+                    self.subschemas(&value)
+                        .into_iter()
+                        .filter_map(|(name, child)| {
+                            (name != "contentSchema").then_some((child, resource, depth + 1))
+                        }),
+                );
+            }
+        }
+        self.complete_references.extend(visited);
+        Ok(false)
     }
 
     /// The single value a parameter's schema admits, through the references it starts with:
@@ -1511,7 +1626,7 @@ impl<'a> Projector<'a> {
         let mut part_choices = Vec::new();
         let mut body_reason = None;
         let mut notes = Vec::new();
-        let mut style_notes = Vec::new();
+        let mut input_notes = Vec::new();
         for key in &d.ignored_response_keys {
             let message = format!(
                 "Pull ignores the undefined Responses Object key {} (OA31-023).",
@@ -1747,6 +1862,17 @@ impl<'a> Projector<'a> {
                     if !body_octets.is_empty() {
                         losses.insert(OCTETS_LOSS);
                     }
+                    for name in form.missing_part_media {
+                        let message = String::from(crate::form::multipart_media_choice(&name));
+                        self.charge(message.len())?;
+                        input_notes.push(InputNote {
+                            code: "form-part-media-required",
+                            message,
+                            location: "body",
+                            name,
+                            nested: None,
+                        });
+                    }
                     let mut excluded = Vec::new();
                     for (i, deep, required) in form.styled_members {
                         let (name, kind) = &mut form.members[i];
@@ -1769,7 +1895,7 @@ impl<'a> Projector<'a> {
                                     )
                                 };
                                 self.charge(message.len())?;
-                                style_notes.push(StyleNote {
+                                input_notes.push(InputNote {
                                     code: "form-member-not-sendable",
                                     message,
                                     location: "body",
@@ -1782,7 +1908,7 @@ impl<'a> Projector<'a> {
                                 break;
                             }
                             if let Some(rule) =
-                                self.style_restriction(&shape, "body", name, &mut style_notes)?
+                                self.style_restriction(&shape, "body", name, &mut input_notes)?
                             {
                                 excluded.push(J::obj(vec![(
                                     "properties",
@@ -1855,7 +1981,7 @@ impl<'a> Projector<'a> {
             body.is_some(),
             &mut input_emit,
             (&mut dropped, &mut unsent_constants),
-            &mut style_notes,
+            &mut input_notes,
         )?;
         let (members, slots) = match parameters {
             Ok(parts) => parts,
@@ -2080,7 +2206,7 @@ impl<'a> Projector<'a> {
             legacy_binary,
             body_reason,
             notes,
-            style_notes,
+            input_notes,
             part_choices,
             cookie_context,
             other_success_headers,
@@ -2154,7 +2280,7 @@ impl<'a> Projector<'a> {
         shape: &StyleShape,
         location: &'static str,
         slot: &str,
-        notes: &mut Vec<StyleNote>,
+        notes: &mut Vec<InputNote>,
     ) -> Result<Option<J>, Error> {
         if shape.reason.is_none() && shape.nested.is_empty() {
             return Ok(None);
@@ -2171,7 +2297,7 @@ impl<'a> Projector<'a> {
                 "A non-empty value satisfying the schema of {label} cannot be sent because {reason} (OA31-059)."
             );
             self.charge(message.len())?;
-            notes.push(StyleNote {
+            notes.push(InputNote {
                 code: "style-member-not-sendable",
                 message,
                 location,
@@ -2187,7 +2313,7 @@ impl<'a> Projector<'a> {
                 crate::stop::quoted(name)
             );
             self.charge(message.len())?;
-            notes.push(StyleNote {
+            notes.push(InputNote {
                 code: "style-member-not-sendable",
                 message,
                 location,
@@ -2493,7 +2619,7 @@ impl<'a> Projector<'a> {
         body: bool,
         emit: &mut Emit,
         (dropped, unsent_constants): (&mut Vec<Dropped>, &mut Vec<Dropped>),
-        notes: &mut Vec<StyleNote>,
+        notes: &mut Vec<InputNote>,
     ) -> Result<
         Result<
             (
@@ -2588,7 +2714,7 @@ impl<'a> Projector<'a> {
                         crate::stop::quoted(param.name())
                     );
                     self.charge(message.len())?;
-                    notes.push(StyleNote {
+                    notes.push(InputNote {
                         code: "cookie-collection-not-sendable",
                         message,
                         location,

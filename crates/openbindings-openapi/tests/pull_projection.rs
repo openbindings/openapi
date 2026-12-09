@@ -4124,3 +4124,152 @@ async fn style_disclosures_follow_the_member_map_and_escape_pointer_tokens() {
         );
     }
 }
+
+#[tokio::test]
+async fn missing_references_relax_only_the_constraints_that_can_become_stricter() {
+    let cases = [
+        (
+            "exclusive",
+            json!({"type":"number","minimum":5,"oneOf":[{"$ref":"a.json"},{"$ref":"b.json"}],"anyOf":[{"maximum":9}]}),
+            "7",
+            "10",
+        ),
+        (
+            "negated",
+            json!({"type":"number","minimum":5,"not":{"$ref":"#/components/schemas/Incomplete"}}),
+            "7",
+            "4",
+        ),
+        (
+            "conjunction",
+            json!({"allOf":[{"$ref":"a.json"},{"type":"number","minimum":5}]}),
+            "7",
+            "4",
+        ),
+        (
+            "conditional",
+            json!({"type":"number","minimum":5,"if":{"$ref":"a.json"},"then":{"maximum":6},"else":{"maximum":9}}),
+            "7",
+            "10",
+        ),
+        (
+            "contains",
+            json!({"type":"array","minItems":2,"contains":{"allOf":[{"$ref":"a.json"},{"type":"number"}]},"minContains":1,"maxContains":1}),
+            "[7,8]",
+            "[7]",
+        ),
+    ];
+    let paths: serde_json_compat::Map<String, Value> = cases
+        .iter()
+        .map(|(name, schema, ..)| {
+            (
+                format!("/{name}"),
+                json!({"post":{"operationId":name,
+                    "requestBody":{"required":true,"content":{"application/json":{"schema":schema}}},
+                    "responses":{"200":{"description":"ok","content":{"application/json":{"schema":schema}}}}}}),
+            )
+        })
+        .collect();
+    let description = json!({"openapi":"3.1.2","info":{"title":"Partial","version":"1"},
+        "servers":[{"url":"https://example.test"}],"paths":paths,
+        "components":{"schemas":{"Incomplete":{"allOf":[{"$ref":"a.json"},{"type":"number"}]}}}});
+    let pulled = sdk::pull_new(
+        &OpenApi::default(),
+        KIND_31,
+        &sdk::source_data(&description, Some("https://example.test/openapi.json")),
+    )
+    .await
+    .ok()
+    .unwrap();
+    let offer = Offer::new(&pulled);
+    for (name, _, accepted, rejected) in cases {
+        for (output, accepted, rejected) in [
+            (true, accepted.to_owned(), rejected.to_owned()),
+            (
+                false,
+                format!(r#"{{"payload":{accepted}}}"#),
+                format!(r#"{{"payload":{rejected}}}"#),
+            ),
+        ] {
+            assert!(
+                satisfies(&pulled.document, name, output, &accepted),
+                "{name} {output}: {accepted}"
+            );
+            assert!(
+                !satisfies(&pulled.document, name, output, &rejected),
+                "{name} {output}: {rejected}"
+            );
+        }
+        let loss = offer
+            .loss_entries(name)
+            .iter()
+            .find(|entry| entry["reasonCode"] == "openbindings.openapi.referenced-resource-missing")
+            .expect("the missing reference is reported");
+        assert!(loss.to_string().contains("a.json"), "{loss}");
+        assert!(loss.to_string().contains("/$ref"), "{loss}");
+    }
+}
+
+#[tokio::test]
+async fn a_required_multipart_body_can_send_an_independent_part_without_a_media_choice() {
+    let operation = |properties, required| {
+        json!({"post":{"operationId":"upload",
+        "requestBody":{"required":true,"content":{"multipart/form-data":{
+            "schema":{"type":"object","properties":properties,"required":required},
+            "encoding":{"avatar":{"contentType":"image/*"}}
+        }}},"responses":{"204":{"description":"ok"}}}})
+    };
+    let mut description = json!({"openapi":"3.1.2","info":{"title":"Forms","version":"1"},
+        "servers":[{"url":"https://example.test"}],"paths":{"/upload":operation(
+            json!({"avatar":{"type":"string"},"alt":{"type":"string"}}), json!([]))}});
+    let first = pulled(KIND_31, &description.to_string()).await;
+    let offer = Offer::new(&first);
+    assert_eq!(offer.data("upload")["input"]["body"], "payload");
+    assert!(
+        offer.loss_entries("upload").iter().any(|note| {
+            note["details"]["inputPointer"] == "/payload/avatar"
+                && note["message"].as_str().unwrap().contains("partMedia")
+        }),
+        "{}",
+        offer.result
+    );
+    let (wire, _) = run(
+        &first.document,
+        "upload",
+        r#"{"payload":{"alt":"portrait"}}"#,
+        None,
+        reply(204, None, ""),
+    )
+    .await;
+    assert!(wire.text().unwrap().contains("portrait"));
+    let request = BindingRequest::new(first.document, "upload.api");
+    use sdk::{Call, TestCall};
+    let input = JsonValue::parse(r#"{"payload":{"avatar":"eA=="}}"#).unwrap();
+    let Call::Refused(refusal) = OpenApi::default()
+        .call_result(&request, Some(&input))
+        .await
+        .unwrap()
+    else {
+        panic!("the range-only part needs a choice");
+    };
+    let message = refusal.message().unwrap();
+    assert!(
+        message.contains("/payload/avatar") && message.contains("partMedia"),
+        "{message}"
+    );
+
+    for (properties, required) in [
+        (json!({"avatar":{"type":"string"}}), json!([])),
+        (
+            json!({"avatar":{"type":"string"},"alt":{"type":"string"}}),
+            json!(["avatar"]),
+        ),
+    ] {
+        description["paths"]["/upload"] = operation(properties, required);
+        let refused = pulled(KIND_31, &description.to_string()).await;
+        assert_eq!(
+            Offer::new(&refused).result["report"]["omitted"][0]["rule"],
+            "OA31-078"
+        );
+    }
+}

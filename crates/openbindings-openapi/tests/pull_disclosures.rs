@@ -1040,6 +1040,7 @@ async fn renamed_multipart_targets_project_authored_choices_and_explain_remainin
                 ["requestBody"]["content"]["multipart/form-data"];
             media["schema"]["properties"]["cover"] = json!({"type":"string"});
             media["encoding"]["cover"] = json!({"contentType":"image/*"});
+            media["schema"]["required"] = json!(["cover"]);
             let row = refresh(obi.clone()).await;
             assert_eq!(row["status"], "unassessed", "{row}");
             assert_eq!(

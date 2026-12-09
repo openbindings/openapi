@@ -2,6 +2,10 @@
 
 ## Working draft
 
+- Pull relaxes schema constraints that an unresolved reference would make stricter and still reports the reference (AL-075).
+
+- Pull offers a multipart body when its optional range-only parts can be left out and another part can be sent. The notice names the member that needs a `partMedia` choice (AL-137).
+
 - Pin the SDK to `46d3775f` so an added pull entry's notices are admitted and read (sdk#141).
 
 - Pin openapi-client to `b4ea6ecb` for the native incomplete-body detail and YAML control character locations (openapi-client#113). A call reports when the connection closed before the whole body arrived.
