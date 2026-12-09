@@ -551,6 +551,7 @@ pub(crate) struct Form<'a> {
 /// A declared request body's media keys.
 pub(crate) struct RequestMedia {
     keys: Vec<Key>,
+    body_pointer: String,
     /// A key is not a media type or range, carries `boundary` or repeats another, so no
     /// body can be sent.
     unusable: bool,
@@ -578,6 +579,7 @@ impl RequestMedia {
             None => body.media.iter().map(|m| m.media_type.as_str()).collect(),
         };
         let mut media = Self::from_keys(written.into_iter(), control)?;
+        media.body_pointer = body.declaration.target.location().pointer;
         media.openapi30 = reader.openapi30;
         media.binary_format_default = !reader.openapi30
             && media.keys.iter().any(|key| form_read(&key.media))
@@ -671,6 +673,7 @@ impl RequestMedia {
         }
         Ok(Self {
             keys,
+            body_pointer: String::new(),
             unreadable_keys,
             unusable,
             openapi30: false,
@@ -749,18 +752,25 @@ impl RequestMedia {
                     && crate::form::excludes_object(self.form(index))
             })
     }
-    /// Why this binding's explicit request media and schema cannot share a body.
+    /// The form declaration when the binding's explicit choice excludes objects.
+    pub fn non_object_form(&self, (index, row): (usize, Row)) -> Option<Form<'_>> {
+        if !matches!(row, Row::Form | Row::Multipart) {
+            return None;
+        }
+        let form = self.form(index);
+        crate::form::excludes_object(form).then_some(form)
+    }
+
+    /// Why the binding's choice cannot send the body, with the action that can help.
     pub fn non_object_form_choice(
         &self,
         media: Option<&str>,
         required: bool,
+        omit: impl FnOnce() -> crate::Remedy,
     ) -> Option<(Message, crate::Remedy)> {
         let media = media?;
-        let (index, row) = self.selection(Some(media))?;
-        let form = self.form(index);
-        if !matches!(row, Row::Form | Row::Multipart) || !crate::form::excludes_object(form) {
-            return None;
-        }
+        let selected = self.selection(Some(media))?;
+        let form = self.non_object_form(selected)?;
         let mut cause = Message::from("The binding selects ")
             .value(crate::stop::quoted(media))
             .fixed(", which requires an object body (OA31-073). The selected body schema ");
@@ -769,14 +779,18 @@ impl RequestMedia {
         } else {
             cause.fixed("admits no object.")
         };
-        let alternative = self.keys.iter().enumerate().find_map(|(other, key)| {
-            (other != index
-                && key.media.concrete()
-                && self.selection(Some(&key.written)).is_some()
-                && self.projected_at(&key.written, other, None).is_some())
-            .then_some(key.written.as_str())
-        });
-        if let Some(alternative) = alternative {
+        let alternative = self
+            .keys
+            .iter()
+            .filter(|key| key.media.concrete())
+            .map(|key| key.written.as_str())
+            .chain(["application/json", "text/plain"])
+            .find(|media| {
+                self.selection(Some(media)).is_some_and(|other| {
+                    other != selected && self.projected_at(media, other.0, None).is_some()
+                })
+            });
+        let remedy = if let Some(alternative) = alternative {
             cause = cause
                 .fixed(" Choose ")
                 .value(crate::stop::quoted(alternative))
@@ -786,12 +800,14 @@ impl RequestMedia {
             } else {
                 cause = cause.fixed(", or omit the body if the operation allows it.");
             }
+            crate::Remedy::binding_data("/media")
         } else if !required {
             cause = cause.fixed(" Omit the optional body if the operation allows it.");
+            omit()
         } else {
-            cause = cause.fixed(" The description needs a usable request media before the binding can select it at /media.");
-        }
-        let remedy = crate::Remedy::binding_data("/media");
+            cause = cause.fixed(" The description needs a usable request media.");
+            crate::Remedy::description(self.body_pointer.clone())
+        };
         Some((cause, remedy.stated()))
     }
     /// The position of the key at `index` among the keys the client describes, whose

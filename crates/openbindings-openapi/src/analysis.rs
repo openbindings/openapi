@@ -36,6 +36,8 @@ pub(crate) struct Prepared {
     /// Each unit's position, ordered by its binding data's path and method, so a target
     /// is found by binary search however many operations the source has.
     index: Vec<usize>,
+    /// Unambiguous template keys with a Path Item reference, even without local methods.
+    pub(crate) referenced_path_templates: BTreeMap<String, String>,
     pub exhaustive: bool,
     /// The names of the entry document's webhooks, which are never targets.
     pub webhooks: Vec<String>,
@@ -1617,33 +1619,45 @@ pub(crate) fn prepare_operations(
     }
     // Two Paths keys with the same template hierarchy are the same path to a server, so
     // neither can be told apart from the other; their targets are unusable.
-    let mut hierarchies = BTreeMap::<String, Vec<&str>>::new();
+    let mut hierarchies = BTreeMap::<String, Vec<(&str, bool)>>::new();
     let selected = target.map(|(path, _)| hierarchy(path));
     let paths = root.get("paths");
     if target.is_none_or(|(path, _)| path.contains('{')) {
-        for (key, _) in paths.iter().flat_map(|p| p.members().into_iter().flatten()) {
+        for (key, item) in paths.iter().flat_map(|p| p.members().into_iter().flatten()) {
             if key.contains('{') {
                 let template = hierarchy(key);
                 if selected.as_ref().is_none_or(|s| *s == template) {
-                    hierarchies.entry(template).or_default().push(key);
+                    let referenced = target.is_none() && item.get("$ref").is_some();
+                    hierarchies
+                        .entry(template)
+                        .or_default()
+                        .push((key, referenced));
                 }
             }
         }
     }
     let mut conflicts = BTreeMap::<String, Arc<Message>>::new();
-    for (template, paths) in hierarchies {
-        if paths.len() > 1 {
-            check(control)?;
-            let names = Message::list(paths.into_iter().map(crate::stop::quoted), ", ");
-            remaining = remaining.checked_sub(names.len()).ok_or_else(|| {
-                Error::new(
-                    ErrorKind::Limit,
-                    "result-limit",
-                    crate::Remedy::implementation_limit("result_bytes"),
-                )
-            })?;
-            conflicts.insert(template, names.into());
+    let mut referenced_path_templates = BTreeMap::new();
+    for (template, keys) in hierarchies {
+        if let [(key, referenced)] = keys.as_slice() {
+            if *referenced {
+                referenced_path_templates.insert(template, (*key).to_owned());
+            }
+            continue;
         }
+        check(control)?;
+        let names = Message::list(
+            keys.into_iter().map(|(key, _)| crate::stop::quoted(key)),
+            ", ",
+        );
+        remaining = remaining.checked_sub(names.len()).ok_or_else(|| {
+            Error::new(
+                ErrorKind::Limit,
+                "result-limit",
+                crate::Remedy::implementation_limit("result_bytes"),
+            )
+        })?;
+        conflicts.insert(template, names.into());
     }
     for unit in &mut units {
         let path = unit.operation.path();
@@ -1663,6 +1677,7 @@ pub(crate) fn prepare_operations(
         caller_base_url: options.caller_base_url,
         units,
         index,
+        referenced_path_templates,
         exhaustive,
         webhooks,
         #[cfg(test)]
@@ -2843,10 +2858,7 @@ pub(crate) fn unusable_security(
         .find_map(|((_, defects), alternative)| {
             defects
                 .iter()
-                .any(|defect| {
-                    matches!(defect,
-                    Defect::Shared("header", name) if name.eq_ignore_ascii_case("authorization"))
-                })
+                .any(|defect| matches!(defect, Defect::Shared(_, _)))
                 .then(|| alternative.authored.location().pointer)
         });
     for (alternative, defects) in &security {
@@ -2876,7 +2888,7 @@ pub(crate) fn unusable_security(
                             .find(|p| p.name() == *parameter)
                             .map(|p| p.resolved().target.location().pointer);
                     }
-                    Defect::Shared(_, _) => alternative.schemes.keys().next()?,
+                    Defect::Shared(_, _) => return None,
                 };
                 Some(format!(
                     "/components/securitySchemes/{}",

@@ -1262,6 +1262,9 @@ with `BodyState::Complete` and `Provenance::Wire`. The response diagnostic names
 `invalid-content-coding` and points to the service's encoded content. A transport
 that cannot remove a coding leaves the report unset. Interrupted or bounded reads,
 cancellation and opaque error strings do not establish invalid encoded content.
+The closure form of `Transport` takes only the request and cancellation token.
+It receives no report handle. A coding left on its delivered bytes receives the
+`implementation` remedy for decoding the `Content-Encoding` response field.
 
 The kinds let a request be sent again in two cases only: a request whose method is
 idempotent (RFC 9110 section 9.2.2) when no response to it was received, and any request
@@ -1962,6 +1965,13 @@ or applicator that could also describe it. When only those members differ, the b
 and its proposal keeps the operation's own schema for each such member it declares, so
 applying it never replaces an author's schema with less than the source says. A stale
 entry's message names every part left unjudged, of either side.
+
+If a binding selects a form media whose schema excludes objects, pull leaves the
+mapped body member unjudged and compares the remaining input and the output.
+Proposals for other differences preserve the held body slot and its input
+member's schema and required status. The body finding names another usable
+media when available. Otherwise it points to the optional input member that can
+be omitted or to the required request body declaration that needs usable media.
 
 For an unadapted response, pull can also judge around the whole output of a single
 `200` success response with one `application/json` representation. When its schema

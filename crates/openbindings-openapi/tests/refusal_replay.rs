@@ -509,7 +509,7 @@ fn rendered_action(remedy: &Value) -> String {
 
 #[tokio::test]
 async fn each_catalogued_cause_names_the_action() {
-    const PUBLIC_ROWS: usize = 710;
+    const PUBLIC_ROWS: usize = 722;
     let mut catalog = BTreeMap::new();
     for line in include_str!("fixtures/refusal_catalog.jsonl").lines() {
         let (number, name, code): (usize, String, String) =

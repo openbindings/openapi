@@ -246,10 +246,18 @@ pub(super) fn input(
                 )?,
                 (Slot::Member(member), None) => {
                     let why = body_unjudged.unwrap_or(Why::Unsent);
-                    members.add(member, "{}", profile.body_required, Some(why))?
+                    let required = match why {
+                        Why::NonObjectForm { required } => required,
+                        _ => profile.body_required,
+                    };
+                    members.add(member, "{}", required, Some(why))?
                 }
                 (_, Some(body)) => rest = Some(body),
-                (_, None) if body_unjudged == Some(Why::Media) => return Ok(Err(MEDIA)),
+                (_, None)
+                    if matches!(body_unjudged, Some(Why::Media | Why::NonObjectForm { .. })) =>
+                {
+                    return Ok(Err(MEDIA));
+                }
                 (_, None) if body_unjudged == Some(Why::PartMedia) => return Ok(Err(PART_MEDIA)),
                 (_, None) => return Ok(Err(BODY)),
             }

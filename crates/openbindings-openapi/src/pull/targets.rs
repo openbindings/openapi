@@ -122,10 +122,19 @@ fn find(prepared: &analysis::Prepared, templates: &Templates<'_>, binding: &Bind
         Bound::Target(index, Identity::Exact)
     } else if let Some(needs) = prepared.unread_path_item(path) {
         Bound::UnreadPathItem(Box::new(needs))
-    } else if path.contains('{')
-        && let Some(&index) = templates.get(&(analysis::hierarchy(path), method))
-    {
-        Bound::Target(index, Identity::Template)
+    } else if path.contains('{') {
+        let template = analysis::hierarchy(path);
+        if let Some(&index) = templates.get(&(template.clone(), method)) {
+            Bound::Target(index, Identity::Template)
+        } else if let Some(needs) = prepared
+            .referenced_path_templates
+            .get(&template)
+            .and_then(|key| prepared.unread_path_item(key))
+        {
+            Bound::UnreadPathItem(Box::new(needs))
+        } else {
+            Bound::Absent
+        }
     } else {
         Bound::Absent
     }

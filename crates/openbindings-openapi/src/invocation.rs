@@ -96,7 +96,8 @@ use std::{
 ///
 /// Implementations must report honest client outcome evidence and own
 /// cancellation/cleanup. No executor or Send bound is imposed. A closure taking
-/// an owned plan can implement this trait and has the same duties.
+/// an owned plan can implement this trait and has the same duties. Its arguments
+/// carry no report handle, so an unremoved coding receives the implementation remedy.
 ///
 /// [`Provenance::Decoded`]: dynamic_openapi_client::transport::Provenance::Decoded
 /// [`Provenance::HostDelivered`]: dynamic_openapi_client::transport::Provenance::HostDelivered
@@ -1311,7 +1312,10 @@ fn content<'p>(
     let multipart = parsed.is("multipart", "form-data");
     if body.view().kind() != openbindings::JsonKind::Object
         && let Some((sentence, remedy)) =
-            declared.non_object_form_choice(media, profile.body_required)
+            declared.non_object_form_choice(media, profile.body_required, || match at {
+                Some(at) => Remedy::input(at.to_owned()),
+                None => Remedy::binding_data("/input/body/const"),
+            })
     {
         return Err(crate::stop::classified(
             "body-unsendable",

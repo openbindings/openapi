@@ -6,7 +6,8 @@
 //! without `location` has a private base for its 3.1 Schema Objects (OA31-011). A relative
 //! OpenAPI reference that needs a document base still lacks one. A pull's report names
 //! each unresolved reference and its source pointer where it leaves a target out or a
-//! schema unprojected. Resolved URIs keep the fragment and omit userinfo.
+//! schema unprojected. Messages keep the reference fragment. Resource targets and
+//! messages omit userinfo.
 use crate::Message;
 use crate::{Error, Kind, analysis, check};
 use dynamic_openapi_client::{
@@ -30,11 +31,7 @@ pub(crate) fn path_item(document: &Document, item: &Value) -> Option<Needs> {
 pub(crate) const PATH_ITEM_RESOURCE_MISSING: &str = "path-item-resource-missing";
 
 pub(crate) fn bound_path_item(path: &str, needs: &Needs) -> (Message, crate::Remedy) {
-    let uri = needs
-        .baseless_reference
-        .as_ref()
-        .or_else(|| needs.resources.first())
-        .expect("missing Path Item resource");
+    let uri = needs.resources.first().expect("missing Path Item resource");
     let message = Message::from("The source cannot establish the binding's target at ")
         .value(crate::stop::quoted(path))
         .fixed(". ")
@@ -71,7 +68,6 @@ pub(crate) struct Needs {
     first_pointer: Option<String>,
     omitted_constraint: bool,
     bundling_requested: bool,
-    baseless_reference: Option<String>,
     /// Fragment-free resource names at unresolved external edges.
     pub(crate) resources: BTreeSet<String>,
 }
@@ -123,7 +119,6 @@ impl Needs {
             }
             let spelling = without_userinfo(spelling);
             let quoted = crate::stop::quoted(&spelling);
-            self.baseless_reference.get_or_insert(spelling);
             Message::from("The relative reference ")
                 .value(quoted)
                 .fixed(" at ")
@@ -228,10 +223,6 @@ impl Needs {
         self.facts.extend(other.facts.iter().cloned());
         if self.first_pointer.is_none() {
             self.first_pointer.clone_from(&other.first_pointer);
-        }
-        if self.baseless_reference.is_none() {
-            self.baseless_reference
-                .clone_from(&other.baseless_reference);
         }
         self.omitted_constraint |= other.omitted_constraint;
         self.bundling_requested |= other.bundling_requested;
