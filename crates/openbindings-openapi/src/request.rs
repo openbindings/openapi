@@ -170,34 +170,22 @@ fn not_native(what: impl Into<Message>) -> Stop {
         crate::Remedy::input(""),
     )
 }
-/// The refusal of an input value holding an object with a repeated member name.
-fn duplicate_name(root: JsonRef<'_>) -> Stop {
-    let mut pending = vec![(root, String::new())];
-    let mut target = String::new();
-    'input: while let Some((value, pointer)) = pending.pop() {
-        let mut names = BTreeSet::new();
-        for member in value.members().into_iter().flatten() {
-            if !names.insert(member.name.utf16_units()) {
-                target = member.name.as_str().map_or_else(
-                    || pointer.clone(),
-                    |name| format!("{pointer}/{}", pointer_token(name)),
-                );
-                break 'input;
-            }
-            if matches!(member.value.kind(), JsonKind::Object | JsonKind::Array) {
-                let child = member.name.as_str().map_or_else(
-                    || pointer.clone(),
-                    |name| format!("{pointer}/{}", pointer_token(name)),
-                );
-                pending.push((member.value, child));
-            }
-        }
-        for (index, item) in value.elements().into_iter().flatten().enumerate() {
-            if matches!(item.kind(), JsonKind::Object | JsonKind::Array) {
-                pending.push((item, format!("{pointer}/{index}")));
-            }
-        }
+/// Check the full input budget before inspecting a duplicate-bearing value.
+fn duplicate_name(root: JsonRef<'_>, limits: &Limits) -> Stop {
+    let text = root.text();
+    let totals = Totals {
+        bytes: text.len(),
+        nodes: if text.len() <= limits.document_bytes {
+            json_nodes(text)
+        } else {
+            0
+        },
+    };
+    if let Err(stop) = totals.check(limits) {
+        return stop;
     }
+
+    let target = duplicate_pointer(root);
     refused_because(
         "input-duplicate-name",
         Message::from("The input repeats a member at ")
@@ -205,6 +193,67 @@ fn duplicate_name(root: JsonRef<'_>) -> Stop {
             .fixed(". Send that member once."),
         Remedy::input(target).stated(),
     )
+}
+
+/// Use one path buffer and retain only the iterators for the current ancestors.
+fn duplicate_pointer(root: JsonRef<'_>) -> String {
+    use std::fmt::Write;
+
+    enum Token<'a> {
+        Name(Option<&'a str>),
+        Index(usize),
+    }
+
+    fn children(value: JsonRef<'_>) -> impl Iterator<Item = (Token<'_>, JsonRef<'_>, bool)> {
+        let mut names = BTreeSet::new();
+        let members = value.members().into_iter().flatten().map(move |member| {
+            let repeated = !names.insert(member.name.utf16_units());
+            (Token::Name(member.name.as_str()), member.value, repeated)
+        });
+        let elements = value
+            .elements()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(index, value)| (Token::Index(index), value, false));
+        members.chain(elements)
+    }
+
+    let mut stack = vec![(0, true, children(root))];
+    let mut path = String::new();
+    // An unpaired surrogate cannot be represented in a Unicode JSON Pointer.
+    // Return the addressable ancestor when one occurs on the path.
+    while let Some((parent_len, parent_addressable, current)) = stack.last_mut() {
+        let Some((token, child, repeated)) = current.next() else {
+            stack.pop();
+            continue;
+        };
+        path.truncate(*parent_len);
+        let mut addressable = *parent_addressable;
+        if addressable {
+            match token {
+                Token::Name(Some(name)) => {
+                    path.push('/');
+                    for ch in name.chars() {
+                        match ch {
+                            '~' => path.push_str("~0"),
+                            '/' => path.push_str("~1"),
+                            ch => path.push(ch),
+                        }
+                    }
+                }
+                Token::Name(None) => addressable = false,
+                Token::Index(index) => write!(path, "/{index}").expect("writing to a string"),
+            }
+        }
+        if repeated {
+            return path;
+        }
+        if matches!(child.kind(), JsonKind::Object | JsonKind::Array) {
+            stack.push((path.len(), addressable, children(child)));
+        }
+    }
+    String::new()
 }
 /// The refusal of a member map this implementation cannot read, which the binding data's
 /// reading admitted.
@@ -310,7 +359,10 @@ impl<'a> Native<'a> {
 /// The input value as the native request. No value is the native request with nothing in
 /// it. Any member outside the native request refuses, and so does a repeated member name
 /// anywhere in the value, which the kinds allow.
-pub(crate) fn identity(value: Option<&JsonValue>) -> Result<Native<'_>, Stop> {
+pub(crate) fn identity<'a>(
+    value: Option<&'a JsonValue>,
+    limits: &Limits,
+) -> Result<Native<'a>, Stop> {
     let mut native = Native {
         input_map: None,
         parameters: Vec::new(),
@@ -321,7 +373,7 @@ pub(crate) fn identity(value: Option<&JsonValue>) -> Result<Native<'_>, Stop> {
         return Ok(native);
     };
     if value.has_duplicate_names() {
-        return Err(duplicate_name(value.view()));
+        return Err(duplicate_name(value.view(), limits));
     }
     let members = value
         .view()
@@ -380,12 +432,13 @@ pub(crate) fn pointer_token(name: &str) -> String {
 pub(crate) fn mapped<'a>(
     map: JsonRef<'a>,
     value: Option<&'a JsonValue>,
+    limits: &Limits,
 ) -> Result<Native<'a>, Stop> {
     // The map was read as binding data before the input; a shape it cannot have is data the
     // kind does not admit.
     let refused = map_invalid;
     if let Some(value) = value.filter(|v| v.has_duplicate_names()) {
-        return Err(duplicate_name(value.view()));
+        return Err(duplicate_name(value.view(), limits));
     }
     let input = value.and_then(|v| v.view().members().map(|_| v.view()));
     let member = |name: &str| input.and_then(|i| i.get(name));
@@ -1841,6 +1894,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn duplicate_pointer_respects_input_budget() {
+        let input = JsonValue::parse(r#"{"body":{"a/b~c":[{"x":1,"x":2}]}}"#).unwrap();
+        let Stop::Refused(duplicate) = duplicate_name(input.view(), &Limits::default()) else {
+            panic!("expected a duplicate-name refusal");
+        };
+        assert_eq!(duplicate.code(), "input-duplicate-name");
+        assert_eq!(duplicate.remedy().target(), "/body/a~1b~0c/0/x");
+
+        for (limits, setting) in [
+            (
+                Limits {
+                    nodes: 3,
+                    ..Limits::default()
+                },
+                "limits.nodes",
+            ),
+            (
+                Limits {
+                    document_bytes: 8,
+                    ..Limits::default()
+                },
+                "limits.document_bytes",
+            ),
+        ] {
+            let Stop::Refused(limit) = duplicate_name(input.view(), &limits) else {
+                panic!("expected an input-limit refusal");
+            };
+            assert_eq!(limit.code(), "input-limit");
+            assert_eq!(limit.remedy().target(), setting);
+        }
+    }
+
+    #[test]
     fn required_parameters_are_checked_in_linear_work() {
         use crate::{Kind, Options, analysis};
         // A target requiring 2,000 query parameters, all supplied, under a host that raises
@@ -1876,7 +1962,7 @@ mod tests {
             .collect();
         let input =
             JsonValue::parse(serde_json_compat::json!({"query": query}).to_string()).unwrap();
-        let native = identity(Some(&input)).unwrap();
+        let native = identity(Some(&input), &Limits::default()).unwrap();
         let limits = Limits {
             reference_steps: N,
             ..Limits::default()
@@ -1899,7 +1985,7 @@ mod tests {
     fn native(map: &str, input: Option<&str>) -> (Vec<(String, String, String)>, Option<String>) {
         let map = JsonValue::parse(map).unwrap();
         let input = input.map(|i| JsonValue::parse(i).unwrap());
-        let native = mapped(map.view(), input.as_ref()).unwrap();
+        let native = mapped(map.view(), input.as_ref(), &Limits::default()).unwrap();
         (
             native
                 .parameters
@@ -2000,7 +2086,7 @@ mod tests {
             .unwrap();
         let input =
             JsonValue::parse(format!(r#"{{"path":{{"id":"{}"}}}}"#, "a".repeat(64))).unwrap();
-        let native = identity(Some(&input)).unwrap();
+        let native = identity(Some(&input), &Limits::default()).unwrap();
         let limits = Limits {
             target_bytes: 4096,
             ..Limits::default()
@@ -2097,7 +2183,7 @@ mod tests {
             let profile = unit.profile.as_ref().unwrap();
             for value in values {
                 let input = JsonValue::parse(format!(r#"{{"path":{{"p":{value}}}}}"#)).unwrap();
-                let native = identity(Some(&input)).unwrap();
+                let native = identity(Some(&input), &Limits::default()).unwrap();
                 let control = std::sync::atomic::AtomicBool::new(false);
                 // A value the adapter refuses before expanding, such as an empty `simple`
                 // expansion, is not expanded at all.

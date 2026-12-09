@@ -1013,8 +1013,8 @@ fn prepare_request<T>(
     // The native request, and every check that needs no context, come before any
     // challenge: a request that can be refused is refused, never challenged first.
     let native = match data.input {
-        Some(map) => request::mapped(map, value)?,
-        None => request::identity(value)?,
+        Some(map) => request::mapped(map, value, &options.limits)?,
+        None => request::identity(value, &options.limits)?,
     };
     let input = unit.operation.request().cancellation(cancellation.clone());
     let (mut input, mut totals) =
@@ -1471,7 +1471,7 @@ pub(crate) fn constant_defects<'d>(
 ) -> Result<(BTreeSet<&'d str>, request::Totals), Stop> {
     let (emitted, mut totals) = match data.input {
         Some(map) => {
-            let constants = request::mapped(map, None)?;
+            let constants = request::mapped(map, None, &options.limits)?;
             let mut totals = request::constants(&constants, profile, &options.limits, control)?;
             if data.path.contains('{')
                 && let Some(key) =
