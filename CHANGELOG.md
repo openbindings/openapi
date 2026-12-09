@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- Pin openapi-client to `d278bbd5` so native callers can use `SendProgress` to tell whether a cancelled request could have been sent (AL-116, openapi-client#115).
+
 - Empty required styled query objects show an example value. An optional schema-style cookie refusal names the input member that can be left out. A range-only multipart omission ends with its rule and includes a `partMediaRequired` detail (AL-135, AL-193, AL-137).
 
 - Malformed JSON response diagnostics expose the parser's line and byte column (AL-145).
