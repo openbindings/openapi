@@ -1356,6 +1356,23 @@ fn part_schema_problem(
     array: bool,
     rules: Rules,
 ) -> ValueProblem {
+    if let Some(declaration) = misplaced_part_dialect(problem, schema, property, array, rules) {
+        return ValueProblem {
+            message: crate::form_schema::misplaced_dialect_message(&declaration),
+            class: Some(RefusalClass::Unusable),
+            limit: None,
+        };
+    }
+    problem.into()
+}
+
+fn misplaced_part_dialect(
+    problem: FormProblem,
+    schema: Option<&Value>,
+    property: Option<&Value>,
+    array: bool,
+    rules: Rules,
+) -> Option<Value> {
     if !rules.openapi30
         && (problem.message == UNINDEXED.message || problem.message == PART_SCHEMA.message)
     {
@@ -1366,19 +1383,13 @@ fn part_schema_problem(
             .as_ref()
             .filter(|_| array)
             .and_then(|property| property.get("items"));
-        if let Some(declaration) = selected.iter().chain(items.iter()).find_map(|schema| {
+        return selected.iter().chain(items.iter()).find_map(|schema| {
             schema
                 .get("$schema")
                 .filter(|_| schema.get("$id").is_none())
-        }) {
-            return ValueProblem {
-                message: crate::form_schema::misplaced_dialect_message(&declaration),
-                class: Some(RefusalClass::Unusable),
-                limit: None,
-            };
-        }
+        });
     }
-    problem.into()
+    None
 }
 const UNRESOLVED: FormProblem = FormProblem::new(
     RefusalClass::Unusable,
@@ -1982,59 +1993,84 @@ impl PartChoice {
 /// `None` when a body is offered.
 pub(crate) fn unprojected(form: Form<'_>, multipart: bool) -> Option<Message> {
     let kind = if multipart { "multipart" } else { "form" };
-    projection(form, multipart)
-        .err()
-        .map(|(member, why)| match member {
-            _ if why.starts_with("The ") => why,
-            Some(name) => Message::from("The ")
-                .fixed(kind)
-                .fixed(" member ")
-                .value(crate::stop::quoted(&name))
-                .fixed(" cannot be sent here: ")
-                .part(&why)
-                .fixed("."),
-            None => Message::from("The ")
-                .fixed(kind)
-                .fixed(" body cannot be sent here: ")
-                .part(&why)
-                .fixed("."),
-        })
+    let (member, why) = match projection(form, multipart).err()? {
+        ProjectionProblem::Body(why) => (None, why),
+        ProjectionProblem::Member(name, why) => (Some(name), why),
+        ProjectionProblem::MissingPartMedia(name) => {
+            (Some(name), PART_MEDIA_REQUIRED.message.into())
+        }
+        ProjectionProblem::MisplacedDialect(at) => {
+            return Some(crate::form_schema::misplaced_dialect_message(&at));
+        }
+    };
+    if why.starts_with("The ") {
+        return Some(why);
+    }
+    let mut message = Message::from("The ").fixed(kind);
+    if let Some(name) = member {
+        message = message.fixed(" member ").value(quoted(&name));
+    } else {
+        message.push_str(" body");
+    }
+    Some(
+        message
+            .fixed(" cannot be sent here: ")
+            .part(&why)
+            .fixed("."),
+    )
+}
+
+enum ProjectionProblem {
+    Body(Message),
+    Member(String, Message),
+    MissingPartMedia(String),
+    MisplacedDialect(Value),
+}
+
+impl ProjectionProblem {
+    fn schema(
+        problem: FormProblem,
+        schema: Option<&Value>,
+        property: Option<(&str, &Value)>,
+        array: bool,
+        rules: Rules,
+    ) -> Self {
+        match misplaced_part_dialect(problem, schema, property.map(|(_, v)| v), array, rules) {
+            Some(at) => Self::MisplacedDialect(at),
+            None => match property {
+                Some((name, _)) => Self::Member(name.to_owned(), problem.message.into()),
+                None => Self::Body(problem.message.into()),
+            },
+        }
+    }
 }
 
 /// [`projected`], or the member at fault, when one is, and why no body is offered.
-#[allow(clippy::type_complexity)]
-fn projection(
-    form: Form<'_>,
-    multipart: bool,
-) -> Result<FormProjection, (Option<String>, Message)> {
+fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, ProjectionProblem> {
     if excludes_object(form) {
-        return Err((None, "its schema admits no object (OA31-073)".into()));
+        return Err(ProjectionProblem::Body(
+            "its schema admits no object (OA31-073)".into(),
+        ));
     }
     let (rules, schema, properties) =
-        readable(form, multipart).map_err(|why| (None, why.message))?;
+        readable(form, multipart).map_err(|why| ProjectionProblem::Body(why.message))?;
     let declared = match properties.as_ref().map(Value::members) {
         Some(Some(declared)) if declared.len() > 0 => declared,
         Some(None) if multipart => {
-            return Err((None, "its schema's properties is not an object".into()));
+            return Err(ProjectionProblem::Body(
+                "its schema's properties is not an object".into(),
+            ));
         }
         Some(None) => return Ok(FormProjection::default()),
         // With no member declared, every member a body holds is one whose value chooses its
         // media type, so in multipart the client must select a schema it reads for it.
         _ => {
             if multipart {
-                let additional = selected(schema, None, rules).map_err(|why| {
-                    (
-                        None,
-                        part_schema_problem(why, schema, None, false, rules).message,
-                    )
-                })?;
+                let additional = selected(schema, None, rules)
+                    .map_err(|why| ProjectionProblem::schema(why, schema, None, false, rules))?;
                 let array = rules.property_type(additional.as_ref()) == Some("array");
-                member(None, None, array, rules, None, None, || Ok(additional)).map_err(|why| {
-                    (
-                        None,
-                        part_schema_problem(why, schema, None, array, rules).message,
-                    )
-                })?;
+                member(None, None, array, rules, None, None, || Ok(additional))
+                    .map_err(|why| ProjectionProblem::schema(why, schema, None, array, rules))?;
             }
             return Ok(FormProjection::default());
         }
@@ -2042,7 +2078,7 @@ fn projection(
     let mut out = FormProjection::default();
     let mut can_send_part = false;
     for (name, property) in declared {
-        let fault = |why: &'static str| (Some(name.to_owned()), why.into());
+        let fault = |why: &'static str| ProjectionProblem::Member(name.to_owned(), why.into());
         let encoding = form.encoding.and_then(|e| e.get(name));
         let property_type = rules.property_type(Some(&property));
         let array = property_type == Some("array");
@@ -2128,9 +2164,12 @@ fn projection(
                 continue;
             }
             Err(why) if multipart => {
-                return Err((
-                    Some(name.to_owned()),
-                    part_schema_problem(why, schema, Some(&property), array, rules).message,
+                return Err(ProjectionProblem::schema(
+                    why,
+                    schema,
+                    Some((name, &property)),
+                    array,
+                    rules,
                 ));
             }
             Err(_) => Projected::AsDeclared,
@@ -2140,7 +2179,7 @@ fn projection(
         out.choices.extend(choice);
     }
     if !can_send_part && let Some(name) = out.missing_part_media.first() {
-        return Err((Some(name.clone()), PART_MEDIA_REQUIRED.message.into()));
+        return Err(ProjectionProblem::MissingPartMedia(name.clone()));
     }
     Ok(out)
 }
@@ -2451,11 +2490,10 @@ pub(crate) fn range_only_part(form: Form<'_>) -> Option<Defect> {
     } else {
         // The same check that blocked the offer must identify the media choice
         // as the cause. Another member may have stopped the projection first.
-        let (member, reason) = projection(form, true).err()?;
-        if *reason != *PART_MEDIA_REQUIRED.message {
+        let Err(ProjectionProblem::MissingPartMedia(member)) = projection(form, true) else {
             return None;
-        }
-        optional = member?;
+        };
+        optional = member;
         &optional
     };
     Some(Defect {
@@ -2503,6 +2541,17 @@ pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
         return Some(Defect {
             rule: "OA31-078",
             sentence,
+            body_unusable: true,
+            needs_part_media: false,
+        });
+    }
+    if multipart
+        && !form.openapi30
+        && let Err(ProjectionProblem::MisplacedDialect(at)) = projection(form, true)
+    {
+        return Some(Defect {
+            rule: "OA31-019",
+            sentence: crate::form_schema::misplaced_dialect_message(&at),
             body_unusable: true,
             needs_part_media: false,
         });

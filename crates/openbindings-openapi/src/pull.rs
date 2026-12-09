@@ -66,6 +66,7 @@ pub(crate) const FORM_PART: &str = "form-part-unsendable";
 /// The reason of a form body a kind rule makes unusable, by the rule ([`crate::form::defect`]).
 pub(crate) fn form_reason(rule: &str) -> &'static str {
     match rule {
+        "OA31-019" => FORM_MISPLACED_DIALECT,
         "OA31-078" => FORM_CONTENT_TYPE,
         "OA31-083" => FORM_HEADER,
         _ => FORM_PART,
@@ -3620,6 +3621,14 @@ fn explain_with_resources(
             return Ok((issue.message.clone(), needs));
         }
         match reason {
+            FORM_MISPLACED_DIALECT => {
+                if let Some(defect) = body
+                    .form_defect(None, None)
+                    .filter(|d| d.rule == "OA31-019")
+                {
+                    return Ok((defect.sentence, needs));
+                }
+            }
             FORM_CONTENT_TYPE | FORM_HEADER | FORM_PART | projection::FORM_UNIMPLEMENTED => {
                 match body.form_defect(None, None) {
                     Some(defect) => {

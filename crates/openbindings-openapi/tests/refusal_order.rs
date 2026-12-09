@@ -2398,12 +2398,16 @@ async fn a_multipart_schema_or_encoding_the_client_refuses_is_refused_first() {
                 assert!(offered_with_body(&target).await, "{version} {media}");
                 continue;
             }
+            let part = &media["schema"]["properties"]["p"];
+            let omission =
+                if part.get("$schema").is_some() || part["items"].get("$schema").is_some() {
+                    "openbindings.openapi.form-schema-dialect-misplaced"
+                } else {
+                    "openbindings.openapi.form-body-unimplemented"
+                };
             assert_eq!(
                 omitted(&target).await,
-                [(
-                    "/paths/~1upload/post".to_owned(),
-                    "openbindings.openapi.form-body-unimplemented".to_owned()
-                )],
+                [("/paths/~1upload/post".to_owned(), omission.to_owned())],
                 "{version} {media}"
             );
             target["paths"]["/upload"]["post"]["requestBody"]["required"] = json!(false);
