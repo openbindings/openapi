@@ -10,7 +10,7 @@
 use crate::content::ValueProblem;
 use crate::{Message, Remedy};
 use crate::{
-    analysis::{PathStyle, Profile, QueryKind, QueryStyle, Representation, Style},
+    analysis::{Profile, QueryKind, QueryStyle, Representation, Style},
     binding::{NATIVE, Slot},
     stop::{Stop, quoted, refused_because},
 };
@@ -443,13 +443,98 @@ pub(crate) fn identity<'a>(
     Ok(native)
 }
 
+/// A name in a refusal can come from a gathered input or a concrete Paths key.
+/// Compare only when a refusal has evidence to display. A member supplying more
+/// than one slot keeps its credential protection in every placement.
+pub(crate) fn protect_credentials(
+    mut stop: Stop,
+    map: Option<JsonRef<'_>>,
+    input: Option<&JsonValue>,
+    profile: &Profile,
+) -> Stop {
+    if profile.shared_keys.is_empty() {
+        return stop;
+    }
+    let (Stop::Refused(refusal), Some(input)) = (&mut stop, input) else {
+        return stop;
+    };
+    let mut tokens = BTreeSet::new();
+    for &location in profile.parameters.keys() {
+        let Some(slots) = map.unwrap_or(input.view()).get(location) else {
+            continue;
+        };
+        for slot in slots.members().into_iter().flatten() {
+            let Some(name) = slot.name.as_str() else {
+                continue;
+            };
+            let key = if location == "header" {
+                name.to_ascii_lowercase()
+            } else {
+                name.to_owned()
+            };
+            if !profile.shared_keys.contains_key(&(location, key)) {
+                continue;
+            }
+            let value = match map {
+                None => Some(slot.value),
+                Some(_) => slot
+                    .value
+                    .as_str()
+                    .and_then(|member| input.view().get(member)),
+            };
+            let mut pending: Vec<_> = value.into_iter().collect();
+            while let Some(value) = pending.pop() {
+                if let Some(text) = value.as_str() {
+                    tokens.insert(text);
+                }
+                if matches!(value.kind(), JsonKind::Boolean | JsonKind::Number) {
+                    tokens.insert(value.text());
+                }
+                for entry in value.members().into_iter().flatten() {
+                    if let Some(name) = entry.name.as_str() {
+                        tokens.insert(name);
+                    }
+                    pending.push(entry.value);
+                }
+                pending.extend(value.elements().into_iter().flatten());
+            }
+        }
+    }
+    tokens.remove("");
+    if !tokens.is_empty() {
+        refusal.mask_values(|text| {
+            let matches = |text: &str| tokens.iter().any(|secret| text.contains(secret));
+            if matches(text) {
+                return true;
+            }
+            // Authored keys can spell an input as percent escapes of either case.
+            // A remedy can also contain JSON Pointer escapes, and a name in a
+            // message can be a quoted JSON string.
+            let quoted = serde_json_compat::from_str::<String>(text).ok();
+            let unescaped = quoted
+                .as_deref()
+                .unwrap_or(text)
+                .replace("~1", "/")
+                .replace("~0", "~");
+            if matches(&unescaped) {
+                return true;
+            }
+            let encoded = format!("v={}", unescaped.replace('&', "%26"));
+            [encoded.replace('+', "%2B"), encoded].iter().any(|form| {
+                url::form_urlencoded::parse(form.as_bytes()).any(|(_, value)| matches(&value))
+            })
+        });
+    }
+    stop
+}
+
 /// A name as one JSON Pointer reference token (RFC 6901): `~` written `~0`, `/` `~1`.
 pub(crate) fn pointer_token(name: &str) -> String {
     name.replace('~', "~0").replace('/', "~1")
 }
 
-/// What a member map takes from the input value. An input that is not an object has no
-/// members, so every member slot is omitted; literals are supplied whatever the input. A
+/// What a member map takes from an object input. Each supplied member needs a named
+/// slot or a rest slot. Literals are supplied independently of those members. A
 /// repeated member name anywhere in the value refuses, which the kinds allow.
 pub(crate) fn mapped<'a>(
     map: JsonRef<'a>,
@@ -462,7 +547,27 @@ pub(crate) fn mapped<'a>(
     if let Some(value) = value.filter(|v| v.has_duplicate_names()) {
         return Err(duplicate_name(value.view(), limits));
     }
-    let input = value.and_then(|v| v.view().members().map(|_| v.view()));
+    let input = value.map(JsonValue::view);
+    if input.is_some_and(|v| v.kind() != JsonKind::Object) {
+        return Err(refused_because("input-member-unplaced", "The binding's input member map takes an object. The supplied input is not an object (OA31-044).".into(), Remedy::input("")));
+    }
+    let taken = crate::binding::mapped_members(map);
+    if !taken.rest {
+        for member in input.and_then(|v| v.members()).into_iter().flatten() {
+            let name = member.name.as_str().ok_or_else(|| {
+                not_native("An input member whose name holds an unpaired surrogate")
+            })?;
+            if !taken.names.contains(name) {
+                return Err(refused_because(
+                    "input-member-unplaced",
+                    Message::from("The binding's input map has no place for the supplied member ")
+                        .value(quoted(name))
+                        .fixed(" (OA31-044)."),
+                    Remedy::input(format!("/{}", pointer_token(name))),
+                ));
+            }
+        }
+    }
     let member = |name: &str| input.and_then(|i| i.get(name));
     let mut native = Native {
         input_map: Some(map),
@@ -471,8 +576,7 @@ pub(crate) fn mapped<'a>(
         body_at: None,
     };
     // Every member a parameter slot names, which a rest body leaves out.
-    let mut named = BTreeSet::new();
-    let mut rest = false;
+
     for location in map.members().ok_or_else(refused)? {
         let location_name = location.name.as_str().ok_or_else(refused)?;
         let location_name = NATIVE
@@ -488,7 +592,6 @@ pub(crate) fn mapped<'a>(
                 }
                 Slot::Const(value) => Some(Body::Value(value)),
                 Slot::Rest => {
-                    rest = true;
                     native.body_at = Some(String::new());
                     None
                 }
@@ -498,10 +601,7 @@ pub(crate) fn mapped<'a>(
         for slot in location.value.members().ok_or_else(refused)? {
             let parameter = slot.name.as_str().ok_or_else(refused)?;
             let (supplied, origin) = match Slot::read(slot.value, false).ok_or_else(refused)? {
-                Slot::Member(name) => {
-                    named.insert(name);
-                    (member(name), ParameterInput::Member(name))
-                }
+                Slot::Member(name) => (member(name), ParameterInput::Member(name)),
                 Slot::Const(value) => (Some(value), ParameterInput::Constant),
                 Slot::Rest => return Err(refused()),
             };
@@ -512,7 +612,9 @@ pub(crate) fn mapped<'a>(
             }
         }
     }
-    if rest && let Some(input) = input {
+    if taken.rest
+        && let Some(input) = input
+    {
         let not_native = || {
             not_native(
                 "An input member gathered by the body slot, whose name holds an unpaired surrogate,",
@@ -521,7 +623,7 @@ pub(crate) fn mapped<'a>(
         let mut text = String::from("{");
         for member in input.members().ok_or_else(not_native)? {
             let name = member.name.as_str().ok_or_else(not_native)?;
-            if named.contains(name) {
+            if taken.names.contains(name) {
                 continue;
             }
             if text.len() > 1 {
@@ -533,7 +635,8 @@ pub(crate) fn mapped<'a>(
         }
         text.push('}');
         native.body = Some(Body::Rest(
-            JsonValue::parse(text).map_err(|_| not_native())?,
+            JsonValue::parse_owned_with_limits(text.into_bytes(), crate::admitted_json_limits())
+                .map_err(|_| not_native())?,
         ));
     }
     Ok(native)
@@ -567,7 +670,7 @@ pub(crate) fn unusable(map: JsonRef<'_>, profile: &Profile) -> Option<(Message, 
                     Remedy::binding_data("/input/body").stated(),
                 ));
             }
-            Some(name @ ("path" | "query" | "header" | "cookie")) => {
+            Some(name @ ("path" | "query" | "header" | "cookie" | "querystring")) => {
                 let Some(members) = location.value.members() else {
                     return shape();
                 };
@@ -575,6 +678,24 @@ pub(crate) fn unusable(map: JsonRef<'_>, profile: &Profile) -> Option<(Message, 
                     let Some(parameter) = slot.name.as_str() else {
                         return shape();
                     };
+                    if let Some(why) =
+                        profile.unavailable(NATIVE.iter().copied().find(|n| *n == name)?, parameter)
+                    {
+                        return Some((
+                            Message::from("Remove the slot for the ")
+                                .value(name)
+                                .fixed(" parameter ")
+                                .value(quoted(parameter))
+                                .fixed(" because ")
+                                .fixed(why)
+                                .fixed("."),
+                            Remedy::binding_data(format!(
+                                "/input{}",
+                                parameter_pointer(name, parameter)
+                            ))
+                            .stated(),
+                        ));
+                    }
                     if !profile.declares(name, parameter) {
                         return Some((
                             Message::from("The binding's member map has a slot for the ")
@@ -611,6 +732,7 @@ pub(crate) fn unusable(map: JsonRef<'_>, profile: &Profile) -> Option<(Message, 
     }
     profile
         .required()
+        .filter(|(location, name)| !profile.shared_keys.contains_key(&(*location, name.to_string())))
         .find(|(location, name)| !slots.contains(&(*location, Cow::Borrowed(*name))))
         .map(|(location, name)| {
             let declared = profile.declared_name(location, name);
@@ -631,19 +753,44 @@ pub(crate) fn unusable(map: JsonRef<'_>, profile: &Profile) -> Option<(Message, 
 /// pairs, `name[member]`, come from the value too, but hold `[` and `]`, which no usable API
 /// key's name holds: one whose name is not a token makes its alternative unusable
 /// (OA31-098). Every other query name is a declared parameter's.
-pub(crate) fn emitted<'a>(native: &Native<'a>, profile: &Profile) -> BTreeSet<&'a str> {
-    let mut names = BTreeSet::new();
+pub(crate) fn emitted(native: &Native<'_>, profile: &Profile) -> crate::security::SuppliedFields {
+    let mut fields = crate::security::SuppliedFields {
+        keys: profile.fixed_keys.clone(),
+        ..Default::default()
+    };
     for (location, name, value, _) in &native.parameters {
+        let slot = (
+            *location,
+            if *location == "header" {
+                name.to_ascii_lowercase()
+            } else {
+                (*name).to_owned()
+            },
+        );
+        if let Some(groups) = profile.shared_keys.get(&slot)
+            && (!undefined(*value) || profile.content.contains_key(&slot))
+            && !(*location == "query"
+                && value.members().is_some()
+                && profile
+                    .query_styles
+                    .get(*name)
+                    .is_some_and(|q| q.style == QueryKind::Form && q.explode)
+                && value.get(name).is_none())
+        {
+            fields.keys.extend(groups.iter().cloned());
+        }
         let exploded = *location == "query"
             && profile
                 .query_styles
                 .get(*name)
                 .is_some_and(|q| q.style == QueryKind::Form && q.explode);
         if exploded && let Some(members) = value.members() {
-            names.extend(members.filter_map(|m| m.name.as_str()));
+            fields
+                .query
+                .extend(members.filter_map(|m| m.name.as_str().map(str::to_owned)));
         }
     }
-    names
+    fields
 }
 
 /// Give the native request's parameters to the builder, after the checks that need no
@@ -656,14 +803,32 @@ pub(crate) fn parameters(
     limits: &Limits,
     control: &dyn WorkControl,
     input: RequestBuilder,
+    formats: Option<JsonRef<'_>>,
 ) -> Result<(RequestBuilder, Totals), Stop> {
     let mut input = Some(input);
     let (values, totals) = checked(native, profile, limits, control, |location, name, value| {
         input = input.take().map(|input| {
-            if location == ParameterLocation::Header {
+            if location == ParameterLocation::QueryString {
+                let fields = value.members().into_iter().flatten().map(|(name, v)| {
+                    let field = dynamic_openapi_client::form::FormField::exact(name, v);
+                    match crate::formats::get(formats, "querystring", name) {
+                        Some(f) => field.array_format(f),
+                        None => field,
+                    }
+                });
+                return input.querystring_fields(name, fields);
+            }
+            let input = if location == ParameterLocation::Header {
                 input.sensitive_parameter(location, name, &HeaderParameter(value))
             } else {
                 input.parameter_exact(location, name, value)
+            };
+            if location == ParameterLocation::Query
+                && let Some(f) = crate::formats::get(formats, "query", name)
+            {
+                input.array_format(f)
+            } else {
+                input
             }
         });
     })?;
@@ -672,6 +837,12 @@ pub(crate) fn parameters(
     for (location, name) in profile.required() {
         #[cfg(test)]
         EXAMINED.with(|e| e.set(e.get() + 1));
+        if profile
+            .shared_keys
+            .contains_key(&(location, name.to_owned()))
+        {
+            continue;
+        }
         let cause = match values.get(&(location, Cow::Borrowed(name))) {
             Some(Presence::Defined) => continue,
             Some(Presence::EmptyObject) => "an empty object sends nothing under a style",
@@ -769,7 +940,11 @@ pub(crate) fn constants(
             .and_then(|declared| declared.get(compared.as_ref()))
             .copied()
             .unwrap_or(false);
-        if !required {
+        if !required
+            || profile
+                .shared_keys
+                .contains_key(&(*location, compared.to_string()))
+        {
             continue;
         }
         let slot = (*location, compared);
@@ -861,6 +1036,19 @@ fn checked<'n>(
         if control.is_cancelled() {
             return Err(InvocationError::cancelled().into());
         }
+        if let Some(why) = profile.unavailable(location, name) {
+            return Err(refused_because(
+                "parameter-unsendable",
+                Message::from("The supplied ")
+                    .value(location)
+                    .fixed(" parameter ")
+                    .value(quoted(name))
+                    .fixed(" cannot be sent because ")
+                    .fixed(why)
+                    .fixed("."),
+                origin.remedy(location, name),
+            ));
+        }
         if !profile.declares(location, name) {
             return Err(refused_because(
                 "parameter-undeclared",
@@ -900,7 +1088,8 @@ fn checked<'n>(
         let content = profile.content.get(&slot).copied();
         let unsent = profile.unsendable.get(&slot);
         // OA31-061 defines empty values only for the style branch.
-        if content.is_none()
+        if *location != "querystring"
+            && content.is_none()
             && unsent != Some(&crate::analysis::UNSENT_MISSING_DESCRIPTION)
             && undefined(*value)
         {
@@ -947,16 +1136,27 @@ fn checked<'n>(
                     ),
             ));
         }
-        if content.is_none()
-            && *location == "cookie"
-            && matches!(value.kind(), JsonKind::Array | JsonKind::Object)
-        {
+        let form_cookie =
+            *location == "cookie" && content.is_none() && !profile.raw_cookies.contains(*name);
+        let sole_item = form_cookie
+            .then(|| value.elements())
+            .flatten()
+            .filter(|items| items.len() == 1)
+            .and_then(|mut items| items.next())
+            .filter(|item| {
+                matches!(
+                    item.kind(),
+                    JsonKind::Number | JsonKind::String | JsonKind::Boolean
+                )
+            });
+        let value = sole_item.as_ref().unwrap_or(value);
+        if form_cookie && matches!(value.kind(), JsonKind::Array | JsonKind::Object) {
             let mut remedy = origin.remedy(location, name);
             let mut message = Message::from("The cookie parameter ")
                 .value(quoted(name))
                 .fixed(concat!(
-                    " is given an array or object, and a cookie parameter is ",
-                    "one name=value pair, which carries one scalar (OA31-072).",
+                    " must expand to exactly one pair with its declared name. This value cannot be sent as ",
+                    "one cookie pair (OA31-072).",
                 ));
             if profile
                 .parameters
@@ -981,6 +1181,7 @@ fn checked<'n>(
         let parameter_location = match *location {
             "path" => ParameterLocation::Path,
             "query" => ParameterLocation::Query,
+            "querystring" => ParameterLocation::QueryString,
             "header" => ParameterLocation::Header,
             _ => ParameterLocation::Cookie,
         };
@@ -989,7 +1190,14 @@ fn checked<'n>(
         } else {
             &mut fields
         };
-        let unsendable = |why: ValueProblem| {
+        let unsendable = |mut why: ValueProblem| {
+            if profile
+                .shared_keys
+                .contains_key(&(*location, slot.key().1.to_string()))
+            {
+                why.message = "the credential value cannot be serialized for this parameter".into();
+                why.remedy = None;
+            }
             value_problem(location, declared, why, origin.remedy(location, name))
         };
         if !decodes(*value) {
@@ -1017,6 +1225,36 @@ fn checked<'n>(
             })
             .and_then(|text| client_value(&text, limits));
             let value = represented.map_err(unsendable)?;
+            totals.text(name.len());
+            totals.value(&value);
+            place(parameter_location, name, &value);
+            continue;
+        }
+        if *location == "querystring" && value.kind() != JsonKind::Object {
+            return Err(unsendable(
+                "a whole query takes a form object (OA32-014)".into(),
+            ));
+        }
+        if *location == "querystring"
+            || *location == "cookie" && profile.raw_cookies.contains(*name)
+            || *location == "query"
+                && profile.query_formats.contains_key(*name)
+                && profile.query_styles.get(*name).is_none_or(|style| {
+                    query_accepts_kind(style.style, value.kind())
+                        && (value.elements().into_iter().flatten().any(|v| {
+                            matches!(
+                                v.kind(),
+                                JsonKind::Array | JsonKind::Object | JsonKind::Null
+                            )
+                        }) || value.members().into_iter().flatten().any(|v| {
+                            matches!(
+                                v.value.kind(),
+                                JsonKind::Array | JsonKind::Object | JsonKind::Null
+                            )
+                        }))
+                })
+        {
+            let value = client_value(value.text(), limits).map_err(unsendable)?;
             totals.text(name.len());
             totals.value(&value);
             place(parameter_location, name, &value);
@@ -1057,17 +1295,9 @@ fn checked<'n>(
             return Err(unsendable(why));
         }
         let reserved = query.is_some_and(|query| query.reserved);
-        let value = canonical(
-            declared,
-            *value,
-            *location == "header",
-            reserved,
-            limits,
-            budget,
-            limit,
-        )
-        .and_then(|text| client_value(&text, limits))
-        .map_err(unsendable)?;
+        let value = canonical(declared, *value, location, reserved, limits, budget, limit)
+            .and_then(|text| client_value(&text, limits))
+            .map_err(unsendable)?;
         totals.text(name.len());
         totals.value(&value);
         place(parameter_location, name, &value);
@@ -1106,18 +1336,6 @@ fn declared_names(profile: &Profile, location: &str) -> Message {
     }
 }
 
-/// A `parameter-value-unsendable` refusal for the parameter `name` in `location`, saying
-/// `why` its value cannot be sent. It names the parameter, a header by its declared spelling,
-/// and the rules, never the value.
-pub(crate) fn value_unsendable(location: &str, name: &str, why: impl Into<ValueProblem>) -> Stop {
-    value_problem(
-        location,
-        name,
-        why.into(),
-        Remedy::input(parameter_pointer(location, name)),
-    )
-}
-
 pub(crate) fn value_problem(
     location: &str,
     name: &str,
@@ -1147,9 +1365,6 @@ pub(crate) fn value_problem(
     )
     .with_limit(why.limit)
 }
-/// Why an exploded `label` path value cannot be sent.
-const LABEL_DOT: &str =
-    "under the exploded label style, an item or member holding . reads as its delimiter";
 /// Why an item or member value under a style cannot be sent.
 const NESTED: &str = "an array item or object member that is itself an array, an object or null has no serialization under a style (OA31-059)";
 /// Why a header item or member holding a delimiter cannot be sent.
@@ -1174,315 +1389,11 @@ fn client_value(text: &str, limits: &Limits) -> Result<Value, ValueProblem> {
 }
 fn query_accepts_kind(style: QueryKind, kind: JsonKind) -> bool {
     match style {
-        QueryKind::DeepObject => kind == JsonKind::Object,
+        QueryKind::DeepObject => true,
         QueryKind::SpaceDelimited | QueryKind::PipeDelimited => {
             matches!(kind, JsonKind::Object | JsonKind::Array)
         }
         QueryKind::Form => true,
-    }
-}
-
-/// The path a templated Paths key expands to with the native request's path values, each
-/// written as the client writes its style (RFC 6570's `{id}`, `{.id}` and `{;id}`, exploded
-/// or not, OAS section 4.8.12.6): every octet of a name, member name or value outside RFC
-/// 3986's unreserved set percent-encoded in uppercase, a `content` parameter's
-/// representation percent-encoded once, and the key's own percent-encoded triples in
-/// uppercase, as the concrete keys it is compared with are kept.
-///
-/// The expansion is never longer than `limits.target_bytes`: each piece is checked before it
-/// is written, and a longer path refuses, as the client would refuse its target. Data holding
-/// an exploded `label` item's delimiter refuses too (OA31-067), and so does a path with a `.`
-/// or `..` segment (OA31-068). `Ok(None)` when the client
-/// alone writes the expansion: a value a style cannot carry, which the client refuses.
-pub(crate) fn expanded_path(
-    template: &str,
-    native: &Native<'_>,
-    profile: &Profile,
-    limits: &Limits,
-) -> Result<Option<String>, Stop> {
-    let mut out = PathWriter {
-        text: String::new(),
-        limit: limits.target_bytes,
-    };
-    let mut rest = template;
-    while let Some(open) = rest.find('{') {
-        out.literal(&rest[..open])?;
-        let Some(close) = rest[open..].find('}').map(|close| close + open) else {
-            return Ok(None);
-        };
-        let name = &rest[open + 1..close];
-        let Some(value) = native
-            .parameters
-            .iter()
-            .find(|(location, n, _, _)| *location == "path" && *n == name)
-            .map(|(_, _, value, _)| *value)
-        else {
-            return Ok(None);
-        };
-        let written = match profile.content.get(&("path", name.to_owned())) {
-            Some(Some(content)) => match representation(
-                value,
-                *content,
-                "path",
-                limits,
-                &mut limits.target_bytes.clone(),
-                ("limits.target_bytes", limits.target_bytes),
-            ) {
-                Ok((text, _)) => {
-                    out.encoded(&text)?;
-                    true
-                }
-                Err(_) => false,
-            },
-            Some(None) => false,
-            None => match profile.path_styles.get(name) {
-                Some(style) => out.styled(name, value, *style, limits.number_conversion_chars)?,
-                None => false,
-            },
-        };
-        if !written {
-            return Ok(None);
-        }
-        rest = &rest[close + 1..];
-    }
-    out.literal(rest)?;
-    // A value producing a `.` or `..` segment cannot be sent (OA31-068): RFC 3986 would
-    // remove it, and the client refuses it.
-    if out
-        .text
-        .split('/')
-        .any(|segment| matches!(segment, "." | ".."))
-    {
-        return Err(refused_because(
-            "path-dot-segment",
-            Message::from("The path ")
-                .value(quoted(template))
-                .fixed(concat!(
-                    " expands, with the values given, to a path with a . or .. ",
-                    "segment, which would be removed, so it cannot be sent ",
-                    "(OA31-068).",
-                )),
-            crate::Remedy::input("/path"),
-        ));
-    }
-    Ok(Some(out.text))
-}
-
-/// A path written within a byte budget: nothing is appended past it.
-struct PathWriter {
-    text: String,
-    limit: usize,
-}
-impl PathWriter {
-    fn reserve(&mut self, bytes: usize) -> Result<(), Stop> {
-        if self
-            .text
-            .len()
-            .checked_add(bytes)
-            .is_none_or(|n| n > self.limit)
-        {
-            return Err(refused_because(
-                "target-limit",
-                Message::from(
-                    "The path the values given expand to passes the client's limits.target_bytes, ",
-                )
-                .value(self.limit)
-                .fixed(", so it cannot be sent."),
-                crate::Remedy::implementation_limit("limits.target_bytes"),
-            ));
-        }
-        Ok(())
-    }
-    /// A delimiter, written as it is.
-    fn delimiter(&mut self, text: &str) -> Result<(), Stop> {
-        self.reserve(text.len())?;
-        self.text.push_str(text);
-        Ok(())
-    }
-    /// The key's own text, each percent-encoded triple's hexadecimal digits in uppercase.
-    fn literal(&mut self, text: &str) -> Result<(), Stop> {
-        self.reserve(text.len())?;
-        let bytes = text.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'%'
-                && bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
-                && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
-            {
-                self.text.push('%');
-                self.text
-                    .push(char::from(bytes[i + 1].to_ascii_uppercase()));
-                self.text
-                    .push(char::from(bytes[i + 2].to_ascii_uppercase()));
-                i += 3;
-            } else {
-                let c = text[i..].chars().next().unwrap_or_default();
-                self.text.push(c);
-                i += c.len_utf8();
-            }
-        }
-        Ok(())
-    }
-    /// Data, with every octet outside RFC 3986's unreserved set percent-encoded in uppercase.
-    fn encoded(&mut self, text: &str) -> Result<(), Stop> {
-        let unreserved = |b: u8| b.is_ascii_alphanumeric() || b"-._~".contains(&b);
-        let length = text.bytes().fold(0usize, |n, b| {
-            n.saturating_add(if unreserved(b) { 1 } else { 3 })
-        });
-        self.reserve(length)?;
-        for b in text.bytes() {
-            if unreserved(b) {
-                self.text.push(char::from(b));
-            } else {
-                const HEX: &[u8; 16] = b"0123456789ABCDEF";
-                self.text.push('%');
-                self.text.push(char::from(HEX[usize::from(b >> 4)]));
-                self.text.push(char::from(HEX[usize::from(b & 15)]));
-            }
-        }
-        Ok(())
-    }
-    /// One styled path value, as the client writes it. `Ok(false)` for a value the style
-    /// cannot carry: an item or member value that is not a scalar, or an undefined value.
-    fn styled(
-        &mut self,
-        name: &str,
-        value: JsonRef<'_>,
-        path: PathStyle,
-        chars: usize,
-    ) -> Result<bool, Stop> {
-        let explode = path.explode;
-        let dotted = |text: &str| path.style == Style::Label && explode && text.contains('.');
-        match value.kind() {
-            JsonKind::Array => {
-                let Some(items) = value.elements().and_then(|items| {
-                    items
-                        .map(|item| text(item, chars))
-                        .collect::<Option<Vec<_>>>()
-                }) else {
-                    return Ok(false);
-                };
-                if items.is_empty() {
-                    return Ok(false);
-                }
-                if items.iter().any(|item| dotted(item)) {
-                    return Err(value_unsendable(
-                        "path",
-                        name,
-                        ValueProblem::delimiter(LABEL_DOT),
-                    ));
-                }
-                match path.style {
-                    Style::Matrix if explode => {
-                        for item in &items {
-                            self.delimiter(";")?;
-                            self.encoded(name)?;
-                            if !item.is_empty() {
-                                self.delimiter("=")?;
-                            }
-                            self.encoded(item)?;
-                        }
-                    }
-                    style => {
-                        match style {
-                            Style::Label => self.delimiter(".")?,
-                            Style::Matrix => {
-                                self.delimiter(";")?;
-                                self.encoded(name)?;
-                                self.delimiter("=")?;
-                            }
-                            Style::Simple => {}
-                        }
-                        let separator = if style == Style::Label && explode {
-                            "."
-                        } else {
-                            ","
-                        };
-                        for (i, item) in items.iter().enumerate() {
-                            if i > 0 {
-                                self.delimiter(separator)?;
-                            }
-                            self.encoded(item)?;
-                        }
-                    }
-                }
-            }
-            JsonKind::Object => {
-                let Some(mut members) = value.members().and_then(|members| {
-                    members
-                        .map(|m| Some((m.name.as_str()?, text(m.value, chars)?)))
-                        .collect::<Option<Vec<_>>>()
-                }) else {
-                    return Ok(false);
-                };
-                if members.is_empty() {
-                    return Ok(false);
-                }
-                if members.iter().any(|(k, v)| dotted(k) || dotted(v)) {
-                    return Err(value_unsendable(
-                        "path",
-                        name,
-                        ValueProblem::delimiter(LABEL_DOT),
-                    ));
-                }
-                members.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
-                match path.style {
-                    Style::Matrix if explode => {
-                        for (key, member) in &members {
-                            self.delimiter(";")?;
-                            self.encoded(key)?;
-                            if !member.is_empty() {
-                                self.delimiter("=")?;
-                            }
-                            self.encoded(member)?;
-                        }
-                    }
-                    style => {
-                        match style {
-                            Style::Label => self.delimiter(".")?,
-                            Style::Matrix => {
-                                self.delimiter(";")?;
-                                self.encoded(name)?;
-                                self.delimiter("=")?;
-                            }
-                            Style::Simple => {}
-                        }
-                        let separator = if style == Style::Label && explode {
-                            "."
-                        } else {
-                            ","
-                        };
-                        let joiner = if explode { "=" } else { "," };
-                        for (i, (key, member)) in members.iter().enumerate() {
-                            if i > 0 {
-                                self.delimiter(separator)?;
-                            }
-                            self.encoded(key)?;
-                            self.delimiter(joiner)?;
-                            self.encoded(member)?;
-                        }
-                    }
-                }
-            }
-            _ => {
-                let Some(scalar) = text(value, chars) else {
-                    return Ok(false);
-                };
-                match path.style {
-                    Style::Simple => {}
-                    Style::Label => self.delimiter(".")?,
-                    Style::Matrix => {
-                        self.delimiter(";")?;
-                        self.encoded(name)?;
-                        if !scalar.is_empty() {
-                            self.delimiter("=")?;
-                        }
-                    }
-                }
-                self.encoded(&scalar)?;
-            }
-        }
-        Ok(true)
     }
 }
 
@@ -1533,7 +1444,7 @@ fn query_problem(
             JsonKind::String => "a string",
             _ => "an undefined value",
         };
-        return Some(ValueProblem::excluded(
+        return Some(ValueProblem::from(
             Message::from(if matches!(origin, ParameterInput::Constant) {
                 "the binding's constant at "
             } else {
@@ -1654,13 +1565,14 @@ fn reserved_escaped(text: &str) -> Option<String> {
 fn canonical<'v>(
     parameter: &str,
     value: JsonRef<'v>,
-    header: bool,
+    location: &str,
     reserved: bool,
     limits: &Limits,
     budget: &mut usize,
     limit: (&'static str, usize),
 ) -> Result<String, ValueProblem> {
     let chars = limits.number_conversion_chars;
+    let header = location == "header";
     let delimited = |text: &str| header && text.contains([',', '=']);
     let mut charge = |text: &str| -> Result<(), ValueProblem> {
         *budget = budget
@@ -1674,11 +1586,18 @@ fn canonical<'v>(
     let scalar_of = |value: JsonRef<'v>,
                      member: Option<&str>|
      -> Result<(Cow<'v, str>, Option<String>), ValueProblem> {
+        let nested = |message: Message| {
+            if location == "query" {
+                ValueProblem::from(message)
+            } else {
+                ValueProblem::excluded(message)
+            }
+        };
         let scalar = self::text(value, chars).ok_or_else(|| match value.kind() {
             JsonKind::Number => numeral(limits),
             JsonKind::String => SURROGATE.into(),
             _ => match member {
-                Some(name) => ValueProblem::excluded(
+                Some(name) => nested(
                     Message::from("the object member ")
                         .value(quoted(name))
                         .fixed(concat!(
@@ -1692,7 +1611,7 @@ fn canonical<'v>(
                         .fixed(" to send the remaining members"),
                 )
                 .with_remedy(Remedy::input("").stated()),
-                None => ValueProblem::excluded(NESTED),
+                None => nested(NESTED.into()),
             },
         })?;
         if reserved
@@ -2032,7 +1951,8 @@ mod tests {
                 profile,
                 &limits,
                 &control,
-                unit.operation.request()
+                unit.operation.request(),
+                None
             )
             .is_ok()
         );
@@ -2058,13 +1978,20 @@ mod tests {
     }
 
     #[test]
+    fn a_gathered_body_preserves_the_hosts_admitted_depth() {
+        let depth = openbindings::JsonLimits::default().max_depth;
+        let text = format!(r#"{{"field":{}0{}}}"#, "[".repeat(depth), "]".repeat(depth));
+        let input = JsonValue::parse_with_limits(&text, crate::admitted_json_limits()).unwrap();
+        let map = JsonValue::parse(r#"{"body":"*"}"#).unwrap();
+        let request = mapped(map.view(), Some(&input), &Limits::default()).unwrap();
+        assert_eq!(request.body.unwrap().text(), text);
+    }
+
+    #[test]
     fn a_member_map_takes_named_members_and_literals() {
         let map = r#"{"path":{"id":"id"},"query":{"limit":"limit","v":{"const":"2024-01-01"}},"body":"task"}"#;
         assert_eq!(
-            native(
-                map,
-                Some(r#"{"task":{"n":1.50},"id":"t-1","limit":10,"other":true}"#)
-            ),
+            native(map, Some(r#"{"task":{"n":1.50},"id":"t-1","limit":10}"#)),
             (
                 vec![
                     p("path", "id", r#""t-1""#),
@@ -2083,7 +2010,13 @@ mod tests {
             )
         );
         // No input, or an input that is not an object, has no members.
-        for input in [None, Some("[1]"), Some("7")] {
+        for text in [r#"{"other":true}"#, "[1]", "7"] {
+            let input = JsonValue::parse(text).unwrap();
+            let binding = JsonValue::parse(map).unwrap();
+            assert!(mapped(binding.view(), Some(&input), &Limits::default()).is_err());
+        }
+        {
+            let input = None;
             assert_eq!(
                 native(map, input),
                 (vec![p("query", "v", r#""2024-01-01""#)], None),
@@ -2105,179 +2038,6 @@ mod tests {
                 .as_deref(),
             Some(r#"[1,{"a":null}]"#)
         );
-    }
-
-    #[test]
-    fn a_path_expansion_is_never_longer_than_the_target_budget() {
-        use crate::{Kind, Options, analysis};
-        // One template naming the same parameter 2,048 times.
-        let template: String = "/{id}".repeat(2048);
-        let document = serde_json_compat::json!({
-            "openapi": "3.1.2",
-            "info": {"title": "Long", "version": "1"},
-            "servers": [{"url": "https://a.test"}],
-            "paths": {
-                "/health": {"get": {"responses": {"204": {"description": "empty"}}}},
-                template.as_str(): {"get": {
-                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
-                    "responses": {"204": {"description": "empty"}}
-                }}
-            }
-        });
-        let data =
-            JsonValue::parse(serde_json_compat::json!({"document": document}).to_string()).unwrap();
-        let control = std::sync::atomic::AtomicBool::new(false);
-        let prepared = analysis::prepare(
-            Kind::OpenApi31,
-            &data,
-            &Options::default(),
-            &control,
-            &dynamic_openapi_client::Cancellation::default(),
-        )
-        .unwrap();
-        let profile = prepared
-            .unit(&template, "get")
-            .unwrap()
-            .1
-            .profile
-            .as_ref()
-            .unwrap();
-        let input =
-            JsonValue::parse(format!(r#"{{"path":{{"id":"{}"}}}}"#, "a".repeat(64))).unwrap();
-        let native = identity(Some(&input), &Limits::default()).unwrap();
-        let limits = Limits {
-            target_bytes: 4096,
-            ..Limits::default()
-        };
-        // The expansion would be 133,120 bytes; it refuses at the budget instead of being
-        // built, and one that fits is written in full.
-        let Err(Stop::Refused(why)) = expanded_path(&template, &native, profile, &limits) else {
-            panic!("expected target limit")
-        };
-        assert_eq!(why.code(), "target-limit");
-        assert_eq!(crate::test_reason::refusal_values(&why), ["4096"]);
-        let fits = Limits {
-            target_bytes: 2048 * 65,
-            ..Limits::default()
-        };
-        let path = expanded_path(&template, &native, profile, &fits)
-            .unwrap()
-            .unwrap();
-        assert_eq!(path.len(), 2048 * 65);
-        let short = Limits {
-            target_bytes: 2048 * 65 - 1,
-            ..Limits::default()
-        };
-        assert!(expanded_path(&template, &native, profile, &short).is_err());
-    }
-
-    #[test]
-    fn each_path_style_is_expanded_as_the_client_writes_it() {
-        use crate::{Kind, Options, analysis};
-        // Every path style and `explode`, with scalars, arrays and objects, compared with
-        // the path of the target the client builds from the same values.
-        let mut paths = serde_json_compat::Map::new();
-        let styles = [
-            ("simple", false),
-            ("simple", true),
-            ("label", false),
-            ("label", true),
-            ("matrix", false),
-            ("matrix", true),
-        ];
-        for (style, explode) in styles {
-            paths.insert(
-                format!("/{style}/{explode}/{{p}}/x%2fy/{{p}}"),
-                serde_json_compat::json!({"get": {
-                    "parameters": [{"name": "p", "in": "path", "required": true, "style": style, "explode": explode, "schema": {}}],
-                    "responses": {"204": {"description": "empty"}}
-                }}),
-            );
-        }
-        paths.insert(
-            "/content/{p}".into(),
-            serde_json_compat::json!({"get": {
-                "parameters": [{"name": "p", "in": "path", "required": true, "content": {"application/json": {}}}],
-                "responses": {"204": {"description": "empty"}}
-            }}),
-        );
-        let document = serde_json_compat::json!({
-            "openapi": "3.1.2",
-            "info": {"title": "Styles", "version": "1"},
-            "servers": [{"url": "https://a.test/base"}],
-            "paths": paths
-        });
-        let data =
-            JsonValue::parse(serde_json_compat::json!({"document": document}).to_string()).unwrap();
-        let control = std::sync::atomic::AtomicBool::new(false);
-        let prepared = analysis::prepare(
-            Kind::OpenApi31,
-            &data,
-            &Options::default(),
-            &control,
-            &dynamic_openapi_client::Cancellation::default(),
-        )
-        .unwrap();
-        let limits = Limits::default();
-        let values = [
-            r#""a b/c~é""#,
-            r#""""#,
-            "1e2",
-            "-0.50",
-            "true",
-            r#"["x","y z",""]"#,
-            r#"["","w"]"#,
-            r#"{"b":"2","a":"1 1","é":""}"#,
-            r#"{"k":""}"#,
-            r#"[1,false]"#,
-        ];
-        let mut compared = 0;
-        let templates = styles
-            .iter()
-            .map(|(style, explode)| format!("/{style}/{explode}/{{p}}/x%2fy/{{p}}"))
-            .chain(["/content/{p}".to_owned()]);
-        for template in templates {
-            let (_, unit) = prepared.unit(&template, "get").unwrap();
-            let profile = unit.profile.as_ref().unwrap();
-            for value in values {
-                let input = JsonValue::parse(format!(r#"{{"path":{{"p":{value}}}}}"#)).unwrap();
-                let native = identity(Some(&input), &Limits::default()).unwrap();
-                let control = std::sync::atomic::AtomicBool::new(false);
-                // A value the adapter refuses before expanding, such as an empty `simple`
-                // expansion, is not expanded at all.
-                let Ok((given, _)) = parameters(
-                    &native,
-                    profile,
-                    &limits,
-                    &control,
-                    unit.operation.request(),
-                ) else {
-                    continue;
-                };
-                let built = dynamic_openapi_client::advanced::prepare(given).0.ok();
-                let expanded = expanded_path(&template, &native, profile, &limits);
-                match (built, expanded) {
-                    (Some(request), Ok(Some(path))) => {
-                        let target = request.target();
-                        let built = target.strip_prefix("https://a.test/base").unwrap();
-                        assert_eq!(
-                            analysis::uppercase_escapes(built),
-                            path,
-                            "{template} {value}"
-                        );
-                        compared += 1;
-                    }
-                    // The client refuses a value the adapter does not expand or refuses.
-                    (None, Ok(None) | Err(_)) => {}
-                    (built, expanded) => panic!(
-                        "{template} {value}: the client built {:?}, the adapter expanded {:?}",
-                        built.map(|r| r.target().to_owned()),
-                        expanded.map_err(|e| format!("{e:?}"))
-                    ),
-                }
-            }
-        }
-        assert!(compared >= 50, "{compared} expansions compared");
     }
 
     #[test]
@@ -2318,11 +2078,30 @@ mod tests {
         let limits = Limits::default();
         let mut budget = 100 * 201;
         let limit = ("limits.target_bytes", limits.target_bytes);
-        assert!(canonical("p", value.view(), false, false, &limits, &mut budget, limit).is_ok());
+        assert!(
+            canonical(
+                "p",
+                value.view(),
+                "query",
+                false,
+                &limits,
+                &mut budget,
+                limit
+            )
+            .is_ok()
+        );
         assert_eq!(budget, 0);
         let mut short = 100 * 201 - 1;
         assert_eq!(
-            canonical("p", value.view(), false, false, &limits, &mut short, limit),
+            canonical(
+                "p",
+                value.view(),
+                "query",
+                false,
+                &limits,
+                &mut short,
+                limit
+            ),
             Err(crate::content::past(
                 "limits.target_bytes",
                 limits.target_bytes
@@ -2342,6 +2121,8 @@ mod tests {
         assert_eq!(native(map, Some(r#"{"id":"t"}"#)).1.as_deref(), Some("{}"));
         // Without an object there is no rest body.
         assert_eq!(native(map, None).1, None);
-        assert_eq!(native(map, Some("[]")).1, None);
+        let binding = JsonValue::parse(map).unwrap();
+        let array = JsonValue::parse("[]").unwrap();
+        assert!(mapped(binding.view(), Some(&array), &Limits::default()).is_err());
     }
 }

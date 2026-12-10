@@ -383,7 +383,7 @@ async fn a_member_map_fills_each_slot_from_the_input_member_it_names() {
             &provider,
             &src,
             &map,
-            &[r#"{"itemId":"a b","term":"x","limit":10,"item":{"n":9007199254740993},"secret":"never sent"}"#],
+            &[r#"{"itemId":"a b","term":"x","limit":10,"item":{"n":9007199254740993}}"#],
         )
         .await
         .unwrap();

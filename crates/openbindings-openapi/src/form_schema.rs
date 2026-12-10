@@ -18,6 +18,7 @@ pub(crate) struct Reader<'a> {
     pub control: &'a dyn WorkControl,
     pub cancellation: &'a Cancellation,
     pub openapi30: bool,
+    pub openapi32: bool,
 }
 
 enum Issue {
@@ -158,12 +159,16 @@ pub(crate) enum Schema {
 pub(crate) struct Conflict {
     pub property: bool,
     pub items: bool,
+    pub identity_issue: Option<Box<SchemaIssue>>,
     /// A 3.0 member reference is checked only when the writer needs it.
     pub unresolved: Option<crate::form::FormProblem>,
 }
 
-const DIALECTS: [&str; 3] = [
+const DIALECTS: [&str; 6] = [
     "https://spec.openapis.org/oas/3.1/dialect/base",
+    "https://spec.openapis.org/oas/3.2/dialect/base",
+    "https://spec.openapis.org/oas/3.2/dialect/2026-02-26",
+    "https://spec.openapis.org/oas/3.2/dialect/2025-09-17",
     "https://spec.openapis.org/oas/3.1/dialect/2024-11-10",
     "https://json-schema.org/draft/2020-12/schema",
 ];
@@ -263,7 +268,11 @@ impl Reader<'_> {
 
     /// Preserve the indexed wire schema without copying in the common inline case.
     fn needs_resolution(&self, root: &Value) -> Result<bool, Issue> {
-        if referenced(root, self.openapi30) {
+        if referenced(root, self.openapi30)
+            || ["allOf", "oneOf", "anyOf"]
+                .iter()
+                .any(|key| root.get(key).is_some())
+        {
             return Ok(true);
         }
         let mut resolve = false;
@@ -408,13 +417,16 @@ impl Reader<'_> {
                         return diagnostic.into();
                     };
                     let class = analysis::declaration_class(&diagnostic);
-                    let reason =
-                        if class == Some(RefusalClass::Unusable) && needs.resources.is_empty() {
-                            message.push_str(" Correct the reference target (OA31-023).");
-                            crate::pull::FORM_DECLARATION
-                        } else {
-                            crate::projection::FORM_UNIMPLEMENTED
-                        };
+                    let reason = if diagnostic.code()
+                        == dynamic_openapi_client::diagnostics::Code::IdentityCollision
+                    {
+                        "schema-identity-ambiguous"
+                    } else if class == Some(RefusalClass::Unusable) && needs.resources.is_empty() {
+                        message.push_str(" Correct the reference target (OA31-023).");
+                        crate::pull::FORM_DECLARATION
+                    } else {
+                        crate::projection::FORM_UNIMPLEMENTED
+                    };
                     let remedy = needs.resources.first().map_or_else(
                         || {
                             let remedy =
@@ -459,9 +471,7 @@ impl Reader<'_> {
             conflicts: BTreeMap::new(),
             adapter_framed: false,
         };
-        let text = view
-            .object(&roots, Position::Body, &mut Conflict::default())?
-            .text();
+        let text = view.root(&roots, 0)?.text();
         let wire = Value::parse_with_cancellation(text, self.limits.clone(), self.cancellation)?;
         let View {
             conflicts,
@@ -520,6 +530,101 @@ impl View<'_, '_> {
         Ok(())
     }
 
+    /// Intersect direct and allOf declarations. An alternative supplies a wire
+    /// default only when every branch declares the same representation.
+    fn root(&mut self, roots: &[Value], depth: usize) -> Result<J, Issue> {
+        if depth > self.reader.limits.schema_fact_depth {
+            return Err(Error::limited(
+                "description-limit",
+                "limits.schema_fact_depth",
+                "form schema composition depth",
+                self.reader.limits.schema_fact_depth,
+                depth,
+            )
+            .into());
+        }
+        let mut pending = roots.to_vec();
+        let mut branches = Vec::new();
+        let mut seen = BTreeSet::new();
+        while let Some(part) = pending.pop() {
+            if !seen.insert((part.source_context().id, part.location().start)) {
+                continue;
+            }
+            if let Some(group) = part.get("allOf") {
+                for child in group.elements().ok_or(DEFECT)? {
+                    pending.extend(self.reader.chain(&child, Position::Body, &mut self.work)?);
+                }
+            }
+            for key in ["anyOf", "oneOf"] {
+                if self.reader.openapi32 {
+                    break;
+                }
+                let Some(group) = part.get(key) else { continue };
+                let mut common: Option<BTreeMap<String, J>> = None;
+                let mut required: Option<BTreeSet<String>> = None;
+                for child in group.elements().filter(|v| v.len() > 0).ok_or(DEFECT)? {
+                    let roots = self.reader.chain(&child, Position::Body, &mut self.work)?;
+                    let view = self.root(&roots, depth + 1)?;
+                    let members = match view {
+                        J::Obj(ref m) => m.as_slice(),
+                        _ => &[],
+                    };
+                    let member = |key| members.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+                    let props: BTreeMap<_, _> = match member("properties") {
+                        Some(J::Obj(m)) => m.iter().cloned().collect(),
+                        _ => BTreeMap::new(),
+                    };
+                    if let Some(common) = &mut common {
+                        common.retain(|name, held| props.get(name) == Some(held));
+                    } else {
+                        common = Some(props);
+                    }
+                    let names: BTreeSet<_> = match member("required") {
+                        Some(J::Arr(list)) => list
+                            .iter()
+                            .filter_map(|v| match v {
+                                J::Str(name) => Some(name.clone()),
+                                _ => None,
+                            })
+                            .collect(),
+                        _ => BTreeSet::new(),
+                    };
+                    if let Some(required) = &mut required {
+                        required.retain(|name| names.contains(name));
+                    } else {
+                        required = Some(names);
+                    }
+                }
+                let wire = J::Obj(vec![
+                    (
+                        "properties".into(),
+                        J::Obj(common.unwrap_or_default().into_iter().collect()),
+                    ),
+                    (
+                        "required".into(),
+                        J::Arr(
+                            required
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(J::Str)
+                                .collect(),
+                        ),
+                    ),
+                ])
+                .text();
+                self.charge(wire.len())?;
+                branches.push(Value::parse_with_cancellation(
+                    wire,
+                    self.reader.limits.clone(),
+                    self.reader.cancellation,
+                )?);
+            }
+            self.charge(64)?;
+            branches.push(part);
+        }
+        self.object(&branches, Position::Body, &mut Conflict::default())
+    }
+
     /// Write a bounded view for a schema intersection. Values and property names retain
     /// their original spelling/identity until each child reference has been resolved.
     fn object(
@@ -554,6 +659,7 @@ impl View<'_, '_> {
             for &key in KEYWORDS {
                 let Some(v) = part.get(key) else { continue };
                 match key {
+                    "allOf" | "oneOf" | "anyOf" if position == Position::Body => {}
                     "allOf" | "oneOf" | "anyOf" if compose => {}
                     "type" if compose => {
                         type_bit(&v, true)?;
@@ -654,7 +760,11 @@ impl View<'_, '_> {
             for (name, roots) in properties {
                 let mut conflict = Conflict::default();
                 let property = self.child(&roots, Position::Property, &mut conflict)?;
-                if conflict.property || conflict.items || conflict.unresolved.is_some() {
+                if conflict.property
+                    || conflict.items
+                    || conflict.unresolved.is_some()
+                    || conflict.identity_issue.is_some()
+                {
                     self.conflicts.insert(name.clone(), conflict);
                 }
                 fields.push((name, property));
@@ -733,14 +843,19 @@ impl View<'_, '_> {
                             };
                         }
                         if let Some(coding) = part.get("contentEncoding") {
+                            let coding_name = coding
+                                .as_str()
+                                .filter(|s| analysis::token(s))
+                                .ok_or(DEFECT)?;
+                            let value = J::Str(coding_name.to_owned());
+                            if let Some(J::Str(previous)) = members.get("contentEncoding")
+                                && !previous.eq_ignore_ascii_case(coding_name)
+                            {
+                                return Err(DEFECT);
+                            }
+                            members.insert("contentEncoding".into(), value);
                             if crate::form::identity_coding(&coding) {
                                 self.adapter_framed = true;
-                                members
-                                    .entry("contentEncoding".into())
-                                    .or_insert_with(|| J::Str("binary".into()));
-                            } else {
-                                // An excluded coding anywhere in the applicable schema wins.
-                                members.insert("contentEncoding".into(), J::Bool(true));
                             }
                         }
                         if part
@@ -759,6 +874,7 @@ impl View<'_, '_> {
                             }
                         }
                         if position == Position::Property
+                            && !(self.reader.openapi32 && part.get("prefixItems").is_some())
                             && let Some(v) = part.get("items")
                         {
                             items.push(v);
@@ -834,7 +950,14 @@ impl View<'_, '_> {
         conflict: &mut Conflict,
     ) -> Result<J, Issue> {
         if !self.reader.openapi30 {
-            return self.child31(roots, position);
+            return match self.child31(roots, position) {
+                Err(Issue::Detailed(issue)) if issue.reason == "schema-identity-ambiguous" => {
+                    conflict.identity_issue = Some(issue);
+                    self.adapter_framed = true;
+                    Ok(J::Obj(Vec::new()))
+                }
+                result => result,
+            };
         }
         let mut parts = Vec::new();
         let mut seen = BTreeSet::new();

@@ -14,7 +14,7 @@ pub(crate) const METHODS: [&str; 8] = [
     "get", "put", "post", "delete", "options", "head", "patch", "trace",
 ];
 /// The native request's members, which a member map mirrors.
-pub(crate) const NATIVE: [&str; 5] = ["path", "query", "header", "cookie", "body"];
+pub(crate) const NATIVE: [&str; 6] = ["path", "query", "header", "cookie", "body", "querystring"];
 
 /// Why binding data cannot be acted on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,8 +43,8 @@ impl Unacted {
         }
     }
 }
-const MEMBERS: &str = "the member is undefined. The defined members are path, method, media, partMedia, responseMedia, input, output, failure and members beginning x-";
-const INPUT_SHAPE: &str = "the input location must be an object of parameter slots. The map uses path, query, header and cookie objects keyed by parameter name, and one body slot. Each slot names an input member or gives a {\"const\": value} literal, and body also accepts \"*\". Header names must be distinct ignoring case";
+const MEMBERS: &str = "the member is undefined. The defined members are path, method, media, partMedia, arrayFormat, responseMedia, input, output, failure and members beginning x-";
+const INPUT_SHAPE: &str = "the input location must be an object of parameter slots. The map uses path, query, header and cookie objects keyed by parameter name, and one body slot. OpenAPI 3.2 also admits a querystring object keyed by parameter name. Each slot names an input member or gives a {\"const\": value} literal, and body also accepts \"*\". Header names must be distinct ignoring case";
 const OUTPUT_SHAPE: &str = "output header slots must form an object of field names mapped to output member names. Field names are HTTP tokens distinct ignoring case. The body slot takes an output member's name or \"*\", and no output member may be named twice";
 const NOT_OBJECT: Unacted = Unacted::invalid("the binding data is not an object", "");
 const NAME: Unacted = Unacted::invalid("a member name holds an unpaired surrogate", "");
@@ -84,9 +84,11 @@ const FAILURE: Unacted = Unacted::invalid(
 pub(crate) struct BindingData<'a> {
     pub path: &'a str,
     pub method: &'a str,
+    pub additional: bool,
     /// The request content's media type, when the binding names one.
     pub media: Option<&'a str>,
     /// The media type selected for each named multipart member.
+    pub array_format: Option<JsonRef<'a>>,
     pub part_media: Option<JsonRef<'a>>,
     /// The representation selected for final success content.
     pub response_media: Option<crate::media::Media>,
@@ -122,6 +124,9 @@ impl BindingData<'_> {
         &self,
         profile: &crate::analysis::Profile,
     ) -> Option<(&'static str, Message, Remedy)> {
+        if let Some((said, remedy)) = crate::formats::problem(self, profile) {
+            return Some(("array-format-unusable", said, remedy));
+        }
         if let Some((said, remedy)) = self
             .input
             .and_then(|map| crate::request::unusable(map, profile))
@@ -136,6 +141,15 @@ impl BindingData<'_> {
                 "response-media-unmatched",
                 said,
                 Remedy::binding_data("/responseMedia"),
+            ));
+        }
+        if self.media.is_none()
+            && let Some(body) = profile.body.as_ref().filter(|b| b.sole_malformed)
+        {
+            return Some((
+                "request-media-unchosen",
+                body.unchosen(None),
+                Remedy::binding_data("/media").stated(),
             ));
         }
         let media = self.media?;
@@ -196,6 +210,48 @@ impl BindingData<'_> {
         };
         Some((message, remedy.stated()))
     }
+}
+
+/// The top-level operation input members placed by this binding (OA31-044).
+#[derive(Debug, PartialEq, Eq)]
+pub struct InputMembers<'a> {
+    /// Exact names taken by slots. A constant consumes no input member.
+    pub names: BTreeSet<&'a str>,
+    /// Whether the body slot takes all remaining members.
+    pub rest: bool,
+}
+
+/// Read the places in a member map using binding data alone. Native input and
+/// expressions do not declare a member map and give no report.
+pub fn input_members(data: JsonRef<'_>) -> Option<InputMembers<'_>> {
+    let map = data.get("input")?;
+    member_map(map).ok()?;
+    Some(mapped_members(map))
+}
+
+pub(crate) fn mapped_members(map: JsonRef<'_>) -> InputMembers<'_> {
+    let mut taken = InputMembers {
+        names: BTreeSet::new(),
+        rest: false,
+    };
+    for part in map.members().into_iter().flatten() {
+        if part.name.as_str() == Some("body") {
+            match Slot::read(part.value, true) {
+                Some(Slot::Member(name)) => {
+                    taken.names.insert(name);
+                }
+                Some(Slot::Rest) => taken.rest = true,
+                _ => {}
+            }
+        } else {
+            for slot in part.value.members().into_iter().flatten() {
+                if let Some(name) = slot.value.as_str() {
+                    taken.names.insert(name);
+                }
+            }
+        }
+    }
+    taken
 }
 
 /// The fields named by an output map that OA31-123 always leaves out of the
@@ -322,13 +378,39 @@ fn token(name: &str) -> bool {
 }
 impl<'a> BindingData<'a> {
     /// Read binding data. An invalid member outranks an expression.
+    pub fn for_kind(data: JsonRef<'a>, kind: crate::Kind) -> Result<Self, Unacted> {
+        if kind != crate::Kind::OpenApi32 {
+            if data.get("additionalMethod").is_some() {
+                return Err(Unacted::member(MEMBERS, "", "additionalMethod"));
+            }
+            if data.get("method").and_then(|m| m.as_str()) == Some("query") {
+                return Err(METHOD);
+            }
+            for location in ["input", "arrayFormat"] {
+                if data
+                    .get(location)
+                    .and_then(|m| m.get("querystring"))
+                    .is_some()
+                {
+                    return Err(Unacted::member(
+                        "querystring is available only under the OpenAPI 3.2 kind",
+                        &format!("/{location}"),
+                        "querystring",
+                    ));
+                }
+            }
+        }
+        Self::read(data)
+    }
     pub fn read(data: JsonRef<'a>) -> Result<Self, Unacted> {
         let members = data.members().ok_or(NOT_OBJECT)?;
         let mut names = BTreeSet::new();
         let (mut path, mut method, mut media, mut input, mut failure, mut output) =
             (None, None, None, None, Vec::new(), None);
+        let mut additional = false;
         let mut response_media = None;
         let mut part_media = None;
+        let mut array_format = None;
         let mut expression = false;
         for member in members {
             let name = member.name.as_str().ok_or(NAME)?;
@@ -340,11 +422,26 @@ impl<'a> BindingData<'a> {
                 "path" => {
                     path = Some(value.as_str().filter(|p| p.starts_with('/')).ok_or(PATH)?);
                 }
+                "additionalMethod" | "method" if method.is_some() => {
+                    return Err(Unacted::invalid(
+                        "choose exactly one of method and additionalMethod",
+                        "/additionalMethod",
+                    ));
+                }
+                "additionalMethod" => {
+                    additional = true;
+                    method = Some(value.as_str().filter(|m| token(m)).ok_or_else(|| {
+                        Unacted::invalid(
+                            "additionalMethod must be an HTTP method token",
+                            "/additionalMethod",
+                        )
+                    })?);
+                }
                 "method" => {
                     method = Some(
                         value
                             .as_str()
-                            .filter(|m| METHODS.contains(m))
+                            .filter(|m| METHODS.contains(m) || *m == "query")
                             .ok_or(METHOD)?,
                     );
                 }
@@ -355,6 +452,35 @@ impl<'a> BindingData<'a> {
                             .filter(|m| crate::media::valid(m))
                             .ok_or(MEDIA)?,
                     );
+                }
+                "arrayFormat" => {
+                    let invalid = || {
+                        Unacted::invalid(
+                            "arrayFormat must map a location and exact field name to brackets, indices, repeat or comma",
+                            "/arrayFormat",
+                        )
+                    };
+                    let mut locations = BTreeSet::new();
+                    for location in value.members().ok_or_else(invalid)? {
+                        let at = location.name.as_str().ok_or_else(invalid)?;
+                        if !matches!(at, "query" | "body" | "querystring") || !locations.insert(at)
+                        {
+                            return Err(invalid());
+                        }
+                        let mut names = BTreeSet::new();
+                        for field in location.value.members().ok_or_else(invalid)? {
+                            if !names.insert(field.name.as_str().ok_or_else(invalid)?)
+                                || field
+                                    .value
+                                    .as_str()
+                                    .and_then(crate::formats::parse)
+                                    .is_none()
+                            {
+                                return Err(invalid());
+                            }
+                        }
+                    }
+                    array_format = Some(value);
                 }
                 "partMedia" => {
                     let mut members = BTreeSet::new();
@@ -424,8 +550,10 @@ impl<'a> BindingData<'a> {
         Ok(Self {
             path,
             method,
+            additional,
             media,
             part_media,
+            array_format,
             response_media,
             input,
             failure,

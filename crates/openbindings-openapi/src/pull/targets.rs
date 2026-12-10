@@ -94,7 +94,7 @@ pub(super) fn match_bindings(
     Ok(matches)
 }
 
-type Templates<'a> = BTreeMap<(String, &'a str), usize>;
+type Templates<'a> = BTreeMap<(String, &'a str, bool), usize>;
 
 fn templates(prepared: &analysis::Prepared) -> Templates<'_> {
     prepared
@@ -103,11 +103,14 @@ fn templates(prepared: &analysis::Prepared) -> Templates<'_> {
         .enumerate()
         .filter_map(|(index, unit)| {
             let (path, method) = unit.target();
-            // OA31-027 excludes both Paths keys even when they declare different methods.
-            (path.contains('{')
-                && unit.profile.as_ref().err().map(|failure| failure.code)
-                    != Some("path-template-ambiguous"))
-            .then(|| ((analysis::hierarchy(path), method), index))
+            // Exact keys always match. A removed key has a positional successor
+            // only when the shared hierarchy identifies one path.
+            (path.contains('{') && unit.conflicting_paths.is_none()).then(|| {
+                (
+                    (analysis::hierarchy(path), method, unit.additional()),
+                    index,
+                )
+            })
         })
         .collect()
 }
@@ -117,16 +120,20 @@ fn find(prepared: &analysis::Prepared, templates: &Templates<'_>, binding: &Bind
         return Bound::Unrecognized;
     };
     let field = |name| data.get(name).and_then(|v| v.as_str());
-    let (Some(path), Some(method)) = (field("path"), field("method")) else {
+    let (Some(path), Some(method)) = (
+        field("path"),
+        field("method").or_else(|| field("additionalMethod")),
+    ) else {
         return Bound::Unrecognized;
     };
-    if let Some((index, _)) = prepared.unit(path, method) {
+    let additional = field("additionalMethod").is_some();
+    if let Some((index, _)) = prepared.selected_unit(path, method, additional) {
         Bound::Target(index, Identity::Exact)
     } else if let Some(needs) = prepared.unread_path_item(path) {
         Bound::UnreadPathItem(Box::new(needs))
     } else if path.contains('{') {
         let template = analysis::hierarchy(path);
-        if let Some(&index) = templates.get(&(template.clone(), method)) {
+        if let Some(&index) = templates.get(&(template.clone(), method, additional)) {
             Bound::Target(index, Identity::Template)
         } else if let Some(needs) = prepared
             .referenced_path_templates
@@ -149,6 +156,7 @@ pub(super) fn rename_slots(
     data: &BindingData<'_>,
     path: &str,
     method: &str,
+    additional: bool,
     template_only: bool,
 ) -> Result<Option<JsonValue>, Error> {
     let slots = data.input.and_then(|map| map.get("path"));
@@ -190,8 +198,22 @@ pub(super) fn rename_slots(
     }
     let mut edits = vec![
         Edit::set(&["path"], JsonValue::string(path).map_err(limit)?),
-        Edit::set(&["method"], JsonValue::string(method).map_err(limit)?),
+        Edit::set(
+            &[if additional {
+                "additionalMethod"
+            } else {
+                "method"
+            }],
+            JsonValue::string(method).map_err(limit)?,
+        ),
     ];
+    if additional != data.additional {
+        edits.push(Edit::remove(&[if data.additional {
+            "additionalMethod"
+        } else {
+            "method"
+        }]));
+    }
     for slot in slots.and_then(|s| s.members()).into_iter().flatten() {
         let name = slot.name.as_str().expect("valid slot name");
         if !renamed.contains_key(name) {
@@ -232,18 +254,22 @@ pub(super) fn move_message(
     identity: Identity,
 ) -> Option<String> {
     let (from, to) = (old.get("path")?.as_str()?, new.get("path")?.as_str()?);
-    let (was, now) = (old.get("method")?.as_str()?, new.get("method")?.as_str()?);
+    let method = |v: JsonRef<'_>| {
+        v.get("additionalMethod")
+            .and_then(|m| m.as_str())
+            .map(str::to_owned)
+            .or_else(|| v.get("method")?.as_str().map(str::to_ascii_uppercase))
+    };
+    let (was, now) = (method(old)?, method(new)?);
     let mut message = match identity {
         Identity::Exact => return None,
         Identity::OperationId => format!(
             "The source operation moved from {} {from} to {} {to}.",
-            was.to_ascii_uppercase(),
-            now.to_ascii_uppercase()
+            was, now
         ),
         Identity::Template => format!(
             "The source renamed this operation's path parameters. {} {from} is now {} {to}.",
-            was.to_ascii_uppercase(),
-            now.to_ascii_uppercase()
+            was, now
         ),
     };
     fn member<'a>(slots: Option<JsonRef<'a>>, name: &str) -> Option<&'a str> {

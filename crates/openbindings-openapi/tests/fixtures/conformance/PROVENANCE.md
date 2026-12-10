@@ -1,19 +1,11 @@
 # Conformance corpus provenance
 
-`README.md`, `format.json`, `requests.json` and `responses.json` are direct copies
-from `binding-specs/openapi-3.1/conformance/` in the OpenBindings specification repository,
-branch `release/0.2`, commit `3c0330acf05933628810e3e6c99f1f19c986a0e5` (spec#217).
-The corpus is informative. Where it and the defining document differ, the document governs.
-The README links are relative to the corpus folder in the specification repository.
+These files come from `binding-specs/openapi-3.1/conformance/` at
+OpenBindings specification commit `b619eed276b6caf03900d30bd650bb383b8c040b`.
 
 | File | SHA-256 |
 | --- | --- |
-| `README.md` | `4b49ed2a009eea6e3521b5c88ef06a2d6c6c3fbfc6acff88dd7ef834c6b20169` |
-| `format.json` | `4e6a9ec29938936d80284ec96cb11a52582422310cb6cbed1c6d30075c3ebf18` |
-| `requests.json` | `2ee33b0cc53da610f83e169d5a7043f46c923a7ff7991b0d9ffd024c3dc381d5` |
-| `responses.json` | `e3794e36242fd410a7455df2f187e5ebd3400f6553b9c02f7e160b1b7d25e9c0` |
-
-`COVERAGE.txt` records this adapter's results. To update the corpus, copy the four
-files from a newer specification commit, record the commit and digests above, run
-`CONFORMANCE_BLESS=1 cargo test --locked --offline -p openbindings-openapi --test conformance`,
-and review the change to `COVERAGE.txt`.
+| `README.md` | `1ab6df6bf181636861571ca676cc9999d1fffecbae2f4e328a29fa50bb3c2d5c` |
+| `format.json` | `6f9cc4e875fb0a6db7b4aaeb31604b21965fb6035390a60aa0175b82d9171390` |
+| `requests.json` | `c6011c186e500ecfeb8e092b53cf0b7ca0eb3891659519462958f21f40b763ef` |
+| `responses.json` | `264dec308514c550f6818f916c688a7c6ad63f2bf452e61125fe91c18df5e2d8` |

@@ -96,11 +96,11 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             "urgent fix",
         ),
         (
-            "parameter-value-unsendable",
+            "array-format-unusable",
             at("/charges", "get"),
             None,
             Some(r#"{"query":{"expand":["secret-customer"]}}"#),
-            "deepObject takes an object (OA31-059).",
+            r#"add "arrayFormat": {"query":{"expand":"brackets"}}"#,
             "OA31-067",
         ),
         (
@@ -147,8 +147,8 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             "parameter-unsendable",
             search.clone(),
             None,
-            Some(r#"{"query":{"q":"x"},"cookie":{"sid":["secret-4"]}}"#),
-            r#"The cookie parameter "sid" is given an array or object"#,
+            Some(r#"{"query":{"q":"x"},"cookie":{"sid":["secret-4","second"]}}"#),
+            r#"The cookie parameter "sid" must expand to exactly one pair with its declared name"#,
             "secret-4",
         ),
         (
@@ -228,7 +228,7 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             at("/choice", "post"),
             None,
             Some(r#"{"body":"secret-9"}"#),
-            r#"Set the binding's media to a concrete type admitted by one of the declared keys: "application/xml", "text/csv"."#,
+            r#"Write a binding for this path and method with media set to a concrete type admitted by one of the declared keys: "application/xml", "text/csv"."#,
             "secret-9",
         ),
         (
@@ -315,12 +315,8 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
                     | "request-media-unchosen"
                     | "trace-unsendable"
             ) {
-                let expected = if binding["path"] == "/charges" {
-                    openbindings_openapi::RefusalClass::Excluded
-                } else {
-                    openbindings_openapi::RefusalClass::CannotBeSent
-                };
-                assert_eq!(refusal.class(), Some(expected));
+                let expected = openbindings_openapi::RefusalClass::CannotBeSent;
+                assert_eq!(refusal.class(), Some(expected), "{refusal}");
             }
             let message = refusal.message().expect("every refusal has a message");
             assert!(message.contains(expected), "{code} {version}: {message}");
@@ -525,6 +521,7 @@ async fn query_delimiter_refusals_identify_the_one_item_or_member() {
     ] {
         let mut api = document("3.1.2");
         let param = &mut api["paths"]["/labels"]["get"]["parameters"][0];
+        param["schema"] = json!({});
         param["style"] = json!(style);
         param["explode"] = json!(style == "deepObject");
         param["allowReserved"] = json!(true);
@@ -636,9 +633,9 @@ async fn form_body_and_optional_parameter_refusals_keep_their_causes() {
             (
                 "query",
                 "p",
-                json!({"style":"pipeDelimited","explode":true,"schema":{}}),
-                json!([1]),
-                Excluded,
+                json!({"style":"deepObject","explode":true,"schema":{}}),
+                json!({"inner[":"v"}),
+                CannotBeSent,
             ),
         ] {
             let mut api = document(version);
@@ -660,7 +657,14 @@ async fn form_body_and_optional_parameter_refusals_keep_their_causes() {
             };
             assert_eq!(
                 (why.code(), why.class()),
-                ("parameter-unsendable", Some(class)),
+                (
+                    if location == "query" && name == "p" && param["style"] == "deepObject" {
+                        "parameter-value-unsendable"
+                    } else {
+                        "parameter-unsendable"
+                    },
+                    Some(class)
+                ),
                 "{why}"
             );
         }

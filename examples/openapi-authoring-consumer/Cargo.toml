@@ -16,7 +16,7 @@ openbindings = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindi
 openbindings-source-pull = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "24b57568af7ff708ad1cbf072cd17c66aa339143" }
 openbindings-kind-description = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "24b57568af7ff708ad1cbf072cd17c66aa339143" }
 openbindings-openapi = { version = "=0.2.0-alpha.1", path = "../../crates/openbindings-openapi" }
-dynamic-openapi-client = { git = "https://github.com/openbindings/openapi-client", rev = "e2cf02d4a0353c17266a773ed0b770501b4b6ab3", version = "=0.0.0", features = ["qualification"] }
+dynamic-openapi-client = { git = "https://github.com/openbindings/openapi-client", rev = "185a4706e8e031cbd59af5f718ae3daeff44f072", version = "=0.0.0", features = ["qualification"] }
 # Qualification counters only; consumer behavior uses public SDK APIs exclusively.
 openbindings-internal-json = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "24b57568af7ff708ad1cbf072cd17c66aa339143" }
 serde_json = "1.0.151"

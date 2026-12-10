@@ -76,6 +76,17 @@ impl Remedy {
         }
     }
 
+    pub(crate) fn mask_target(&mut self, sensitive: impl Fn(&str) -> bool) {
+        while sensitive(&self.target) {
+            // Keep the closest addressable ancestor that does not identify the credential.
+            let Some((parent, _)) = self.target.rsplit_once('/') else {
+                self.target = Cow::Borrowed("");
+                break;
+            };
+            self.target = Cow::Owned(parent.to_owned());
+        }
+    }
+
     /// The member, resource, setting, or feature to act on.
     pub fn target(&self) -> &str {
         &self.target

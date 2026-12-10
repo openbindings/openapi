@@ -224,9 +224,14 @@ pub fn credential_origin(alternative: &Value) -> Option<String> {
 /// The credential names an alternative requires, under the one origin it names.
 pub fn credentials(alternative: &Value) -> Vec<String> {
     match credential_origin(alternative) {
-        Some(origin) => names(
-            &alternative["properties"]["credentials"]["properties"][origin.as_str()]["required"],
-        ),
+        Some(origin) => {
+            let schema = &alternative["properties"]["credentials"]["properties"][origin.as_str()];
+            let mut result = names(&schema["required"]);
+            for group in schema["allOf"].as_array().into_iter().flatten() {
+                result.extend(names(&group["anyOf"][0]["required"]));
+            }
+            result
+        }
         None => vec![],
     }
 }
@@ -522,6 +527,18 @@ pub enum Call {
     Sent,
     Refused(openbindings_openapi::Refusal),
     Challenge(openbindings_invocation::ContextChallenge),
+}
+
+/// Exercise a value the offered binding still cannot send.
+pub async fn assert_refused(kind: &str, api: &Value, binding: &Value, input: &Value, code: &str) {
+    let request = request(kind, &source_data(api, None), binding, None);
+    match openbindings_openapi::OpenApi::default()
+        .call_result(&request, Some(&value(input)))
+        .await
+    {
+        Ok(Call::Refused(why)) => assert_eq!(why.code(), code, "{why}"),
+        result => panic!("expected {code}, received {result:?}"),
+    }
 }
 
 /// Observe a real invocation with a transport that answers every dispatched request with 204.

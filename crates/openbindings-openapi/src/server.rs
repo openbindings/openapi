@@ -893,6 +893,27 @@ impl Lists {
                 self.openapi30,
                 control,
             )?;
+            if document.edition() == Ok(dynamic_openapi_client::inspect::Edition::OpenApi32)
+                && server.url.contains(['{', '}'])
+            {
+                let mut used = BTreeSet::new();
+                if pieces(&server.url).is_none_or(|parts| {
+                    parts.iter().any(|part| match part {
+                        Piece::Variable(name) => {
+                            name.is_empty()
+                                || name.contains(['{', '}', '/', '?', '#'])
+                                || !used.insert((*name).to_owned())
+                        }
+                        Piece::Literal(_) => false,
+                    })
+                }) {
+                    server.usable = false;
+                    server.needs_base = true;
+                    server.target = None;
+                    server.unusable = "its URL has a malformed or repeated variable (OA32-025)";
+                    server.defect_rule = Some("OA32-025");
+                }
+            }
             server.description = declaration.description;
             if server.defect_rule.is_some() && server.defect_pointer.is_none() {
                 server.defect_pointer = Some(declaration.url_pointer);
@@ -1557,6 +1578,16 @@ impl<'a> Choice<'a> {
     /// text, which a challenge requires again unchanged. A supplied value for a variable the
     /// URL does not use changes nothing and is left out, so a challenge never repeats it.
     pub fn kept(&self, server: &Server) -> Vec<(&'a str, &'a str)> {
+        self.used(server)
+            .map(|(name, value)| (name, value.text()))
+            .collect()
+    }
+
+    /// Supplied variables substituted by the elected declaration.
+    pub fn used<'s>(
+        &'s self,
+        server: &'s Server,
+    ) -> impl Iterator<Item = (&'a str, JsonRef<'a>)> + 's {
         self.variables
             .into_iter()
             .flat_map(|v| v.members().into_iter().flatten())
@@ -1565,9 +1596,8 @@ impl<'a> Choice<'a> {
                 server
                     .variable(name)
                     .is_some_and(|v| v.used)
-                    .then(|| (name, m.value.text()))
+                    .then_some((name, m.value))
             })
-            .collect()
     }
     /// The fields of this choice that decided the destination, as JSON text: the `url`
     /// that named the server, and the variables its URL substitutes.

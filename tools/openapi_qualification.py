@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SDK_URL = "https://github.com/openbindings/sdk"
 SDK_REV = "24b57568af7ff708ad1cbf072cd17c66aa339143"
 CLIENT_URL = "https://github.com/openbindings/openapi-client"
-CLIENT_REV = "e2cf02d4a0353c17266a773ed0b770501b4b6ab3"
+CLIENT_REV = "185a4706e8e031cbd59af5f718ae3daeff44f072"
 SDK_PATHS = [
     "crates/openbindings", "crates/openbindings-internal-json",
     "crates/openbindings-internal-cancellation", "crates/openbindings-internal-schema",
@@ -84,8 +84,20 @@ def check_metadata(metadata, sources=None):
             if package.get("source") != f"git+{SDK_URL}?rev={SDK_REV}#{SDK_REV}":
                 raise SystemExit(f"Unexpected SDK source: {name}")
         elif name.startswith("dynamic-openapi-client"):
-            if package.get("source") != f"git+{CLIENT_URL}?rev={CLIENT_REV}#{CLIENT_REV}":
+            if package.get("source") == f"git+{CLIENT_URL}?rev={CLIENT_REV}#{CLIENT_REV}":
+                continue
+            # A coordinated change can qualify an exact local commit before its Git pin
+            # is published. Keep the committed manifest and the normal CI check strict.
+            revision = os.environ.get("OPENAPI_CLIENT_CHECKOUT_REV")
+            if not revision or package.get("source") is not None:
                 raise SystemExit(f"Unexpected client source: {name}")
+            git = ["git", "-C", str(path)]
+            head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+            dirty = subprocess.check_output([*git, "status", "--porcelain"], text=True)
+            if head != revision or dirty:
+                raise SystemExit("Client path override must be clean and match OPENAPI_CLIENT_CHECKOUT_REV")
+            subprocess.run([*git, "merge-base", "--is-ancestor", CLIENT_REV, head], check=True)
+            identities[name] = f"{path}@{head}"
         elif path != ROOT / "crates/openbindings-openapi":
             raise SystemExit("Unexpected adapter source")
     if "dynamic-openapi-client" not in identities:

@@ -15,7 +15,7 @@ use dynamic_openapi_client::{
 use openbindings::{ConformantDocument, Document, Edit, ExternalSchemas, JsonValue, ValueOutcome};
 use openbindings_invocation::BindingRequest;
 use openbindings_json_schema_evaluator::DefaultEvaluator;
-use openbindings_openapi::{KIND_30, KIND_31, OpenApi};
+use openbindings_openapi::{KIND_30, KIND_31, KIND_32, OpenApi};
 use serde_json_compat::{Value, json};
 use std::{cell::RefCell, pin::Pin, rc::Rc, sync::Arc};
 
@@ -1220,7 +1220,18 @@ async fn a_multipart_member_a_part_cannot_carry_keeps_its_target_from_being_offe
             .to_string();
             let pulled = pulled(kind, &description).await;
             let omitted = sdk::omissions(&pulled.result);
-            if required {
+            if schema["properties"]["m"].get("contentEncoding").is_some()
+                || schema["properties"]["m"]["format"] == "byte"
+            {
+                assert_eq!(omitted, []);
+                let offer = Offer::new(&pulled);
+                assert_eq!(offer.data("upload")["input"], json!({"body":"payload"}));
+                assert!(
+                    offer
+                        .losses("upload")
+                        .contains(&"openbindings.openapi.part-transfer-encoding".to_owned())
+                );
+            } else if required {
                 let (status, reason) = if schema["properties"]["m"]["type"] == "file" {
                     (
                         "excluded",
@@ -2447,7 +2458,7 @@ async fn shared_outputs_compare_selectors_with_the_declared_parameters() {
     let full = "application/json; charset=utf-8";
     let vendor = "application/vnd.inventory+json; charset=utf-8";
     let conflict = "application/json; charset=us-ascii";
-    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.0")] {
         let item = json!({"schema":{"type":"object"}});
         let api = json!({"openapi":version,"info":{"title":"Inventory","version":"9"},
             "paths":{"/item":{"get":{"operationId":"item","responses":{"200":{
@@ -2487,7 +2498,7 @@ async fn shared_outputs_compare_selectors_with_the_declared_parameters() {
 
 #[tokio::test]
 async fn equal_success_outputs_accept_either_media_and_propose_removing_a_selector() {
-    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.0")] {
         let api = json!({"openapi":version,"info":{"title":"Files","version":"1"},
         "servers":[{"url":"https://example.test"}],
         "paths":{"/image":{"get":{"operationId":"image","responses":{"200":{
@@ -2540,7 +2551,7 @@ async fn equal_success_outputs_accept_either_media_and_propose_removing_a_select
 async fn a_second_inventory_representation_changes_an_existing_binding() {
     let json_media = "application/json";
     let vendor_media = "application/vnd.inventory+json";
-    for (kind, version) in [(KIND_30, "3.0.3"), (KIND_31, "3.1.0")] {
+    for (kind, version) in [(KIND_30, "3.0.3"), (KIND_31, "3.1.0"), (KIND_32, "3.2.0")] {
         let item = json!({"schema":{"type":"object","properties":{"sku":{"type":"string"}}}});
         let mut api = json!({"openapi":version,"info":{"title":"Inventory","version":"8"},
             "servers":[{"url":"https://inventory.example.test"}],
@@ -3096,20 +3107,31 @@ async fn a_deep_object_array_is_disclosed_and_an_object_keeps_its_slot() {
         let offer = Offer::new(&pulled(kind, &api.to_string()).await);
         assert_eq!(
             offer.data("listCharges")["input"]["query"],
-            json!({"filter":"filter"})
+            json!({"expand":"expand","discounts":"discounts","filter":"filter"})
         );
-        assert!(
-            offer.operation("listCharges")["input"]["properties"]
-                .get("expand")
-                .is_none()
+        assert_eq!(
+            offer.operation("listCharges")["input"]["properties"]["expand"],
+            json!({"type":"array","items":{"type":"string"}})
+        );
+        assert_eq!(
+            offer.data("listCharges")["arrayFormat"]["query"],
+            json!({"expand":"brackets","discounts":"brackets","filter":"brackets"})
         );
         assert_eq!(
             offer.losses("listCharges"),
-            [
-                "openbindings.openapi.parameter-not-sendable",
-                "openbindings.openapi.parameter-not-sendable"
-            ]
+            ["openbindings.openapi.deep-object-reading"; 1]
+                .into_iter()
+                .chain(["openbindings.openapi.array-format-chosen"; 3])
+                .collect::<Vec<_>>()
         );
+        sdk::assert_refused(
+            kind,
+            &api,
+            offer.data("listCharges"),
+            &json!({"filter":{"a[":1}}),
+            "parameter-value-unsendable",
+        )
+        .await;
     }
 }
 
@@ -3606,7 +3628,7 @@ async fn a_success_response_losing_its_body_can_be_repaired() {
 }
 
 #[tokio::test]
-async fn optional_deep_object_form_members_must_admit_an_object() {
+async fn optional_deep_object_form_members_keep_their_declared_types() {
     for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
         let style = json!({"style":"deepObject","explode":true});
         let array = json!({"type":"array","items":{"type":"object"}});
@@ -3619,7 +3641,11 @@ async fn optional_deep_object_form_members_must_admit_an_object() {
         let held = pulled(kind, &api.to_string()).await;
         let offer = Offer::new(&held);
         let properties = &offer.operation("cancel")["input"]["properties"]["payload"]["properties"];
-        assert!(properties.get("expand").is_none() && properties.get("discounts").is_none());
+        assert_eq!(properties["expand"], array);
+        assert_eq!(
+            properties["discounts"],
+            json!({"anyOf":[array,{"type":"string","enum":[""]}]})
+        );
         assert!(properties.get("filter").is_some());
         assert!(satisfies(
             &held.document,
@@ -3632,29 +3658,23 @@ async fn optional_deep_object_form_members_must_admit_an_object() {
             json!({"discounts":[]}),
             json!({"discounts":""}),
         ] {
-            assert!(!satisfies(
+            assert!(satisfies(
                 &held.document,
                 "cancel",
                 false,
                 &json!({"payload":body}).to_string()
             ));
         }
-        let added = &offer.result["report"]["added"][0]["lossy"];
-        for name in ["expand", "discounts"] {
-            assert!(
-                added
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|note| note["reasonCode"]
-                        == "openbindings.openapi.form-member-not-sendable"
-                        && note["message"]
-                            .as_str()
-                            .unwrap()
-                            .contains(&format!("\"{name}\" admits no object"))),
-                "{added}"
-            );
-        }
+        assert_eq!(
+            offer.data("cancel")["arrayFormat"]["body"],
+            json!({"expand":"brackets","discounts":"brackets","filter":"brackets"})
+        );
+        assert!(!satisfies(
+            &held.document,
+            "cancel",
+            false,
+            r#"{"payload":{"expand":42}}"#
+        ));
     }
 }
 
@@ -3701,20 +3721,29 @@ async fn resolved_forms_keep_the_required_styled_members_of_each_schema() {
 }
 
 #[tokio::test]
-async fn resolved_forms_exclude_a_required_deep_object_string() {
+async fn resolved_forms_offer_a_required_deep_object_string() {
     for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
         let api = resolved_styled_form(kind, version, json!({"type":"string"}));
         let held = pulled(kind, &api.to_string()).await;
         let offer = Offer::new(&held);
-        assert!(offer.operation("form").is_null());
-        let omitted = &offer.result["report"]["omitted"][0];
-        assert_eq!(omitted["rule"], "OA31-059");
-        assert!(omitted["message"].as_str().unwrap().contains("filter"));
+        assert_eq!(offer.data("form")["input"], json!({"body":"payload"}));
+        assert!(satisfies(
+            &held.document,
+            "form",
+            false,
+            r#"{"payload":{"filter":"abc","tags":[{}]}}"#
+        ));
+        assert!(!satisfies(
+            &held.document,
+            "form",
+            false,
+            r#"{"payload":{"filter":42,"tags":[{}]}}"#
+        ));
     }
 }
 
 #[tokio::test]
-async fn required_unsendable_style_values_exclude_only_the_affected_targets() {
+async fn required_styled_values_get_their_own_form_and_query_choices() {
     for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
         let schema = json!({"type":"object","required":["address"],"properties":{"address":{"type":"object"}}});
         let form = json!({"schema":{"type":"object","required":["billing"],"properties":{"billing":schema}},
@@ -3752,25 +3781,40 @@ async fn required_unsendable_style_values_exclude_only_the_affected_targets() {
         let held = pulled(kind, &api.to_string()).await;
         let offer = Offer::new(&held);
         let omitted = offer.result["report"]["omitted"].as_array().unwrap();
-        assert_eq!(omitted.len(), 3, "{omitted:?}");
-        for (op, names) in [
-            ("deep", &["filter", "address"][..]),
-            ("array", &["timeline"][..]),
-            ("blocked", &["billing", "address"][..]),
-        ] {
-            let row = omitted
-                .iter()
-                .find(|r| r["item"] == format!("operations/{op}"))
-                .unwrap();
-            assert_eq!(row["rule"], "OA31-059");
-            assert!(
-                names
-                    .iter()
-                    .all(|name| row["message"].as_str().unwrap().contains(name))
+        assert!(omitted.is_empty(), "{omitted:?}");
+        assert_eq!(
+            offer.data("deep")["arrayFormat"],
+            json!({"query":{"filter":"brackets"}})
+        );
+        assert_eq!(
+            offer.data("array")["arrayFormat"],
+            json!({"query":{"timeline":"brackets"}})
+        );
+        for name in ["blocked", "optional", "alternative"] {
+            assert_eq!(offer.data(name)["input"], json!({"body":"payload"}));
+            assert_eq!(
+                offer.data(name)["arrayFormat"],
+                json!({"body":{"billing":"brackets"}})
             );
         }
-        assert!(offer.data("optional")["input"].get("body").is_none());
-        assert_eq!(offer.data("alternative")["media"], "text/plain");
+        assert_eq!(
+            offer.data("alternative")["media"],
+            "application/x-www-form-urlencoded"
+        );
+        assert!(!satisfies(
+            &held.document,
+            "blocked",
+            false,
+            r#"{"payload":{"billing":{}}}"#
+        ));
+        sdk::assert_refused(
+            kind,
+            &api,
+            offer.data("deep"),
+            &json!({"filter":{}}),
+            "parameter-required-absent",
+        )
+        .await;
     }
 }
 
@@ -4096,7 +4140,7 @@ async fn json_cookie_disclosures_distinguish_empty_objects_and_nullable_values()
 
 #[tokio::test]
 async fn style_disclosures_follow_the_member_map_and_escape_pointer_tokens() {
-    let object = json!({"type":"object","properties":{"t/~":{"type":"array","items":{"type":"string"}},"keep":{"type":"integer"}}});
+    let object = json!({"type":["object","string"],"properties":{"t/~":{"type":"array","items":{"type":"string"}},"keep":{"type":"integer"}}});
     let style = json!({"style":"deepObject","explode":true});
     let api = json!({"openapi":"3.1.2","info":{"title":"Fields","version":"1"},"paths":{"/f":{"post":{"operationId":"f",
         "parameters":[{"in":"query","name":"v","style":"deepObject","explode":true,"schema":object}],
@@ -4112,19 +4156,11 @@ async fn style_disclosures_follow_the_member_map_and_escape_pointer_tokens() {
     let offer = Offer::new(&held);
     assert_eq!(
         pointers(offer.loss_entries("f")),
-        ["/v/t~1~0", "/payload/v/t~1~0", "/payload/omit"]
-            .map(str::to_owned)
-            .into()
+        ["/v"].map(str::to_owned).into()
     );
     for (map, expected) in [
-        (
-            json!({"body":"p/","query":{"v":"x~"}}),
-            vec!["/x~0/t~1~0", "/p~1/v/t~1~0", "/p~1/omit"],
-        ),
-        (
-            json!({"body":"*","query":{"v":"v"}}),
-            vec!["/v/t~1~0", "/omit"],
-        ),
+        (json!({"body":"p/","query":{"v":"x~"}}), vec!["/x~0"]),
+        (json!({"body":"*","query":{"v":"v"}}), vec!["/v"]),
         (json!({}), vec![]),
     ] {
         let changed = edit(
@@ -4411,4 +4447,265 @@ async fn an_optional_range_only_part_does_not_hide_another_parts_refusal() {
             assert!(!message.contains("avatar"), "{entry}");
         }
     }
+}
+
+#[tokio::test]
+async fn refresh_preserves_each_authored_wire_choice_across_editions() {
+    for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2"), (KIND_32, "3.2.1")] {
+        let form = json!({"schema":{"type":"object","properties":{"v":{"type":"string"}}},"encoding":{"v":{"contentType":"text/plain, application/json"}}});
+        let api = json!({"openapi":version,"info":{"title":"Choices","version":"1"},"paths":{"/fields":{"post":{
+            "operationId":"fields","parameters":[{"in":"query","name":"page","style":"deepObject","schema":{"type":"object","properties":{"sort":{"type":"array","items":{"type":"string"}}}}},{"in":"query","name":"free","schema":{}}],
+            "requestBody":{"content":{"application/x-www-form-urlencoded":form,"multipart/form-data":form}},
+            "responses":{"200":{"description":"ok","content":{"image/png":{},"application/json":{"schema":{"type":"object"}}}}}
+        }}}});
+        let fresh = adopted(kind, &api.to_string()).await;
+        for changed in [false, true] {
+            let mut held: Value = parse(fresh.value().text());
+            if changed {
+                let mut revised = api.clone();
+                revised["paths"]["/other"] = json!({"get":{"operationId":"other","responses":{"204":{"description":"empty"}}}});
+                held["sources"]["api"]["data"]["document"] = json!(revised.to_string());
+            }
+            for (i, format) in ["indices", "repeat", "comma", "brackets"]
+                .into_iter()
+                .enumerate()
+            {
+                let k = format!("choice{i}.api");
+                let mut binding = held["bindings"]["fields.api"].clone();
+                let data = &mut binding["data"];
+                data["media"] = json!(if i < 2 {
+                    "application/x-www-form-urlencoded"
+                } else {
+                    "multipart/form-data"
+                });
+                data["partMedia"] =
+                    json!({"v": if i%2==0 {"application/json"} else {"text/plain"}});
+                assert_eq!(data["responseMedia"], "application/json");
+                data["arrayFormat"] = json!({"query":{"page":format}});
+                if i % 2 == 1 {
+                    data["arrayFormat"]["query"]["free"] = json!("indices");
+                }
+                held["bindings"][k] = binding;
+            }
+            let (results, _) = report(sdk::conformant(&held.to_string())).await;
+            for i in 0..4 {
+                let row = entry(&results, &format!("choice{i}.api"));
+                assert_eq!(row["status"], "current", "{kind} {changed} {row}");
+                assert!(row.get("proposal").is_none(), "{row}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn unreadable_optional_body_never_removes_the_saved_slot_or_input_contract() {
+    let mut api = json!({"openapi":"3.1.2","info":{"title":"Upload","version":"1"},"paths":{"/form":{"post":{"operationId":"upload","requestBody":{"content":{"application/x-www-form-urlencoded":{"schema":{"type":"object","properties":{"token":{"type":"string"}}}}}},"responses":{"204":{"description":"empty"}}}}}});
+    let held = adopted(KIND_31, &api.to_string()).await;
+    let original = parse(held.value().text());
+    assert_eq!(
+        original["bindings"]["upload.api"]["data"]["input"]["body"],
+        "payload"
+    );
+    api["paths"]["/form"]["post"]["requestBody"]["content"] =
+        json!({"multipart/mixed":{"schema":{"type":"object"}}});
+    let (result, after) = report(described(&held, &api)).await;
+    let row = entry(&result, "upload.api");
+    assert_eq!(row["status"], "unassessed", "{row}");
+    assert!(row.get("proposal").is_none(), "{row}");
+    let applied = parse(after.document.value().text());
+    assert_eq!(applied["bindings"], original["bindings"]);
+    assert_eq!(applied["operations"], original["operations"]);
+}
+
+#[tokio::test]
+async fn additional_operations_preserve_case_and_disclose_each_rejected_key() {
+    let op = |id| json!({"operationId":id,"responses":{"204":{"description":"done"}}});
+    let api = json!({"openapi":"3.2.1","info":{"title":"Methods","version":"1"},
+    "servers":[{"url":"https://example.test"}],"paths":{"/method":{"get":op("fixed"),"additionalOperations":{
+      "GET":op("reserved"),"GO NOW":op("invalid"),"CONNECT":op("tunnel"),"get":op("lower"),"Manage":op("mixed")
+    }}}});
+    let first = pulled(KIND_32, &api.to_string()).await;
+    let offer = Offer::new(&first);
+    assert_eq!(offer.data("fixed")["method"], "get");
+    for (id, token) in [("lower", "get"), ("mixed", "Manage")] {
+        assert_eq!(offer.data(id)["additionalMethod"], token);
+        assert!(offer.data(id).get("method").is_none());
+        let (wire, _) = run(&first.document, id, "{}", None, reply(204, None, "")).await;
+        assert_eq!(wire.method, token);
+    }
+    for (key, code, class) in [
+        ("GET", "additional-method-reserved", "invalid"),
+        ("GO NOW", "additional-method-malformed", "invalid"),
+        ("CONNECT", "additional-method-excluded", "excluded"),
+    ] {
+        let target = format!("/paths/~1method/additionalOperations/{key}");
+        let rows: Vec<_> = offer.result["report"]["omitted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["details"]["target"] == target)
+            .collect();
+        assert_eq!(rows.len(), 1, "{}", offer.result);
+        assert_eq!(
+            rows[0]["reasonCode"],
+            format!("openbindings.openapi.{code}")
+        );
+        assert_eq!(rows[0]["status"], class);
+    }
+}
+
+#[tokio::test]
+async fn refresh_keeps_held_parameter_output_and_named_schema_when_constraints_are_unreadable() {
+    let string = json!({"type":"string","minLength":7});
+    let api = json!({"openapi":"3.1.2","info":{"title":"Contracts","version":"1"},
+    "components":{"schemas":{"Record":string}},"paths":{"/records":{"get":{
+        "operationId":"records","parameters":[{"in":"query","name":"id","schema":string}],
+        "responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Record"}}}}}
+    }}}});
+    let saved = adopted(KIND_31, &api.to_string()).await;
+    let original = parse(saved.value().text());
+    for site in ["parameter", "output", "named schema"] {
+        let external = json!({"$ref":"https://example.test/unavailable.json"});
+        let mut revised = api.clone();
+        match site {
+            "parameter" => {
+                revised["paths"]["/records"]["get"]["parameters"][0]["schema"] = external
+            }
+            "output" => {
+                revised["paths"]["/records"]["get"]["responses"]["200"]["content"]["application/json"]
+                    ["schema"] = external
+            }
+            _ => revised["components"]["schemas"]["Record"] = external,
+        }
+        let (result, after) = report(described(&saved, &revised)).await;
+        let rows = result["report"]["existing"].as_array().unwrap();
+        assert!(
+            rows.iter().any(|r| r["status"] == "unassessed"),
+            "{site}: {rows:?}"
+        );
+        let updated = parse(after.document.value().text());
+        for key in ["bindings", "operations", "schemas"] {
+            assert_eq!(updated[key], original[key], "{site} {key}: {rows:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn query_requires_a_declared_body_representation_before_any_binding_or_context_choice() {
+    use openbindings_openapi::{Preflight, RefusalClass};
+    use sdk::{Call, TestCall};
+    let provider = OpenApi::default();
+    let mut api = json!({"openapi":"3.2.1","info":{"title":"Lookup","version":"1"},
+        "paths":{"/q":{"query":{"operationId":"find","requestBody":{"content":{"text/plain":{}}},
+            "responses":{"204":{"description":"empty"}}}}}});
+    let held = adopted(KIND_32, &api.to_string()).await;
+    let key = "query-request-body-excluded";
+    let message = "QUERY requires content and its media type (OA32-012). Declare a request body with a media type this kind can send.";
+    let pointer = "/paths/~1q/query/requestBody";
+    let remedy = json!({"kind":"description","target":pointer});
+    for body in [
+        None,
+        Some(json!({"content":{"text/event-stream":{}}})),
+        Some(json!({"content":{"text/vendor+json-seq":{},"text/plain; charset=iso-8859-1":{}}})),
+        Some(
+            json!({"content":{"application/linkset":{},"multipart/form-data":{"schema":{"type":"array"}}}}),
+        ),
+        Some(json!({"required":true,"content":{"multipart/mixed":{}}})),
+        Some(json!({"required":true,"content":{"multipart/*+json":{}}})),
+        Some(json!({"content":{"multipart/related":{},"application/json":{"itemSchema":{}}}})),
+    ] {
+        let op = api["paths"]["/q"]["query"].as_object_mut().unwrap();
+        if let Some(body) = body {
+            op.insert("requestBody".into(), body);
+        } else {
+            op.remove("requestBody");
+        }
+        let fresh = pulled(KIND_32, &api.to_string()).await;
+        let offer = Offer::new(&fresh);
+        assert!(offer.data("find").is_null());
+        let omitted = offer.result["report"]["omitted"].as_array().unwrap();
+        assert_eq!(omitted.len(), 1);
+        let row = &omitted[0];
+        assert_eq!(row["status"], "excluded");
+        assert_eq!(row["rule"], "OA32-012");
+        assert_eq!(row["reasonCode"], format!("openbindings.openapi.{key}"));
+        assert_eq!(row["details"]["class"], "excluded");
+        assert_eq!(row["details"]["remedy"], remedy);
+        assert_eq!(row["message"], message);
+        let (result, _) = report(described(&held, &api)).await;
+        let existing = entry(&result, "find.api");
+        assert_eq!(existing["status"], "unassessed");
+        assert_eq!(existing["reasonCode"], row["reasonCode"]);
+        assert_eq!(existing["message"], message);
+        assert_eq!(existing["details"]["remedy"], remedy);
+        for map in [None, Some(json!({})), Some(json!({"body":"payload"}))] {
+            let mut binding = json!({"path":"/q","method":"query"});
+            if let Some(map) = map {
+                binding["input"] = map;
+            }
+            let request = sdk::request(KIND_32, &sdk::source_data(&api, None), &binding, None);
+            let Preflight::Refused(preflight) =
+                sdk::checked_preflight(&provider, &request).unwrap()
+            else {
+                panic!("QUERY without an admissible content declaration reached context");
+            };
+            let input = JsonValue::parse(r#"{"payload":"test"}"#).unwrap();
+            let Call::Refused(invocation) =
+                provider.call_result(&request, Some(&input)).await.unwrap()
+            else {
+                panic!("QUERY without an admissible content declaration reached dispatch");
+            };
+            for refusal in [preflight, invocation] {
+                assert_eq!(refusal.code(), key);
+                assert_eq!(refusal.class(), Some(RefusalClass::Excluded));
+                assert_eq!(refusal.message(), Some(message));
+                assert_eq!(refusal.remedy().kind(), "description");
+                assert_eq!(refusal.remedy().target(), pointer);
+            }
+        }
+    }
+    api["paths"]["/q"]["query"]["requestBody"] = json!({"required":false,
+        "content":{"text/event-stream":{},"text/plain":{}}});
+    api["servers"] = json!([{"url":"https://example.test"}]);
+    let fresh = pulled(KIND_32, &api.to_string()).await;
+    let offer = Offer::new(&fresh);
+    assert_eq!(
+        offer.operation("find")["input"]["required"],
+        json!(["payload"])
+    );
+    let (wire, _) = run(
+        &fresh.document,
+        "find",
+        r#"{"payload":""}"#,
+        None,
+        reply(204, None, ""),
+    )
+    .await;
+    assert_eq!(wire.method, "QUERY");
+    assert_eq!(wire.header("content-type"), Some("text/plain"));
+    assert_eq!(wire.body.as_deref(), Some(&[][..]));
+
+    // A range can still carry a representation the binding elects explicitly.
+    api["paths"]["/q"]["query"]["requestBody"] = json!({"content":{"multipart/*":{}}});
+    let authored = edit(
+        &described(&held, &api),
+        &[Edit::set(
+            &["bindings", "find.api", "data", "media"],
+            value(&json!("multipart/form-data")),
+        )],
+    );
+    let (wire, _) = run(
+        &authored,
+        "find",
+        r#"{"payload":{"field":"present"}}"#,
+        None,
+        reply(204, None, ""),
+    )
+    .await;
+    assert_eq!(wire.method, "QUERY");
+    assert!(
+        wire.header("content-type")
+            .unwrap()
+            .starts_with("multipart/form-data; boundary=")
+    );
 }

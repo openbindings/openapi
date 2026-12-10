@@ -53,6 +53,13 @@ pub struct Refusal {
     pub(crate) limit: Option<&'static str>,
 }
 impl Refusal {
+    pub(crate) fn mask_values(&mut self, sensitive: impl Fn(&str) -> bool) {
+        if let Some(message) = &mut self.message {
+            message.mask_values(&sensitive);
+        }
+        self.remedy.mask_target(&sensitive);
+    }
+
     /// The stable reason code, outside the portable record.
     pub fn code(&self) -> &'static str {
         self.code
@@ -159,7 +166,9 @@ pub(crate) fn default_class(reason: &str) -> Option<RefusalClass> {
         | crate::analysis::PARAMETER_REPEATED
         | crate::analysis::TEMPLATE_UNMATCHED
         | "ambiguous-path-item-merge"
-        | "path-template-ambiguous"
+        | "additional-operation-unusable"
+        | "additional-method-reserved"
+        | "path-key-unusable"
         | "path-dot-segment-unusable"
         | "operation-responses-absent"
         | "response-declaration-unusable"
@@ -176,7 +185,10 @@ pub(crate) fn default_class(reason: &str) -> Option<RefusalClass> {
         | "security-unusable"
         | crate::pull::BODY_DIALECT
         | crate::server::URL_UNUSABLE => Some(Unusable),
-        "unqualified-description"
+        crate::analysis::QUERY_BODY_EXCLUDED
+        | "additional-method-excluded"
+        | "querystring-media-excluded"
+        | "unqualified-description"
         | "parameter-style-unusable"
         | "server-scheme-excluded"
         | crate::pull::MEDIA_EXCLUDED => Some(Excluded),
@@ -197,17 +209,20 @@ pub(crate) fn default_class(reason: &str) -> Option<RefusalClass> {
         | "source-limit"
         | "document-limit"
         | "poisoned-cache"
-        | "literal-unicode-path-unimplemented"
         | "unqualified-method"
         | "parameter-representation-unimplemented"
         | "security-unimplemented"
         | "description-limit" => Some(NotSupported),
+        "array-format-unusable" | "request-media-unchosen" | "request-media-empty" => {
+            Some(Unusable)
+        }
         "second-input"
-        | "path-key-unusable"
         | "cookie-parameter-unusable"
         | "parameter-name-unusable"
         | "parameter-unsendable"
         | crate::analysis::TRACE_UNSENDABLE
+        | "array-format-required"
+        | "input-member-unplaced"
         | "input-not-native"
         | "input-duplicate-name"
         | "parameter-required-absent"

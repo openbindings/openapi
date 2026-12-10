@@ -826,13 +826,23 @@ async fn multipart_bodies_are_parts_in_name_order_framed_by_the_client() {
             ),
             "{version}"
         );
-        // Cannot be sent: a string member with `contentEncoding`, and a part name holding `"`
-        // or a non-ASCII character.
-        for input in [
+        let encoded = send(
+            &src,
+            "/upload",
+            "post",
+            None,
             r#"{"body":{"coded":"AA=="}}"#,
-            r#"{"body":{"a\"b":"x"}}"#,
-            r#"{"body":{"é":"x"}}"#,
-        ] {
+        )
+        .await
+        .unwrap()
+        .body
+        .unwrap();
+        assert!(
+            encoded.contains("Content-Transfer-Encoding: base64\r\n\r\nAA==\r\n"),
+            "{encoded}"
+        );
+        // Part names containing a quote or non-ASCII text remain unusable.
+        for input in [r#"{"body":{"a\"b":"x"}}"#, r#"{"body":{"é":"x"}}"#] {
             assert_eq!(
                 send(&src, "/upload", "post", None, input)
                     .await
@@ -1313,8 +1323,7 @@ async fn a_form_urlencoded_member_declaring_content_encoding_is_its_own_text() {
 #[tokio::test]
 async fn an_openapi_30_byte_member_is_its_own_text_whatever_its_content_type() {
     // OA30-020: in form-urlencoded content a 3.0 `string` with `format: byte` is sent as its
-    // own text, even beside a `contentType`, so a list or range there, which a member without
-    // `format: byte` cannot take (OA31-078), changes nothing.
+    // own text under each concrete image type. A range needs a choice under OA31-078.
     let mut document = document("3.0.4");
     let paths = document["paths"].as_object_mut().unwrap();
     for (path, content_type) in [
@@ -1337,7 +1346,7 @@ async fn an_openapi_30_byte_member_is_its_own_text_whatever_its_content_type() {
         );
     }
     let src = source(KIND_30, &document, None);
-    for path in ["/one", "/list", "/range"] {
+    for path in ["/one", "/list"] {
         let wire = send(&src, path, "post", None, r#"{"body":{"icon":"AAE+/w=="}}"#)
             .await
             .unwrap();
@@ -1347,15 +1356,18 @@ async fn an_openapi_30_byte_member_is_its_own_text_whatever_its_content_type() {
             "{path}"
         );
     }
-    // A member without `format: byte` still cannot take a list or range.
-    for path in ["/list", "/range"] {
+    // Both concrete image types send the same Base64 text. A range needs a choice.
+    let wire = send(&src, "/list", "post", None, r#"{"body":{"logo":"AAE="}}"#)
+        .await
+        .unwrap();
+    assert_eq!(wire.body.as_deref(), Some("logo=AAE%3D"));
+    for input in [r#"{"body":{"logo":"AAE="}}"#, r#"{"body":{"icon":"AAE="}}"#] {
         assert_eq!(
-            send(&src, path, "post", None, r#"{"body":{"logo":"AAE="}}"#)
+            send(&src, "/range", "post", None, input)
                 .await
                 .unwrap_err()
                 .code(),
-            "ERR_REFUSED",
-            "{path}"
+            "ERR_REFUSED"
         );
     }
 }
@@ -1366,8 +1378,7 @@ async fn a_coded_form_urlencoded_member_is_its_own_text_whatever_its_content_typ
     // 4.8.15.2.2's own example sends `icon` (`contentEncoding: base64url` beside
     // `image/png, image/jpeg`) as its Base64 text; and OA30-019 counts `format: byte`
     // whatever `type` the schema declares, so OA30-020 sends an untyped one as its own text
-    // too. Such a member or item is never decoded, and a list or range beside it changes
-    // nothing.
+    // too. Such a member or item is never decoded. A range still needs a concrete choice.
     for (version, kind, member) in [
         (
             "3.1.2",
@@ -1428,7 +1439,12 @@ async fn a_coded_form_urlencoded_member_is_its_own_text_whatever_its_content_typ
                     }}),
                 );
                 let src = source(kind, &document, None);
-                let wire = send(&src, "/coded", "post", None, input).await.unwrap();
+                let result = send(&src, "/coded", "post", None, input).await;
+                if content_type == "image/*" {
+                    assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+                    continue;
+                }
+                let wire = result.unwrap();
                 assert_eq!(
                     wire.body.as_deref(),
                     Some(expected),
@@ -1730,15 +1746,15 @@ async fn an_array_value_takes_its_coding_from_items_alone() {
             Some(expected.as_str()),
             "{version} {property}"
         );
-        // A value that is not an array is the coded part itself, which cannot be sent.
         if property["type"] != "array" {
-            assert_eq!(
-                send(&src, "/upload", "post", None, r#"{"body":{"icon":"aGk="}}"#)
-                    .await
-                    .unwrap_err()
-                    .code(),
-                "ERR_REFUSED",
-                "{version} {property}"
+            let part = send(&src, "/upload", "post", None, r#"{"body":{"icon":"aGk="}}"#)
+                .await
+                .unwrap()
+                .body
+                .unwrap();
+            assert!(
+                part.contains("Content-Transfer-Encoding: base64\r\n\r\naGk=\r\n"),
+                "{part}"
             );
         }
     }
@@ -1862,8 +1878,8 @@ async fn a_comma_inside_a_quoted_content_type_parameter_does_not_make_a_list() {
     // An Encoding `contentType` is a list only where a comma stands outside a quoted
     // parameter value: `text/plain; note="a,b"` is one media type, which a form member is
     // sent under in either form media type, the client reading it in a part as well. A list
-    // whose members hold such commas is still a list, which the kinds exclude for that
-    // member alone; the body stays usable.
+    // of concrete text types writes the same URL-encoded field. A multipart part still
+    // needs a choice of which media header to send.
     let one = r#"text/plain; note="a,b""#;
     let list = r#"text/plain; note="a,b", text/html"#;
     let mut document = document("3.1.2");
@@ -1908,8 +1924,12 @@ async fn a_comma_inside_a_quoted_content_type_parameter_does_not_make_a_list() {
         "{body}"
     );
     for path in ["/list/application", "/list/multipart"] {
-        let refused = send(&src, path, "post", None, r#"{"body":{"p":"x y"}}"#).await;
-        assert_eq!(refused.unwrap_err().code(), "ERR_REFUSED", "{path}");
+        let result = send(&src, path, "post", None, r#"{"body":{"p":"x y"}}"#).await;
+        if path == "/list/application" {
+            assert_eq!(result.unwrap().body.as_deref(), Some("p=x+y"));
+        } else {
+            assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{path}");
+        }
         assert!(
             send(&src, path, "post", None, r#"{"body":{"w":"z"}}"#)
                 .await
@@ -2028,7 +2048,7 @@ async fn fastapi_login_sends_text_and_upload_sends_file_octets() {
 }
 
 #[tokio::test]
-async fn a_form_style_refusal_identifies_the_nested_member_and_type() {
+async fn a_form_style_refusal_gives_the_binding_entry_for_nested_arrays() {
     for (kind, version) in KINDS {
         for media in ["application/x-www-form-urlencoded", "multipart/form-data"] {
             if kind == KIND_30 && media == "multipart/form-data" {
@@ -2056,19 +2076,27 @@ async fn a_form_style_refusal_identifies_the_nested_member_and_type() {
             .await;
             assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
             let message = why.unwrap().to_string();
-            assert!(message.contains(r#"the member "categories" holds an array, which deepObject cannot write (OA31-059)"#), "{message}");
+            assert!(
+                message.contains(r#""arrayFormat": {"body":{"controls":"brackets"}}"#),
+                "{message}"
+            );
             assert!(seen.borrow().is_empty());
-
-            let sent = send(
-                &src,
-                "/cards",
-                "post",
-                None,
-                r#"{"body":{"controls":{"other":"ok"}}}"#,
+            let binding = json!({"path":"/cards", "method":"post", "arrayFormat":{"body":{"controls":"brackets"}}});
+            let (result, _) = sdk::diagnosed(
+                &provider,
+                sdk::request(kind, &src.data, &binding, None),
+                &[r#"{"body":{"controls":{"categories":["x"]}}}"#],
             )
-            .await
-            .unwrap();
-            assert!(sent.body.as_deref().is_some_and(|body| body.contains("ok")));
+            .await;
+            result.unwrap();
+            assert_eq!(seen.borrow().len(), 1);
+            assert!(
+                seen.borrow()[0]
+                    .body
+                    .as_deref()
+                    .unwrap()
+                    .contains("categories")
+            );
         }
     }
 }

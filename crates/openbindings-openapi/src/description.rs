@@ -1,6 +1,6 @@
-//! Kind description and source checking for the two kinds.
+//! Kind description and source checking for the three kinds.
 //!
-//! A provider lists both kinds. It claims pull and source checking for each, and
+//! A provider lists all three kinds. It claims pull and source checking for each, and
 //! invocation only once a transport is bound, exactly as [`CanActOnKind`] answers.
 //!
 //! [`CanActOnKind`]: openbindings_invocation::CanActOnKind
@@ -29,6 +29,7 @@ impl Kind {
     /// The OpenAPI minor version this kind reads, and the patch text it applies.
     fn versions(self) -> (&'static str, &'static str) {
         match self {
+            Self::OpenApi32 => ("3.2", "3.2.1"),
             Self::OpenApi31 => ("3.1", "3.1.2"),
             Self::OpenApi30 => ("3.0", "3.0.4"),
         }
@@ -44,12 +45,20 @@ impl Kind {
         } else {
             ""
         };
+        let (method, locations) = if self == Self::OpenApi32 {
+            (
+                "lowercase method or exact additionalMethod token",
+                "path, query, querystring, header, cookie, body",
+            )
+        } else {
+            ("lowercase method", "path, query, header, cookie, body")
+        };
         format!(
             "OpenAPI {minor} descriptions, read under OpenAPI {text}. A source embeds the entry \
              document, optionally with its location; a binding names one operation by its exact \
-             Paths key and lowercase method, with the request media when the declarations do not \
-             decide it. The operation's input is the native HTTP request {{path, query, header, \
-             cookie, body}}, or a member map in the binding names the input member that fills \
+             Paths key and {method}, with the request media when the declarations do not \
+             decide it. The operation's input is the native HTTP request {{{locations}}}, or a member map \
+             in the binding names the input member that fills \
              each slot. Context selects the server and security and holds credentials: \
              server.url names one of the operation's declared servers by its URL as written, \
              and server.variables gives that server's variables their values by name, in place \
@@ -94,9 +103,9 @@ impl Kind {
     }
 }
 
-/// The schema of both kinds' binding data: the target, the request media, and the value
+/// The schema of one kind's binding data: the target, the request media, and the value
 /// adaptation members. The data is closed but for members beginning `x-`.
-fn binding_data() -> Value {
+fn binding_data(kind: Kind) -> Value {
     let expression =
         |text: &str| json!({"title": "JSONata expression", "type": "string", "description": text});
     let slot = json!({
@@ -112,7 +121,7 @@ fn binding_data() -> Value {
         ]
     });
     let slots = json!({"type": "object", "additionalProperties": {"$ref": "#/$defs/slot"}});
-    json!({
+    let mut data = json!({
         "type": "object",
         "properties": {
             "path": {
@@ -134,8 +143,8 @@ fn binding_data() -> Value {
                 "not": {"pattern": ";[ \\t]*[Bb][Oo][Uu][Nn][Dd][Aa][Rr][Yy][ \\t]*="}
             },
             "partMedia": {
-                "title": "Multipart part media",
-                "description": "Concrete media types keyed by exact multipart member name. A choice matches a type or range in that member's contentType list or range.",
+                "title": "Form member media",
+                "description": "Concrete media types keyed by exact multipart or URL-encoded member name. A choice matches a type or range in that member's contentType list or range.",
                 "type": "object",
                 "additionalProperties": {"type": "string", "pattern": "^[^*\\r\\n]*$"}
             },
@@ -151,7 +160,7 @@ fn binding_data() -> Value {
                 "oneOf": [
                     {
                         "title": "Member map",
-                        "description": "The native request's shape, each value naming the input member that supplies it, or a literal. A body slot of \"*\" gathers the input members no other slot names. Members the map does not name never reach the request.",
+                        "description": "The native request's shape, each value naming the input member that supplies it, or a literal. A body slot of \"*\" gathers the input members no other slot names. A supplied member with no slot or rest slot prevents sending.",
                         "type": "object",
                         "properties": {
                             "path": slots.clone(),
@@ -201,7 +210,28 @@ fn binding_data() -> Value {
         "patternProperties": {"^x-": true},
         "additionalProperties": false,
         "$defs": {"slot": slot}
-    })
+    });
+    let formats = json!({"type":"object","additionalProperties":{"enum":["brackets","indices","repeat","comma"]}});
+    let mut places = json!({"query":formats, "body":formats});
+    if kind == Kind::OpenApi32 {
+        data["required"] = json!(["path"]);
+        data["oneOf"] = json!([{"required":["method"]}, {"required":["additionalMethod"]}]);
+        data["properties"]["additionalMethod"] = json!({
+            "title": "Additional method",
+            "description": "The exact, case-sensitive HTTP method token under additionalOperations.",
+            "type": "string",
+            "pattern": "^[!#$%&'*+.^_`|~0-9A-Za-z-]+$"
+        });
+        data["properties"]["method"]["enum"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("query"));
+        places["querystring"] = formats;
+        data["properties"]["input"]["oneOf"][0]["properties"]["querystring"] = slots;
+    }
+    data["properties"]["arrayFormat"] =
+        json!({"type":"object","properties":places,"additionalProperties":false});
+    data
 }
 
 fn describe<T: Slot>(kind: Kind, caller_base_url: bool) -> Result<KindDescription, Error> {
@@ -217,7 +247,7 @@ fn describe<T: Slot>(kind: Kind, caller_base_url: bool) -> Result<KindDescriptio
         .check(CheckDescription::new("Reads the embedded or host-supplied entry document and the configured resources, and returns the source unchanged. It fetches nothing.", false).map_err(limit)?)
         .pull(PullDescription::new("Reads the embedded or host-supplied entry document and the configured resources, and proposes one operation and binding for each operation it can represent. It fetches nothing.", false).map_err(limit)?)
         .source_data(crate::json(&kind.source_data())?)
-        .binding_data(crate::json(&binding_data())?);
+        .binding_data(crate::json(&binding_data(kind))?);
     if T::INVOKES {
         let text = if caller_base_url {
             "Sends one HTTP request to a server the document declares, or to a base URL the caller's context supplies at server.baseUrl, through the host's transport, plus the redirects it follows, with credentials only for the destination's origin. A server variable the document declares without enum takes the value the caller's context supplies at server.variables, so the caller can choose the host."
@@ -354,7 +384,7 @@ pub(crate) fn source_message(error: &Error) -> Message {
 fn source_cause(error: &Error) -> Message {
     let said = match error.code() {
         "unsupported-kind" => {
-            "This provider does not read sources of this kind; it reads local.openapi-3.1.r3 and local.openapi-3.0.r3."
+            "This provider does not read sources of this kind; it reads local.openapi-3.0.r3, local.openapi-3.1.r3 and local.openapi-3.2.r3."
         }
         "expected-object" => {
             "The source data is not an object holding document, location or both (OA31-010)."

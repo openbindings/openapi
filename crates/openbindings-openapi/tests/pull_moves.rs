@@ -173,6 +173,44 @@ async fn a_path_rename_keeps_the_callers_input() {
 }
 
 #[tokio::test]
+async fn a_path_rename_discloses_an_unmapped_new_query_before_and_after_apply() {
+    for (kind, version) in KINDS {
+        let paths = json!({"/pots/{pot}":{"get":target("read", &["pot"])}});
+        let (_, mut doc, _) = pull(&document(kind, version, paths), None).await;
+        let mut op = target("read", &["id"]);
+        op["parameters"].as_array_mut().unwrap().push(json!({
+            "in":"query","name":"pageToken","schema":{"type":"string"}
+        }));
+        replace_paths(&mut doc, json!({"/pots/{id}":{"get":op}}));
+        for status in ["stale", "current"] {
+            let (result, _, _) = pull(&doc, None).await;
+            let row = existing(&result, "read.api");
+            assert_eq!(row["status"], status);
+            let notices: Vec<_> = row["notices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|n| n["code"] == "openbindings.openapi.parameters-not-mapped")
+                .map(|n| &n["message"])
+                .collect();
+            assert_eq!(
+                notices,
+                [&json!(
+                    r#"The member map leaves out the declared query "pageToken" parameter. Correct binding data at /input."#
+                )]
+            );
+            if status == "stale" {
+                assert_eq!(
+                    row["proposal"]["data"]["input"],
+                    json!({"path":{"id":"pot"}})
+                );
+                apply(&mut doc, row);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn swapping_two_parameters_preserves_the_authored_map() {
     for (kind, version) in KINDS {
         let mut op = target("edit", &["aisle", "bin"]);
@@ -767,9 +805,12 @@ async fn an_authored_warehouse_slot_follows_its_parameter_to_a_header() {
                 sdk::conformant(&doc.to_string()),
                 binding,
             );
-            sdk::values(&provider, request, &[r#"{"location":"east","max":"2"}"#])
-                .await
-                .unwrap();
+            let input = if slot.is_string() {
+                r#"{"location":"east","max":"2"}"#
+            } else {
+                r#"{"max":"2"}"#
+            };
+            sdk::values(&provider, request, &[input]).await.unwrap();
             assert_eq!(seen.borrow()[0].header("warehouse"), Some("east"));
         }
     }

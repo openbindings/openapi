@@ -1,11 +1,12 @@
 # OpenAPI adapter
 
 The OpenAPI kind adapter implements kind description, source pull and binding invocation
-for two private kinds. Its `OpenApi<T>` provider also implements the kind descriptor's
+for three private kinds. Its `OpenApi<T>` provider also implements the kind descriptor's
 `checkSource` operation.
 
 | Source kind | Documents | Exported constant | Main fixture version |
 | --- | --- | --- | --- |
+| `local.openapi-3.2.r3` | `openapi` 3.2.x, read under OpenAPI 3.2.1 | `KIND_32` | 3.2.1 |
 | `local.openapi-3.1.r3` | `openapi` 3.1.x, read under OpenAPI 3.1.2 | `KIND_31` | 3.1.2 |
 | `local.openapi-3.0.r3` | `openapi` 3.0.x, read under OpenAPI 3.0.4 | `KIND_30` | 3.0.4 |
 
@@ -15,8 +16,7 @@ A host names this crate alone. It re-exports what a transport and the options ne
 the one client revision it is built with: `Cancellation`, `Diagnostic`, `Header`,
 `Outcome`, `Limits`, `GraphLimits`, `ResourceInput`, and the client's `transport` and
 `diagnostics` modules. A transport companion, the client's reqwest companion on a native
-host or its Fetch companion in a Worker, must come from that same revision (`d58543d4`
-today), or its types are not these.
+host or its Fetch companion in a Worker, must come from the client revision pinned in the workspace manifest.
 
 **One source, one transport.** An `OpenApi` provider holds one source's analysis and, once
 bound, one transport. `OpenApi::default()` or `OpenApi::new(options)` describes, checks
@@ -144,6 +144,10 @@ The table lists the refusal codes and the facts each message explains.
 
 | Code | What the message names |
 | --- | --- |
+| `additional-method-reserved` | A token belonging to a fixed Path Item field (OA32-013) |
+| `additional-method-excluded` | The excluded CONNECT method (OA32-013) |
+| `additional-operation-unusable` | An additional method whose declaration is not an Operation Object |
+| `ambiguous-path-item-merge` | A shared additional method and both declarations |
 | `adaptation-unimplemented` | The binding members that are JSONata expressions |
 | `base-url-invalid` | That context `server.baseUrl` is not an absolute `http` or `https` URL without userinfo, query or fragment (OA31-088) |
 | `binding-data-invalid` | The binding data's member at fault and what the kind admits there (OA31-024), or a member map this implementation cannot read |
@@ -162,6 +166,9 @@ The table lists the refusal codes and the facts each message explains.
 | `credential-unsendable` | The security scheme and why its credential cannot be sent (OA31-101) |
 | `credentials-origin-invalid` | What a canonical origin is (OA31-129), without the key |
 | `header-parameter-repeated` | The header parameter given twice under names equal ignoring case (OA31-053) |
+| `array-format-required` | The missing choice and the binding entry that supplies it (OA31-059) |
+| `array-format-unusable` | The binding field whose array format cannot carry its declared shape |
+| `input-member-unplaced` | The supplied input member for which the map has no slot (OA31-044) |
 | `input-duplicate-name` | That an object of the input repeats a member name |
 | `input-limit` | The client's `limits.document_bytes` and `limits.nodes` |
 | `input-not-native` | The input member, by JSON Pointer, that is not the native request's shape (OA31-053) |
@@ -173,8 +180,8 @@ The table lists the refusal codes and the facts each message explains.
 | `parameter-unsendable` | The parameter whose value cannot be sent, the rule and the input member an optional schema-style cookie can leave out (OA31-059, OA31-063, OA31-067, OA31-071, OA31-072, OA31-074, OA31-108, OA31-109) |
 | `parameter-value-unsendable` | The parameter by `in` and name, with header names as declared, and the rule or limit and its bound. For a nested object member with no serialization under a style, the message names that member (OA31-059) |
 | `part-media-unmatched` | The binding's `partMedia` entry names no applicable multipart member or chooses a type outside the declared `contentType` (OA31-078) |
-| `path-concrete-collision` | The binding's path and the Paths key without templates its expansion reaches (OA31-092) |
-| `path-dot-segment` | The path whose expansion holds a `.` or `..` segment (OA31-068) |
+| `path-concrete-collision` | The template, the concrete Paths key that wins and the parameter to change (OA31-092) |
+| `path-dot-segment` | The template whose expansion makes a dot segment and the parameter to change (OA31-068) |
 | `path-segment-empty` | The path parameter whose expansion is an empty segment (OA31-068) |
 | `request-body-dialect-unusable` | The form schema declaration and its unsupported dialect (OA31-079) |
 | `response-media-unmatched` | The selected `responseMedia` matches no applicable 2xx content key (OA31-105) |
@@ -254,7 +261,7 @@ or a pull fails with the native code `unsupported-kind`.
 
 | Role | Trait | What it does here |
 | --- | --- | --- |
-| Kind description | `KindDescriptor` | Lists both kinds and describes each: its overview, the schemas of its source data and binding data, and what its check, pull and call do. Nothing it describes executes anything the data names. |
+| Kind description | `KindDescriptor` | Lists the supported kinds and describes each: its overview, the schemas of its source data and binding data, and what its check, pull and call do. Nothing it describes executes anything the data names. |
 | Kind description (`checkSource`) | `SourceChecker` | Analyzes a proposed source as a pull or a call would and returns the entry unchanged, or rejects it with a code. Neither kind completes its data, so nothing is fetched or filled in. |
 | Source pull | `SourcePuller` | Proposes one operation and one binding for each operation it can represent, and reports the source's existing bindings and what it left out. |
 | Binding invocation | `BindingInvoker`, `CanActOnKind` | Sends one HTTP request for one binding, plus the redirects it follows, through the host's transport. |
@@ -263,7 +270,7 @@ or a pull fails with the native code `unsupported-kind`.
 application-owned execution with `OpenApi::with_transport` to invoke, or bind another
 transport over the same analysis with `OpenApi::share`. Listing and
 description claim `openbindings.binding-invoker.invokeBinding` exactly when a transport is
-bound, and `CanActOnKind::can_act_on` agrees: true for the two kinds only then.
+bound, and `CanActOnKind::can_act_on` agrees: true for the supported kinds only then.
 Preflight runs admission, source preparation, the checks a call makes of a member map's
 constants, context reading, server election and security selection without input or a
 request, and predicts the challenge or refusal they give ([challenges](#embedding)).
@@ -277,7 +284,7 @@ implements. Requests own a `ConformantDocument`; a document saved and reloaded m
 `openbindings_openapi::Error`, whose `kind()` and `code()` name the refusal without
 repeating any source value. OpenBindings and the published interfaces do not depend on OpenAPI.
 
-Both kinds share one implementation profile. The source kind must match the
+The three kinds use the edition selected by the source. The source kind must match the
 description's edition, including when reusing a prepared source. Patch-family admission
 is not a claim of testing every patch or every capability. Shared-subset 3.0.0/3.0.3
 smoke cases complement the main 3.0.4 fixtures. Local non-`Send` hosts work on Wasm;
@@ -285,11 +292,9 @@ native hosts retain `Send` when their futures and captured state are `Send`.
 
 ## Kind contract
 
-The OpenAPI 3.1 kind follows `openbindings.openapi-3.1@1` at `3c0330ac` on the
-specification's `release/0.2` branch (spec#217). The 3.0 kind follows
-`openbindings.openapi-3.0@1` at `b1056b39` (spec#218). Its rule OA30-003 incorporates
-OA31-003 to OA31-135 from that 3.1 revision, with the differences the 3.0 document
-specifies.
+The local 3.0, 3.1 and 3.2 kinds use the corresponding kind texts and
+conformance corpora at OpenBindings specification revision `b619eed2`.
+The coverage files below record the implementation's edition-specific results.
 
 Where the kinds allow something this implementation does not handle yet, it refuses before
 any request, and each part below says what it refuses for now; the kinds allow any refusal
@@ -300,9 +305,11 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus runs beside
 it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 476 vectors give 410 passes and 66 refusals,
-and the 3.0 delta corpus's 83 vectors give 81 passes and 2 refusals. Every vector that does not pass is listed with its reason in
-`tests/fixtures/conformance/COVERAGE.txt` or `tests/fixtures/conformance-30/COVERAGE.txt`.
+the 3.1 corpus's 546 vectors give 481 passes and 65 refusals,
+the 3.2 delta corpus's 170 vectors give 158 passes and 12 refusals,
+and the 3.0 delta corpus's 87 vectors give 85 passes and 2 refusals. Every vector that does not pass is listed with its reason in
+`tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
+`tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.
 A vector that ends in a challenge passes only when a strict answer, holding exactly what
 the challenge's schema requires, proceeds: it is not refused, and its request goes to the
 destination the answer names, carrying the credentials it supplies. The replay reads each refusal diagnostic from the call that
@@ -388,7 +395,8 @@ add the request media, member maps and response keys:
 | `path` | A string starting with `/` | An exact key of the entry document's Paths Object |
 | `method` | `get`, `put`, `post`, `delete`, `options`, `head`, `patch` or `trace` | The Path Item field holding the target |
 | `media` | A concrete media type, not a range, with no CR, LF or `boundary` parameter | The request content's media type, when the declarations do not decide it ([request media](#request-media)) |
-| `partMedia` | An object of concrete media types with no `*`, CR or LF, keyed by exact form member name | Selects one type for each named multipart member with a `contentType` list or range (OA31-024, OA31-078) |
+| `partMedia` | An object of concrete media types with no `*`, CR or LF, keyed by exact form member name | Selects one type for a named multipart or URL-encoded form member whose declared list or range needs a choice (OA31-024, OA31-078) |
+| `arrayFormat` | An object keyed by location, then exact field name | Selects `brackets`, `indices`, `repeat` or `comma` for undefined query or form shapes. Locations are `query`, `body` and, in 3.2, `querystring` (OA31-059) |
 | `responseMedia` | A concrete media type with no `*`, CR, LF or `q` parameter | Selects the representation of final 2xx content (OA31-024, OA31-105, OA31-117) |
 | `input` | A member map, or a JSONata string | How the operation's input becomes the native request ([the native request](#the-native-request)) |
 | `output` | A member map, or a JSONata string | How a final 2xx becomes the output value ([outcomes](#outcomes)) |
@@ -429,13 +437,12 @@ each value, the name of the top-level input member that supplies it:
 ```
 
 - A slot whose member is absent from the input is omitted; a member present as `null`
-  supplies `null`. One member may supply several slots. Members the map does not name
-  never reach the request.
+  supplies `null`. One member may supply several slots. A supplied member without a slot refuses before dispatch.
 - `{"const": <value>}` supplies a literal, sent as if it were supplied.
 - A `body` slot of `"*"` supplies the object of the input's members that no parameter slot names,
   `{}` included, whenever the input is an object.
-- An input that is not an object, or no input value, has no members: every member slot is
-  omitted, and literals are still supplied.
+- A member map refuses a supplied non-object. With no input value it takes only constants.
+- Hosts can call `input_members(binding_data)` to get the set of names and the `rest` flag. Compare the operation input's top-level `properties` and `required` through local references and every `allOf`, `anyOf` and `oneOf` branch. A native input or string expression gives no report.
 - A slot naming a parameter the target does not declare in that location, a `body` slot
   for a target without a request body, two `header` slots equal ignoring ASCII case, a map
   with no slot for a required parameter, or one with no `body` slot for a required request
@@ -644,15 +651,11 @@ and host, the default port dropped, IDNA A-labels, IPv4 and IPv6 in their one sp
 So `HTTPS://API.Example.TEST/v1`, `https://api.example.test:443`, `http://127.1` and a
 U-label host are sent in that one spelling. Only those may change: a server URL whose
 path the parser would change, such as one holding a space or a dot segment, cannot be
-sent, and neither can a target whose path or query the parser would still change. A Paths key
-holding a `.` or `..` segment, plain or percent-encoded, or a `\`, and two Paths keys with
-the same template hierarchy, such as `/pets/{petId}` and `/pets/{name}`, make their
-targets unusable (`path-dot-segment-unusable`, `path-template-ambiguous`). So does a Paths
-key whose literal text, outside its templates, holds anything but `/`, RFC 3986's
-unreserved and sub-delimiter characters, `:`, `@` and valid percent-encoded triples, such
-as a space, `"`, `<`, `>`, `^`, a backtick, `|`, `[`, `]`, `?`, `#` or a stray `%`, since the
-parser would change it or no RFC 3986 URI holds it (`path-key-unusable`); literal
-non-ASCII, the one change the kinds allow, is not implemented. A Path Item
+sent, and neither can a target whose path or query the parser would still change. A binding selects its exact Paths key.
+Pull offers equal template hierarchies under their respective names. Query pairs in
+the key precede parameter pairs, and fragments are omitted. A literal query pair
+supplies the parameter of the same name. The client encodes literal path characters
+for the request target. Dot segments and backslashes still prevent dispatch. A Path Item
 whose `$ref` chain holds a field that changes a request (a method, `parameters` or
 `servers`) in two Path Items is unusable as a whole: every method it mounts, not only the
 one repeated (`ambiguous-path-item-merge`). A Path Item's or an Operation's `parameters`
@@ -711,22 +714,30 @@ alternatives are never sent. Alternatives with the same schemes count once, what
 or role names they list, which never change the request. A defect disables only the
 alternative that has it: an API key whose name is not a token, a header API key that
 cannot be sent or that names a field the kinds own
-([fields the kinds set](#fields-the-kinds-set)), two credentials at one name of a
-location, a credential sharing a declared parameter's name in its location, a name no
+([fields the kinds set](#fields-the-kinds-set)), a name no
 security scheme of the entry document answers to (OA31-022), or a `mutualTLS` scheme, for
 which this implementation holds no client certificate. An alternative naming an undefined
 scheme is never the anonymous one, even when it names nothing else. When no
 alternative is usable at the destination, the
 call cannot be sent and refuses; a target whose every alternative has a defect a kind
 rule names is not offered by a pull, which reports it `excluded` under `OA31-098`
-(`security-alternative-unusable`). A credential of the elected alternative
-sharing a name only the input emits, a query API key named like a member of an exploded
-`form` object, cannot be sent (`credential-collision`). Election never depends on the
-input, so when context `security` names that alternative, the call refuses before any
-server or credential is asked for.
+(`security-alternative-unusable`). Schemes that use the same credential field form one group. A credential under any
+name in the group supplies it. Conflicting values refuse. A parameter of the API
+key's own name can supply it as ordinary input. Pull makes that member optional
+and explains that a held credential supplies it when absent. An exploded object
+that emits the same query name keeps its pair alongside the key. When the Paths
+key places the parameter under a different name, the request uses that place once.
+A first-response 401 can ask again while a credential can still change.
 [Authenticated calls](#authenticated-calls) describes the credentials themselves.
 
 ### Request media
+
+Pull reports each malformed request or response content key. Well-formed siblings
+remain usable. A sole malformed request key needs an explicit concrete `media`.
+For a form field whose `contentType` needs a choice, pull selects the first
+listed concrete type that can write it. A range-only declaration needs a
+matching choice in `partMedia`. Encoded multipart text carries the declared
+`Content-Transfer-Encoding`. Pull names that header and the field.
 
 When a body is supplied without `media`, its media is the operation's one declared key:
 a concrete key is sent as written, and a single `*/*` or `application/*` resolves to
@@ -767,7 +778,8 @@ unusable, so a call that would send it, under a binding's `media` or as the decl
 own choice, refuses before any challenge (`request-media-unimplemented`), another key is
 sent as usual, and a pull never writes one: a required body that only such a key could
 carry omits its target as `request-media-unimplemented`, and an optional one is offered
-without its body.
+without its body. A required body with an empty content map is unusable
+(`request-media-empty`). The remedy points to the content map.
 
 The body becomes content by the first row of the kinds' content table that matches the
 media type chosen:
@@ -846,8 +858,7 @@ OA31-079). An unresolved reference, a dynamic reference, or conflicting wire fac
 prevent the adapter from preparing the form. Pull omits an unsendable required body
 and still offers an operation with an optional body for calls without content
 (OA31-023). A Media Type schema of another dialect that declares no property is also refused.
-A media-branch URL-encoded member with a `contentType` list or range is excluded unless
-OA31-085 or OA30-020 sends it as its own text. A comma inside a
+A media-branch URL-encoded member with different representations in a `contentType` list uses the concrete type selected in `partMedia` (OA31-085, OA30-020). A comma inside a
 quoted parameter value is data, not a list's separator, so `text/plain; note="a,b"` is one
 media type, sent in either form.
 
@@ -876,10 +887,10 @@ member or its member name holding `[` or `]`, cannot be sent, with or without
 `allowReserved`; a percent-encoded triple is data. The adapter checks and charges the
 pairs, and gives the client the member's value to serialize. A part name that is not
 ASCII or holds `"`, `\` or a control
-character, a part declaring a coding other than `7bit`, `8bit` or `binary`, text in a
+character, text in a
 charset other than UTF-8 or US-ASCII, and non-ASCII text under `charset=us-ascii` cannot be sent; text with no
 `charset`, a style-branch part's included, is sent as its UTF-8 octets, which RFC 7578
-reads in the form's charset. Under OA31-084 either branch reads an identity coding on the member or, for an array value, its item schema. The three coding names compare ignoring ASCII case. Pull projects canonical Base64 text. Each non-null value sends its decoded octets in one part under the member name, with the usual branch headers and no `Content-Transfer-Encoding`. A property `type` that includes
+reads in the form's charset. A non-identity coding sends the supplied encoded string as text with one `Content-Transfer-Encoding` header. Under OA31-084 either branch reads an identity coding on the member or, for an array value, its item schema. The three coding names compare ignoring ASCII case. Pull projects canonical Base64 text. Each non-null value sends its decoded octets in one part under the member name, with the usual branch headers and no `Content-Transfer-Encoding`. A property `type` that includes
 `"null"` chooses by its other type. A required Encoding header other than `Content-Type`
 makes the request body unusable, and so, in either form, does a `contentType` that is not
 a media type, even for a member not sent. A member whose media type OAS's defaults take
@@ -927,7 +938,7 @@ its `type`, is sent as its own text in form-urlencoded content, whatever its `co
 (OA30-020, ruling R3-13), and so is each item of an array value whose `items` declares it,
 whatever the property's `type`; a multipart part whose schema,
 the member's property schema or, for a member whose value is an array, its `items` alone,
-declares `format: byte` cannot be sent (OA30-019, rulings R3-10 and R3-12), where `contentEncoding` carries no meaning.
+declares `format: byte` carries its Base64 text and `Content-Transfer-Encoding: base64` (OA30-019).
 So the items of an array value under a `string` with `format: byte` whose `items` declare
 no coding are octets, as under `format: binary`. `jsonSchemaDialect` and `$schema` carry no
 meaning either, and the members beside a Reference Object's `$ref` are ignored (OA30-017),
@@ -951,7 +962,7 @@ part as in 3.1.
   of name, `; ` between, and a value quoted only when a token cannot hold it. Equal
   spellings count once, and they go in ascending order of that spelling, joined by `, `
   without weights, so declaration order never changes the field. It is omitted when none
-  is declared. A response media key that is not a media range, or that carries `q`, makes
+  is declared. A malformed response media key is ignored. A key carrying `q` makes
   the target unusable (`openbindings.openapi.response-media-key-unusable`).
 - **Header names an API key cannot use:** connection-specific fields (`Connection`,
   `Keep-Alive`, `Proxy-Connection`), `Host`, `Transfer-Encoding`, `TE`, `Trailer`,
@@ -1317,7 +1328,7 @@ anonymous operation.
 
 ## Authenticated calls
 
-The two private kinds support HTTP bearer and Basic credentials, `oauth2` and
+The private kinds support HTTP bearer and Basic credentials, `oauth2` and
 `openIdConnect` access tokens, and API keys declared in headers, queries and cookies. The
 application supplies already obtained credentials in the attempt's context, under the
 canonical origin of the request's destination, then the scheme name; it owns acquisition,
@@ -1511,8 +1522,11 @@ document declares without `enum` takes the caller's value at `server.variables`,
 caller can choose the host ([destinations](#embedding)). The source data schema describes `document` (a JSON object whose
 `openapi` names the kind's minor version, or a string of JSON or YAML text) and
 `location` (an absolute URI with no fragment), at least one of them, as an `anyOf` of
-`required` clauses. The binding data schema describes `path`, a lowercase `method`,
-request `media`, multipart `partMedia`, success `responseMedia`, `input` and `output` each as a member map or a JSONata string, and `failure` as
+`required` clauses. A binding requires `path` and a method selector. In 3.0 and 3.1
+the selector is a lowercase `method`. In 3.2 use exactly one of `method` and
+`additionalMethod`, the case-sensitive token under `additionalOperations` (OA32-013).
+The schema also describes request `media`, form member `partMedia`, `arrayFormat`,
+success `responseMedia`, `input` and `output` each as a member map or a JSONata string, and `failure` as
 distinct 3xx, 4xx or 5xx response keys or a JSONata string. Both schemas are closed but for members
 beginning `x-`, matching what the kinds admit. The binding schema includes the kinds'
 JSONata expressions, which this adapter refuses until it has an evaluator.
@@ -1626,19 +1640,9 @@ in a charset other than UTF-8 or US-ASCII, which cannot be sent (OA31-074); and 
 a range, `*/*` or `application/*` as `application/json` and `text/*` as `text/plain`. A
 form-urlencoded body is offered unless this implementation sends nothing under it, whatever
 its members, for example when the Media Type schema reference cannot be resolved, or
-in 3.1 when a referenced property has an unsupported dialect or conflicting types. A `multipart/form-data`
-body is offered only when every member its schema declares can be sent as a part: one in
-a part it cannot carry (one not typed `array` with an excluded `contentEncoding` in
-3.1, or an array-typed one whose `items` declares an excluded coding, in either branch, or likewise
-`format: byte` in 3.0, a name outside
-printable ASCII, a style combination OAS does not define) or one the client
-refuses whatever its value ([what waits on the client](#what-waits-on-the-client)), such
-as one whose schema or `items` holds an applicator or is `false`, or a media-branch member
-of a body schema that does, keeps it from being offered. A member not typed `array` whose `items` declares a coding
-is offered, since a value that is not an array can be sent; an array value refuses
-(ruling R3-12). A schema that declares no member, with no `properties` or an empty one, is
-offered only when the client reads a schema for its members, since every member sent
-would otherwise refuse. Another `multipart` type, which the kinds exclude, is never written. A
+in 3.1 when a referenced property has an unsupported dialect or conflicting types. A multipart body can contain encoded text and form members with a choice of media. Pull names
+the coding and its transfer header or proposes a `partMedia` entry for the member. It checks
+the names, styles and form schema before offering the body. Another `multipart` type, which the kinds exclude, is never written. A
 target whose required request body nothing can choose media for is omitted as
 `request-media-unchosen`, or `request-media-unusable` when a declared key makes the body
 unusable, or `request-media-unimplemented` when a key the client cannot read stands in
@@ -1787,6 +1791,12 @@ call, which writes each value by its own JSON type. Regression tests cover the 3
 
 ### Reports
 
+A 3.2 QUERY with no declared request body or only excluded representations is
+omitted as `excluded` under OA32-012. Pull, preflight and invocation report
+`query-request-body-excluded` and point to the operation's `requestBody`. Declare
+a request body with a usable media type there. A saved binding for this target
+is reported as `unassessed`.
+
 A target no existing binding of the source accounts for is offered. When its key already
 identifies an operation of the document, as a key or an alias, the pull compares the
 offered input and output with that operation's: equal, it adds only the binding,
@@ -1809,20 +1819,10 @@ alternative naming an http scheme other than basic or bearer under `OA31-098`
 (`security-scheme-excluded`), every effective server of another scheme than `http` or
 `https`, when the host accepts no base URL of the caller's own in their place, under
 `OA31-093` (`server-scheme-excluded`), and a required parameter whose style
-combination OAS marks `n/a` under `OA31-059` (`parameter-style-unusable`). A required
-`deepObject` parameter whose schema excludes every object is excluded under the same
-rule (`deep-object-shape-unusable`). Pull also excludes a target when a required styled
-parameter or required form body has no sendable value (`required-style-value-unsendable`).
-It names the parameter or form member and the shape that the style cannot write. When such a parameter is optional, pull leaves
-it out. An optional deepObject form member whose schema excludes every object,
-including a union of arrays and strings, is left out with `form-member-not-sendable`. Every other
-target a kind rule makes unusable, by a "cannot be sent" pin or an unusable declaration,
-is left out by that rule too, and reported `excluded` under it, since the source-puller
-interface keeps `implementation-unsupported` for what the kind admits and this
-implementation did not represent: `parameter-list-unusable` (`OA31-029`, naming the
+combination OAS marks `n/a` under `OA31-059` (`parameter-style-unusable`). The query and form `deepObject` style sends primitives as one pair and arrays under the binding's `arrayFormat`. Pull offers eligible declared shapes with `array-format-chosen`. For a required styled header whose value cannot be sent, pull identifies the parameter and the unsendable member. For an omitted target the report identifies the deciding rule or the declaration to repair. Reasons include `parameter-list-unusable` (`OA31-029`, naming the
 parameter by `name` and `in`), `trace-unsendable` for a TRACE target requiring content,
 a credential, a cookie or a header parameter (`OA31-109`), `path-key-unusable`
-(`OA31-091`), `path-dot-segment-unusable` and `path-template-ambiguous` (`OA31-027`),
+(`OA31-091`), `path-dot-segment-unusable` (`OA31-027`),
 `ambiguous-path-item-merge` (`OA31-028`), `parameter-name-unusable` (`OA31-067`),
 `cookie-parameter-unusable` (`OA31-072`), `response-media-key-unusable` (`OA31-105`),
 `request-media-unusable` (`OA31-035`), `request-body-dialect-unusable` (`OA31-079`),
@@ -1838,7 +1838,7 @@ response declaration, `request-charset-unsendable` (`OA31-074`) for a required b
 every key of which is text in another charset than UTF-8 or US-ASCII, the form rules
 naming the member or Encoding Object at fault, `form-content-type-unusable` (`OA31-078`),
 `form-header-unusable` (`OA31-083`) and `form-part-unsendable` for a member the body
-requires whose part declares an excluded content coding (`OA31-084`, or `OA30-019` under the 3.0
+requires whose transfer coding declarations conflict (`OA31-084`, or `OA30-019` under the 3.0
 kind), and `security-alternative-unusable` (`OA31-098`), naming each alternative's schemes and
 the scheme, header or field at fault. Under the 3.0 kind a `mutualTLS` scheme is
 malformed (`OA30-024`) and disables only the alternatives naming it. A usable target
@@ -1862,13 +1862,15 @@ one member from being sent when the body does not require it, and
 When an offered input leaves out an unsendable optional parameter, the added binding's
 `lossy` entry or the existing binding's notice reports `parameter-not-sendable`.
 Its details give the parameter's location, declared name and rule.
-A schema-style cookie parameter that can take an array or object carries a
-`cookie-collection-not-sendable` disclosure at its input pointer. Only a scalar
-can be sent as a cookie pair (OA31-072, OA31-133).
+A form-style cookie parameter sends an array when its expansion produces exactly one
+cookie pair (OA31-072). In 3.2, cookie style also admits repeated cookie pairs
+(OA32-015). Pull discloses shapes that can exceed the permitted expansion.
 
 An OpenAPI 3.1 description embedded without `location` has a private base for its
 Schema Objects (OA31-011). Pull can project a schema with a relative `$id` when a
-reference reaches it by that identifier or by its JSON Pointer. A relative OpenAPI
+reference reaches it by that identifier or by its JSON Pointer. An embedded schema whose `$id` equals the containing document's
+address, including an empty identifier or `#`, prevents admission of the document.
+Give that schema a distinct resource identifier. A relative OpenAPI
 reference that needs a document base still requires `location` (OA31-020). Relative
 server URLs still need a retrieval URI or a base URL supplied by the caller. The host
 supplies external resources through `Options::resources` (OA31-016).
@@ -2082,18 +2084,12 @@ The supported profile uses GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS and anon
 HTTP(S) servers with variables and relative URLs or a caller's base URL, path, query,
 header and cookie parameters, finite request bodies in JSON, text, Base64,
 form-urlencoded and multipart form media, finite responses in any media, and supplied
-references. Client certificates for mutualTLS, security acquisition, streaming delivery, webhook services, ambiguous Path Item merges, and literal
-non-ASCII path templates are not implemented. An operation's callbacks do not affect its
-request. A Paths key with a `.` or `..` segment, plain or percent-encoded,
-such as `/a/../b`, or a `\`, makes its targets unusable (`path-dot-segment-unusable`), and
-so does one whose literal text the URL Standard's parser would change or no RFC 3986 URI
-holds, such as `/my files` (`path-key-unusable`).
-A TRACE request can send path and query parameters. Its optional header, cookie and body
-slots are omitted from pull, and selecting a credentialed alternative refuses the call. Percent-encoded Unicode paths preserve their
-spelling; the client gap for literal Unicode is tracked separately. Response
-declarations, `default` included, never make an operation unsupported, whatever media
-or headers they declare, except a media key that is not a media range, which `Accept`
-could not list. The
+references. Client certificates for mutualTLS, security acquisition, streaming delivery, webhook services and ambiguous Path Item merges remain outside the profile. An operation's callbacks do not affect its
+request. A Paths key with a plain or percent-encoded dot segment or a backslash makes its
+targets unusable. The client encodes literal Unicode and spaces and preserves encoded literals.
+A TRACE request can send path and query parameters. Pull omits its optional header, cookie and body
+slots. Selecting a credentialed alternative refuses the call. A malformed response key is disclosed
+and skipped when forming `Accept`. The
 [CRUD consumer](../../examples/openapi-json-path-consumer/src/crud.rs) exercises both
 manually authored and pulled documents through binding and operation invocation,
 including an authenticated PATCH.

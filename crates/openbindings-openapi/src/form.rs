@@ -456,7 +456,7 @@ pub(crate) fn multipart(
                     .unwrap_or(reason),
             )
         };
-        // Each plan of one of the member's parts reads its Encoding `headers`.
+        // The client resolves the Encoding headers once for this field.
         let (headers, resolved) = encoding_headers(form.encoding, name).ok_or_else(|| {
             Unsendable::member(name, "its Encoding Object's headers is not an object")
                 .classified(crate::RefusalClass::Unusable)
@@ -640,21 +640,18 @@ pub(crate) fn multipart(
         let array = value.kind() == JsonKind::Array;
         // The field, then [`client_fields`]' choice: a member that is not an array and makes
         // one part is planned twice, the part as the field's value and again as itself;
-        // otherwise each part once. Each plan reads the headers and chooses the part's media
-        // type in two units.
-        let (plans, units) = if !array && parts.len() == 1 {
-            (2, 4)
+        // otherwise each part once. The field's header declarations are read once.
+        let units = if !array && parts.len() == 1 {
+            4
         } else {
-            (parts.len(), parts.len().saturating_mul(3))
+            parts.len().saturating_mul(3)
         };
         charges.plan = charges
             .plan
             .saturating_add(1)
             .saturating_add(units)
-            .saturating_add(plans.saturating_mul(headers));
-        charges.resolutions = charges
-            .resolutions
-            .saturating_add(plans.saturating_mul(resolved));
+            .saturating_add(headers);
+        charges.resolutions = charges.resolutions.saturating_add(resolved);
         charges
             .field(name, limits)
             .ok_or_else(|| failed(&budget, &charges, form_work_limit(limits)))?;
@@ -750,8 +747,8 @@ fn units(octets: usize) -> usize {
     octets.div_ceil(4096)
 }
 
-/// The member's Encoding `headers`, which the client reads for each plan of one of its
-/// parts: how many there are, and how many name a field other than `Content-Type`, which it
+/// The member's Encoding `headers`, read once for the logical field: how many there are,
+/// and how many name a field other than `Content-Type`, which the client
 /// resolves. `None` when `headers` is not an object.
 fn encoding_headers(encoding: Option<&Value>, name: &str) -> Option<(usize, usize)> {
     let Some(headers) = encoding
@@ -1030,8 +1027,11 @@ fn styled_parts(
     let mut walk = 1usize.saturating_add(if deep { units(name.len()) } else { 0 });
     let mut emitted = false;
     // The part being charged: its emitted name's octets, its pieces so far, the units of its
-    // content's writes, and whether a space or pipe delimiter is looked for in each piece.
-    let (mut emitted_name, mut pieces, mut written, mut spaced) = (0usize, 0usize, 0usize, false);
+    // content's writes, and whether the delimiter is checked in each piece.
+    let joined = matches!(value.kind(), JsonKind::Array | JsonKind::Object)
+        && encoding.get("explode").and_then(|flag| flag.as_bool()) == Some(false);
+    let (mut emitted_name, mut pieces, mut written, mut scan_delimiter) =
+        (0usize, 0usize, 0usize, false);
     styled_pairs(name, value, encoding, limits, true, |event| {
         match event {
             Emitted::Pair {
@@ -1050,7 +1050,7 @@ fn styled_parts(
                     .saturating_add(key_text.len())
                     .saturating_add(brackets);
                 (pieces, written) = (0, 0);
-                spaced = matches!(delimiter, Delimiter::Space | Delimiter::Pipe);
+                scan_delimiter = joined || matches!(delimiter, Delimiter::Space | Delimiter::Pipe);
                 // `Content-Disposition` alone.
                 budget
                     .part()
@@ -1078,9 +1078,13 @@ fn styled_parts(
                 written = written
                     .saturating_add(delimiter)
                     .saturating_add(units(piece.len()));
-                // The walk's events for the piece, which is stored too, and for a space or
-                // pipe delimiter one for each 4,096 octets of it looked through.
-                let looked = if spaced { units(piece.len()) } else { 0 };
+                // The walk's events for the piece, which is stored too, and one for each
+                // 4,096 octets examined for its delimiter.
+                let looked = if scan_delimiter {
+                    units(piece.len())
+                } else {
+                    0
+                };
                 walk = walk.saturating_add(4).saturating_add(looked);
                 pieces += 1;
                 charges.collide(piece.as_bytes(), attempts);
@@ -1118,6 +1122,10 @@ fn styled_parts(
     // The JSON text the client reads is no content itself: the client holds it, as every
     // value it takes, to `document_bytes` and to the call's totals, which the caller sums,
     // not to `body_bytes`, which the content charged above is held to.
+    canonical_field(value, limits).map(Some)
+}
+
+fn canonical_field(value: JsonRef<'_>, limits: &Limits) -> Result<Value, ValueProblem> {
     let text = compact(
         value,
         limits.number_conversion_chars,
@@ -1134,7 +1142,6 @@ fn styled_parts(
         Unwritten::Undecoded => crate::request::SURROGATE.into(),
     })?;
     Value::parse(text.as_bytes(), limits.clone())
-        .map(Some)
         .map_err(|why| ValueProblem::json_limit(&why, limits))
 }
 
@@ -1252,12 +1259,24 @@ fn plan<'a>(
     sending.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
     let mut out = Vec::with_capacity(sending.len());
     for (name, value, encoding, property) in sending {
+        let conflict = form.conflicts.and_then(|conflicts| conflicts.get(name));
+        if let Some(issue) = conflict.and_then(|facts| facts.identity_issue.as_ref()) {
+            return Err(Unsendable::member(
+                name,
+                ValueProblem {
+                    message: issue.message.clone(),
+                    class: issue.class,
+                    limit: None,
+                    remedy: Some(Box::new(issue.remedy.clone())),
+                },
+            ));
+        }
         let plan = member(
             property.as_ref(),
             encoding,
             value.kind() == JsonKind::Array,
             rules,
-            form.conflicts.and_then(|conflicts| conflicts.get(name)),
+            conflict,
             form.part_media.and_then(|parts| parts.get(name)?.as_str()),
             || selected(schema, property.as_ref(), rules),
         )
@@ -1410,14 +1429,6 @@ const MALFORMED_CONTENT_TYPE: FormProblem = FormProblem::new(
     RefusalClass::Unusable,
     "an Encoding Object has a malformed contentType (OA31-078)",
 );
-const CODED: FormProblem = FormProblem::new(
-    RefusalClass::Excluded,
-    "its schema declares a contentEncoding other than 7bit, 8bit or binary, which a multipart part cannot carry (OA31-084)",
-);
-const BYTE_FORMAT: FormProblem = FormProblem::new(
-    RefusalClass::Excluded,
-    "its schema declares format byte, which a multipart part cannot carry (OA30-019)",
-);
 const PART_SCHEMA: FormProblem = FormProblem::new(
     RefusalClass::NotSupported,
     "the client does not read the schema of each part it makes: an array's prefixItems, an items that is not a schema, a reference that does not resolve, allOf, anyOf, oneOf, not, if, then or else, or under OpenAPI 3.0 a format that is not a string",
@@ -1442,7 +1453,6 @@ const CLIENT_MEDIA: FormProblem = FormProblem::new(
     RefusalClass::NotSupported,
     "its Encoding Object's contentType is one the client cannot read as a media type",
 );
-const STYLE: &str = "its Encoding Object names a style and explode OAS marks n/a, which a part cannot carry (OA31-059)";
 const PART_CHARSET: &str =
     "its contentType names a charset other than UTF-8, and the client writes a part only in UTF-8";
 const CONFLICTED_DEFAULT: FormProblem = FormProblem::new(
@@ -1466,6 +1476,9 @@ fn selected(
     let Some(schema) = schema else {
         return Ok(None);
     };
+    if rules.openapi32 {
+        return Ok(property.cloned());
+    }
     if composed(schema) {
         return Err(BODY_COMPOSED);
     }
@@ -1529,9 +1542,11 @@ fn composed(schema: &Value) -> bool {
 
 /// The dialects the client reads a schema under: JSON Schema 2020-12, OAS 3.1's two and OAS
 /// 3.2's. It refuses a fact of a schema of any other.
-const CLIENT_DIALECTS: [&str; 4] = [
+const CLIENT_DIALECTS: [&str; 6] = [
     "https://json-schema.org/draft/2020-12/schema",
     "https://spec.openapis.org/oas/3.1/dialect/base",
+    "https://spec.openapis.org/oas/3.2/dialect/base",
+    "https://spec.openapis.org/oas/3.2/dialect/2025-09-17",
     "https://spec.openapis.org/oas/3.1/dialect/2024-11-10",
     "https://spec.openapis.org/oas/3.2/dialect/2026-02-26",
 ];
@@ -1632,7 +1647,13 @@ fn member(
     let coded_member = coded(part_schema, openapi30);
     let identity = multipart && !openapi30 && identity_part(part_schema);
     if multipart && coded_member && !identity {
-        return Err(if openapi30 { BYTE_FORMAT } else { CODED });
+        return Ok(Plan::Media {
+            declared: None,
+            kind: Kind::Text,
+            client: None,
+            style_octets: false,
+            frame_binary_string: false,
+        });
     }
     let unread = |schema: Option<&Value>| schema.is_some_and(|s| referenced(s, openapi30));
     let unresolved = conflict
@@ -1687,21 +1708,36 @@ fn member(
     // A member or item whose schema declares a content coding, whatever `type` it declares,
     // is encoded text, which form-urlencoded content sends as its own text, even beside a
     // `contentType`, and never decodes (OA31-085, OA30-019, OA30-020, ruling R3-13): that row
-    // is decided before the `contentType` is read, so a list or range there changes nothing.
+    // changes the representation after choosing a concrete type. A range always needs a choice.
     // Multipart identity codings take the octet path below. The items of an array value under a
     // property schema that declares a coding, but whose `items` declares none, are not
     // such items: they take the member's `contentType`, or the default for that property
     // schema ([`Rules::default_kind`]).
     let (declared, kind, binary_string) = if coded_member && !multipart {
+        if chosen_media.is_none()
+            && let Some(content_type) = encoding.as_ref().and_then(|e| e.get("contentType"))
+            && media::list(content_type.as_str().ok_or(MALFORMED_CONTENT_TYPE)?)
+                .iter()
+                .any(|entry| Media::parse(entry).is_some_and(|media| media.range()))
+        {
+            return Err(PART_MEDIA_REQUIRED);
+        }
         (None, Kind::Text, false)
     } else {
         let declared = match encoding.as_ref().and_then(|e| e.get("contentType")) {
             Some(declared) => {
                 let declared = declared.as_str().ok_or(MALFORMED_CONTENT_TYPE)?;
-                if multipart && chosen_media.is_none() && needs_part_media(&media::list(declared)) {
+                let types = media::list(declared);
+                if chosen_media.is_none() && choice_required(&types, multipart) {
                     return Err(PART_MEDIA_REQUIRED);
                 }
-                let text = chosen_media.unwrap_or_else(|| declared.trim_matches([' ', '\t']));
+                let text = chosen_media.unwrap_or_else(|| {
+                    types
+                        .first()
+                        .copied()
+                        .unwrap_or(declared)
+                        .trim_matches([' ', '\t'])
+                });
                 let kind = content_type(text)?;
                 // The client parses a part's declared media type more strictly than the
                 // kinds read it, and refuses the part after any challenge.
@@ -1742,12 +1778,9 @@ fn member(
     // part whose schema declares a content coding, whatever its media type. Under OAS's
     // default it chooses the part's media type from that schema's `type`; whether its choice
     // is the kinds' is decided for each part, by its value ([`client_media`]).
-    let client = if multipart {
+    let client = if multipart && !rules.openapi32 {
         let selected = selected()?;
         let client = client_schema(selected.as_ref(), array, openapi30).ok_or(PART_SCHEMA)?;
-        if coded(client.as_ref(), openapi30) {
-            return Err(if openapi30 { BYTE_FORMAT } else { CODED });
-        }
         if declared.is_none()
             && client
                 .as_ref()
@@ -1963,6 +1996,8 @@ pub(crate) fn projected(form: Form<'_>, multipart: bool) -> Option<FormProjectio
 
 #[derive(Default)]
 pub(crate) struct FormProjection {
+    pub dynamic_members: bool,
+    pub transfer: Vec<(String, String)>,
     pub members: Vec<(String, Projected)>,
     /// String schemas annotated for binary data whose form media defaults to text/plain.
     pub legacy_binary: Vec<String>,
@@ -1970,10 +2005,12 @@ pub(crate) struct FormProjection {
     pub styled_members: Vec<(usize, bool, bool)>,
     pub choices: Vec<PartChoice>,
     pub missing_part_media: Vec<String>,
+    pub unusable_members: Vec<(String, Message, crate::Remedy)>,
 }
 
 #[derive(Clone)]
 pub(crate) struct PartChoice {
+    multipart: bool,
     pub name: String,
     pub media: String,
     pub other: Vec<String>,
@@ -1988,8 +2025,9 @@ impl PartChoice {
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            "Pull chose {} for the multipart member {}. The other declared types are {other}. You can change the binding's partMedia choice (OA31-078).",
+            "Pull chose {} for the {} member {}. The other declared types are {other}. You can change the binding's partMedia choice (OA31-078).",
             quoted(&self.media),
+            if self.multipart { "multipart" } else { "form" },
             quoted(&self.name)
         )
     }
@@ -2061,6 +2099,22 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
     }
     let (rules, schema, properties) =
         readable(form, multipart).map_err(|why| ProjectionProblem::Body(why.message))?;
+    let dynamic_members = form.openapi32
+        && schema.is_some_and(|root| {
+            root.get("additionalProperties")
+                .is_some_and(|s| s.members().is_some_and(|m| m.len() > 0))
+                || root
+                    .get("patternProperties")
+                    .and_then(|p| {
+                        p.members()
+                            .map(|mut m| m.any(|(_, s)| s.members().is_some_and(|m| m.len() > 0)))
+                    })
+                    .unwrap_or(false)
+        });
+    let mut out = FormProjection {
+        dynamic_members,
+        ..Default::default()
+    };
     let declared = match properties.as_ref().map(Value::members) {
         Some(Some(declared)) if declared.len() > 0 => declared,
         Some(None) if multipart => {
@@ -2068,21 +2122,20 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
                 "its schema's properties is not an object".into(),
             ));
         }
-        Some(None) => return Ok(FormProjection::default()),
+        Some(None) => return Ok(out),
         // With no member declared, every member a body holds is one whose value chooses its
         // media type, so in multipart the client must select a schema it reads for it.
         _ => {
-            if multipart {
+            if multipart && !form.openapi32 {
                 let additional = selected(schema, None, rules)
                     .map_err(|why| ProjectionProblem::schema(why, schema, None, false, rules))?;
                 let array = rules.property_type(additional.as_ref()) == Some("array");
                 member(None, None, array, rules, None, None, || Ok(additional))
                     .map_err(|why| ProjectionProblem::schema(why, schema, None, array, rules))?;
             }
-            return Ok(FormProjection::default());
+            return Ok(out);
         }
     };
-    let mut out = FormProjection::default();
     let mut can_send_part = false;
     for (name, property) in declared {
         let fault = |why: &'static str| ProjectionProblem::Member(name.to_owned(), why.into());
@@ -2090,8 +2143,26 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
         let property_type = rules.property_type(Some(&property));
         let array = property_type == Some("array");
         let conflict = form.conflicts.and_then(|conflicts| conflicts.get(name));
+        if let Some(issue) = conflict.and_then(|facts| facts.identity_issue.as_ref()) {
+            if requires_member(schema, name) {
+                return Err(ProjectionProblem::Member(
+                    name.to_owned(),
+                    issue.message.clone(),
+                ));
+            }
+            out.members.push((name.to_owned(), Projected::Omitted));
+            out.unusable_members.push((
+                name.to_owned(),
+                issue.message.clone(),
+                issue.remedy.clone(),
+            ));
+            continue;
+        }
+        if multipart && let Some(coding) = transfer(Some(&property), form.openapi30, array) {
+            out.transfer.push((name.into(), coding));
+        }
         let authored = form.part_media.and_then(|parts| parts.get(name)?.as_str());
-        let choice = if authored.is_none() && multipart {
+        let choice = if authored.is_none() {
             first_part_media(name, encoding.as_ref(), rules)
         } else {
             None
@@ -2113,9 +2184,6 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
                     .push((out.members.len(), deep_object(&encoding), required));
                 if multipart && !part_name(name) {
                     return Err(fault(PART_NAME));
-                }
-                if multipart && !style_defined(name, &encoding) {
-                    return Err(fault(STYLE));
                 }
                 Projected::AsDeclared
             }
@@ -2205,13 +2273,28 @@ fn needs_part_media(types: &[&str]) -> bool {
             .is_some_and(|text| Media::parse(text).is_some_and(|m| m.range()))
 }
 
+fn choice_required(types: &[&str], multipart: bool) -> bool {
+    if multipart {
+        return needs_part_media(types);
+    }
+    if types
+        .iter()
+        .any(|t| Media::parse(t).is_some_and(|m| m.range()))
+    {
+        return true;
+    }
+    let mut rows = types.iter().map(|t| content_type(t).ok());
+    rows.next()
+        .is_some_and(|first| rows.any(|row| row != first))
+}
+
 fn first_part_media(name: &str, encoding: Option<&Value>, rules: Rules) -> Option<PartChoice> {
     if rules.styled(encoding) {
         return None;
     }
     let declared = encoding?.get("contentType")?;
     let types = media::list(declared.as_str()?);
-    if !needs_part_media(&types) {
+    if !choice_required(&types, rules.multipart) {
         return None;
     }
     let (chosen, media) = types.iter().enumerate().find(|(_, text)| {
@@ -2224,6 +2307,7 @@ fn first_part_media(name: &str, encoding: Option<&Value>, rules: Rules) -> Optio
         .map(|(_, text)| text.trim_matches([' ', '\t']).to_owned())
         .collect();
     Some(PartChoice {
+        multipart: rules.multipart,
         name: name.to_owned(),
         media: media.trim_matches([' ', '\t']).to_owned(),
         other,
@@ -2280,7 +2364,7 @@ pub(crate) fn check_part_media(
     let encoding = form.encoding.and_then(|e| e.get(name));
     let declared = encoding
         .as_ref()
-        .filter(|e| multipart && !rules.styled(Some(e)))
+        .filter(|e| !rules.styled(Some(e)))
         .and_then(|e| e.get("contentType"));
     let types = declared
         .as_ref()
@@ -2291,7 +2375,7 @@ pub(crate) fn check_part_media(
         return Err(Message::from("The binding's partMedia entry for ")
             .value(quoted(name))
             .fixed(concat!(
-                " names no media-branch multipart member with a contentType ",
+                " names no media-branch form member with a contentType ",
                 "list or range under the selected request media ",
                 "(OA31-078).",
             )));
@@ -2311,30 +2395,6 @@ pub(crate) fn check_part_media(
         .fixed(" matches no type in its declared contentType (OA31-078)."))
 }
 
-/// Whether a style-branch member's Encoding Object names a combination OAS defines for it
-/// (OA31-059): `form` either way, `spaceDelimited` and `pipeDelimited` not exploded, and
-/// `deepObject` exploded under a name holding no bracket, its delimiter (OA31-067).
-fn style_defined(name: &str, encoding: &Value) -> bool {
-    let style = match encoding.get("style") {
-        Some(style) => style.as_str().map(str::to_owned),
-        None => Some("form".to_owned()),
-    };
-    let explode = match encoding.get("explode") {
-        Some(explode) => explode.as_bool(),
-        None => Some(style.as_deref() == Some("form")),
-    };
-    let reserved = encoding
-        .get("allowReserved")
-        .is_none_or(|r| r.as_bool().is_some());
-    reserved
-        && match (style.as_deref(), explode) {
-            (Some("form"), Some(_)) => true,
-            (Some("spaceDelimited" | "pipeDelimited"), Some(false)) => true,
-            (Some("deepObject"), Some(true)) => !name.contains(['[', ']']),
-            _ => false,
-        }
-}
-
 /// Which form rules a body is written under: its media type, and whether it is read under
 /// the 3.0 kind.
 #[derive(Clone, Copy)]
@@ -2342,6 +2402,7 @@ struct Rules {
     multipart: bool,
     openapi30: bool,
     binary_format_default: bool,
+    openapi32: bool,
 }
 impl Form<'_> {
     fn rules(self, multipart: bool) -> Rules {
@@ -2349,6 +2410,7 @@ impl Form<'_> {
             multipart,
             openapi30: self.openapi30,
             binary_format_default: self.binary_format_default,
+            openapi32: self.openapi32,
         }
     }
 }
@@ -2464,6 +2526,73 @@ fn coded(schema: Option<&Value>, openapi30: bool) -> bool {
     })
 }
 
+fn transfer(property: Option<&Value>, openapi30: bool, array: bool) -> Option<String> {
+    let schema = property?;
+    let items = schema.get("items");
+    let part = if array { items.as_ref()? } else { schema };
+    if openapi30 {
+        return (format(part).as_deref() == Some("byte")).then(|| "base64".into());
+    }
+    let coding = part.get("contentEncoding")?;
+    (!identity_coding(&coding))
+        .then(|| coding.as_str().map(str::to_owned))
+        .flatten()
+}
+
+/// Prepare logical fields for shapes and codings the client serializes itself.
+pub(crate) fn logical_fields(
+    body: JsonRef<'_>,
+    form: Form<'_>,
+    limits: &Limits,
+    multipart: bool,
+    per_item: bool,
+    formats: Option<JsonRef<'_>>,
+) -> Result<Option<Vec<(String, Value)>>, Unsendable> {
+    let properties = form.schema.and_then(|s| s.get("properties"));
+    let declares_transfer = multipart
+        && form
+            .encoding
+            .and_then(Value::members)
+            .is_some_and(|mut entries| {
+                entries.any(|(_, e)| {
+                    e.get("headers")
+                        .and_then(|h| {
+                            Some(h.members()?.any(|(key, _)| {
+                                key.eq_ignore_ascii_case("content-transfer-encoding")
+                            }))
+                        })
+                        .unwrap_or(false)
+                })
+            });
+    let use_client = per_item
+        || declares_transfer
+        || formats.and_then(|f| f.get("body")).is_some()
+        || (multipart
+            && body.members().into_iter().flatten().any(|m| {
+                m.name.as_str().is_some_and(|name| {
+                    let property = properties.as_ref().and_then(|p| p.get(name));
+                    transfer(
+                        property.as_ref(),
+                        form.openapi30,
+                        m.value.kind() == JsonKind::Array,
+                    )
+                    .is_some()
+                })
+            }));
+    if !use_client {
+        return Ok(None);
+    }
+    let mut fields = Vec::new();
+    for (name, value, _) in plan(body, form, limits, multipart)? {
+        if multipart && !part_name(name) {
+            return Err(Unsendable::member(name, part_name_problem(name)));
+        }
+        let exact = canonical_field(value, limits).map_err(|why| Unsendable::member(name, why))?;
+        fields.push((name.into(), exact));
+    }
+    Ok(Some(fields))
+}
+
 pub(crate) fn identity_coding(coding: &Value) -> bool {
     coding.as_str().is_some_and(|name| {
         ["7bit", "8bit", "binary"]
@@ -2492,8 +2621,8 @@ pub(crate) struct Defect {
 }
 
 /// A multipart declaration for which pull cannot supply a concrete choice.
-pub(crate) fn range_only_part(form: Form<'_>) -> Option<Defect> {
-    let rules = form.rules(true);
+pub(crate) fn range_only_part(form: Form<'_>, multipart: bool) -> Option<Defect> {
+    let rules = form.rules(multipart);
     let (name, _) = form
         .encoding
         .and_then(Value::members)?
@@ -2508,7 +2637,7 @@ pub(crate) fn range_only_part(form: Form<'_>) -> Option<Defect> {
     } else {
         // The same check that blocked the offer must identify the media choice
         // as the cause. Another member may have stopped the projection first.
-        let Err(ProjectionProblem::MissingPartMedia(member)) = projection(form, true) else {
+        let Err(ProjectionProblem::MissingPartMedia(member)) = projection(form, multipart) else {
             return None;
         };
         optional = member;
@@ -2540,8 +2669,8 @@ fn range_only_encoding(name: &str, entry: &Value, rules: Rules) -> bool {
 }
 
 /// Whether a valid authored choice fills a part's range-only declaration.
-pub(crate) fn chooses_range_part(form: Form<'_>, parts: JsonRef<'_>) -> bool {
-    let rules = form.rules(true);
+pub(crate) fn chooses_range_part(form: Form<'_>, parts: JsonRef<'_>, multipart: bool) -> bool {
+    let rules = form.rules(multipart);
     form.encoding
         .and_then(Value::members)
         .is_some_and(|mut entries| {
@@ -2552,7 +2681,7 @@ pub(crate) fn chooses_range_part(form: Form<'_>, parts: JsonRef<'_>) -> bool {
 }
 
 pub(crate) fn multipart_media_choice(name: &str) -> Message {
-    Message::from("The multipart member ")
+    Message::from("The form member ")
         .value(quoted(name))
         .fixed(concat!(
             " has a contentType with no concrete type. A binding whose ",
@@ -2593,53 +2722,18 @@ pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
             remedy: crate::Remedy::description(at.location().pointer).stated(),
         });
     }
-    if multipart && let Some(defect) = range_only_part(form) {
+    if let Some(defect) = range_only_part(form, multipart) {
         return Some(defect);
     }
     let rules = form.rules(multipart);
-    // The members the body schema itself requires.
-    let listed: Vec<String> = form
-        .schema
-        .and_then(|s| s.get("required"))
-        .as_ref()
-        .and_then(Value::elements)
-        .map(|items| {
-            items
-                .filter_map(|i| i.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
-    let needed = |name: &str| listed.iter().any(|n| n == name);
     for (name, entry) in form.encoding.and_then(Value::members).into_iter().flatten() {
         if entry.kind() != ValueKind::Object {
             continue;
         }
-        if !multipart
-            && !rules.styled(Some(&entry))
-            && let Some(declared) = entry
-                .get("contentType")
-                .as_ref()
-                .and_then(|d| d.as_str().map(str::to_owned))
-        {
-            let items = crate::media::list(&declared);
-            if needs_part_media(&items) {
-                return Some(Defect {
-                    rule: "OA31-078",
-                    sentence: Message::from("The Encoding Object of the form member ")
-                        .value(quoted(name))
-                        .fixed(concat!(
-                            " has a contentType that is a list or a range, which the ",
-                            "kind excludes, so that member cannot be sent (OA31-078).",
-                        )),
-                    body_unusable: needed(name),
-                    needs_part_media: false,
-                    remedy: crate::Remedy::description(entry.location().pointer),
-                });
-            }
-        }
         if multipart && let Some(headers) = entry.get("headers") {
             for (header, declaration) in headers.members().into_iter().flatten() {
                 if !header.eq_ignore_ascii_case("content-type")
+                    && !header.eq_ignore_ascii_case("content-transfer-encoding")
                     && declaration.get("required").and_then(|r| r.as_bool()) == Some(true)
                 {
                     return Some(Defect {
@@ -2672,47 +2766,6 @@ pub(crate) fn defect(form: Form<'_>, multipart: bool) -> Option<Defect> {
             remedy: *remedy,
         });
     }
-    if !multipart {
-        return None;
-    }
-    let properties = form.schema.and_then(|s| s.get("properties"));
-    for (name, property) in properties
-        .as_ref()
-        .and_then(Value::members)
-        .into_iter()
-        .flatten()
-    {
-        let array = rules.property_type(Some(&property)) == Some("array");
-        let items = property.get("items");
-        let schema = if array {
-            items.as_ref()
-        } else {
-            Some(&property)
-        };
-        if coded(schema, form.openapi30) && (form.openapi30 || !identity_part(schema)) {
-            let (rule, declares) = if form.openapi30 {
-                ("OA30-019", "format byte")
-            } else {
-                (
-                    "OA31-084",
-                    "a contentEncoding other than 7bit, 8bit or binary",
-                )
-            };
-            return Some(Defect {
-                rule,
-                sentence: Message::from("The multipart member ")
-                    .value(quoted(name))
-                    .fixed("'s schema declares ")
-                    .fixed(declares)
-                    .fixed(", so its part cannot be sent (")
-                    .fixed(rule)
-                    .fixed(")."),
-                body_unusable: needed(name),
-                needs_part_media: false,
-                remedy: crate::Remedy::description(property.location().pointer),
-            });
-        }
-    }
     None
 }
 
@@ -2733,6 +2786,42 @@ fn check_encodings(encoding: Option<&Value>, rules: Rules) -> Result<(), ValuePr
         if entry.kind() != ValueKind::Object {
             return Err(ValueProblem::from(MALFORMED_ENCODING)
                 .with_remedy(crate::Remedy::description(entry.location().pointer)));
+        }
+        if rules.styled(Some(&entry)) {
+            use dynamic_openapi_client::inspect::Edition;
+            let edition = if rules.openapi32 {
+                Edition::OpenApi32
+            } else {
+                Edition::OpenApi31
+            };
+            if let Err(problem) =
+                dynamic_openapi_client::form::check_encoding_style(&entry, edition, rules.multipart)
+            {
+                for (name, label) in [
+                    ("explode", "its Encoding Object's explode"),
+                    ("allowReserved", "its Encoding Object's allowReserved"),
+                ] {
+                    if let Some(flag) = entry.get(name)
+                        && flag.as_bool().is_none()
+                    {
+                        return Err(boolean_field(label, &flag));
+                    }
+                }
+                let target = entry
+                    .get("style")
+                    .map(|v| v.location().pointer)
+                    .or_else(|| problem.location().map(|location| location.pointer.clone()))
+                    .unwrap_or_else(|| entry.location().pointer);
+                let why = if entry.get("style").is_some_and(|v| v.as_str().is_none()) {
+                    "its Encoding Object's style must be a string (OA31-023)"
+                } else {
+                    "its Encoding Object names a style not defined for a query parameter (OA31-023)"
+                };
+                return Err(
+                    ValueProblem::from(FormProblem::new(RefusalClass::Unusable, why))
+                        .with_remedy(crate::Remedy::description(target)),
+                );
+            }
         }
         if !rules.styled(Some(&entry))
             && let Some(declared) = entry.get("contentType")
@@ -2775,7 +2864,9 @@ fn check_part_headers(headers: &Value) -> Result<(), ValueProblem> {
         )
     })?;
     for (name, header) in headers {
-        if name.eq_ignore_ascii_case("content-type") {
+        if name.eq_ignore_ascii_case("content-type")
+            || name.eq_ignore_ascii_case("content-transfer-encoding")
+        {
             continue;
         }
         if let Some(reference) = header.get("$ref") {
@@ -3198,255 +3289,93 @@ impl Delimiter {
     }
 }
 
-/// Write a scalar or identify the exact item or member the style cannot write.
-fn styled_scalar<'a>(
-    value: JsonRef<'a>,
-    limits: &Limits,
-    style: &str,
-    subject: impl FnOnce() -> Message,
-) -> Result<Cow<'a, str>, ValueProblem> {
-    scalar(value, limits.number_conversion_chars).ok_or_else(|| {
-        let shape = match value.kind() {
-            JsonKind::Array => "an array",
-            JsonKind::Object => "an object",
-            JsonKind::Null => "null",
-            JsonKind::Number => {
-                return past(
-                    "limits.number_conversion_chars",
-                    limits.number_conversion_chars,
-                );
-            }
-            _ => return crate::request::SURROGATE.into(),
-        };
-        ValueProblem::excluded(
-            subject()
-                .fixed(" holds ")
-                .fixed(shape)
-                .fixed(", which ")
-                .value(style)
-                .fixed(" cannot write (OA31-059)"),
-        )
-    })
-}
-
-/// The pairs a style-branch member emits, in order, each given to `emit` as it begins, then
-/// each piece of its value as soon as that piece is produced, then its end ([`Emitted`]):
-/// serialized as a `query` parameter with its Encoding Object's `style`, `explode` and
-/// `allowReserved` would be (OA31-076), an object's members in ascending order of their
-/// names' UTF-16 code units and each number its canonical numeral. Undefined values, `[]`
-/// and `{}`, emit none. An error when `emit` refuses, which it does past a limit so that no
-/// piece past it is built, or when the member cannot be sent: a nested or null item or
-/// member value, a combination OAS marks `n/a` or a value shape it has no row for, and data
-/// whose written form holds its style's delimiter's written form (OA31-067): `[` or `]` in a
-/// `deepObject` member's name or in an object member's name under it, and, in a joined
-/// value, a piece holding its delimiter as written. In `application/x-www-form-urlencoded` a
-/// piece is percent-encoded as in a query, so a space under `spaceDelimited` and `|` under
-/// `pipeDelimited` are such data, and so, under `allowReserved`, are the delimiter's `%20` or
-/// `%7C` triple and, in a `form` value, a `,`. In `multipart/form-data` (`multipart`) nothing
-/// is percent-encoded and `allowReserved` does not apply, so any piece holding the delimiter
-/// itself, `,` included, is such data, and a triple is not.
-fn styled_pairs<'v>(
-    name: &'v str,
-    value: JsonRef<'v>,
+/// Visit the same logical pairs the client writes. The caller accounts for
+/// form encoding or multipart framing before retaining any pair.
+fn styled_pairs(
+    name: &str,
+    value: JsonRef<'_>,
     encoding: &Value,
     limits: &Limits,
     multipart: bool,
     mut emit: impl FnMut(Emitted<'_>) -> Result<(), ValueProblem>,
 ) -> Result<(), ValueProblem> {
-    let bad_encoding = |why| FormProblem::new(RefusalClass::Unusable, why);
-    // `allowReserved` changes only percent-encoding, which a multipart part never has.
-    let reserved = match encoding.get("allowReserved") {
-        Some(reserved) => {
-            reserved
-                .as_bool()
-                .ok_or_else(|| boolean_field("its Encoding Object's allowReserved", &reserved))?
-                && !multipart
-        }
-        None => false,
+    use dynamic_openapi_client::{
+        PairEvent,
+        diagnostics::{Code, DiagnosticReason},
     };
-    let style = match encoding.get("style") {
-        Some(style) => style
-            .as_str()
-            .ok_or_else(|| bad_encoding("its Encoding Object's style must be a string (OA31-023)"))?
-            .to_owned(),
-        None => "form".to_owned(),
+    let style = encoding.get("style");
+    let style = style.as_ref().and_then(Value::as_str).unwrap_or("form");
+    let delimiter = match style {
+        "spaceDelimited" => Delimiter::Space,
+        "pipeDelimited" => Delimiter::Pipe,
+        _ => Delimiter::Comma,
     };
-    let explode = match encoding.get("explode") {
-        Some(explode) => explode
-            .as_bool()
-            .ok_or_else(|| boolean_field("its Encoding Object's explode", &explode))?,
-        None => style == "form",
-    };
-    // Undefined values contribute nothing.
-    let empty = match value.kind() {
-        JsonKind::Array => value.elements().expect("array").next().is_none(),
-        JsonKind::Object => value.members().expect("object").next().is_none(),
-        _ => false,
-    };
-    if empty {
-        return Ok(());
-    }
-    // An object's members in ascending order of their names' UTF-16 code units.
-    let members = match value.kind() {
-        JsonKind::Object => {
-            let mut members: Vec<_> = value.members().expect("object").collect();
-            members.sort_by(|a, b| {
-                let (a, b) = (a.name.as_str(), b.name.as_str());
-                a.unwrap_or_default()
-                    .encode_utf16()
-                    .cmp(b.unwrap_or_default().encode_utf16())
-            });
-            Some(members)
-        }
-        _ => None,
-    };
-    let collection = matches!(value.kind(), JsonKind::Array | JsonKind::Object);
-    let delimiter_cause = || Message::from("its data holds a delimiter of ").value(&style);
-    let delimiter_problem = || ValueProblem::delimiter(delimiter_cause());
-    let member_name = |name: &str| Message::from("the member ").value(quoted(name));
-    let item_at = |index: usize| Message::from("item ").value(index);
-    // A pair of one scalar's text.
-    let mut one = |name: &str, key: Option<&str>, piece: &str| -> Result<(), ValueProblem> {
-        #[cfg(test)]
-        BUILT.with(|b| b.set(b.get() + piece.len()));
-        emit(Emitted::Pair {
-            name,
-            key,
-            delimiter: Delimiter::Comma,
-            reserved,
-        })?;
-        emit(Emitted::Piece(piece, true))?;
-        emit(Emitted::End)
-    };
-    match (style.as_str(), explode) {
-        ("form", _) if !collection => one(
-            name,
-            None,
-            &styled_scalar(value, limits, &style, || Message::from("the value"))?,
-        ),
-        ("form", true) if value.kind() == JsonKind::Array => {
-            for (index, item) in value.elements().expect("array").enumerate() {
-                one(
+    let reserved =
+        !multipart && encoding.get("allowReserved").and_then(|v| v.as_bool()) == Some(true);
+    let exact = canonical_field(value, limits)?;
+    let mut stopped = None;
+    dynamic_openapi_client::visit_form_pairs(
+        name,
+        &exact,
+        encoding,
+        multipart,
+        None,
+        limits.form_metadata_bytes,
+        |event| {
+            let event = match event {
+                PairEvent::Start(name, key) => Emitted::Pair {
                     name,
-                    None,
-                    &styled_scalar(item, limits, &style, || item_at(index))?,
-                )?;
-            }
-            Ok(())
-        }
-        ("form", true) => {
-            for member in members.expect("object") {
-                let key = member.name.as_str().ok_or(crate::request::SURROGATE)?;
-                one(
                     key,
-                    None,
-                    &styled_scalar(member.value, limits, &style, || member_name(key))?,
-                )?;
-            }
-            Ok(())
-        }
-        (joined @ ("form" | "spaceDelimited" | "pipeDelimited"), false) => {
-            let delimiter = match joined {
-                "spaceDelimited" => Delimiter::Space,
-                "pipeDelimited" => Delimiter::Pipe,
-                _ => Delimiter::Comma,
-            };
-            if !collection {
-                return Err(ValueProblem::excluded(
-                    Message::from("its style ")
-                        .value(&style)
-                        .fixed(" takes an array or object (OA31-059)"),
-                ));
-            }
-            // An array's items, or an object's names and values in turn, each a scalar's text.
-            // In a query's encoding a name is always percent-encoded, so only a value's triple
-            // or comma can pass as the delimiter's written form; in a part every piece is
-            // written as it is.
-            let triple = match delimiter {
-                Delimiter::Space => Some(b"20".as_slice()),
-                Delimiter::Pipe => Some(b"7C".as_slice()),
-                Delimiter::Comma => None,
-            };
-            let passes = |text: &str| {
-                reserved
-                    && match triple {
-                        Some(hex) => text
-                            .as_bytes()
-                            .windows(3)
-                            .any(|w| w[0] == b'%' && w[1..].eq_ignore_ascii_case(hex)),
-                        None => text.contains(','),
-                    }
-            };
-            let raw =
-                |text: &str| (multipart || triple.is_some()) && text.contains(delimiter.raw());
-            emit(Emitted::Pair {
-                name,
-                key: None,
-                delimiter,
-                reserved,
-            })?;
-            match &members {
-                Some(members) => {
-                    for member in members {
-                        let name = member.name.as_str().ok_or(crate::request::SURROGATE)?;
-                        let value =
-                            styled_scalar(member.value, limits, &style, || member_name(name))?;
-                        #[cfg(test)]
-                        BUILT.with(|b| b.set(b.get() + name.len() + value.len()));
-                        if raw(name) || raw(&value) || passes(&value) {
-                            return Err(delimiter_problem());
-                        }
-                        emit(Emitted::Piece(name, false))?;
-                        emit(Emitted::Piece(&value, true))?;
-                    }
+                    delimiter,
+                    reserved,
+                },
+                PairEvent::Text(piece, value) => {
+                    #[cfg(test)]
+                    BUILT.with(|b| b.set(b.get() + piece.len()));
+                    Emitted::Piece(piece, value)
                 }
-                None => {
-                    for (index, item) in value.elements().expect("array").enumerate() {
-                        let item = styled_scalar(item, limits, &style, || item_at(index))?;
-                        #[cfg(test)]
-                        BUILT.with(|b| b.set(b.get() + item.len()));
-                        if raw(&item) || passes(&item) {
-                            return Err(delimiter_problem());
-                        }
-                        emit(Emitted::Piece(&item, true))?;
-                    }
+                PairEvent::Delimiter(_) => return Ok(()),
+                PairEvent::End => Emitted::End,
+            };
+            emit(event).map_err(|problem| {
+                stopped = Some(problem);
+                crate::Diagnostic::new(Code::Cancelled)
+            })
+        },
+    )
+    .map_err(|error| {
+        stopped.unwrap_or_else(|| {
+            let at = error
+                .location()
+                .map(|l| l.pointer.as_str())
+                .unwrap_or_default();
+            match error.reason() {
+                Some(DiagnosticReason::AmbiguousStyleDelimiter)
+                    if style == "deepObject" && name.contains(['[', ']']) =>
+                {
+                    Message::from("its data holds a delimiter of deepObject (OA31-067)").into()
                 }
+                Some(DiagnosticReason::AmbiguousStyleDelimiter) => ValueProblem::delimiter(
+                    Message::from("its data holds a delimiter of ").value(style),
+                ),
+                Some(
+                    DiagnosticReason::UnsupportedStyleValue
+                    | DiagnosticReason::ArrayFormatRequired { .. },
+                ) => Message::from("its value at ")
+                    .value(if at.is_empty() { "/" } else { at })
+                    .fixed(" has no serialization under ")
+                    .value(style)
+                    .fixed(" for the selected array format (OA31-059)")
+                    .into(),
+                Some(DiagnosticReason::Limit { .. }) => ValueProblem::json_limit(&error, limits),
+                _ => FormProblem::new(
+                    RefusalClass::Unusable,
+                    "its Encoding Object does not declare a usable query style (OA31-023)",
+                )
+                .into(),
             }
-            emit(Emitted::End)
-        }
-        ("deepObject", true) => {
-            if name.contains(['[', ']']) {
-                return Err(delimiter_cause().fixed(" (OA31-067)").into());
-            }
-            for member in members
-                .ok_or_else(|| ValueProblem::excluded("deepObject takes an object (OA31-059)"))?
-            {
-                let key = member.name.as_str().ok_or(crate::request::SURROGATE)?;
-                if key.contains(['[', ']']) {
-                    return Err(delimiter_problem());
-                }
-                one(
-                    name,
-                    Some(key),
-                    &styled_scalar(member.value, limits, &style, || member_name(key))?,
-                )?;
-            }
-            Ok(())
-        }
-        ("deepObject", false) | ("spaceDelimited" | "pipeDelimited", true) => {
-            Err(ValueProblem::excluded(
-                Message::from("its style ")
-                    .value(&style)
-                    .fixed(" with explode set to ")
-                    .value(explode)
-                    .fixed(" has no serialization (OA31-059)"),
-            ))
-        }
-        _ => Err(bad_encoding(
-            "its Encoding Object names a style not defined for a query parameter (OA31-023)",
-        )
-        .into()),
-    }
+        })
+    })
 }
 
 /// The fields a style-branch member contributes to `application/x-www-form-urlencoded`
@@ -3580,8 +3509,7 @@ mod tests {
             limits,
         )
         .unwrap();
-        let message = unprojected(form(Some(&schema), Some(&encoding)), true).unwrap();
-        assert!(message.contains(STYLE), "{message}");
+        assert!(unprojected(form(Some(&schema), Some(&encoding)), true).is_none());
     }
 
     #[test]
@@ -3611,8 +3539,8 @@ mod tests {
             (
                 r#"{"style":"pipeDelimited"}"#,
                 r#"[[], "bad|item"]"#,
-                Excluded,
-                "item 0 holds an array",
+                CannotBeSent,
+                "for the selected array format (OA31-059)",
             ),
             (
                 r#"{"style":"form","explode":true}"#,
@@ -4240,9 +4168,7 @@ mod tests {
             least(16, |n| urlencoded(body.view(), form, &fields(n)).is_ok()),
             Some(sending)
         );
-        // A member that sends nothing is not planned, so a part schema no part could be sent
-        // under (OA31-084) refuses only a member that sends a part under it, as the client
-        // reads it only for a field it takes.
+        // Empty and null items send no part. An encoded string sends one part (OA31-084).
         let coded = Value::parse(
             r#"{"type":"object","properties":{"c":{"type":"array","items":{"contentEncoding":"base64"}}}}"#,
             Limits::default(),
@@ -4256,17 +4182,14 @@ mod tests {
             openapi30: false,
             ..Form::default()
         };
-        for (text, sent) in [
-            (r#"{"a":"x","c":[]}"#, true),
-            (r#"{"a":"x","c":[null]}"#, true),
-            (r#"{"a":"x","c":["AA=="]}"#, false),
+        for (text, count) in [
+            (r#"{"a":"x","c":[]}"#, 1),
+            (r#"{"a":"x","c":[null]}"#, 1),
+            (r#"{"a":"x","c":["AA=="]}"#, 2),
         ] {
             let body = JsonValue::parse(text).unwrap();
-            let written = multipart(body.view(), coded, &Limits::default());
-            assert_eq!(written.is_ok(), sent, "{text}");
-            if let Ok(written) = written {
-                assert_eq!(written.len(), 1);
-            }
+            let written = multipart(body.view(), coded, &Limits::default()).unwrap();
+            assert_eq!(written.len(), count, "{text}");
         }
     }
 

@@ -2,6 +2,29 @@
 
 ## Working draft
 
+- OpenAPI 3.2 binding validation accepts an exact `additionalMethod` token.
+  Each binding requires `path` and exactly one of `method` and
+  `additionalMethod` (OA32-013).
+
+- OpenAPI 3.2 omits a QUERY with no declared request body or only excluded
+  request media. Check and invocation point to the request body in the
+  description. A QUERY with a usable representation requires its payload even
+  when the Request Body Object is optional (OA32-012).
+
+- OpenAPI 3.2 pull offers `additionalOperations` by their exact method tokens,
+  reports excluded sequential responses, and uses the same form writer for
+  part bytes and array-format examples. Refresh preserves elected media and array
+  formats, and keeps the saved contract when part of its description is unreadable.
+
+- Pull and invocation use the exact Paths key, declared query styles and form
+  media choices. Pull reports discarded content keys, encoded parts, ignored
+  header parameters and API keys a caller or held credential can supply.
+  `input_members` exposes the names and rest slot of a binding's input map
+  (OA31-026 to 035, OA31-044, OA31-059, OA31-078, OA31-084, OA31-098).
+- A concrete path collision names both Paths keys and points to the parameter
+  value. An unsendable input refuses before a server or credential question.
+  OpenAPI 3.2 references to duplicate schema identifiers refuse only where used
+  (OA31-027, OA31-135, OA32-010, OA32-013).
 - Hosts can set JSON limits for descriptions, checked source entries and pull
   results apart from the limits on service requests and responses.
 

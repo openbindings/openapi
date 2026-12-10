@@ -1,4 +1,6 @@
 //! Second-edition acceptance: author-owned fixtures and literal wire expectations.
+#[path = "support/listener.rs"]
+mod listener;
 #[path = "support/sdk.rs"]
 mod sdk;
 use openbindings::{Document, JsonValue};
@@ -166,7 +168,7 @@ async fn kinds_are_advertised_and_crossed_editions_never_dispatch() {
     use openbindings_kind_description::KindDescriptorExt;
     let listed = provider.list_kinds(CancellationToken::new()).await.unwrap();
     let kinds: Vec<_> = listed.iter().map(|k| k.kind().as_str().unwrap()).collect();
-    assert_eq!(kinds, [KIND_31, KIND_30]);
+    assert_eq!(kinds, [KIND_31, KIND_30, openbindings_openapi::KIND_32]);
     for (kind, version, other) in [(KIND_30, "3.0.4", KIND_31), (KIND_31, "3.1.2", KIND_30)] {
         let src = source(kind, &SIMPLE.replace("3.0.4", version));
         invoke(&provider, &src, "/ping", "get", &["{}"], None)
@@ -494,12 +496,11 @@ fn resources() -> Options {
 async fn independent_manual_and_synthesized_reloaded_consumers_use_real_http() {
     use std::{
         io::{Read, Write},
-        net::TcpListener,
         time::{Duration, Instant},
     };
     let exchanges: Vec<serde_json_compat::Value> =
         serde_json_compat::from_str(include_str!("fixtures/v30/exchanges.json")).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = listener::bind();
     listener.set_nonblocking(true).unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let oracle = exchanges.clone();

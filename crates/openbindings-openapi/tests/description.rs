@@ -359,7 +359,7 @@ async fn documents_outside_a_kind_and_missing_location_bytes_have_distinct_rejec
                 r#"{"document":"{}"}"#.to_owned(),
                 "The entry document lacks /openapi".to_owned(),
                 format!(
-                    "A 3.0 description takes local.openapi-3.0.r3 and a 3.1 description takes local.openapi-3.1.r3. Supply a description of kind {kind}."
+                    "A 3.0 description takes local.openapi-3.0.r3, 3.1 takes local.openapi-3.1.r3 and 3.2 takes local.openapi-3.2.r3. Supply a description of kind {kind}."
                 ),
             ),
             (
@@ -367,7 +367,7 @@ async fn documents_outside_a_kind_and_missing_location_bytes_have_distinct_rejec
                     .to_owned(),
                 "The entry document declares a Swagger version at /swagger".to_owned(),
                 format!(
-                    "A 3.0 description takes local.openapi-3.0.r3 and a 3.1 description takes local.openapi-3.1.r3. Supply a description of kind {kind}."
+                    "A 3.0 description takes local.openapi-3.0.r3, 3.1 takes local.openapi-3.1.r3 and 3.2 takes local.openapi-3.2.r3. Supply a description of kind {kind}."
                 ),
             ),
         ] {
@@ -394,5 +394,64 @@ async fn documents_outside_a_kind_and_missing_location_bytes_have_distinct_rejec
             message.contains("embed the entry document as document"),
             "{message}"
         );
+    }
+}
+
+#[tokio::test]
+async fn binding_data_schema_covers_the_selectors_and_members_of_each_edition() {
+    use openbindings_openapi::KIND_32;
+    for kind in [KIND_30, KIND_31, KIND_32] {
+        let schema = describe(&OpenApi::default(), kind)
+            .await
+            .binding_data()
+            .unwrap();
+        let accepts = |binding: serde_json_compat::Value| satisfies(&schema, &binding.to_string());
+        let mut all = json!({"path":"/p","method":"post","media":"multipart/form-data",
+            "partMedia":{"part":"application/json"},"arrayFormat":{"query":{"q":"indices"},"body":{"p":"repeat"}},
+            "responseMedia":"application/json", "failure":["404","5XX"],"x-note":true,
+            "input":{"path":{"id":"i"},"query":{"q":"q"},"header":{"X-ID":{"const":2}},"cookie":{"c":"c"},"body":"*"},
+            "output":{"body":"result","header":{"ETag":"version"}}});
+        assert!(accepts(all.clone()), "{kind}");
+        all["input"]["querystring"] = json!({"filters":"filters"});
+        assert_eq!(accepts(all.clone()), kind == KIND_32, "{kind} input");
+        all["input"] = json!("$");
+        all["arrayFormat"]["querystring"] = json!({"nested":"brackets"});
+        assert_eq!(accepts(all), kind == KIND_32, "{kind} arrayFormat");
+        for method in [
+            "get", "put", "post", "delete", "options", "head", "patch", "trace", "query",
+        ] {
+            assert_eq!(
+                accepts(json!({"path":"/p","method":method})),
+                method != "query" || kind == KIND_32
+            );
+        }
+        // The schema checks token syntax. Target lookup checks the declared operation.
+        for token in [
+            "COPY",
+            "Manage",
+            "get",
+            "GET",
+            "CONNECT",
+            "!#$%&'*+.^_`|~0-9A-Za-z-",
+        ] {
+            assert_eq!(
+                accepts(json!({"path":"/p","additionalMethod":token})),
+                kind == KIND_32
+            );
+        }
+        for invalid in [
+            json!({"path":"/p"}),
+            json!({"method":"get"}),
+            json!({"additionalMethod":"COPY"}),
+            json!({"path":"/p","method":"get","additionalMethod":"COPY"}),
+            json!({"path":"/p","target":{"method":"get"}}),
+            json!({"path":"/p","additionalMethod":null}),
+            json!({"path":"/p","additionalMethod":""}),
+            json!({"path":"/p","additionalMethod":"NO SPACE"}),
+            json!({"path":"/p","additionalMethod":"A/B"}),
+            json!({"path":"/p","additionalMethod":"GÉT"}),
+        ] {
+            assert!(!accepts(invalid.clone()), "{kind} {invalid}");
+        }
     }
 }

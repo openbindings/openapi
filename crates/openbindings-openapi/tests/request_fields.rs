@@ -1,7 +1,6 @@
 //! Request fields the kinds decide: `Accept` lists the distinct media keys the target's
 //! Response Objects declare, in document order of first occurrence and without weights,
-//! and is omitted when none is declared; a key that is not a media range makes the target
-//! unusable. An API key cannot be sent at a connection, framing, `Host`, `Cookie` or
+//! and is omitted when none is declared. A malformed media key is skipped. An API key cannot be sent at a connection, framing, `Host`, `Cookie` or
 //! `Proxy-` field. A request that can be refused is refused before any challenge.
 #[path = "support/sdk.rs"]
 mod sdk;
@@ -77,19 +76,29 @@ async fn accept_lists_the_declared_response_media_in_one_spelling_and_order() {
 }
 
 #[tokio::test]
-async fn a_response_media_key_that_is_not_a_media_range_makes_the_target_unusable() {
+async fn a_response_with_a_malformed_media_range_uses_the_valid_key() {
     for (kind, version) in KINDS {
         let src = source(kind, &document(version), None);
-        assert_eq!(
-            send(&src, "/malformed", "get", "{}").await.unwrap_err(),
-            "ERR_REFUSED"
-        );
+        let wire = send(&src, "/malformed", "get", "{}").await.unwrap();
+        assert_eq!(wire.header("accept"), Some("application/json"));
         let result = sdk::pulled(&OpenApi::default(), kind, &src.data).await;
-        assert!(sdk::omissions(&result).contains(&(
-            "/paths/~1malformed/get".to_owned(),
-            "excluded".to_owned(),
-            "openbindings.openapi.response-media-key-unusable".to_owned()
-        )));
+        let report = sdk::result_json(&result);
+        let row = report["report"]["added"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["operation"] == "get_malformed")
+            .unwrap();
+        assert!(
+            row["lossy"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(
+                    |n| n["reasonCode"] == "openbindings.openapi.content-key-ignored"
+                        && n["message"].as_str().unwrap().contains(r#""json""#)
+                )
+        );
     }
 }
 
@@ -204,26 +213,45 @@ async fn a_defect_disables_only_the_alternative_that_has_it() {
             let src = source(kind, &document, None);
             let seen = Seen::default();
             let provider = OpenApi::default().with_transport(host(seen.clone()));
-            // Credentials for every scheme satisfy only the usable alternative.
-            let context = json!({"credentials": {ORIGIN: {"Bad": "b", "Good": "g", "Same": "s"}}});
+            let context =
+                json!({"security":["Good"], "credentials": {ORIGIN: {"Bad":"b", "Good":"g"}}});
             call(&provider, &src, "/keyed", "get", &["{}"], Some(&context))
                 .await
                 .unwrap();
-            let wire = seen.borrow()[0].clone();
-            assert_eq!(wire.header("x-good"), Some("g"), "{version} {name}");
-            // Electing an unusable alternative asks for the usable one instead.
-            for elected in [json!(["Bad"]), json!(["Good", "Same"])] {
-                let context = json!({"security": elected, "credentials": {ORIGIN: {"Bad": "b", "Good": "g", "Same": "s"}}});
-                let error = call(&provider, &src, "/keyed", "get", &["{}"], Some(&context))
+            assert_eq!(seen.borrow()[0].header("x-good"), Some("g"));
+            for alias in ["Good", "Same"] {
+                let group =
+                    json!({"security":["Good","Same"], "credentials": {ORIGIN: {alias:"shared"}}});
+                call(&provider, &src, "/keyed", "get", &["{}"], Some(&group))
                     .await
-                    .unwrap_err();
-                let offered: Vec<_> = sdk::alternatives(&challenge(&error))
-                    .iter()
-                    .map(sdk::selected)
-                    .collect();
-                assert_eq!(offered, vec![vec!["Good".to_owned()]], "{version} {name}");
+                    .unwrap();
+                assert_eq!(
+                    seen.borrow().last().unwrap().header("x-good"),
+                    Some("shared")
+                );
             }
-            assert_eq!(seen.borrow().len(), 1);
+            let invalid = json!({"security":["Bad"],"credentials":{ORIGIN:{"Bad":"b"}}});
+            let error = call(&provider, &src, "/keyed", "get", &["{}"], Some(&invalid))
+                .await
+                .unwrap_err();
+            let offered: Vec<_> = sdk::alternatives(&challenge(&error))
+                .iter()
+                .map(sdk::selected)
+                .collect();
+            assert_eq!(
+                offered,
+                vec![
+                    vec!["Good".to_owned()],
+                    vec!["Good".to_owned(), "Same".to_owned()]
+                ]
+            );
+            let clash =
+                json!({"security":["Good","Same"],"credentials":{ORIGIN:{"Good":"g","Same":"s"}}});
+            let error = call(&provider, &src, "/keyed", "get", &["{}"], Some(&clash))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), "ERR_REFUSED");
+            assert_eq!(seen.borrow().len(), 3);
         }
     }
 }
@@ -278,7 +306,9 @@ async fn a_templated_target_that_expands_to_a_concrete_key_is_refused_before_any
                     "responses": {"204": {"description": "empty"}}
                 }},
                 "/pets/mine": {"get": {"responses": {"204": {"description": "empty"}}}},
-                "/pets/caf%C3%A9": {"get": {"responses": {"204": {"description": "empty"}}}}
+                "/pets/caf%C3%A9": {"get": {"responses": {"204": {"description": "empty"}}}},
+                "/pets/away": {"get": {"servers":[{"url":"https://another.example.test"}],
+                    "responses":{"204":{"description":"empty"}}}}
             }
         });
         let src = source(kind, &document, None);
@@ -290,6 +320,21 @@ async fn a_templated_target_that_expands_to_a_concrete_key_is_refused_before_any
                 "{version} {id}"
             );
         }
+        // A concrete sibling on a different declared server does not shadow the template.
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        let context = json!({"credentials": {ORIGIN: {"Token":"synthetic"}}});
+        call(
+            &provider,
+            &src,
+            "/pets/{id}",
+            "get",
+            &[r#"{"path":{"id":"away"}}"#],
+            Some(&context),
+        )
+        .await
+        .unwrap();
+        assert_eq!(seen.borrow()[0].target, format!("{ORIGIN}/pets/away"));
         // Another value is asked for the credential, then sent.
         let input = json!({"path": {"id": "rex"}}).to_string();
         assert_eq!(
@@ -914,5 +959,39 @@ async fn trace_sends_an_anonymous_request_and_refuses_sensitive_fields() {
             send(&src, "/echo", "trace", "{}").await.unwrap_err(),
             "ERR_REFUSED"
         );
+    }
+}
+
+#[tokio::test]
+async fn a_concrete_path_matches_only_at_its_elected_destination() {
+    for (server, location) in [
+        (
+            json!({"url":"https://{name}.example.test/v1","variables":{"name":{"default":"fields"}}}),
+            None,
+        ),
+        (
+            json!({"url":"/v1"}),
+            Some("https://fields.example.test/openapi.json"),
+        ),
+    ] {
+        for (literal, allowed) in [
+            ("https://elsewhere.example.test/v1", true),
+            ("https://fields.example.test/v1", false),
+        ] {
+            let mut doc = document("3.1.2");
+            doc["servers"] = json!([server]);
+            doc["paths"] = json!({
+                "/x/{id}":{"get":{"parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"string"}}],"responses":{"204":{"description":"ok"}}}},
+                "/x/new":{"get":{"servers":[{"url":literal}],"responses":{"204":{"description":"ok"}}}}
+            });
+            let result = send(
+                &source(KIND_31, &doc, location),
+                "/x/{id}",
+                "get",
+                r#"{"path":{"id":"new"}}"#,
+            )
+            .await;
+            assert_eq!(result.is_ok(), allowed, "{server} at {literal}: {result:?}");
+        }
     }
 }

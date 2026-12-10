@@ -86,7 +86,7 @@ const MEDIA_EXCLUDED_MESSAGE: &str = "The request body is required and declares 
 /// kind incorporates each rule but OA30-009, its own. A reason several rules decide names
 /// the one that applies to the target ([`analysis::unusable_parameter`]); the rule here is
 /// the first of them. With what the report says.
-const EXCLUSIONS: [(&str, &str, &str); 36] = [
+const EXCLUSIONS: &[(&str, &str, &str)] = &[
     (
         "deep-object-shape-unusable",
         "OA31-059",
@@ -97,7 +97,27 @@ const EXCLUSIONS: [(&str, &str, &str); 36] = [
         "OA31-059",
         "A required value cannot be sent under its declared style (OA31-059).",
     ),
+    (
+        "querystring-media-excluded",
+        "OA32-014",
+        "A whole query takes an application/x-www-form-urlencoded form (OA32-014).",
+    ),
+    (
+        analysis::QUERY_BODY_EXCLUDED,
+        "OA32-012",
+        "QUERY requires content and its media type (OA32-012). Declare a request body with a media type this kind can send.",
+    ),
     (MEDIA_EXCLUDED, "OA31-073", MEDIA_EXCLUDED_MESSAGE),
+    (
+        "additional-method-excluded",
+        "OA32-013",
+        "CONNECT establishes a tunnel and is excluded by OA32-013.",
+    ),
+    (
+        "request-representation-excluded",
+        "OA32-021",
+        "The required body has no representation this kind sends.",
+    ),
     (FORM_NON_OBJECT, "OA31-073", NON_OBJECT_MESSAGE),
     (
         "security-scheme-excluded",
@@ -142,17 +162,12 @@ const EXCLUSIONS: [(&str, &str, &str); 36] = [
     (
         "path-key-unusable",
         "OA31-091",
-        "The Paths key holds text the URL parser would change or reject, so no target URL built from it can be sent (OA31-091, OA31-093).",
+        "The Paths key has unmatched or nested braces. Correct its template expressions in the description (OA31-031, OA31-091).",
     ),
     (
         "path-dot-segment-unusable",
         "OA31-027",
         "The Paths key holds a dot segment or a backslash, which the URL parser would change, so its targets are unusable (OA31-027).",
-    ),
-    (
-        "path-template-ambiguous",
-        "OA31-027",
-        "Another Paths key equals this one once template names are disregarded, so both are unusable (OA31-027).",
     ),
     (
         "ambiguous-path-item-merge",
@@ -168,11 +183,6 @@ const EXCLUSIONS: [(&str, &str, &str); 36] = [
         "header-parameter-unusable",
         "OA31-104",
         "A required header parameter names a field the kind owns or a field a header parameter cannot use, or its name is not a token. The target is unusable (OA31-071, OA31-104, OA31-108).",
-    ),
-    (
-        "cookie-array-unusable",
-        "OA31-072",
-        "A required array cookie parameter cannot be sent as a single cookie pair (OA31-072).",
     ),
     (
         "cookie-parameter-unusable",
@@ -385,9 +395,13 @@ impl<T> OpenApi<T> {
             };
             let unit = &prepared.units[*index];
             let Some(raw) = binding.data().filter(|v| {
-                ["media", "partMedia", "responseMedia"]
+                ["media", "partMedia", "responseMedia", "arrayFormat"]
                     .iter()
                     .any(|name| v.get(name).is_some())
+                    || projections[*index]
+                        .as_ref()
+                        .and_then(|p| p.as_ref().ok())
+                        .is_some_and(|p| p.data.get("arrayFormat").is_some())
             }) else {
                 continue;
             };
@@ -407,15 +421,18 @@ impl<T> OpenApi<T> {
                 continue;
             };
             let default = projections[*index].as_ref().and_then(|p| p.as_ref().ok());
-            let body = renamed || projects_authored_body(&mut data, profile, default);
+            let body = renamed
+                || projects_authored_body(&mut data, profile, default)
+                || data.array_format.map(|a| a.text())
+                    != default
+                        .and_then(|p| p.data.get("arrayFormat"))
+                        .map(|a| a.text());
             let response = data.response_media.as_ref().filter(|choice| {
                 let written = default
                     .and_then(|p| p.data.get("responseMedia"))
                     .and_then(|m| m.as_str());
                 written != Some(choice.canonical().as_str())
-                    && !default.is_some_and(|p| {
-                        p.shared_response && profile.responses.matches_success_content(choice)
-                    })
+                    && !default.is_some_and(|p| p.shared_response)
                     && profile.responses.matches_success_content(choice)
             });
             if !body && response.is_none() {
@@ -428,6 +445,7 @@ impl<T> OpenApi<T> {
                     (
                         b.media.map(str::to_owned),
                         b.part_media.map(|p| p.text().to_owned()),
+                        b.array_format.map(|p| p.text().to_owned()),
                     )
                 }),
                 response.map(crate::media::Media::canonical),
@@ -1377,11 +1395,23 @@ impl<'a> Pull<'a> {
             let mut notices = Vec::new();
             let mut cookie_context = None;
             let mut entry = match target {
-                targets::Bound::Unrecognized => unmatched(
-                    "binding-data-unrecognized",
-                    "The binding's data is not a target of this kind.",
-                    Remedy::binding_data(""),
-                )?,
+                targets::Bound::Unrecognized => {
+                    if let Some(raw) = binding.data()
+                        && let Ok(data) =
+                            BindingData::for_kind(raw.view(), self.prepared.graph.kind)
+                        && data.additional
+                        && let crate::stop::Stop::Refused(why) =
+                            self.prepared.additional_method(data.path, data.method)
+                    {
+                        unassessed(why.code(), why.cause(), why.remedy().clone())?
+                    } else {
+                        unmatched(
+                            "binding-data-unrecognized",
+                            "The binding's data is not a target of this kind.",
+                            Remedy::binding_data(""),
+                        )?
+                    }
+                }
                 targets::Bound::Absent => self.absent(
                     &binding,
                     candidates.remove(binding.key()).unwrap_or_default(),
@@ -1458,10 +1488,21 @@ impl<'a> Pull<'a> {
                         notices.push(deprecation_notice(unit, true)?);
                     }
                     if let Some(Ok(projection)) = &self.projections[index] {
+                        let proposal = entry
+                            .get("proposal")
+                            .map(|json| {
+                                JsonValue::parse_with_limits(&json.0, crate::admitted_json_limits())
+                            })
+                            .transpose()
+                            .map_err(limit)?;
+                        let held = binding.data();
+                        let effective = proposal
+                            .as_ref()
+                            .and_then(|p| p.get("data"))
+                            .or_else(|| held.as_ref().map(JsonValue::view));
                         if let Ok(profile) = unit.pull_profile()
-                            && let Some(data) = binding.data()
-                            && let Ok(data) = BindingData::read(data.view())
-                            && let Some(map) = data.input
+                            && let Some(map) = effective.and_then(|data| data.get("input"))
+                            && map.kind() == JsonKind::Object
                             && !generated_map(map, projection, profile)
                             && let Some(notice) = self.unmapped_parameters(map, profile)?
                         {
@@ -1503,7 +1544,16 @@ impl<'a> Pull<'a> {
                                             .and_then(crate::media::Media::parse)
                                             .is_some_and(|m| m.is("application", "json"))
                                     });
-                            if wildcard_json {
+                            if wildcard_json
+                                || matches!(
+                                    *code,
+                                    "paths-key-components"
+                                        | "content-key-ignored"
+                                        | "response-media-excluded"
+                                        | "form-item-not-sendable"
+                                        | "form-dynamic-member-excluded"
+                                )
+                            {
                                 notices.push(object(BTreeMap::from([
                                     ("code", text(&crate::qualified(code))?),
                                     ("message", text(message)?),
@@ -1534,13 +1584,8 @@ impl<'a> Pull<'a> {
                             .iter()
                             .find(|(code, _, _)| *code == "response-media-chosen");
                         if (!projection.part_choices.is_empty() || response_note.is_some())
-                            && let Some(proposal) = entry.get("proposal")
+                            && let Some(proposal) = &proposal
                         {
-                            let proposal = JsonValue::parse_with_limits(
-                                &proposal.0,
-                                crate::admitted_json_limits(),
-                            )
-                            .map_err(limit)?;
                             let proposed = proposal.get("data");
                             let original = binding.data();
                             if let Some((code, message, remedy)) = response_note
@@ -1988,7 +2033,9 @@ impl<'a> Pull<'a> {
             return Ok(None);
         }
         let (path, method) = unit.target();
-        let Some(fixed) = targets::rename_slots(&raw, &original, path, method, false)? else {
+        let Some(fixed) =
+            targets::rename_slots(&raw, &original, path, method, unit.additional(), false)?
+        else {
             return Ok(None);
         };
         let mut data = BindingData::read(fixed.view()).expect("retargeted binding");
@@ -2224,6 +2271,23 @@ impl<'a> Pull<'a> {
             }
             None => unreachable!("every available profile has a projection attempt"),
         };
+        if body_slot.is_some()
+            && data
+                .input
+                .is_some_and(|m| generated_map(m, projection, profile))
+            && projection.losses.contains(&projection::BODY_LOSS)
+            && form_choice.is_none()
+        {
+            let reason = projection
+                .body_reason
+                .as_deref()
+                .unwrap_or("Pull cannot represent the saved request body.");
+            return unassessed(
+                projection::BODY_LOSS,
+                reason,
+                Remedy::implementation("the declared request body"),
+            );
+        }
         let mut proposal = Proposal {
             form_choice,
             ..Proposal::default()
@@ -2281,7 +2345,10 @@ impl<'a> Pull<'a> {
                         if keep_media { data.media } else { chosen },
                     ),
                 )?;
-                Some(JsonValue::parse(fixed).map_err(limit)?)
+                Some(
+                    JsonValue::parse_with_limits(fixed, crate::admitted_json_limits())
+                        .map_err(limit)?,
+                )
             }
             targets::Identity::Template | targets::Identity::OperationId => {
                 let (path, method) = unit.target();
@@ -2290,6 +2357,7 @@ impl<'a> Pull<'a> {
                     &data,
                     path,
                     method,
+                    unit.additional(),
                     matches!(identity, targets::Identity::Template),
                 )?
                 else {
@@ -2706,7 +2774,8 @@ Remedy::binding_data("/responseMedia"),
             None
         } else {
             repair(&moves).filter(|fixed| {
-                let Ok(value) = JsonValue::parse(fixed) else {
+                let Ok(value) = JsonValue::parse_with_limits(fixed, crate::admitted_json_limits())
+                else {
                     return false;
                 };
                 BindingData::read(value.view()).is_ok_and(|data| {
@@ -2819,7 +2888,6 @@ Remedy::binding_data("/responseMedia"),
             }
             _ => {}
         }
-        let anew = proposal.data.is_some() && !output;
         let around = if side.whole {
             Some(Around::Unjudged(BTreeSet::new()))
         } else if side.unjudged.is_empty() {
@@ -2842,10 +2910,6 @@ Remedy::binding_data("/responseMedia"),
                 },
             ))
         };
-        let preserves_body = side
-            .unjudged
-            .values()
-            .any(|why| matches!(why, Why::NonObjectForm { .. }));
         let (text, refs) = match around {
             None => {
                 let value = renamed_value.unwrap_or_else(|| side.value.clone());
@@ -2874,7 +2938,7 @@ Remedy::binding_data("/responseMedia"),
                 );
                 return Ok((kept, false));
             }
-            Some(Around::Unjudged(kept)) if !anew || preserves_body => {
+            Some(Around::Unjudged(kept)) => {
                 if !notes.is_empty() {
                     proposal.unassessed(
                         "comparison-around-members-unavailable",
@@ -2910,10 +2974,6 @@ Remedy::binding_data("/responseMedia"),
                 }
                 return Ok((leaves.into_iter().chain(kept).collect(), false));
             }
-            Some(Around::Unjudged(_)) => (
-                side.text.to_string(),
-                through::refs(side.value.view(), &self.relocated),
-            ),
             Some(Around::Differs(text, refs)) => {
                 for (reason, message, remedy) in notes {
                     proposal.unassessed(reason, message, remedy);
@@ -2972,13 +3032,15 @@ Remedy::binding_data("/responseMedia"),
         };
         through::charge(&self.sides, offered.len() + held.len())?;
         let parse = |text: &str| {
-            JsonValue::parse(text.as_bytes()).map_err(|_| {
-                Error::new(
-                    ErrorKind::Limit,
-                    "pull-result-limit",
-                    crate::Remedy::implementation_limit("result_bytes"),
-                )
-            })
+            JsonValue::parse_with_limits(text.as_bytes(), crate::admitted_json_limits()).map_err(
+                |_| {
+                    Error::new(
+                        ErrorKind::Limit,
+                        "pull-result-limit",
+                        crate::Remedy::implementation_limit("result_bytes"),
+                    )
+                },
+            )
         };
         let mut offered = parse(&offered)?;
         let held = self.original.schema(parse(&held)?);
@@ -3100,7 +3162,7 @@ Remedy::binding_data("/responseMedia"),
             };
             through::charge(&self.sides, old.len().saturating_add(new.len()))?;
             let parse = |s: String| {
-                JsonValue::parse(s).map_err(|_| {
+                JsonValue::parse_with_limits(s, crate::admitted_json_limits()).map_err(|_| {
                     Error::new(
                         ErrorKind::Limit,
                         "pull-result-limit",
@@ -3344,6 +3406,11 @@ Remedy::binding_data("/responseMedia"),
                     projection::DEFAULT_ONLY
                         | projection::DEFAULT_RESPONSE
                         | "wildcard-response-json"
+                        | "paths-key-components"
+                        | "content-key-ignored"
+                        | "response-media-excluded"
+                        | "form-item-not-sendable"
+                        | "form-dynamic-member-excluded"
                 ) {
                     entries.push(object(BTreeMap::from([
                         ("reasonCode", text(&crate::qualified(code))?),
@@ -3733,20 +3800,35 @@ Remedy::binding_data("/responseMedia"),
             details.insert("partMediaRequired", Json::boolean(true));
         }
         details.insert("target", text(&unit.source_ref)?);
-        if let Some(class) = unit
+        let class = unit
             .pull_profile()
             .err()
             .filter(|failure| failure.code == reason)
             .and_then(|failure| failure.class)
-        {
+            .or_else(|| {
+                matches!(reason, "request-media-unchosen" | MEDIA_UNUSABLE)
+                    .then_some(crate::RefusalClass::Unusable)
+            });
+        if let Some(class) = class {
             details.insert("class", text(class.as_str())?);
         }
         details.insert("remedy", Json::serde(&remedy.details()));
         let mut entry = BTreeMap::from([
             (
                 "status",
-                text(if excluded.is_some() {
+                text(if excluded.is_some() && reason != MEDIA_UNUSABLE {
                     "excluded"
+                } else if class == Some(crate::RefusalClass::Unusable)
+                    && reason != "security-unimplemented"
+                    && !details.contains_key("inventory")
+                    && (reason != "request-media-unchosen"
+                        || unit
+                            .pull_profile()
+                            .ok()
+                            .and_then(|profile| profile.body.as_ref())
+                            .is_some_and(|body| body.sole_malformed))
+                {
+                    "invalid"
                 } else {
                     "implementation-unsupported"
                 })?,
@@ -3909,8 +3991,8 @@ Remedy::binding_data("/responseMedia"),
             check(self.control)?;
             let scope = match units.as_slice() {
                 [one] => {
-                    let (path, method) = one.target();
-                    format!("{} {path}", method.to_ascii_uppercase())
+                    let (path, _) = one.target();
+                    format!("{} {path}", one.operation.method().as_str())
                 }
                 many => format!("{} operations", many.len()),
             };
@@ -4077,6 +4159,13 @@ Remedy::binding_data("/responseMedia"),
             }
             work.extend(leaves.into_iter().map(|key| (key.clone(), key)));
             let entry = match verdict {
+                Verdict::Different if relocated.lossy => unassessed(
+                    "schema-contract-not-projected",
+                    &relocated.needs.sentence().unwrap_or_else(|| {
+                        "Pull cannot represent all constraints of the held schema.".into()
+                    }),
+                    Remedy::implementation("the declared schema constraints"),
+                )?,
                 Verdict::Same => BTreeMap::from([("status", text("current")?)]),
                 Verdict::Unassessed => unassessed(
                     "comparison-unavailable",
@@ -4195,6 +4284,83 @@ Remedy::binding_data("/responseMedia"),
             ]))?;
             self.charge(&entry)?;
             self.omitted.push(entry);
+        }
+        if self.prepared.kind == crate::Kind::OpenApi32 {
+            for (path, raw) in paths.iter().flat_map(|p| p.members().into_iter().flatten()) {
+                if raw.get("additionalOperations").is_none() && raw.get("$ref").is_none() {
+                    continue;
+                }
+                check(self.control)?;
+                let pointer = format!("/paths/{}", crate::request::pointer_token(path));
+                let Ok(item) = self
+                    .prepared
+                    .document
+                    .protocol_at(
+                        &pointer,
+                        dynamic_openapi_client::graph::ReferenceKind::PathItem,
+                    )
+                    .and_then(|site| self.prepared.document.resolve_protocol(&site))
+                else {
+                    continue;
+                };
+                for layer in item.chain {
+                    let Some(methods) = layer.get("additionalOperations") else {
+                        continue;
+                    };
+                    for (name, operation) in methods.members().into_iter().flatten() {
+                        let (code, message) =
+                            match dynamic_openapi_client::inspect::Method::from_token(name) {
+                                Ok(dynamic_openapi_client::inspect::Method::Extension(_))
+                                    if operation.members().is_some() =>
+                                {
+                                    continue;
+                                }
+                                Ok(dynamic_openapi_client::inspect::Method::Extension(_)) => (
+                                    "additional-operation-unusable",
+                                    format!(
+                                        "The additional method {} must declare an Operation Object (OA32-013).",
+                                        crate::stop::quoted(name)
+                                    ),
+                                ),
+                                Ok(_) => (
+                                    "additional-method-reserved",
+                                    format!(
+                                        "The additional method {} belongs to the fixed Path Item field {} (OA32-013).",
+                                        crate::stop::quoted(name),
+                                        crate::stop::quoted(&name.to_ascii_lowercase())
+                                    ),
+                                ),
+                                Err(_) => (
+                                    "additional-method-malformed",
+                                    format!(
+                                        "The additional method {} is not an HTTP method token (OA32-013).",
+                                        crate::stop::quoted(name)
+                                    ),
+                                ),
+                            };
+                        let remedy = Remedy::description(operation.location().pointer);
+                        let target = format!(
+                            "{pointer}/additionalOperations/{}",
+                            crate::request::pointer_token(name)
+                        );
+                        let entry = object(BTreeMap::from([
+                            ("status", text("invalid")?),
+                            ("reasonCode", text(&crate::qualified(code))?),
+                            ("message", remedy_message(&message, &remedy)?),
+                            (
+                                "details",
+                                object(BTreeMap::from([
+                                    ("target", text(&target)?),
+                                    ("class", text("unusable")?),
+                                    ("remedy", Json::serde(&remedy.details())),
+                                ]))?,
+                            ),
+                        ]))?;
+                        self.charge(&entry)?;
+                        self.omitted.push(entry);
+                    }
+                }
+            }
         }
         for name in &self.prepared.webhooks {
             let target = format!("/webhooks/{}", crate::request::pointer_token(name));
@@ -4378,17 +4544,6 @@ fn explain_with_resources(
                 ));
             }
         }
-        "path-template-ambiguous" => {
-            if let Some(paths) = &unit.conflicting_paths {
-                return Ok((
-                    Message::from("The Paths keys ").part(paths).fixed(concat!(
-                        " are equal once template names are disregarded. No binding ",
-                        "can call these paths (OA31-027).",
-                    )),
-                    needs,
-                ));
-            }
-        }
         "path-dot-segment-unusable" => {
             let path = operation.path();
             let cause = if path.contains('\\') {
@@ -4428,23 +4583,6 @@ fn explain_with_resources(
                 && let Some(said) = analysis::unmatched_template(operation.path(), &d.parameters)
             {
                 return Ok((said, needs));
-            }
-        }
-        "cookie-array-unusable" => {
-            if let Ok(d) = operation.describe()
-                && let Some(param) = d
-                    .parameters
-                    .iter()
-                    .find(|p| p.required() && analysis::array_cookie(document, prepared.kind, p))
-            {
-                return Ok((
-                    Message::from("The required cookie parameter ")
-                        .value(crate::stop::quoted(param.name()))
-                        .fixed(
-                            " is an array and cannot be sent as a single cookie pair (OA31-072).",
-                        ),
-                    Default::default(),
-                ));
             }
         }
         "response-media-key-unusable" => {
@@ -4585,10 +4723,7 @@ pub(crate) fn profile_remedy(unit: &analysis::Unit, reason: &str) -> Remedy {
         return remedy.clone();
     }
     let pointer = match reason {
-        "path-key-unusable"
-        | "path-template-ambiguous"
-        | "path-dot-segment-unusable"
-        | "ambiguous-path-item-merge" => unit
+        "path-key-unusable" | "path-dot-segment-unusable" | "ambiguous-path-item-merge" => unit
             .source_ref
             .rsplit_once('/')
             .map_or(unit.source_ref.as_str(), |(path, _)| path)
@@ -4600,6 +4735,14 @@ pub(crate) fn profile_remedy(unit: &analysis::Unit, reason: &str) -> Remedy {
         analysis::PARAMETER_REPEATED => {
             format!("{}/parameters", unit.source_ref)
         }
+        analysis::QUERY_BODY_EXCLUDED => {
+            return Remedy::description(format!(
+                "{}/requestBody",
+                unit.operation.value().location().pointer
+            ))
+            .stated();
+        }
+        "request-media-empty" => format!("{}/requestBody/content", unit.source_ref),
         "request-media-unchosen" => return Remedy::binding_data("/media").stated(),
         "server-profile-unimplemented" => {
             return Remedy::implementation("the declared server profile");
@@ -4612,9 +4755,6 @@ pub(crate) fn profile_remedy(unit: &analysis::Unit, reason: &str) -> Remedy {
         }
         "request-media-unimplemented" => {
             return Remedy::implementation("the declared request media");
-        }
-        "literal-unicode-path-unimplemented" => {
-            return Remedy::description(unit.source_ref.clone());
         }
         _ => unit
             .operation
@@ -4642,7 +4782,11 @@ pub(crate) fn profile_message(reason: &str) -> &'static str {
 
 /// The reasons a kind rule or this implementation may give for leaving a target out, with
 /// what the report says of each.
-const KIND_RULES: [(&str, &str); 4] = [
+const KIND_RULES: [(&str, &str); 5] = [
+    (
+        "request-media-empty",
+        "The required request body declares no content key. Add a media type to its content map (OA31-033).",
+    ),
     (
         "operation-description-unavailable",
         "This implementation could not read a declaration the operation depends on.",
@@ -4675,7 +4819,8 @@ fn stale_said(
 ) -> String {
     let mut said = Vec::new();
     if let Some(data) = &proposal.data
-        && let Ok(new) = JsonValue::parse(data.as_bytes())
+        && let Ok(new) =
+            JsonValue::parse_with_limits(data.as_bytes(), crate::admitted_json_limits())
     {
         said.push(data_changes(raw, new.view(), identity));
         for (name, choice) in part_entries(raw.get("partMedia")) {
@@ -4710,7 +4855,8 @@ fn stale_said(
         ("output", &proposal.output, operation.output()),
     ] {
         if let Some(schema) = schema
-            && let Ok(new) = JsonValue::parse(schema.as_bytes())
+            && let Ok(new) =
+                JsonValue::parse_with_limits(schema.as_bytes(), crate::admitted_json_limits())
         {
             said.push(schema_changes(side, existing.as_ref(), new.view(), control));
         }
@@ -4759,7 +4905,7 @@ fn data_changes(old: JsonRef<'_>, new: JsonRef<'_>, identity: targets::Identity)
         .into_iter()
         .collect();
     let mut parts = Vec::new();
-    let members: Vec<String> = ["media", "partMedia", "responseMedia"]
+    let members: Vec<String> = ["media", "partMedia", "responseMedia", "arrayFormat"]
         .into_iter()
         .filter(|m| !same(old.get(m), new.get(m)))
         .map(str::to_owned)
@@ -4899,14 +5045,14 @@ fn body_loss_notice(
 }
 
 fn deprecation_notice(unit: &analysis::Unit, include_target: bool) -> Result<Json, Error> {
-    let (path, method) = unit.target();
+    let (path, _) = unit.target();
     let mut notice = BTreeMap::from([
         ("code", text(&crate::qualified("deprecated-operation"))?),
         (
             "message",
             text(&format!(
                 "The source marks {} {path} deprecated.",
-                method.to_ascii_uppercase()
+                unit.operation.method().as_str()
             ))?,
         ),
     ]);
@@ -5191,7 +5337,7 @@ fn meaningful(data: JsonRef<'_>, media: bool, response_media: bool) -> Result<Js
         out.push_str(member.value.text());
     }
     out.push('}');
-    JsonValue::parse(out).map_err(|_| {
+    JsonValue::parse_with_limits(out, crate::admitted_json_limits()).map_err(|_| {
         Error::new(
             ErrorKind::Limit,
             "result-limit",
@@ -5310,7 +5456,9 @@ fn changes_part_projection(
     let Some(body) = &profile.body else {
         return false;
     };
-    let Ok(authored) = JsonValue::parse(part_media_data(parts).text()) else {
+    let Ok(authored) =
+        JsonValue::parse_with_limits(part_media_data(parts).text(), crate::admitted_json_limits())
+    else {
         return true;
     };
     let original = body.projected(media);
@@ -5466,6 +5614,18 @@ fn wire(
         }
         (media, _) => media,
     };
+    let formats = crate::formats::proposed(profile, media, Some(data), &mut Vec::new());
+    let formatted = formats.as_ref().and_then(|value| {
+        JsonValue::parse_with_limits(value.text(), crate::admitted_json_limits()).ok()
+    });
+    changed |= match (raw.get("arrayFormat"), formatted.as_ref()) {
+        (Some(old), Some(new)) => old.to_owned().semantic_eq(new) != Some(true),
+        (None, None) => false,
+        _ => true,
+    };
+    if let Some(formats) = formats {
+        members.push(("arrayFormat".into(), formats));
+    }
     if content {
         let parts = part_media_for_pull(data, projection, profile, media);
         changed |= part_entries(data.part_media).collect::<PartMedia<'_>>() != parts;
@@ -5489,6 +5649,7 @@ fn wire(
         };
         match name {
             "media" => {}
+            "arrayFormat" => {}
             "partMedia" if content => {}
             "responseMedia" if !keep_response => {}
             "input" => {
@@ -5512,7 +5673,8 @@ fn wire(
 
 /// Check a proposed repair under the same binding and target rules as invocation.
 fn checked_repair(data: &str, profile: &analysis::Profile) -> Result<JsonValue, (Message, Remedy)> {
-    let value = JsonValue::parse(data).map_err(|error| {
+    let limits = crate::admitted_json_limits();
+    let value = JsonValue::parse_with_limits(data, limits).map_err(|error| {
         let setting = match error.code() {
             "byte-limit" => "JsonLimits.max_bytes",
             "depth-limit" => "JsonLimits.max_depth",
@@ -5524,7 +5686,6 @@ fn checked_repair(data: &str, profile: &analysis::Profile) -> Result<JsonValue, 
                 );
             }
         };
-        let limits = openbindings::JsonLimits::default();
         let (maximum, unit) = match setting {
             "JsonLimits.max_bytes" => (limits.max_bytes, " bytes of JSON"),
             "JsonLimits.max_depth" => (limits.max_depth, " nested JSON containers"),
@@ -5797,6 +5958,8 @@ fn projection_notice_remedy(unit: &analysis::Unit, code: &str, caller_base_url: 
         "response-media-chosen" => Remedy::binding_data("/responseMedia").stated(),
         "relative-server-url" if caller_base_url => Remedy::context("/server/baseUrl"),
         "relative-server-url" => Remedy::description("/servers"),
+        "paths-key-components" | "path-template-shared" => Remedy::description("/paths"),
+        "content-key-ignored" => Remedy::description(unit.source_ref.clone()),
         "response-key-ignored" => Remedy::description(format!("{}/responses", unit.source_ref)),
         "text-body-type" => Remedy::description(format!("{}/requestBody/content", unit.source_ref)),
         "parameter-bound-as-constant" => Remedy::binding_data("/input"),
@@ -5809,6 +5972,19 @@ fn input_notice(
     data: JsonRef<'_>,
     field: &'static str,
 ) -> Result<Json, Error> {
+    if note.code == "deep-object-reading" {
+        let mut entry = BTreeMap::from([
+            (field, text(&crate::qualified(note.code))?),
+            ("message", text(&note.message)?),
+        ]);
+        if let Some(pointer) = input_pointer(note, data) {
+            entry.insert(
+                "details",
+                object(BTreeMap::from([("inputPointer", text(&pointer)?)]))?,
+            );
+        }
+        return object(entry);
+    }
     let pointer = input_pointer(note, data);
     let remedy = match note.code {
         "form-part-media-required" => Remedy::binding_data(format!(
@@ -5816,6 +5992,9 @@ fn input_notice(
             crate::request::pointer_token(&note.name)
         ))
         .stated(),
+        "parameter-supplied-or-ignored" | "deep-object-reading" | "parameter-credential" => {
+            Remedy::binding_data("/input")
+        }
         "form-member-not-sendable" => {
             Remedy::implementation("the declared form member's serialization")
         }

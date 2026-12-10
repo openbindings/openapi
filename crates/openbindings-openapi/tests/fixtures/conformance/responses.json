@@ -8191,6 +8191,9 @@
       "input": {
        "path": {
         "taskId": "id"
+       },
+       "query": {
+        "fields": "fields"
        }
       },
       "failure": [
@@ -8338,6 +8341,9 @@
       "input": {
        "path": {
         "taskId": "id"
+       },
+       "query": {
+        "fields": "fields"
        }
       },
       "failure": [
@@ -8711,6 +8717,9 @@
       "input": {
        "path": {
         "taskId": "id"
+       },
+       "query": {
+        "fields": "fields"
        }
       },
       "failure": [
@@ -8856,6 +8865,9 @@
       "input": {
        "path": {
         "taskId": "id"
+       },
+       "query": {
+        "fields": "fields"
        }
       },
       "failure": "$status = 404 ? {'found': false}"
@@ -10025,5 +10037,337 @@
    "valuesJson": []
   },
   "expectedRequestsSent": 1
+ },
+ {
+  "id": "S107",
+  "case": "When only error responses declare usable media, the received success type determines the value",
+  "rules": [
+   "OA31-105",
+   "OA31-118",
+   "OA31-121"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "get": {
+          "responses": {
+           "200": {
+            "description": "Items",
+            "content": {
+             "results": {}
+            }
+           },
+           "400": {
+            "description": "Problem",
+            "content": {
+             "application/json": {}
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "get"
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "close": true
+   }
+  ],
+  "context": {},
+  "responses": [
+   {
+    "status": 200,
+    "headers": [
+     [
+      "Content-Type",
+      "application/octet-stream"
+     ]
+    ],
+    "bodyHex": "00ff"
+   }
+  ],
+  "expected": {
+   "outcome": "success",
+   "code": null,
+   "valuesJson": [
+    "\"AP8=\""
+   ]
+  }
+ },
+ {
+  "id": "S108",
+  "case": "A 401 to a key supplied as input requires no context, which could not replace it",
+  "rules": [
+   "OA31-098",
+   "OA31-124"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "get": {
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          },
+          "security": [
+           {
+            "api_key": []
+           }
+          ],
+          "parameters": [
+           {
+            "name": "key",
+            "in": "query",
+            "required": true,
+            "schema": {
+             "type": "string"
+            }
+           }
+          ]
+         }
+        }
+       },
+       "components": {
+        "securitySchemes": {
+         "api_key": {
+          "type": "apiKey",
+          "in": "query",
+          "name": "key"
+         },
+         "api_token": {
+          "type": "apiKey",
+          "in": "query",
+          "name": "token"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "get"
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "valueJson": "{\"query\":{\"key\":\"wrong\"}}"
+   },
+   {
+    "close": true
+   }
+  ],
+  "context": {},
+  "responses": [
+   {
+    "status": 401,
+    "headers": [],
+    "bodyHex": ""
+   }
+  ],
+  "expected": {
+   "outcome": "unsuccessful",
+   "code": "openbindings.openapi.status",
+   "valuesJson": []
+  }
+ },
+ {
+  "id": "S109",
+  "case": "A 401 to a key supplied as input offers only the alternative whose credential can still change",
+  "rules": [
+   "OA31-098",
+   "OA31-124",
+   "OA31-130"
+  ],
+  "obi": {
+   "openbindings": "0.2.0",
+   "operations": {
+    "call": {
+     "input": true,
+     "output": true
+    }
+   },
+   "sources": {
+    "api": {
+     "kind": "openbindings.openapi-3.1@1",
+     "data": {
+      "document": {
+       "openapi": "3.1.2",
+       "info": {
+        "title": "Fixture",
+        "version": "1"
+       },
+       "servers": [
+        {
+         "url": "https://api.example"
+        }
+       ],
+       "paths": {
+        "/items": {
+         "get": {
+          "responses": {
+           "200": {
+            "description": "Fixture response"
+           }
+          },
+          "security": [
+           {
+            "a": []
+           },
+           {
+            "b": []
+           }
+          ],
+          "parameters": [
+           {
+            "name": "k",
+            "in": "query",
+            "required": false,
+            "schema": {
+             "type": "string"
+            }
+           }
+          ]
+         }
+        }
+       },
+       "components": {
+        "securitySchemes": {
+         "a": {
+          "type": "apiKey",
+          "in": "query",
+          "name": "k"
+         },
+         "b": {
+          "type": "apiKey",
+          "in": "header",
+          "name": "X-B"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "bindings": {
+    "call.api": {
+     "operation": "call",
+     "source": "api",
+     "data": {
+      "path": "/items",
+      "method": "get"
+     }
+    }
+   }
+  },
+  "inputEvents": [
+   {
+    "valueJson": "{\"query\":{\"k\":\"wrong\"}}"
+   },
+   {
+    "close": true
+   }
+  ],
+  "context": {},
+  "responses": [
+   {
+    "status": 401,
+    "headers": [
+     [
+      "WWW-Authenticate",
+      "Basic realm=\"Untrusted fixture text\""
+     ],
+     [
+      "Content-Type",
+      "application/json"
+     ]
+    ],
+    "bodyHex": "7b"
+   }
+  ],
+  "expected": {
+   "outcome": "contextRequired",
+   "code": "CONTEXT_REQUIRED",
+   "valuesJson": [],
+   "requires": {
+    "credentialOrigin": "https://api.example",
+    "securityChoices": [
+     [
+      "b"
+     ]
+    ],
+    "credentialSchemes": [
+     "b"
+    ],
+    "responseDerivedData": false,
+    "credentialDerivedData": false
+   }
+  }
  }
 ]

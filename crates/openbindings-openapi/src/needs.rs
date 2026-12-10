@@ -112,6 +112,24 @@ impl Needs {
                 .fixed(" at ")
                 .value(pointer)
                 .fixed(" needs a resource the source did not supply (OA31-016, OA31-020).")
+        } else if let Some(
+            dynamic_openapi_client::diagnostics::DiagnosticReason::IdentityCollision { previous },
+        ) = diagnostic.reason()
+        {
+            Message::from("The schema identifier ")
+                .value(crate::stop::quoted(&display_uri(spelling)))
+                .fixed(" referenced at ")
+                .value(pointer)
+                .fixed(" is declared at both ")
+                .value(crate::stop::quoted(&previous.location().pointer))
+                .fixed(" and ")
+                .value(crate::stop::quoted(
+                    &diagnostic
+                        .location()
+                        .expect("located duplicate identity")
+                        .pointer,
+                ))
+                .fixed(" (OA32-010).")
         } else if diagnostic.code() == Code::MissingResourceBase {
             let resource = spelling.split('#').next().unwrap_or_default();
             if !resource.is_empty() {
@@ -140,6 +158,10 @@ impl Needs {
         kind: Kind,
     ) {
         let reference = edge.authored();
+        if diagnostic.code() == Code::IdentityCollision {
+            self.note(diagnostic, Some(&reference));
+            return;
+        }
         let schema = edge.source();
         let spelling = reference.as_str().unwrap_or_default();
         let root = schema.schema_resource_root();
@@ -158,7 +180,7 @@ impl Needs {
                 spelling.split('#').next().unwrap_or_default(),
             ));
         }
-        if kind == Kind::OpenApi31
+        if kind != Kind::OpenApi30
             && spelling.starts_with('#')
             && let Some(fragment) = fluent_uri::UriRef::parse(spelling)
                 .ok()
@@ -181,7 +203,7 @@ impl Needs {
                         "(OA31-019).",
                     )),
             );
-        } else if kind == Kind::OpenApi31
+        } else if kind != Kind::OpenApi30
             && spelling.starts_with('#')
             && root.get("$id").is_some()
             && let Some(base) = schema.effective_base()

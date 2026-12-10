@@ -133,6 +133,45 @@ async fn check(case: Case<'_>) {
     }
 }
 
+/// Supply the context that the ordering test withholds and inspect the request that is sent.
+async fn recorded(doc: &Value, binding: &Value, input: &str) -> wire::Wire {
+    let seen = Seen::default();
+    let host = OpenApi::default().with_transport(host(seen.clone()));
+    let context =
+        json!({"server":{"baseUrl":ORIGIN},"credentials":{ORIGIN:{"Token":"test-token"}}});
+    wire::call_bound(
+        &host,
+        &wire::source(kind_of(doc), doc, None),
+        binding,
+        &[input],
+        Some(&context),
+    )
+    .await
+    .unwrap();
+    assert_eq!(seen.borrow().len(), 1);
+    seen.borrow_mut().pop().unwrap()
+}
+
+async fn encoded_part(doc: &Value, input: &str, media_branch: bool) {
+    let wire = recorded(doc, &json!({"path":"/upload","method":"post"}), input).await;
+    let boundary = wire
+        .header("content-type")
+        .unwrap()
+        .split_once("boundary=")
+        .unwrap()
+        .1;
+    let media_headers = if media_branch {
+        "; filename=\"blob\"\r\nContent-Type: application/octet-stream"
+    } else {
+        ""
+    };
+    assert_eq!(
+        wire.body.as_deref().unwrap(),
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"v\"{media_headers}\r\nContent-Transfer-Encoding: base64\r\n\r\nAAE=\r\n--{boundary}--\r\n"
+        )
+    );
+}
 /// The kind a document's `openapi` version names.
 fn kind_of(document: &Value) -> &'static str {
     if document["openapi"]
@@ -174,13 +213,7 @@ fn query(parameters: Value) -> Value {
 
 #[tokio::test]
 async fn a_query_style_combination_oas_marks_not_applicable_is_refused_before_any_challenge() {
-    // OA31-059: `deepObject` without `explode`, and `spaceDelimited` or `pipeDelimited`
-    // exploded, have no serialization; neither does `deepObject` under a parameter name
-    // holding a bracket, its delimiter's written form (OA31-067). Known from the description,
-    // a required such parameter makes the target unusable, and a value for an optional one
-    // cannot be sent. The `n/a` combinations are an exclusion of the kinds (OA31-132), so a
-    // pull reports such a target excluded under OA31-059; the bracket is a pin of what
-    // cannot be sent, no exclusion.
+    // Undefined delimiter styles need a binding election before context (OA31-059).
     let styles = [
         json!({"style": "deepObject"}),
         json!({"style": "deepObject", "explode": false}),
@@ -203,82 +236,66 @@ async fn a_query_style_combination_oas_marks_not_applicable_is_refused_before_an
                 query(json!([parameter("f", true)])),
                 None,
             );
-            check(Case {
-                name: &format!("{ask:?} required {style}"),
-                document: required.clone(),
-                binding: json!({"path": "/items", "method": "get"}),
-                context: None,
-                refused: Some(r#"{"query":{"f":{"a":"1"}}}"#),
-                challenged: None,
-                reason: "parameter-style-unusable",
-                every_input: true,
-            })
-            .await;
-            assert_eq!(
-                omitted(&required).await,
-                [(
-                    "/paths/~1items/get".to_owned(),
-                    "openbindings.openapi.parameter-style-unusable".to_owned()
-                )],
-                "{ask:?} {style}"
-            );
-            let entry = omission(&required, "/paths/~1items/get").await;
-            assert_eq!(entry["status"], "excluded", "{ask:?} {style}");
-            assert_eq!(entry["rule"], "OA31-059", "{ask:?} {style}");
-            let optional = document(
-                ask,
-                "/items",
-                "get",
-                query(
-                    json!([parameter("f", false), {"name": "g", "in": "query", "schema": {"type": "string"}}]),
-                ),
-                None,
-            );
-            check(Case {
-                name: &format!("{ask:?} optional {style}"),
-                document: optional.clone(),
-                binding: json!({"path": "/items", "method": "get"}),
-                context: None,
-                refused: Some(r#"{"query":{"f":{"a":"1"},"g":"x"}}"#),
-                challenged: Some(r#"{"query":{"g":"x"}}"#),
-                reason: "parameter-unsendable",
-                every_input: false,
-            })
-            .await;
-            // A pull leaves the optional parameter out and discloses it.
-            let data = sdk::source_data(&optional, None);
             if style["style"] == "deepObject" {
-                let kind = kind_of(&optional);
-                let binding = json!({"path": "/items", "method": "get"});
-                let supplied = JsonValue::parse(r#"{"query":{"f":{"a":"1"}}}"#).unwrap();
-                let request = sdk::request(kind, &data, &binding, None);
-                let Call::Refused(reason) = OpenApi::default()
-                    .call_result(&request, Some(&supplied))
-                    .await
-                    .unwrap()
-                else {
-                    panic!("expected a deepObject refusal");
-                };
-                assert_eq!(
-                    reason.class(),
-                    Some(openbindings_openapi::RefusalClass::Excluded)
-                );
-                assert!(reason.message().unwrap().contains("explode: true"));
-                assert!(entry["message"].as_str().unwrap().contains("explode: true"));
+                let binding = json!({"path":"/items","method":"get"});
+                let wire = recorded(&required, &binding, r#"{"query":{"f":{"a":"1"}}}"#).await;
+                assert_eq!(wire.target, format!("{ORIGIN}/items?f%5Ba%5D=1"));
+                check(Case {
+                    name: "missing required deepObject",
+                    document: required,
+                    binding,
+                    context: None,
+                    refused: Some("{}"),
+                    challenged: Some(r#"{"query":{"f":"one"}}"#),
+                    reason: "parameter-required-absent",
+                    every_input: false,
+                })
+                .await;
+                continue;
             }
-            let pulled = sdk::pulled(&OpenApi::default(), KIND_31, &data).await;
-            let result = sdk::result_json(&pulled);
-            let key = sdk::binding_for(&pulled, "/items", "get").unwrap();
-            assert_eq!(
-                result["additions"]["bindings"][&key]["data"]["input"],
-                json!({"query": {"g": "g"}}),
-                "{ask:?} {style}"
-            );
-            let lossy = sdk::added(&pulled)[0]["lossy"].to_string();
-            assert!(
-                lossy.contains("openbindings.openapi.parameter-not-sendable"),
-                "{ask:?} {style}: {lossy}"
-            );
+            for needed in [true, false] {
+                let doc = document(
+                    ask,
+                    "/items",
+                    "get",
+                    query(json!([parameter("f", needed)])),
+                    None,
+                );
+                let mut binding = json!({"path":"/items","method":"get"});
+                let input = r#"{"query":{"f":["a","b"]}}"#;
+                check(Case {
+                    name: "missing delimiter election",
+                    document: doc.clone(),
+                    binding: binding.clone(),
+                    context: None,
+                    refused: Some(input),
+                    challenged: None,
+                    reason: "array-format-required",
+                    every_input: false,
+                })
+                .await;
+                binding["arrayFormat"] = json!({"query":{"f":"brackets"}});
+                assert_eq!(
+                    recorded(&doc, &binding, input).await.target,
+                    format!("{ORIGIN}/items?f%5B%5D=a&f%5B%5D=b")
+                );
+                let pulled = sdk::pulled(
+                    &OpenApi::default(),
+                    kind_of(&doc),
+                    &sdk::source_data(&doc, None),
+                )
+                .await;
+                let result = sdk::result_json(&pulled);
+                let key = sdk::binding_for(&pulled, "/items", "get").unwrap();
+                assert_eq!(
+                    result["additions"]["bindings"][&key]["data"]["input"],
+                    json!({"query":{"f":"f"}})
+                );
+                assert_eq!(
+                    result["additions"]["bindings"][&key]["data"]["arrayFormat"],
+                    json!({"query":{"f":"brackets"}})
+                );
+            }
         }
         // A bracket in a `deepObject` parameter's own name.
         let bracketed = document(
@@ -315,7 +332,7 @@ async fn a_query_style_combination_oas_marks_not_applicable_is_refused_before_an
 }
 
 #[tokio::test]
-async fn a_value_its_query_style_cannot_serialize_is_refused_before_any_challenge() {
+async fn query_styles_send_defined_pairs_and_refuse_unserializable_values_before_context() {
     // OA31-059: a `deepObject` value that is not an object, and a `spaceDelimited` or
     // `pipeDelimited` value that is a scalar, have no row in OAS's style table.
     for ask in ASKS {
@@ -330,10 +347,18 @@ async fn a_value_its_query_style_cannot_serialize_is_refused_before_any_challeng
             ])),
             None,
         );
+        let binding = json!({"path":"/items","method":"get"});
+        for (input, query) in [
+            (r#"{"query":{"d":"a"}}"#, "d=a"),
+            (r#"{"query":{"d":1}}"#, "d=1"),
+        ] {
+            assert_eq!(
+                recorded(&target, &binding, input).await.target,
+                format!("{ORIGIN}/items?{query}")
+            );
+        }
         for refused in [
-            r#"{"query":{"d":"a"}}"#,
             r#"{"query":{"d":["a","b"]}}"#,
-            r#"{"query":{"d":1}}"#,
             r#"{"query":{"s":"a"}}"#,
             r#"{"query":{"s":true}}"#,
             r#"{"query":{"p":"a"}}"#,
@@ -346,7 +371,11 @@ async fn a_value_its_query_style_cannot_serialize_is_refused_before_any_challeng
                 context: None,
                 refused: Some(refused),
                 challenged: Some(r#"{"query":{"d":{"a":"1"},"s":["a","b"],"p":{"k":"v"}}}"#),
-                reason: "parameter-value-unsendable",
+                reason: if refused.contains(r#""d""#) {
+                    "array-format-required"
+                } else {
+                    "parameter-value-unsendable"
+                },
                 every_input: false,
             })
             .await;
@@ -355,33 +384,45 @@ async fn a_value_its_query_style_cannot_serialize_is_refused_before_any_challeng
 }
 
 #[tokio::test]
-async fn a_paths_key_the_url_parser_would_change_is_unusable() {
-    // OA31-091 and OA31-093: a Paths key holding a character the URL Standard's parser would
-    // percent-encode, or one an RFC 3986 path cannot hold, gives a target URL that cannot be
-    // sent, whatever the input. Literal non-ASCII is the one change OA31-091 allows.
-    let keys = [
-        "/report \"q\"",
-        "/my files",
-        "/a<b>",
-        "/a^b",
-        "/a`b",
-        "/a|b",
-        "/a[b]",
-        "/a{b",
-        "/a}b",
-        "/a#b",
-        "/a?b",
-        "/a%zz",
-        "/a%2",
-        "/a\u{7f}",
-    ];
+async fn paths_key_literals_are_encoded_and_unmatched_expressions_refuse_first() {
+    // OA31-027 and OA31-091 preserve the literal path and query, drop the fragment,
+    // and refuse unmatched template braces before server or credential selection.
     for ask in ASKS {
-        for key in keys {
+        for (key, expected) in [
+            ("/report \"q\"", "/report%20%22q%22"),
+            ("/my files", "/my%20files"),
+            ("/a<b>", "/a%3Cb%3E"),
+            ("/a^b", "/a%5Eb"),
+            ("/a`b", "/a%60b"),
+            ("/a|b", "/a%7Cb"),
+            ("/a[b]", "/a%5Bb%5D"),
+            ("/a#b", "/a"),
+            ("/a?b", "/a?b"),
+            ("/a%zz", "/a%25zz"),
+            ("/a%2", "/a%252"),
+            ("/a\u{7f}", "/a%7F"),
+        ] {
             let target = document(
                 ask,
                 key,
                 "get",
-                json!({"responses": {"204": {"description": "empty"}}}),
+                json!({"responses":{"204":{"description":"empty"}}}),
+                None,
+            );
+            assert_eq!(
+                recorded(&target, &json!({"path":key,"method":"get"}), "{}")
+                    .await
+                    .target,
+                format!("{ORIGIN}{expected}")
+            );
+            assert_eq!(omitted(&target).await, []);
+        }
+        for key in ["/a{b", "/a}b"] {
+            let target = document(
+                ask,
+                key,
+                "get",
+                json!({"responses":{"204":{"description":"empty"}}}),
                 None,
             );
             check(Case {
@@ -736,7 +777,7 @@ async fn a_multipart_part_whose_media_names_a_charset_the_client_refuses_is_refu
 }
 
 #[tokio::test]
-async fn a_multipart_part_whose_schema_declares_a_content_coding_is_refused_first() {
+async fn a_coded_media_part_sends_text_and_refuses_nontext_before_context() {
     // OA31-084 and OA30-019, as ruling R3-10 reads them: a `multipart/form-data` part whose
     // schema declares `contentEncoding` (3.1) or `format: byte` (3.0) cannot be sent, the
     // schema being the member's property schema or, for an array member, its `items`,
@@ -777,31 +818,29 @@ async fn a_multipart_part_whose_schema_declares_a_content_coding_is_refused_firs
             } else {
                 r#"{"body":{"v":"AAE="}}"#
             };
+            encoded_part(&target, value, true).await;
             check(Case {
                 name: &format!("{ask:?} {version} {coded}"),
                 document: target.clone(),
                 binding: json!({"path": "/upload", "method": "post"}),
                 context: None,
-                refused: Some(value),
+                refused: Some(if value.contains('[') {
+                    r#"{"body":{"v":[7]}}"#
+                } else {
+                    r#"{"body":{"v":7}}"#
+                }),
                 challenged: Some(r#"{"body":{"w":"abc"}}"#),
                 reason: "body-unsendable",
                 every_input: false,
             })
             .await;
-            assert_eq!(
-                omitted(&target).await,
-                [(
-                    "/paths/~1upload/post".to_owned(),
-                    "openbindings.openapi.form-body-unimplemented".to_owned()
-                )],
-                "{version} {coded}"
-            );
+            assert!(offered_with_body(&target).await);
         }
     }
 }
 
 #[tokio::test]
-async fn a_style_branch_multipart_part_whose_schema_declares_a_content_coding_is_refused_first() {
+async fn a_coded_style_part_sends_text_and_refuses_nontext_before_context() {
     // OA31-084, as ruling R3-11 reads it: the exclusion holds in either branch, so a
     // style-branch part (OA31-076, OA31-077) whose member schema, or an array member's
     // `items`, declares `contentEncoding` cannot be sent either. Such a part is refused
@@ -837,25 +876,23 @@ async fn a_style_branch_multipart_part_whose_schema_declares_a_content_coding_is
                 }),
                 None,
             );
+            encoded_part(&target, value, false).await;
             check(Case {
                 name: &format!("{ask:?} {coded} {encoding}"),
                 document: target.clone(),
                 binding: json!({"path": "/upload", "method": "post"}),
                 context: None,
-                refused: Some(value),
+                refused: Some(if value.contains('[') {
+                    r#"{"body":{"v":[7]}}"#
+                } else {
+                    r#"{"body":{"v":7}}"#
+                }),
                 challenged: Some(r#"{"body":{"w":"abc"}}"#),
                 reason: "body-unsendable",
                 every_input: false,
             })
             .await;
-            assert_eq!(
-                omitted(&target).await,
-                [(
-                    "/paths/~1upload/post".to_owned(),
-                    "openbindings.openapi.form-body-unimplemented".to_owned()
-                )],
-                "{coded} {encoding}"
-            );
+            assert!(offered_with_body(&target).await);
         }
     }
 }
@@ -921,7 +958,7 @@ async fn a_multipart_schema_the_client_cannot_read_is_refused_first() {
         ),
         (
             "3.0.4",
-            json!({"type": "object", "properties": {"v": string}, "oneOf": [{"required": ["v"]}]}),
+            json!({"type":"object","properties":{"v":{"$ref":"#/components/schemas/Missing"}}}),
         ),
         (
             "3.0.4",
@@ -948,6 +985,35 @@ async fn a_multipart_schema_the_client_cannot_read_is_refused_first() {
                 None,
             );
             target["openapi"] = json!(version);
+            if media["schema"].get("allOf").is_some() {
+                let wire =
+                    recorded(&target, &json!({"path":"/upload","method":"post"}), refused).await;
+                let boundary = wire
+                    .header("content-type")
+                    .unwrap()
+                    .split_once("boundary=")
+                    .unwrap()
+                    .1;
+                assert_eq!(
+                    wire.body.as_deref().unwrap(),
+                    format!(
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"v\"\r\nContent-Type: text/plain\r\n\r\na\r\n--{boundary}--\r\n"
+                    )
+                );
+                assert!(offered_with_body(&target).await);
+                check(Case {
+                    name: &format!("{ask:?} {version} {media}"),
+                    document: target,
+                    binding: json!({"path":"/upload","method":"post"}),
+                    context: None,
+                    refused: Some(r#"{"body":false}"#),
+                    challenged: Some(refused),
+                    reason: "body-unsendable",
+                    every_input: false,
+                })
+                .await;
+                continue;
+            }
             check(Case {
                 name: &format!("{ask:?} {version} {media}"),
                 document: {
@@ -1337,8 +1403,8 @@ async fn a_constant_slot_that_can_never_be_sent_makes_a_preflight_refuse() {
                 "parameter-required-absent",
             ),
             (
-                json!({"query": {"q": "q", "filter": {"const": {"a": 1}}}}),
-                "parameter-unsendable",
+                json!({"query": {"q": "q", "filter": {"const": {"a[": 1}}}}),
+                "parameter-value-unsendable",
             ),
         ] {
             check(Case {
@@ -1346,7 +1412,11 @@ async fn a_constant_slot_that_can_never_be_sent_makes_a_preflight_refuse() {
                 document: target.clone(),
                 binding: json!({"path": "/items", "method": "get", "input": map}),
                 context: None,
-                refused: Some(r#"{"q":"x"}"#),
+                refused: Some(if reason == "parameter-required-absent" {
+                    "{}"
+                } else {
+                    r#"{"q":"x"}"#
+                }),
                 challenged: None,
                 reason,
                 every_input: true,
@@ -1482,12 +1552,13 @@ async fn an_array_value_reads_its_items_coding_whatever_the_property_type() {
                 None,
             );
             target["openapi"] = json!(version);
+            encoded_part(&target, r#"{"body":{"v":["AAE="]}}"#, encoding.is_none()).await;
             check(Case {
                 name: &format!("{ask:?} {version} {media}"),
                 document: target.clone(),
                 binding: json!({"path": "/upload", "method": "post"}),
                 context: None,
-                refused: Some(r#"{"body":{"v":["AAE="]}}"#),
+                refused: Some(r#"{"body":{"v":[7]}}"#),
                 challenged: Some(challenged),
                 reason: "body-unsendable",
                 every_input: false,
@@ -1518,19 +1589,13 @@ async fn an_array_value_reads_its_items_coding_whatever_the_property_type() {
             document: target.clone(),
             binding: json!({"path": "/upload", "method": "post"}),
             context: None,
-            refused: Some(r#"{"body":{"v":["AAE="]}}"#),
+            refused: Some(r#"{"body":{"v":[7]}}"#),
             challenged: Some(r#"{"body":{"v":"AAE="}}"#),
             reason: "body-unsendable",
             every_input: false,
         })
         .await;
-        assert_eq!(
-            omitted(&target).await,
-            [(
-                "/paths/~1upload/post".to_owned(),
-                "openbindings.openapi.form-body-unimplemented".to_owned()
-            )]
-        );
+        assert!(offered_with_body(&target).await);
     }
 }
 
@@ -2448,6 +2513,22 @@ async fn a_multipart_schema_or_encoding_the_client_refuses_is_refused_first() {
             }),
             None,
         );
+        if schema.get("oneOf").is_some() {
+            assert!(omitted(&target).await.is_empty());
+            let wire = recorded(
+                &target,
+                &json!({"path":"/upload","method":"post"}),
+                r#"{"body":{"a":"one"}}"#,
+            )
+            .await;
+            assert!(
+                wire.body
+                    .as_deref()
+                    .unwrap()
+                    .contains("name=\"a\"\r\nContent-Type: text/plain\r\n\r\none\r\n")
+            );
+            continue;
+        }
         assert_eq!(
             omitted(&target).await,
             [(

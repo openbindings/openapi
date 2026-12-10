@@ -89,6 +89,20 @@ impl Message {
         )
     }
 
+    pub fn mask_values(&mut self, sensitive: impl Fn(&str) -> bool) {
+        let mut safe = Self::default();
+        for span in &self.spans {
+            match *span {
+                MessageSpan::Fixed(text) => safe.push_str(text),
+                MessageSpan::Value { start, end } => {
+                    let text = &self.text[start..end];
+                    safe = safe.value(if sensitive(text) { "[redacted]" } else { text });
+                }
+            }
+        }
+        *self = safe;
+    }
+
     pub fn spans(&self) -> &[MessageSpan] {
         &self.spans
     }

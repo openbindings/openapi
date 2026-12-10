@@ -219,13 +219,21 @@ fn report_entry(report: Value, locator: &Value) -> Value {
         .filter(|e| score(e) > 0)
         .max_by_key(score)
         .map_or(Value::Null, |mut entry| {
-            if entry["status"] == "excluded" || entry["status"] == "implementation-unsupported" {
+            if matches!(
+                entry["status"].as_str(),
+                Some("excluded" | "invalid" | "implementation-unsupported")
+            ) {
                 entry["exhaustive"] = report["report"]["exhaustive"].clone();
             }
             entry
         })
 }
-async fn exchange(request: PreparedRequest, cancellation: Cancellation, reply: Value) -> Outcome {
+async fn exchange(
+    request: PreparedRequest,
+    cancellation: Cancellation,
+    reply: Value,
+    sent: Rc<RefCell<Vec<Value>>>,
+) -> Outcome {
     if reply["dispatch"] == "NotDispatched" {
         let cause = if reply["config"] == true {
             Diagnostic::from(openbindings_openapi::diagnostics::HostRefusal::Configuration)
@@ -238,7 +246,12 @@ async fn exchange(request: PreparedRequest, cancellation: Cancellation, reply: V
         .invoke(
             cancellation,
             &HostCapabilities::programmable(),
-            move |_, _| async move {
+            move |wire, _| async move {
+                sent.borrow_mut().push(json!({
+                    "method":wire.method().as_str(), "target":wire.target(),
+                    "headers":wire.headers().iter().map(|h| (h.name(), String::from_utf8_lossy(h.value()))).collect::<Vec<_>>(),
+                    "body":wire.body().map(|b| String::from_utf8_lossy(b).into_owned())
+                }));
                 let response = reply["status"].as_u64().map(|status| {
                     let headers = reply["headers"]
                         .as_array()
@@ -286,6 +299,7 @@ async fn exchange(request: PreparedRequest, cancellation: Cancellation, reply: V
 }
 
 struct FixtureTransport {
+    sent: Rc<RefCell<Vec<Value>>>,
     replies: RefCell<VecDeque<Value>>,
     calls: Rc<Cell<usize>>,
 }
@@ -310,7 +324,7 @@ impl Transport for FixtureTransport {
         if reply["invalidContentCoding"] == true {
             report.invalid_content_coding();
         }
-        Box::pin(exchange(request, cancellation, reply))
+        Box::pin(exchange(request, cancellation, reply, self.sent.clone()))
     }
 }
 
@@ -383,10 +397,12 @@ async fn observe(x: &Value, locator: &Value) -> Value {
         }
         return match o.pull_source(request, CancellationToken::new()).await {
             Ok(answer) => answer.into_pulled().map_or(Value::Null, |(r, _)| {
-                report_entry(
-                    serde_json_compat::from_str(r.value().value().text()).unwrap(),
-                    locator,
-                )
+                let report = serde_json_compat::from_str(r.value().value().text()).unwrap();
+                if x["offer"] == true {
+                    json!({"offer":report})
+                } else {
+                    report_entry(report, locator)
+                }
             }),
             Err(PullError::Provider(PullFailure::Operational(e))) => admission(&e),
             _ => Value::Null,
@@ -409,7 +425,9 @@ async fn observe(x: &Value, locator: &Value) -> Value {
             .collect::<VecDeque<_>>(),
     );
     let transport_calls = Rc::new(Cell::new(0));
+    let sent = Rc::new(RefCell::new(Vec::new()));
     let provider = o.with_transport(FixtureTransport {
+        sent: sent.clone(),
         replies,
         calls: Rc::clone(&transport_calls),
     });
@@ -420,7 +438,11 @@ async fn observe(x: &Value, locator: &Value) -> Value {
                 json!({"code":r.code(),"message":r.message(),"class":r.class().map(|c|c.as_str()),
                 "remedy":{"kind":r.remedy().kind(),"target":r.remedy().target()}})
             }
-            _ => Value::Null,
+            Ok(Preflight::Ready) => json!({"preflight":"ready"}),
+            Ok(Preflight::Challenge(c)) => {
+                json!({"preflight":"challenge","schema":c.schema().value().text()})
+            }
+            other => panic!("unexpected preflight: {other:?}"),
         };
     }
     let input = x["input"]
@@ -431,6 +453,9 @@ async fn observe(x: &Value, locator: &Value) -> Value {
         .collect::<Vec<_>>();
     let (terminal, diagnostic) = sdk::diagnosed(&provider, req, &input).await;
     let used_hops = transport_calls.get();
+    if x["wire"] == true {
+        return json!({"requests": *sent.borrow(), "hops": used_hops, "terminal":terminal.err().map(|e|e.code().to_owned())});
+    }
     if mode == "terminal" {
         return terminal.err().map_or(Value::Null, |e| {
             let mut result: Value = e.data().map_or(Value::Null, |d| {
