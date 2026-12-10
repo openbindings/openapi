@@ -3762,20 +3762,28 @@ Remedy::binding_data("/responseMedia"),
             details.insert("partMediaRequired", Json::boolean(true));
         }
         details.insert("target", text(&unit.source_ref)?);
-        if let Some(class) = unit
+        let class = unit
             .pull_profile()
             .err()
             .filter(|failure| failure.code == reason)
             .and_then(|failure| failure.class)
-        {
+            .or_else(|| {
+                matches!(reason, "request-media-unchosen" | MEDIA_UNUSABLE)
+                    .then_some(crate::RefusalClass::Unusable)
+            });
+        if let Some(class) = class {
             details.insert("class", text(class.as_str())?);
         }
         details.insert("remedy", Json::serde(&remedy.details()));
         let mut entry = BTreeMap::from([
             (
                 "status",
-                text(if excluded.is_some() {
+                text(if excluded.is_some() && reason != MEDIA_UNUSABLE {
                     "excluded"
+                } else if class == Some(crate::RefusalClass::Unusable)
+                    && reason != "security-unimplemented"
+                {
+                    "invalid"
                 } else {
                     "implementation-unsupported"
                 })?,
@@ -4629,6 +4637,7 @@ pub(crate) fn profile_remedy(unit: &analysis::Unit, reason: &str) -> Remedy {
         analysis::PARAMETER_REPEATED => {
             format!("{}/parameters", unit.source_ref)
         }
+        "request-media-empty" => format!("{}/requestBody/content", unit.source_ref),
         "request-media-unchosen" => return Remedy::binding_data("/media").stated(),
         "server-profile-unimplemented" => {
             return Remedy::implementation("the declared server profile");
@@ -4671,7 +4680,11 @@ pub(crate) fn profile_message(reason: &str) -> &'static str {
 
 /// The reasons a kind rule or this implementation may give for leaving a target out, with
 /// what the report says of each.
-const KIND_RULES: [(&str, &str); 4] = [
+const KIND_RULES: [(&str, &str); 5] = [
+    (
+        "request-media-empty",
+        "The required request body declares no content key. Add a media type to its content map (OA31-033).",
+    ),
     (
         "operation-description-unavailable",
         "This implementation could not read a declaration the operation depends on.",

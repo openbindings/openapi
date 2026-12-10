@@ -622,8 +622,8 @@ impl RequestMedia {
                 excluded: None,
             });
         }
-        if body.required && media.keys.is_empty() && !media.unusable {
-            return Ok(Err("request-media-unimplemented"));
+        if body.required && media.keys.is_empty() && media.unreadable_keys.is_empty() {
+            return Ok(Err("request-media-empty"));
         }
         // `multipart/*` types other than `multipart/form-data` are outside the kinds
         // (OA31-132, applied by OA31-073). A required body whose every key is such a type
@@ -715,6 +715,7 @@ impl RequestMedia {
                 excluded: None,
             });
         }
+        unusable |= keys.is_empty() && unreadable_keys.len() > 1;
         if !unusable {
             let mut order: Vec<&Media> = keys.iter().map(|key| &key.media).collect();
             order.sort_unstable_by(|a, b| a.identity(b));
@@ -1124,6 +1125,9 @@ impl RequestMedia {
 
     /// The declared keys as written, each quoted, joined by `, `, as a refusal lists them.
     pub fn keys(&self) -> Message {
+        if self.sole_malformed {
+            return Message::default().value(crate::stop::quoted(&self.keys[0].written));
+        }
         let mut readable = self.keys.iter();
         let mut unreadable = self.unreadable_keys.iter().peekable();
         Message::list(
@@ -1141,18 +1145,10 @@ impl RequestMedia {
     /// choice, as a refusal says it, when [`Self::elect`] chooses nothing.
     pub fn unchosen(&self, media: Option<&str>) -> Message {
         let keys = self.keys();
-        if !self.unreadable_keys.is_empty() {
-            let invalid = Message::list(
-                self.unreadable_keys
-                    .iter()
-                    .map(|(_, key)| crate::stop::quoted(key)),
-                ", ",
+        if self.sole_malformed {
+            return Message::from("The sole request content key ").part(&keys).fixed(
+                r#" is malformed. Write a binding for this path and method with the intended concrete media type, for example "media": "application/json", or correct the content key and pull again (OA31-033)."#
             );
-            return Message::from("The request body declares invalid media keys (")
-                .part(&invalid)
-                .fixed("), so no body can be sent (OA31-035). The declared keys are ")
-                .part(&keys)
-                .fixed(".");
         }
         if self.unusable {
             return Message::from(concat!(
@@ -1190,7 +1186,7 @@ impl RequestMedia {
             None => Message::from(concat!(
                 "The request body's media keys do not decide the media ",
                 "type: there is neither a sole concrete key nor exactly one ",
-                "concrete JSON type (OA31-033). Set the binding's media to ",
+                "concrete JSON type (OA31-033). Write a binding for this path and method with media set to ",
                 "a concrete type admitted by one of the declared keys: ",
             ))
             .part(&keys)

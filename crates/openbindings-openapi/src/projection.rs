@@ -1927,10 +1927,7 @@ impl<'a> Projector<'a> {
             if requested.sole_malformed && binding.and_then(|b| b.media).is_none() {
                 return Ok(Err(Omission {
                     code: "request-media-unchosen",
-                    message: Some(format!(
-                        r#"The sole request content key {} is malformed. Supply its concrete type in binding data, for example "media": "application/json" (OA31-033)."#,
-                        requested.keys()
-                    )),
+                    message: Some(requested.unchosen(None).to_string()),
                     remedy: crate::Remedy::binding_data("/media").stated(),
                 }));
             }

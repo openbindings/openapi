@@ -208,14 +208,14 @@ pub(crate) fn default_class(reason: &str) -> Option<RefusalClass> {
         | "source-limit"
         | "document-limit"
         | "poisoned-cache"
-        | "literal-unicode-path-unimplemented"
         | "unqualified-method"
         | "parameter-representation-unimplemented"
         | "security-unimplemented"
         | "description-limit" => Some(NotSupported),
-        "array-format-unusable" | "request-media-unchosen" => Some(Unusable),
+        "array-format-unusable" | "request-media-unchosen" | "request-media-empty" => {
+            Some(Unusable)
+        }
         "second-input"
-        | "path-key-unusable"
         | "cookie-parameter-unusable"
         | "parameter-name-unusable"
         | "parameter-unsendable"

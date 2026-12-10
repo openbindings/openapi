@@ -2,6 +2,8 @@
 //! what was added, what is already there and what was left out.
 #[path = "support/sdk.rs"]
 mod sdk;
+#[path = "support/wire.rs"]
+mod wire;
 use openbindings::JsonValue;
 use openbindings_openapi::{ErrorKind, KIND_31, OpenApi, Options, ResourceInput};
 use openbindings_source_pull::{PullError, PullRequest, SourcePullerExt};
@@ -89,7 +91,7 @@ async fn missing_resource_remains_unknown_and_known_gaps_are_not_exclusions() {
         serde_json_compat::from_str(include_str!("fixtures/parcels/parcels.json")).unwrap();
     // A mutualTLS alternative is a known gap of this implementation, not a kind exclusion.
     api["paths"]["/parcels"]["post"]["security"] = json!([{"Mtls": []}]);
-    api["components"] = json!({"securitySchemes": {"Mtls": {"type": "mutualTLS"}}});
+    api["components"]["securitySchemes"]["Mtls"] = json!({"type": "mutualTLS"});
     let result = pulled(&provider, &api.to_string()).await;
     assert!(result.exhaustive());
     assert!(!result.complete());
@@ -589,10 +591,10 @@ async fn only_a_required_body_of_excluded_multipart_types_excludes_its_target() 
             .unwrap();
         assert_eq!(unparsed["status"], "excluded", "{version}");
         assert_eq!(
-            unparsed["reasonCode"], "openbindings.openapi.request-media-unusable",
+            unparsed["reasonCode"], "openbindings.openapi.request-media-excluded",
             "{version}"
         );
-        assert_eq!(unparsed["rule"], "OA31-035", "{version}");
+        assert_eq!(unparsed["rule"], "OA31-073", "{version}");
         // The optional target is called without content, and refuses a body.
         let request = || {
             sdk::request(
@@ -614,8 +616,7 @@ async fn only_a_required_body_of_excluded_multipart_types_excludes_its_target() 
             Ok(Call::Refused(_))
         ));
     }
-    // A key that is not a media type makes the body unusable beside a JSON key too, so no
-    // body is sent.
+    // A malformed neighbor leaves the selected JSON representation intact.
     let document = json!({
         "openapi": "3.1.2",
         "info": {"title": "Unusable", "version": "1"},
@@ -632,11 +633,15 @@ async fn only_a_required_body_of_excluded_multipart_types_excludes_its_target() 
         &json!({"path": "/items", "method": "post"}),
         None,
     );
-    let value = openbindings::JsonValue::parse(r#"{"body":{"a":1}}"#).unwrap();
-    assert!(matches!(
-        OpenApi::default().call_result(&request, Some(&value)).await,
-        Ok(Call::Refused(ref refusal)) if refusal.code() == "request-media-unchosen"
-    ));
+    let seen = wire::Seen::default();
+    let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+    sdk::values(&provider, request, &[r#"{"body":{"a":1}}"#])
+        .await
+        .unwrap();
+    let records = seen.borrow();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].header("content-type"), Some("application/json"));
+    assert_eq!(records[0].body.as_deref(), Some(r#"{"a":1}"#));
 }
 
 #[tokio::test]
@@ -675,15 +680,51 @@ async fn a_body_whose_every_key_is_not_a_media_type_is_unusable() {
         assert_eq!(omitted.len(), 1, "{version}: {omitted:?}");
         let required = &omitted[0];
         assert_eq!(required["details"]["target"], "/paths/~1required/post");
-        assert_eq!(required["status"], "excluded", "{version}");
+        assert_eq!(required["status"], "invalid", "{version}");
         assert_eq!(
-            required["reasonCode"], "openbindings.openapi.request-media-unusable",
+            required["reasonCode"], "openbindings.openapi.request-media-unchosen",
             "{version}"
         );
-        assert_eq!(required["rule"], "OA31-035", "{version}");
-        assert!(
-            required["message"].as_str().unwrap().contains("OA31-035"),
-            "{version}: {required}"
+        assert_eq!(required["details"]["class"], "unusable", "{version}");
+        assert_eq!(
+            required["message"],
+            r#"The sole request content key "not a media type" is malformed. Write a binding for this path and method with the intended concrete media type, for example "media": "application/json", or correct the content key and pull again (OA31-033)."#
+        );
+        let mut several: Value = serde_json_compat::from_str(&document).unwrap();
+        several["paths"]["/required"]["post"]["requestBody"]["content"]["also malformed"] =
+            json!({});
+        let several = sdk::pulled(&OpenApi::default(), kind, &data(&several.to_string())).await;
+        let several = sdk::result_json(&several);
+        let omitted = &several["report"]["omitted"][0];
+        assert_eq!(omitted["status"], "invalid");
+        assert_eq!(
+            omitted["reasonCode"],
+            "openbindings.openapi.request-media-unusable"
+        );
+        assert_eq!(omitted["details"]["class"], "unusable");
+        assert_eq!(
+            omitted["details"]["remedy"]["target"],
+            "/paths/~1required/post/requestBody/content"
+        );
+        let request = sdk::request(
+            kind,
+            &data(&document),
+            &json!({"method":"post","path":"/required","media":"application/json"}),
+            None,
+        );
+        let seen = wire::Seen::default();
+        let provider = OpenApi::default().with_transport(wire::host(seen.clone()));
+        sdk::values(&provider, request, &[r#"{"body":{"field":"chosen"}}"#])
+            .await
+            .unwrap();
+        assert_eq!(seen.borrow().len(), 1);
+        assert_eq!(
+            seen.borrow()[0].body.as_deref(),
+            Some(r#"{"field":"chosen"}"#)
+        );
+        assert_eq!(
+            seen.borrow()[0].header("content-type"),
+            Some("application/json")
         );
         let binding = &json["additions"]["bindings"]["optional.api"]["data"];
         assert_eq!(binding["input"], json!({}), "{version}");
@@ -695,7 +736,7 @@ async fn a_body_whose_every_key_is_not_a_media_type_is_unusable() {
         // A call sends no body under either, and the optional target is called without one.
         let value = JsonValue::parse(r#"{"body":"AAE="}"#).unwrap();
         for (path, without) in [
-            ("/required", Some("body-required-absent")),
+            ("/required", Some("request-media-unchosen")),
             ("/optional", None),
         ] {
             let request = sdk::request(
