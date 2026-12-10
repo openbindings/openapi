@@ -368,7 +368,7 @@ pub(crate) fn source_message(error: &Error) -> Message {
 fn source_cause(error: &Error) -> Message {
     let said = match error.code() {
         "unsupported-kind" => {
-            "This provider does not read sources of this kind; it reads local.openapi-3.1.r3 and local.openapi-3.0.r3."
+            "This provider does not read sources of this kind; it reads local.openapi-3.0.r3, local.openapi-3.1.r3 and local.openapi-3.2.r3."
         }
         "expected-object" => {
             "The source data is not an object holding document, location or both (OA31-010)."

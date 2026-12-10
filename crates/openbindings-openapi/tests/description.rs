@@ -359,7 +359,7 @@ async fn documents_outside_a_kind_and_missing_location_bytes_have_distinct_rejec
                 r#"{"document":"{}"}"#.to_owned(),
                 "The entry document lacks /openapi".to_owned(),
                 format!(
-                    "A 3.0 description takes local.openapi-3.0.r3 and a 3.1 description takes local.openapi-3.1.r3. Supply a description of kind {kind}."
+                    "A 3.0 description takes local.openapi-3.0.r3, 3.1 takes local.openapi-3.1.r3 and 3.2 takes local.openapi-3.2.r3. Supply a description of kind {kind}."
                 ),
             ),
             (
@@ -367,7 +367,7 @@ async fn documents_outside_a_kind_and_missing_location_bytes_have_distinct_rejec
                     .to_owned(),
                 "The entry document declares a Swagger version at /swagger".to_owned(),
                 format!(
-                    "A 3.0 description takes local.openapi-3.0.r3 and a 3.1 description takes local.openapi-3.1.r3. Supply a description of kind {kind}."
+                    "A 3.0 description takes local.openapi-3.0.r3, 3.1 takes local.openapi-3.1.r3 and 3.2 takes local.openapi-3.2.r3. Supply a description of kind {kind}."
                 ),
             ),
         ] {
