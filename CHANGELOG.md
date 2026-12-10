@@ -2,6 +2,11 @@
 
 ## Working draft
 
+- OpenAPI 3.2 pull offers `additionalOperations` by their exact method tokens,
+  reports excluded sequential responses, and uses the same form writer for
+  part bytes and array-format examples. Refresh preserves elected media and array
+  formats, and keeps the saved contract when part of its description is unreadable.
+
 - Pull and invocation use the exact Paths key, declared query styles and form
   media choices. Pull reports discarded content keys, encoded parts, ignored
   header parameters and API keys a caller or held credential can supply.

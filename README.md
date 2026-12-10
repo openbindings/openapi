@@ -52,8 +52,8 @@ implements no published OpenAPI binding standard. The kinds follow the third rev
 the project's candidate `openbindings.openapi-3.1@1` text, and its conformance corpora run
 as tests, which keep these totals current. The coverage files record profile refusals and
 known differences.
-the 3.1 corpus's 544 vectors give 479 passes and 65 refusals,
-the 3.2 delta corpus's 170 vectors give 148 passes and 22 refusals,
+the 3.1 corpus's 546 vectors give 481 passes and 65 refusals,
+the 3.2 delta corpus's 170 vectors give 158 passes and 12 refusals,
 and the 3.0 delta corpus's 87 vectors give 85 passes and 2 refusals.
 
 The finite profile admits GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS and anonymous bodyless TRACE for OpenAPI 3.0
@@ -65,7 +65,8 @@ caller-supplied API keys, HTTP Basic credentials and bearer, OAuth 2 and OpenID 
 tokens. No request schema is evaluated, and no security acquisition, implicit fetching,
 automatic retry or full OpenAPI coverage is claimed. The adapter reads JSON and YAML entry
 documents. Bindings carrying JSONata expressions are refused. The client encodes literal Unicode
-path text. Streaming delivery remains outside the invocation profile. See the
+path text. OpenAPI 3.2 also offers the HTTP tokens declared under `additionalOperations`.
+A binding selects the exact case with `additionalMethod`. These calls carry no safe or idempotent retry assumption. Streaming delivery remains outside the invocation profile. See the
 [complete package guide](crates/openbindings-openapi/README.md) for the kind contract,
 each role, what is refused for now, budgets, security policy and pull reports; its
 [embedding](crates/openbindings-openapi/README.md#embedding) section, first, says how a

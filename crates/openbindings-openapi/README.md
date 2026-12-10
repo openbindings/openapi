@@ -1,11 +1,12 @@
 # OpenAPI adapter
 
 The OpenAPI kind adapter implements kind description, source pull and binding invocation
-for two private kinds. Its `OpenApi<T>` provider also implements the kind descriptor's
+for three private kinds. Its `OpenApi<T>` provider also implements the kind descriptor's
 `checkSource` operation.
 
 | Source kind | Documents | Exported constant | Main fixture version |
 | --- | --- | --- | --- |
+| `local.openapi-3.2.r3` | `openapi` 3.2.x, read under OpenAPI 3.2.1 | `KIND_32` | 3.2.1 |
 | `local.openapi-3.1.r3` | `openapi` 3.1.x, read under OpenAPI 3.1.2 | `KIND_31` | 3.1.2 |
 | `local.openapi-3.0.r3` | `openapi` 3.0.x, read under OpenAPI 3.0.4 | `KIND_30` | 3.0.4 |
 
@@ -15,8 +16,7 @@ A host names this crate alone. It re-exports what a transport and the options ne
 the one client revision it is built with: `Cancellation`, `Diagnostic`, `Header`,
 `Outcome`, `Limits`, `GraphLimits`, `ResourceInput`, and the client's `transport` and
 `diagnostics` modules. A transport companion, the client's reqwest companion on a native
-host or its Fetch companion in a Worker, must come from that same revision (`d58543d4`
-today), or its types are not these.
+host or its Fetch companion in a Worker, must come from the client revision pinned in the workspace manifest.
 
 **One source, one transport.** An `OpenApi` provider holds one source's analysis and, once
 bound, one transport. `OpenApi::default()` or `OpenApi::new(options)` describes, checks
@@ -146,7 +146,7 @@ The table lists the refusal codes and the facts each message explains.
 | --- | --- |
 | `additional-method-reserved` | A token belonging to a fixed Path Item field (OA32-013) |
 | `additional-method-excluded` | The excluded CONNECT method (OA32-013) |
-| `additional-method-unimplemented` | A declared additional HTTP method the adapter cannot send |
+| `additional-operation-unusable` | An additional method whose declaration is not an Operation Object |
 | `ambiguous-path-item-merge` | A shared additional method and both declarations |
 | `adaptation-unimplemented` | The binding members that are JSONata expressions |
 | `base-url-invalid` | That context `server.baseUrl` is not an absolute `http` or `https` URL without userinfo, query or fragment (OA31-088) |
@@ -293,7 +293,7 @@ native hosts retain `Send` when their futures and captured state are `Send`.
 ## Kind contract
 
 The local 3.0, 3.1 and 3.2 kinds use the corresponding kind texts and
-conformance corpora at OpenBindings specification revision `15525c65`.
+conformance corpora at OpenBindings specification revision `b619eed2`.
 The coverage files below record the implementation's edition-specific results.
 
 Where the kinds allow something this implementation does not handle yet, it refuses before
@@ -305,8 +305,8 @@ The candidate's conformance corpus runs as a test, `tests/conformance.rs`, throu
 SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus runs beside
 it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
-the 3.1 corpus's 544 vectors give 479 passes and 65 refusals,
-the 3.2 delta corpus's 170 vectors give 148 passes and 22 refusals,
+the 3.1 corpus's 546 vectors give 481 passes and 65 refusals,
+the 3.2 delta corpus's 170 vectors give 158 passes and 12 refusals,
 and the 3.0 delta corpus's 87 vectors give 85 passes and 2 refusals. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
 `tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.
@@ -1328,7 +1328,7 @@ anonymous operation.
 
 ## Authenticated calls
 
-The two private kinds support HTTP bearer and Basic credentials, `oauth2` and
+The private kinds support HTTP bearer and Basic credentials, `oauth2` and
 `openIdConnect` access tokens, and API keys declared in headers, queries and cookies. The
 application supplies already obtained credentials in the attempt's context, under the
 canonical origin of the request's destination, then the scheme name; it owns acquisition,
@@ -1853,13 +1853,15 @@ one member from being sent when the body does not require it, and
 When an offered input leaves out an unsendable optional parameter, the added binding's
 `lossy` entry or the existing binding's notice reports `parameter-not-sendable`.
 Its details give the parameter's location, declared name and rule.
-A schema-style cookie parameter that can take an array or object carries a
-`cookie-collection-not-sendable` disclosure at its input pointer. Only a scalar
-can be sent as a cookie pair (OA31-072, OA31-133).
+A form-style cookie parameter sends an array when its expansion produces exactly one
+cookie pair (OA31-072). In 3.2, cookie style also admits repeated cookie pairs
+(OA32-015). Pull discloses shapes that can exceed the permitted expansion.
 
 An OpenAPI 3.1 description embedded without `location` has a private base for its
 Schema Objects (OA31-011). Pull can project a schema with a relative `$id` when a
-reference reaches it by that identifier or by its JSON Pointer. A relative OpenAPI
+reference reaches it by that identifier or by its JSON Pointer. An embedded schema whose `$id` equals the containing document's
+address, including an empty identifier or `#`, prevents admission of the document.
+Give that schema a distinct resource identifier. A relative OpenAPI
 reference that needs a document base still requires `location` (OA31-020). Relative
 server URLs still need a retrieval URI or a base URL supplied by the caller. The host
 supplies external resources through `Options::resources` (OA31-016).
