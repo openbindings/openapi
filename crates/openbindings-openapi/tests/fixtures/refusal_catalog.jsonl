@@ -732,3 +732,4 @@
 [765,"referenced-resource-missing \u00b7 held request reaches an unsupplied schema file","referenced-resource-missing"]
 [766,"parameter-not-sendable \u00b7 optional malformed header name points to the name member","parameter-not-sendable"]
 [767,"body-unsendable \u00b7 native request input excludes the string required by text media","body-unsendable"]
+[768, "document-admission \u00b7 indentation tab after a block scalar header", "document-admission"]

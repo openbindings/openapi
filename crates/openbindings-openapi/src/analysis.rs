@@ -1833,6 +1833,21 @@ fn admission_cause(
         if !pointer.is_empty() {
             cause = cause.fixed(" at ").value(crate::stop::quoted(&pointer));
         }
+        if diagnostic.reason()
+            == Some(&DiagnosticReason::Yaml(
+                dynamic_openapi_client::diagnostics::YamlReason::TabIndentation,
+            ))
+            && let Some(before) = diagnostic.source_bytes().get(..at.start)
+            && let Ok(before) = std::str::from_utf8(before)
+        {
+            let line = before.bytes().filter(|&byte| byte == b'\n').count() + 1;
+            let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+            cause = cause
+                .fixed(" at line ")
+                .value(line)
+                .fixed(", column ")
+                .value(column);
+        }
         cause = cause
             .fixed(" (bytes ")
             .value(at.start)

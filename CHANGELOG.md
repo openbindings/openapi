@@ -2,6 +2,8 @@
 
 ## Working draft
 
+- Pin openapi-client to `e2cf02d` so YAML indentation diagnostics name the tab’s line and column (AL-130, openapi-client#116).
+
 - Pull names the missing schema resource on a held request or response (AL-075).
 - Pull follows proved schema renames through combinator branches. Named schema
   entries and additions use the document's name, and conflicting references
