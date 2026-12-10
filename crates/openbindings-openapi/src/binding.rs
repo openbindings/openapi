@@ -10,7 +10,7 @@ use openbindings::{JsonKind, JsonRef};
 use std::{borrow::Cow, collections::BTreeSet};
 
 /// The Path Item method fields a binding's `method` names.
-const METHODS: [&str; 8] = [
+pub(crate) const METHODS: [&str; 8] = [
     "get", "put", "post", "delete", "options", "head", "patch", "trace",
 ];
 /// The native request's members, which a member map mirrors.

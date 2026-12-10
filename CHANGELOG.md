@@ -2,6 +2,9 @@
 
 ## Working draft
 
+- A missing method at a declared path points to the binding's `method` and
+  lists the path's declared methods (AL-190).
+
 - Checks repeat the notice for an optional request body that pull left out,
   including its reason and remedy (AL-218).
 

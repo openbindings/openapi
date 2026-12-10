@@ -1825,10 +1825,18 @@ impl<'a> Pull<'a> {
             .and_then(|d| d.get("method"))
             .and_then(|m| m.as_str())
             .unwrap_or_default();
-        let mut message = format!(
-            "The source has no operation at path {} and method {method}.",
-            crate::stop::quoted(path)
-        );
+        let (mut message, remedy) =
+            if let Some(message) = self.prepared.missing_method(path, method) {
+                (message.into(), Remedy::binding_data("/method"))
+            } else {
+                (
+                    format!(
+                        "The source has no operation at path {} and method {method}.",
+                        crate::stop::quoted(path)
+                    ),
+                    Remedy::binding_data("/path"),
+                )
+            };
         if candidates.len() > 1 {
             message.push_str(" Possible renames are ");
             message.push_str(
@@ -1840,7 +1848,7 @@ impl<'a> Pull<'a> {
             );
             message.push('.');
         }
-        let mut entry = unmatched("target-absent", &message, Remedy::binding_data("/path"))?;
+        let mut entry = unmatched("target-absent", &message, remedy.clone())?;
         if !candidates.is_empty() {
             let labels = candidates
                 .iter()
@@ -1850,10 +1858,7 @@ impl<'a> Pull<'a> {
                 "details",
                 object(BTreeMap::from([
                     ("renameCandidates", array(labels)?),
-                    (
-                        "remedy",
-                        Json::serde(&Remedy::binding_data("/path").details()),
-                    ),
+                    ("remedy", Json::serde(&remedy.details())),
                 ]))?,
             );
         }

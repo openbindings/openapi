@@ -978,6 +978,9 @@ fn bound<'d, T>(
         ));
     }
     let (unit_index, unit) = target.ok_or_else(|| {
+        if let Some(message) = p.missing_method(data.path, data.method) {
+            return refused_because("target-absent", message, Remedy::binding_data("/method"));
+        }
         refused_because(
             "target-absent",
             Message::from("The source has no operation at the binding's path ")

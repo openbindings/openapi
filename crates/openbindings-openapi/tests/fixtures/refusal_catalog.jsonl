@@ -750,3 +750,5 @@
 [783,"stale \u00b7 an unused component retains its own name when a combinator changes","stale"]
 [784,"stale \u00b7 a moved response reference uses the source component name","stale"]
 [785,"request-body-not-sendable \u00b7 a current binding repeats its optional body omission","request-body-not-sendable"]
+[786,"target-absent \u00b7 the existing path declares GET, not PUT","target-absent"]
+[795,"target-absent \u00b7 invoke identifies the missing method at an existing path","target-absent"]
