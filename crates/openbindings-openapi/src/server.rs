@@ -222,7 +222,7 @@ impl Server {
         if let (Some(expanded), Some(absolute)) = (expanded.as_deref(), absolute.as_deref())
             && target.is_none()
             && !self.variables.is_empty()
-            && let Some(stop) = self.dot_variable_refusal(choice, expanded, absolute)
+            && let Some(stop) = self.path_variable_refusal(choice, expanded, absolute)
         {
             return Err(stop);
         }
@@ -268,7 +268,7 @@ impl Server {
             .or_else(|| self.variable(name).map(|v| v.default.as_str()))
     }
 
-    fn dot_variable_refusal(
+    fn path_variable_refusal(
         &self,
         choice: &Choice<'_>,
         expanded: &str,
@@ -286,7 +286,7 @@ impl Server {
         }
         let (_, tail) = absolute.split_once("://")?;
         let raw_path = tail.find('/').map_or("/", |at| &tail[at..]);
-        if raw_path == parsed.path() || !raw_path.split('/').any(dot_segment) {
+        if raw_path == parsed.path() {
             return None;
         }
         let authority = if self::absolute(expanded) {
@@ -295,32 +295,52 @@ impl Server {
             expanded.strip_prefix("//")
         };
         let path = authority.map_or(expanded, |tail| tail.find('/').map_or("", |at| &tail[at..]));
-        let mut offset = expanded.len() - path.len();
-        let mut segments = path
+        let path_start = expanded.len() - path.len();
+        let mut start = path_start;
+        let mut dots = path
             .split('/')
             .filter_map(|part| {
-                let start = offset;
-                offset += part.len() + 1;
-                dot_segment(part).then_some(start..start + part.len())
+                let range = start..start + part.len();
+                start = range.end + 1;
+                dot_segment(part).then_some(range)
             })
             .peekable();
         let mut offset = 0;
         let mut variables = BTreeSet::new();
+        let mut spaces = BTreeSet::new();
+        let mut empty_piece = false;
         for piece in pieces(&self.url)? {
             match piece {
                 Piece::Literal(text) => offset += text.len(),
                 Piece::Variable(name) => {
                     let end = offset + self.value(choice, name)?.len();
-                    while segments.peek().is_some_and(|range| range.end <= offset) {
-                        segments.next();
+                    while dots.peek().is_some_and(|range| {
+                        range.end < offset || (range.end == offset && end > offset)
+                    }) {
+                        dots.next();
                     }
-                    if end > offset && segments.peek().is_some_and(|range| range.start < end) {
+                    if dots.peek().is_some_and(|range| {
+                        range.start < end || (offset == end && range.start == end)
+                    }) {
                         variables.insert(name);
+                        empty_piece |= offset == end;
+                    }
+                    if end > path_start && expanded[offset.max(path_start)..end].contains(' ') {
+                        spaces.insert(name);
                     }
                     offset = end;
                 }
             }
         }
+        let change = if variables.is_empty() && !spaces.is_empty() && parsed.path().contains("%20")
+        {
+            variables = spaces;
+            ", the URL parser percent-encodes a space supplied by "
+        } else if empty_piece {
+            ", the URL parser removes a dot segment formed by "
+        } else {
+            ", the URL parser removes a dot segment supplied by "
+        };
         if variables.is_empty() {
             return None;
         }
@@ -330,7 +350,7 @@ impl Server {
             .collect();
         let message = Message::from("For server ")
             .value(self.quoted_url())
-            .fixed(", the URL parser removes a dot segment supplied by ")
+            .fixed(change)
             .part(&Message::join(
                 variables.into_iter().map(|name| {
                     Message::from(if choice.supplied(name).is_some() {
