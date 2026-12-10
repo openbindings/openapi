@@ -1533,7 +1533,7 @@ async fn a_request_media_note_names_the_implicit_choice_and_the_other_media() {
     );
     assert_eq!(
         note["message"],
-        r#"Pull chose "application/json" for the request body. The other declared media are "text/csv". Set the binding's media to another declared concrete type to use it."#
+        r#"Pull chose "application/json" for the request body. Set the binding's media to one of these selectable alternatives to use it: "text/csv"."#
     );
 }
 

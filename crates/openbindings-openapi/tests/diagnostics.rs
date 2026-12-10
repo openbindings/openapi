@@ -963,7 +963,7 @@ async fn every_other_refusal_names_what_failed_and_never_a_supplied_value() {
             at("/secured", "get"),
             Some(json!({"credentials": {ORIGIN: {"Login": "secret-login"}}})),
             Some("{}"),
-            "The credential context gives for the security scheme \"Login\" at the destination is not in its scheme's form, an object of two strings, username and password (OA31-101, OA31-127).",
+            "The credential context gives for the security scheme \"Login\" at \"https://pre.example.test\" is not in its scheme's form, an object of two strings, username and password (OA31-101, OA31-127).",
             "secret-login",
         ),
         (

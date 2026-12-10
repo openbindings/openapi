@@ -6,6 +6,15 @@
 - Pull follows proved schema renames through combinator branches. Named schema
   entries and additions use the document's name, and conflicting references
   identify their competing names (AL-202, AL-169, AL-178).
+- An undefined security scheme identifies the requirement that uses it.
+  Malformed header names point to their `name` member, and malformed credentials
+  point to their destination origin and scheme in context (AL-063).
+- Pull distinguishes excluded multipart media from selectable request media.
+  A supplied body refused under a multipart or text selector names a repair
+  that can send it (AL-191).
+- Required JSON cookie refusals explain the description repair. Undeclared
+  response media refusals explain what to check when removing the selector
+  (AL-193, AL-109).
 
 - Pull and invocation name the missing resource for a binding into an unread
   Path Item. Pull leaves that binding unassessed, including when the path's

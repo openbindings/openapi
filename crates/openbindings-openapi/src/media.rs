@@ -896,30 +896,117 @@ impl RequestMedia {
             .peekable();
         carriers.peek().is_some() && carriers.all(|key| key.media.charset_unsendable())
     }
-    /// The concrete media a pull elected and the other declarations in document order.
-    pub fn election_note(&self, media: Option<&str>, index: usize) -> Option<String> {
-        if self.keys.len() < 2 {
+    /// Explain a declared selection the kind excludes, even when an omitted body can dispatch.
+    pub fn excluded_choice(
+        &self,
+        media: Option<&str>,
+        required: bool,
+    ) -> Option<(Message, crate::Remedy)> {
+        let (sent, _) = self.elect_key(media)?;
+        let parsed = Media::parse(sent)?;
+        if !parsed.excluded_multipart() {
+            return None;
+        }
+        let mut message = Message::from("The selected request media ")
+            .value(crate::stop::quoted(sent))
+            .fixed(" is excluded. The kind sends multipart bodies only as multipart/form-data (OA31-073).");
+        let remedy = if let Some(alternative) = self.usable_media(None) {
+            message = message
+                .fixed(" Set the binding's media to ")
+                .value(crate::stop::quoted(alternative))
+                .fixed(" to send a body.");
+            crate::Remedy::binding_data("/media").stated()
+        } else {
+            crate::Remedy::description(format!("{}/content", self.body_pointer))
+        };
+        if !required {
+            message.push_str(" You can omit the optional body if the operation's input allows it.");
+        }
+        Some((message, remedy))
+    }
+
+    /// A concrete selector that can send content, optionally restricted to one representation.
+    pub fn usable_media(&self, row: Option<Row>) -> Option<&str> {
+        for (index, key) in self.keys.iter().enumerate() {
+            if row.is_none_or(|row| row == key.media.row()) && self.selectable(index, key) {
+                return Some(key.written.trim_matches([' ', '\t']));
+            }
+        }
+        ["application/json", "text/plain", "multipart/form-data"]
+            .into_iter()
+            .find(|media| {
+                self.selection(Some(media)).is_some_and(|(index, found)| {
+                    row.is_none_or(|row| row == found)
+                        && self.projected_at(media, index, None).is_some()
+                })
+            })
+    }
+
+    fn selectable(&self, index: usize, key: &Key) -> bool {
+        !self.unusable
+            && key.media.concrete()
+            && key.media.client_reads()
+            && !key.media.charset_unsendable()
+            && !key.media.excluded_multipart()
+            && self.projected_at(&key.written, index, None).is_some()
+    }
+
+    /// The elected media, selectable alternatives, and any declarations that were excluded.
+    pub fn election_note(
+        &self,
+        media: Option<&str>,
+        index: usize,
+    ) -> Option<(String, crate::Remedy)> {
+        if self.keys.len() + self.unreadable_keys.len() < 2 {
             return None;
         }
         let (sent, _) = self.elect_key(media)?;
-        let others = self
-            .keys
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != index)
-            .map(|(_, k)| crate::stop::quoted(&k.written))
-            .collect::<Vec<_>>()
-            .join(", ");
         let key = self.keys.get(index)?.written.trim();
         let via = if key == sent {
             String::new()
         } else {
             format!(" under the declared key {}", crate::stop::quoted(key))
         };
-        Some(format!(
-            "Pull chose {}{via} for the request body. The other declared media are {others}.",
+        let mut note = format!(
+            "Pull chose {}{via} for the request body.",
             crate::stop::quoted(sent)
-        ))
+        );
+        let mut selectable = Vec::new();
+        let mut excluded = Vec::new();
+        let mut other = self
+            .unreadable_keys
+            .iter()
+            .map(|(_, key)| crate::stop::quoted(key))
+            .collect::<Vec<_>>();
+        for (i, key) in self.keys.iter().enumerate().filter(|(i, _)| *i != index) {
+            let shown = crate::stop::quoted(&key.written);
+            if key.media.excluded_multipart() {
+                excluded.push(shown);
+            } else if self.selectable(i, key) {
+                selectable.push(shown);
+            } else {
+                other.push(shown);
+            }
+        }
+        let remedy = if selectable.is_empty() {
+            crate::Remedy::description(format!("{}/content", self.body_pointer)).stated()
+        } else {
+            note.push_str(&format!(
+                " Set the binding's media to one of these selectable alternatives to use it: {}.",
+                selectable.join(", ")
+            ));
+            crate::Remedy::binding_data("/media").stated()
+        };
+        if !excluded.is_empty() {
+            note.push_str(&format!(
+                " The kind excludes these declared media (OA31-073): {}.",
+                excluded.join(", ")
+            ));
+        }
+        if !other.is_empty() {
+            note.push_str(&format!(" Other declared keys: {}.", other.join(", ")));
+        }
+        Some((note, remedy))
     }
 
     /// The declared keys as written, each quoted, joined by `, `, as a refusal lists them.
@@ -1305,6 +1392,10 @@ pub(crate) enum Row {
     Other,
 }
 impl Media {
+    fn excluded_multipart(&self) -> bool {
+        self.concrete() && self.kind == "multipart" && self.subtype != "form-data"
+    }
+
     /// Whether this is text, by the content table's row, in a charset other than UTF-8 or
     /// US-ASCII, which cannot be sent (OA31-074).
     pub fn charset_unsendable(&self) -> bool {

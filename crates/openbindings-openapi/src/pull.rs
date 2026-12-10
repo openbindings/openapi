@@ -1944,6 +1944,17 @@ impl<'a> Pull<'a> {
                 ),
             ]))?);
         }
+        if let Some((cause, remedy)) = profile
+            .body
+            .as_ref()
+            .and_then(|body| body.excluded_choice(data.media, profile.body_required))
+        {
+            notices.push(object(BTreeMap::from([
+                ("code", text(&crate::qualified(MEDIA_EXCLUDED))?),
+                ("details", remedy_details(&remedy)?),
+                ("message", text(&remedy.render(cause))?),
+            ]))?);
+        }
         let projection = match &self.projections[index] {
             Some(Ok(projection)) => projection,
             Some(Err(reason))
@@ -2536,19 +2547,8 @@ Remedy::binding_data("/responseMedia"),
         side: &through::Side<'_>,
         (mut verdict, mut leaves): Judged,
         proposal: &mut Proposal,
-    ) -> Result<(BTreeSet<String>, bool), Error> {
-        // A member pull has no schema for is never judged, even where it compares equal.
-        let unseen = side.unjudged.values().any(|why| *why != Why::Lossy);
-        let mut renamed_value = None;
-        let mut renamed_targets = BTreeSet::new();
-        if !unseen && let Some(held) = self.existing_slot(operation, output) {
-            let alignment = self.align_refs(side.value.view(), held.schema().view())?;
-            self.observe_refs(&alignment);
-            if side.whole || !side.unjudged.is_empty() {
-                // The name at a matched reference position is visible even when
-                // some constraints of the referenced schema were unavailable.
         needs: &crate::needs::Needs,
-                // Use it for additions without proposing a change to that schema.
+    ) -> Result<(BTreeSet<String>, bool), Error> {
         let missing_resource = (side.whole || side.unjudged.values().any(|why| *why == Why::Lossy))
             && !needs.resources.is_empty();
         if missing_resource
@@ -2563,6 +2563,17 @@ Remedy::binding_data("/responseMedia"),
             };
             proposal.unassessed("referenced-resource-missing", cause, remedy);
         }
+        // A member pull has no schema for is never judged, even where it compares equal.
+        let unseen = side.unjudged.values().any(|why| *why != Why::Lossy);
+        let mut renamed_value = None;
+        let mut renamed_targets = BTreeSet::new();
+        if !unseen && let Some(held) = self.existing_slot(operation, output) {
+            let alignment = self.align_refs(side.value.view(), held.schema().view())?;
+            self.observe_refs(&alignment);
+            if side.whole || !side.unjudged.is_empty() {
+                // The name at a matched reference position is visible even when
+                // some constraints of the referenced schema were unavailable.
+                // Use it for additions without proposing a change to that schema.
             } else if verdict == Verdict::Same {
                 self.active_renames
                     .borrow_mut()
@@ -2955,6 +2966,7 @@ Remedy::binding_data("/responseMedia"),
         schema_needs.extend(&projection.output_needs);
         let body_reason = projection.body_reason.clone();
         let notes = projection.notes.clone();
+        let request_media_note = projection.request_media_note.clone();
         let input_notes = projection.input_notes.clone();
         let part_choices = projection.part_choices.clone();
         let cookie_context = projection.cookie_context;
@@ -3057,6 +3069,7 @@ Remedy::binding_data("/responseMedia"),
             entry.insert("reused", Json::boolean(true));
         }
         if !notes.is_empty()
+            || request_media_note.is_some()
             || !input_notes.is_empty()
             || !part_choices.is_empty()
             || !losses.is_empty()
@@ -3087,12 +3100,17 @@ Remedy::binding_data("/responseMedia"),
             for note in &input_notes {
                 entries.push(input_notice(note, data.view(), "reasonCode")?);
             }
-            for (code, mut message) in notes {
-                if code == "request-media-chosen" {
-                    message.push_str(
-                        " Set the binding's media to another declared concrete type to use it.",
-                    );
-                }
+            if let Some((message, remedy)) = request_media_note {
+                entries.push(object(BTreeMap::from([
+                    (
+                        "reasonCode",
+                        text(&crate::qualified("request-media-chosen"))?,
+                    ),
+                    ("message", remedy_message(&message, &remedy)?),
+                    ("details", remedy_details(&remedy)?),
+                ]))?);
+            }
+            for (code, message) in notes {
                 if matches!(
                     code,
                     projection::DEFAULT_ONLY
@@ -5302,7 +5320,16 @@ fn parameter_remedy(unit: &analysis::Unit, parameter: &projection::Dropped) -> R
                                 | (Cookie, "cookie")
                         )
                 })
-                .map(|p| p.resolved().target.location().pointer)
+                .map(|p| {
+                    let pointer = p.resolved().target.location().pointer;
+                    if p.location() == dynamic_openapi_client::ParameterLocation::Header
+                        && !analysis::token(p.name())
+                    {
+                        format!("{pointer}/name")
+                    } else {
+                        pointer
+                    }
+                })
         })
         .unwrap_or_else(|| format!("{}/parameters", unit.source_ref));
     Remedy::description(pointer)
@@ -5321,19 +5348,21 @@ fn scheme_pointer(unit: &analysis::Unit) -> String {
         .describe()
         .ok()
         .and_then(|description| {
-            description.security.iter().find_map(|alternative| {
-                alternative
-                    .authored
-                    .members()
-                    .into_iter()
-                    .flatten()
-                    .next()
-                    .map(|(name, _)| {
-                        format!(
-                            "/components/securitySchemes/{}",
-                            crate::request::pointer_token(name)
-                        )
-                    })
+            analysis::undefined_scheme_pointer(&description).or_else(|| {
+                description.security.iter().find_map(|alternative| {
+                    alternative
+                        .authored
+                        .members()
+                        .into_iter()
+                        .flatten()
+                        .next()
+                        .map(|(name, _)| {
+                            format!(
+                                "/components/securitySchemes/{}",
+                                crate::request::pointer_token(name)
+                            )
+                        })
+                })
             })
         })
         .unwrap_or_else(|| "/components/securitySchemes".into())
@@ -5341,7 +5370,6 @@ fn scheme_pointer(unit: &analysis::Unit) -> String {
 
 fn projection_notice_remedy(unit: &analysis::Unit, code: &str, caller_base_url: bool) -> Remedy {
     match code {
-        "request-media-chosen" => Remedy::binding_data("/media").stated(),
         "response-media-chosen" => Remedy::binding_data("/responseMedia").stated(),
         "relative-server-url" if caller_base_url => Remedy::context("/server/baseUrl"),
         "relative-server-url" => Remedy::description("/servers"),

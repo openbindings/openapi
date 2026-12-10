@@ -227,7 +227,7 @@ pub(crate) const UNSENT_CODING_HEADER: Unsent = Unsent {
     rule: "OA31-104",
     why: "the kind owns that field and sends uncoded content (OA31-104)",
 };
-const UNSENT_HEADER_TOKEN: Unsent = Unsent {
+pub(crate) const UNSENT_HEADER_TOKEN: Unsent = Unsent {
     class: crate::RefusalClass::CannotBeSent,
     rule: "OA31-071",
     why: "its name is not a token, which a field name must be (OA31-071)",
@@ -804,6 +804,8 @@ pub(crate) struct Profile {
     pub parameters: BTreeMap<&'static str, BTreeMap<String, bool>>,
     /// Header names as declared when their case differs from their comparison key.
     header_names: BTreeMap<String, String>,
+    /// Description members that can repair an unsendable header name or required JSON cookie.
+    pub parameter_repairs: BTreeMap<(&'static str, String), String>,
     /// The optional parameters, by location and compared name, a value for which cannot be
     /// sent, with why.
     pub unsendable: BTreeMap<(&'static str, String), Unsent>,
@@ -882,6 +884,12 @@ impl Profile {
         let retained = self.header_names.iter().fold(security, |n, (key, name)| {
             n.saturating_add(key.len() + name.len() + 64)
         });
+        let retained = self
+            .parameter_repairs
+            .iter()
+            .fold(retained, |n, ((_, name), pointer)| {
+                n.saturating_add(name.len() + pointer.len() + 64)
+            });
         self.parameters
             .values()
             .flat_map(|p| p.keys())
@@ -2082,6 +2090,7 @@ fn profile(
     };
     let mut parameters: BTreeMap<&'static str, BTreeMap<String, bool>> = BTreeMap::new();
     let mut header_names = BTreeMap::new();
+    let mut parameter_repairs = BTreeMap::new();
     let trace = operation.method() == Method::Trace;
     let mut unsendable = BTreeMap::new();
     let mut unsent = |at: (&'static str, String), why: Unsent| {
@@ -2139,6 +2148,10 @@ fn profile(
                 unsent(("header", lower.clone()), UNSENT_HEADER_FIELD);
             } else if !token(&lower) {
                 unsent(("header", lower.clone()), UNSENT_HEADER_TOKEN);
+                parameter_repairs.insert(
+                    ("header", lower.clone()),
+                    format!("{}/name", raw.location().pointer),
+                );
             }
             lower
         } else {
@@ -2291,6 +2304,15 @@ fn profile(
             let explode = explode.unwrap_or(false);
             path_styles.insert(name.clone(), PathStyle { style, explode });
         }
+        if location == "cookie"
+            && param.required()
+            && content.get(&(location, name.clone())) == Some(&Some(Representation::Json))
+        {
+            parameter_repairs.insert(
+                (location, name.clone()),
+                format!("{}/content", raw.location().pointer),
+            );
+        }
         parameters
             .entry(location)
             .or_default()
@@ -2386,6 +2408,7 @@ fn profile(
         server_failure,
         parameters,
         header_names,
+        parameter_repairs,
         unsendable,
         content,
         path_styles,
@@ -2524,7 +2547,11 @@ pub(crate) fn unusable_parameter(
                 return Ok(Some((
                     why.rule,
                     said,
-                    param.resolved().target.location().pointer,
+                    if why == UNSENT_HEADER_TOKEN {
+                        format!("{}/name", param.resolved().target.location().pointer)
+                    } else {
+                        param.resolved().target.location().pointer
+                    },
                 )));
             }
         } else if param.required()
@@ -2563,6 +2590,8 @@ pub(crate) enum Defect {
     Undefined(String),
     /// An API key whose name is not a token.
     KeyName(String),
+    /// A header API key with a name that is not a token: the scheme and its name.
+    KeyHeaderName(String, String),
     /// A header API key at a field an API key cannot use: the scheme and the field.
     KeyHeader(String, String),
     /// Two credentials at one name of a location: the location and the name.
@@ -2595,6 +2624,11 @@ impl Defect {
             Self::KeyName(scheme) => Message::from("the API key ")
                 .value(quoted(scheme))
                 .fixed(" is named by no token"),
+            Self::KeyHeaderName(scheme, field) => Message::from("the API key ")
+                .value(quoted(scheme))
+                .fixed(" declares the header name ")
+                .value(quoted(field))
+                .fixed(", which is not a token (OA31-098)"),
             Self::KeyHeader(scheme, field) => Message::from("the API key ")
                 .value(quoted(scheme))
                 .fixed(" goes in the header ")
@@ -2733,7 +2767,11 @@ fn alternatives(
             };
             if matches!(family, Family::Key(_)) {
                 if !token(name) {
-                    defects.push(Defect::KeyName(r.name.clone()));
+                    defects.push(if location == "header" {
+                        Defect::KeyHeaderName(r.name.clone(), name.to_owned())
+                    } else {
+                        Defect::KeyName(r.name.clone())
+                    });
                 } else if location == "header" && (unsendable_header(name) || owned_header(name)) {
                     defects.push(Defect::KeyHeader(r.name.clone(), name.to_owned()));
                 }
@@ -2852,16 +2890,19 @@ pub(crate) fn unusable_security(
     }
     let mut seen = BTreeSet::new();
     let mut said = Vec::new();
-    let mut pointer = security
-        .iter()
-        .zip(&d.security)
-        .find_map(|((_, defects), alternative)| {
-            defects
-                .iter()
-                .any(|defect| matches!(defect, Defect::Shared(_, _)))
-                .then(|| alternative.authored.location().pointer)
-        });
-    for (alternative, defects) in &security {
+    let undefined = undefined_scheme_pointer(&d);
+    let mut pointer = undefined.clone().or_else(|| {
+        security
+            .iter()
+            .zip(&d.security)
+            .find_map(|((_, defects), alternative)| {
+                defects
+                    .iter()
+                    .any(|defect| matches!(defect, Defect::Shared(_, _)))
+                    .then(|| alternative.authored.location().pointer)
+            })
+    });
+    for ((alternative, defects), declared_alternative) in security.iter().zip(&d.security) {
         check(control)?;
         if !seen.insert(alternative.schemes.keys().collect::<Vec<_>>()) {
             continue;
@@ -2872,9 +2913,18 @@ pub(crate) fn unusable_security(
                     Defect::Excluded(name, _)
                     | Defect::Certificate(name)
                     | Defect::Undefined30(name)
-                    | Defect::Undefined(name)
                     | Defect::KeyName(name)
                     | Defect::KeyHeader(name, _) => name,
+                    Defect::KeyHeaderName(scheme, _) => {
+                        let requirement = declared_alternative
+                            .requirements
+                            .iter()
+                            .find(|r| r.name == *scheme)?;
+                        return Some(format!(
+                            "{}/name",
+                            requirement.declaration.target.location().pointer
+                        ));
+                    }
                     Defect::Parameter(location, name) => {
                         let name = if *location == "header" {
                             name.to_ascii_lowercase()
@@ -2888,7 +2938,7 @@ pub(crate) fn unusable_security(
                             .find(|p| p.name() == *parameter)
                             .map(|p| p.resolved().target.location().pointer);
                     }
-                    Defect::Shared(_, _) => return None,
+                    Defect::Undefined(_) | Defect::Shared(_, _) => return None,
                 };
                 Some(format!(
                     "/components/securitySchemes/{}",
@@ -2905,12 +2955,27 @@ pub(crate) fn unusable_security(
                 .part(&Message::join(phrases, ", and ")),
         );
     }
+    let mut message = Message::join(said, "; ").fixed(".");
+    if undefined.is_some() {
+        message.push_str(" Define the named scheme to keep this requirement.");
+    }
     Ok(Some((
-        Message::default()
-            .part(&Message::join(said, "; "))
-            .fixed("."),
+        message,
         pointer.unwrap_or_else(|| "/components/securitySchemes".into()),
     )))
+}
+
+pub(crate) fn undefined_scheme_pointer(
+    description: &dynamic_openapi_client::inspect::EffectiveOperationDescription,
+) -> Option<String> {
+    description.security.iter().find_map(|alternative| {
+        let name = alternative.undefined_schemes.first()?;
+        Some(format!(
+            "{}/{}",
+            alternative.authored.location().pointer,
+            crate::request::pointer_token(name)
+        ))
+    })
 }
 
 /// Header names an API key cannot be sent at: connection-specific fields, framing and

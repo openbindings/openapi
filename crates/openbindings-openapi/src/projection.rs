@@ -392,6 +392,7 @@ pub(crate) struct Projection {
     pub legacy_binary: Vec<String>,
     pub body_reason: Option<String>,
     pub notes: Vec<(&'static str, String)>,
+    pub request_media_note: Option<(String, crate::Remedy)>,
     pub input_notes: Vec<InputNote>,
     pub part_choices: Vec<crate::form::PartChoice>,
     /// The context guidance when a success response declares `Set-Cookie`.
@@ -1802,6 +1803,7 @@ impl<'a> Projector<'a> {
             self.charge(message.len())?;
             notes.push(("relative-server-url", message));
         }
+        let mut request_media_note = None;
         let mut body_octets = Vec::new();
         let mut urlencoded = false;
         let mut legacy_binary = Vec::new();
@@ -1942,8 +1944,8 @@ impl<'a> Projector<'a> {
                 && projected.is_some()
                 && let Some(note) = requested.election_note(written.as_deref(), index)
             {
-                self.charge(note.len())?;
-                notes.push(("request-media-chosen", note));
+                self.charge(note.0.len() + note.1.target().len())?;
+                request_media_note = Some(note);
             }
             urlencoded = row == Row::Form;
             if let Some(form) = &mut projected {
@@ -2362,6 +2364,7 @@ impl<'a> Projector<'a> {
             legacy_binary,
             body_reason,
             notes,
+            request_media_note,
             input_notes,
             part_choices,
             cookie_context,

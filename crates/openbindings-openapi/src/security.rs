@@ -443,10 +443,12 @@ pub(crate) fn select<'p>(
                         "credential-form-invalid",
                         Message::from("The credential context gives for the security scheme ")
                             .value(quoted(name))
-                            .fixed(" at the destination is not in its scheme's form, ")
+                            .fixed(" at ")
+                            .value(quoted(&destination.canonical))
+                            .fixed(" is not in its scheme's form, ")
                             .fixed(family.form())
                             .fixed(" (OA31-101, OA31-127)."),
-                        crate::Remedy::context("/credentials"),
+                        crate::Remedy::context(credential_pointer(&destination.canonical, name)),
                     ));
                 }
             }

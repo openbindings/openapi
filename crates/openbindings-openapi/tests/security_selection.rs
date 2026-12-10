@@ -1223,7 +1223,7 @@ async fn a_name_no_scheme_answers_to_disables_only_its_alternative() {
         assert_eq!(entry["rule"], "OA31-098", "{version}");
         assert_eq!(
             entry["message"],
-            r#"Every security alternative is unusable under OA31-098, so no call can elect one. "Key" and "Missing": "Missing" names no security scheme the document declares (OA31-022). Correct the description at /components/securitySchemes/Missing."#,
+            r#"Every security alternative is unusable under OA31-098, so no call can elect one. "Key" and "Missing": "Missing" names no security scheme the document declares (OA31-022). Define the named scheme to keep this requirement. Correct the description at /paths/~1missing/get/security/0/Missing."#,
             "{version}"
         );
         assert_eq!(
