@@ -750,6 +750,9 @@ fn compared_headers(headers: &[(String, Vec<u8>)], agent_supplied: bool) -> Vec<
             }
         })
         .collect();
+    if out.iter().filter(|(name, _)| name == "accept").count() == 1 {
+        out.retain(|(name, value)| name != "accept" || value != b"*/*");
+    }
     out.sort();
     out
 }
