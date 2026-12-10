@@ -188,3 +188,55 @@ async fn a_direct_pair_and_a_unique_combinator_pair_both_name_additions() {
         "{result}"
     );
 }
+
+#[tokio::test]
+async fn a_direct_rename_also_applies_to_an_authored_output_map() {
+    // The description has no combinator. The held output uses allOf to put
+    // the headers beside the body members, which the output map also does.
+    let record = json!({"type":"object","properties":{"title":{"type":"string"}}});
+    let source_ref = json!({"$ref":"#/components/schemas/Note"});
+    let mut mapped = operation("aGet", source_ref.clone());
+    mapped["responses"]["200"]["headers"] = json!({"ETag":{"schema":{"type":"string"}}});
+    let mut obi = interface(json!({
+        "openapi":"3.1.2", "info":{"title":"Notes","version":"1"},
+        "components":{"schemas":{"Note":record}},
+        "paths":{"/get":{"get":mapped},"/replace":{"get":operation("zReplace", source_ref)}}
+    }));
+    let empty = json!({"type":"object","properties":{},"additionalProperties":false});
+    let held_ref = json!({"$ref":"#/schemas/NoteRecord"});
+    obi["schemas"] = json!({"NoteRecord":record});
+    obi["operations"] = json!({
+        "aGet":{"input":empty,"output":{"allOf":[held_ref,{"type":"object","properties":{"etag":{"type":"string"}}}]}},
+        "zReplace":{"input":empty,"output":held_ref}
+    });
+    obi["bindings"] = json!({
+        "aGet.api":{"source":"api","operation":"aGet","data":{
+            "method":"get","path":"/get","input":{},"responseMedia":"application/json",
+            "output":{"body":"*","header":{"ETag":"etag"}}
+        }},
+        "zReplace.api":{"source":"api","operation":"zReplace","data":{
+            "method":"get","path":"/replace","input":{},"responseMedia":"application/json"
+        }}
+    });
+    let pulled = sdk::pull_document(
+        &OpenApi::default(),
+        sdk::conformant(&obi.to_string()),
+        "api",
+    )
+    .await
+    .unwrap();
+    let result = sdk::result_json(&pulled.result);
+    assert_eq!(result["report"]["existing"][0]["binding"], "aGet.api");
+    assert_eq!(
+        result["report"]["existing"][0]["status"], "current",
+        "{result}"
+    );
+    assert!(
+        result["report"]["existing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| { entry["schema"] == "NoteRecord" && entry["status"] == "current" }),
+        "{result}"
+    );
+}

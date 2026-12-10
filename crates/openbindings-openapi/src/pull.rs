@@ -1233,11 +1233,20 @@ impl<'a> Pull<'a> {
         binding_projections: &BTreeMap<String, usize>,
         renamed_parts: &BTreeMap<String, JsonValue>,
     ) -> Result<(), Error> {
+        let held = self.original.document().view();
+        // A held output map can introduce an allOf around the wire projection.
+        let has_combinators = ["\"anyOf\"", "\"oneOf\"", "\"allOf\""]
+            .iter()
+            .any(|keyword| {
+                self.offered.text().contains(keyword)
+                    || ["operations", "schemas"].into_iter().any(|part| {
+                        held.get(part)
+                            .is_some_and(|value| value.text().contains(keyword))
+                    })
+            });
         if bindings.is_empty()
+            || !has_combinators
             || !self.relocated.keys().any(|key| !self.has_schema(key))
-            || !["\"anyOf\"", "\"oneOf\"", "\"allOf\""]
-                .iter()
-                .any(|keyword| self.offered.text().contains(keyword))
             || !self
                 .original
                 .document()
