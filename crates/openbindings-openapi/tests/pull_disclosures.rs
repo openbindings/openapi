@@ -1496,7 +1496,7 @@ async fn an_ignored_response_media_key_is_named() {
 }
 
 #[tokio::test]
-async fn array_cookies_are_excluded_or_disclosed_on_pull() {
+async fn array_cookies_are_offered_with_the_single_pair_rule() {
     let op = |required| json!({"get":{"parameters":[{"in":"cookie","name":"ids","required":required,"schema":{"$ref":"#/components/schemas/Ids"}}],"responses":empty()}});
     let doc = description(
         "3.1.0",
@@ -1504,14 +1504,17 @@ async fn array_cookies_are_excluded_or_disclosed_on_pull() {
         json!({"schemas":{"Ids":{"type":"array","items":{"type":"integer"}}}}),
     );
     let report = report(KIND_31, &doc).await;
-    let row = omitted(&report, "/paths/~1required/get");
-    assert_eq!(row["rule"], "OA31-072");
-    assert!(row["message"].as_str().unwrap().contains("ids"));
-    let loss = &added(&report, "get_optional")["lossy"][0];
-    assert_eq!(
-        loss["details"],
-        json!({"rule":"OA31-072","in":"cookie","name":"ids","remedy":{"kind":"description","target":"/paths/~1optional/get/parameters/0"}})
-    );
+    assert_eq!(report["omitted"], json!([]));
+    for key in ["get_required", "get_optional"] {
+        let row = added(&report, key);
+        let note = row["lossy"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["reasonCode"] == "openbindings.openapi.cookie-collection-not-sendable")
+            .unwrap();
+        assert_eq!(note["details"]["inputPointer"], "/ids");
+    }
 }
 
 #[tokio::test]
@@ -2160,7 +2163,7 @@ async fn pull_discloses_the_chosen_format_for_each_query_style() {
             assert_eq!(
                 note["message"],
                 format!(
-                    r#"For the query field "{style}", pull chose brackets for undefined shapes. For scalar items the pairs are {style}[]=a&{style}[]=b before encoding. Available forms are brackets, indices, repeat, comma (OA31-059)."#
+                    r#"For the query field "{style}", pull chose brackets for undefined shapes. The example pairs are {style}[sort][]=a&{style}[sort][]=b before encoding. Available forms are brackets, indices, repeat, comma (OA31-059)."#
                 )
             );
             assert_eq!(

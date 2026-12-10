@@ -1119,11 +1119,11 @@ async fn an_optional_schema_cookie_names_the_input_member_to_leave_out() {
             &json!({"path":"/items/mine","method":"get", "input":{"cookie":{"sid":"session"}}}),
             None,
         );
-        let input = JsonValue::parse(r#"{"session":["x"]}"#).unwrap();
+        let input = JsonValue::parse(r#"{"session":["x","y"]}"#).unwrap();
         let Ok(Call::Refused(refusal)) =
             OpenApi::default().call_result(&request, Some(&input)).await
         else {
-            panic!("a cookie cannot send an array");
+            panic!("a form cookie cannot send two repeated pairs");
         };
         assert_eq!(
             refusal

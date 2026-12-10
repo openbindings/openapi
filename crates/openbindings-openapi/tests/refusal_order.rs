@@ -213,13 +213,7 @@ fn query(parameters: Value) -> Value {
 
 #[tokio::test]
 async fn a_query_style_combination_oas_marks_not_applicable_is_refused_before_any_challenge() {
-    // OA31-059: `deepObject` without `explode`, and `spaceDelimited` or `pipeDelimited`
-    // exploded, have no serialization; neither does `deepObject` under a parameter name
-    // holding a bracket, its delimiter's written form (OA31-067). Known from the description,
-    // a required such parameter makes the target unusable, and a value for an optional one
-    // cannot be sent. The `n/a` combinations are an exclusion of the kinds (OA31-132), so a
-    // pull reports such a target excluded under OA31-059; the bracket is a pin of what
-    // cannot be sent, no exclusion.
+    // Undefined delimiter styles need a binding election before context (OA31-059).
     let styles = [
         json!({"style": "deepObject"}),
         json!({"style": "deepObject", "explode": false}),
@@ -259,82 +253,49 @@ async fn a_query_style_combination_oas_marks_not_applicable_is_refused_before_an
                 .await;
                 continue;
             }
-            check(Case {
-                name: &format!("{ask:?} required {style}"),
-                document: required.clone(),
-                binding: json!({"path": "/items", "method": "get"}),
-                context: None,
-                refused: Some(r#"{"query":{"f":{"a":"1"}}}"#),
-                challenged: None,
-                reason: "parameter-style-unusable",
-                every_input: true,
-            })
-            .await;
-            assert_eq!(
-                omitted(&required).await,
-                [(
-                    "/paths/~1items/get".to_owned(),
-                    "openbindings.openapi.parameter-style-unusable".to_owned()
-                )],
-                "{ask:?} {style}"
-            );
-            let entry = omission(&required, "/paths/~1items/get").await;
-            assert_eq!(entry["status"], "excluded", "{ask:?} {style}");
-            assert_eq!(entry["rule"], "OA31-059", "{ask:?} {style}");
-            let optional = document(
-                ask,
-                "/items",
-                "get",
-                query(
-                    json!([parameter("f", false), {"name": "g", "in": "query", "schema": {"type": "string"}}]),
-                ),
-                None,
-            );
-            check(Case {
-                name: &format!("{ask:?} optional {style}"),
-                document: optional.clone(),
-                binding: json!({"path": "/items", "method": "get"}),
-                context: None,
-                refused: Some(r#"{"query":{"f":{"a":"1"},"g":"x"}}"#),
-                challenged: Some(r#"{"query":{"g":"x"}}"#),
-                reason: "parameter-unsendable",
-                every_input: false,
-            })
-            .await;
-            // A pull leaves the optional parameter out and discloses it.
-            let data = sdk::source_data(&optional, None);
-            if style["style"] == "deepObject" {
-                let kind = kind_of(&optional);
-                let binding = json!({"path": "/items", "method": "get"});
-                let supplied = JsonValue::parse(r#"{"query":{"f":{"a":"1"}}}"#).unwrap();
-                let request = sdk::request(kind, &data, &binding, None);
-                let Call::Refused(reason) = OpenApi::default()
-                    .call_result(&request, Some(&supplied))
-                    .await
-                    .unwrap()
-                else {
-                    panic!("expected a deepObject refusal");
-                };
-                assert_eq!(
-                    reason.class(),
-                    Some(openbindings_openapi::RefusalClass::Excluded)
+            for needed in [true, false] {
+                let doc = document(
+                    ask,
+                    "/items",
+                    "get",
+                    query(json!([parameter("f", needed)])),
+                    None,
                 );
-                assert!(reason.message().unwrap().contains("explode: true"));
-                assert!(entry["message"].as_str().unwrap().contains("explode: true"));
+                let mut binding = json!({"path":"/items","method":"get"});
+                let input = r#"{"query":{"f":["a","b"]}}"#;
+                check(Case {
+                    name: "missing delimiter election",
+                    document: doc.clone(),
+                    binding: binding.clone(),
+                    context: None,
+                    refused: Some(input),
+                    challenged: None,
+                    reason: "array-format-required",
+                    every_input: false,
+                })
+                .await;
+                binding["arrayFormat"] = json!({"query":{"f":"brackets"}});
+                assert_eq!(
+                    recorded(&doc, &binding, input).await.target,
+                    format!("{ORIGIN}/items?f%5B%5D=a&f%5B%5D=b")
+                );
+                let pulled = sdk::pulled(
+                    &OpenApi::default(),
+                    kind_of(&doc),
+                    &sdk::source_data(&doc, None),
+                )
+                .await;
+                let result = sdk::result_json(&pulled);
+                let key = sdk::binding_for(&pulled, "/items", "get").unwrap();
+                assert_eq!(
+                    result["additions"]["bindings"][&key]["data"]["input"],
+                    json!({"query":{"f":"f"}})
+                );
+                assert_eq!(
+                    result["additions"]["bindings"][&key]["data"]["arrayFormat"],
+                    json!({"query":{"f":"brackets"}})
+                );
             }
-            let pulled = sdk::pulled(&OpenApi::default(), KIND_31, &data).await;
-            let result = sdk::result_json(&pulled);
-            let key = sdk::binding_for(&pulled, "/items", "get").unwrap();
-            assert_eq!(
-                result["additions"]["bindings"][&key]["data"]["input"],
-                json!({"query": {"g": "g"}}),
-                "{ask:?} {style}"
-            );
-            let lossy = sdk::added(&pulled)[0]["lossy"].to_string();
-            assert!(
-                lossy.contains("openbindings.openapi.parameter-not-sendable"),
-                "{ask:?} {style}: {lossy}"
-            );
         }
         // A bracket in a `deepObject` parameter's own name.
         let bracketed = document(
@@ -997,7 +958,7 @@ async fn a_multipart_schema_the_client_cannot_read_is_refused_first() {
         ),
         (
             "3.0.4",
-            json!({"type": "object", "properties": {"v": string}, "oneOf": [{"required": ["v"]}]}),
+            json!({"type":"object","properties":{"v":{"$ref":"#/components/schemas/Missing"}}}),
         ),
         (
             "3.0.4",
@@ -2222,7 +2183,7 @@ async fn a_body_whose_every_form_key_oa31_079_makes_unusable_names_the_rule_in_p
             let status = if reason == "request-body-dialect-unusable" {
                 "excluded"
             } else {
-                "invalid"
+                "implementation-unsupported"
             };
             assert_eq!(entry["status"], status, "{name}");
             assert_eq!(
@@ -2552,6 +2513,22 @@ async fn a_multipart_schema_or_encoding_the_client_refuses_is_refused_first() {
             }),
             None,
         );
+        if schema.get("oneOf").is_some() {
+            assert!(omitted(&target).await.is_empty());
+            let wire = recorded(
+                &target,
+                &json!({"path":"/upload","method":"post"}),
+                r#"{"body":{"a":"one"}}"#,
+            )
+            .await;
+            assert!(
+                wire.body
+                    .as_deref()
+                    .unwrap()
+                    .contains("name=\"a\"\r\nContent-Type: text/plain\r\n\r\none\r\n")
+            );
+            continue;
+        }
         assert_eq!(
             omitted(&target).await,
             [(

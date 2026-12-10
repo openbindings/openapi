@@ -1777,16 +1777,6 @@ impl<'a> Projector<'a> {
                 };
             }
         };
-        if let Some(parameter) = d
-            .parameters
-            .iter()
-            .find(|p| p.required() && analysis::array_cookie(&self.document, self.kind, p))
-        {
-            return Ok(Err(Omission::new(
-                "cookie-array-unusable",
-                crate::Remedy::description(parameter.resolved().target.location().pointer),
-            )));
-        }
         let mut losses = BTreeSet::new();
         if unit
             .operation
@@ -1919,6 +1909,16 @@ impl<'a> Projector<'a> {
             // When every key that could carry the body is one OA31-079 makes unusable, that
             // rule names the reason, as it does for a form chosen alone.
             let parts = binding.and_then(|b| b.part_media);
+            if declared.required
+                && let Some((message, remedy)) =
+                    requested.excluded_choice(binding.and_then(|b| b.media), true)
+            {
+                return Ok(Err(Omission {
+                    code: "request-representation-excluded",
+                    message: Some(message.into()),
+                    remedy,
+                }));
+            }
             if requested.sole_malformed && binding.and_then(|b| b.media).is_none() {
                 return Ok(Err(Omission {
                     code: "request-media-unchosen",
@@ -2085,6 +2085,9 @@ impl<'a> Projector<'a> {
                                 unit.source_ref
                             ))),
                         ));
+                    }
+                    if form.dynamic_members {
+                        notes.push(("form-dynamic-member-excluded", "A form member whose representation comes from a matching patternProperties or additionalProperties schema cannot be sent (OA32-020). Supply members with an exact representation or omit that member.".into(), None));
                     }
                     for (name, issue, remedy) in form.unusable_members {
                         notes.push((
@@ -2891,15 +2894,6 @@ impl<'a> Projector<'a> {
                 });
                 continue;
             }
-            if analysis::array_cookie(&self.document, self.kind, param) {
-                dropped.push(Dropped {
-                    location,
-                    name: param.name().to_owned(),
-                    rule: Some("OA31-072"),
-                    why: "its array cannot be sent as a single cookie pair (OA31-072)".into(),
-                });
-                continue;
-            }
             let declaration = param.resolved().target;
             if location == "cookie"
                 && profile.content.get(&slot) == Some(&Some(analysis::Representation::Json))
@@ -2944,7 +2938,7 @@ impl<'a> Projector<'a> {
             let deep = declaration
                 .get("style")
                 .is_some_and(|s| s.as_str() == Some("deepObject"));
-            if deep && location == "query" {
+            if deep && location == "query" && param.array_formats.scalar {
                 let explode = declaration.get("explode").and_then(|v| v.as_bool());
                 let mut message = format!(
                     "The query parameter {} uses deepObject. A primitive is sent under the parameter name (OA31-059).",
@@ -2971,7 +2965,7 @@ impl<'a> Projector<'a> {
                     || !self.excludes_type(&schema.value, "object", ValueKind::Object)?
                 {
                     let message = format!(
-                        "The cookie parameter {} carries one scalar. A non-empty array or object cannot be sent as one cookie pair (OA31-072, OA31-133).",
+                        "The cookie parameter {} must expand to one pair with its declared name. A one-item array of scalars can be sent (OA31-072, OA31-133).",
                         crate::stop::quoted(param.name())
                     );
                     self.charge(message.len())?;
@@ -3518,6 +3512,7 @@ impl<'a> Projector<'a> {
     ) -> Result<(ResponseChoice, Option<J>), Error> {
         let mut keys = BTreeMap::new();
         let mut typed_wildcard = true;
+        let mut excluded_success = false;
         let mut malformed_success = false;
         let mut has_alternatives = false;
         for response in successes(d) {
@@ -3544,6 +3539,18 @@ impl<'a> Projector<'a> {
                     malformed_success |= response.status != "default";
                     continue;
                 };
+                if self.kind == Kind::OpenApi32
+                    && (media.sequential() || object.get("itemSchema").is_some())
+                {
+                    excluded_success |= response.status != "default";
+                    let message = format!(
+                        "The sequential response media {} is left out of Accept because this kind cannot read its items (OA32-021).",
+                        crate::stop::quoted(key)
+                    );
+                    self.charge(message.len())?;
+                    notes.push(("response-media-excluded", message, None));
+                    continue;
+                }
                 let key = media.canonical();
                 if typed_wildcard {
                     typed_wildcard = matches!(key.as_str(), "*/*" | "application/*")
@@ -3555,7 +3562,7 @@ impl<'a> Projector<'a> {
                 keys.insert(key, media);
             }
         }
-        if malformed_success && keys.is_empty() {
+        if (malformed_success || excluded_success) && keys.is_empty() {
             return Ok((ResponseChoice::Unselected, None));
         }
         if typed_wildcard && keys.len() == 1 {

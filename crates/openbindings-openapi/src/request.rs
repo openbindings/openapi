@@ -1136,18 +1136,27 @@ fn checked<'n>(
                     ),
             ));
         }
-        if *location != "querystring"
-            && content.is_none()
-            && *location == "cookie"
-            && !profile.raw_cookies.contains(*name)
-            && matches!(value.kind(), JsonKind::Array | JsonKind::Object)
-        {
+        let form_cookie =
+            *location == "cookie" && content.is_none() && !profile.raw_cookies.contains(*name);
+        let sole_item = form_cookie
+            .then(|| value.elements())
+            .flatten()
+            .filter(|items| items.len() == 1)
+            .and_then(|mut items| items.next())
+            .filter(|item| {
+                matches!(
+                    item.kind(),
+                    JsonKind::Number | JsonKind::String | JsonKind::Boolean
+                )
+            });
+        let value = sole_item.as_ref().unwrap_or(value);
+        if form_cookie && matches!(value.kind(), JsonKind::Array | JsonKind::Object) {
             let mut remedy = origin.remedy(location, name);
             let mut message = Message::from("The cookie parameter ")
                 .value(quoted(name))
                 .fixed(concat!(
-                    " is given an array or object, and a cookie parameter is ",
-                    "one name=value pair, which carries one scalar (OA31-072).",
+                    " must expand to exactly one pair with its declared name. This value cannot be sent as ",
+                    "one cookie pair (OA31-072).",
                 ));
             if profile
                 .parameters
@@ -1286,17 +1295,9 @@ fn checked<'n>(
             return Err(unsendable(why));
         }
         let reserved = query.is_some_and(|query| query.reserved);
-        let value = canonical(
-            declared,
-            *value,
-            *location == "header",
-            reserved,
-            limits,
-            budget,
-            limit,
-        )
-        .and_then(|text| client_value(&text, limits))
-        .map_err(unsendable)?;
+        let value = canonical(declared, *value, location, reserved, limits, budget, limit)
+            .and_then(|text| client_value(&text, limits))
+            .map_err(unsendable)?;
         totals.text(name.len());
         totals.value(&value);
         place(parameter_location, name, &value);
@@ -1443,7 +1444,7 @@ fn query_problem(
             JsonKind::String => "a string",
             _ => "an undefined value",
         };
-        return Some(ValueProblem::excluded(
+        return Some(ValueProblem::from(
             Message::from(if matches!(origin, ParameterInput::Constant) {
                 "the binding's constant at "
             } else {
@@ -1564,13 +1565,14 @@ fn reserved_escaped(text: &str) -> Option<String> {
 fn canonical<'v>(
     parameter: &str,
     value: JsonRef<'v>,
-    header: bool,
+    location: &str,
     reserved: bool,
     limits: &Limits,
     budget: &mut usize,
     limit: (&'static str, usize),
 ) -> Result<String, ValueProblem> {
     let chars = limits.number_conversion_chars;
+    let header = location == "header";
     let delimited = |text: &str| header && text.contains([',', '=']);
     let mut charge = |text: &str| -> Result<(), ValueProblem> {
         *budget = budget
@@ -1584,11 +1586,18 @@ fn canonical<'v>(
     let scalar_of = |value: JsonRef<'v>,
                      member: Option<&str>|
      -> Result<(Cow<'v, str>, Option<String>), ValueProblem> {
+        let nested = |message: Message| {
+            if location == "query" {
+                ValueProblem::from(message)
+            } else {
+                ValueProblem::excluded(message)
+            }
+        };
         let scalar = self::text(value, chars).ok_or_else(|| match value.kind() {
             JsonKind::Number => numeral(limits),
             JsonKind::String => SURROGATE.into(),
             _ => match member {
-                Some(name) => ValueProblem::excluded(
+                Some(name) => nested(
                     Message::from("the object member ")
                         .value(quoted(name))
                         .fixed(concat!(
@@ -1602,7 +1611,7 @@ fn canonical<'v>(
                         .fixed(" to send the remaining members"),
                 )
                 .with_remedy(Remedy::input("").stated()),
-                None => ValueProblem::excluded(NESTED),
+                None => nested(NESTED.into()),
             },
         })?;
         if reserved
@@ -2069,11 +2078,30 @@ mod tests {
         let limits = Limits::default();
         let mut budget = 100 * 201;
         let limit = ("limits.target_bytes", limits.target_bytes);
-        assert!(canonical("p", value.view(), false, false, &limits, &mut budget, limit).is_ok());
+        assert!(
+            canonical(
+                "p",
+                value.view(),
+                "query",
+                false,
+                &limits,
+                &mut budget,
+                limit
+            )
+            .is_ok()
+        );
         assert_eq!(budget, 0);
         let mut short = 100 * 201 - 1;
         assert_eq!(
-            canonical("p", value.view(), false, false, &limits, &mut short, limit),
+            canonical(
+                "p",
+                value.view(),
+                "query",
+                false,
+                &limits,
+                &mut short,
+                limit
+            ),
             Err(crate::content::past(
                 "limits.target_bytes",
                 limits.target_bytes

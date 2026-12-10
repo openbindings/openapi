@@ -529,6 +529,7 @@ pub(crate) struct Form<'a> {
     /// OA30-020): multipart has no style branch, and a member's default media type is keyed
     /// on `format` and its Schema Object's one `type` name.
     pub openapi30: bool,
+    pub openapi32: bool,
     /// OA31-078 follows the entry document for binary strings in 3.1.0 and 3.1.1.
     pub binary_format_default: bool,
     pub conflicts: Option<&'a std::collections::BTreeMap<String, crate::form_schema::Conflict>>,
@@ -546,6 +547,7 @@ pub(crate) struct RequestMedia {
     unreadable_keys: Vec<(usize, String)>,
     /// Whether the body is read under the 3.0 kind.
     openapi30: bool,
+    openapi32: bool,
     binary_format_default: bool,
 }
 impl RequestMedia {
@@ -641,19 +643,23 @@ impl RequestMedia {
         }
         let edition32 =
             reader.document.edition() == Ok(dynamic_openapi_client::inspect::Edition::OpenApi32);
+        media.openapi32 = edition32;
         for key in &mut media.keys {
             let Some(declared) = key.described.map(|at| &body.media[at]) else {
                 continue;
             };
             if edition32 {
-                if declared.encoding.is_some()
+                if matches!(key.media.row(), Row::Form | Row::Multipart)
+                    && declared.encoding.is_some()
                     && (declared.prefix_encoding.is_some() || declared.item_encoding.is_some())
                 {
                     media.unusable = true;
                 }
                 key.excluded = if declared.item_schema.is_some() || key.media.sequential() {
                     Some("sequential content has no single input value mapping (OA32-021)")
-                } else if declared.prefix_encoding.is_some() || declared.item_encoding.is_some() {
+                } else if key.media.kind == "multipart"
+                    && (declared.prefix_encoding.is_some() || declared.item_encoding.is_some())
+                {
                     Some("positional form parts have no named input mapping (OA32-021)")
                 } else if key.media.is("application", "linkset") {
                     Some(
@@ -667,22 +673,21 @@ impl RequestMedia {
             if let BodyFields::Declared { fields, .. } | BodyFields::Partial { fields, .. } =
                 &declared.fields
             {
+                let mut examples = crate::formats::Examples::default();
                 for field in fields {
                     if let Some(choice) = crate::formats::Choice::read(
                         field.array_formats,
                         field.schemas.first().map(|s| &s.value),
+                        reader.document,
+                        reader.limits,
+                        &mut examples,
                     ) {
                         key.formats.insert(field.name.clone(), choice);
                     }
                 }
             }
             key.encoding = declared.encoding.clone();
-            key.schema = reader.read(
-                declared.schema.as_ref(),
-                form_read(&key.media),
-                &declared.fields,
-                budget,
-            )?;
+            key.schema = reader.read(declared.schema.as_ref(), form_read(&key.media), budget)?;
         }
         Ok(Ok(media))
     }
@@ -731,6 +736,7 @@ impl RequestMedia {
             unreadable_keys,
             unusable,
             openapi30: false,
+            openapi32: false,
             binary_format_default: false,
         })
     }
@@ -960,7 +966,11 @@ impl RequestMedia {
         media: Option<&str>,
         required: bool,
     ) -> Option<(Message, crate::Remedy)> {
-        let (sent, index) = self.elect_key(media)?;
+        let (sent, index) = self.elect_key(media).or_else(|| {
+            (media.is_none() && !self.unusable && self.keys.iter().all(|k| k.excluded.is_some()))
+                .then(|| self.keys.first().map(|k| (k.written.as_str(), 0)))
+                .flatten()
+        })?;
         let parsed = Media::parse(sent)?;
         let reason = self.keys[index].excluded.or_else(|| {
             parsed
@@ -1028,7 +1038,8 @@ impl RequestMedia {
             .into_iter()
             .find(|media| {
                 self.selection(Some(media)).is_some_and(|(index, found)| {
-                    admits(index)
+                    self.keys[index].excluded.is_none()
+                        && admits(index)
                         && row.is_none_or(|row| row == found)
                         && self.projected_at(media, index, None).is_some()
                 })
@@ -1273,32 +1284,43 @@ impl RequestMedia {
                 let key = self.applicable(&parsed).ok()??;
                 Some((media.trim_matches([' ', '\t']), key))
             }
-            None => match self.keys.as_slice() {
-                [only] if only.media.concrete() => {
-                    Some((only.written.trim_matches([' ', '\t']), 0))
-                }
-                [only]
-                    if only.media.subtype == "*"
-                        && matches!(only.media.kind.as_str(), "*" | "application") =>
-                {
-                    Some(("application/json", 0))
-                }
-                [_] => None,
-                keys => {
-                    // Beside an `application/json` key, parameters aside, a `text/json` key
-                    // names the same representation and does not count (OA31-033).
-                    let beside = keys.iter().any(|k| k.media.is("application", "json"));
-                    let mut concrete = keys
+            None => {
+                let eligible = || {
+                    self.keys
                         .iter()
                         .enumerate()
-                        .filter(|(_, k)| k.media.json() && !(beside && k.media.is("text", "json")));
-                    let (index, one) = concrete.next()?;
-                    if concrete.next().is_some() {
-                        return None;
+                        .filter(|(_, k)| k.excluded.is_none())
+                };
+                let mut keys = eligible();
+                match (keys.next(), keys.next()) {
+                    (Some((i, only)), None) if only.media.concrete() => {
+                        Some((only.written.trim_matches([' ', '\t']), i))
                     }
-                    Some((one.written.trim_matches([' ', '\t']), index))
+                    (Some((_, only)), None)
+                        if only.media.subtype == "*"
+                            && matches!(only.media.kind.as_str(), "*" | "application") =>
+                    {
+                        Some((
+                            "application/json",
+                            self.applicable(&Media::parse("application/json")?).ok()??,
+                        ))
+                    }
+                    (_, None) => None,
+                    _ => {
+                        // Beside an `application/json` key, parameters aside, a `text/json` key
+                        // names the same representation and does not count (OA31-033).
+                        let beside = eligible().any(|(_, k)| k.media.is("application", "json"));
+                        let mut concrete = eligible().filter(|(_, k)| {
+                            k.media.json() && !(beside && k.media.is("text", "json"))
+                        });
+                        let (index, one) = concrete.next()?;
+                        if concrete.next().is_some() {
+                            return None;
+                        }
+                        Some((one.written.trim_matches([' ', '\t']), index))
+                    }
                 }
-            },
+            }
         }
     }
     /// The `Content-Type` a body is sent with, as [`Self::elect_key`] chooses it, with the
@@ -1334,6 +1356,7 @@ impl RequestMedia {
             encoding: key.encoding.as_ref(),
             part_media: None,
             openapi30: self.openapi30,
+            openapi32: self.openapi32,
             binary_format_default: self.binary_format_default,
             conflicts,
             adapter_framed,
@@ -1460,7 +1483,9 @@ impl RequestMedia {
         };
         for row in [Row::Json, Row::Form, Row::Multipart, Row::Text, Row::Other] {
             for (index, key) in self.keys.iter().enumerate() {
-                if !(key.media.concrete() && key.media.client_reads() && key.media.row() == row) {
+                if key.excluded.is_some()
+                    || !(key.media.concrete() && key.media.client_reads() && key.media.row() == row)
+                {
                     continue;
                 }
                 crate::check(control)?;
@@ -1473,7 +1498,7 @@ impl RequestMedia {
         let mut tried: Vec<&str> = Vec::with_capacity(2);
         for key in &self.keys {
             let candidate = match key.media.kind.as_str() {
-                _ if key.media.concrete() => continue,
+                _ if key.excluded.is_some() || key.media.concrete() => continue,
                 "*" | "application" => "application/json",
                 "text" => "text/plain",
                 _ => continue,

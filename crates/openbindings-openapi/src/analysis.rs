@@ -255,11 +255,6 @@ const UNSENT_CHARSET: Unsent = Unsent {
     rule: "OA31-074",
     why: "its content media type is text in a charset other than UTF-8 or US-ASCII (OA31-074)",
 };
-const UNSENT_COMBINATION: Unsent = Unsent {
-    class: crate::RefusalClass::Excluded,
-    rule: "OA31-059",
-    why: "its style and explode form a combination OAS marks n/a, which serializes no value (OA31-059)",
-};
 pub(crate) const UNSENT_DEEP_OBJECT: Unsent = Unsent {
     class: crate::RefusalClass::Excluded,
     rule: "OA31-059",
@@ -574,74 +569,6 @@ fn content_parameter_defect(parameter: &Value, content: &Value) -> Option<Messag
             .value(quoted(key))
             .fixed(" where content requires a media type")
     })
-}
-
-/// A schema-style cookie whose only non-null declared type is array. Follow
-/// static references in the supplied graph, respecting 3.0 Reference Objects.
-pub(crate) fn array_cookie(
-    document: &Document,
-    kind: Kind,
-    param: &dynamic_openapi_client::inspect::Parameter,
-) -> bool {
-    param.location() == ParameterLocation::Cookie && array_parameter(document, kind, param)
-}
-
-fn array_parameter(
-    document: &Document,
-    kind: Kind,
-    param: &dynamic_openapi_client::inspect::Parameter,
-) -> bool {
-    let Some(schema) = param.schema_description() else {
-        return false;
-    };
-    let Some(mut handle) = document
-        .resources()
-        .find(|r| r.root().source_context().id == schema.value.source_context().id)
-        .and_then(|r| r.schema_at(&schema.value.location().pointer).ok())
-    else {
-        return false;
-    };
-    let mut seen = BTreeSet::new();
-    loop {
-        if !handle.keywords_supported() {
-            return false;
-        }
-        let value = handle.authored();
-        let reference = value.get("$ref").is_some();
-        if !(kind == Kind::OpenApi30 && reference)
-            && value.get("type").is_some_and(|t| {
-                t.as_str() == Some("array")
-                    || (kind != Kind::OpenApi30
-                        && t.elements().is_some_and(|mut names| {
-                            let mut array = false;
-                            names.all(|name| match name.as_str() {
-                                Some("array") => {
-                                    array = true;
-                                    true
-                                }
-                                Some("null") => true,
-                                _ => false,
-                            }) && array
-                        }))
-            })
-        {
-            return true;
-        }
-        if !reference || !seen.insert((value.source_context().id, value.location().start)) {
-            return false;
-        }
-        let Some(target) = handle
-            .references()
-            .ok()
-            .and_then(|mut edges| {
-                edges.find(|e| e.kind() == dynamic_openapi_client::schema::SchemaReferenceKind::Ref)
-            })
-            .and_then(|e| e.resolve_static().ok())
-        else {
-            return false;
-        };
-        handle = target.target().clone();
-    }
 }
 
 /// The first template expression of a described target's path that names no path
@@ -2347,6 +2274,7 @@ fn profile(
     let mut path_styles = BTreeMap::new();
     let mut query_styles = BTreeMap::new();
     let mut raw_cookies = BTreeSet::new();
+    let mut examples = crate::formats::Examples::default();
     let mut query_formats = crate::formats::Choices::new();
     let mut whole_query_formats = crate::formats::Choices::new();
     let mut unavailable = BTreeMap::new();
@@ -2479,6 +2407,9 @@ fn profile(
             && let Some(choice) = crate::formats::Choice::read(
                 param.array_formats,
                 param.schema_description().as_ref().map(|s| &s.value),
+                document,
+                stop.limits,
+                &mut examples,
             )
         {
             query_formats.insert(name.clone(), choice);
@@ -2490,7 +2421,13 @@ fn profile(
             if let Some(properties) = media.and_then(|m| m.get("schema")?.get("properties")) {
                 for (field, schema) in properties.members().into_iter().flatten() {
                     if let Ok(formats) = operation.querystring_array_formats(param.name(), field)
-                        && let Some(choice) = crate::formats::Choice::read(formats, Some(&schema))
+                        && let Some(choice) = crate::formats::Choice::read(
+                            formats,
+                            Some(&schema),
+                            document,
+                            stop.limits,
+                            &mut examples,
+                        )
                     {
                         whole_query_formats.insert(field.to_owned(), choice);
                     }
@@ -2595,35 +2532,11 @@ fn profile(
                 Some("deepObject") => QueryKind::DeepObject,
                 _ => QueryKind::Form,
             };
-            // A combination OAS marks `n/a`, `deepObject` without `explode` and a delimited
-            // style exploded, serializes no value (OA31-059), an exclusion of the kinds
-            // (OA31-132); and `deepObject` under a name holding a bracket, its delimiter's
-            // written form, cannot be sent (OA31-067). A required such parameter makes the
-            // target unusable, and a value for an optional one cannot be sent.
-            let combination = match style {
-                QueryKind::DeepObject => false,
-                QueryKind::SpaceDelimited | QueryKind::PipeDelimited => explode,
-                QueryKind::Form => false,
-            };
-            let bracketed = style == QueryKind::DeepObject && name.contains(['[', ']']);
-            if combination || bracketed {
+            if style == QueryKind::DeepObject && name.contains(['[', ']']) {
                 if param.required() {
-                    return Err(if combination {
-                        "parameter-style-unusable".into()
-                    } else {
-                        "parameter-name-unusable".into()
-                    });
+                    return Err("parameter-name-unusable".into());
                 }
-                unsent(
-                    ("query", name.clone()),
-                    if combination && style == QueryKind::DeepObject {
-                        UNSENT_DEEP_OBJECT
-                    } else if combination {
-                        UNSENT_COMBINATION
-                    } else {
-                        UNSENT_BRACKET
-                    },
-                );
+                unsent(("query", name.clone()), UNSENT_BRACKET);
             }
             query_styles.insert(
                 name.clone(),
@@ -2717,6 +2630,7 @@ fn profile(
                     limits: stop.limits,
                     control: stop.control,
                     cancellation: stop.cancellation,
+                    openapi32: kind == Kind::OpenApi32,
                     openapi30: kind == Kind::OpenApi30,
                 },
                 budget,

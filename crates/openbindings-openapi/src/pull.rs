@@ -103,6 +103,16 @@ const EXCLUSIONS: &[(&str, &str, &str)] = &[
         "A whole query takes an application/x-www-form-urlencoded form (OA32-014).",
     ),
     (MEDIA_EXCLUDED, "OA31-073", MEDIA_EXCLUDED_MESSAGE),
+    (
+        "additional-method-excluded",
+        "OA32-013",
+        "CONNECT establishes a tunnel and is excluded by OA32-013.",
+    ),
+    (
+        "request-representation-excluded",
+        "OA32-021",
+        "The required body has no representation this kind sends.",
+    ),
     (FORM_NON_OBJECT, "OA31-073", NON_OBJECT_MESSAGE),
     (
         "security-scheme-excluded",
@@ -168,11 +178,6 @@ const EXCLUSIONS: &[(&str, &str, &str)] = &[
         "header-parameter-unusable",
         "OA31-104",
         "A required header parameter names a field the kind owns or a field a header parameter cannot use, or its name is not a token. The target is unusable (OA31-071, OA31-104, OA31-108).",
-    ),
-    (
-        "cookie-array-unusable",
-        "OA31-072",
-        "A required array cookie parameter cannot be sent as a single cookie pair (OA31-072).",
     ),
     (
         "cookie-parameter-unusable",
@@ -1533,7 +1538,16 @@ impl<'a> Pull<'a> {
                                             .and_then(crate::media::Media::parse)
                                             .is_some_and(|m| m.is("application", "json"))
                                     });
-                            if wildcard_json {
+                            if wildcard_json
+                                || matches!(
+                                    *code,
+                                    "paths-key-components"
+                                        | "content-key-ignored"
+                                        | "response-media-excluded"
+                                        | "form-item-not-sendable"
+                                        | "form-dynamic-member-excluded"
+                                )
+                            {
                                 notices.push(object(BTreeMap::from([
                                     ("code", text(&crate::qualified(code))?),
                                     ("message", text(message)?),
@@ -4565,23 +4579,6 @@ fn explain_with_resources(
                 return Ok((said, needs));
             }
         }
-        "cookie-array-unusable" => {
-            if let Ok(d) = operation.describe()
-                && let Some(param) = d
-                    .parameters
-                    .iter()
-                    .find(|p| p.required() && analysis::array_cookie(document, prepared.kind, p))
-            {
-                return Ok((
-                    Message::from("The required cookie parameter ")
-                        .value(crate::stop::quoted(param.name()))
-                        .fixed(
-                            " is an array and cannot be sent as a single cookie pair (OA31-072).",
-                        ),
-                    Default::default(),
-                ));
-            }
-        }
         "response-media-key-unusable" => {
             if let Ok(description) = operation.describe() {
                 for response in &description.responses {
@@ -5604,7 +5601,7 @@ fn wire(
         }
         (media, _) => media,
     };
-    let formats = crate::formats::proposed(profile, media, data.array_format, &mut Vec::new());
+    let formats = crate::formats::proposed(profile, media, Some(data), &mut Vec::new());
     let formatted = formats.as_ref().and_then(|value| {
         JsonValue::parse_with_limits(value.text(), crate::admitted_json_limits()).ok()
     });
@@ -5962,6 +5959,19 @@ fn input_notice(
     data: JsonRef<'_>,
     field: &'static str,
 ) -> Result<Json, Error> {
+    if note.code == "deep-object-reading" {
+        let mut entry = BTreeMap::from([
+            (field, text(&crate::qualified(note.code))?),
+            ("message", text(&note.message)?),
+        ]);
+        if let Some(pointer) = input_pointer(note, data) {
+            entry.insert(
+                "details",
+                object(BTreeMap::from([("inputPointer", text(&pointer)?)]))?,
+            );
+        }
+        return object(entry);
+    }
     let pointer = input_pointer(note, data);
     let remedy = match note.code {
         "form-part-media-required" => Remedy::binding_data(format!(

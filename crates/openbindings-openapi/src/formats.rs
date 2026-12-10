@@ -28,42 +28,149 @@ fn name(format: ArrayFormat) -> &'static str {
 pub(crate) type Choices = BTreeMap<String, Choice>;
 pub(crate) struct Choice {
     formats: ArrayFormats,
-    write: bool,
+    example: Option<Value>,
+    limit: usize,
 }
-impl Choice {
-    pub fn read(formats: ArrayFormats, schema: Option<&Value>) -> Option<Self> {
-        if formats.formats.is_empty() {
-            return None;
+/// Reuse the two fixed samples for all the parameters of one operation.
+#[derive(Default)]
+pub(crate) struct Examples {
+    flat: Option<Value>,
+    nested: Option<Value>,
+}
+
+impl Examples {
+    fn array(&mut self, nested: bool, limits: &dynamic_openapi_client::Limits) -> Option<Value> {
+        let (slot, text) = if nested {
+            (&mut self.nested, r#"[["a","b"]]"#)
+        } else {
+            (&mut self.flat, r#"["a","b"]"#)
+        };
+        if slot.is_none() {
+            *slot = Value::parse(text, limits.clone()).ok();
         }
-        let mut declarations: Vec<_> = schema.into_iter().cloned().collect();
-        let mut collection = false;
-        while let Some(schema) = declarations.pop() {
-            fn is_collection(name: Option<&str>) -> bool {
-                matches!(name, Some("array" | "object"))
+        slot.clone()
+    }
+
+    fn sample(
+        &mut self,
+        schema: Option<&Value>,
+        document: &dynamic_openapi_client::Document,
+        limits: &dynamic_openapi_client::Limits,
+    ) -> Option<Value> {
+        let is = |v: &Value, ty: &str| v.get("type").is_some_and(|t| t.as_str() == Some(ty));
+        let mut pending: Vec<_> = schema.into_iter().cloned().collect();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut remaining = limits.schema_fact_work;
+        let mut object = false;
+        while let Some(root) = pending.pop() {
+            remaining = remaining.checked_sub(1)?;
+            if let Some(items) = root.get("items") {
+                if items.get("items").is_some() || is(&items, "array") {
+                    return self.array(true, limits);
+                }
+                if items.get("properties").is_some() || is(&items, "object") {
+                    let properties = items.get("properties");
+                    let key = properties
+                        .as_ref()
+                        .and_then(|v| v.members()?.next())
+                        .map_or("item", |(key, _)| key);
+                    return Value::from_serializable(
+                        &serde_json_compat::json!([{(key):"a"}]),
+                        limits.clone(),
+                    )
+                    .ok();
+                }
             }
-            if schema.get("properties").is_some()
-                || schema.get("items").is_some()
-                || schema.get("type").is_some_and(|t| {
-                    is_collection(t.as_str())
-                        || t.elements()
-                            .is_some_and(|mut e| e.any(|v| is_collection(v.as_str())))
-                })
+            if let Some(properties) = root.get("properties") {
+                object = true;
+                for (name, field) in properties.members()? {
+                    remaining = remaining.checked_sub(1)?;
+                    if field.get("items").is_some() || is(&field, "array") {
+                        return Value::from_serializable(
+                            &serde_json_compat::json!({(name):["a","b"]}),
+                            limits.clone(),
+                        )
+                        .ok();
+                    }
+                }
+            }
+            object |= is(&root, "object");
+            if root.get("$ref").is_some()
+                && seen.insert((root.source_context().id, root.location().start))
+                && let Some(target) = document
+                    .resources()
+                    .find(|r| r.root().source_context().id == root.source_context().id)
+                    .and_then(|r| r.schema_at(&root.location().pointer).ok())
+                    .and_then(|s| s.references().ok()?.next()?.resolve_static().ok())
             {
-                collection = true;
-                break;
+                pending.push(target.target().authored());
             }
             for keyword in ["allOf", "anyOf", "oneOf"] {
-                if let Some(parts) = schema.get(keyword)
-                    && let Some(values) = parts.elements()
+                if let Some(group) = root.get(keyword)
+                    && let Some(parts) = group.elements()
                 {
-                    declarations.extend(values);
+                    if parts.len() > remaining.saturating_sub(pending.len()) {
+                        return None;
+                    }
+                    pending.extend(parts);
                 }
             }
         }
+        if object {
+            Value::parse(r#"{"item":["a","b"]}"#, limits.clone()).ok()
+        } else {
+            self.array(false, limits)
+        }
+    }
+}
+impl Choice {
+    pub fn read(
+        formats: ArrayFormats,
+        schema: Option<&Value>,
+        document: &dynamic_openapi_client::Document,
+        limits: &dynamic_openapi_client::Limits,
+        examples: &mut Examples,
+    ) -> Option<Self> {
+        if formats.formats.is_empty() && !formats.item_unrepresentable {
+            return None;
+        }
+        let example = if formats.item_unrepresentable {
+            None
+        } else {
+            examples.sample(schema, document, limits)
+        };
         Some(Self {
             formats,
-            write: formats.required || collection,
+            example,
+            limit: limits.form_metadata_bytes,
         })
+    }
+
+    fn pairs(&self, field: &str, chosen: ArrayFormat) -> Option<String> {
+        use dynamic_openapi_client::PairEvent;
+        let mut pairs = String::new();
+        self.formats
+            .visit_pairs(field, self.example.as_ref()?, chosen, self.limit, |event| {
+                match event {
+                    PairEvent::Start(name, key) => {
+                        if !pairs.is_empty() {
+                            pairs.push('&');
+                        }
+                        pairs.push_str(name);
+                        if let Some(key) = key {
+                            pairs.push('[');
+                            pairs.push_str(key);
+                            pairs.push(']');
+                        }
+                        pairs.push('=');
+                    }
+                    PairEvent::Text(text, _) | PairEvent::Delimiter(text) => pairs.push_str(text),
+                    PairEvent::End => (),
+                }
+                Ok(())
+            })
+            .ok()?;
+        Some(pairs)
     }
 }
 
@@ -140,7 +247,7 @@ pub(crate) fn missing(at: &str, field: &str, format: ArrayFormat) -> (Message, R
 pub(crate) fn proposed(
     profile: &Profile,
     media: Option<&str>,
-    held: Option<JsonRef<'_>>,
+    held: Option<&BindingData<'_>>,
     notes: &mut Vec<(&'static str, String, Option<Remedy>)>,
 ) -> Option<crate::projection::J> {
     use crate::projection::J;
@@ -148,9 +255,16 @@ pub(crate) fn proposed(
     for (at, entries) in profile.formats(media) {
         let mut fields = Vec::new();
         for (field, choice) in entries {
-            let chosen = get(held, at, field)
+            if choice.formats.item_unrepresentable {
+                notes.push(("form-item-not-sendable", format!("The {at} field {} has a declared array item that no form can write as one pair with the original name (OA32-030). Omit the field to send the other members.", quoted(field)), None));
+                continue;
+            }
+            let chosen = get(held.and_then(|b| b.array_format), at, field)
                 .filter(|f| choice.formats.formats.contains(f))
-                .or_else(|| choice.write.then_some(choice.formats.formats[0]));
+                .or_else(|| {
+                    (choice.formats.required || held.is_none() && choice.formats.collection)
+                        .then_some(choice.formats.formats[0])
+                });
             if let Some(chosen) = chosen {
                 let forms = choice
                     .formats
@@ -159,14 +273,12 @@ pub(crate) fn proposed(
                     .map(|f| name(*f))
                     .collect::<Vec<_>>()
                     .join(", ");
-                let example = match chosen {
-                    ArrayFormat::Brackets => format!("{field}[]=a&{field}[]=b"),
-                    ArrayFormat::Indices => format!("{field}[0]=a&{field}[1]=b"),
-                    ArrayFormat::Repeat => format!("{field}=a&{field}=b"),
-                    ArrayFormat::Comma => format!("{field}=a,b"),
-                };
+                let example = choice
+                    .pairs(field, chosen)
+                    .map(|pairs| format!(" The example pairs are {pairs} before encoding."))
+                    .unwrap_or_default();
                 let message = format!(
-                    "For the {at} field {}, pull chose {} for undefined shapes. For scalar items the pairs are {example} before encoding. Available forms are {forms} (OA31-059).",
+                    "For the {at} field {}, pull chose {} for undefined shapes.{example} Available forms are {forms} (OA31-059).",
                     quoted(field),
                     name(chosen)
                 );

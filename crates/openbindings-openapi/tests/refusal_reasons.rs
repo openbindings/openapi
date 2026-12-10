@@ -147,8 +147,8 @@ async fn every_refusal_carries_a_message_naming_what_was_refused() {
             "parameter-unsendable",
             search.clone(),
             None,
-            Some(r#"{"query":{"q":"x"},"cookie":{"sid":["secret-4"]}}"#),
-            r#"The cookie parameter "sid" is given an array or object"#,
+            Some(r#"{"query":{"q":"x"},"cookie":{"sid":["secret-4","second"]}}"#),
+            r#"The cookie parameter "sid" must expand to exactly one pair with its declared name"#,
             "secret-4",
         ),
         (
@@ -633,9 +633,9 @@ async fn form_body_and_optional_parameter_refusals_keep_their_causes() {
             (
                 "query",
                 "p",
-                json!({"style":"pipeDelimited","explode":true,"schema":{}}),
-                json!([1]),
-                Excluded,
+                json!({"style":"deepObject","explode":true,"schema":{}}),
+                json!({"inner[":"v"}),
+                CannotBeSent,
             ),
         ] {
             let mut api = document(version);
@@ -657,7 +657,14 @@ async fn form_body_and_optional_parameter_refusals_keep_their_causes() {
             };
             assert_eq!(
                 (why.code(), why.class()),
-                ("parameter-unsendable", Some(class)),
+                (
+                    if location == "query" && name == "p" && param["style"] == "deepObject" {
+                        "parameter-value-unsendable"
+                    } else {
+                        "parameter-unsendable"
+                    },
+                    Some(class)
+                ),
                 "{why}"
             );
         }

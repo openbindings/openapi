@@ -347,7 +347,7 @@ impl<T: Transport> InvocationFuture<'_, T> {
                 })
             {
                 return Err(response::Unread::Unreadable(
-                    "The received sequential Content-Type has no single output value mapping (OA32-021).".into(),
+                    "The received sequential Content-Type has no single output value mapping (OA32-021)".into(),
                     Remedy::service("the response Content-Type and content"),
                 ));
             }
@@ -1290,6 +1290,11 @@ fn prepare_request<T>(
                             Some(
                                 value
                                     .elements()?
+                                    .filter(|v| {
+                                        profile.kind == Kind::OpenApi32
+                                            || v.kind()
+                                                != dynamic_openapi_client::exact::ValueKind::Null
+                                    })
                                     .map(|v| Part::value(v).media_type(media))
                                     .collect::<Vec<_>>(),
                             )
@@ -1304,6 +1309,11 @@ fn prepare_request<T>(
                             Part::value(value.clone()).media_type(media),
                         ),
                         _ => FormField::exact(name.as_str(), value.clone()),
+                    };
+                    let field = if profile.kind == Kind::OpenApi32 {
+                        field.named_properties()
+                    } else {
+                        field
                     };
                     match crate::formats::get(data.array_format, "body", name) {
                         Some(format) => field.array_format(format),
@@ -1984,12 +1994,84 @@ fn unbuildable(
             native.parameter_remedy("path", None),
         );
     }
+    use crate::diagnostics::DiagnosticReason;
+    if matches!(
+        diagnostic.reason(),
+        Some(DiagnosticReason::Form(
+            dynamic_openapi_client::form::FormReason::ConflictingEncodings
+        ))
+    ) {
+        return crate::stop::classified(
+            "request-unbuildable",
+            Message::from(
+                "The form declares both named and positional Encoding Objects (OA32-026).",
+            ),
+            crate::RefusalClass::Unusable,
+            Remedy::description(
+                diagnostic
+                    .location()
+                    .map(|l| l.pointer.clone())
+                    .unwrap_or_default(),
+            ),
+        );
+    }
+    if let Some(DiagnosticReason::ParameterNameCollision { first, second }) = diagnostic.reason() {
+        let location = if diagnostic.code() == crate::diagnostics::Code::InvalidQuery {
+            "query"
+        } else {
+            "cookie"
+        };
+        return crate::stop::classified(
+            "parameter-unsendable",
+            Message::from("The ")
+                .value(location)
+                .fixed(" parameters ")
+                .value(quoted(first))
+                .fixed(" and ")
+                .value(quoted(second))
+                .fixed(" emit the same name. Two parameters cannot supply one name (OA32-033)."),
+            crate::RefusalClass::CannotBeSent,
+            native.parameter_remedy(location, Some(second)),
+        );
+    }
+    if let Some(DiagnosticContext::FormField { name, .. }) = diagnostic.context()
+        && matches!(
+            diagnostic.reason(),
+            Some(DiagnosticReason::Schema(
+                dynamic_openapi_client::schema::SchemaReason::ConflictingFacts
+            ))
+        )
+    {
+        let at = diagnostic
+            .location()
+            .map(|v| v.pointer.clone())
+            .unwrap_or_default();
+        return crate::stop::classified("body-unsendable",Message::from("The applicable schemas give conflicting serialization declarations for the form member ").value(quoted(name)).fixed(" (OA32-020)."),crate::RefusalClass::Unusable,Remedy::description(at));
+    }
+    if let Some(DiagnosticContext::FormField { name, .. }) = diagnostic.context()
+        && matches!(
+            diagnostic.reason(),
+            Some(DiagnosticReason::Form(
+                dynamic_openapi_client::form::FormReason::DynamicField
+            ))
+        )
+    {
+        let token = request::pointer_token(name);
+        let remedy = native.body_at.as_ref().map_or_else(
+            || Remedy::binding_data(format!("/input/body/const/{token}")),
+            |at| Remedy::input(format!("{at}/{token}")),
+        );
+        return crate::stop::classified("body-unsendable",Message::from("The form member ").value(quoted(name)).fixed(" depends on a patternProperties or additionalProperties schema for its representation (OA32-020). Omit the member or declare its exact representation."),crate::RefusalClass::Excluded,remedy);
+    }
     if let Some(DiagnosticContext::FormField { name, item, .. }) = diagnostic.context()
         && matches!(
             diagnostic.reason(),
-            Some(crate::diagnostics::DiagnosticReason::Form(
-                dynamic_openapi_client::form::FormReason::ValueShape
-            ))
+            Some(
+                crate::diagnostics::DiagnosticReason::Form(
+                    dynamic_openapi_client::form::FormReason::ValueShape
+                        | dynamic_openapi_client::form::FormReason::ItemPair
+                ) | crate::diagnostics::DiagnosticReason::UnsupportedStyleValue
+            )
         )
     {
         let pointer = format!(
@@ -2001,6 +2083,27 @@ fn unbuildable(
             Some(at) => Remedy::input(format!("{at}{pointer}")),
             None => Remedy::binding_data(format!("/input/body/const{pointer}")),
         };
+        if matches!(
+            diagnostic.reason(),
+            Some(DiagnosticReason::UnsupportedStyleValue)
+        ) {
+            return crate::stop::classified(
+                "body-unsendable",
+                Message::from("The form member ").value(quoted(name)).fixed(
+                    " has no serialization under its selected style and array format (OA31-059).",
+                ),
+                crate::RefusalClass::CannotBeSent,
+                remedy,
+            );
+        }
+        if matches!(
+            diagnostic.reason(),
+            Some(DiagnosticReason::Form(
+                dynamic_openapi_client::form::FormReason::ItemPair
+            ))
+        ) {
+            return crate::stop::classified("body-unsendable", Message::from("The form member ").value(quoted(name)).fixed(" cannot carry this value. A styled array item must yield one pair with the original name (OA32-030)."), crate::RefusalClass::CannotBeSent, remedy);
+        }
         return crate::stop::classified("body-unsendable", Message::from("The form member ").value(quoted(name)).fixed(" has a value its declared representation cannot carry. For a non-identity content coding, supply the encoded string (OA31-084, OA30-019)."), crate::RefusalClass::CannotBeSent, remedy);
     }
     if diagnostic.code() == crate::diagnostics::Code::InvalidDestination
