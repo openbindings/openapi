@@ -1121,6 +1121,7 @@ impl<'a> Pull<'a> {
         held: &SchemaInput,
         alignment: renames::Alignment<'_>,
     ) -> Result<Option<RenamedSide>, Error> {
+        let repointed = alignment.repointed;
         let pairs = alignment.retargeted.clone();
         let targets: BTreeSet<_> = pairs.iter().map(|(_, to)| to.clone()).collect();
         let Some(value) = alignment.rewritten(offered.text(), &self.sides)? else {
@@ -1130,7 +1131,11 @@ impl<'a> Pull<'a> {
             self.compare_rewritten(&value, held, &targets, &ComparisonLimits::default())?;
         Ok(Some(RenamedSide {
             value,
-            verdict,
+            verdict: if repointed {
+                Verdict::Different
+            } else {
+                verdict
+            },
             leaves,
             pairs,
         }))
@@ -2671,7 +2676,7 @@ Remedy::binding_data("/responseMedia"),
                 // The name at a matched reference position is visible even when
                 // some constraints of the referenced schema were unavailable.
                 // Use it for additions without proposing a change to that schema.
-            } else if verdict == Verdict::Same {
+            } else if verdict == Verdict::Same && !alignment.repointed {
                 self.active_renames
                     .borrow_mut()
                     .extend(alignment.retargeted);
@@ -2686,6 +2691,9 @@ Remedy::binding_data("/responseMedia"),
                 );
                 return Ok((leaves, false));
             } else {
+                if alignment.repointed {
+                    verdict = Verdict::Different;
+                }
                 if let Some(renamed) = self.compare_renamed(&side.value, &held, alignment)? {
                     if renamed.verdict == Verdict::Unassessed {
                         proposal.unassessed(
@@ -2888,7 +2896,7 @@ Remedy::binding_data("/responseMedia"),
         let alignment = self.align_refs(offered.view(), held.schema().view())?;
         self.observe_refs(&alignment);
         let mut renamed_targets = BTreeSet::new();
-        if verdict == Verdict::Same {
+        if verdict == Verdict::Same && !alignment.repointed {
             self.active_renames
                 .borrow_mut()
                 .extend(alignment.retargeted);
@@ -2898,6 +2906,9 @@ Remedy::binding_data("/responseMedia"),
                 .extend(alignment.retargeted);
             return Ok(Around::Ambiguous(leaves, message));
         } else {
+            if alignment.repointed {
+                verdict = Verdict::Different;
+            }
             if let Some(renamed) = self.compare_renamed(&offered, &held, alignment)? {
                 if renamed.verdict == Verdict::Unassessed {
                     return Ok(Around::Unjudged(leaves));
@@ -3931,7 +3942,7 @@ Remedy::binding_data("/responseMedia"),
                 same_named.unwrap_or_else(|| self.compare(Some(&offered), Some(&held)));
             let mut renamed = None;
             let alignment = self.align_refs(offered.schema().view(), held.schema().view())?;
-            if verdict == Verdict::Same {
+            if verdict == Verdict::Same && !alignment.repointed {
                 work.extend(alignment.retargeted);
             } else if let Some(message) = alignment.uncertainty() {
                 work.extend(alignment.retargeted);
@@ -3945,6 +3956,9 @@ Remedy::binding_data("/responseMedia"),
                 ));
                 continue;
             } else {
+                if alignment.repointed {
+                    verdict = Verdict::Different;
+                }
                 if let Some(side) = self.compare_renamed(offered.schema(), &held, alignment)? {
                     verdict = side.verdict;
                     leaves = side.leaves.clone();

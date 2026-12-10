@@ -2,6 +2,10 @@
 
 ## Working draft
 
+- Pull keeps a name that both documents declare. When a request or response
+  moves to another declared component, the binding proposes the reference and
+  any newly needed schemas (AL-202, AL-177).
+
 - Pin openapi-client to `e2cf02d` so YAML indentation diagnostics name the tab’s line and column (AL-130, openapi-client#116).
 
 - Pull names an unread schema resource when it prevents judgment of a held

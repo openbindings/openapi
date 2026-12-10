@@ -272,6 +272,7 @@ impl Correspondences {
 pub(super) struct Alignment<'a> {
     pub pairs: BTreeSet<Pair>,
     pub retargeted: BTreeSet<Pair>,
+    pub repointed: bool,
     uncertain_sources: BTreeSet<String>,
     uncertain_targets: BTreeSet<String>,
     replacements: Vec<(Range<usize>, &'a str)>,
@@ -393,15 +394,19 @@ pub(super) fn align<'a>(
                         .is_some_and(|target| target == to.as_ref())
             })
         {
-            result.pairs.insert((from.to_string(), to.to_string()));
-            if reference.as_str() != target.as_str() {
-                result
-                    .retargeted
-                    .insert((from.into_owned(), to.into_owned()));
-                // Each token here is a view of the offered root's exact source text.
-                let offset = reference.text().as_ptr().addr() - start;
-                let range = offset..offset + reference.text().len();
-                result.replacements.push((range, target.text()));
+            if from != to && (proof.held(&from) || proof.source_has_name(&to)) {
+                result.repointed = true;
+            } else {
+                result.pairs.insert((from.to_string(), to.to_string()));
+                if reference.as_str() != target.as_str() {
+                    result
+                        .retargeted
+                        .insert((from.into_owned(), to.into_owned()));
+                    // Each token here is a view of the offered root's exact source text.
+                    let offset = reference.text().as_ptr().addr() - start;
+                    let range = offset..offset + reference.text().len();
+                    result.replacements.push((range, target.text()));
+                }
             }
         }
         for scope in MAPS {
