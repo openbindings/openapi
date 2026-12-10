@@ -1923,6 +1923,17 @@ fn unbuildable(
 ) -> Stop {
     use crate::diagnostics::DiagnosticContext;
     use dynamic_openapi_client::ParameterLocation;
+    if let Some(crate::diagnostics::DiagnosticReason::ConcretePath { template, concrete }) =
+        diagnostic.reason()
+    {
+        return crate::stop::refused_because(
+            "path-concrete-collision",
+            Message::from("The binding's path ").value(quoted(template))
+                .fixed(" expands, with the input's values, to the path of the Paths key ")
+                .value(quoted(concrete)).fixed(", which has no templates and which OAS matches first, so it cannot be sent (OA31-092)."),
+            native.parameter_remedy("path", None),
+        );
+    }
     if let Some(crate::diagnostics::DiagnosticReason::ConflictingCredentials { first, second }) =
         diagnostic.reason()
     {
