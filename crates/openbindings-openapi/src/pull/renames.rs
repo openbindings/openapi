@@ -272,8 +272,6 @@ impl Correspondences {
 pub(super) struct Alignment<'a> {
     pub pairs: BTreeSet<Pair>,
     pub retargeted: BTreeSet<Pair>,
-    /// A combinator changed which existing schema names it uses.
-    pub changed_names: bool,
     uncertain_sources: BTreeSet<String>,
     uncertain_targets: BTreeSet<String>,
     replacements: Vec<(Range<usize>, &'a str)>,
@@ -460,12 +458,6 @@ pub(super) fn align<'a>(
                         .filter(|name| proof.offered(name) && proof.held(name))
                         .map(|name| (name.to_string(), name.to_string())),
                 );
-                if from != to
-                    && from.iter().all(|name| proof.held(name))
-                    && to.iter().all(|name| proof.source_has_name(name))
-                {
-                    result.changed_names = true;
-                }
                 let from: BTreeSet<_> = from.into_iter().filter(|name| !proof.held(name)).collect();
                 let to: BTreeSet<_> = to
                     .into_iter()

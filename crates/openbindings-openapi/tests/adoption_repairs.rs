@@ -190,6 +190,43 @@ async fn a_direct_pair_and_a_unique_combinator_pair_both_name_additions() {
 }
 
 #[tokio::test]
+async fn a_union_that_compares_the_same_is_current_whatever_its_schemas_are_called() {
+    let named = json!({"type":"object","properties":{"name":{"type":"string"}}});
+    let choice = |prefix: &str, names: [&str; 2]| json!({"oneOf": names.map(|name| json!({"$ref": format!("{prefix}{name}")}))});
+    // Both schemas have the same contents, so no comparison can tell which name stands for
+    // which, and the second case swaps two names that both sides hold.
+    for (held, source) in [
+        (["Feline", "Hound"], ["Cat", "Dog"]),
+        (["Cat", "Cow"], ["Dog", "Cow"]),
+    ] {
+        let mut obi = interface(json!({
+            "openapi":"3.1.2", "info":{"title":"Pets","version":"1"},
+            "components":{"schemas":{"Cat":named,"Cow":named,"Dog":named}},
+            "paths":{"/choice":{"get":operation("choice", choice("#/components/schemas/", source))}}
+        }));
+        obi["operations"] = json!({"choice":{
+            "input":{"type":"object","properties":{},"additionalProperties":false},
+            "output":choice("#/schemas/", held)
+        }});
+        obi["bindings"] = json!({"choice.api":{"source":"api","operation":"choice","data":{
+            "method":"get","path":"/choice","input":{},"responseMedia":"application/json"
+        }}});
+        obi["schemas"] = json!({"Feline":named,"Hound":named,"Cat":named,"Cow":named,"Dog":named});
+        let pulled = sdk::pull_document(
+            &OpenApi::default(),
+            sdk::conformant(&obi.to_string()),
+            "api",
+        )
+        .await
+        .unwrap();
+        let result = sdk::result_json(&pulled.result);
+        let row = &result["report"]["existing"][0];
+        assert_eq!(row["binding"], "choice.api", "{result}");
+        assert_eq!(row["status"], "current", "{result}");
+    }
+}
+
+#[tokio::test]
 async fn a_direct_rename_also_applies_to_an_authored_output_map() {
     // The description has no combinator. The held output uses allOf to put
     // the headers beside the body members, which the output map also does.

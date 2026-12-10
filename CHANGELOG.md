@@ -9,7 +9,9 @@
   keep their assurance (AL-075).
 - Pull follows schema renames in unordered combinators when another reference
   position or a unique schema comparison establishes the pair. Named schema
-  entries and additions use the document's name (AL-202, AL-169, AL-178).
+  entries and additions use the document's name. A combinator that
+  compares the same stays current whatever its schemas are called (AL-202,
+  AL-169, AL-178).
 - An undefined security scheme identifies the requirement that uses it.
   Malformed header names point to their `name` member, and malformed credentials
   point to their destination origin and scheme in context. Security notices
