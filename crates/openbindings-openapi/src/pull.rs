@@ -147,17 +147,12 @@ const EXCLUSIONS: &[(&str, &str, &str)] = &[
     (
         "path-key-unusable",
         "OA31-091",
-        "The Paths key holds text the URL parser would change or reject, so no target URL built from it can be sent (OA31-091, OA31-093).",
+        "The Paths key has unmatched or nested braces. Correct its template expressions in the description (OA31-031, OA31-091).",
     ),
     (
         "path-dot-segment-unusable",
         "OA31-027",
         "The Paths key holds a dot segment or a backslash, which the URL parser would change, so its targets are unusable (OA31-027).",
-    ),
-    (
-        "path-template-ambiguous",
-        "OA31-027",
-        "Another Paths key equals this one once template names are disregarded, so both are unusable (OA31-027).",
     ),
     (
         "ambiguous-path-item-merge",
@@ -4415,17 +4410,6 @@ fn explain_with_resources(
                 ));
             }
         }
-        "path-template-ambiguous" => {
-            if let Some(paths) = &unit.conflicting_paths {
-                return Ok((
-                    Message::from("The Paths keys ").part(paths).fixed(concat!(
-                        " are equal once template names are disregarded. No binding ",
-                        "can call these paths (OA31-027).",
-                    )),
-                    needs,
-                ));
-            }
-        }
         "path-dot-segment-unusable" => {
             let path = operation.path();
             let cause = if path.contains('\\') {
@@ -4622,10 +4606,7 @@ pub(crate) fn profile_remedy(unit: &analysis::Unit, reason: &str) -> Remedy {
         return remedy.clone();
     }
     let pointer = match reason {
-        "path-key-unusable"
-        | "path-template-ambiguous"
-        | "path-dot-segment-unusable"
-        | "ambiguous-path-item-merge" => unit
+        "path-key-unusable" | "path-dot-segment-unusable" | "ambiguous-path-item-merge" => unit
             .source_ref
             .rsplit_once('/')
             .map_or(unit.source_ref.as_str(), |(path, _)| path)
@@ -4650,9 +4631,6 @@ pub(crate) fn profile_remedy(unit: &analysis::Unit, reason: &str) -> Remedy {
         }
         "request-media-unimplemented" => {
             return Remedy::implementation("the declared request media");
-        }
-        "literal-unicode-path-unimplemented" => {
-            return Remedy::description(unit.source_ref.clone());
         }
         _ => unit
             .operation

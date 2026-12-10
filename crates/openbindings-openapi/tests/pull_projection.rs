@@ -1220,7 +1220,18 @@ async fn a_multipart_member_a_part_cannot_carry_keeps_its_target_from_being_offe
             .to_string();
             let pulled = pulled(kind, &description).await;
             let omitted = sdk::omissions(&pulled.result);
-            if required {
+            if schema["properties"]["m"].get("contentEncoding").is_some()
+                || schema["properties"]["m"]["format"] == "byte"
+            {
+                assert_eq!(omitted, []);
+                let offer = Offer::new(&pulled);
+                assert_eq!(offer.data("upload")["input"], json!({"body":"payload"}));
+                assert!(
+                    offer
+                        .losses("upload")
+                        .contains(&"openbindings.openapi.part-transfer-encoding".to_owned())
+                );
+            } else if required {
                 let (status, reason) = if schema["properties"]["m"]["type"] == "file" {
                     (
                         "excluded",
@@ -3096,19 +3107,22 @@ async fn a_deep_object_array_is_disclosed_and_an_object_keeps_its_slot() {
         let offer = Offer::new(&pulled(kind, &api.to_string()).await);
         assert_eq!(
             offer.data("listCharges")["input"]["query"],
-            json!({"filter":"filter"})
+            json!({"expand":"expand","discounts":"discounts","filter":"filter"})
         );
-        assert!(
-            offer.operation("listCharges")["input"]["properties"]
-                .get("expand")
-                .is_none()
+        assert_eq!(
+            offer.operation("listCharges")["input"]["properties"]["expand"],
+            json!({"type":"array","items":{"type":"string"}})
+        );
+        assert_eq!(
+            offer.data("listCharges")["arrayFormat"]["query"],
+            json!({"expand":"brackets","discounts":"brackets","filter":"brackets"})
         );
         assert_eq!(
             offer.losses("listCharges"),
-            [
-                "openbindings.openapi.parameter-not-sendable",
-                "openbindings.openapi.parameter-not-sendable"
-            ]
+            ["openbindings.openapi.deep-object-reading"; 3]
+                .into_iter()
+                .chain(["openbindings.openapi.array-format-chosen"; 3])
+                .collect::<Vec<_>>()
         );
     }
 }
@@ -3619,7 +3633,11 @@ async fn optional_deep_object_form_members_must_admit_an_object() {
         let held = pulled(kind, &api.to_string()).await;
         let offer = Offer::new(&held);
         let properties = &offer.operation("cancel")["input"]["properties"]["payload"]["properties"];
-        assert!(properties.get("expand").is_none() && properties.get("discounts").is_none());
+        assert_eq!(properties["expand"], array);
+        assert_eq!(
+            properties["discounts"],
+            json!({"anyOf":[array,{"type":"string","enum":[""]}]})
+        );
         assert!(properties.get("filter").is_some());
         assert!(satisfies(
             &held.document,
@@ -3632,29 +3650,23 @@ async fn optional_deep_object_form_members_must_admit_an_object() {
             json!({"discounts":[]}),
             json!({"discounts":""}),
         ] {
-            assert!(!satisfies(
+            assert!(satisfies(
                 &held.document,
                 "cancel",
                 false,
                 &json!({"payload":body}).to_string()
             ));
         }
-        let added = &offer.result["report"]["added"][0]["lossy"];
-        for name in ["expand", "discounts"] {
-            assert!(
-                added
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|note| note["reasonCode"]
-                        == "openbindings.openapi.form-member-not-sendable"
-                        && note["message"]
-                            .as_str()
-                            .unwrap()
-                            .contains(&format!("\"{name}\" admits no object"))),
-                "{added}"
-            );
-        }
+        assert_eq!(
+            offer.data("cancel")["arrayFormat"]["body"],
+            json!({"expand":"brackets","discounts":"brackets","filter":"brackets"})
+        );
+        assert!(!satisfies(
+            &held.document,
+            "cancel",
+            false,
+            r#"{"payload":{"expand":42}}"#
+        ));
     }
 }
 
@@ -3706,10 +3718,19 @@ async fn resolved_forms_exclude_a_required_deep_object_string() {
         let api = resolved_styled_form(kind, version, json!({"type":"string"}));
         let held = pulled(kind, &api.to_string()).await;
         let offer = Offer::new(&held);
-        assert!(offer.operation("form").is_null());
-        let omitted = &offer.result["report"]["omitted"][0];
-        assert_eq!(omitted["rule"], "OA31-059");
-        assert!(omitted["message"].as_str().unwrap().contains("filter"));
+        assert_eq!(offer.data("form")["input"], json!({"body":"payload"}));
+        assert!(satisfies(
+            &held.document,
+            "form",
+            false,
+            r#"{"payload":{"filter":"abc","tags":[{}]}}"#
+        ));
+        assert!(!satisfies(
+            &held.document,
+            "form",
+            false,
+            r#"{"payload":{"filter":42,"tags":[{}]}}"#
+        ));
     }
 }
 
@@ -3752,25 +3773,32 @@ async fn required_unsendable_style_values_exclude_only_the_affected_targets() {
         let held = pulled(kind, &api.to_string()).await;
         let offer = Offer::new(&held);
         let omitted = offer.result["report"]["omitted"].as_array().unwrap();
-        assert_eq!(omitted.len(), 3, "{omitted:?}");
-        for (op, names) in [
-            ("deep", &["filter", "address"][..]),
-            ("array", &["timeline"][..]),
-            ("blocked", &["billing", "address"][..]),
-        ] {
-            let row = omitted
-                .iter()
-                .find(|r| r["item"] == format!("operations/{op}"))
-                .unwrap();
-            assert_eq!(row["rule"], "OA31-059");
-            assert!(
-                names
-                    .iter()
-                    .all(|name| row["message"].as_str().unwrap().contains(name))
+        assert!(omitted.is_empty(), "{omitted:?}");
+        assert_eq!(
+            offer.data("deep")["arrayFormat"],
+            json!({"query":{"filter":"brackets"}})
+        );
+        assert_eq!(
+            offer.data("array")["arrayFormat"],
+            json!({"query":{"timeline":"brackets"}})
+        );
+        for name in ["blocked", "optional", "alternative"] {
+            assert_eq!(offer.data(name)["input"], json!({"body":"payload"}));
+            assert_eq!(
+                offer.data(name)["arrayFormat"],
+                json!({"body":{"billing":"brackets"}})
             );
         }
-        assert!(offer.data("optional")["input"].get("body").is_none());
-        assert_eq!(offer.data("alternative")["media"], "text/plain");
+        assert_eq!(
+            offer.data("alternative")["media"],
+            "application/x-www-form-urlencoded"
+        );
+        assert!(!satisfies(
+            &held.document,
+            "blocked",
+            false,
+            r#"{"payload":{"billing":{}}}"#
+        ));
     }
 }
 
@@ -4112,19 +4140,11 @@ async fn style_disclosures_follow_the_member_map_and_escape_pointer_tokens() {
     let offer = Offer::new(&held);
     assert_eq!(
         pointers(offer.loss_entries("f")),
-        ["/v/t~1~0", "/payload/v/t~1~0", "/payload/omit"]
-            .map(str::to_owned)
-            .into()
+        ["/v"].map(str::to_owned).into()
     );
     for (map, expected) in [
-        (
-            json!({"body":"p/","query":{"v":"x~"}}),
-            vec!["/x~0/t~1~0", "/p~1/v/t~1~0", "/p~1/omit"],
-        ),
-        (
-            json!({"body":"*","query":{"v":"v"}}),
-            vec!["/v/t~1~0", "/omit"],
-        ),
+        (json!({"body":"p/","query":{"v":"x~"}}), vec!["/x~0"]),
+        (json!({"body":"*","query":{"v":"v"}}), vec!["/v"]),
         (json!({}), vec![]),
     ] {
         let changed = edit(

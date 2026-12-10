@@ -213,26 +213,45 @@ async fn a_defect_disables_only_the_alternative_that_has_it() {
             let src = source(kind, &document, None);
             let seen = Seen::default();
             let provider = OpenApi::default().with_transport(host(seen.clone()));
-            // Credentials for every scheme satisfy only the usable alternative.
-            let context = json!({"credentials": {ORIGIN: {"Bad": "b", "Good": "g", "Same": "s"}}});
+            let context =
+                json!({"security":["Good"], "credentials": {ORIGIN: {"Bad":"b", "Good":"g"}}});
             call(&provider, &src, "/keyed", "get", &["{}"], Some(&context))
                 .await
                 .unwrap();
-            let wire = seen.borrow()[0].clone();
-            assert_eq!(wire.header("x-good"), Some("g"), "{version} {name}");
-            // Electing an unusable alternative asks for the usable one instead.
-            for elected in [json!(["Bad"]), json!(["Good", "Same"])] {
-                let context = json!({"security": elected, "credentials": {ORIGIN: {"Bad": "b", "Good": "g", "Same": "s"}}});
-                let error = call(&provider, &src, "/keyed", "get", &["{}"], Some(&context))
+            assert_eq!(seen.borrow()[0].header("x-good"), Some("g"));
+            for alias in ["Good", "Same"] {
+                let group =
+                    json!({"security":["Good","Same"], "credentials": {ORIGIN: {alias:"shared"}}});
+                call(&provider, &src, "/keyed", "get", &["{}"], Some(&group))
                     .await
-                    .unwrap_err();
-                let offered: Vec<_> = sdk::alternatives(&challenge(&error))
-                    .iter()
-                    .map(sdk::selected)
-                    .collect();
-                assert_eq!(offered, vec![vec!["Good".to_owned()]], "{version} {name}");
+                    .unwrap();
+                assert_eq!(
+                    seen.borrow().last().unwrap().header("x-good"),
+                    Some("shared")
+                );
             }
-            assert_eq!(seen.borrow().len(), 1);
+            let invalid = json!({"security":["Bad"],"credentials":{ORIGIN:{"Bad":"b"}}});
+            let error = call(&provider, &src, "/keyed", "get", &["{}"], Some(&invalid))
+                .await
+                .unwrap_err();
+            let offered: Vec<_> = sdk::alternatives(&challenge(&error))
+                .iter()
+                .map(sdk::selected)
+                .collect();
+            assert_eq!(
+                offered,
+                vec![
+                    vec!["Good".to_owned()],
+                    vec!["Good".to_owned(), "Same".to_owned()]
+                ]
+            );
+            let clash =
+                json!({"security":["Good","Same"],"credentials":{ORIGIN:{"Good":"g","Same":"s"}}});
+            let error = call(&provider, &src, "/keyed", "get", &["{}"], Some(&clash))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), "ERR_REFUSED");
+            assert_eq!(seen.borrow().len(), 3);
         }
     }
 }

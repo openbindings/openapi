@@ -103,11 +103,10 @@ fn templates(prepared: &analysis::Prepared) -> Templates<'_> {
         .enumerate()
         .filter_map(|(index, unit)| {
             let (path, method) = unit.target();
-            // OA31-027 excludes both Paths keys even when they declare different methods.
-            (path.contains('{')
-                && unit.profile.as_ref().err().map(|failure| failure.code)
-                    != Some("path-template-ambiguous"))
-            .then(|| ((analysis::hierarchy(path), method), index))
+            // Exact keys always match. A removed key has a positional successor
+            // only when the shared hierarchy identifies one path.
+            (path.contains('{') && unit.conflicting_paths.is_none())
+                .then(|| ((analysis::hierarchy(path), method), index))
         })
         .collect()
 }

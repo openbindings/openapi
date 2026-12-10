@@ -2138,6 +2138,21 @@ fn profile(
         .split(['?', '#'])
         .next()
         .unwrap_or_default();
+    // Fragments are discarded before expansion. Only the path and query need balanced
+    // expressions (OA31-031, OA31-091).
+    let mut expression = false;
+    for byte in operation.path().bytes() {
+        match byte {
+            b'#' if !expression => break,
+            b'{' if !expression => expression = true,
+            b'}' if expression => expression = false,
+            b'{' | b'}' => return Err("path-key-unusable".into()),
+            _ => {}
+        }
+    }
+    if expression {
+        return Err("path-key-unusable".into());
+    }
     if kind == Kind::OpenApi32 {
         let names = template_names(operation.path());
         let mut seen = BTreeSet::new();

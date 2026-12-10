@@ -1231,19 +1231,18 @@ fn checked<'n>(
             || *location == "query"
                 && profile.query_formats.contains_key(*name)
                 && profile.query_styles.get(*name).is_none_or(|style| {
-                    !query_accepts_kind(style.style, value.kind())
-                        || value.elements().into_iter().flatten().any(|v| {
+                    query_accepts_kind(style.style, value.kind())
+                        && (value.elements().into_iter().flatten().any(|v| {
                             matches!(
                                 v.kind(),
                                 JsonKind::Array | JsonKind::Object | JsonKind::Null
                             )
-                        })
-                        || value.members().into_iter().flatten().any(|v| {
+                        }) || value.members().into_iter().flatten().any(|v| {
                             matches!(
                                 v.value.kind(),
                                 JsonKind::Array | JsonKind::Object | JsonKind::Null
                             )
-                        })
+                        }))
                 })
         {
             let value = client_value(value.text(), limits).map_err(unsendable)?;

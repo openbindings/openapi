@@ -1161,7 +1161,10 @@ fn acceptance(
             unbuildable_refusal(
                 &e,
                 unbuildable_class(e.code(), e.reason()),
-                Remedy::binding_data("/responseMedia"),
+                crate::diagnostic::client_limit(&e).map_or_else(
+                    || Remedy::binding_data("/responseMedia"),
+                    Remedy::implementation_limit,
+                ),
             )
         })
 }
@@ -1262,11 +1265,71 @@ fn prepare_request<T>(
         // before its server or credential is asked for: election never depends on the input.
         let emitted = request::emitted(&native, profile);
         security::named_collides(profile, &supplied, &emitted)?;
+        match body {
+            Some((media, Sent::Json(body), _)) => input = input.media(media).json_exact(&body),
+            Some((media, Sent::Octets(octets), _)) => input = input.media(media).raw_body(octets),
+            Some((media, Sent::Fields(fields), _)) => {
+                use dynamic_openapi_client::form::{FormField, Part};
+                let choices = |name: &str| data.part_media.and_then(|p| p.get(name)?.as_str());
+                let parts: Vec<_> = fields
+                    .iter()
+                    .map(|(name, value)| {
+                        choices(name).and_then(|media| {
+                            Some(
+                                value
+                                    .elements()?
+                                    .map(|v| Part::value(v).media_type(media))
+                                    .collect::<Vec<_>>(),
+                            )
+                        })
+                    })
+                    .collect();
+                let fields = fields.iter().zip(&parts).map(|((name, value), parts)| {
+                    let field = match (parts, choices(name)) {
+                        (Some(items), _) => FormField::parts(name.as_str(), items),
+                        (None, Some(media)) => FormField::part(
+                            name.as_str(),
+                            Part::value(value.clone()).media_type(media),
+                        ),
+                        _ => FormField::exact(name.as_str(), value.clone()),
+                    };
+                    match crate::formats::get(data.array_format, "body", name) {
+                        Some(format) => field.array_format(format),
+                        None => field,
+                    }
+                });
+                input = input.media(media).form_fields(fields);
+            }
+            Some((media, Sent::Multipart(fields), _)) => {
+                // Each media-branch field's parts, which the builder copies as it admits the
+                // fields, and each style-branch field's exact value, which the client serializes
+                // into parts without `Content-Type`.
+                let parts = crate::form::client_parts(&fields);
+                input = input
+                    .media(media)
+                    .form_fields(crate::form::client_fields(&fields, &parts));
+            }
+            None => {}
+        }
+        if let Some(accept) = accept {
+            input = input.header(accept);
+        }
         let Elected {
             destination,
             applied,
             declared,
-        } = destination(&p, profile, &supplied, options)?;
+        } = match destination(&p, profile, &supplied, options) {
+            Ok(server) => server,
+            Err(stop) => {
+                if matches!(&stop, Stop::Ended(error) if error.code() == "CONTEXT_REQUIRED")
+                    && let Err(diagnostic) = input.base_url("https://preflight.invalid").prepare()
+                    && input_refusal(&diagnostic, false)
+                {
+                    return Err(unbuildable(&diagnostic, &native, data.path));
+                }
+                return Err(stop);
+            }
+        };
         // The base URL counts too, and is known before any credential is asked for, as are the
         // scheme names and origin each credential adds and the values context already holds,
         // which the security selection counts. Past that only a credential value context does
@@ -1303,54 +1366,6 @@ fn prepare_request<T>(
         } else {
             input.base_url(&destination.base)
         };
-        match body {
-            Some((media, Sent::Json(body), _)) => input = input.media(media).json_exact(&body),
-            Some((media, Sent::Octets(octets), _)) => input = input.media(media).raw_body(octets),
-            Some((media, Sent::Fields(fields), _)) => {
-                use dynamic_openapi_client::form::{FormField, Part};
-                let choices = |name: &str| data.part_media.and_then(|p| p.get(name)?.as_str());
-                let parts: Vec<_> = fields
-                    .iter()
-                    .map(|(name, value)| {
-                        choices(name).and_then(|media| {
-                            Some(
-                                value
-                                    .elements()?
-                                    .map(|v| Part::value(v).media_type(media))
-                                    .collect::<Vec<_>>(),
-                            )
-                        })
-                    })
-                    .collect();
-                let fields = fields.iter().zip(&parts).map(|((name, value), parts)| {
-                    let field = match (parts, choices(name)) {
-                        (Some(items), _) => FormField::parts(name.as_str(), items),
-                        (None, Some(media)) => {
-                            FormField::part(name.as_str(), Part::value(value.clone()).media_type(media))
-                        }
-                        _ => FormField::exact(name.as_str(), value.clone()),
-                    };
-                    match crate::formats::get(data.array_format, "body", name) {
-                        Some(format) => field.array_format(format),
-                        None => field,
-                    }
-                });
-                input = input.media(media).form_fields(fields);
-            }
-            Some((media, Sent::Multipart(fields), _)) => {
-                // Each media-branch field's parts, which the builder copies as it admits the
-                // fields, and each style-branch field's exact value, which the client serializes
-                // into parts without `Content-Type`.
-                let parts = crate::form::client_parts(&fields);
-                input = input
-                    .media(media)
-                    .form_fields(crate::form::client_fields(&fields, &parts));
-            }
-            None => {}
-        }
-        if let Some(accept) = accept {
-            input = input.header(accept);
-        }
         let selected = security::select(
             security::Selection {
                 profile,
@@ -1368,14 +1383,10 @@ fn prepare_request<T>(
             Err(stop) => {
                 if matches!(&stop, Stop::Ended(error) if error.code() == "CONTEXT_REQUIRED")
                     && let Err(error) = input.prepare()
-                    && error.code() == crate::diagnostics::Code::InvalidDestination
-                    && matches!(
-                        error.context(),
-                        Some(crate::diagnostics::DiagnosticContext::PreparedRequest)
-                    )
+                    && input_refusal(&error, true)
                 {
                     // A credential cannot repair a path that selects another operation.
-                    return Err(unbuildable(&error, &native));
+                    return Err(unbuildable(&error, &native, data.path));
                 }
                 return Err(stop);
             }
@@ -1385,22 +1396,20 @@ fn prepare_request<T>(
         // given.
         let prepared = dynamic_openapi_client::advanced::prepare(input)
             .0
-            .map_err(|diagnostic| unbuildable(&diagnostic, &native))?;
+            .map_err(|diagnostic| unbuildable(&diagnostic, &native, data.path))?;
         // A header parameter is one field line whose value is visible US-ASCII, space and tab,
         // not beginning or ending with space or tab.
-        if let Some(header) = prepared
-            .headers()
-            .iter()
-            .find(|h| profile.declares("header", h.name()) && !request::ascii_field_value(h.value()))
-        {
+        if let Some(header) = prepared.headers().iter().find(|h| {
+            profile.declares("header", h.name()) && !request::ascii_field_value(h.value())
+        }) {
             let lower = header.name().to_ascii_lowercase();
             let name = profile.declared_name("header", &lower);
             return Err(request::value_problem(
-                "header",
-                name,
-                "a header carries only a field value: visible US-ASCII characters, space and tab, not beginning or ending with space or tab (OA31-071)".into(),
-                native.parameter_remedy("header", Some(name)),
-            ));
+            "header",
+            name,
+            "a header carries only a field value: visible US-ASCII characters, space and tab, not beginning or ending with space or tab (OA31-071)".into(),
+            native.parameter_remedy("header", Some(name)),
+        ));
         }
         check_serialized_target(prepared.target(), &native)?;
         let reauthentication = security::reauthenticates(profile, &destination, options, &emitted)
@@ -1411,8 +1420,8 @@ fn prepare_request<T>(
             });
         Ok((prepared, reauthentication))
     };
-    let (prepared, reauthentication) = prepare()
-        .map_err(|stop| request::protect_credentials(stop, data.input, value, profile))?;
+    let (prepared, reauthentication) =
+        prepare().map_err(|stop| request::protect_credentials(stop, data.input, value, profile))?;
     Ok((
         prepared,
         Plan {
@@ -1923,11 +1932,30 @@ pub(crate) fn constant_defects<'d>(
     Ok((emitted, totals))
 }
 
+/// A missing credential or server choice cannot change an invalid parameter.
+fn input_refusal(error: &crate::Diagnostic, server_chosen: bool) -> bool {
+    use crate::diagnostics::{Code, DiagnosticContext, DiagnosticReason};
+    match error.context() {
+        Some(
+            DiagnosticContext::Parameter { .. }
+            | DiagnosticContext::FormField { .. }
+            | DiagnosticContext::Body,
+        ) => {
+            matches!(error.code(), Code::UnsupportedValue | Code::InvalidHeader)
+        }
+        Some(DiagnosticContext::PreparedRequest) if error.code() == Code::InvalidDestination => {
+            server_chosen || !matches!(error.reason(), Some(DiagnosticReason::ConcretePath { .. }))
+        }
+        _ => false,
+    }
+}
+
 /// The refusal of a request the client cannot build from what it was given, saying what
 /// the client reports and the setting that would admit it, when one would. It names no value.
 fn unbuildable(
     diagnostic: &dynamic_openapi_client::Diagnostic,
     native: &request::Native<'_>,
+    path: &str,
 ) -> Stop {
     use crate::diagnostics::DiagnosticContext;
     use dynamic_openapi_client::ParameterLocation;
@@ -1940,6 +1968,52 @@ fn unbuildable(
                 .fixed(" expands, with the input's values, to the path of the Paths key ")
                 .value(quoted(concrete)).fixed(", which has no templates and which OAS matches first, so it cannot be sent (OA31-092)."),
             native.parameter_remedy("path", None),
+        );
+    }
+    if let Some(DiagnosticContext::FormField { name, item, .. }) = diagnostic.context()
+        && matches!(
+            diagnostic.reason(),
+            Some(crate::diagnostics::DiagnosticReason::Form(
+                dynamic_openapi_client::form::FormReason::ValueShape
+            ))
+        )
+    {
+        let pointer = format!(
+            "/{}{}",
+            request::pointer_token(name),
+            item.map_or(String::new(), |n| format!("/{n}"))
+        );
+        let remedy = match &native.body_at {
+            Some(at) => Remedy::input(format!("{at}{pointer}")),
+            None => Remedy::binding_data(format!("/input/body/const{pointer}")),
+        };
+        return crate::stop::classified("body-unsendable", Message::from("The form member ").value(quoted(name)).fixed(" has a value its declared representation cannot carry. For a non-identity content coding, supply the encoded string (OA31-084, OA30-019)."), crate::RefusalClass::CannotBeSent, remedy);
+    }
+    if diagnostic.code() == crate::diagnostics::Code::InvalidDestination
+        && matches!(
+            diagnostic.context(),
+            Some(DiagnosticContext::PreparedRequest)
+        )
+        && diagnostic.reason().is_none()
+    {
+        return refused_because("path-dot-segment", Message::from("The path ").value(quoted(path)).fixed(" expands, with the values given, to a path with a . or .. segment, which would be removed, so it cannot be sent (OA31-068)."), native.parameter_remedy("path", None));
+    }
+    if matches!(
+        diagnostic.reason(),
+        Some(crate::diagnostics::DiagnosticReason::AmbiguousStyleDelimiter)
+    ) && let Some(DiagnosticContext::Parameter {
+        location: ParameterLocation::Path,
+        name,
+        ..
+    }) = diagnostic.context()
+    {
+        return request::value_problem(
+            "path",
+            name,
+            crate::content::ValueProblem::delimiter(
+                "under the exploded label style, an item or member holding . reads as its delimiter",
+            ),
+            native.parameter_remedy("path", Some(name)),
         );
     }
     if let Some(crate::diagnostics::DiagnosticReason::ConflictingCredentials { first, second }) =
@@ -2152,7 +2226,8 @@ mod tests {
             ),
             (Code::UnsupportedValue, None, "input", ""),
         ] {
-            let Stop::Refused(why) = unbuildable(&crate::Diagnostic::new(code), &empty_native())
+            let Stop::Refused(why) =
+                unbuildable(&crate::Diagnostic::new(code), &empty_native(), "")
             else {
                 panic!("preparation failed before dispatch");
             };
@@ -2216,7 +2291,8 @@ mod tests {
             (Code::MissingReference, Some(RefusalClass::Unusable)),
             (Code::UnsupportedValue, None),
         ] {
-            let Stop::Refused(why) = unbuildable(&Diagnostic::new(code), &empty_native()) else {
+            let Stop::Refused(why) = unbuildable(&Diagnostic::new(code), &empty_native(), "")
+            else {
                 panic!("expected a preparation refusal")
             };
             assert_eq!(why.class(), expected);
@@ -2238,7 +2314,7 @@ mod tests {
         let diagnostic = dynamic_openapi_client::advanced::prepare(request)
             .0
             .unwrap_err();
-        let Stop::Refused(why) = unbuildable(&diagnostic, &empty_native()) else {
+        let Stop::Refused(why) = unbuildable(&diagnostic, &empty_native(), "") else {
             panic!("expected refusal")
         };
         assert_eq!(why.code(), "request-unbuildable");

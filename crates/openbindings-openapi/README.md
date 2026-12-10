@@ -778,7 +778,8 @@ unusable, so a call that would send it, under a binding's `media` or as the decl
 own choice, refuses before any challenge (`request-media-unimplemented`), another key is
 sent as usual, and a pull never writes one: a required body that only such a key could
 carry omits its target as `request-media-unimplemented`, and an optional one is offered
-without its body.
+without its body. A required body with an empty content map is unusable
+(`request-media-empty`). The remedy points to the content map.
 
 The body becomes content by the first row of the kinds' content table that matches the
 media type chosen:
@@ -857,8 +858,7 @@ OA31-079). An unresolved reference, a dynamic reference, or conflicting wire fac
 prevent the adapter from preparing the form. Pull omits an unsendable required body
 and still offers an operation with an optional body for calls without content
 (OA31-023). A Media Type schema of another dialect that declares no property is also refused.
-A media-branch URL-encoded member with a `contentType` list or range is excluded unless
-OA31-085 or OA30-020 sends it as its own text. A comma inside a
+A media-branch URL-encoded member with different representations in a `contentType` list uses the concrete type selected in `partMedia` (OA31-085, OA30-020). A comma inside a
 quoted parameter value is data, not a list's separator, so `text/plain; note="a,b"` is one
 media type, sent in either form.
 
@@ -887,10 +887,10 @@ member or its member name holding `[` or `]`, cannot be sent, with or without
 `allowReserved`; a percent-encoded triple is data. The adapter checks and charges the
 pairs, and gives the client the member's value to serialize. A part name that is not
 ASCII or holds `"`, `\` or a control
-character, a part declaring a coding other than `7bit`, `8bit` or `binary`, text in a
+character, text in a
 charset other than UTF-8 or US-ASCII, and non-ASCII text under `charset=us-ascii` cannot be sent; text with no
 `charset`, a style-branch part's included, is sent as its UTF-8 octets, which RFC 7578
-reads in the form's charset. Under OA31-084 either branch reads an identity coding on the member or, for an array value, its item schema. The three coding names compare ignoring ASCII case. Pull projects canonical Base64 text. Each non-null value sends its decoded octets in one part under the member name, with the usual branch headers and no `Content-Transfer-Encoding`. A property `type` that includes
+reads in the form's charset. A non-identity coding sends the supplied encoded string as text with one `Content-Transfer-Encoding` header. Under OA31-084 either branch reads an identity coding on the member or, for an array value, its item schema. The three coding names compare ignoring ASCII case. Pull projects canonical Base64 text. Each non-null value sends its decoded octets in one part under the member name, with the usual branch headers and no `Content-Transfer-Encoding`. A property `type` that includes
 `"null"` chooses by its other type. A required Encoding header other than `Content-Type`
 makes the request body unusable, and so, in either form, does a `contentType` that is not
 a media type, even for a member not sent. A member whose media type OAS's defaults take
@@ -1810,20 +1810,10 @@ alternative naming an http scheme other than basic or bearer under `OA31-098`
 (`security-scheme-excluded`), every effective server of another scheme than `http` or
 `https`, when the host accepts no base URL of the caller's own in their place, under
 `OA31-093` (`server-scheme-excluded`), and a required parameter whose style
-combination OAS marks `n/a` under `OA31-059` (`parameter-style-unusable`). A required
-`deepObject` parameter whose schema excludes every object is excluded under the same
-rule (`deep-object-shape-unusable`). Pull also excludes a target when a required styled
-parameter or required form body has no sendable value (`required-style-value-unsendable`).
-It names the parameter or form member and the shape that the style cannot write. When such a parameter is optional, pull leaves
-it out. An optional deepObject form member whose schema excludes every object,
-including a union of arrays and strings, is left out with `form-member-not-sendable`. Every other
-target a kind rule makes unusable, by a "cannot be sent" pin or an unusable declaration,
-is left out by that rule too, and reported `excluded` under it, since the source-puller
-interface keeps `implementation-unsupported` for what the kind admits and this
-implementation did not represent: `parameter-list-unusable` (`OA31-029`, naming the
+combination OAS marks `n/a` under `OA31-059` (`parameter-style-unusable`). The query and form `deepObject` style sends primitives as one pair and arrays under the binding's `arrayFormat`. Pull offers eligible declared shapes with `array-format-chosen`. For a required styled header whose value cannot be sent, pull identifies the parameter and the unsendable member. For an omitted target the report identifies the deciding rule or the declaration to repair. Reasons include `parameter-list-unusable` (`OA31-029`, naming the
 parameter by `name` and `in`), `trace-unsendable` for a TRACE target requiring content,
 a credential, a cookie or a header parameter (`OA31-109`), `path-key-unusable`
-(`OA31-091`), `path-dot-segment-unusable` and `path-template-ambiguous` (`OA31-027`),
+(`OA31-091`), `path-dot-segment-unusable` (`OA31-027`),
 `ambiguous-path-item-merge` (`OA31-028`), `parameter-name-unusable` (`OA31-067`),
 `cookie-parameter-unusable` (`OA31-072`), `response-media-key-unusable` (`OA31-105`),
 `request-media-unusable` (`OA31-035`), `request-body-dialect-unusable` (`OA31-079`),
@@ -1839,7 +1829,7 @@ response declaration, `request-charset-unsendable` (`OA31-074`) for a required b
 every key of which is text in another charset than UTF-8 or US-ASCII, the form rules
 naming the member or Encoding Object at fault, `form-content-type-unusable` (`OA31-078`),
 `form-header-unusable` (`OA31-083`) and `form-part-unsendable` for a member the body
-requires whose part declares an excluded content coding (`OA31-084`, or `OA30-019` under the 3.0
+requires whose transfer coding declarations conflict (`OA31-084`, or `OA30-019` under the 3.0
 kind), and `security-alternative-unusable` (`OA31-098`), naming each alternative's schemes and
 the scheme, header or field at fault. Under the 3.0 kind a `mutualTLS` scheme is
 malformed (`OA30-024`) and disables only the alternatives naming it. A usable target

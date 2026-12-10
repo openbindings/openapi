@@ -1116,6 +1116,18 @@ async fn a_target_oa31_098_leaves_no_usable_alternative_is_excluded_naming_each_
         let omitted = report["omitted"].as_array().unwrap();
         let base =
             "Every security alternative is unusable under OA31-098, so no call can elect one.";
+        let query = send(&src, "/query", Some(&context(&["QueryKey"])))
+            .await
+            .unwrap();
+        assert_eq!(
+            query.target,
+            format!("{ORIGIN}/query?apikey=fixture-QueryKey")
+        );
+        let header = send(&src, "/collide", Some(&context(&["Key"])))
+            .await
+            .unwrap();
+        assert_eq!(header.header("x-key"), Some("fixture-Key"));
+        assert_eq!(omitted.len(), 2);
         for (path, said) in [
             (
                 "two",
@@ -1124,14 +1136,6 @@ async fn a_target_oa31_098_leaves_no_usable_alternative_is_excluded_naming_each_
             (
                 "cookie",
                 r#""CookieKey": the API key "CookieKey" goes in the header "Cookie", which an API key cannot use (OA31-104, OA31-108, OA31-114)."#,
-            ),
-            (
-                "query",
-                r#""QueryKey": a credential goes in the query "apikey", which a declared parameter names."#,
-            ),
-            (
-                "collide",
-                r#""Key": a credential goes in the header "X-KEY", which a declared parameter names; "Digest": "Digest" declares the http scheme "digest", which the kind excludes (OA31-132)."#,
             ),
         ] {
             let entry = omitted

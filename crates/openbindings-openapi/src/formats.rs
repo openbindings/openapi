@@ -35,12 +35,31 @@ impl Choice {
         if formats.formats.is_empty() {
             return None;
         }
-        let collection = schema.is_some_and(|s| {
-            s.get("type")
-                .is_some_and(|t| matches!(t.as_str(), Some("array" | "object")))
-                || s.get("properties").is_some()
-                || s.get("items").is_some()
-        });
+        let mut declarations: Vec<_> = schema.into_iter().cloned().collect();
+        let mut collection = false;
+        while let Some(schema) = declarations.pop() {
+            fn is_collection(name: Option<&str>) -> bool {
+                matches!(name, Some("array" | "object"))
+            }
+            if schema.get("properties").is_some()
+                || schema.get("items").is_some()
+                || schema.get("type").is_some_and(|t| {
+                    is_collection(t.as_str())
+                        || t.elements()
+                            .is_some_and(|mut e| e.any(|v| is_collection(v.as_str())))
+                })
+            {
+                collection = true;
+                break;
+            }
+            for keyword in ["allOf", "anyOf", "oneOf"] {
+                if let Some(parts) = schema.get(keyword)
+                    && let Some(values) = parts.elements()
+                {
+                    declarations.extend(values);
+                }
+            }
+        }
         Some(Self {
             formats,
             write: formats.required || collection,

@@ -171,22 +171,27 @@ async fn check_pageable(kind: &str, version: &str) {
             }}}],"responses":{"204":{"description":"empty"}}
     }}}});
     let data = sdk::source_data(&document, None);
-    let binding =
-        json!({"path":"/json/pets","method":"get","input":{"query":{"pageable":"pageable"}}});
+    let binding = json!({"path":"/json/pets","method":"get","arrayFormat":{"query":{"pageable":"brackets"}},"input":{"query":{"pageable":"pageable"}}});
     let seen = Seen::default();
     let provider = OpenApi::default().with_transport(host(seen.clone()));
-    for (value, code, sentence) in [
-        (
-            r#"{"pageable":{}}"#,
-            "parameter-required-absent",
-            "The query parameter \"pageable\" is required, and an empty object sends nothing under a style (OA31-055, OA31-061). Supply a nonempty object with a scalar member the parameter schema admits, such as {\"page\":0} when it declares a numeric page member.",
-        ),
-        (
-            r#"{"pageable":{"page":0,"sort":["a,desc","b"]}}"#,
-            "parameter-value-unsendable",
-            "The query parameter \"pageable\" holds a value that cannot be sent: the object member \"sort\" has no serialization under a style because its value is an array, an object or null (OA31-059). If the operation's input allows it, leave \"sort\" out of \"pageable\" to send the remaining members.",
-        ),
-    ] {
+    let request = sdk::request(kind, &data, &binding, None);
+    sdk::values(
+        &provider,
+        request,
+        &[r#"{"pageable":{"page":0,"sort":["a,desc","b"]}}"#],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        seen.borrow()[0].target,
+        format!("{ORIGIN}/json/pets?page=0&sort%5B%5D=a%2Cdesc&sort%5B%5D=b")
+    );
+    seen.borrow_mut().clear();
+    for (value, code, sentence) in [(
+        r#"{"pageable":{}}"#,
+        "parameter-required-absent",
+        "The query parameter \"pageable\" is required, and an empty object sends nothing under a style (OA31-055, OA31-061). Supply a nonempty object with a scalar member the parameter schema admits, such as {\"page\":0} when it declares a numeric page member.",
+    )] {
         let request = sdk::request(kind, &data, &binding, None);
         let (result, why) = sdk::diagnosed(&provider, request, &[value]).await;
         assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");

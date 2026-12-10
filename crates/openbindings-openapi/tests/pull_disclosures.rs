@@ -454,32 +454,26 @@ async fn a_form_a_kind_rule_makes_unusable_names_the_rule_and_the_member() {
             .contains(r#"requires the part header "X-Rate""#),
         "{entry}"
     );
-    // A required 3.0 member declaring format byte cannot be sent as a part (OA30-019).
-    let byte = json!({"type": "string", "format": "byte"});
-    let required = form(
-        "3.0.4",
-        json!({"type": "object", "properties": {"f": byte}, "required": ["f"]}),
-        json!({}),
-    );
-    let entry = omitted(&report(KIND_30, &required).await, "/paths/~1upload/post");
-    assert_eq!(entry["status"], "excluded");
-    assert_eq!(entry["rule"], "OA30-019");
-    // An optional one leaves a body without it sendable: this implementation's choice not
-    // to offer the form is no exclusion, and the report names the member and the rule.
-    let optional = form(
-        "3.0.4",
-        json!({"type": "object", "properties": {"f": byte}}),
-        json!({}),
-    );
-    let entry = omitted(&report(KIND_30, &optional).await, "/paths/~1upload/post");
-    assert_eq!(entry["status"], "implementation-unsupported");
-    assert!(
-        entry["message"]
-            .as_str()
-            .unwrap()
-            .contains(r#"The multipart member "f"'s schema declares format byte, so its part cannot be sent (OA30-019)."#),
-        "{entry}"
-    );
+    // Required and optional byte members both offer the encoded text and disclose the header.
+    for required in [json!(["f"]), json!([])] {
+        let mut schema =
+            json!({"type":"object","properties":{"f":{"type":"string","format":"byte"}}});
+        if required != json!([]) {
+            schema["required"] = required;
+        }
+        let doc = form("3.0.4", schema, json!({}));
+        let rows = report(KIND_30, &doc).await;
+        assert_eq!(rows["omitted"], json!([]));
+        let note = &added(&rows, "post_upload")["lossy"][0];
+        assert_eq!(
+            note["reasonCode"],
+            "openbindings.openapi.part-transfer-encoding"
+        );
+        assert_eq!(
+            note["message"],
+            r#"The multipart member "f" sends its encoded text with Content-Transfer-Encoding: base64. To send raw octets, declare format: binary without a non-identity coding and use a binary media type where the edition requires it (OA31-084, OA30-019). Correct the description at /paths/~1upload/post/requestBody/content."#
+        );
+    }
 }
 
 #[tokio::test]
@@ -947,7 +941,7 @@ async fn multipart_choices_are_offered_disclosed_and_preserved_on_refresh() {
         assert_eq!(omitted["details"]["partMediaRequired"], true);
         let range_message = concat!(
             "The required form body has a contentType declaration that needs a correction or a multipart media choice (OA31-078). ",
-            "The multipart member \"photo\" has a contentType with no concrete type. ",
+            "The form member \"photo\" has a contentType with no concrete type. ",
             "A binding whose partMedia names a concrete type matching the range for this member admits it (OA31-078, OA31-132)."
         );
         assert_eq!(
@@ -1966,31 +1960,26 @@ async fn styled_inputs_only_offer_sendable_nested_members() {
             &sdk::pulled(&OpenApi::default(), kind, &sdk::source_data(&api, None)).await,
         );
         let props = &result["additions"]["operations"]["items"]["input"]["properties"];
-        assert!(props.get("properties").is_none(), "{result}");
-        assert!(props.get("keys").is_some());
-        assert!(
-            props["filter"].to_string().contains(r#""service":false"#),
-            "{props}"
+        assert_eq!(
+            props["properties"],
+            json!({"type":"array","items":{"$ref":"#/schemas/Filter"}})
         );
-        assert!(
-            props["payload"]["properties"].get("controls").is_none(),
-            "{props}"
+        assert_eq!(
+            props["keys"],
+            json!({"type":"array","items":{"type":"string"}})
         );
-        assert!(props["payload"].to_string().contains(r#""service":false"#));
-        assert!(
-            added(&result["report"], "items")["lossy"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|note| note["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains(r#"The member "service" of the form member "open""#))
+        assert_eq!(props["filter"], json!({"$ref":"#/schemas/Filter"}));
+        assert_eq!(props["payload"]["properties"]["controls"], controls);
+        assert_eq!(props["payload"]["properties"]["open"], props["filter"]);
+        assert_eq!(
+            result["additions"]["schemas"]["Filter"]["properties"]["service"],
+            json!({"type":"object"})
         );
-        let notes = added(&result["report"], "items").to_string();
-        for name in ["controls", "service", "properties", "OA31-059"] {
-            assert!(notes.contains(name), "{notes}");
-        }
+        let data = &result["additions"]["bindings"]["items.api"]["data"];
+        assert_eq!(
+            data["arrayFormat"],
+            json!({"query":{"filter":"brackets","properties":"brackets"},"body":{"controls":"brackets","open":"brackets"}})
+        );
     }
 }
 
@@ -2154,17 +2143,22 @@ async fn pull_discloses_unsendable_object_members_for_each_query_style() {
         for style in ["form", "spaceDelimited", "pipeDelimited", "deepObject"] {
             let note = notes
                 .iter()
-                .find(|n| n["details"]["inputPointer"] == format!("/{style}/sort"))
-                .unwrap_or_else(|| panic!("{added}"));
+                .find(|n| n["details"]["remedy"]["target"] == format!("/arrayFormat/query/{style}"))
+                .unwrap();
             assert_eq!(
                 note["reasonCode"],
-                "openbindings.openapi.style-member-not-sendable"
+                "openbindings.openapi.array-format-chosen"
             );
-            assert!(note["message"].as_str().unwrap().contains("OA31-059"));
-            assert!(
-                result["additions"]["operations"]["pages"]["input"]["properties"][style]
-                    .to_string()
-                    .contains(r#""sort":false"#)
+            assert_eq!(
+                note["message"],
+                format!(
+                    r#"For the query field "{style}", pull chose brackets for undefined shapes. For scalar items the pairs are {style}[]=a&{style}[]=b before encoding. Available forms are brackets, indices, repeat, comma (OA31-059)."#
+                )
+            );
+            assert_eq!(
+                result["additions"]["operations"]["pages"]["input"]["properties"][style]["properties"]
+                    ["sort"],
+                json!({"type":"array","items":{"type":"string"}})
             );
         }
     }
@@ -2273,14 +2267,14 @@ async fn simple_header_and_form_styles_narrow_objects_and_exclude_required_neste
         let result = sdk::result_json(
             &sdk::pulled(&OpenApi::default(), kind, &sdk::source_data(&doc, None)).await,
         );
-        let excluded = omitted(&result["report"], "/paths/~1required/get");
+        assert_eq!(result["report"]["omitted"], json!([]));
         assert_eq!(
-            excluded["reasonCode"],
-            "openbindings.openapi.required-style-value-unsendable"
+            result["additions"]["bindings"]["get_required.api"]["data"]["arrayFormat"],
+            json!({"query":{"page":"brackets"}})
         );
-        assert_eq!(excluded["status"], "excluded");
         let entry = added(&result["report"], "pages");
-        for pointer in ["/Page/sort", "/payload/filter/sort"] {
+        {
+            let pointer = "/Page/sort";
             assert!(
                 entry["lossy"].as_array().unwrap().iter().any(
                     |note| note["details"]["inputPointer"] == pointer
@@ -2294,12 +2288,15 @@ async fn simple_header_and_form_styles_narrow_objects_and_exclude_required_neste
             );
         }
         let input = &result["additions"]["operations"]["pages"]["input"]["properties"];
-        for field in ["Page", "payload"] {
-            assert!(
-                input[field].to_string().contains(r#""sort":false"#),
-                "{input}"
-            );
-        }
+        assert!(input["Page"].to_string().contains(r#""sort":false"#));
+        assert_eq!(
+            input["payload"]["properties"]["filter"]["properties"]["sort"],
+            schema["properties"]["sort"]
+        );
+        assert_eq!(
+            result["additions"]["bindings"]["pages.api"]["data"]["arrayFormat"],
+            json!({"body":{"filter":"brackets"}})
+        );
     }
 }
 
