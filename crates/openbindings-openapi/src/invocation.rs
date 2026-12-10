@@ -1420,7 +1420,8 @@ fn content<'p>(
             && body.view().as_str().is_none()
             && let Some(request) = invocation
             && let Some(binding) = request.interface.binding(&request.binding)
-            && let Some((advice, action)) = text_body_repair(&binding, data, declared)
+            && let Some((advice, action)) =
+                text_body_repair(&binding, data, declared, limits.reference_steps)
         {
             message.push(&advice);
             remedy = action;
@@ -1474,9 +1475,13 @@ fn text_body_repair(
     binding: &openbindings::Binding,
     data: &BindingData<'_>,
     declared: &crate::media::RequestMedia,
+    reference_steps: usize,
 ) -> Option<(Message, Remedy)> {
     let operation = binding.operation();
-    let input = operation.input()?.json();
+    let input = operation.input()?;
+    let document = input.document().document().value();
+    let schema = input.json();
+    let input = local_body_schema(schema.view(), document, reference_steps);
     let member = match data.input {
         Some(map) => match crate::binding::Slot::read(map.get("body")?, true)? {
             crate::binding::Slot::Member(name) => name,
@@ -1484,11 +1489,25 @@ fn text_body_repair(
         },
         None => "body",
     };
-    let types = input.get("properties")?.get(member)?.get("type")?;
-    let excludes_string = types.as_str().is_some_and(|kind| kind != "string")
-        || types.elements().is_some_and(|mut types| {
-            types.all(|kind| kind.as_str().is_some_and(|kind| kind != "string"))
-        });
+    let body = local_body_schema(
+        input.get("properties")?.get(member)?,
+        document,
+        reference_steps,
+    );
+    let excludes_string = body.get("type").is_some_and(|types| {
+        types.as_str().is_some_and(|kind| kind != "string")
+            || types.elements().is_some_and(|mut types| {
+                types.all(|kind| kind.as_str().is_some_and(|kind| kind != "string"))
+            })
+    }) || body
+        .get("const")
+        .is_some_and(|value| value.kind() != openbindings::JsonKind::String)
+        || body
+            .get("enum")
+            .and_then(openbindings::JsonRef::elements)
+            .is_some_and(|mut values| {
+                values.all(|value| value.kind() != openbindings::JsonKind::String)
+            });
     if !excludes_string {
         return None;
     }
@@ -1515,6 +1534,39 @@ fn text_body_repair(
         message.fixed(" To use the text media, change the operation's input schema to admit a string in body and supply a string.")
     };
     Some((message, remedy.stated()))
+}
+
+/// Follow the document-local schema references used by pull to name a held body.
+fn local_body_schema<'a>(
+    mut schema: openbindings::JsonRef<'a>,
+    document: &'a JsonValue,
+    reference_steps: usize,
+) -> openbindings::JsonRef<'a> {
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..reference_steps {
+        if schema.get("$id").is_some()
+            || schema.get("$schema").is_some()
+            || !schema.members().is_some_and(|members| members.len() == 1)
+        {
+            break;
+        }
+        let Some(reference) = schema.get("$ref").and_then(openbindings::JsonRef::as_str) else {
+            break;
+        };
+        if !reference.starts_with('#') || !seen.insert(reference) {
+            break;
+        }
+        let Some(target) = fluent_uri::UriRef::parse(reference)
+            .ok()
+            .and_then(|uri| uri.fragment()?.decode().to_string().ok())
+            .filter(|pointer| pointer.starts_with("/schemas/"))
+            .and_then(|pointer| document.at(&pointer))
+        else {
+            break;
+        };
+        schema = target;
+    }
+    schema
 }
 
 fn request_media(sent: &str) -> Result<crate::media::Media, Stop> {
