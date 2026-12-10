@@ -128,6 +128,11 @@ pub enum DirectLoopback {
 pub struct Options {
     /// Client per-resource, operation and HTTP budgets.
     pub limits: Limits,
+    /// Host admission for document JSON, including checked source entries and
+    /// pull results. When set, its byte and node limits also apply to each
+    /// description. The client's depth and service budgets remain independent.
+    /// With `None`, descriptions use `limits` and carriers use the SDK defaults.
+    pub document_json_limits: Option<openbindings::JsonLimits>,
     /// Aggregate resource graph budgets.
     pub graph_limits: GraphLimits,
     /// Explicit resource bytes and identities; no automatic acquisition occurs.
@@ -170,9 +175,21 @@ pub struct Options {
     /// The host's direct-route guarantee for HTTP loopback origins (OA31-102).
     pub direct_loopback: DirectLoopback,
 }
+impl Options {
+    /// Per-resource client limits for reading a description.
+    pub fn description_limits(&self) -> Limits {
+        let mut limits = self.limits.clone();
+        if let Some(json) = self.document_json_limits {
+            limits.document_bytes = json.max_bytes;
+            limits.nodes = json.max_nodes;
+        }
+        limits
+    }
+}
 impl Default for Options {
     fn default() -> Self {
         Self {
+            document_json_limits: None,
             limits: Limits::default(),
             graph_limits: GraphLimits::default(),
             resources: vec![],
@@ -194,7 +211,11 @@ impl Default for Options {
 /// decimal numbers without leading zeros, as the client reads it.
 pub fn kind_for(document: &str) -> Option<&'static str> {
     let document = JsonValue::parse(document).ok()?;
-    let document = document.view();
+    kind_for_value(document.view())
+}
+
+/// Recognize the edition of JSON the host has already admitted.
+pub fn kind_for_value(document: openbindings::JsonRef<'_>) -> Option<&'static str> {
     if document.get("swagger").is_some() {
         return None;
     }
@@ -401,7 +422,7 @@ impl OpenApi<()> {
     /// Check a fixed supplied-resource collection without performing I/O.
     pub fn new(options: Options) -> Result<Self, Error> {
         let mut builder =
-            DocumentBuilder::new(options.limits.clone(), options.graph_limits.clone());
+            DocumentBuilder::new(options.description_limits(), options.graph_limits.clone());
         for (index, resource) in options.resources.iter().enumerate() {
             builder.add(resource.clone()).map_err(|diagnostic| {
                 analysis::resource_admission(&diagnostic, index, ErrorKind::InvalidInput)

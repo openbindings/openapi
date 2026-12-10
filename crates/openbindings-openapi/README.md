@@ -206,6 +206,7 @@ not offered, with `openbindings.openapi.*` codes.
 
 | Setting | Default | Bounds | Past it |
 | --- | --- | --- | --- |
+| `document_json_limits` | None | Explicit SDK JSON limits for checked entries and pull results. Its byte and node limits also replace `limits.document_bytes` and `limits.nodes` when reading descriptions. | The source or pull is refused |
 | `source_bytes` | 16 MiB | Encoded source data, its document included | `source-limit`; a call is refused |
 | `limits.document_bytes` | 8 MiB | The entry document, below `source_bytes`; each header or cookie parameter's text; and a call's values together, as the client takes them: each parameter's name and text, the media type, a JSON body's text or each multipart field's name and value, the `Accept` line, the base URL, and each credential's scheme name, value and origin | `document-limit`; a call is refused (`input-limit`; see below) |
 | `limits.operations` | 20,000 | Operations in one document | the source is refused |

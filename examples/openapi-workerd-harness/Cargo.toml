@@ -20,11 +20,11 @@ name = "worker_host"
 crate-type = ["cdylib"]
 
 [dependencies]
-openbindings = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "46d3775fc31f770174d4dcea1d5ba4e7846ce4ef" }
-openbindings-invocation = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "46d3775fc31f770174d4dcea1d5ba4e7846ce4ef" }
-openbindings-json-schema-evaluator = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "46d3775fc31f770174d4dcea1d5ba4e7846ce4ef" }
-openbindings-kind-description = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "46d3775fc31f770174d4dcea1d5ba4e7846ce4ef" }
-openbindings-source-pull = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "46d3775fc31f770174d4dcea1d5ba4e7846ce4ef" }
+openbindings = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "24b57568af7ff708ad1cbf072cd17c66aa339143" }
+openbindings-invocation = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "24b57568af7ff708ad1cbf072cd17c66aa339143" }
+openbindings-json-schema-evaluator = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "24b57568af7ff708ad1cbf072cd17c66aa339143" }
+openbindings-kind-description = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "24b57568af7ff708ad1cbf072cd17c66aa339143" }
+openbindings-source-pull = { version = "=0.2.0-alpha.1", git = "https://github.com/openbindings/sdk", rev = "24b57568af7ff708ad1cbf072cd17c66aa339143" }
 openbindings-openapi = { version = "=0.2.0-alpha.1", path = "../../crates/openbindings-openapi" }
 dynamic-openapi-client = { git = "https://github.com/openbindings/openapi-client", rev = "e2cf02d4a0353c17266a773ed0b770501b4b6ab3", version = "=0.0.0" }
 dynamic-openapi-client-fetch = { git = "https://github.com/openbindings/openapi-client", rev = "e2cf02d4a0353c17266a773ed0b770501b4b6ab3", version = "=0.0.0" }

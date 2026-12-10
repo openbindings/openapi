@@ -2,6 +2,9 @@
 
 ## Working draft
 
+- Hosts can set JSON limits for descriptions, checked source entries and pull
+  results apart from the limits on service requests and responses.
+
 - A safe request whose connection closed before a response gets a retry remedy.
   An undispatched redirect hop reports the earlier response and retains the
   transport detail for the host (AL-144, AL-188).
@@ -24,6 +27,8 @@
   for conflicting replacements and keeps the held contracts of unassessed
   bindings. A check after applying a single entry reports any remaining
   contract changes (AL-202, AL-177).
+
+- Pin the SDK to `24b57568`, whose source entries and check requests take the host's limits (sdk#143).
 
 - Pin openapi-client to `e2cf02d` so YAML indentation diagnostics name the tab’s line and column (AL-130, openapi-client#116).
 
