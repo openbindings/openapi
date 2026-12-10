@@ -404,9 +404,9 @@ pub(crate) struct Projection {
     /// required and the response view exposes, so that an output member map's member for
     /// one is always present.
     pub headers: BTreeSet<String>,
-    /// What the references the input, the output and the schemas they reach leave out
-    /// because they do not resolve here need.
-    pub needs: Needs,
+    /// What the unresolved references on each side need, including the schemas it reaches.
+    pub input_needs: Needs,
+    pub output_needs: Needs,
 }
 
 impl Projection {
@@ -2323,18 +2323,18 @@ impl<'a> Projector<'a> {
         };
         // What the references each side leaves out need, its own and those of the schemas
         // it reaches.
-        let mut needs = Needs::default();
-        for (input_side, emit) in [(true, &input_emit), (false, &output_emit)] {
-            needs.extend(&emit.needs);
+        let needs = |emit: &Emit| {
+            let mut needs = emit.needs.clone();
             for key in closure(emit.refs.iter().cloned(), &self.relocated) {
                 if let Some(relocated) = self.relocated.get(&key) {
                     needs.extend(&relocated.needs);
                 }
             }
-            if input_side {
-                needs.request_bundling();
-            }
-        }
+            needs
+        };
+        let mut input_needs = needs(&input_emit);
+        input_needs.request_bundling();
+        let output_needs = needs(&output_emit);
         let input = input.text();
         let output = output.map(|o| o.text());
         self.charge(
@@ -2366,7 +2366,8 @@ impl<'a> Projector<'a> {
             part_choices,
             cookie_context,
             other_success_headers,
-            needs,
+            input_needs,
+            output_needs,
             content,
             headers,
         }))

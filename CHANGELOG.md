@@ -2,6 +2,11 @@
 
 ## Working draft
 
+- Pull names the missing schema resource on a held request or response (AL-075).
+- Pull follows proved schema renames through combinator branches. Named schema
+  entries and additions use the document's name, and conflicting references
+  identify their competing names (AL-202, AL-169, AL-178).
+
 - Pull and invocation name the missing resource for a binding into an unread
   Path Item. Pull leaves that binding unassessed, including when the path's
   template variables were renamed (AL-050).

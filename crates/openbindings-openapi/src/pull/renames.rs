@@ -184,14 +184,11 @@ const CHILDREN: [&str; 10] = [
 const COMBINATORS: [&str; 3] = ["allOf", "oneOf", "anyOf"];
 
 pub(super) const AMBIGUOUS: &str = "schema-reference-ambiguous";
-pub(super) const AMBIGUITY: &str = "The document's schema references leave more than one correspondence with the source's schemas. Use one schema name for each corresponding source schema so pull can assess the changes.";
 
 #[derive(Default, Clone)]
 pub(super) struct Correspondences {
     targets: BTreeMap<String, BTreeSet<String>>,
     sources: BTreeMap<String, BTreeSet<String>>,
-    uncertain_sources: BTreeSet<String>,
-    uncertain_targets: BTreeSet<String>,
 }
 impl Correspondences {
     pub fn pairs(&self) -> impl Iterator<Item = Pair> + '_ {
@@ -212,16 +209,8 @@ impl Correspondences {
             .insert(source.clone());
     }
     pub fn ambiguous(&self, source: &str, target: &str) -> bool {
-        self.uncertain_sources.contains(source)
-            || self.uncertain_targets.contains(target)
-            || self.targets.get(source).is_some_and(|keys| keys.len() > 1)
+        self.targets.get(source).is_some_and(|keys| keys.len() > 1)
             || self.sources.get(target).is_some_and(|keys| keys.len() > 1)
-    }
-    pub fn uncertain(&mut self, alignment: &Alignment<'_>) {
-        self.uncertain_sources
-            .extend(alignment.uncertain_sources.iter().cloned());
-        self.uncertain_targets
-            .extend(alignment.uncertain_targets.iter().cloned());
     }
     pub fn names(&self) -> Result<BTreeMap<String, String>, Error> {
         self.pairs()
@@ -232,28 +221,27 @@ impl Correspondences {
     pub fn message(&self, source: &str, target: &str) -> String {
         let list = |keys: &BTreeSet<String>| {
             keys.iter()
-                .map(|key| crate::stop::quoted(key))
+                .map(|key| crate::stop::quoted(&format!("#/schemas/{key}")))
                 .collect::<Vec<_>>()
                 .join(", ")
         };
         if let Some(keys) = self.targets.get(source).filter(|keys| keys.len() > 1) {
             format!(
-                "The source schema {} corresponds to several schema names in the document ({}). Use the intended name for every reference to this source schema.",
+                "The source schema {} corresponds to several schema names in the document (references {}). Use the intended name for every reference to this source schema.",
                 crate::stop::quoted(source),
                 list(keys)
             )
-        } else if let Some(keys) = self.sources.get(target).filter(|keys| keys.len() > 1) {
+        } else {
+            let keys = &self.sources[target];
             format!(
-                "The document's schema {} corresponds to several source schemas ({}). Give the source schemas distinct names in the interface.",
+                "The document's schema {} is used by {} and corresponds to several source schemas (projected references {}). Give the source schemas distinct names in the interface.",
                 crate::stop::quoted(target),
+                crate::stop::quoted(&format!("#/schemas/{target}")),
                 list(keys)
             )
-        } else {
-            AMBIGUITY.to_owned()
         }
     }
 }
-
 #[derive(Default)]
 pub(super) struct Alignment<'a> {
     pub pairs: BTreeSet<Pair>,
@@ -263,8 +251,22 @@ pub(super) struct Alignment<'a> {
     replacements: Vec<(Range<usize>, &'a str)>,
 }
 impl Alignment<'_> {
-    pub fn ambiguous(&self) -> bool {
-        !self.uncertain_sources.is_empty()
+    pub fn uncertainty(&self) -> Option<String> {
+        if self.uncertain_sources.is_empty() {
+            return None;
+        }
+        let references = |names: &BTreeSet<String>| {
+            names
+                .iter()
+                .map(|name| crate::stop::quoted(&format!("#/schemas/{name}")))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        Some(format!(
+            "Pull cannot establish correspondence between the projected references {} and the document's references {} in the combinator branches. Give the corresponding branches matching schema references.",
+            references(&self.uncertain_sources),
+            references(&self.uncertain_targets),
+        ))
     }
 
     pub fn rewritten(
@@ -304,7 +306,7 @@ impl Alignment<'_> {
 }
 
 /// Match static whole-entry references at named schema positions and tuple indices.
-/// A multi-branch combinator has no positional pairing. A nested resource does not
+/// A multi-branch combinator aligns only uniquely identifiable branches. A nested resource does not
 /// interpret `#/schemas/...` against the OpenBindings document.
 pub(super) fn align<'a>(
     offered: JsonRef<'_>,
@@ -403,8 +405,21 @@ pub(super) fn align<'a>(
                 let remaining = |schema: &JsonRef<'_>| {
                     !standalone_ref(*schema).is_some_and(|name| paired(&name))
                 };
-                let from = references(a.into_iter().filter(remaining), is_offered, control)?;
-                let to = references(b.into_iter().filter(remaining), is_held, control)?;
+                let mut left = branch_groups(a.into_iter().filter(remaining), control)?;
+                let mut right = branch_groups(b.into_iter().filter(remaining), control)?;
+                left.retain(|shape, a| {
+                    if let [a] = a.as_slice()
+                        && let Some(b) = right.get(shape)
+                        && let [b] = b.as_slice()
+                    {
+                        pending.push((*a, *b));
+                        right.remove(shape);
+                        return false;
+                    }
+                    true
+                });
+                let from = references(left.into_values().flatten(), is_offered, control)?;
+                let to = references(right.into_values().flatten(), is_held, control)?;
                 if !from.is_empty() && !to.is_empty() && from != to {
                     result
                         .uncertain_sources
@@ -417,6 +432,68 @@ pub(super) fn align<'a>(
         }
     }
     Ok(result)
+}
+
+/// An unordered branch can align when its schema positions distinguish it on both
+/// sides. Repeated layouts lack that evidence. Named maps distinguish object branches,
+/// and primitive type and boolean assertions distinguish leaves.
+type BranchLayout<'a> = Vec<(&'a str, Vec<&'a str>)>;
+
+fn branch_groups<'a>(
+    branches: impl Iterator<Item = JsonRef<'a>>,
+    control: &dyn WorkControl,
+) -> Result<BTreeMap<BranchLayout<'a>, Vec<JsonRef<'a>>>, Error> {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for branch in branches {
+        check(control)?;
+        let mut layout = Vec::new();
+        if let Some(members) = branch.members() {
+            for member in members {
+                check(control)?;
+                let Some(name) = member.name.as_str() else {
+                    continue;
+                };
+                let mut positions = if MAPS.contains(&name) {
+                    member
+                        .value
+                        .members()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|field| field.name.as_str())
+                        .collect::<Vec<_>>()
+                } else if name == "type" {
+                    member
+                        .value
+                        .as_str()
+                        .into_iter()
+                        .chain(
+                            member
+                                .value
+                                .elements()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(JsonRef::as_str),
+                        )
+                        .collect()
+                } else if name == "$ref"
+                    || CHILDREN.contains(&name)
+                    || COMBINATORS.contains(&name)
+                    || name == "prefixItems"
+                {
+                    Vec::new()
+                } else {
+                    continue;
+                };
+                positions.sort_unstable();
+                layout.push((name, positions));
+            }
+            layout.sort_unstable();
+        } else {
+            layout.push((branch.text(), Vec::new()));
+        }
+        groups.entry(layout).or_default().push(branch);
+    }
+    Ok(groups)
 }
 
 fn standalone_ref(schema: JsonRef<'_>) -> Option<Cow<'_, str>> {
@@ -542,14 +619,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_unproved_schema_correspondence_explains_the_edit() {
+    fn uncertain_branches_do_not_erase_an_independent_pair() {
+        let offered = parsed(r##"{"properties":{"id":{"$ref":"#/schemas/Source"}},"anyOf":[{"$ref":"#/schemas/Source"},{"$ref":"#/schemas/Other"}]}"##.into()).unwrap();
+        let held = parsed(r##"{"properties":{"id":{"$ref":"#/schemas/Stored"}},"anyOf":[{"$ref":"#/schemas/Stored"},{"$ref":"#/schemas/Extra"}]}"##.into()).unwrap();
+        let alignment = align(
+            offered.view(),
+            held.view(),
+            &|_| true,
+            &|_| true,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
         let mut matches = Correspondences::default();
-        let mut alignment = Alignment::default();
-        alignment.uncertain_sources.insert("Source".to_owned());
-        matches.uncertain(&alignment);
-        assert!(matches.ambiguous("Source", "Stored"));
-        assert_eq!(matches.message("Source", "Stored"), AMBIGUITY);
-        assert!(AMBIGUITY.contains("Use one schema name for each corresponding source schema"));
+        for pair in &alignment.pairs {
+            matches.insert(pair);
+        }
+        assert_eq!(
+            matches.names().unwrap()["Source"],
+            r##""#/schemas/Stored""##
+        );
+        let message = alignment.uncertainty().unwrap();
+        assert!(message.contains("#/schemas/Other"));
+        assert!(message.contains("#/schemas/Extra"));
     }
 
     #[test]

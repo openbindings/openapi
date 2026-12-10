@@ -735,7 +735,7 @@ enum Around {
     /// told apart, or the comparison could not finish.
     Unjudged(BTreeSet<String>),
     /// The judged parts would need a name correspondence the references cannot establish.
-    Ambiguous(BTreeSet<String>),
+    Ambiguous(BTreeSet<String>, String),
 }
 
 /// What a report says of each member a side leaves unjudged, grouped by why.
@@ -1090,7 +1090,6 @@ impl<'a> Pull<'a> {
         for pair in &alignment.pairs {
             observed.insert(pair);
         }
-        observed.uncertain(alignment);
     }
 
     /// Carry the references' correspondence into a second comparison. An authored
@@ -1241,7 +1240,8 @@ impl<'a> Pull<'a> {
                     let index = projection;
                     let needs = match &self.projections[index] {
                         Some(Ok(projection)) => {
-                            let mut needs = projection.needs.clone();
+                            let mut needs = projection.input_needs.clone();
+                            needs.extend(&projection.output_needs);
                             if projection.losses.contains(&projection::BODY_LOSS) {
                                 needs.extend(&crate::needs::of_body(
                                     &self.prepared.document,
@@ -2217,8 +2217,14 @@ impl<'a> Pull<'a> {
                     .collect(),
                 whole: false,
             };
-            let (reached, needed) =
-                self.judge_side(&operation, false, &side, judged, &mut proposal)?;
+            let (reached, needed) = self.judge_side(
+                &operation,
+                false,
+                &side,
+                judged,
+                &mut proposal,
+                &projection.input_needs,
+            )?;
             if proposal.data.is_some() && proposal.input.is_none() {
                 proposal.change(Change::Dangerous);
             }
@@ -2282,7 +2288,7 @@ impl<'a> Pull<'a> {
                             Ok(side) => {
                                 let judged = self.judge_mapped(&operation, &side, false);
                                 let (reached, needed) =
-                                    self.judge_side(&operation, false, &side, judged, &mut proposal)?;
+                                    self.judge_side(&operation, false, &side, judged, &mut proposal, &projection.input_needs)?;
                                 if needed {
                                     self.needed.extend(reached.iter().cloned());
                                 }
@@ -2331,8 +2337,14 @@ Remedy::binding_data("/responseMedia"),
                 }
                 Ok(side) => {
                     let judged = self.judge_mapped(&operation, &side, true);
-                    let (reached, needed) =
-                        self.judge_side(&operation, true, &side, judged, &mut proposal)?;
+                    let (reached, needed) = self.judge_side(
+                        &operation,
+                        true,
+                        &side,
+                        judged,
+                        &mut proposal,
+                        &projection.output_needs,
+                    )?;
                     if needed {
                         self.needed.extend(reached.iter().cloned());
                     }
@@ -2389,8 +2401,14 @@ Remedy::binding_data("/responseMedia"),
                         whole: projection.output_lossy,
                     };
                     let judged = self.judge_slot(&operation, index, true);
-                    let (reached, needed) =
-                        self.judge_side(&operation, true, &side, judged, &mut proposal)?;
+                    let (reached, needed) = self.judge_side(
+                        &operation,
+                        true,
+                        &side,
+                        judged,
+                        &mut proposal,
+                        &projection.output_needs,
+                    )?;
                     if needed {
                         self.needed.extend(reached.iter().cloned());
                     }
@@ -2409,7 +2427,13 @@ Remedy::binding_data("/responseMedia"),
             let decisive = proposal
                 .unjudged
                 .iter()
-                .find(|(reason, _, _)| *reason != ONLY_UNJUDGED_MEMBERS)
+                .find(|(reason, _, _)| *reason == "referenced-resource-missing")
+                .or_else(|| {
+                    proposal
+                        .unjudged
+                        .iter()
+                        .find(|(reason, _, _)| *reason != ONLY_UNJUDGED_MEMBERS)
+                })
                 .or_else(|| proposal.unjudged.first());
             return match decisive {
                 Some((ONLY_UNJUDGED_MEMBERS, _, remedy)) => judged_parts_current(
@@ -2523,16 +2547,34 @@ Remedy::binding_data("/responseMedia"),
             if side.whole || !side.unjudged.is_empty() {
                 // The name at a matched reference position is visible even when
                 // some constraints of the referenced schema were unavailable.
+        needs: &crate::needs::Needs,
                 // Use it for additions without proposing a change to that schema.
+        let missing_resource = (side.whole || side.unjudged.values().any(|why| *why == Why::Lossy))
+            && !needs.resources.is_empty();
+        if missing_resource
+            && let Some(uri) = needs.resources.first()
+            && let Some(cause) = needs.sentence()
+        {
+            let remedy = Remedy::resource(uri.clone());
+            let remedy = if needs.bundling_requested() {
+                remedy.stated()
+            } else {
+                remedy
+            };
+            proposal.unassessed("referenced-resource-missing", cause, remedy);
+        }
             } else if verdict == Verdict::Same {
                 self.active_renames
                     .borrow_mut()
                     .extend(alignment.retargeted);
             } else {
-                if alignment.ambiguous() {
+                if let Some(message) = alignment.uncertainty() {
+                    self.active_renames
+                        .borrow_mut()
+                        .extend(alignment.retargeted);
                     proposal.unassessed(
                         renames::AMBIGUOUS,
-                        renames::AMBIGUITY,
+                        message,
                         Remedy::obi_document("/schemas").stated(),
                     );
                     return Ok((leaves, false));
@@ -2574,7 +2616,10 @@ Remedy::binding_data("/responseMedia"),
         } else {
             Some(self.around(operation, output, side)?)
         };
-        let notes = unjudged_notes(&side.unjudged, output, proposal.form_choice.as_ref());
+        let mut notes = unjudged_notes(&side.unjudged, output, proposal.form_choice.as_ref());
+        if missing_resource {
+            notes.retain(|(reason, _, _)| *reason != "schema-contract-not-projected");
+        }
         let preserves_body = side
             .unjudged
             .values()
@@ -2592,10 +2637,10 @@ Remedy::binding_data("/responseMedia"),
                 }
                 return Ok((kept, false));
             }
-            Some(Around::Ambiguous(kept)) => {
+            Some(Around::Ambiguous(kept, message)) => {
                 proposal.unassessed(
                     renames::AMBIGUOUS,
-                    renames::AMBIGUITY,
+                    message,
                     Remedy::obi_document("/schemas").stated(),
                 );
                 return Ok((kept, false));
@@ -2610,7 +2655,7 @@ Remedy::binding_data("/responseMedia"),
                         ),
                         Remedy::implementation("comparison of the held and offered schemas"),
                     );
-                } else {
+                } else if !missing_resource {
                     let message = if output {
                         OUTPUT_NOT_PROJECTED
                     } else {
@@ -2707,12 +2752,15 @@ Remedy::binding_data("/responseMedia"),
         self.observe_refs(&alignment);
         let mut renamed_targets = BTreeSet::new();
         if verdict != Verdict::Same {
-            if alignment.ambiguous() {
-                return Ok(Around::Ambiguous(leaves));
+            if let Some(message) = alignment.uncertainty() {
+                self.active_renames
+                    .borrow_mut()
+                    .extend(alignment.retargeted);
+                return Ok(Around::Ambiguous(leaves, message));
             }
             if let Some(renamed) = self.compare_renamed(&offered, &held, alignment)? {
                 if renamed.verdict == Verdict::Unassessed {
-                    return Ok(Around::Ambiguous(leaves));
+                    return Ok(Around::Unjudged(leaves));
                 }
                 verdict = renamed.verdict;
                 leaves = renamed.leaves;
@@ -2903,7 +2951,8 @@ Remedy::binding_data("/responseMedia"),
         let octets = projection.octets.clone();
         let urlencoded = projection.urlencoded;
         let legacy_binary = projection.legacy_binary.clone();
-        let schema_needs = projection.needs.clone();
+        let mut schema_needs = projection.input_needs.clone();
+        schema_needs.extend(&projection.output_needs);
         let body_reason = projection.body_reason.clone();
         let notes = projection.notes.clone();
         let input_notes = projection.input_notes.clone();
@@ -3586,7 +3635,6 @@ Remedy::binding_data("/responseMedia"),
             };
             let held = held.json();
             let alignment = self.align_refs(offered.schema().view(), held.view())?;
-            matches.uncertain(&alignment);
             pending.extend(alignment.pairs);
         }
         Ok(matches)
@@ -3735,12 +3783,13 @@ Remedy::binding_data("/responseMedia"),
             if verdict == Verdict::Same {
                 work.extend(alignment.retargeted);
             } else {
-                if alignment.ambiguous() {
+                if let Some(message) = alignment.uncertainty() {
+                    work.extend(alignment.retargeted);
                     schemas.push((
                         to,
                         unassessed(
                             renames::AMBIGUOUS,
-                            renames::AMBIGUITY,
+                            &message,
                             Remedy::obi_document("/schemas").stated(),
                         )?,
                     ));

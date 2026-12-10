@@ -413,7 +413,7 @@ async fn a_whole_external_output_requires_the_same_absolute_reference() {
             );
             "openbindings.openapi.only-unjudged-members"
         } else {
-            "openbindings.openapi.schema-contract-not-projected"
+            "openbindings.openapi.referenced-resource-missing"
         };
         assert_eq!(
             entry["reasonCode"], reason,
@@ -429,7 +429,7 @@ async fn a_whole_external_output_requires_the_same_absolute_reference() {
     assert_eq!(entry["status"], "unassessed");
     assert_eq!(
         entry["reasonCode"],
-        "openbindings.openapi.schema-contract-not-projected"
+        "openbindings.openapi.referenced-resource-missing"
     );
 }
 
@@ -468,7 +468,7 @@ async fn a_whole_external_output_cannot_hide_response_input_or_binding_changes()
             assert_eq!(entry["status"], "unassessed");
             assert_eq!(
                 entry["reasonCode"],
-                "openbindings.openapi.schema-contract-not-projected"
+                "openbindings.openapi.referenced-resource-missing"
             );
         }
     }
@@ -483,7 +483,7 @@ async fn a_whole_external_output_cannot_hide_response_input_or_binding_changes()
         entry["message"]
             .as_str()
             .unwrap()
-            .contains("does not carry every source constraint")
+            .contains("needs a resource the source did not supply")
     );
 
     let mut obi = facets();
