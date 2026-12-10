@@ -1578,6 +1578,16 @@ impl<'a> Choice<'a> {
     /// text, which a challenge requires again unchanged. A supplied value for a variable the
     /// URL does not use changes nothing and is left out, so a challenge never repeats it.
     pub fn kept(&self, server: &Server) -> Vec<(&'a str, &'a str)> {
+        self.used(server)
+            .map(|(name, value)| (name, value.text()))
+            .collect()
+    }
+
+    /// Supplied variables substituted by the elected declaration.
+    pub fn used<'s>(
+        &'s self,
+        server: &'s Server,
+    ) -> impl Iterator<Item = (&'a str, JsonRef<'a>)> + 's {
         self.variables
             .into_iter()
             .flat_map(|v| v.members().into_iter().flatten())
@@ -1586,9 +1596,8 @@ impl<'a> Choice<'a> {
                 server
                     .variable(name)
                     .is_some_and(|v| v.used)
-                    .then(|| (name, m.value.text()))
+                    .then_some((name, m.value))
             })
-            .collect()
     }
     /// The fields of this choice that decided the destination, as JSON text: the `url`
     /// that named the server, and the variables its URL substitutes.

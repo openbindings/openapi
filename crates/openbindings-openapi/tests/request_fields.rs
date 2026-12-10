@@ -942,3 +942,37 @@ async fn trace_sends_an_anonymous_request_and_refuses_sensitive_fields() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_concrete_path_matches_only_at_its_elected_destination() {
+    for (server, location) in [
+        (
+            json!({"url":"https://{name}.example.test/v1","variables":{"name":{"default":"fields"}}}),
+            None,
+        ),
+        (
+            json!({"url":"/v1"}),
+            Some("https://fields.example.test/openapi.json"),
+        ),
+    ] {
+        for (literal, allowed) in [
+            ("https://elsewhere.example.test/v1", true),
+            ("https://fields.example.test/v1", false),
+        ] {
+            let mut doc = document("3.1.2");
+            doc["servers"] = json!([server]);
+            doc["paths"] = json!({
+                "/x/{id}":{"get":{"parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"string"}}],"responses":{"204":{"description":"ok"}}}},
+                "/x/new":{"get":{"servers":[{"url":literal}],"responses":{"204":{"description":"ok"}}}}
+            });
+            let result = send(
+                &source(KIND_31, &doc, location),
+                "/x/{id}",
+                "get",
+                r#"{"path":{"id":"new"}}"#,
+            )
+            .await;
+            assert_eq!(result.is_ok(), allowed, "{server} at {literal}: {result:?}");
+        }
+    }
+}

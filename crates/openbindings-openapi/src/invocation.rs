@@ -838,15 +838,21 @@ pub(crate) fn unacted_refusal(data: openbindings::JsonRef<'_>, unacted: Unacted)
     )
 }
 
+struct Elected<'s, 'c> {
+    destination: Destination,
+    applied: Option<String>,
+    declared: Option<(&'s server::Server, server::Choice<'c>)>,
+}
+
 /// Elect an effective server from the caller's `server`, or the challenge or refusal the
 /// kinds give instead: the base URL the client builds the target from, as the URL Standard
 /// serializes it, its destination, and the server fields applied, as JSON text.
-fn elect(
+fn elect<'s, 'c>(
     p: &analysis::Prepared,
-    profile: &analysis::Profile,
-    supplied: &Supplied<'_>,
+    profile: &'s analysis::Profile,
+    supplied: &Supplied<'c>,
     options: &crate::Options,
-) -> Result<(Destination, Option<String>), Stop> {
+) -> Result<Elected<'s, 'c>, Stop> {
     // A host that refuses a caller's base URL has no challenge offer one, and refuses a
     // server only one could stand for.
     let base_url = options.caller_base_url;
@@ -929,7 +935,11 @@ fn elect(
             options.result_bytes,
         ));
     }
-    Ok((destination, choice.applied(server)))
+    Ok(Elected {
+        destination,
+        applied: choice.applied(server),
+        declared: Some((server, choice)),
+    })
 }
 
 /// The refusal of a target this implementation has no profile for, by its reason, saying
@@ -1055,12 +1065,12 @@ fn bound<'d, T>(
 /// attempt applied, as JSON text, from the checked context: a base URL of the caller's own
 /// where the host accepts one, which names the destination itself, else the effective
 /// server [`elect`] chooses.
-fn destination(
+fn destination<'s, 'c>(
     p: &analysis::Prepared,
-    profile: &analysis::Profile,
-    supplied: &Supplied<'_>,
+    profile: &'s analysis::Profile,
+    supplied: &Supplied<'c>,
     options: &crate::Options,
-) -> Result<(Destination, Option<String>), Stop> {
+) -> Result<Elected<'s, 'c>, Stop> {
     match &supplied.base_url {
         Some(_) if !options.caller_base_url => Err(refused_because(
             "caller-base-url-refused",
@@ -1076,7 +1086,7 @@ fn destination(
                 )
             })?;
             let applied = format!("{{\"baseUrl\":{written}}}");
-            Ok((destination, Some(applied)))
+            Ok(Elected { destination, applied: Some(applied), declared: None })
         }
         None => elect(p, profile, supplied, options),
     }
@@ -1107,7 +1117,11 @@ fn preflight<T>(
         options.context_bytes,
     )?;
     security::named_collides(profile, &supplied, &emitted)?;
-    let (destination, applied) = destination(&p, profile, &supplied, options)?;
+    let Elected {
+        destination,
+        applied,
+        ..
+    } = destination(&p, profile, &supplied, options)?;
     // Every call counts the base URL with its values, as the constants are counted.
     totals.text(destination.base.len());
     totals.check(&options.limits)?;
@@ -1244,7 +1258,11 @@ fn prepare_request<T>(
     // before its server or credential is asked for: election never depends on the input.
     let emitted = request::emitted(&native, profile);
     security::named_collides(profile, &supplied, &emitted)?;
-    let (destination, applied) = destination(&p, profile, &supplied, options)?;
+    let Elected {
+        destination,
+        applied,
+        declared,
+    } = destination(&p, profile, &supplied, options)?;
     // The base URL counts too, and is known before any credential is asked for, as are the
     // scheme names and origin each credential adds and the values context already holds,
     // which the security selection counts. Past that only a credential value context does
@@ -1252,35 +1270,34 @@ fn prepare_request<T>(
     // supplies it.
     totals.text(destination.base.len());
     totals.check(&options.limits)?;
-    // An override makes every operation use that server. Preserve an authored absolute
-    // server when comparing templated and concrete paths at their respective destinations.
-    let declared_server = if supplied.base_url.is_none()
-        && data
-            .path
-            .split(['?', '#'])
-            .next()
-            .is_some_and(|path| path.contains('{'))
-    {
-        unit.operation.inspect().servers.and_then(|servers| {
-            servers.elements()?.position(|server| {
-                server.get("url").is_some_and(|url| {
-                    url.as_str().is_some_and(|url| {
-                        url == destination.base
-                            || url.strip_suffix('/').unwrap_or(url)
-                                == destination
-                                    .base
-                                    .strip_suffix('/')
-                                    .unwrap_or(&destination.base)
-                    })
-                })
-            })
-        })
+    // The client compares concrete keys at each operation's declared servers. An
+    // explicit base URL replaces those servers, including the alternatives.
+    let template_path = data
+        .path
+        .split(['?', '#'])
+        .next()
+        .is_some_and(|path| path.contains('{'));
+    let election = declared
+        .filter(|_| template_path)
+        .and_then(|(server, choice)| {
+            let servers = unit.operation.inspect().servers?;
+            let index = servers.elements()?.position(|entry| {
+                entry
+                    .get("url")
+                    .is_some_and(|v| v.as_str() == Some(server.url.as_str()))
+            })?;
+            Some((index, server, choice))
+        });
+    input = if let Some((index, server, choice)) = election {
+        let mut selected = input.server(index);
+        for (name, value) in choice.used(server) {
+            if let Some(text) = value.as_str() {
+                selected = selected.server_variable(name, text);
+            }
+        }
+        selected
     } else {
-        None
-    };
-    input = match declared_server {
-        Some(index) => input.server(index),
-        None => input.base_url(&destination.base),
+        input.base_url(&destination.base)
     };
     match body {
         Some((media, Sent::Json(body), _)) => input = input.media(media).json_exact(&body),
