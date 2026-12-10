@@ -1624,7 +1624,7 @@ pub(crate) fn admit(
                 .fixed(declared_kind.label())
                 .fixed(" or supply a description of kind ");
         } else {
-            cause = cause.fixed(". A 3.0 description takes local.openapi-3.0.r3 and a 3.1 description takes local.openapi-3.1.r3. Supply a description of kind ");
+            cause = cause.fixed(". A 3.0 description takes local.openapi-3.0.r3, 3.1 takes local.openapi-3.1.r3 and 3.2 takes local.openapi-3.2.r3. Supply a description of kind ");
         }
         cause = cause.fixed(kind.label()).fixed(if embedded.is_none() {
             " for that URI."

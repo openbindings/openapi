@@ -44,7 +44,7 @@ impl Unacted {
     }
 }
 const MEMBERS: &str = "the member is undefined. The defined members are path, method, media, partMedia, arrayFormat, responseMedia, input, output, failure and members beginning x-";
-const INPUT_SHAPE: &str = "the input location must be an object of parameter slots. The map uses path, query, header and cookie objects keyed by parameter name, and one body slot. Each slot names an input member or gives a {\"const\": value} literal, and body also accepts \"*\". Header names must be distinct ignoring case";
+const INPUT_SHAPE: &str = "the input location must be an object of parameter slots. The map uses path, query, header and cookie objects keyed by parameter name, and one body slot. OpenAPI 3.2 also admits a querystring object keyed by parameter name. Each slot names an input member or gives a {\"const\": value} literal, and body also accepts \"*\". Header names must be distinct ignoring case";
 const OUTPUT_SHAPE: &str = "output header slots must form an object of field names mapped to output member names. Field names are HTTP tokens distinct ignoring case. The body slot takes an output member's name or \"*\", and no output member may be named twice";
 const NOT_OBJECT: Unacted = Unacted::invalid("the binding data is not an object", "");
 const NAME: Unacted = Unacted::invalid("a member name holds an unpaired surrogate", "");
