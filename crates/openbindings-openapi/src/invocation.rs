@@ -1252,7 +1252,36 @@ fn prepare_request<T>(
     // supplies it.
     totals.text(destination.base.len());
     totals.check(&options.limits)?;
-    input = input.base_url(&destination.base);
+    // An override makes every operation use that server. Preserve an authored absolute
+    // server when comparing templated and concrete paths at their respective destinations.
+    let declared_server = if supplied.base_url.is_none()
+        && data
+            .path
+            .split(['?', '#'])
+            .next()
+            .is_some_and(|path| path.contains('{'))
+    {
+        unit.operation.inspect().servers.and_then(|servers| {
+            servers.elements()?.position(|server| {
+                server.get("url").is_some_and(|url| {
+                    url.as_str().is_some_and(|url| {
+                        url == destination.base
+                            || url.strip_suffix('/').unwrap_or(url)
+                                == destination
+                                    .base
+                                    .strip_suffix('/')
+                                    .unwrap_or(&destination.base)
+                    })
+                })
+            })
+        })
+    } else {
+        None
+    };
+    input = match declared_server {
+        Some(index) => input.server(index),
+        None => input.base_url(&destination.base),
+    };
     match body {
         Some((media, Sent::Json(body), _)) => input = input.media(media).json_exact(&body),
         Some((media, Sent::Octets(octets), _)) => input = input.media(media).raw_body(octets),
@@ -1301,7 +1330,7 @@ fn prepare_request<T>(
     if let Some(accept) = accept {
         input = input.header(accept);
     }
-    input = security::apply(
+    let selected = security::select(
         security::Selection {
             profile,
             supplied: &supplied,
@@ -1312,8 +1341,25 @@ fn prepare_request<T>(
         },
         options,
         control,
-        input,
-    )?;
+    );
+    let selected = match selected {
+        Ok(selected) => selected,
+        Err(stop) => {
+            if matches!(&stop, Stop::Ended(error) if error.code() == "CONTEXT_REQUIRED")
+                && let Err(error) = input.prepare()
+                && error.code() == crate::diagnostics::Code::InvalidDestination
+                && matches!(
+                    error.context(),
+                    Some(crate::diagnostics::DiagnosticContext::PreparedRequest)
+                )
+            {
+                // A credential cannot repair a path that selects another operation.
+                return Err(unbuildable(&error, &native));
+            }
+            return Err(stop);
+        }
+    };
+    input = selected.apply(input);
     // The client refuses a request it cannot build within its limits or from what it was
     // given.
     let prepared = dynamic_openapi_client::advanced::prepare(input)
@@ -1472,8 +1518,7 @@ fn content<'p>(
             })?;
         }
         form.part_media = Some(parts);
-        // The pinned client cannot apply a choice to a contentType list or range.
-        // The adapter's existing multipart writer can send the selected spelling.
+        // When the fallback writer is needed, it must frame the selected spelling.
         form.adapter_framed |= parts
             .members()
             .is_some_and(|mut parts| parts.next().is_some());

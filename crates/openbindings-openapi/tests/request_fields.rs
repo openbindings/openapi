@@ -287,7 +287,9 @@ async fn a_templated_target_that_expands_to_a_concrete_key_is_refused_before_any
                     "responses": {"204": {"description": "empty"}}
                 }},
                 "/pets/mine": {"get": {"responses": {"204": {"description": "empty"}}}},
-                "/pets/caf%C3%A9": {"get": {"responses": {"204": {"description": "empty"}}}}
+                "/pets/caf%C3%A9": {"get": {"responses": {"204": {"description": "empty"}}}},
+                "/pets/away": {"get": {"servers":[{"url":"https://another.example.test"}],
+                    "responses":{"204":{"description":"empty"}}}}
             }
         });
         let src = source(kind, &document, None);
@@ -299,6 +301,21 @@ async fn a_templated_target_that_expands_to_a_concrete_key_is_refused_before_any
                 "{version} {id}"
             );
         }
+        // A concrete sibling on a different declared server does not shadow the template.
+        let seen = Seen::default();
+        let provider = OpenApi::default().with_transport(host(seen.clone()));
+        let context = json!({"credentials": {ORIGIN: {"Token":"synthetic"}}});
+        call(
+            &provider,
+            &src,
+            "/pets/{id}",
+            "get",
+            &[r#"{"path":{"id":"away"}}"#],
+            Some(&context),
+        )
+        .await
+        .unwrap();
+        assert_eq!(seen.borrow()[0].target, format!("{ORIGIN}/pets/away"));
         // Another value is asked for the credential, then sent.
         let input = json!({"path": {"id": "rex"}}).to_string();
         assert_eq!(

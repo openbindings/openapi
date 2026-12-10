@@ -382,22 +382,16 @@ pub(crate) struct Selected<'p> {
     credentials: Vec<(&'p str, Credential)>,
 }
 
-/// Elect an alternative and supply its credentials, or the challenge or refusal the kinds
-/// give instead.
-pub(crate) fn apply(
-    selection: Selection<'_>,
-    options: &Options,
-    work: &dyn WorkControl,
-    mut input: RequestBuilder,
-) -> Result<RequestBuilder, Stop> {
-    let selected = select(selection, options, work)?;
-    if let Some(index) = selected.index {
-        input = input.security(index);
+impl Selected<'_> {
+    pub fn apply(self, mut input: RequestBuilder) -> RequestBuilder {
+        if let Some(index) = self.index {
+            input = input.security(index);
+        }
+        for (name, credential) in self.credentials {
+            input = input.credential(name, credential);
+        }
+        input
     }
-    for (name, credential) in selected.credentials {
-        input = input.credential(name, credential);
-    }
-    Ok(input)
 }
 
 /// Elect an alternative and read its credentials, or the challenge or refusal the kinds give
