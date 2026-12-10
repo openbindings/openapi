@@ -487,3 +487,112 @@ async fn a_reference_move_updates_the_operation_and_keeps_both_component_names()
         }
     }
 }
+
+#[tokio::test]
+async fn pull_keeps_an_authored_schema_beside_an_annotated_alias() {
+    let provider = OpenApi::default();
+    let mut obi = interface(json!({
+        "openapi":"3.1.2","info":{"title":"Places","version":"1"},
+        "paths":{"/x":{"get":operation("x",json!({"$ref":"#/components/schemas/Geo"}))}},
+        "components":{"schemas":{"Geo":{"type":"string"}}}
+    }));
+    let pull = async |doc: &Value| {
+        sdk::pull_document(&provider, sdk::conformant(&doc.to_string()), "api")
+            .await
+            .unwrap()
+    };
+    obi = serde_json_compat::from_str(&pull(&obi).await.text()).unwrap();
+    obi["operations"]["x"]["output"] = json!({"$ref":"#/schemas/GeoSrc"});
+    obi["schemas"]["GeoSrc"] = json!({"type":"string","description":"My annotation"});
+    obi["schemas"]["Geo"] = json!({"type":"integer","description":"My schema"});
+    for (source_type, expected) in [
+        ("string", "current"),
+        ("integer", "stale"),
+        ("boolean", "stale"),
+    ] {
+        obi["sources"]["api"]["data"]["document"]["components"]["schemas"]["Geo"]["type"] =
+            json!(source_type);
+        let checked = pull(&obi).await;
+        let report = sdk::result_json(&checked.result);
+        let rows = report["report"]["existing"].as_array().unwrap();
+        assert!(
+            rows.iter()
+                .any(|r| r["schema"] == "GeoSrc" && r["status"] == expected),
+            "{report}"
+        );
+        assert!(rows.iter().all(|r| r["schema"] != "Geo"), "{report}");
+    }
+}
+
+#[tokio::test]
+async fn a_path_added_before_two_inline_schemas_keeps_their_numbers_and_contracts() {
+    let provider = OpenApi::default();
+    let read = |id, owner| {
+        operation(
+            id,
+            json!({"$ref":format!("#/components/schemas/{owner}/$defs/Item")}),
+        )
+    };
+    let pull = async |doc: &Value| {
+        sdk::pull_document(&provider, sdk::conformant(&doc.to_string()), "api")
+            .await
+            .unwrap()
+    };
+    let id = json!({"$ref":"#/components/schemas/Id"});
+    for (first, second) in [
+        (json!({"type":"integer"}), json!({"type":"string"})),
+        (
+            id.clone(),
+            json!({"allOf":[id],"description":"A wrapped identifier"}),
+        ),
+    ] {
+        let mut doc = interface(json!({
+            "openapi":"3.1.2","info":{"title":"Items","version":"1"},
+            "components":{"schemas":{"Id":{"type":"integer"},"A":{"$defs":{"Item":first}},"B":{"$defs":{"Item":second}}}},
+            "paths":{"/x":{"get":read("x","A")},"/y":{"get":read("y","B")}}
+        }));
+        doc = serde_json_compat::from_str(&pull(&doc).await.text()).unwrap();
+        doc["sources"]["api"]["data"]["document"]["paths"]["/a"] = json!({"get":read("a","B")});
+        let checked = pull(&doc).await;
+        let report = sdk::result_json(&checked.result);
+        assert!(
+            report["report"]["existing"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["status"] == "current"),
+            "{report}"
+        );
+        assert_eq!(
+            report["additions"]["operations"]["a"]["output"], doc["operations"]["y"]["output"],
+            "{report}"
+        );
+        assert!(report["additions"].get("schemas").is_none(), "{report}");
+    }
+}
+
+#[tokio::test]
+async fn a_conflicting_addition_does_not_offer_to_replace_an_unrelated_authored_schema() {
+    let mut doc = interface(json!({
+        "openapi":"3.1.2","info":{"title":"Places","version":"1"},
+        "paths":{"/x":{"get":operation("x",json!({"$ref":"#/components/schemas/Geo"}))}},
+        "components":{"schemas":{"Geo":{"type":"string"}}}
+    }));
+    doc["schemas"] = json!({"Geo":{"type":"integer","description":"My schema"}});
+    let checked = sdk::pull_document(
+        &OpenApi::default(),
+        sdk::conformant(&doc.to_string()),
+        "api",
+    )
+    .await
+    .unwrap();
+    let result = sdk::result_json(&checked.result);
+    assert!(
+        result["report"]["existing"].as_array().unwrap().is_empty(),
+        "{result}"
+    );
+    assert_eq!(
+        result["report"]["omitted"][0]["reasonCode"],
+        "openbindings.openapi.schema-conflict"
+    );
+}

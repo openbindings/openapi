@@ -16,7 +16,7 @@ pub(super) trait Proof {
     fn offered(&self, name: &str) -> bool;
     fn source_has_name(&self, name: &str) -> bool;
     fn held(&self, name: &str) -> bool;
-    fn held_alias(&self, from: &str, to: &str) -> bool;
+    fn replaced(&self, name: &str) -> bool;
     fn direct_only(&self) -> bool;
     fn direct_target(&self, from: &str) -> Option<String>;
     fn direct_names(&self, from: &str, to: &str) -> bool;
@@ -398,10 +398,12 @@ pub(super) fn align<'a>(
             // A shared name reserves its own component. An authored alias can
             // still be proved when the shared name holds an unrelated schema.
             if from != to
-                && (proof.source_has_name(&to)
-                    || proof.held(&from) && !proof.held_alias(&from, &to))
+                && (proof.source_has_name(&to) || proof.held(&from) && !proof.replaced(&from))
             {
-                result.repointed = true;
+                // Different spellings are followed by the ordinary comparison.
+                // Even an equal contract needs its new reference if applying the
+                // held name's own entry would change what the binding means.
+                result.repointed |= proof.replaced(&to);
             } else {
                 result.pairs.insert((from.to_string(), to.to_string()));
                 if reference.as_str() != target.as_str() {
@@ -725,7 +727,7 @@ pub(super) fn named(
     alignment.rewritten(schema.text(), budget)
 }
 
-fn walk_refs<'a>(
+pub(super) fn walk_refs<'a>(
     schemas: impl Iterator<Item = JsonRef<'a>>,
     control: &dyn WorkControl,
     mut visit: impl FnMut(JsonRef<'a>, Cow<'a, str>),
@@ -776,7 +778,7 @@ mod tests {
         fn held(&self, name: &str) -> bool {
             matches!(name, "Stored" | "Extra")
         }
-        fn held_alias(&self, _: &str, _: &str) -> bool {
+        fn replaced(&self, _: &str) -> bool {
             false
         }
         fn direct_only(&self) -> bool {

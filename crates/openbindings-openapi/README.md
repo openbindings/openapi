@@ -2042,7 +2042,10 @@ verdict in either applicable direction is `breaking`. Identity comparisons follo
 comparison profile's identical mode with the source
 puller's reference rule: a reference to a relocated key, spelled the same at the same
 place on both sides, is a leaf, so a change behind it is reported once, at the schema's
-own entry; every other reference is followed. When corresponding references show that a
+own entry. Every other reference is followed. A different name for the same contract stays current,
+including when a new path changes the numbers assigned to inline schemas. A binding proposes
+a reference change when the contracts differ, or when applying the source's replacement for
+the held name would change the binding's contract. When corresponding references show that a
 source schema is held under another name, a proposal keeps the document's reference and
 reports the schema change once under that name. If the references give competing names or
 shapes, the report leaves that change `unassessed` (`schema-reference-ambiguous`). An

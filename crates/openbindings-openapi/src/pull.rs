@@ -8,6 +8,7 @@
 //! by side: a side pull would write is current or stale. An author's member map is judged
 //! through itself ([`through`]): pull proposes for it what the wire now requires, and the
 //! operation input that map gives the target now.
+mod generated;
 mod renames;
 mod targets;
 mod through;
@@ -468,6 +469,10 @@ impl<T> OpenApi<T> {
             projections,
             relocated,
         )?;
+        if !matches.bindings.is_empty() {
+            pull =
+                pull.retain_schema_names(&source_names, &matches.bindings, &binding_projections)?;
+        }
         pull.source_names = source_names;
         // Judge the matched bindings first. Their references can establish names for
         // additions. Unmatched bindings can then compare against the additions.
@@ -913,6 +918,46 @@ struct Pull<'a> {
     #[cfg(test)]
     compared: std::cell::Cell<usize>,
 }
+fn offered_document(
+    projections: &[Option<Result<Projection, projection::Omission>>],
+    relocated: &BTreeMap<String, Relocated>,
+) -> Result<JsonValue, Error> {
+    // One document holding every offer, so the comparisons select its nodes and their
+    // references to `#/schemas/<key>` resolve to the relocated schemas.
+    let mut text = String::from(r#"{"openbindings":"0.2.0","operations":{"#);
+    let mut first = true;
+    for (index, projection) in projections.iter().enumerate() {
+        let Some(Ok(projection)) = projection else {
+            continue;
+        };
+        if !first {
+            text.push(',');
+        }
+        first = false;
+        text.push_str(&format!(r#""u{index}":{{"input":{}"#, projection.input));
+        if let Some(output) = &projection.output {
+            text.push_str(&format!(r#","output":{output}"#));
+        }
+        text.push('}');
+    }
+    text.push_str(r#"},"schemas":{"#);
+    for (index, (key, schema)) in relocated.iter().enumerate() {
+        if index > 0 {
+            text.push(',');
+        }
+        text.push_str(&format!("{}:{}", self::text(key)?.0, schema.schema));
+    }
+    text.push_str("}}");
+    let unbounded = crate::admitted_json_limits();
+    JsonValue::parse_with_limits(text.as_bytes(), unbounded).map_err(|_| {
+        Error::new(
+            ErrorKind::Limit,
+            "pull-result-limit",
+            crate::Remedy::implementation_limit("result_bytes"),
+        )
+    })
+}
+
 impl<'a> Pull<'a> {
     fn new(
         request: &'a PullRequest,
@@ -923,40 +968,7 @@ impl<'a> Pull<'a> {
         projections: Vec<Option<Result<Projection, projection::Omission>>>,
         relocated: BTreeMap<String, Relocated>,
     ) -> Result<Self, Error> {
-        // One document holding every offer, so the comparisons select its nodes and their
-        // references to `#/schemas/<key>` resolve to the relocated schemas.
-        let mut text = String::from(r#"{"openbindings":"0.2.0","operations":{"#);
-        let mut first = true;
-        for (index, projection) in projections.iter().enumerate() {
-            let Some(Ok(projection)) = projection else {
-                continue;
-            };
-            if !first {
-                text.push(',');
-            }
-            first = false;
-            text.push_str(&format!(r#""u{index}":{{"input":{}"#, projection.input));
-            if let Some(output) = &projection.output {
-                text.push_str(&format!(r#","output":{output}"#));
-            }
-            text.push('}');
-        }
-        text.push_str(r#"},"schemas":{"#);
-        for (index, (key, schema)) in relocated.iter().enumerate() {
-            if index > 0 {
-                text.push(',');
-            }
-            text.push_str(&format!("{}:{}", self::text(key)?.0, schema.schema));
-        }
-        text.push_str("}}");
-        let unbounded = crate::admitted_json_limits();
-        let offered = JsonValue::parse_with_limits(text.as_bytes(), unbounded).map_err(|_| {
-            Error::new(
-                ErrorKind::Limit,
-                "pull-result-limit",
-                crate::Remedy::implementation_limit("result_bytes"),
-            )
-        })?;
+        let offered = offered_document(&projections, &relocated)?;
         let interface = request.interface();
         Ok(Self {
             interface,
@@ -3141,7 +3153,6 @@ Remedy::binding_data("/responseMedia"),
                     match self.schema_verdict(&schema).0 {
                         Verdict::Same => {}
                         Verdict::Different => {
-                            self.reached.extend(reached.iter().cloned());
                             return self.schema_conflict(key, &schema);
                         }
                         Verdict::Unassessed => {
@@ -3185,7 +3196,6 @@ Remedy::binding_data("/responseMedia"),
                     match self.reuse(&existing, index) {
                         (Verdict::Same, leaves) => self.reached.extend(leaves),
                         (Verdict::Different, _) => {
-                            self.reached.extend(reached.iter().cloned());
                             return self.conflict(key, &existing, index);
                         }
                         (Verdict::Unassessed, _) => {
@@ -5483,15 +5493,10 @@ impl renames::Proof for Pull<'_> {
         self.has_schema(name)
     }
 
-    fn held_alias(&self, from: &str, to: &str) -> bool {
-        let Some(offered) = self.offer_at(&format!("/schemas/{from}")) else {
-            return false;
-        };
-        let Some(held) = self.interface.schema(to) else {
-            return false;
-        };
-        offered.schema().semantic_eq(&held.json()) == Some(true)
-            && self.schema_verdict(from).0 == Verdict::Different
+    fn replaced(&self, name: &str) -> bool {
+        self.offered(name)
+            && self.has_schema(name)
+            && self.schema_verdict(name).0 == Verdict::Different
     }
 
     fn direct_only(&self) -> bool {

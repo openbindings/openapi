@@ -654,9 +654,19 @@ impl<'a> Projector<'a> {
         projector
     }
 
-    /// Names claimed by the source, including components no operation reaches.
+    /// Names of entry components, including components no operation reaches.
     pub fn take_schema_names(&mut self) -> BTreeSet<String> {
-        std::mem::take(&mut self.names).into_keys().collect()
+        let entry = self.document.entry_resource().id();
+        std::mem::take(&mut self.names)
+            .into_iter()
+            .filter_map(|(name, ((resource, pointer), _))| {
+                (self.resources[resource].id() == entry
+                    && pointer
+                        .strip_prefix("/components/schemas/")
+                        .is_some_and(|key| !key.contains('/')))
+                .then_some(name)
+            })
+            .collect()
     }
 
     pub fn with_key_prefix(mut self, key_prefix: &'a str) -> Self {

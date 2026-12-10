@@ -18,9 +18,11 @@
 - Checks repeat the notice for an optional request body that pull left out,
   including its reason and remedy (AL-218).
 
-- Pull keeps a name that both documents declare. When a request or response
-  moves to another declared component, the binding proposes the reference and
-  any newly needed schemas (AL-202, AL-177).
+- Pull follows references when their names change. It keeps equal contracts
+  and the document's names for relocated schemas, including generated numbers.
+  A changed reference proposes the binding and its needed schemas when the
+  old reference would give a different contract. An author's separate schema
+  remains theirs (AL-202, AL-177).
 
 - Pin openapi-client to `e2cf02d` so YAML indentation diagnostics name the tab’s line and column (AL-130, openapi-client#116).
 
