@@ -720,23 +720,35 @@ pub(crate) fn credential_pointer(origin: &str, scheme: &str) -> String {
 
 /// Whether a final 401 to the first request asks for credentials: the target has a usable
 /// alternative that needs credentials at the destination.
-pub(crate) fn reauthenticates(
+pub(crate) fn reauthentication_options(
     profile: &Profile,
     destination: &Destination,
     options: &Options,
     emitted: &SuppliedFields,
-) -> bool {
-    alternatives(profile).iter().any(|(names, index)| {
-        !names.is_empty()
-            && usable(profile, *index, destination, options)
-            && index.is_some_and(|i| {
-                !profile.security[i].deprecated
-                    && profile.security[i]
-                        .groups
-                        .iter()
-                        .any(|g| g.iter().all(|k| !emitted.keys.contains(k)))
-            })
-    })
+    supplied: &Supplied<'_>,
+) -> Vec<usize> {
+    profile
+        .distinct
+        .iter()
+        .copied()
+        .filter(|&i| {
+            let alternative = &profile.security[i];
+            !alternative.schemes.is_empty()
+                && (!alternative.deprecated
+                    || supplied.security.as_ref().is_some_and(|names| {
+                        alternative
+                            .schemes
+                            .keys()
+                            .map(String::as_str)
+                            .eq(names.iter().copied())
+                    }))
+                && usable(profile, Some(i), destination, options)
+                && alternative
+                    .groups
+                    .iter()
+                    .any(|g| g.iter().all(|k| !emitted.keys.contains(k)))
+        })
+        .collect()
 }
 
 /// The challenge a first-request 401 completes with: the usable alternatives that need
@@ -744,26 +756,27 @@ pub(crate) fn reauthenticates(
 /// from the response.
 pub(crate) fn rejected(
     profile: &Profile,
+    indices: &[usize],
     emitted: &SuppliedFields,
     destination: &Destination,
     server: Option<&str>,
     options: &Options,
     work: &dyn WorkControl,
 ) -> InvocationError {
-    let alternatives = alternatives(profile);
-    let offered: Vec<_> = alternatives
+    let alternatives: Vec<_> = indices
         .iter()
-        .filter(|(names, index)| {
-            !names.is_empty()
-                && usable(profile, *index, destination, options)
-                && index.is_some_and(|i| {
-                    profile.security[i]
-                        .groups
-                        .iter()
-                        .any(|g| g.iter().all(|k| !emitted.keys.contains(k)))
-                })
+        .map(|&i| {
+            (
+                profile.security[i]
+                    .schemes
+                    .keys()
+                    .map(String::as_str)
+                    .collect(),
+                Some(i),
+            )
         })
         .collect();
+    let offered: Vec<_> = alternatives.iter().collect();
     challenge(
         REJECTED,
         &offered,
