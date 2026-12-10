@@ -456,7 +456,7 @@ pub(crate) fn multipart(
                     .unwrap_or(reason),
             )
         };
-        // Each plan of one of the member's parts reads its Encoding `headers`.
+        // The client resolves the Encoding headers once for this field.
         let (headers, resolved) = encoding_headers(form.encoding, name).ok_or_else(|| {
             Unsendable::member(name, "its Encoding Object's headers is not an object")
                 .classified(crate::RefusalClass::Unusable)
@@ -640,21 +640,18 @@ pub(crate) fn multipart(
         let array = value.kind() == JsonKind::Array;
         // The field, then [`client_fields`]' choice: a member that is not an array and makes
         // one part is planned twice, the part as the field's value and again as itself;
-        // otherwise each part once. Each plan reads the headers and chooses the part's media
-        // type in two units.
-        let (plans, units) = if !array && parts.len() == 1 {
-            (2, 4)
+        // otherwise each part once. The field's header declarations are read once.
+        let units = if !array && parts.len() == 1 {
+            4
         } else {
-            (parts.len(), parts.len().saturating_mul(3))
+            parts.len().saturating_mul(3)
         };
         charges.plan = charges
             .plan
             .saturating_add(1)
             .saturating_add(units)
-            .saturating_add(plans.saturating_mul(headers));
-        charges.resolutions = charges
-            .resolutions
-            .saturating_add(plans.saturating_mul(resolved));
+            .saturating_add(headers);
+        charges.resolutions = charges.resolutions.saturating_add(resolved);
         charges
             .field(name, limits)
             .ok_or_else(|| failed(&budget, &charges, form_work_limit(limits)))?;
@@ -750,8 +747,8 @@ fn units(octets: usize) -> usize {
     octets.div_ceil(4096)
 }
 
-/// The member's Encoding `headers`, which the client reads for each plan of one of its
-/// parts: how many there are, and how many name a field other than `Content-Type`, which it
+/// The member's Encoding `headers`, read once for the logical field: how many there are,
+/// and how many name a field other than `Content-Type`, which the client
 /// resolves. `None` when `headers` is not an object.
 fn encoding_headers(encoding: Option<&Value>, name: &str) -> Option<(usize, usize)> {
     let Some(headers) = encoding
@@ -1030,8 +1027,11 @@ fn styled_parts(
     let mut walk = 1usize.saturating_add(if deep { units(name.len()) } else { 0 });
     let mut emitted = false;
     // The part being charged: its emitted name's octets, its pieces so far, the units of its
-    // content's writes, and whether a space or pipe delimiter is looked for in each piece.
-    let (mut emitted_name, mut pieces, mut written, mut spaced) = (0usize, 0usize, 0usize, false);
+    // content's writes, and whether the delimiter is checked in each piece.
+    let joined = matches!(value.kind(), JsonKind::Array | JsonKind::Object)
+        && encoding.get("explode").and_then(|flag| flag.as_bool()) == Some(false);
+    let (mut emitted_name, mut pieces, mut written, mut scan_delimiter) =
+        (0usize, 0usize, 0usize, false);
     styled_pairs(name, value, encoding, limits, true, |event| {
         match event {
             Emitted::Pair {
@@ -1050,7 +1050,7 @@ fn styled_parts(
                     .saturating_add(key_text.len())
                     .saturating_add(brackets);
                 (pieces, written) = (0, 0);
-                spaced = matches!(delimiter, Delimiter::Space | Delimiter::Pipe);
+                scan_delimiter = joined || matches!(delimiter, Delimiter::Space | Delimiter::Pipe);
                 // `Content-Disposition` alone.
                 budget
                     .part()
@@ -1078,9 +1078,13 @@ fn styled_parts(
                 written = written
                     .saturating_add(delimiter)
                     .saturating_add(units(piece.len()));
-                // The walk's events for the piece, which is stored too, and for a space or
-                // pipe delimiter one for each 4,096 octets of it looked through.
-                let looked = if spaced { units(piece.len()) } else { 0 };
+                // The walk's events for the piece, which is stored too, and one for each
+                // 4,096 octets examined for its delimiter.
+                let looked = if scan_delimiter {
+                    units(piece.len())
+                } else {
+                    0
+                };
                 walk = walk.saturating_add(4).saturating_add(looked);
                 pieces += 1;
                 charges.collide(piece.as_bytes(), attempts);
@@ -1687,12 +1691,20 @@ fn member(
     // A member or item whose schema declares a content coding, whatever `type` it declares,
     // is encoded text, which form-urlencoded content sends as its own text, even beside a
     // `contentType`, and never decodes (OA31-085, OA30-019, OA30-020, ruling R3-13): that row
-    // is decided before the `contentType` is read, so a list or range there changes nothing.
+    // changes the representation after choosing a concrete type. A range always needs a choice.
     // Multipart identity codings take the octet path below. The items of an array value under a
     // property schema that declares a coding, but whose `items` declares none, are not
     // such items: they take the member's `contentType`, or the default for that property
     // schema ([`Rules::default_kind`]).
     let (declared, kind, binary_string) = if coded_member && !multipart {
+        if chosen_media.is_none()
+            && let Some(content_type) = encoding.as_ref().and_then(|e| e.get("contentType"))
+            && media::list(content_type.as_str().ok_or(MALFORMED_CONTENT_TYPE)?)
+                .iter()
+                .any(|entry| Media::parse(entry).is_some_and(|media| media.range()))
+        {
+            return Err(PART_MEDIA_REQUIRED);
+        }
         (None, Kind::Text, false)
     } else {
         let declared = match encoding.as_ref().and_then(|e| e.get("contentType")) {
@@ -4258,9 +4270,7 @@ mod tests {
             least(16, |n| urlencoded(body.view(), form, &fields(n)).is_ok()),
             Some(sending)
         );
-        // A member that sends nothing is not planned, so a part schema no part could be sent
-        // under (OA31-084) refuses only a member that sends a part under it, as the client
-        // reads it only for a field it takes.
+        // Empty and null items send no part. An encoded string sends one part (OA31-084).
         let coded = Value::parse(
             r#"{"type":"object","properties":{"c":{"type":"array","items":{"contentEncoding":"base64"}}}}"#,
             Limits::default(),
@@ -4274,17 +4284,14 @@ mod tests {
             openapi30: false,
             ..Form::default()
         };
-        for (text, sent) in [
-            (r#"{"a":"x","c":[]}"#, true),
-            (r#"{"a":"x","c":[null]}"#, true),
-            (r#"{"a":"x","c":["AA=="]}"#, false),
+        for (text, count) in [
+            (r#"{"a":"x","c":[]}"#, 1),
+            (r#"{"a":"x","c":[null]}"#, 1),
+            (r#"{"a":"x","c":["AA=="]}"#, 2),
         ] {
             let body = JsonValue::parse(text).unwrap();
-            let written = multipart(body.view(), coded, &Limits::default());
-            assert_eq!(written.is_ok(), sent, "{text}");
-            if let Ok(written) = written {
-                assert_eq!(written.len(), 1);
-            }
+            let written = multipart(body.view(), coded, &Limits::default()).unwrap();
+            assert_eq!(written.len(), count, "{text}");
         }
     }
 

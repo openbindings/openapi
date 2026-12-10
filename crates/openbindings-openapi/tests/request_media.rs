@@ -1323,8 +1323,7 @@ async fn a_form_urlencoded_member_declaring_content_encoding_is_its_own_text() {
 #[tokio::test]
 async fn an_openapi_30_byte_member_is_its_own_text_whatever_its_content_type() {
     // OA30-020: in form-urlencoded content a 3.0 `string` with `format: byte` is sent as its
-    // own text, even beside a `contentType`, so a list or range there, which a member without
-    // `format: byte` cannot take (OA31-078), changes nothing.
+    // own text under each concrete image type. A range needs a choice under OA31-078.
     let mut document = document("3.0.4");
     let paths = document["paths"].as_object_mut().unwrap();
     for (path, content_type) in [
@@ -1347,7 +1346,7 @@ async fn an_openapi_30_byte_member_is_its_own_text_whatever_its_content_type() {
         );
     }
     let src = source(KIND_30, &document, None);
-    for path in ["/one", "/list", "/range"] {
+    for path in ["/one", "/list"] {
         let wire = send(&src, path, "post", None, r#"{"body":{"icon":"AAE+/w=="}}"#)
             .await
             .unwrap();
@@ -1357,15 +1356,18 @@ async fn an_openapi_30_byte_member_is_its_own_text_whatever_its_content_type() {
             "{path}"
         );
     }
-    // A member without `format: byte` still cannot take a list or range.
-    for path in ["/list", "/range"] {
+    // Both concrete image types send the same Base64 text. A range needs a choice.
+    let wire = send(&src, "/list", "post", None, r#"{"body":{"logo":"AAE="}}"#)
+        .await
+        .unwrap();
+    assert_eq!(wire.body.as_deref(), Some("logo=AAE%3D"));
+    for input in [r#"{"body":{"logo":"AAE="}}"#, r#"{"body":{"icon":"AAE="}}"#] {
         assert_eq!(
-            send(&src, path, "post", None, r#"{"body":{"logo":"AAE="}}"#)
+            send(&src, "/range", "post", None, input)
                 .await
                 .unwrap_err()
                 .code(),
-            "ERR_REFUSED",
-            "{path}"
+            "ERR_REFUSED"
         );
     }
 }
@@ -1376,8 +1378,7 @@ async fn a_coded_form_urlencoded_member_is_its_own_text_whatever_its_content_typ
     // 4.8.15.2.2's own example sends `icon` (`contentEncoding: base64url` beside
     // `image/png, image/jpeg`) as its Base64 text; and OA30-019 counts `format: byte`
     // whatever `type` the schema declares, so OA30-020 sends an untyped one as its own text
-    // too. Such a member or item is never decoded, and a list or range beside it changes
-    // nothing.
+    // too. Such a member or item is never decoded. A range still needs a concrete choice.
     for (version, kind, member) in [
         (
             "3.1.2",
@@ -1438,7 +1439,12 @@ async fn a_coded_form_urlencoded_member_is_its_own_text_whatever_its_content_typ
                     }}),
                 );
                 let src = source(kind, &document, None);
-                let wire = send(&src, "/coded", "post", None, input).await.unwrap();
+                let result = send(&src, "/coded", "post", None, input).await;
+                if content_type == "image/*" {
+                    assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
+                    continue;
+                }
+                let wire = result.unwrap();
                 assert_eq!(
                     wire.body.as_deref(),
                     Some(expected),
@@ -1872,8 +1878,8 @@ async fn a_comma_inside_a_quoted_content_type_parameter_does_not_make_a_list() {
     // An Encoding `contentType` is a list only where a comma stands outside a quoted
     // parameter value: `text/plain; note="a,b"` is one media type, which a form member is
     // sent under in either form media type, the client reading it in a part as well. A list
-    // whose members hold such commas is still a list, which the kinds exclude for that
-    // member alone; the body stays usable.
+    // of concrete text types writes the same URL-encoded field. A multipart part still
+    // needs a choice of which media header to send.
     let one = r#"text/plain; note="a,b""#;
     let list = r#"text/plain; note="a,b", text/html"#;
     let mut document = document("3.1.2");
@@ -1918,8 +1924,12 @@ async fn a_comma_inside_a_quoted_content_type_parameter_does_not_make_a_list() {
         "{body}"
     );
     for path in ["/list/application", "/list/multipart"] {
-        let refused = send(&src, path, "post", None, r#"{"body":{"p":"x y"}}"#).await;
-        assert_eq!(refused.unwrap_err().code(), "ERR_REFUSED", "{path}");
+        let result = send(&src, path, "post", None, r#"{"body":{"p":"x y"}}"#).await;
+        if path == "/list/application" {
+            assert_eq!(result.unwrap().body.as_deref(), Some("p=x+y"));
+        } else {
+            assert_eq!(result.unwrap_err().code(), "ERR_REFUSED", "{path}");
+        }
         assert!(
             send(&src, path, "post", None, r#"{"body":{"w":"z"}}"#)
                 .await
