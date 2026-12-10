@@ -2055,7 +2055,7 @@ impl<'a> Pull<'a> {
         let body_slot = data
             .input
             .and_then(|map| Slot::read(map.get("body")?, true));
-        if let Some((message, remedy)) = data.text_rest_body(profile) {
+        if let Some((message, remedy)) = data.rest_body_mismatch(profile) {
             return unassessed("member-map-unusable", &message, remedy);
         }
         let form_choice = (profile.body_required || data.input.is_none() || body_slot.is_some())

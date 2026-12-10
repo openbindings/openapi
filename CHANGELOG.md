@@ -6,8 +6,8 @@
   A redirect that needs confirmation to resend a body reports that remedy with
   the earlier response (AL-144, AL-188).
 
-- A member map whose `body: "*"` gathers an object for a text media type
-  reports the unusable slot and names an available media or map repair (AL-191).
+- A member map whose `body: "*"` gathers an object for text or octet content
+  reports the required string representation and a usable map or media repair (AL-191).
 
 - A server variable that expands to a dot segment names the parser's change
   to the request path and the context member that can replace it (AL-192).
