@@ -3800,6 +3800,13 @@ Remedy::binding_data("/responseMedia"),
                     "excluded"
                 } else if class == Some(crate::RefusalClass::Unusable)
                     && reason != "security-unimplemented"
+                    && !details.contains_key("inventory")
+                    && (reason != "request-media-unchosen"
+                        || unit
+                            .pull_profile()
+                            .ok()
+                            .and_then(|profile| profile.body.as_ref())
+                            .is_some_and(|body| body.sole_malformed))
                 {
                     "invalid"
                 } else {
