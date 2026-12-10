@@ -159,7 +159,11 @@ fn write_schema<'a>(
                     let value = field.value;
                     let action = match next {
                         Write::Map(_) => Write::Schema(value),
-                        _ if matches!(name, "xml" | "externalDocs" | "example") => continue,
+                        _ if matches!(name, "xml" | "externalDocs" | "example")
+                            || name.starts_with("x-") =>
+                        {
+                            continue;
+                        }
                         _ if MAPS.contains(&name) => Write::Map(value),
                         _ if CHILDREN.contains(&name) => Write::Schema(value),
                         _ if COMBINATORS.contains(&name) || name == "prefixItems" => {
@@ -273,7 +277,6 @@ impl Correspondences {
 pub(super) struct Alignment<'a> {
     pub pairs: BTreeSet<Pair>,
     pub retargeted: BTreeSet<Pair>,
-    pub repointed: bool,
     uncertain_sources: BTreeSet<String>,
     uncertain_targets: BTreeSet<String>,
     replacements: Vec<(Range<usize>, &'a str)>,
@@ -397,14 +400,9 @@ pub(super) fn align<'a>(
         {
             // A shared name reserves its own component. An authored alias can
             // still be proved when the shared name holds an unrelated schema.
-            if from != to
-                && (proof.source_has_name(&to) || proof.held(&from) && !proof.replaced(&from))
+            if from == to
+                || !proof.source_has_name(&to) && (!proof.held(&from) || proof.replaced(&from))
             {
-                // Different spellings are followed by the ordinary comparison.
-                // Even an equal contract needs its new reference if applying the
-                // held name's own entry would change what the binding means.
-                result.repointed |= proof.replaced(&to);
-            } else {
                 result.pairs.insert((from.to_string(), to.to_string()));
                 if reference.as_str() != target.as_str() {
                     result

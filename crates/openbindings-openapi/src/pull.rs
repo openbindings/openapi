@@ -8,6 +8,7 @@
 //! by side: a side pull would write is current or stale. An author's member map is judged
 //! through itself ([`through`]): pull proposes for it what the wire now requires, and the
 //! operation input that map gives the target now.
+mod contracts;
 mod generated;
 mod renames;
 mod targets;
@@ -318,6 +319,20 @@ impl<T> OpenApi<T> {
         request: &PullRequest,
         control: &CancellationToken,
     ) -> Result<PullResult, Error> {
+        match self.plan_pull(request, control, false)? {
+            Some(result) => Ok(result),
+            None => Ok(self
+                .plan_pull(request, control, true)?
+                .expect("held schemas are protected")),
+        }
+    }
+
+    fn plan_pull(
+        &self,
+        request: &PullRequest,
+        control: &CancellationToken,
+        protect_held: bool,
+    ) -> Result<Option<PullResult>, Error> {
         check(control)?;
         // The SDK admits nonempty exact strings. The puller checks the OpenBindings name
         // grammar before projecting anything, including strings with unpaired surrogates.
@@ -474,6 +489,10 @@ impl<T> OpenApi<T> {
                 pull.retain_schema_names(&source_names, &matches.bindings, &binding_projections)?;
         }
         pull.source_names = source_names;
+        pull.protect_held = protect_held;
+        if protect_held {
+            pull.protect_schema_names()?;
+        }
         // Judge the matched bindings first. Their references can establish names for
         // additions. Unmatched bindings can then compare against the additions.
         let order: Vec<_> = matches
@@ -690,6 +709,7 @@ struct Proposal {
     input: Option<String>,
     output: Option<String>,
     remove_output: bool,
+    expected: [Option<JsonValue>; 2],
     change: Option<Change>,
     /// What could not be judged, each part once with its reason and what the report says,
     /// in the order found: the first reason labels an unassessed entry, and a stale entry's
@@ -914,6 +934,10 @@ struct Pull<'a> {
     direct: renames::Correspondences,
     proof_budget: std::cell::Cell<usize>,
     named_proofs: RefCell<BTreeMap<renames::Pair, Verdict>>,
+    /// The whole sides we could project through each binding's maps.
+    expected: BTreeMap<String, [Option<JsonValue>; 2]>,
+    protect_held: bool,
+    edits_slots: bool,
     /// Schema comparisons made.
     #[cfg(test)]
     compared: std::cell::Cell<usize>,
@@ -1005,6 +1029,9 @@ impl<'a> Pull<'a> {
             direct: renames::Correspondences::default(),
             proof_budget: std::cell::Cell::new(options.result_bytes),
             named_proofs: RefCell::default(),
+            expected: BTreeMap::new(),
+            protect_held: false,
+            edits_slots: false,
             #[cfg(test)]
             compared: Default::default(),
         })
@@ -1114,6 +1141,9 @@ impl<'a> Pull<'a> {
         offered: JsonRef<'_>,
         held: JsonRef<'held>,
     ) -> Result<renames::Alignment<'held>, Error> {
+        if self.protect_held {
+            return Ok(renames::Alignment::default());
+        }
         renames::align(offered, held, self, self.control)
     }
 
@@ -1133,7 +1163,6 @@ impl<'a> Pull<'a> {
         held: &SchemaInput,
         alignment: renames::Alignment<'_>,
     ) -> Result<Option<RenamedSide>, Error> {
-        let repointed = alignment.repointed;
         let pairs = alignment.retargeted.clone();
         let targets: BTreeSet<_> = pairs.iter().map(|(_, to)| to.clone()).collect();
         let Some(value) = alignment.rewritten(offered.text(), &self.sides)? else {
@@ -1143,11 +1172,7 @@ impl<'a> Pull<'a> {
             self.compare_rewritten(&value, held, &targets, &ComparisonLimits::default())?;
         Ok(Some(RenamedSide {
             value,
-            verdict: if repointed {
-                Verdict::Different
-            } else {
-                verdict
-            },
+            verdict,
             leaves,
             pairs,
         }))
@@ -1257,7 +1282,7 @@ impl<'a> Pull<'a> {
         binding_projections: &BTreeMap<String, usize>,
         renamed_parts: &BTreeMap<String, JsonValue>,
     ) -> Result<(), Error> {
-        if bindings.is_empty() {
+        if self.protect_held || bindings.is_empty() {
             return Ok(());
         }
         let held = self.original.document().view();
@@ -2578,6 +2603,10 @@ Remedy::binding_data("/responseMedia"),
                 self.needed.extend(reached);
             }
         }
+        if !self.direct_only && proposal.unjudged.is_empty() {
+            self.expected
+                .insert(binding.key().to_owned(), proposal.expected.clone());
+        }
         let Some(change) = proposal.change else {
             // A binding passes the row 64 check only if every unassessed side was
             // successfully compared around the members pull cannot judge.
@@ -2597,6 +2626,8 @@ Remedy::binding_data("/responseMedia"),
                 None => Ok(BTreeMap::from([("status", text("current")?)])),
             };
         };
+        self.edits_slots |= !self.direct_only
+            && (proposal.input.is_some() || proposal.output.is_some() || proposal.remove_output);
         let message = proposal.said(&stale_said(
             held.view(),
             &operation,
@@ -2689,6 +2720,9 @@ Remedy::binding_data("/responseMedia"),
         proposal: &mut Proposal,
         needs: &crate::needs::Needs,
     ) -> Result<(BTreeSet<String>, bool), Error> {
+        if !self.direct_only && !side.whole && side.unjudged.is_empty() {
+            proposal.expected[usize::from(output)] = Some(side.value.clone());
+        }
         // A member pull has no schema for is never judged, even where it compares equal.
         let unseen = side.unjudged.values().any(|why| *why != Why::Lossy);
         let mut renamed_value = None;
@@ -2703,7 +2737,7 @@ Remedy::binding_data("/responseMedia"),
                 // The name at a matched reference position is visible even when
                 // some constraints of the referenced schema were unavailable.
                 // Use it for additions without proposing a change to that schema.
-            } else if verdict == Verdict::Same && !alignment.repointed {
+            } else if verdict == Verdict::Same {
                 self.active_renames
                     .borrow_mut()
                     .extend(alignment.retargeted);
@@ -2718,9 +2752,6 @@ Remedy::binding_data("/responseMedia"),
                 );
                 return Ok((leaves, false));
             } else {
-                if alignment.repointed {
-                    verdict = Verdict::Different;
-                }
                 if let Some(renamed) = self.compare_renamed(&side.value, &held, alignment)? {
                     if renamed.verdict == Verdict::Unassessed {
                         proposal.unassessed(
@@ -2923,7 +2954,7 @@ Remedy::binding_data("/responseMedia"),
         let alignment = self.align_refs(offered.view(), held.schema().view())?;
         self.observe_refs(&alignment);
         let mut renamed_targets = BTreeSet::new();
-        if verdict == Verdict::Same && !alignment.repointed {
+        if verdict == Verdict::Same {
             self.active_renames
                 .borrow_mut()
                 .extend(alignment.retargeted);
@@ -2933,9 +2964,6 @@ Remedy::binding_data("/responseMedia"),
                 .extend(alignment.retargeted);
             return Ok(Around::Ambiguous(leaves, message));
         } else {
-            if alignment.repointed {
-                verdict = Verdict::Different;
-            }
             if let Some(renamed) = self.compare_renamed(&offered, &held, alignment)? {
                 if renamed.verdict == Verdict::Unassessed {
                     return Ok(Around::Unjudged(leaves));
@@ -3887,7 +3915,8 @@ Remedy::binding_data("/responseMedia"),
         Ok(())
     }
 
-    fn finish(mut self, limit: usize) -> Result<PullResult, Error> {
+    fn finish(mut self, limit: usize) -> Result<Option<PullResult>, Error> {
+        self.guard_binding_edits()?;
         self.loopback_servers()?;
         // An existing schema is listed once, at the name its dependent references use.
         let matches = self.schema_correspondences()?;
@@ -3949,7 +3978,7 @@ Remedy::binding_data("/responseMedia"),
                 same_named.unwrap_or_else(|| self.compare(Some(&offered), Some(&held)));
             let mut renamed = None;
             let alignment = self.align_refs(offered.schema().view(), held.schema().view())?;
-            if verdict == Verdict::Same && !alignment.repointed {
+            if verdict == Verdict::Same {
                 work.extend(alignment.retargeted);
             } else if let Some(message) = alignment.uncertainty() {
                 work.extend(alignment.retargeted);
@@ -3963,9 +3992,6 @@ Remedy::binding_data("/responseMedia"),
                 ));
                 continue;
             } else {
-                if alignment.repointed {
-                    verdict = Verdict::Different;
-                }
                 if let Some(side) = self.compare_renamed(offered.schema(), &held, alignment)? {
                     verdict = side.verdict;
                     leaves = side.leaves.clone();
@@ -4022,13 +4048,6 @@ Remedy::binding_data("/responseMedia"),
             };
             schemas.push((to, entry));
         }
-        schemas.sort_by(|a, b| a.0.cmp(&b.0));
-        for (key, mut entry) in schemas {
-            entry.insert("schema", text(&key)?);
-            let entry = object(entry)?;
-            self.charge(&entry)?;
-            self.existing.push(entry);
-        }
         let mut added_schemas = BTreeMap::new();
         for key in &self.needed {
             if !self.has_schema(key)
@@ -4044,6 +4063,16 @@ Remedy::binding_data("/responseMedia"),
                     Json(named.map_or_else(|| relocated.schema.clone(), |v| v.text().to_owned())),
                 );
             }
+        }
+        if !self.protect_held && !self.safe_schema_edits(&schemas, &added_schemas)? {
+            return Ok(None);
+        }
+        schemas.sort_by(|a, b| a.0.cmp(&b.0));
+        for (key, mut entry) in schemas {
+            entry.insert("schema", text(&key)?);
+            let entry = object(entry)?;
+            self.charge(&entry)?;
+            self.existing.push(entry);
         }
         let paths = self.prepared.document.root().get("paths");
         for (path, item) in paths.iter().flat_map(|p| p.members().into_iter().flatten()) {
@@ -4167,6 +4196,7 @@ Remedy::binding_data("/responseMedia"),
         JsonValue::parse(result.0)
             .ok()
             .and_then(|result| PullResult::from_json(result).ok())
+            .map(Some)
             .ok_or_else(|| {
                 Error::new(
                     ErrorKind::Limit,

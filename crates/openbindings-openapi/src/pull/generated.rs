@@ -15,6 +15,11 @@ fn family(name: &str) -> (&str, &str) {
     (base, side)
 }
 
+struct Shape {
+    text: String,
+    refs: BTreeMap<String, String>,
+}
+
 impl Pull<'_> {
     pub(super) fn retain_schema_names(
         mut self,
@@ -25,8 +30,9 @@ impl Pull<'_> {
         let Some(schemas) = self.original.document().view().get("schemas") else {
             return Ok(self);
         };
+        let key_prefix = self.key_prefix;
         let fixed = |name: &str| {
-            name.strip_prefix(self.key_prefix)
+            name.strip_prefix(key_prefix)
                 .is_none_or(|n| declared.contains(n))
         };
         let mut groups = BTreeMap::<_, (Vec<&str>, BTreeSet<&str>)>::new();
@@ -135,8 +141,214 @@ impl Pull<'_> {
             occupied.insert(target.clone());
             names.insert(name, target);
         }
+        self.place_schemas(&names)?;
+        let names = self.displaced_names(&held_names, &fixed)?;
+        self.place_schemas(&names)?;
+        Ok(self)
+    }
+
+    /// A source name is available only after assigning the schemas that can
+    /// keep an existing contract. This applies to declared names as well as
+    /// numbered inline schemas. Evaluate candidates in the original graphs,
+    /// then apply the resulting permutation in one step.
+    fn displaced_names(
+        &self,
+        held: &BTreeSet<String>,
+        fixed: &impl Fn(&str) -> bool,
+    ) -> Result<BTreeMap<String, String>, Error> {
+        let mut displaced = BTreeSet::new();
+        for key in self.relocated.keys().filter(|key| held.contains(*key)) {
+            check(self.control)?;
+            if self.schema_verdict(key).0 != Verdict::Same {
+                displaced.insert(key.as_str());
+            }
+        }
+        if displaced.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+
+        let budget = Cell::new(self.options.result_bytes);
+        let offered = self.schema_shapes(self.offered.view().get("schemas"), &budget)?;
+        let original =
+            self.schema_shapes(self.original.document().view().get("schemas"), &budget)?;
+        let mut shapes = BTreeMap::<_, Vec<_>>::new();
+        for (name, shape) in &offered {
+            if !self.has_schema(name) || displaced.contains(name.as_str()) {
+                shapes.entry(&shape.text).or_default().push(name.as_str());
+            }
+        }
+        let mut matches = renames::Correspondences::default();
+        let mut proved = BTreeSet::new();
+        for target in held {
+            if self.relocated.contains_key(target) && !displaced.contains(target.as_str()) {
+                continue;
+            }
+            let Some(shape) = original.get(target) else {
+                continue;
+            };
+            if let Some(candidates) = shapes.get(&shape.text) {
+                for &source in candidates {
+                    if source != target
+                        && self.same_graph(source, target, &offered, &original, &mut proved)?
+                    {
+                        matches.insert(&(source.to_owned(), target.clone()));
+                    }
+                }
+            }
+        }
+        let mut names: BTreeMap<_, _> = matches
+            .pairs()
+            .filter(|(from, to)| !matches.ambiguous(from, to))
+            .collect();
+        let mut occupied: BTreeSet<_> = names.values().cloned().collect();
+        for target in occupied.clone() {
+            if self.relocated.contains_key(&target) && !names.contains_key(&target) {
+                let next = self.free_schema_name(&target, "", &mut (2..), fixed, &occupied)?;
+                occupied.insert(next.clone());
+                names.insert(target, next);
+            }
+        }
+        Ok(names)
+    }
+
+    fn schema_shapes(
+        &self,
+        schemas: Option<JsonRef<'_>>,
+        budget: &Cell<usize>,
+    ) -> Result<BTreeMap<String, Shape>, Error> {
+        let mut result = BTreeMap::new();
+        for schema in schemas.and_then(JsonRef::members).into_iter().flatten() {
+            check(self.control)?;
+            let Some(name) = schema.name.as_str() else {
+                continue;
+            };
+            let root = schema.value.location();
+            let Some(root) = root.pointer().and_then(|p| p.as_str()) else {
+                continue;
+            };
+            let mut tokens = BTreeMap::new();
+            let mut refs = BTreeMap::new();
+            renames::walk_refs(
+                std::iter::once(schema.value),
+                self.control,
+                |site, target| {
+                    if let Some(pointer) = site
+                        .location()
+                        .pointer()
+                        .and_then(|p| p.as_str())
+                        .and_then(|p| p.strip_prefix(root))
+                    {
+                        refs.insert(pointer.to_owned(), target.to_string());
+                    }
+                    tokens.insert(target.into_owned(), String::from(r##""#/schemas/Shape""##));
+                },
+            )?;
+            let value = renames::named(schema.value, &tokens, budget, self.control)?;
+            let view = value.as_ref().map_or(schema.value, JsonValue::view);
+            let without_annotations = renames::without_openapi_annotations(view, self.control)?;
+            if let Ok(value) =
+                serde_json_compat::from_str::<serde_json_compat::Value>(without_annotations.text())
+            {
+                result.insert(
+                    name.to_owned(),
+                    Shape {
+                        text: value.to_string(),
+                        refs,
+                    },
+                );
+            }
+        }
+        Ok(result)
+    }
+
+    /// Exact schema graphs can be carried under different names, including
+    /// recursion. A matching local shape alone does not prove that its
+    /// references reach equivalent schemas.
+    fn same_graph<'s>(
+        &self,
+        from: &'s str,
+        to: &'s str,
+        offered: &'s BTreeMap<String, Shape>,
+        original: &'s BTreeMap<String, Shape>,
+        proved: &mut BTreeSet<(&'s str, &'s str)>,
+    ) -> Result<bool, Error> {
+        let mut pending = vec![(from, to)];
+        let mut seen = BTreeSet::new();
+        while let Some(pair) = pending.pop() {
+            check(self.control)?;
+            if proved.contains(&pair) || !seen.insert(pair) {
+                continue;
+            }
+            let (Some(a), Some(b)) = (offered.get(pair.0), original.get(pair.1)) else {
+                return Ok(false);
+            };
+            if a.text != b.text || a.refs.keys().ne(b.refs.keys()) {
+                return Ok(false);
+            }
+            pending.extend(
+                a.refs
+                    .values()
+                    .zip(b.refs.values())
+                    .map(|(a, b)| (a.as_str(), b.as_str())),
+            );
+        }
+        proved.extend(seen);
+        Ok(true)
+    }
+
+    /// Use fresh names for any offered graph that would otherwise need to replace
+    /// a held schema. References to a held name can then keep resolving there,
+    /// for any selection of proposals, including unassessed bindings.
+    pub(super) fn protect_schema_names(&mut self) -> Result<(), Error> {
+        let mut dependents = BTreeMap::<_, Vec<_>>::new();
+        let mut pending = Vec::new();
+        for (key, schema) in &self.relocated {
+            check(self.control)?;
+            if self.has_schema(key) && self.schema_verdict(key).0 != Verdict::Same {
+                pending.push(key.as_str());
+            }
+            for dependency in &schema.refs {
+                if !self.has_schema(dependency) {
+                    if self.has_schema(key) {
+                        pending.push(key.as_str());
+                    }
+                } else {
+                    dependents
+                        .entry(dependency.as_str())
+                        .or_default()
+                        .push(key.as_str());
+                }
+            }
+        }
+        let mut names = BTreeMap::new();
+        let mut occupied = BTreeSet::new();
+        while let Some(key) = pending.pop() {
+            check(self.control)?;
+            if names.contains_key(key) {
+                continue;
+            }
+            let fixed = |name: &str| {
+                self.source_names
+                    .contains(name.strip_prefix(self.key_prefix).unwrap_or(name))
+            };
+            let target = self.free_schema_name(key, "", &mut (2..), &fixed, &occupied)?;
+            occupied.insert(target.clone());
+            names.insert(key.to_owned(), target);
+            pending.extend(
+                dependents
+                    .get(key)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|key| self.has_schema(key)),
+            );
+        }
+        self.place_schemas(&names)
+    }
+
+    fn place_schemas(&mut self, names: &BTreeMap<String, String>) -> Result<(), Error> {
         if names.is_empty() {
-            return Ok(self);
+            return Ok(());
         }
         let tokens = names
             .iter()
@@ -177,7 +389,8 @@ impl Pull<'_> {
         }
         self.offered = offered_document(&self.projections, &self.relocated)?;
         self.offered_context = ComparisonContext::new(self.offered.clone());
-        Ok(self)
+        self.schema_verdicts.get_mut().clear();
+        Ok(())
     }
 
     fn free_schema_name(

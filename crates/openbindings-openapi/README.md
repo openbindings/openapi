@@ -2048,13 +2048,19 @@ verdict in either applicable direction is `breaking`. Identity comparisons follo
 comparison profile's identical mode with the source
 puller's reference rule: a reference to a relocated key, spelled the same at the same
 place on both sides, is a leaf, so a change behind it is reported once, at the schema's
-own entry. Every other reference is followed. A different name for the same contract stays current,
-including when a new path changes the numbers assigned to inline schemas. A binding proposes
-a reference change when the contracts differ, or when applying the source's replacement for
-the held name would change the binding's contract. When corresponding references show that a
-source schema is held under another name, a proposal keeps the document's reference and
-reports the schema change once under that name. If the references give competing names or
-shapes, the report leaves that change `unassessed` (`schema-reference-ambiguous`). An
+own entry. Every other reference is followed. Pull assigns schema names for the whole
+report before judging bindings and offering additions. An unchanged contract can keep
+its held schema name even when the publisher trades names, reuses a name, or adds a
+path that changes generated numbers. When corresponding references establish a name
+the author chose, a proposal keeps that name and reports the schema change there.
+Competing names or shapes leave the change `unassessed` (`schema-reference-ambiguous`).
+When a schema reference change could change a contract that shares the operation slot and
+pull cannot establish that the edit works for both, the binding is `unassessed` (`operation-contract-shared`).
+Before proposing a replacement, pull checks the contracts of bindings that reach
+it against the proposed document. It also checks what applying the schema entry
+alone would do. If those checks cannot establish that the replacement is safe,
+pull keeps the held schema graph and uses fresh names for changed schemas. Bindings
+pull can assess get their own proposals when their contracts differ. An
 addition, or a proposal carrying an input
 or output, relies on every key the schemas it carries reach. A binding judged without
 such a proposal, or one realizing an existing operation, relies only on the keys its
