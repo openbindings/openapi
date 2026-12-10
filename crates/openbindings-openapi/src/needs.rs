@@ -158,6 +158,10 @@ impl Needs {
         kind: Kind,
     ) {
         let reference = edge.authored();
+        if diagnostic.code() == Code::IdentityCollision {
+            self.note(diagnostic, Some(&reference));
+            return;
+        }
         let schema = edge.source();
         let spelling = reference.as_str().unwrap_or_default();
         let root = schema.schema_resource_root();
