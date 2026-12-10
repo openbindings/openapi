@@ -684,23 +684,18 @@ async fn required_body_and_parameter_count_refuse_before_host_entry() {
 }
 
 #[test]
-fn pinned_client_literal_unicode_limitation_is_reproduced_independently() {
-    // A literal non-ASCII path template is a client limitation, kept as its own case.
-    // An encoded path is an additional qualified case, not a substitute for this one.
+fn the_client_percent_encodes_literal_unicode_paths() {
     let text = r#"{"openapi":"3.1.2","info":{"title":"Unicode","version":"1"},"servers":[{"url":"https://unicode.invalid"}],"paths":{"/雪~s":{"get":{"responses":{"204":{"description":"empty"}}}}}}"#;
     let document =
         dynamic_openapi_client::Document::parse(text.as_bytes(), None, Default::default()).unwrap();
-    let error = document
+    let request = document
         .operations()
         .next()
         .unwrap()
         .request()
         .prepare()
-        .unwrap_err();
-    assert_eq!(
-        error.code(),
-        dynamic_openapi_client::diagnostics::Code::InvalidDestination
-    );
+        .unwrap();
+    assert_eq!(request.target(), "https://unicode.invalid/%E9%9B%AA~s");
 }
 
 #[tokio::test]

@@ -6,13 +6,13 @@ const document=`{"openapi":"3.1.2","x-exact":9007199254740993,"paths":{"/雪~a/b
 const data=JSON.stringify({document});
 const carriers=[data, `{"document":${document}}`];
 type Pulled = {
-  additions: { bindings?: Record<string, { data: { path: string; method: string } }> };
+  additions: { bindings?: Record<string, { operation: string; data: { path: string; method: string } }> };
   report: { exhaustive: boolean; added: { binding: string }[]; omitted?: { item?: string; details?: { target?: string } }[] };
 };
 const pointer = (path: string, method: string) => `/paths/${path.replace(/~/g, '~0').replace(/\//g, '~1')}/${method}`;
 // Every target the pull reports, added or omitted, by its operation pointer, with its key.
 function targets(result: Pulled): { target: string; key?: string }[] {
-  const added = Object.entries(result.additions.bindings ?? {}).map(([key, b]) => ({ target: pointer(b.data.path, b.data.method), key }));
+  const added = Object.values(result.additions.bindings ?? {}).map(b => ({ target: pointer(b.data.path, b.data.method), key: b.operation }));
   const omitted = (result.report.omitted ?? []).map(o => ({ target: o.details?.target ?? '', key: o.item?.replace(/^operations\//, '') }));
   return [...added, ...omitted];
 }
@@ -38,7 +38,7 @@ async function main() {
   assert(repaired.report.exhaustive && neighbors.length===2 && neighbors.some(t=>t.target==='/paths/~1x/post'),'method conflict hid neighbor or chose a winner');
   assert((await authorSource(localConflict,'/paths/~1x/post')).includes('catalog.lookup'),'repaired target cannot be authored');
   const before=[liveClientOwners(),liveSdkOwners()];
-  for(let i=0;i<1000;i++) { const value=await pullSource(data,false); assert(value.includes('/paths/~1雪~0a~1b/get'),'lost output after owners released'); }
+  for(let i=0;i<1000;i++) { const value=await pullSource(data,false); assert(targets(JSON.parse(value)).some(t => t.target === '/paths/~1雪~0a~1b/get'),'lost output after owners released'); }
   assert(liveClientOwners()===before[0] && liveSdkOwners()===before[1], 'storage owner growth');
   console.log(JSON.stringify({host:'Node/Wasm',carriers:carriers.length,cycles:1000,clientOwnerDelta:liveClientOwners()-before[0],sdkOwnerDelta:liveSdkOwners()-before[1],exactAuthoring:true,preCancelled:true,methodConflictLocality:true}));
 }

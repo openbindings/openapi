@@ -1,7 +1,6 @@
 //! Request fields the kinds decide: `Accept` lists the distinct media keys the target's
 //! Response Objects declare, in document order of first occurrence and without weights,
-//! and is omitted when none is declared; a key that is not a media range makes the target
-//! unusable. An API key cannot be sent at a connection, framing, `Host`, `Cookie` or
+//! and is omitted when none is declared. A malformed media key is skipped. An API key cannot be sent at a connection, framing, `Host`, `Cookie` or
 //! `Proxy-` field. A request that can be refused is refused before any challenge.
 #[path = "support/sdk.rs"]
 mod sdk;
@@ -77,19 +76,29 @@ async fn accept_lists_the_declared_response_media_in_one_spelling_and_order() {
 }
 
 #[tokio::test]
-async fn a_response_media_key_that_is_not_a_media_range_makes_the_target_unusable() {
+async fn a_response_with_a_malformed_media_range_uses_the_valid_key() {
     for (kind, version) in KINDS {
         let src = source(kind, &document(version), None);
-        assert_eq!(
-            send(&src, "/malformed", "get", "{}").await.unwrap_err(),
-            "ERR_REFUSED"
-        );
+        let wire = send(&src, "/malformed", "get", "{}").await.unwrap();
+        assert_eq!(wire.header("accept"), Some("application/json"));
         let result = sdk::pulled(&OpenApi::default(), kind, &src.data).await;
-        assert!(sdk::omissions(&result).contains(&(
-            "/paths/~1malformed/get".to_owned(),
-            "excluded".to_owned(),
-            "openbindings.openapi.response-media-key-unusable".to_owned()
-        )));
+        let report = sdk::result_json(&result);
+        let row = report["report"]["added"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["operation"] == "get_malformed")
+            .unwrap();
+        assert!(
+            row["lossy"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(
+                    |n| n["reasonCode"] == "openbindings.openapi.content-key-ignored"
+                        && n["message"].as_str().unwrap().contains(r#""json""#)
+                )
+        );
     }
 }
 

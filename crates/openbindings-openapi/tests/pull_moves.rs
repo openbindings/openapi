@@ -767,9 +767,12 @@ async fn an_authored_warehouse_slot_follows_its_parameter_to_a_header() {
                 sdk::conformant(&doc.to_string()),
                 binding,
             );
-            sdk::values(&provider, request, &[r#"{"location":"east","max":"2"}"#])
-                .await
-                .unwrap();
+            let input = if slot.is_string() {
+                r#"{"location":"east","max":"2"}"#
+            } else {
+                r#"{"max":"2"}"#
+            };
+            sdk::values(&provider, request, &[input]).await.unwrap();
             assert_eq!(seen.borrow()[0].header("warehouse"), Some("east"));
         }
     }

@@ -64,8 +64,8 @@ received media, followed redirects, and
 caller-supplied API keys, HTTP Basic credentials and bearer, OAuth 2 and OpenID Connect
 tokens. No request schema is evaluated, and no security acquisition, implicit fetching,
 automatic retry or full OpenAPI coverage is claimed. The adapter reads JSON and YAML entry
-documents. Bindings carrying JSONata expressions are refused. Streaming delivery and literal Unicode
-path templates remain outside the invocation profile. See the
+documents. Bindings carrying JSONata expressions are refused. The client encodes literal Unicode
+path text. Streaming delivery remains outside the invocation profile. See the
 [complete package guide](crates/openbindings-openapi/README.md) for the kind contract,
 each role, what is refused for now, budgets, security policy and pull reports; its
 [embedding](crates/openbindings-openapi/README.md#embedding) section, first, says how a

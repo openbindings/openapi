@@ -287,7 +287,7 @@ async fn response_profiles_and_ambiguous_mounts_have_truthful_reports() {
         .remove("/x")
         .unwrap();
     unicode["paths"]["/雪~s"] = route;
-    assert_eq!(statuses(unicode).await, ["implementation-unsupported"]);
+    assert_eq!(statuses(unicode).await, ["represented", "lossy"]);
 }
 
 #[tokio::test]

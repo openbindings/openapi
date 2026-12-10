@@ -826,13 +826,23 @@ async fn multipart_bodies_are_parts_in_name_order_framed_by_the_client() {
             ),
             "{version}"
         );
-        // Cannot be sent: a string member with `contentEncoding`, and a part name holding `"`
-        // or a non-ASCII character.
-        for input in [
+        let encoded = send(
+            &src,
+            "/upload",
+            "post",
+            None,
             r#"{"body":{"coded":"AA=="}}"#,
-            r#"{"body":{"a\"b":"x"}}"#,
-            r#"{"body":{"é":"x"}}"#,
-        ] {
+        )
+        .await
+        .unwrap()
+        .body
+        .unwrap();
+        assert!(
+            encoded.contains("Content-Transfer-Encoding: base64\r\n\r\nAA==\r\n"),
+            "{encoded}"
+        );
+        // Part names containing a quote or non-ASCII text remain unusable.
+        for input in [r#"{"body":{"a\"b":"x"}}"#, r#"{"body":{"é":"x"}}"#] {
             assert_eq!(
                 send(&src, "/upload", "post", None, input)
                     .await
@@ -1730,15 +1740,15 @@ async fn an_array_value_takes_its_coding_from_items_alone() {
             Some(expected.as_str()),
             "{version} {property}"
         );
-        // A value that is not an array is the coded part itself, which cannot be sent.
         if property["type"] != "array" {
-            assert_eq!(
-                send(&src, "/upload", "post", None, r#"{"body":{"icon":"aGk="}}"#)
-                    .await
-                    .unwrap_err()
-                    .code(),
-                "ERR_REFUSED",
-                "{version} {property}"
+            let part = send(&src, "/upload", "post", None, r#"{"body":{"icon":"aGk="}}"#)
+                .await
+                .unwrap()
+                .body
+                .unwrap();
+            assert!(
+                part.contains("Content-Transfer-Encoding: base64\r\n\r\naGk=\r\n"),
+                "{part}"
             );
         }
     }
@@ -2028,7 +2038,7 @@ async fn fastapi_login_sends_text_and_upload_sends_file_octets() {
 }
 
 #[tokio::test]
-async fn a_form_style_refusal_identifies_the_nested_member_and_type() {
+async fn a_form_style_refusal_gives_the_binding_entry_for_nested_arrays() {
     for (kind, version) in KINDS {
         for media in ["application/x-www-form-urlencoded", "multipart/form-data"] {
             if kind == KIND_30 && media == "multipart/form-data" {
@@ -2056,19 +2066,27 @@ async fn a_form_style_refusal_identifies_the_nested_member_and_type() {
             .await;
             assert_eq!(result.unwrap_err().code(), "ERR_REFUSED");
             let message = why.unwrap().to_string();
-            assert!(message.contains(r#"the member "categories" holds an array, which deepObject cannot write (OA31-059)"#), "{message}");
+            assert!(
+                message.contains(r#""arrayFormat": {"body":{"controls":"brackets"}}"#),
+                "{message}"
+            );
             assert!(seen.borrow().is_empty());
-
-            let sent = send(
-                &src,
-                "/cards",
-                "post",
-                None,
-                r#"{"body":{"controls":{"other":"ok"}}}"#,
+            let binding = json!({"path":"/cards", "method":"post", "arrayFormat":{"body":{"controls":"brackets"}}});
+            let (result, _) = sdk::diagnosed(
+                &provider,
+                sdk::request(kind, &src.data, &binding, None),
+                &[r#"{"body":{"controls":{"categories":["x"]}}}"#],
             )
-            .await
-            .unwrap();
-            assert!(sent.body.as_deref().is_some_and(|body| body.contains("ok")));
+            .await;
+            result.unwrap();
+            assert_eq!(seen.borrow().len(), 1);
+            assert!(
+                seen.borrow()[0]
+                    .body
+                    .as_deref()
+                    .unwrap()
+                    .contains("categories")
+            );
         }
     }
 }

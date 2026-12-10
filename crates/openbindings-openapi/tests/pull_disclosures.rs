@@ -1060,7 +1060,7 @@ async fn renamed_multipart_targets_project_authored_choices_and_explain_remainin
             assert_eq!(
                 row["message"],
                 concat!(
-                    "The multipart member \"cover\" has a contentType with no concrete type. ",
+                    "The form member \"cover\" has a contentType with no concrete type. ",
                     "A binding whose partMedia names a concrete type matching the range for this member admits it (OA31-078, OA31-132)."
                 )
             );
@@ -1486,17 +1486,19 @@ async fn legacy_identity_escapes_keep_their_literal_meaning() {
 }
 
 #[tokio::test]
-async fn a_response_media_exclusion_names_its_key() {
+async fn an_ignored_response_media_key_is_named() {
     let doc = description(
         "3.1.0",
         json!({"/gz":{"get":{"responses":{"200":{"description":"ok","content":{"gzip":{}}}}}}}),
         json!({}),
     );
-    let row = omitted(&report(KIND_31, &doc).await, "/paths/~1gz/get");
-    assert_eq!(
-        row["message"],
-        r#"Response 200 declares the unusable media key "gzip" (OA31-105). Correct the description at /paths/~1gz/get."#
-    );
+    let rows = report(KIND_31, &doc).await;
+    let row = added(&rows, "get_gz");
+    let notices = row["lossy"].as_array().unwrap();
+    assert!(notices.iter().any(
+        |n| n["reasonCode"] == "openbindings.openapi.content-key-ignored"
+            && n["message"].as_str().unwrap().contains(r#""gzip""#)
+    ));
 }
 
 #[tokio::test]
@@ -1813,14 +1815,22 @@ async fn malformed_request_media_are_listed_beside_valid_keys() {
         json!({"/a":{"post":{"requestBody":{"required":true,"content":{"audio/ogg":{},"codecs=opus":{},"text/plain; utf-8":{},"video/mp4":{}}},"responses":empty()}}}),
         json!({}),
     );
-    let row = omitted(&report(KIND_31, &doc).await, "/paths/~1a/post");
-    assert_eq!(row["rule"], "OA31-035");
-    assert!(row["message"].as_str().unwrap().contains(
-        r#"The declared keys are "audio/ogg", "codecs=opus", "text/plain; utf-8", "video/mp4"."#
-    ));
-    for key in ["codecs=opus", "text/plain; utf-8", "audio/ogg"] {
-        assert!(row["message"].as_str().unwrap().contains(key));
+    let rows = report(KIND_31, &doc).await;
+    let row = added(&rows, "post_a");
+    let notices = row["lossy"].as_array().unwrap();
+    for key in ["codecs=opus", "text/plain; utf-8"] {
+        assert!(
+            notices.iter().any(
+                |n| n["reasonCode"] == "openbindings.openapi.content-key-ignored"
+                    && n["message"].as_str().unwrap().contains(key)
+            ),
+            "{row}"
+        );
     }
+    assert!(notices.iter().any(
+        |n| n["reasonCode"] == "openbindings.openapi.request-media-chosen"
+            && n["message"].as_str().unwrap().contains("audio/ogg")
+    ));
 }
 
 #[tokio::test]

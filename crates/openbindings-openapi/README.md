@@ -932,7 +932,7 @@ its `type`, is sent as its own text in form-urlencoded content, whatever its `co
 (OA30-020, ruling R3-13), and so is each item of an array value whose `items` declares it,
 whatever the property's `type`; a multipart part whose schema,
 the member's property schema or, for a member whose value is an array, its `items` alone,
-declares `format: byte` cannot be sent (OA30-019, rulings R3-10 and R3-12), where `contentEncoding` carries no meaning.
+declares `format: byte` carries its Base64 text and `Content-Transfer-Encoding: base64` (OA30-019).
 So the items of an array value under a `string` with `format: byte` whose `items` declare
 no coding are octets, as under `format: binary`. `jsonSchemaDialect` and `$schema` carry no
 meaning either, and the members beside a Reference Object's `$ref` are ignored (OA30-017),
@@ -1631,19 +1631,9 @@ in a charset other than UTF-8 or US-ASCII, which cannot be sent (OA31-074); and 
 a range, `*/*` or `application/*` as `application/json` and `text/*` as `text/plain`. A
 form-urlencoded body is offered unless this implementation sends nothing under it, whatever
 its members, for example when the Media Type schema reference cannot be resolved, or
-in 3.1 when a referenced property has an unsupported dialect or conflicting types. A `multipart/form-data`
-body is offered only when every member its schema declares can be sent as a part: one in
-a part it cannot carry (one not typed `array` with an excluded `contentEncoding` in
-3.1, or an array-typed one whose `items` declares an excluded coding, in either branch, or likewise
-`format: byte` in 3.0, a name outside
-printable ASCII, a style combination OAS does not define) or one the client
-refuses whatever its value ([what waits on the client](#what-waits-on-the-client)), such
-as one whose schema or `items` holds an applicator or is `false`, or a media-branch member
-of a body schema that does, keeps it from being offered. A member not typed `array` whose `items` declares a coding
-is offered, since a value that is not an array can be sent; an array value refuses
-(ruling R3-12). A schema that declares no member, with no `properties` or an empty one, is
-offered only when the client reads a schema for its members, since every member sent
-would otherwise refuse. Another `multipart` type, which the kinds exclude, is never written. A
+in 3.1 when a referenced property has an unsupported dialect or conflicting types. A multipart body can contain encoded text and form members with a choice of media. Pull names
+the coding and its transfer header or proposes a `partMedia` entry for the member. It checks
+the names, styles and form schema before offering the body. Another `multipart` type, which the kinds exclude, is never written. A
 target whose required request body nothing can choose media for is omitted as
 `request-media-unchosen`, or `request-media-unusable` when a declared key makes the body
 unusable, or `request-media-unimplemented` when a key the client cannot read stands in
@@ -2087,18 +2077,12 @@ The supported profile uses GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS and anon
 HTTP(S) servers with variables and relative URLs or a caller's base URL, path, query,
 header and cookie parameters, finite request bodies in JSON, text, Base64,
 form-urlencoded and multipart form media, finite responses in any media, and supplied
-references. Client certificates for mutualTLS, security acquisition, streaming delivery, webhook services, ambiguous Path Item merges, and literal
-non-ASCII path templates are not implemented. An operation's callbacks do not affect its
-request. A Paths key with a `.` or `..` segment, plain or percent-encoded,
-such as `/a/../b`, or a `\`, makes its targets unusable (`path-dot-segment-unusable`), and
-so does one whose literal text the URL Standard's parser would change or no RFC 3986 URI
-holds, such as `/my files` (`path-key-unusable`).
-A TRACE request can send path and query parameters. Its optional header, cookie and body
-slots are omitted from pull, and selecting a credentialed alternative refuses the call. Percent-encoded Unicode paths preserve their
-spelling; the client gap for literal Unicode is tracked separately. Response
-declarations, `default` included, never make an operation unsupported, whatever media
-or headers they declare, except a media key that is not a media range, which `Accept`
-could not list. The
+references. Client certificates for mutualTLS, security acquisition, streaming delivery, webhook services and ambiguous Path Item merges remain outside the profile. An operation's callbacks do not affect its
+request. A Paths key with a plain or percent-encoded dot segment or a backslash makes its
+targets unusable. The client encodes literal Unicode and spaces and preserves encoded literals.
+A TRACE request can send path and query parameters. Pull omits its optional header, cookie and body
+slots. Selecting a credentialed alternative refuses the call. A malformed response key is disclosed
+and skipped when forming `Accept`. The
 [CRUD consumer](../../examples/openapi-json-path-consumer/src/crud.rs) exercises both
 manually authored and pulled documents through binding and operation invocation,
 including an authenticated PATCH.
