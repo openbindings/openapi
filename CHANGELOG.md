@@ -2,6 +2,9 @@
 
 ## Working draft
 
+- A server variable that expands to a dot segment names the parser's change
+  to the request path and the context member that can replace it (AL-192).
+
 - A missing method at a declared path points to the binding's `method` and
   lists the path's declared methods (AL-190).
 
