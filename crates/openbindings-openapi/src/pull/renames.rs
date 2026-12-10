@@ -17,6 +17,9 @@ pub(super) trait Proof {
     fn source_has_name(&self, name: &str) -> bool;
     fn held(&self, name: &str) -> bool;
     fn replaced(&self, name: &str) -> bool;
+    fn alias(&self, _from: &str, _to: &str) -> bool {
+        true
+    }
     fn direct_only(&self) -> bool;
     fn direct_target(&self, from: &str) -> Option<String>;
     fn direct_names(&self, from: &str, to: &str) -> bool;
@@ -244,6 +247,15 @@ impl Correspondences {
         self.targets.get(source).is_some_and(|keys| keys.len() > 1)
             || self.sources.get(target).is_some_and(|keys| keys.len() > 1)
     }
+    /// Same-name evidence reserves that source schema. A held alias that
+    /// points to several source schemas can no longer stand for all of them.
+    pub fn disputed_aliases(&self) -> BTreeSet<Pair> {
+        self.pairs()
+            .filter(|(from, to)| {
+                from != to && (self.targets[from].contains(from) || self.sources[to].len() > 1)
+            })
+            .collect()
+    }
     pub fn names(&self) -> Result<BTreeMap<String, String>, Error> {
         self.pairs()
             .filter(|(from, to)| from != to && !self.ambiguous(from, to))
@@ -282,6 +294,25 @@ pub(super) struct Alignment<'a> {
     replacements: Vec<(Range<usize>, &'a str)>,
 }
 impl Alignment<'_> {
+    pub fn without_uncertain_refs(
+        &self,
+        offered: JsonRef<'_>,
+        held: JsonRef<'_>,
+        budget: &Cell<usize>,
+        control: &dyn WorkControl,
+    ) -> Result<(Option<JsonValue>, Option<JsonValue>), Error> {
+        let tokens = |names: &BTreeSet<String>| {
+            names
+                .iter()
+                .map(|name| (name.clone(), r##""#/schemas/""##.to_owned()))
+                .collect()
+        };
+        Ok((
+            named(offered, &tokens(&self.uncertain_sources), budget, control)?,
+            named(held, &tokens(&self.uncertain_targets), budget, control)?,
+        ))
+    }
+
     pub fn uncertainty(&self) -> Option<String> {
         if self.uncertain_sources.is_empty() {
             return None;
@@ -401,7 +432,9 @@ pub(super) fn align<'a>(
             // A shared name reserves its own component. An authored alias can
             // still be proved when the shared name holds an unrelated schema.
             if from == to
-                || !proof.source_has_name(&to) && (!proof.held(&from) || proof.replaced(&from))
+                || proof.alias(&from, &to)
+                    && !proof.source_has_name(&to)
+                    && (!proof.held(&from) || proof.replaced(&from))
             {
                 result.pairs.insert((from.to_string(), to.to_string()));
                 if reference.as_str() != target.as_str() {
@@ -606,7 +639,11 @@ fn proved_names(
     }
     if proof.can_compare(left.len(), right.len()) {
         for (i, j) in unique_pairs(left.len(), right.len(), |i, j| {
-            proof.compare_named(left[i], right[j])
+            if proof.alias(left[i], right[j]) {
+                proof.compare_named(left[i], right[j])
+            } else {
+                Ok(super::Verdict::Different)
+            }
         })? {
             pairs.insert(left[i].to_owned(), right[j].to_owned());
         }

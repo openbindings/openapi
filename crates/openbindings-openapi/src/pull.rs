@@ -21,6 +21,7 @@ use crate::{
     projection::{self, J, LOCATIONS, PAYLOAD_MEMBER, Projection, Projector, Relocated},
 };
 use crate::{Message, Remedy};
+use contracts::operation_slot;
 use openbindings::{ConformantDocument, JsonKind, JsonRef, JsonValue, WorkControl};
 use openbindings_schema_comparison::{
     ComparisonContext, ComparisonLimits, Direction, ReferenceContext, SchemaInput,
@@ -31,7 +32,7 @@ use openbindings_source_pull::{
 };
 use std::{
     borrow::Cow,
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet},
     future::{Ready, ready},
 };
@@ -319,20 +320,6 @@ impl<T> OpenApi<T> {
         request: &PullRequest,
         control: &CancellationToken,
     ) -> Result<PullResult, Error> {
-        match self.plan_pull(request, control, false)? {
-            Some(result) => Ok(result),
-            None => Ok(self
-                .plan_pull(request, control, true)?
-                .expect("held schemas are protected")),
-        }
-    }
-
-    fn plan_pull(
-        &self,
-        request: &PullRequest,
-        control: &CancellationToken,
-        protect_held: bool,
-    ) -> Result<Option<PullResult>, Error> {
         check(control)?;
         // The SDK admits nonempty exact strings. The puller checks the OpenBindings name
         // grammar before projecting anything, including strings with unpaired surrogates.
@@ -489,10 +476,6 @@ impl<T> OpenApi<T> {
                 pull.retain_schema_names(&source_names, &matches.bindings, &binding_projections)?;
         }
         pull.source_names = source_names;
-        pull.protect_held = protect_held;
-        if protect_held {
-            pull.protect_schema_names()?;
-        }
         // Judge the matched bindings first. Their references can establish names for
         // additions. Unmatched bindings can then compare against the additions.
         let order: Vec<_> = matches
@@ -504,46 +487,76 @@ impl<T> OpenApi<T> {
             .bindings
             .into_iter()
             .partition(|(_, target)| matches!(target, targets::Bound::Target(..)));
-        pull.collect_direct_pairs(&matched, &binding_projections, &renamed_parts)?;
-        pull.account_existing(matched, &binding_projections, &renamed_parts)?;
-        pull.names = if matches.bound.len() < prepared.units.len() {
-            pull.schema_correspondences()?.names()?
-        } else {
-            BTreeMap::new()
-        };
-        for index in 0..prepared.units.len() {
-            check(control)?;
-            if !matches.bound.contains(&index) {
-                let omitted = pull.omitted.len();
-                pull.offer(index, &unmatched)?;
-                if !unmatched.is_empty()
-                    && pull.omitted.len() > omitted
-                    && matches!(pull.projections[index], Some(Ok(_)))
-                    && let Some(key) = prepared.units[index].key.as_deref()
-                {
-                    pull.omitted_operations
-                        .insert(format!("{key_prefix}{key}"), index);
+        let (schemas, additions) = loop {
+            pull.collect_direct_pairs(&matched, &binding_projections, &renamed_parts)?;
+            pull.account_existing(matched.clone(), &binding_projections, &renamed_parts)?;
+            pull.names = if matches.bound.len() < prepared.units.len() {
+                pull.schema_correspondences()?.names()?
+            } else {
+                BTreeMap::new()
+            };
+            for index in 0..prepared.units.len() {
+                check(control)?;
+                if !matches.bound.contains(&index) {
+                    let omitted = pull.omitted.len();
+                    pull.offer(index, &unmatched)?;
+                    if !unmatched.is_empty()
+                        && pull.omitted.len() > omitted
+                        && matches!(pull.projections[index], Some(Ok(_)))
+                        && let Some(key) = prepared.units[index].key.as_deref()
+                    {
+                        pull.omitted_operations
+                            .insert(format!("{key_prefix}{key}"), index);
+                    }
                 }
             }
-        }
-        let matched = std::mem::take(&mut pull.existing);
-        pull.account_existing(unmatched, &binding_projections, &renamed_parts)?;
-        let mut matched = matched.into_iter();
-        let mut unmatched = std::mem::take(&mut pull.existing).into_iter();
-        pull.existing = order
-            .into_iter()
-            .map(|was_matched| {
-                if was_matched {
-                    matched.next().unwrap()
-                } else {
-                    unmatched.next().unwrap()
-                }
-            })
-            .collect();
+            let matched_rows = std::mem::take(&mut pull.existing);
+            pull.account_existing(unmatched.clone(), &binding_projections, &renamed_parts)?;
+            let mut matched_rows = matched_rows.into_iter();
+            let mut unmatched = std::mem::take(&mut pull.existing).into_iter();
+            pull.existing = order
+                .iter()
+                .copied()
+                .map(|was_matched| {
+                    if was_matched {
+                        matched_rows.next().unwrap()
+                    } else {
+                        unmatched.next().unwrap()
+                    }
+                })
+                .collect();
+            pull.guard_binding_edits()?;
+            let correspondences = pull.schema_correspondences()?;
+            let disputed = correspondences.disputed_aliases();
+            if !disputed.is_empty() {
+                pull.disputed.extend(disputed);
+                pull = pull.with_protected_names(BTreeMap::new())?;
+                continue;
+            }
+            let schemas = pull.schema_entries(&correspondences)?;
+            let before = pull.unassessed_readers.len();
+            let mut affected_operations = BTreeSet::new();
+            let conflicts = pull.schema_name_conflicts(
+                &schemas,
+                &matched,
+                &binding_projections,
+                &mut affected_operations,
+            )?;
+            if !conflicts.is_empty() || pull.unassessed_readers.len() != before {
+                pull.changed_sites.clear();
+                pull = pull.with_protected_names(conflicts)?;
+                continue;
+            }
+            let additions = pull.added_schemas()?;
+            if !pull.find_changes_behind_refs(&schemas, &additions, &affected_operations)? {
+                break (schemas, additions);
+            }
+            pull = pull.with_protected_names(BTreeMap::new())?;
+        };
         #[cfg(test)]
         self.comparisons
             .fetch_add(pull.compared.get(), std::sync::atomic::Ordering::Relaxed);
-        pull.finish(self.options.result_bytes)
+        pull.finish(schemas, additions, self.options.result_bytes)
     }
 }
 
@@ -936,7 +949,11 @@ struct Pull<'a> {
     named_proofs: RefCell<BTreeMap<renames::Pair, Verdict>>,
     /// The whole sides we could project through each binding's maps.
     expected: BTreeMap<String, [Option<JsonValue>; 2]>,
-    protect_held: bool,
+    protected: BTreeSet<String>,
+    unassessed_readers: BTreeMap<String, BTreeMap<&'static str, Json>>,
+    disputed: BTreeSet<renames::Pair>,
+    changed_sites: BTreeSet<String>,
+    references: OnceCell<openbindings::ReferenceReport>,
     edits_slots: bool,
     /// Schema comparisons made.
     #[cfg(test)]
@@ -981,6 +998,8 @@ fn offered_document(
         )
     })
 }
+
+type SchemaEntry = (String, String, BTreeMap<&'static str, Json>);
 
 impl<'a> Pull<'a> {
     fn new(
@@ -1030,7 +1049,11 @@ impl<'a> Pull<'a> {
             proof_budget: std::cell::Cell::new(options.result_bytes),
             named_proofs: RefCell::default(),
             expected: BTreeMap::new(),
-            protect_held: false,
+            protected: BTreeSet::new(),
+            unassessed_readers: BTreeMap::new(),
+            disputed: BTreeSet::new(),
+            changed_sites: BTreeSet::new(),
+            references: OnceCell::new(),
             edits_slots: false,
             #[cfg(test)]
             compared: Default::default(),
@@ -1141,9 +1164,6 @@ impl<'a> Pull<'a> {
         offered: JsonRef<'_>,
         held: JsonRef<'held>,
     ) -> Result<renames::Alignment<'held>, Error> {
-        if self.protect_held {
-            return Ok(renames::Alignment::default());
-        }
         renames::align(offered, held, self, self.control)
     }
 
@@ -1282,7 +1302,7 @@ impl<'a> Pull<'a> {
         binding_projections: &BTreeMap<String, usize>,
         renamed_parts: &BTreeMap<String, JsonValue>,
     ) -> Result<(), Error> {
-        if self.protect_held || bindings.is_empty() {
+        if bindings.is_empty() {
             return Ok(());
         }
         let held = self.original.document().view();
@@ -1614,6 +1634,10 @@ impl<'a> Pull<'a> {
                     ),
                     ("details", remedy_details(&remedy)?),
                 ]))?);
+            }
+            if let Some(reason) = self.unassessed_readers.get(binding.key()) {
+                entry = reason.clone();
+                self.expected.remove(binding.key());
             }
             if !notices.is_empty() {
                 entry.insert("notices", array(notices)?);
@@ -2772,6 +2796,16 @@ Remedy::binding_data("/responseMedia"),
         if self.direct_only {
             return Ok((BTreeSet::new(), false));
         }
+        if verdict == Verdict::Same
+            && !self.changed_sites.is_empty()
+            && self
+                .changed_sites
+                .contains(&operation_slot(operation.key(), output))
+        {
+            verdict = Verdict::Different;
+            renamed_value = None;
+            renamed_targets.clear();
+        }
         match verdict {
             Verdict::Same if !unseen => return Ok((leaves, false)),
             Verdict::Unassessed if side.whole || side.unjudged.is_empty() => {
@@ -3915,11 +3949,36 @@ Remedy::binding_data("/responseMedia"),
         Ok(())
     }
 
-    fn finish(mut self, limit: usize) -> Result<Option<PullResult>, Error> {
-        self.guard_binding_edits()?;
-        self.loopback_servers()?;
+    fn change_outside_uncertain_refs(
+        &self,
+        offered: &SchemaInput,
+        held: &SchemaInput,
+        alignment: &renames::Alignment<'_>,
+    ) -> Result<bool, Error> {
+        let (left, right) = alignment.without_uncertain_refs(
+            offered.schema().view(),
+            held.schema().view(),
+            &self.sides,
+            self.control,
+        )?;
+        let left = left.map(|schema| self.offered_context.schema(schema));
+        let right = right.map(|schema| self.original.schema(schema));
+        Ok(self
+            .compare_accounting(
+                left.as_ref().or(Some(offered)),
+                right.as_ref().or(Some(held)),
+                &BTreeSet::from([String::new()]),
+                &ComparisonLimits::default(),
+            )
+            .0
+            == Verdict::Different)
+    }
+
+    fn schema_entries(
+        &mut self,
+        matches: &renames::Correspondences,
+    ) -> Result<Vec<SchemaEntry>, Error> {
         // An existing schema is listed once, at the name its dependent references use.
-        let matches = self.schema_correspondences()?;
         let mut work: Vec<_> = self
             .reached
             .iter()
@@ -3961,6 +4020,7 @@ Remedy::binding_data("/responseMedia"),
             {
                 let message = matches.message(&from, &to);
                 schemas.push((
+                    from,
                     to,
                     unassessed(
                         renames::AMBIGUOUS,
@@ -3980,18 +4040,24 @@ Remedy::binding_data("/responseMedia"),
             let alignment = self.align_refs(offered.schema().view(), held.schema().view())?;
             if verdict == Verdict::Same {
                 work.extend(alignment.retargeted);
-            } else if let Some(message) = alignment.uncertainty() {
-                work.extend(alignment.retargeted);
-                schemas.push((
-                    to,
-                    unassessed(
-                        renames::AMBIGUOUS,
-                        &message,
-                        Remedy::obi_document("/schemas").stated(),
-                    )?,
-                ));
-                continue;
             } else {
+                if let Some(message) = alignment.uncertainty() {
+                    if self.change_outside_uncertain_refs(&offered, &held, &alignment)? {
+                        verdict = Verdict::Different;
+                    } else {
+                        work.extend(alignment.retargeted);
+                        schemas.push((
+                            from,
+                            to,
+                            unassessed(
+                                renames::AMBIGUOUS,
+                                &message,
+                                Remedy::obi_document("/schemas").stated(),
+                            )?,
+                        ));
+                        continue;
+                    }
+                }
                 if let Some(side) = self.compare_renamed(offered.schema(), &held, alignment)? {
                     verdict = side.verdict;
                     leaves = side.leaves.clone();
@@ -4000,6 +4066,13 @@ Remedy::binding_data("/responseMedia"),
                     }
                     renamed = Some(side);
                 }
+            }
+            if verdict == Verdict::Same
+                && !self.changed_sites.is_empty()
+                && self.changed_sites.contains(&format!("/schemas/{to}"))
+            {
+                verdict = Verdict::Different;
+                renamed = None;
             }
             work.extend(leaves.into_iter().map(|key| (key.clone(), key)));
             let entry = match verdict {
@@ -4046,8 +4119,12 @@ Remedy::binding_data("/responseMedia"),
                     ])
                 }
             };
-            schemas.push((to, entry));
+            schemas.push((from, to, entry));
         }
+        Ok(schemas)
+    }
+
+    fn added_schemas(&self) -> Result<BTreeMap<String, Json>, Error> {
         let mut added_schemas = BTreeMap::new();
         for key in &self.needed {
             if !self.has_schema(key)
@@ -4064,11 +4141,18 @@ Remedy::binding_data("/responseMedia"),
                 );
             }
         }
-        if !self.protect_held && !self.safe_schema_edits(&schemas, &added_schemas)? {
-            return Ok(None);
-        }
-        schemas.sort_by(|a, b| a.0.cmp(&b.0));
-        for (key, mut entry) in schemas {
+        Ok(added_schemas)
+    }
+
+    fn finish(
+        mut self,
+        mut schemas: Vec<SchemaEntry>,
+        added_schemas: BTreeMap<String, Json>,
+        limit: usize,
+    ) -> Result<PullResult, Error> {
+        self.loopback_servers()?;
+        schemas.sort_by(|a, b| a.1.cmp(&b.1));
+        for (_, key, mut entry) in schemas {
             entry.insert("schema", text(&key)?);
             let entry = object(entry)?;
             self.charge(&entry)?;
@@ -4196,7 +4280,6 @@ Remedy::binding_data("/responseMedia"),
         JsonValue::parse(result.0)
             .ok()
             .and_then(|result| PullResult::from_json(result).ok())
-            .map(Some)
             .ok_or_else(|| {
                 Error::new(
                     ErrorKind::Limit,
@@ -5520,13 +5603,20 @@ impl renames::Proof for Pull<'_> {
     }
 
     fn held(&self, name: &str) -> bool {
-        self.has_schema(name)
+        self.has_schema(name) && !self.protected.contains(name)
     }
 
     fn replaced(&self, name: &str) -> bool {
         self.offered(name)
             && self.has_schema(name)
             && self.schema_verdict(name).0 == Verdict::Different
+    }
+
+    fn alias(&self, from: &str, to: &str) -> bool {
+        !self
+            .disputed
+            .iter()
+            .any(|(source, held)| source == from && held == to)
     }
 
     fn direct_only(&self) -> bool {
@@ -5836,6 +5926,7 @@ fn limit<E>(_: E) -> Error {
 /// The exact JSON text of one part of a pull result. Parts are encoded once and composed
 /// by copying text, so the result is parsed once, when the pull finishes; composing
 /// [`JsonValue`]s would re-parse every nested part at each level.
+#[derive(Clone)]
 struct Json(String);
 impl Json {
     fn boolean(value: bool) -> Self {

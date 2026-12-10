@@ -222,26 +222,91 @@ async fn a_replacement_does_not_change_a_schema_reached_by_an_unassessed_binding
     );
 }
 
-#[tokio::test]
-async fn either_of_two_schema_edits_can_be_applied_without_a_mixed_contract() {
+async fn check_nested_updates(trade: bool) {
     let mut before = empty("before");
-    let doc = &mut before["sources"]["api"]["data"]["document"];
-    doc["components"]["schemas"]["Wrapper"]["properties"]["other"] = reference("B");
+    let document = &mut before["sources"]["api"]["data"]["document"];
+    document["components"]["schemas"]["Inner"] = json!({"type":"integer"});
+    document["components"]["schemas"]["Outer"] = json!({
+        "type":"object","properties":{"child":reference("Inner")}
+    });
+    document["paths"]["/nested"]["post"]["requestBody"]["content"]["application/json"]["schema"] =
+        reference("Outer");
+    document["paths"]["/nested"]["post"]["responses"]["200"]["content"]["application/json"]["schema"] =
+        reference("Outer");
+
     let mut target = before.clone();
-    target["sources"]["api"]["data"]["document"]["components"]["schemas"]["A"] =
-        json!({"type":"boolean"});
-    target["sources"]["api"]["data"]["document"]["components"]["schemas"]["B"] =
-        json!({"type":"number"});
+    let document = &mut target["sources"]["api"]["data"]["document"];
+    document["components"]["schemas"]["Inner"] = json!({"type":"boolean"});
+    document["components"]["schemas"]["Outer"]["properties"]["label"] = json!({"type":"string"});
+    if trade {
+        document["components"]["schemas"]["A"] = json!({"type":"string","minLength":1});
+        document["components"]["schemas"]["B"] = json!({"type":"integer","minimum":1});
+        for (name, operation) in document["paths"].as_object_mut().unwrap() {
+            if name == "/nested" {
+                continue;
+            }
+            let replacement = if name == "/second" { "A" } else { "B" };
+            replace_fixture_ref(
+                &mut operation["post"]["requestBody"]["content"]["application/json"]["schema"],
+                replacement,
+            );
+            replace_fixture_ref(
+                &mut operation["post"]["responses"]["200"]["content"]["application/json"]["schema"],
+                replacement,
+            );
+        }
+    }
+
     let (_, mut held) = pull(&before).await;
     held["sources"]["api"]["data"]["document"] =
         target["sources"]["api"]["data"]["document"].clone();
     let (_, fresh) = pull(&target).await;
     let (report, mut after) = pull(&held).await;
-    let rows = report["report"]["existing"].as_array().unwrap();
-    for row in rows.iter().filter(|row| row.get("proposal").is_some()) {
+    let proposals: Vec<_> = report["report"]["existing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row.get("proposal").is_some())
+        .collect();
+    let mut updated: Vec<_> = proposals
+        .iter()
+        .filter_map(|row| row["schema"].as_str())
+        .collect();
+    updated.sort_unstable();
+    assert_eq!(updated, ["Inner", "Outer"], "{report}");
+    let added: Vec<_> = report["additions"]["schemas"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(
+        added,
+        if trade { vec!["A_2", "B_2"] } else { vec![] },
+        "{report}"
+    );
+    assert!(
+        proposals.iter().all(|row| row["binding"] != "nested.api"),
+        "{report}"
+    );
+
+    for row in proposals {
+        if let Some(schema) = row["schema"].as_str() {
+            let mut single = held.clone();
+            apply(&mut single, row);
+            assert_ne!(
+                contract(&single, "nested"),
+                contract(&held, "nested"),
+                "{schema}"
+            );
+            assert_ne!(
+                contract(&single, "nested"),
+                contract(&fresh, "nested"),
+                "{schema}"
+            );
+        }
         apply(&mut after, row);
     }
-
     for name in held["operations"].as_object().unwrap().keys() {
         assert_eq!(
             contract(&after, name),
@@ -249,9 +314,36 @@ async fn either_of_two_schema_edits_can_be_applied_without_a_mixed_contract() {
             "{name}: {report}"
         );
     }
-    assert_eq!(after["schemas"]["A"], held["schemas"]["A"]);
-    assert_eq!(after["schemas"]["B"], held["schemas"]["B"]);
-    check_selections(&held, &fresh, &report);
+}
+
+fn replace_fixture_ref(value: &mut Value, name: &str) {
+    match value {
+        Value::Object(fields) => {
+            if fields.contains_key("$ref") {
+                *value = reference(name);
+            } else {
+                for value in fields.values_mut() {
+                    replace_fixture_ref(value, name);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for value in items {
+                replace_fixture_ref(value, name);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[tokio::test]
+async fn nested_schema_updates_can_be_applied_in_place() {
+    check_nested_updates(false).await;
+}
+
+#[tokio::test]
+async fn nested_schema_updates_stay_in_place_beside_a_trade() {
+    check_nested_updates(true).await;
 }
 
 #[tokio::test]
@@ -275,4 +367,42 @@ async fn a_replacement_preserves_another_binding_of_the_same_operation() {
     }
     assert_eq!(contract(&after, "direct"), contract(&held, "direct"));
     assert_eq!(after["schemas"]["A"], held["schemas"]["A"]);
+}
+
+#[tokio::test]
+async fn a_schema_update_can_require_an_edit_to_a_previously_equal_slot() {
+    let mut before = empty("before");
+    let document = &mut before["sources"]["api"]["data"]["document"];
+    document["components"]["schemas"]["Item"] = json!({"type":"integer"});
+    let operation = &mut document["paths"]["/direct"]["post"];
+    operation["requestBody"]["content"]["application/json"]["schema"] = reference("Item");
+    operation["responses"]["200"]["content"]["application/json"]["schema"] = json!({
+        "type":"object","properties":{"left":reference("Item"),"right":{"type":"boolean"}}
+    });
+
+    let mut target = before.clone();
+    let document = &mut target["sources"]["api"]["data"]["document"];
+    document["components"]["schemas"]["Item"] = json!({"type":"boolean"});
+    document["paths"]["/direct"]["post"]["responses"]["200"]["content"]["application/json"]["schema"] = json!({
+        "type":"object","properties":{"left":{"type":"integer"},"right":reference("Item")}
+    });
+
+    let (_, mut held) = pull(&before).await;
+    let (_, fresh) = pull(&target).await;
+    held["sources"] = target["sources"].clone();
+    assert_eq!(contract(&held, "direct")[1], contract(&fresh, "direct")[1]);
+    let (report, mut after) = pull(&held).await;
+    let rows = report["report"]["existing"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| row["schema"] == "Item" && row["status"] == "stale")
+    );
+    for row in rows.iter().filter(|row| row.get("proposal").is_some()) {
+        apply(&mut after, row);
+    }
+    assert_eq!(
+        contract(&after, "direct"),
+        contract(&fresh, "direct"),
+        "{report}"
+    );
 }

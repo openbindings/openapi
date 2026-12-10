@@ -19,11 +19,11 @@
 - Checks repeat the notice for an optional request body that pull left out,
   including its reason and remedy (AL-218).
 
-- Pull assigns names to relocated schema graphs before judging bindings. Renamed or
-  reused source names and changes in generated numbers keep equal contracts current.
-  Pull checks the effect of replacing a held schema on the bindings that reach it.
-  When that replacement cannot be assessed or safely applied alone, pull uses fresh
-  names for changed schemas and preserves the held contracts (AL-202, AL-177).
+- Pull updates schemas in place when their held readers still use them, even
+  when those readers reach several changed schemas. It allocates fresh names
+  for conflicting replacements and keeps the held contracts of unassessed
+  bindings. A check after applying a single entry reports any remaining
+  contract changes (AL-202, AL-177).
 
 - Pin openapi-client to `e2cf02d` so YAML indentation diagnostics name the tab’s line and column (AL-130, openapi-client#116).
 

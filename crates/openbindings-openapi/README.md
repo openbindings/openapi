@@ -2056,13 +2056,16 @@ the author chose, a proposal keeps that name and reports the schema change there
 Competing names or shapes leave the change `unassessed` (`schema-reference-ambiguous`).
 When a schema reference change could change a contract that shares the operation slot and
 pull cannot establish that the edit works for both, the binding is `unassessed` (`operation-contract-shared`).
-Before proposing a replacement, pull checks the contracts of bindings that reach
-it against the proposed document. It also checks what applying the schema entry
-alone would do. If those checks cannot establish that the replacement is safe,
-pull keeps the held schema graph and uses fresh names for changed schemas. Bindings
-pull can assess get their own proposals when their contracts differ. An
-addition, or a proposal carrying an input
-or output, relies on every key the schemas it carries reach. A binding judged without
+Pull updates a held schema in place when every binding that reaches it still
+uses its source counterpart. A reference may move within a contract and keep
+using the same name. If a name changes hands, pull keeps the held schema for
+its old readers and gives the replacement a free name. A binding whose schema
+change is unassessed keeps its held contract. Applying a single entry can
+leave a binding with only part of a publisher's update. The next check reports
+a remaining contract difference as stale.
+
+An addition or a proposal carrying an input or output relies on every key the
+schemas it carries reach. A binding judged without
 such a proposal, or one realizing an existing operation, relies only on the keys its
 comparison kept as leaves, and a listed entry's comparison may rely on further keys in
 turn. So a document holding the source's `Item` as `WarehouseItem`, beside an `Item` of

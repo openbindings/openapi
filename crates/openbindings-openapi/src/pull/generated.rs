@@ -296,54 +296,47 @@ impl Pull<'_> {
         Ok(true)
     }
 
-    /// Use fresh names for any offered graph that would otherwise need to replace
-    /// a held schema. References to a held name can then keep resolving there,
-    /// for any selection of proposals, including unassessed bindings.
-    pub(super) fn protect_schema_names(&mut self) -> Result<(), Error> {
-        let mut dependents = BTreeMap::<_, Vec<_>>::new();
-        let mut pending = Vec::new();
-        for (key, schema) in &self.relocated {
-            check(self.control)?;
-            if self.has_schema(key) && self.schema_verdict(key).0 != Verdict::Same {
-                pending.push(key.as_str());
-            }
-            for dependency in &schema.refs {
-                if !self.has_schema(dependency) {
-                    if self.has_schema(key) {
-                        pending.push(key.as_str());
-                    }
-                } else {
-                    dependents
-                        .entry(dependency.as_str())
-                        .or_default()
-                        .push(key.as_str());
-                }
-            }
-        }
+    /// Preserve the collided document names and move their source schemas.
+    /// Projection and the held reference inventory are independent of this choice.
+    pub(super) fn with_protected_names(
+        mut self,
+        conflicts: BTreeMap<String, String>,
+    ) -> Result<Self, Error> {
         let mut names = BTreeMap::new();
         let mut occupied = BTreeSet::new();
-        while let Some(key) = pending.pop() {
-            check(self.control)?;
-            if names.contains_key(key) {
-                continue;
+        for (held, source) in conflicts {
+            self.protected.insert(held.clone());
+            if held == source {
+                let fixed = |name: &str| renames::Proof::source_has_name(&self, name);
+                let target = self.free_schema_name(&source, "", &mut (2..), &fixed, &occupied)?;
+                occupied.insert(target.clone());
+                names.insert(source, target);
             }
-            let fixed = |name: &str| {
-                self.source_names
-                    .contains(name.strip_prefix(self.key_prefix).unwrap_or(name))
-            };
-            let target = self.free_schema_name(key, "", &mut (2..), &fixed, &occupied)?;
-            occupied.insert(target.clone());
-            names.insert(key.to_owned(), target);
-            pending.extend(
-                dependents
-                    .get(key)
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .filter(|key| self.has_schema(key)),
-            );
         }
-        self.place_schemas(&names)
+        self.report = self.options.result_bytes;
+        self.sides.set(self.options.result_bytes);
+        self.proof_budget.set(self.options.result_bytes);
+        self.existing.clear();
+        self.added.clear();
+        self.omitted.clear();
+        self.operations.clear();
+        self.omitted_operations.clear();
+        self.names.clear();
+        self.bindings.clear();
+        self.missing_files.clear();
+        self.expected.clear();
+        self.edits_slots = false;
+        self.reached.clear();
+        self.needed.clear();
+        self.direct = renames::Correspondences::default();
+        self.correspondences.get_mut().clone_from(&self.direct);
+        self.active_renames.get_mut().clear();
+        self.judged.get_mut().clear();
+        self.mapped.get_mut().clear();
+        self.classified.get_mut().clear();
+        self.named_proofs.get_mut().clear();
+        self.place_schemas(&names)?;
+        Ok(self)
     }
 
     fn place_schemas(&mut self, names: &BTreeMap<String, String>) -> Result<(), Error> {

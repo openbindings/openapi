@@ -1,6 +1,6 @@
 //! Check the contracts that can change behind a reference before offering edits.
 use super::*;
-use openbindings::{Edit, ReferenceReport, ReferenceResolution};
+use openbindings::{ReferenceLimits, ReferenceReport, ReferenceResolution};
 
 impl Pull<'_> {
     /// A proposal changes the operation slot, which can also realize a different
@@ -16,89 +16,83 @@ impl Pull<'_> {
                 .or_default()
                 .push(binding);
         }
+        let inventory = self.reference_report();
         let mut referred = BTreeSet::new();
-        let references = match self.interface.document().references() {
-            ReferenceReport::Complete { references } => Some(references),
-            ReferenceReport::Incomplete { .. } => None,
-        };
-        if let Some(references) = &references {
+        if let ReferenceReport::Complete { references } = inventory {
             for reference in references {
                 check(self.control)?;
                 if let ReferenceResolution::Located { target, .. } = &reference.resolution
-                    && let Some(target) = target.pointer.as_str()
-                    && let Some((operation, _)) = target
-                        .strip_prefix("/operations/")
-                        .and_then(|p| p.split_once('/'))
-                    && reference.location.pointer.as_str().is_none_or(|site| {
-                        site.strip_prefix("/operations/")
-                            .and_then(|p| p.split_once('/'))
-                            .is_none_or(|(owner, _)| owner != operation)
-                    })
+                    && let Some(operation) = target.pointer.as_str().and_then(operation_name)
+                    && reference.location.pointer.as_str().and_then(operation_name)
+                        != Some(operation)
                 {
                     referred.insert(operation);
                 }
             }
         }
         let mut blocked = BTreeSet::new();
-        for row in &self.existing {
+        let mut checked = BTreeSet::new();
+        for entry in self
+            .existing
+            .iter()
+            .filter(|row| row.0.contains(r#""proposal":"#))
+        {
             check(self.control)?;
-            if !row.0.contains(r#""proposal":"#) {
-                continue;
-            }
-            let row = JsonValue::parse_with_limits(&row.0, crate::admitted_json_limits())
+            let row = JsonValue::parse_with_limits(&entry.0, crate::admitted_json_limits())
                 .map_err(limit)?;
-            let Some(binding) = self.binding_in(row.view()) else {
+            let (Some(binding), Some(proposal)) =
+                (self.binding_in(row.view()), row.get("proposal"))
+            else {
                 continue;
             };
-            let Some(proposal) = row.get("proposal") else {
-                continue;
-            };
+            let operation = binding.operation_key();
+            let peers = &bindings[operation];
             for (index, side) in ["input", "output"].into_iter().enumerate() {
                 let value = proposal.get(side);
                 if value.is_none() && !removes(proposal, side) {
                     continue;
                 }
-                let operation = binding.operation_key();
-                if referred.contains(operation) {
-                    blocked.insert(operation.to_owned());
-                    continue;
-                }
-                if bindings[operation].len() == 1 && references.is_some() {
-                    continue;
-                }
-                let old = self
-                    .original
-                    .document()
-                    .at(&format!("/operations/{operation}/{side}"));
-                let mut named = false;
-                renames::walk_refs(old.into_iter().chain(value), self.control, |_, _| {
-                    named = true
-                })?;
-                if !named {
-                    continue;
-                }
-                if references.is_none() {
-                    blocked.insert(operation.to_owned());
-                    continue;
-                }
-                let proposed = value.map(|v| self.offered_context.schema(v.to_owned()));
-                for peer in bindings[operation]
-                    .iter()
-                    .filter(|peer| peer.key() != binding.key())
-                {
-                    let Some(expected) = self
-                        .expected
-                        .get(peer.key())
-                        .and_then(|sides| sides[index].as_ref())
-                    else {
-                        blocked.insert(operation.to_owned());
-                        break;
-                    };
-                    let expected = self.offered_context.schema(expected.clone());
-                    if !self.same_contract(proposed.as_ref(), Some(&expected))? {
-                        blocked.insert(operation.to_owned());
-                        break;
+                if !referred.contains(operation) && peers.len() > 1 {
+                    let old = self
+                        .original
+                        .document()
+                        .at(&operation_slot(operation, index == 1));
+                    let mut named = false;
+                    renames::walk_refs(old.into_iter().chain(value), self.control, |_, _| {
+                        named = true
+                    })?;
+                    if !named {
+                        continue;
                     }
+                }
+                if !checked.insert((
+                    operation.to_owned(),
+                    index,
+                    value.map(|schema| schema.text().to_owned()),
+                )) {
+                    continue;
+                }
+                if referred.contains(operation)
+                    || matches!(inventory, ReferenceReport::Incomplete { .. })
+                    || peers.len() > 1
+                        && peers.iter().any(|peer| {
+                            self.expected.get(peer.key()).is_none_or(|parts| {
+                                let expected = parts[index].as_ref();
+                                if value.map(|schema| schema.text())
+                                    == expected.map(JsonValue::text)
+                                {
+                                    return false;
+                                }
+                                let expected = expected
+                                    .map(|schema| self.offered_context.schema(schema.clone()));
+                                let proposed = value
+                                    .map(|schema| self.offered_context.schema(schema.to_owned()));
+                                self.compare(proposed.as_ref(), expected.as_ref()).0
+                                    != Verdict::Same
+                            })
+                        })
+                {
+                    blocked.insert(operation.to_owned());
                 }
             }
         }
@@ -147,206 +141,268 @@ impl Pull<'_> {
         self.interface.binding(row.get("binding")?.as_str()?)
     }
 
-    pub(super) fn safe_schema_edits(
-        &self,
-        schemas: &[(String, BTreeMap<&'static str, Json>)],
-        additions: &BTreeMap<String, Json>,
-    ) -> Result<bool, Error> {
-        let writes: Vec<_> = schemas
+    fn reference_report(&self) -> &ReferenceReport {
+        self.references.get_or_init(|| {
+            let mut limits = ReferenceLimits::default();
+            // The document is already admitted. A separate report-text limit
+            // must not change which of its existing schemas can keep a name.
+            limits.max_report_bytes = usize::MAX;
+            self.interface
+                .document()
+                .references_with_resources_and_limits(Default::default(), limits, self.control)
+        })
+    }
+
+    pub(super) fn schema_name_conflicts(
+        &mut self,
+        schemas: &[SchemaEntry],
+        matched: &[(openbindings::Binding, targets::Bound)],
+        variants: &BTreeMap<String, usize>,
+        affected_operations: &mut BTreeSet<String>,
+    ) -> Result<BTreeMap<String, String>, Error> {
+        let changes: BTreeMap<_, _> = schemas
             .iter()
-            .filter_map(|(key, row)| Some((key.as_str(), &row.get("proposal")?.0)))
+            .filter(|(_, _, row)| row["status"].0 != r#""current""#)
+            .map(|(from, to, row)| (to.as_str(), (from, row)))
             .collect();
-        if writes.is_empty() {
-            return Ok(true);
+        if changes.is_empty() {
+            return Ok(BTreeMap::new());
         }
-        let document = self.interface.document();
-        let ReferenceReport::Complete { references } = document.references() else {
-            return Ok(false);
+        let ReferenceReport::Complete { references } = self.reference_report() else {
+            check(self.control)?;
+            return Ok(changes
+                .into_iter()
+                .filter(|(_, (_, row))| row.contains_key("proposal"))
+                .map(|(to, (from, _))| (to.to_owned(), from.clone()))
+                .collect());
         };
-        let mut readers = BTreeMap::<_, Vec<_>>::new();
-        for reference in &references {
+        let mut links = BTreeMap::<_, Vec<_>>::new();
+        for reference in references {
             check(self.control)?;
             if let ReferenceResolution::Located {
                 target,
                 dynamic_lookup,
             } = &reference.resolution
             {
-                let (Some(site), Some(target)) =
-                    (reference.location.pointer.as_str(), target.pointer.as_str())
-                else {
-                    return Ok(false);
-                };
-                if *dynamic_lookup {
-                    return Ok(false);
-                }
-                readers
-                    .entry(contract_pointer(target))
+                let site = reference.location.pointer.to_string();
+                let target = target.pointer.to_string();
+                links
+                    .entry(contract_pointer(&site).to_owned())
                     .or_default()
-                    .push(contract_pointer(site));
+                    .push(if *dynamic_lookup {
+                        String::new()
+                    } else {
+                        contract_pointer(&target).to_owned()
+                    });
             }
         }
-
-        let mut by_name = BTreeMap::new();
-        let mut affected = BTreeSet::new();
-        let budget = Cell::new(self.options.result_bytes);
-        for (key, _) in &writes {
-            let mut pending = vec![format!("/schemas/{key}")];
-            let mut seen = BTreeSet::new();
+        let targets: BTreeMap<_, _> = matched
+            .iter()
+            .filter_map(|(binding, target)| {
+                let targets::Bound::Target(index, _) = target else {
+                    return None;
+                };
+                Some((binding.key(), *variants.get(binding.key()).unwrap_or(index)))
+            })
+            .collect();
+        let mut unassessed = BTreeSet::new();
+        for row in self
+            .existing
+            .iter()
+            .filter(|row| row.0.contains(r#""status":"unassessed""#))
+        {
+            let value = JsonValue::parse_with_limits(&row.0, crate::admitted_json_limits())
+                .map_err(limit)?;
+            unassessed.extend(
+                value
+                    .get("binding")
+                    .and_then(JsonRef::as_str)
+                    .map(str::to_owned),
+            );
+        }
+        let mut conflicts = BTreeMap::new();
+        let mut unresolved = BTreeMap::new();
+        for binding in self.interface.bindings().into_iter().flatten() {
+            let slots = [false, true].map(|output| operation_slot(binding.operation_key(), output));
+            let mut pending: Vec<_> = slots.iter().map(String::as_str).collect();
+            let mut reached = BTreeSet::new();
             while let Some(pointer) = pending.pop() {
                 check(self.control)?;
-                if !seen.insert(pointer.clone()) {
-                    continue;
+                if reached.insert(pointer) {
+                    pending.extend(links.get(pointer).into_iter().flatten().map(String::as_str));
                 }
-                if pointer.starts_with("/operations/") {
-                    affected.insert(pointer.clone());
-                }
-                let next = readers.get(pointer.as_str()).into_iter().flatten();
-                let wider = readers.get("").into_iter().flatten().chain(
-                    readers
-                        .get(if pointer.starts_with("/schemas/") {
-                            "/schemas"
-                        } else {
-                            "/operations"
-                        })
-                        .into_iter()
-                        .flatten(),
-                );
-                pending.extend(next.chain(wider).map(|p| (*p).to_owned()));
             }
-            by_name.insert(*key, seen);
-        }
-        if affected.is_empty() {
-            return Ok(true);
-        }
-
-        let mut individual = BTreeMap::new();
-        let mut edits = Vec::new();
-        for (key, proposal) in writes {
-            let proposal = JsonValue::parse_with_limits(proposal, crate::admitted_json_limits())
-                .map_err(limit)?;
-            let schema = proposal.get("schema").expect("schema proposal").to_owned();
-            let edit = Edit::set(&["schemas", key], schema);
-            edits.push(edit.clone());
-            individual.insert(key, edit);
-        }
-        let mut new_schemas = Vec::new();
-        for (name, value) in additions {
-            let value = JsonValue::parse_with_limits(&value.0, crate::admitted_json_limits())
-                .map_err(limit)?;
-            new_schemas.push(Edit::set(&["schemas", name], value));
-        }
-        let Ok(with_additions) = document.edit(&new_schemas) else {
-            return Ok(false);
-        };
-
-        let mut slots = BTreeMap::<String, Edit>::new();
-        for row in &self.existing {
-            let row = JsonValue::parse_with_limits(&row.0, crate::admitted_json_limits())
-                .map_err(limit)?;
-            let Some(proposal) = row.get("proposal") else {
+            let wider = reached.contains("")
+                || reached.contains("/schemas")
+                || reached.contains("/operations");
+            let used = reached
+                .into_iter()
+                .filter_map(|pointer| changes.get_key_value(pointer.strip_prefix("/schemas/")?));
+            let (ordinary, wide) = if wider {
+                (None, Some(changes.iter()))
+            } else {
+                (Some(used), None)
+            };
+            let mut used = ordinary
+                .into_iter()
+                .flatten()
+                .chain(wide.into_iter().flatten())
+                .peekable();
+            if used.peek().is_none() {
                 continue;
-            };
-            let Some(binding) = self.binding_in(row.view()) else {
-                continue;
-            };
-            for side in ["input", "output"] {
-                let path = format!("/operations/{}/{side}", binding.operation_key());
-                let edit = if let Some(schema) = proposal.get(side) {
-                    Edit::set_at(path.as_str(), schema.to_owned())
-                } else if removes(proposal, side) {
-                    Edit::remove_at(path.as_str())
-                } else {
-                    continue;
-                };
-                if slots.insert(path, edit).is_some() {
-                    return Ok(false);
-                }
             }
-        }
-        edits.extend(slots.into_values());
-        let Ok(after) = with_additions.edit(&edits) else {
-            return Ok(false);
-        };
-        let after = ComparisonContext::new(after.value().clone());
-
-        let mut checks = BTreeMap::<String, Vec<_>>::new();
-        for binding in self.interface.bindings().into_iter().flatten() {
-            for (index, side) in ["input", "output"].into_iter().enumerate() {
-                let pointer = format!("/operations/{}/{side}", binding.operation_key());
-                if !affected.contains(&pointer) {
-                    continue;
-                }
-                let Some(target) = self
-                    .expected
-                    .get(binding.key())
-                    .and_then(|sides| sides[index].as_ref())
-                else {
-                    return Ok(false);
-                };
-                let target = self.offered_context.schema(target.clone());
-                if !self.equal_contract(&after, &pointer, Some(&target))? {
-                    return Ok(false);
-                }
-                checks.entry(pointer).or_default().push(target);
+            affected_operations.insert(binding.operation_key().to_owned());
+            let mut offered = BTreeSet::new();
+            if let Some(index) = targets
+                .get(binding.key())
+                .filter(|_| !unassessed.contains(binding.key()))
+            {
+                let sides = self.expected.get(binding.key());
+                let missing = |side: usize| sides.is_none_or(|parts| parts[side].is_none());
+                let mut roots = self.reach(*index, missing(0), missing(1));
+                renames::walk_refs(
+                    sides.into_iter().flatten().flatten().map(JsonValue::view),
+                    self.control,
+                    |_, name| {
+                        roots.insert(name.into_owned());
+                    },
+                )?;
+                offered = projection::closure(roots, &self.relocated);
             }
-        }
-        for (key, edit) in individual {
-            check(self.control)?;
-            if through::charge(&budget, self.original.document().text().len()).is_err() {
-                return Ok(false);
-            }
-            // Other proposed schemas are still held in a named apply.
-            let Ok(single) = with_additions.edit(&[edit]) else {
-                return Ok(false);
-            };
-            let single = ComparisonContext::new(single.value().clone());
-            for (pointer, targets) in checks.iter().filter(|(p, _)| by_name[key].contains(*p)) {
-                let old = self
-                    .original
-                    .document()
-                    .at(pointer)
-                    .map(|schema| self.original.schema(schema.to_owned()));
-                if self.equal_contract(&single, pointer, old.as_ref())? {
-                    continue;
-                }
-                for target in targets {
-                    if !self.equal_contract(&single, pointer, Some(target))? {
-                        return Ok(false);
+            for (&to, (from, row)) in used {
+                match (row.contains_key("proposal"), offered.contains(*from)) {
+                    (true, false) => {
+                        conflicts.insert(to.to_owned(), (*from).clone());
                     }
+                    (false, true) => {
+                        unresolved.insert(binding.key().to_owned(), (*row).clone());
+                    }
+                    _ => {}
                 }
             }
         }
-        Ok(true)
+        self.unassessed_readers.extend(unresolved);
+        Ok(conflicts)
     }
 
-    fn equal_contract(
-        &self,
-        context: &ComparisonContext,
-        pointer: &str,
-        expected: Option<&SchemaInput>,
+    /// A comparison following a differently spelled reference read the
+    /// old definition. Recheck retained shapes against the proposed definitions
+    /// before calling them current.
+    pub(super) fn find_changes_behind_refs(
+        &mut self,
+        schemas: &[SchemaEntry],
+        additions: &BTreeMap<String, Json>,
+        affected_operations: &BTreeSet<String>,
     ) -> Result<bool, Error> {
-        let actual = context
-            .document()
-            .at(pointer)
-            .map(|schema| context.schema(schema.to_owned()));
-        self.same_contract(actual.as_ref(), expected)
-    }
-
-    fn same_contract(
-        &self,
-        actual: Option<&SchemaInput>,
-        expected: Option<&SchemaInput>,
-    ) -> Result<bool, Error> {
-        let equal = identical_with_references_and_control(
-            actual,
-            expected,
-            &|_| false,
-            &ComparisonLimits::default(),
-            self.control,
+        if !schemas
+            .iter()
+            .any(|(_, _, row)| row.contains_key("proposal"))
+        {
+            return Ok(false);
+        }
+        let schema_sites = schemas
+            .iter()
+            .filter(|(_, _, row)| row["status"].0 == r#""current""#)
+            .filter_map(|(from, to, _)| {
+                let offer = self.offer_at(&format!("/schemas/{from}"))?;
+                Some((format!("/schemas/{to}"), offer))
+            });
+        let offered_context = &self.offered_context;
+        let operation_sites = self.expected.iter().flat_map(|(key, sides)| {
+            let binding = self.interface.binding(key).expect("judged binding");
+            sides.iter().enumerate().filter_map(move |(side, schema)| {
+                affected_operations
+                    .contains(binding.operation_key())
+                    .then_some(())?;
+                Some((
+                    operation_slot(binding.operation_key(), side == 1),
+                    offered_context.schema(schema.clone()?),
+                ))
+            })
+        });
+        let mut candidates = Vec::new();
+        for (pointer, offered) in schema_sites.chain(operation_sites) {
+            check(self.control)?;
+            if !self.changed_sites.contains(&pointer)
+                && let Some(held) = self.original.document().at(&pointer)
+                && held.text().contains('#')
+                && offered.schema().semantic_eq(&held.to_owned()) != Some(true)
+            {
+                candidates.push((pointer, offered, held.to_owned()));
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(false);
+        }
+        // The comparison only needs schema-bearing parts of the document.
+        let original = self.original.document();
+        let mut definitions = additions.clone();
+        for entry in original
+            .get("schemas")
+            .and_then(JsonRef::members)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(name) = entry.name.as_str() {
+                definitions.insert(name.to_owned(), Json(entry.value.text().to_owned()));
+            }
+        }
+        for (_, key, row) in schemas {
+            if let Some(proposal) = row.get("proposal") {
+                let proposed =
+                    JsonValue::parse_with_limits(&proposal.0, crate::admitted_json_limits())
+                        .map_err(limit)?;
+                let schema = proposed.get("schema").expect("schema proposal");
+                definitions.insert(key.clone(), Json(schema.text().to_owned()));
+            }
+        }
+        let contents = object(BTreeMap::from([
+            ("openbindings", text("0.2.0")?),
+            ("schemas", map(&definitions)?),
+            (
+                "operations",
+                Json(
+                    original
+                        .get("operations")
+                        .expect("document operations")
+                        .text()
+                        .to_owned(),
+                ),
+            ),
+        ]))?;
+        let updated = ComparisonContext::new(
+            JsonValue::parse_owned_with_limits(
+                contents.0.into_bytes(),
+                crate::admitted_json_limits(),
+            )
+            .map_err(limit)?,
         );
-        check(self.control)?;
-        Ok(equal == Ok(true))
+        let before = self.changed_sites.len();
+        for (pointer, expected, held) in candidates {
+            let actual = updated.schema(held.clone());
+            if self.compare(Some(&expected), Some(&actual)).0 == Verdict::Different
+                && self
+                    .compare(Some(&expected), Some(&self.original.schema(held)))
+                    .0
+                    == Verdict::Same
+            {
+                self.changed_sites.insert(pointer);
+            }
+        }
+        Ok(self.changed_sites.len() != before)
     }
+}
+
+pub(super) fn operation_slot(operation: &str, output: bool) -> String {
+    let side = if output { "output" } else { "input" };
+    format!("/operations/{operation}/{side}")
+}
+
+fn operation_name(pointer: &str) -> Option<&str> {
+    pointer
+        .strip_prefix("/operations/")?
+        .split_once('/')
+        .map(|(name, _)| name)
 }
 
 fn contract_pointer(pointer: &str) -> &str {

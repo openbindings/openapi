@@ -10,6 +10,7 @@ pub(super) struct Matches {
     pub bound: BTreeSet<usize>,
 }
 
+#[derive(Clone)]
 pub(super) enum Bound {
     Unrecognized,
     Absent,
