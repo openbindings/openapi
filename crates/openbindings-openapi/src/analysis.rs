@@ -956,6 +956,109 @@ impl Prepared {
         Some((i, &self.units[i]))
     }
 
+    /// Diagnose a 3.2 additional method against the resolved Path Item.
+    pub(crate) fn additional_method(&self, path: &str, token: &str) -> crate::stop::Stop {
+        use crate::{
+            Message, Remedy,
+            stop::{quoted, refused_because},
+        };
+        let pointer = format!("/paths/{}", crate::request::pointer_token(path));
+        let binding = Remedy::binding_data("/additionalMethod");
+        let resolved = self
+            .document
+            .protocol_at(&pointer, ReferenceKind::PathItem)
+            .and_then(|site| self.document.resolve_protocol(&site));
+        let Ok(item) = resolved else {
+            return refused_because(
+                "target-absent",
+                Message::from("No resolved Path Item at ")
+                    .value(quoted(path))
+                    .fixed(" declares the requested additional method."),
+                Remedy::description(pointer),
+            );
+        };
+        if let Some(conflict) = item
+            .path_item_conflicts
+            .iter()
+            .find(|c| matches!(c.method, Method::Extension(_)) && c.method.as_str() != "CONNECT")
+        {
+            let method = conflict.method.as_str();
+            let locations = item
+                .chain
+                .iter()
+                .filter_map(|v| v.get("additionalOperations")?.get(method))
+                .map(|v| quoted(&v.location().pointer))
+                .collect::<Vec<_>>();
+            return refused_because(
+                "ambiguous-path-item-merge",
+                Message::from("Referenced Path Items both declare the additional method ")
+                    .value(quoted(method))
+                    .fixed(" at ")
+                    .value(locations.join(" and "))
+                    .fixed(" (OA32-013)."),
+                Remedy::description(
+                    conflict
+                        .diagnostic
+                        .location()
+                        .expect("located conflict")
+                        .pointer
+                        .clone(),
+                ),
+            );
+        }
+        if token == "CONNECT" {
+            return refused_because(
+                "additional-method-excluded",
+                "The CONNECT method establishes a tunnel, which OA32-013 excludes.".into(),
+                binding,
+            );
+        }
+        if let Ok(method) = Method::from_token(token)
+            && !matches!(method, Method::Extension(_))
+        {
+            return refused_because(
+                "additional-method-reserved",
+                Message::from("The method ")
+                    .value(quoted(token))
+                    .fixed(" belongs to the fixed Path Item field ")
+                    .value(quoted(&token.to_ascii_lowercase()))
+                    .fixed(" and cannot be selected from additionalOperations (OA32-013)."),
+                binding,
+            );
+        }
+        let mut message = Message::from("The Path Item at ")
+            .value(quoted(path))
+            .fixed(" declares no additional method named ")
+            .value(quoted(token))
+            .fixed(".");
+        for layer in item.chain {
+            if let Some(entries) = layer.get("additionalOperations")
+                && let Some(methods) = entries.members()
+            {
+                for (name, _) in methods {
+                    if name == token {
+                        return refused_because(
+                            "additional-method-unimplemented",
+                            Message::from(
+                                "This adapter cannot send the declared additional method ",
+                            )
+                            .value(quoted(token))
+                            .fixed("."),
+                            Remedy::implementation("additional HTTP methods"),
+                        );
+                    }
+                    if name.eq_ignore_ascii_case(token) {
+                        message = message
+                            .fixed(" It declares ")
+                            .value(quoted(name))
+                            .fixed(". Method names are case-sensitive (OA32-013).");
+                    }
+                }
+            }
+        }
+        refused_because("target-absent", message, binding)
+    }
+
     /// The explanation for an absent method at a declared Paths key.
     pub fn missing_method(
         &self,
@@ -969,11 +1072,17 @@ impl Prepared {
             .protocol_at(&pointer, ReferenceKind::PathItem)
             .and_then(|site| self.document.resolve_protocol(&site))
             .ok();
-        if resolved.is_none() && local.get("$ref").is_some() {
+        if resolved.is_none()
+            && let Some(reference) = local.get("$ref")
+        {
             return Some((
                 crate::Message::from("The Path Item reference for ")
                     .value(crate::stop::quoted(path))
-                    .fixed(" does not resolve to a Path Item."),
+                    .fixed(" names ")
+                    .value(crate::stop::quoted(&crate::needs::display_uri(
+                        reference.as_str().unwrap_or_default(),
+                    )))
+                    .fixed(", which does not resolve to a supplied Path Item."),
                 crate::Remedy::description(format!("{pointer}/$ref")),
             ));
         }
@@ -1915,6 +2024,7 @@ pub(crate) fn declaration_class(diagnostic: &Diagnostic) -> Option<crate::Refusa
     match diagnostic.code() {
         Code::Limit | Code::UnsupportedSchema | Code::ResourceLayoutRequired => Some(NotSupported),
         Code::MissingReference
+        | Code::IdentityCollision
         | Code::WrongReferenceKind
         | Code::InvalidReference
         | Code::ReferenceCycle

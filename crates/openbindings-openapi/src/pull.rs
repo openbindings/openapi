@@ -1382,11 +1382,23 @@ impl<'a> Pull<'a> {
             let mut notices = Vec::new();
             let mut cookie_context = None;
             let mut entry = match target {
-                targets::Bound::Unrecognized => unmatched(
-                    "binding-data-unrecognized",
-                    "The binding's data is not a target of this kind.",
-                    Remedy::binding_data(""),
-                )?,
+                targets::Bound::Unrecognized => {
+                    if let Some(raw) = binding.data()
+                        && let Ok(data) =
+                            BindingData::for_kind(raw.view(), self.prepared.graph.kind)
+                        && data.additional
+                        && let crate::stop::Stop::Refused(why) =
+                            self.prepared.additional_method(data.path, data.method)
+                    {
+                        unassessed(why.code(), why.cause(), why.remedy().clone())?
+                    } else {
+                        unmatched(
+                            "binding-data-unrecognized",
+                            "The binding's data is not a target of this kind.",
+                            Remedy::binding_data(""),
+                        )?
+                    }
+                }
                 targets::Bound::Absent => self.absent(
                     &binding,
                     candidates.remove(binding.key()).unwrap_or_default(),

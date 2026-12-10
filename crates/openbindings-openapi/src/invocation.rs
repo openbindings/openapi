@@ -1016,6 +1016,9 @@ fn bound<'d, T>(
         })?;
     let data = BindingData::for_kind(data.view(), p.graph.kind)
         .map_err(|unacted| unacted_refusal(data.view(), unacted))?;
+    if data.additional {
+        return Err(p.additional_method(data.path, data.method));
+    }
     let target = p.unit(data.path, data.method);
     if target.is_none_or(|(_, unit)| unit.profile.is_err())
         && let Some(needs) = p.unread_path_item(data.path)

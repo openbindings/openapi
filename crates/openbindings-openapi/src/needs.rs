@@ -112,6 +112,24 @@ impl Needs {
                 .fixed(" at ")
                 .value(pointer)
                 .fixed(" needs a resource the source did not supply (OA31-016, OA31-020).")
+        } else if let Some(
+            dynamic_openapi_client::diagnostics::DiagnosticReason::IdentityCollision { previous },
+        ) = diagnostic.reason()
+        {
+            Message::from("The schema identifier ")
+                .value(crate::stop::quoted(&display_uri(spelling)))
+                .fixed(" referenced at ")
+                .value(pointer)
+                .fixed(" is declared at both ")
+                .value(crate::stop::quoted(&previous.location().pointer))
+                .fixed(" and ")
+                .value(crate::stop::quoted(
+                    &diagnostic
+                        .location()
+                        .expect("located duplicate identity")
+                        .pointer,
+                ))
+                .fixed(" (OA32-010).")
         } else if diagnostic.code() == Code::MissingResourceBase {
             let resource = spelling.split('#').next().unwrap_or_default();
             if !resource.is_empty() {

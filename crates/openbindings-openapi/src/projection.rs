@@ -2094,6 +2094,16 @@ impl<'a> Projector<'a> {
                             ))),
                         ));
                     }
+                    for (name, issue, remedy) in form.unusable_members {
+                        notes.push((
+                            "form-member-not-sendable",
+                            format!(
+                                "The form member {} was omitted. {issue}",
+                                crate::stop::quoted(&name)
+                            ),
+                            Some(remedy),
+                        ));
+                    }
                     for name in form.missing_part_media {
                         let message = String::from(crate::form::multipart_media_choice(&name));
                         self.charge(message.len())?;

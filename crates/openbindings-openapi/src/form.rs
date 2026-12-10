@@ -1256,12 +1256,24 @@ fn plan<'a>(
     sending.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
     let mut out = Vec::with_capacity(sending.len());
     for (name, value, encoding, property) in sending {
+        let conflict = form.conflicts.and_then(|conflicts| conflicts.get(name));
+        if let Some(issue) = conflict.and_then(|facts| facts.identity_issue.as_ref()) {
+            return Err(Unsendable::member(
+                name,
+                ValueProblem {
+                    message: issue.message.clone(),
+                    class: issue.class,
+                    limit: None,
+                    remedy: Some(Box::new(issue.remedy.clone())),
+                },
+            ));
+        }
         let plan = member(
             property.as_ref(),
             encoding,
             value.kind() == JsonKind::Array,
             rules,
-            form.conflicts.and_then(|conflicts| conflicts.get(name)),
+            conflict,
             form.part_media.and_then(|parts| parts.get(name)?.as_str()),
             || selected(schema, property.as_ref(), rules),
         )
@@ -1987,10 +1999,12 @@ pub(crate) struct FormProjection {
     pub styled_members: Vec<(usize, bool, bool)>,
     pub choices: Vec<PartChoice>,
     pub missing_part_media: Vec<String>,
+    pub unusable_members: Vec<(String, Message, crate::Remedy)>,
 }
 
 #[derive(Clone)]
 pub(crate) struct PartChoice {
+    multipart: bool,
     pub name: String,
     pub media: String,
     pub other: Vec<String>,
@@ -2005,8 +2019,9 @@ impl PartChoice {
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            "Pull chose {} for the form member {}. The other declared types are {other}. You can change the binding's partMedia choice (OA31-078).",
+            "Pull chose {} for the {} member {}. The other declared types are {other}. You can change the binding's partMedia choice (OA31-078).",
             quoted(&self.media),
+            if self.multipart { "multipart" } else { "form" },
             quoted(&self.name)
         )
     }
@@ -2107,6 +2122,21 @@ fn projection(form: Form<'_>, multipart: bool) -> Result<FormProjection, Project
         let property_type = rules.property_type(Some(&property));
         let array = property_type == Some("array");
         let conflict = form.conflicts.and_then(|conflicts| conflicts.get(name));
+        if let Some(issue) = conflict.and_then(|facts| facts.identity_issue.as_ref()) {
+            if requires_member(schema, name) {
+                return Err(ProjectionProblem::Member(
+                    name.to_owned(),
+                    issue.message.clone(),
+                ));
+            }
+            out.members.push((name.to_owned(), Projected::Omitted));
+            out.unusable_members.push((
+                name.to_owned(),
+                issue.message.clone(),
+                issue.remedy.clone(),
+            ));
+            continue;
+        }
         if multipart && let Some(coding) = transfer(Some(&property), form.openapi30, array) {
             out.transfer.push((name.into(), coding));
         }
@@ -2259,6 +2289,7 @@ fn first_part_media(name: &str, encoding: Option<&Value>, rules: Rules) -> Optio
         .map(|(_, text)| text.trim_matches([' ', '\t']).to_owned())
         .collect();
     Some(PartChoice {
+        multipart: rules.multipart,
         name: name.to_owned(),
         media: media.trim_matches([' ', '\t']).to_owned(),
         other,

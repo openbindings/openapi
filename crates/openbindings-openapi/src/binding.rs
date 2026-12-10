@@ -84,6 +84,7 @@ const FAILURE: Unacted = Unacted::invalid(
 pub(crate) struct BindingData<'a> {
     pub path: &'a str,
     pub method: &'a str,
+    pub additional: bool,
     /// The request content's media type, when the binding names one.
     pub media: Option<&'a str>,
     /// The media type selected for each named multipart member.
@@ -142,12 +143,12 @@ impl BindingData<'_> {
                 Remedy::binding_data("/responseMedia"),
             ));
         }
-        if self.media.is_none() && profile.body.as_ref().is_some_and(|b| b.sole_malformed) {
+        if self.media.is_none()
+            && let Some(body) = profile.body.as_ref().filter(|b| b.sole_malformed)
+        {
             return Some((
                 "request-media-unchosen",
-                Message::from(
-                    r#"The sole request content key is malformed. Supply its concrete type in binding data, for example "media": "application/json" (OA31-033)."#,
-                ),
+                body.unchosen(None),
                 Remedy::binding_data("/media").stated(),
             ));
         }
@@ -379,6 +380,9 @@ impl<'a> BindingData<'a> {
     /// Read binding data. An invalid member outranks an expression.
     pub fn for_kind(data: JsonRef<'a>, kind: crate::Kind) -> Result<Self, Unacted> {
         if kind != crate::Kind::OpenApi32 {
+            if data.get("additionalMethod").is_some() {
+                return Err(Unacted::member(MEMBERS, "", "additionalMethod"));
+            }
             if data.get("method").and_then(|m| m.as_str()) == Some("query") {
                 return Err(METHOD);
             }
@@ -403,6 +407,7 @@ impl<'a> BindingData<'a> {
         let mut names = BTreeSet::new();
         let (mut path, mut method, mut media, mut input, mut failure, mut output) =
             (None, None, None, None, Vec::new(), None);
+        let mut additional = false;
         let mut response_media = None;
         let mut part_media = None;
         let mut array_format = None;
@@ -416,6 +421,21 @@ impl<'a> BindingData<'a> {
             match name {
                 "path" => {
                     path = Some(value.as_str().filter(|p| p.starts_with('/')).ok_or(PATH)?);
+                }
+                "additionalMethod" | "method" if method.is_some() => {
+                    return Err(Unacted::invalid(
+                        "choose exactly one of method and additionalMethod",
+                        "/additionalMethod",
+                    ));
+                }
+                "additionalMethod" => {
+                    additional = true;
+                    method = Some(value.as_str().filter(|m| token(m)).ok_or_else(|| {
+                        Unacted::invalid(
+                            "additionalMethod must be an HTTP method token",
+                            "/additionalMethod",
+                        )
+                    })?);
                 }
                 "method" => {
                     method = Some(
@@ -530,6 +550,7 @@ impl<'a> BindingData<'a> {
         Ok(Self {
             path,
             method,
+            additional,
             media,
             part_media,
             array_format,

@@ -5,5 +5,5 @@
 # change:` names the change to the HTTP client a vector waits on. `known`
 # records the exact difference for an adapter gap.
 # Written by tests/conformance.rs under CONFORMANCE_BLESS=1.
-Q30-034 profile body-unsendable
-S30-004 profile adaptation-unimplemented
+Q30-034 profile body-unsendable -- The body at /body cannot be sent as multipart/form-data. The form schema type at "/paths/~1upload/post/requestBody/content/multipart~1form-data/schema/properties/meta/type" must name a defined type. Set type to an OpenAPI 3.0 type name (OA30-017, OA31-023).
+S30-004 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.

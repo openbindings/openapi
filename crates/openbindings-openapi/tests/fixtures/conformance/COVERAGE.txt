@@ -5,68 +5,68 @@
 # change:` names the change to the HTTP client a vector waits on. `known`
 # records the exact difference for an adapter gap.
 # Written by tests/conformance.rs under CONFORMANCE_BLESS=1.
-Q042 profile adaptation-unimplemented
-Q043 profile adaptation-unimplemented
-Q044 profile adaptation-unimplemented
-Q045 profile adaptation-unimplemented
-Q047 profile adaptation-unimplemented
-Q048 profile adaptation-unimplemented
-Q097 profile document-retrieval-unimplemented
-Q100 profile target-absent
-Q120 profile security-unimplemented
-Q139 profile document-retrieval-unimplemented
-Q166 profile operation-description-unavailable
-Q168 profile adaptation-unimplemented
-Q169 profile adaptation-unimplemented
-Q186 profile adaptation-unimplemented
-Q221 profile target-absent
-Q225 profile adaptation-unimplemented
-Q235 profile document-retrieval-unimplemented
-Q254 profile document-retrieval-unimplemented
-Q275 profile adaptation-unimplemented
-Q327 profile adaptation-unimplemented
-Q328 profile adaptation-unimplemented
-Q329 profile adaptation-unimplemented
+Q042 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+Q043 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+Q044 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+Q045 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+Q047 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+Q048 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+Q097 profile document-retrieval-unimplemented -- Source location "https://docs.example/spec/entry.json" has no supplied entry document. Supply the original bytes for that URI or embed the entry document as document.
+Q100 profile target-absent -- The Path Item reference for "/items" names "pieces/part.json#/item", which does not resolve to a supplied Path Item. Correct the description at /paths/~1items/$ref.
+Q120 profile security-unimplemented -- No security alternative is one this implementation can use: each needs a client certificate it does not hold, or a scheme it does not implement. "cert": "cert" is a mutualTLS scheme, which needs HTTPS and a client certificate (OA31-098), and this implementation holds no client certificate. Use an implementation that supports the declared security alternative.
+Q139 profile document-retrieval-unimplemented -- Source location "https://docs.example/spec/entry.json" has no supplied entry document. Supply the original bytes for that URI or embed the entry document as document.
+Q166 profile operation-description-unavailable -- The reference "replies.json#/a" at "/paths/~1items/get/responses/200/$ref" could not be resolved. The reference "replies.json#/b" at "/paths/~1items/get/responses/404/$ref" could not be resolved. Correct the description at /paths/~1items/get/responses/200/$ref.
+Q168 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+Q169 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+Q186 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+Q221 profile target-absent -- The Path Item reference for "/items" names "https://cdn.example/pieces/item.json#/item", which does not resolve to a supplied Path Item. Correct the description at /paths/~1items/$ref.
+Q225 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+Q235 profile document-retrieval-unimplemented -- Source location "https://docs.example/spec/entry.json" has no supplied entry document. Supply the original bytes for that URI or embed the entry document as document.
+Q254 profile document-retrieval-unimplemented -- Source location "https://docs.example/spec/entry.json" has no supplied entry document. Supply the original bytes for that URI or embed the entry document as document.
+Q275 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+Q327 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+Q328 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+Q329 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
 Q335 profile adaptation-unimplemented -- The string failure is a JSONata expression. This adapter has no expression evaluator.
-S027 profile adaptation-unimplemented
-S028 profile adaptation-unimplemented
-S029 profile adaptation-unimplemented
-S030 profile adaptation-unimplemented
-S031 profile adaptation-unimplemented
-S032 profile adaptation-unimplemented
-S033 profile adaptation-unimplemented
-S034 profile adaptation-unimplemented
-S035 profile adaptation-unimplemented
-S036 profile adaptation-unimplemented
-S037 profile adaptation-unimplemented
-S038 profile adaptation-unimplemented
-S039 profile adaptation-unimplemented
-S040 profile adaptation-unimplemented
-S041 profile adaptation-unimplemented
-S042 profile adaptation-unimplemented
-S043 profile adaptation-unimplemented
-S044 profile adaptation-unimplemented
-S047 profile adaptation-unimplemented
-S048 profile adaptation-unimplemented
-S049 profile adaptation-unimplemented
-S050 profile adaptation-unimplemented
-S051 profile adaptation-unimplemented
-S052 profile adaptation-unimplemented
-S053 profile adaptation-unimplemented
-S054 profile adaptation-unimplemented
-S063 profile adaptation-unimplemented
-S064 profile adaptation-unimplemented
-S065 profile adaptation-unimplemented
-S066 profile adaptation-unimplemented
-S068 profile adaptation-unimplemented
-S069 profile adaptation-unimplemented
-S070 profile adaptation-unimplemented
-S074 profile adaptation-unimplemented
-S080 profile adaptation-unimplemented
-S081 profile adaptation-unimplemented
-S082 profile adaptation-unimplemented
-S083 profile adaptation-unimplemented
-S089 profile adaptation-unimplemented
-S095 profile adaptation-unimplemented
-S096 profile adaptation-unimplemented
-S098 profile adaptation-unimplemented
+S027 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S028 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S029 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S030 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S031 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S032 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S033 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S034 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S035 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S036 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S037 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S038 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S039 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S040 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S041 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S042 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S043 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S044 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S047 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S048 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S049 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S050 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S051 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S052 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S053 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S054 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S063 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S064 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S065 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S066 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S068 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S069 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S070 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S074 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S080 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S081 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S082 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S083 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S089 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S095 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S096 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S098 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.

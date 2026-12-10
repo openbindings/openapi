@@ -159,7 +159,8 @@ pub(crate) fn default_class(reason: &str) -> Option<RefusalClass> {
         | crate::analysis::PARAMETER_REPEATED
         | crate::analysis::TEMPLATE_UNMATCHED
         | "ambiguous-path-item-merge"
-        | "path-template-ambiguous"
+        | "additional-method-reserved"
+        | "path-key-unusable"
         | "path-dot-segment-unusable"
         | "operation-responses-absent"
         | "response-declaration-unusable"
@@ -176,12 +177,14 @@ pub(crate) fn default_class(reason: &str) -> Option<RefusalClass> {
         | "security-unusable"
         | crate::pull::BODY_DIALECT
         | crate::server::URL_UNUSABLE => Some(Unusable),
-        "querystring-media-excluded"
+        "additional-method-excluded"
+        | "querystring-media-excluded"
         | "unqualified-description"
         | "parameter-style-unusable"
         | "server-scheme-excluded"
         | crate::pull::MEDIA_EXCLUDED => Some(Excluded),
-        "transport-refused"
+        "additional-method-unimplemented"
+        | "transport-refused"
         | "result-limit"
         | "input-limit"
         | "target-limit"

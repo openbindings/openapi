@@ -5,34 +5,25 @@
 # change:` names the change to the HTTP client a vector waits on. `known`
 # records the exact difference for an adapter gap.
 # Written by tests/conformance.rs under CONFORMANCE_BLESS=1.
-Q32-010 failed OA31-135 refusal class notValid differs from unusable (document-admission)
-Q32-014 profile binding-data-unrecognized
-Q32-015 profile binding-data-unrecognized
-Q32-016 failed OA31-135 refusal class notValid differs from unusable (binding-data-invalid)
-Q32-017 failed OA31-135 refusal class notValid differs from unusable (binding-data-invalid)
-Q32-018 failed OA31-135 refusal class notValid differs from excluded (binding-data-invalid)
-Q32-019 failed OA31-135 refusal class notValid differs from unusable (binding-data-invalid)
-Q32-031 profile request-media-unchosen
-Q32-035 profile request-unbuildable
-Q32-037 profile operation-description-unavailable
-Q32-057 profile parameter-representation-unimplemented
-Q32-064 profile document-admission
-Q32-065 profile target-absent
-Q32-073 profile request-unbuildable
-Q32-076 profile request-unbuildable
-Q32-077 profile request-media-unchosen
-Q32-078 profile binding-data-unrecognized
-Q32-087 profile operation-description-unavailable
-Q32-088 failed missing OA31-135 class for graph-admission: The description graph uses a resource identity already assigned to different bytes at "/components/schemas/Two" (bytes 1233 through 1347). Correct the description at /components/schemas/Two.
-Q32-089 failed missing OA31-135 class for graph-admission: The description graph uses a resource identity already assigned to different bytes at "/components/schemas/Two" (bytes 1233 through 1347). Correct the description at /components/schemas/Two.
-Q32-090 profile path-item-resource-missing
-Q32-100 profile body-unsendable
-Q32-114 profile document-admission
-Q32-115 profile document-admission
-Q32-116 profile operation-description-unavailable
-Q32-118 profile body-unsendable
-S32-012 profile adaptation-unimplemented
-S32-014 profile adaptation-unimplemented
-S32-017 profile adaptation-unimplemented
-S32-021 profile binding-data-unrecognized
-S32-022 profile operation-description-unavailable
+Q32-014 profile additional-method-unimplemented -- This adapter cannot send the declared additional method "REPORT". Use an implementation that supports additional HTTP methods.
+Q32-015 profile additional-method-unimplemented -- This adapter cannot send the declared additional method "Manage". Use an implementation that supports additional HTTP methods.
+Q32-031 profile request-media-unchosen -- The request body's media keys do not decide the media type: there is neither a sole concrete key nor exactly one concrete JSON type (OA31-033). Write a binding for this path and method with media set to a concrete type admitted by one of the declared keys: "application/json", "application/jsonl", "application/vnd.example+json".
+Q32-035 profile request-unbuildable -- Request preparation stopped: the selected schema semantics are unsupported: UnsupportedSchema: Schema(DynamicPropertyFacts) (FormField { index: 0, item: None, .. }) Use an implementation that supports the selected schema dialect.
+Q32-037 profile operation-description-unavailable -- This implementation could not read a declaration the operation depends on. Correct the description at /security/0/auth.key.
+Q32-057 profile parameter-representation-unimplemented -- The header parameter "lInK" declares content under "application/linkset", which this implementation cannot serialize for a parameter. Use an implementation that supports the declared parameter media.
+Q32-064 profile document-admission -- The entry document has a resource URI that does not meet admission rules at "/$self" (bytes 473 through 511) (OA31-012, OA30-008). Correct the description at /$self.
+Q32-065 profile target-absent -- The Path Item reference for "/items" names "https://api.example/canonical/main.json#identity", which does not resolve to a supplied Path Item. Correct the description at /paths/~1items/$ref.
+Q32-073 profile request-unbuildable -- Request preparation stopped: the selected schema semantics are unsupported: UnsupportedSchema: Schema(DynamicPropertyFacts) (FormField { index: 0, item: None, .. }) Use an implementation that supports the selected schema dialect.
+Q32-076 profile request-unbuildable -- Request preparation stopped: the selected body codec does not support this media type: UnsupportedMedia: Form(StructuredMultipart) Use an implementation that supports nested or positional multipart.
+Q32-077 profile request-media-unchosen -- A key of the request body's content is not a media type, carries boundary, holds CR or LF, or equals another, so no body can be sent (OA31-035); the keys are "application/json". Correct the description at /requestBody/content.
+Q32-078 profile additional-method-unimplemented -- This adapter cannot send the declared additional method "REPORT". Use an implementation that supports additional HTTP methods.
+Q32-087 profile operation-description-unavailable -- This implementation could not read a declaration the operation depends on. Correct the description at /components/responses/Two/content/application~1json/$ref.
+Q32-090 profile path-item-resource-missing -- The source cannot establish the binding's target at "/items". The reference "https://api.example/old/part.json#/components/pathItems/items" at "/paths/~1items/$ref" needs a resource the source did not supply (OA31-016, OA31-020). Supply the resource at https://api.example/old/part.json.
+Q32-100 profile body-unsendable -- The body member at /body/inner cannot be sent as multipart/form-data: the writer does not support nested form content (OA31-078, OA31-135). Correct the invocation input at /body/inner.
+Q32-116 profile operation-description-unavailable -- This implementation could not read a declaration the operation depends on. Correct the description at /components/responses/Rates/content/application~1*+json/$ref.
+Q32-118 profile body-unsendable -- The body at /body cannot be sent as multipart/form-data: its Media Type schema is one this implementation does not read. Correct the invocation input at /body.
+S32-012 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S32-014 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S32-017 profile adaptation-unimplemented -- The binding uses a JSONata expression. This adapter implements native requests and member maps.
+S32-021 profile additional-method-unimplemented -- This adapter cannot send the declared additional method "REPORT". Use an implementation that supports additional HTTP methods.
+S32-022 profile operation-description-unavailable -- This implementation could not read a declaration the operation depends on. Correct the description at /components/responses/Two/content/application~1json/$ref.

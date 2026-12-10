@@ -144,6 +144,10 @@ The table lists the refusal codes and the facts each message explains.
 
 | Code | What the message names |
 | --- | --- |
+| `additional-method-reserved` | A token belonging to a fixed Path Item field (OA32-013) |
+| `additional-method-excluded` | The excluded CONNECT method (OA32-013) |
+| `additional-method-unimplemented` | A declared additional HTTP method the adapter cannot send |
+| `ambiguous-path-item-merge` | A shared additional method and both declarations |
 | `adaptation-unimplemented` | The binding members that are JSONata expressions |
 | `base-url-invalid` | That context `server.baseUrl` is not an absolute `http` or `https` URL without userinfo, query or fragment (OA31-088) |
 | `binding-data-invalid` | The binding data's member at fault and what the kind admits there (OA31-024), or a member map this implementation cannot read |
@@ -176,6 +180,8 @@ The table lists the refusal codes and the facts each message explains.
 | `parameter-unsendable` | The parameter whose value cannot be sent, the rule and the input member an optional schema-style cookie can leave out (OA31-059, OA31-063, OA31-067, OA31-071, OA31-072, OA31-074, OA31-108, OA31-109) |
 | `parameter-value-unsendable` | The parameter by `in` and name, with header names as declared, and the rule or limit and its bound. For a nested object member with no serialization under a style, the message names that member (OA31-059) |
 | `part-media-unmatched` | The binding's `partMedia` entry names no applicable multipart member or chooses a type outside the declared `contentType` (OA31-078) |
+| `path-concrete-collision` | The template, the concrete Paths key that wins and the parameter to change (OA31-092) |
+| `path-dot-segment` | The template whose expansion makes a dot segment and the parameter to change (OA31-068) |
 | `path-segment-empty` | The path parameter whose expansion is an empty segment (OA31-068) |
 | `request-body-dialect-unusable` | The form schema declaration and its unsupported dialect (OA31-079) |
 | `response-media-unmatched` | The selected `responseMedia` matches no applicable 2xx content key (OA31-105) |
@@ -300,7 +306,7 @@ SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus
 it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
 the 3.1 corpus's 544 vectors give 479 passes and 65 refusals,
-the 3.2 delta corpus's 170 vectors give 139 passes and 24 refusals, with 7 failures,
+the 3.2 delta corpus's 170 vectors give 148 passes and 22 refusals,
 and the 3.0 delta corpus's 87 vectors give 85 passes and 2 refusals. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
 `tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.

@@ -158,6 +158,7 @@ pub(crate) enum Schema {
 pub(crate) struct Conflict {
     pub property: bool,
     pub items: bool,
+    pub identity_issue: Option<Box<SchemaIssue>>,
     /// A 3.0 member reference is checked only when the writer needs it.
     pub unresolved: Option<crate::form::FormProblem>,
 }
@@ -416,13 +417,16 @@ impl Reader<'_> {
                         return diagnostic.into();
                     };
                     let class = analysis::declaration_class(&diagnostic);
-                    let reason =
-                        if class == Some(RefusalClass::Unusable) && needs.resources.is_empty() {
-                            message.push_str(" Correct the reference target (OA31-023).");
-                            crate::pull::FORM_DECLARATION
-                        } else {
-                            crate::projection::FORM_UNIMPLEMENTED
-                        };
+                    let reason = if diagnostic.code()
+                        == dynamic_openapi_client::diagnostics::Code::IdentityCollision
+                    {
+                        "schema-identity-ambiguous"
+                    } else if class == Some(RefusalClass::Unusable) && needs.resources.is_empty() {
+                        message.push_str(" Correct the reference target (OA31-023).");
+                        crate::pull::FORM_DECLARATION
+                    } else {
+                        crate::projection::FORM_UNIMPLEMENTED
+                    };
                     let remedy = needs.resources.first().map_or_else(
                         || {
                             let remedy =
@@ -513,7 +517,11 @@ impl Reader<'_> {
                 let sources: Vec<_> = field.schemas.iter().map(|s| s.value.clone()).collect();
                 let mut conflict = Conflict::default();
                 let child = view.child(&sources, Position::Property, &mut conflict)?;
-                if conflict.property || conflict.items || conflict.unresolved.is_some() {
+                if conflict.property
+                    || conflict.items
+                    || conflict.unresolved.is_some()
+                    || conflict.identity_issue.is_some()
+                {
                     view.conflicts.insert(field.name.clone(), conflict);
                 }
                 view.charge(field.name.len().saturating_add(64))?;
@@ -725,7 +733,11 @@ impl View<'_, '_> {
             for (name, roots) in properties {
                 let mut conflict = Conflict::default();
                 let property = self.child(&roots, Position::Property, &mut conflict)?;
-                if conflict.property || conflict.items || conflict.unresolved.is_some() {
+                if conflict.property
+                    || conflict.items
+                    || conflict.unresolved.is_some()
+                    || conflict.identity_issue.is_some()
+                {
                     self.conflicts.insert(name.clone(), conflict);
                 }
                 fields.push((name, property));
@@ -910,7 +922,14 @@ impl View<'_, '_> {
         conflict: &mut Conflict,
     ) -> Result<J, Issue> {
         if !self.reader.openapi30 {
-            return self.child31(roots, position);
+            return match self.child31(roots, position) {
+                Err(Issue::Detailed(issue)) if issue.reason == "schema-identity-ambiguous" => {
+                    conflict.identity_issue = Some(issue);
+                    self.adapter_framed = true;
+                    Ok(J::Obj(Vec::new()))
+                }
+                result => result,
+            };
         }
         let mut parts = Vec::new();
         let mut seen = BTreeSet::new();

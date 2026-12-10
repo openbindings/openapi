@@ -643,6 +643,30 @@ async fn invoke_with(vector: JsonRef<'_>, answer: Option<&JsonValue>) -> Result<
             .downcast_ref::<OpenApiDiagnostic>()
             .ok_or("wrong diagnostic type")?;
         let refusal = why.refusal().ok_or("missing refusal reason")?;
+        // These vectors distinguish the declaration or election at fault as well as its class.
+        if let Some(expected) = match string(vector, "id") {
+            Some("Q32-010") => Some(
+                r##"target-absent: The Path Item reference for "/items" names "parts.json#/components/pathItems/items", which does not resolve to a supplied Path Item. Correct the description at /paths/~1items/$ref."##,
+            ),
+            Some("Q32-016") => Some(
+                r##"target-absent: The Path Item at "/items" declares no additional method named "manage". It declares "Manage". Method names are case-sensitive (OA32-013). Correct binding data at /additionalMethod."##,
+            ),
+            Some("Q32-017") => Some(
+                r##"additional-method-reserved: The method "GET" belongs to the fixed Path Item field "get" and cannot be selected from additionalOperations (OA32-013). Correct binding data at /additionalMethod."##,
+            ),
+            Some("Q32-018") => Some(
+                r##"additional-method-excluded: The CONNECT method establishes a tunnel, which OA32-013 excludes. Correct binding data at /additionalMethod."##,
+            ),
+            Some("Q32-019") => Some(
+                r##"ambiguous-path-item-merge: Referenced Path Items both declare the additional method "REPORT" at "/paths/~1items/additionalOperations/REPORT" and "/components/pathItems/extra/additionalOperations/REPORT" (OA32-013). Correct the description at /components/pathItems/extra/additionalOperations/REPORT."##,
+            ),
+            Some("Q32-088") => Some(
+                r##"body-unsendable: The body member at /body/a cannot be sent as application/x-www-form-urlencoded. The schema identifier "https://docs.example/type" referenced at "/paths/~1items/post/requestBody/content/application~1x-www-form-urlencoded/schema/properties/a/$ref" is declared at both "/components/schemas/One" and "/components/schemas/Two" (OA32-010). Correct the description at /paths/~1items/post/requestBody/content/application~1x-www-form-urlencoded/schema/properties/a/$ref."##,
+            ),
+            _ => None,
+        } {
+            assert_eq!(refusal.to_string(), expected);
+        }
         call_refusal = Some(refusal.code().to_string());
         // Each refusal in the pinned corpus has a determined cause.
         let class = why
@@ -1496,6 +1520,7 @@ async fn reason(vector: JsonRef<'_>) -> String {
             code.as_str(),
             "adaptation-unimplemented"
                 | "binding-data-invalid"
+                | "additional-method-unimplemented"
                 | "binding-data-unrecognized"
                 | "target-absent"
         )
