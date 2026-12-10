@@ -927,8 +927,38 @@ impl RequestMedia {
 
     /// A concrete selector that can send content, optionally restricted to one representation.
     pub fn usable_media(&self, row: Option<Row>) -> Option<&str> {
+        self.usable_media_where(row, |_| true)
+    }
+
+    /// Only suggest JSON for a rest slot when its declaration supports objects.
+    pub fn object_json_media(&self) -> Option<&str> {
+        self.usable_media_where(Some(Row::Json), |index| {
+            let form = self.form(index);
+            form.unreadable.is_none()
+                && form.schema_issue.is_none()
+                && form.schema.is_none_or(|schema| {
+                    ![
+                        "$ref",
+                        "$dynamicRef",
+                        "allOf",
+                        "anyOf",
+                        "oneOf",
+                        "not",
+                        "if",
+                    ]
+                    .into_iter()
+                    .any(|k| schema.get(k).is_some())
+                })
+                && !crate::form::excludes_object(form)
+        })
+    }
+
+    fn usable_media_where(&self, row: Option<Row>, admits: impl Fn(usize) -> bool) -> Option<&str> {
         for (index, key) in self.keys.iter().enumerate() {
-            if row.is_none_or(|row| row == key.media.row()) && self.selectable(index, key) {
+            if admits(index)
+                && row.is_none_or(|row| row == key.media.row())
+                && self.selectable(index, key)
+            {
                 return Some(key.written.trim_matches([' ', '\t']));
             }
         }
@@ -936,7 +966,8 @@ impl RequestMedia {
             .into_iter()
             .find(|media| {
                 self.selection(Some(media)).is_some_and(|(index, found)| {
-                    row.is_none_or(|row| row == found)
+                    admits(index)
+                        && row.is_none_or(|row| row == found)
                         && self.projected_at(media, index, None).is_some()
                 })
             })

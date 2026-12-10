@@ -20,7 +20,7 @@ use dynamic_openapi_client::{Cancellation, Document, Operation, exact::Value, ur
 use openbindings::{JsonRef, JsonValue, WorkControl};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     sync::Arc,
 };
 
@@ -211,9 +211,22 @@ impl Server {
         if let Some(target) = &self.target {
             return Ok(target.clone());
         }
-        self.url(choice, target_bytes)
-            .and_then(Destination::of)
-            .ok_or_else(|| self.unsendable(choice, target_bytes))
+        let expanded = substitute(&self.url, |name| self.value(choice, name), target_bytes);
+        let absolute = expanded
+            .as_deref()
+            .and_then(|url| resolved(url, self.base.as_deref()));
+        let target = absolute
+            .as_deref()
+            .and_then(normalized)
+            .and_then(Destination::of);
+        if let (Some(expanded), Some(absolute)) = (expanded.as_deref(), absolute.as_deref())
+            && target.is_none()
+            && !self.variables.is_empty()
+            && let Some(stop) = self.path_variable_refusal(choice, expanded, absolute)
+        {
+            return Err(stop);
+        }
+        target.ok_or_else(|| self.unsendable(choice, target_bytes))
     }
     /// The refusal of a choice of this server whose URL cannot be sent.
     fn unsendable(&self, choice: &Choice<'_>, target_bytes: usize) -> Stop {
@@ -249,21 +262,123 @@ impl Server {
             crate::Remedy::context("/server/variables").stated(),
         )
     }
-    /// The server URL this choice elects, after substitution and resolution, as the URL
-    /// Standard serializes it, or `None` when it cannot be sent.
-    fn url(&self, choice: &Choice<'_>, target_bytes: usize) -> Option<String> {
-        let supplied = |name: &str| {
-            choice
-                .variables
-                .and_then(|v| v.get(name))
-                .and_then(JsonRef::as_str)
+    fn value<'a>(&'a self, choice: &Choice<'a>, name: &str) -> Option<&'a str> {
+        choice
+            .supplied(name)
+            .or_else(|| self.variable(name).map(|v| v.default.as_str()))
+    }
+
+    fn path_variable_refusal(
+        &self,
+        choice: &Choice<'_>,
+        expanded: &str,
+        absolute: &str,
+    ) -> Option<Stop> {
+        let parsed = url::Url::parse(absolute).ok()?;
+        if !matches!(parsed.scheme(), "http" | "https")
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || expanded.contains('\\')
+        {
+            return None;
+        }
+        let (_, tail) = absolute.split_once("://")?;
+        let raw_path = tail.find('/').map_or("/", |at| &tail[at..]);
+        if raw_path == parsed.path() {
+            return None;
+        }
+        let authority = if self::absolute(expanded) {
+            Some(expanded.split_once("://")?.1)
+        } else {
+            expanded.strip_prefix("//")
         };
-        let url = substitute(
-            &self.url,
-            |name| supplied(name).or_else(|| self.variable(name).map(|v| v.default.as_str())),
-            target_bytes,
-        )?;
-        resolved(&url, self.base.as_deref()).and_then(|url| normalized(&url))
+        let path = authority.map_or(expanded, |tail| tail.find('/').map_or("", |at| &tail[at..]));
+        let path_start = expanded.len() - path.len();
+        let mut start = path_start;
+        let mut dots = path
+            .split('/')
+            .filter_map(|part| {
+                let range = start..start + part.len();
+                start = range.end + 1;
+                dot_segment(part).then_some(range)
+            })
+            .peekable();
+        let mut offset = 0;
+        let mut variables = BTreeSet::new();
+        let mut spaces = BTreeSet::new();
+        let mut empty_piece = false;
+        for piece in pieces(&self.url)? {
+            match piece {
+                Piece::Literal(text) => offset += text.len(),
+                Piece::Variable(name) => {
+                    let end = offset + self.value(choice, name)?.len();
+                    while dots.peek().is_some_and(|range| {
+                        range.end < offset || (range.end == offset && end > offset)
+                    }) {
+                        dots.next();
+                    }
+                    if dots.peek().is_some_and(|range| {
+                        range.start < end || (offset == end && range.start == end)
+                    }) {
+                        variables.insert(name);
+                        empty_piece |= offset == end;
+                    }
+                    if end > path_start && expanded[offset.max(path_start)..end].contains(' ') {
+                        spaces.insert(name);
+                    }
+                    offset = end;
+                }
+            }
+        }
+        let change = if variables.is_empty() && !spaces.is_empty() && parsed.path().contains("%20")
+        {
+            variables = spaces;
+            ", the URL parser percent-encodes a space supplied by "
+        } else if empty_piece {
+            ", the URL parser removes a dot segment formed by "
+        } else {
+            ", the URL parser removes a dot segment supplied by "
+        };
+        if variables.is_empty() {
+            return None;
+        }
+        let pointers: Vec<_> = variables
+            .iter()
+            .map(|name| format!("/server/variables/{}", crate::request::pointer_token(name)))
+            .collect();
+        let message = Message::from("For server ")
+            .value(self.quoted_url())
+            .fixed(change)
+            .part(&Message::join(
+                variables.into_iter().map(|name| {
+                    Message::from(if choice.supplied(name).is_some() {
+                        "the chosen value for "
+                    } else {
+                        "the default for "
+                    })
+                    .value(crate::stop::quoted(name))
+                }),
+                ", ",
+            ))
+            .fixed(", changing the request path (OA31-091, OA31-093). Set context at ")
+            .part(&Message::join(
+                pointers
+                    .iter()
+                    .map(|pointer| Message::default().value(pointer)),
+                " and ",
+            ))
+            .fixed(".");
+        let target = match pointers.as_slice() {
+            [pointer] => pointer.clone(),
+            _ => "/server/variables".to_owned(),
+        };
+        Some(refused_because(
+            "server-url-unsendable",
+            message,
+            crate::Remedy::context(target).stated(),
+        ))
     }
     /// Try a plain value in each template position. For an enum, try its
     /// admitted values in the actual URL, keeping each choice for repeated
@@ -1129,11 +1244,13 @@ fn has_fixed_dot_segment(url: &str) -> bool {
             Piece::Variable(_) => "x",
         })
         .collect();
-    shape.split('/').skip(1).any(|segment| {
-        [".", "..", "%2e", ".%2e", "%2e.", "%2e%2e"]
-            .iter()
-            .any(|dot| segment.eq_ignore_ascii_case(dot))
-    })
+    shape.split('/').skip(1).any(dot_segment)
+}
+
+fn dot_segment(segment: &str) -> bool {
+    [".", "..", "%2e", ".%2e", "%2e.", "%2e%2e"]
+        .iter()
+        .any(|dot| segment.eq_ignore_ascii_case(dot))
 }
 
 fn has_unsendable_literal(url: &str) -> bool {

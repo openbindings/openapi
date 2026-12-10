@@ -10,7 +10,7 @@ use openbindings::{JsonKind, JsonRef};
 use std::{borrow::Cow, collections::BTreeSet};
 
 /// The Path Item method fields a binding's `method` names.
-const METHODS: [&str; 8] = [
+pub(crate) const METHODS: [&str; 8] = [
     "get", "put", "post", "delete", "options", "head", "patch", "trace",
 ];
 /// The native request's members, which a member map mirrors.
@@ -128,6 +128,9 @@ impl BindingData<'_> {
         {
             return Some(("member-map-unusable", said, remedy));
         }
+        if let Some((said, remedy)) = self.rest_body_mismatch(profile) {
+            return Some(("member-map-unusable", said, remedy));
+        }
         if let Some(said) = self.unmatched_response(profile) {
             return Some((
                 "response-media-unmatched",
@@ -163,6 +166,35 @@ impl BindingData<'_> {
             )),
             Some(_) => None,
         }
+    }
+
+    pub(crate) fn rest_body_mismatch(
+        &self,
+        profile: &crate::analysis::Profile,
+    ) -> Option<(Message, Remedy)> {
+        if !matches!(Slot::read(self.input?.get("body")?, true), Some(Slot::Rest)) {
+            return None;
+        }
+        let body = profile.body.as_ref()?;
+        let (sent, _) = body.elect(self.media)?;
+        let reason = match crate::media::Media::parse(sent)?.row() {
+            crate::media::Row::Text => Message::from("a text media type sends a string (OA31-073). To send text, name one input member in the body slot and let that member supply a string."),
+            crate::media::Row::Other => Message::default().value(crate::stop::quoted(sent)).fixed(" takes a Base64 string (OA31-073). To send those bytes, name one input member in the body slot and let that member supply a canonical Base64 string."),
+            _ => return None,
+        };
+        let mut message =
+            Message::from("The binding's body slot \"*\" gathers an object (OA31-043), and ")
+                .part(&reason);
+        let remedy = if let Some(media) = body.object_json_media() {
+            message = message
+                .fixed(" To send the gathered object, set the binding's media to ")
+                .value(crate::stop::quoted(media))
+                .fixed(".");
+            Remedy::binding_data("/media")
+        } else {
+            Remedy::binding_data("/input/body")
+        };
+        Some((message, remedy.stated()))
     }
 }
 

@@ -277,3 +277,355 @@ async fn a_direct_rename_also_applies_to_an_authored_output_map() {
         "{result}"
     );
 }
+
+#[tokio::test]
+async fn a_reference_move_updates_the_operation_and_keeps_both_component_names() {
+    use openbindings_invocation::OperationRequest;
+    use openbindings_openapi::transport::{
+        BodyState, HeaderDelivery, HostCapabilities, PreparedRequest, Provenance, ResponseInput,
+        TransportResult, UploadState,
+    };
+    use openbindings_openapi::{Cancellation, Header};
+
+    let reference = |name| json!({"$ref": format!("#/components/schemas/{name}")});
+    let shapes = [
+        ("", json!(null)),
+        ("/items", json!({"type":"array","items":null})),
+        ("/allOf/1", json!({"allOf":[{"type":"object"},null]})),
+        ("/anyOf/0", json!({"anyOf":[null,{"type":"null"}]})),
+        (
+            "/properties/record",
+            json!({"type":"object","properties":{"record":null}}),
+        ),
+    ];
+    let plain =
+        json!({"type":"object","required":["data"],"properties":{"data":{"type":"string"}}});
+    let geo = json!({"type":"object","required":["geometry"],"properties":{"geometry":{"type":"string"}}});
+    let provider = OpenApi::default();
+    for (shape_pointer, shape) in shapes {
+        let with = |name| {
+            let mut schema = shape.clone();
+            *schema.pointer_mut(shape_pointer).unwrap() = reference(name);
+            schema
+        };
+        // Start from each layout: only the operation, either component used
+        // elsewhere, and both components used elsewhere.
+        for (uses_plain, uses_geo) in [(false, false), (true, false), (false, true), (true, true)] {
+            for change in ["publisher", "responseMedia", "media"] {
+                let request = change == "media";
+                let method = if request { "post" } else { "get" };
+                let mut op = operation(
+                    "target",
+                    if request {
+                        json!({"type":"boolean"})
+                    } else {
+                        with("Plain")
+                    },
+                );
+                let alternate_media = json!({"schema":with("Geo")});
+                if request {
+                    op["requestBody"] = json!({"required":true,"content":{
+                        "application/json":{"schema":with("Plain")},
+                        "application/vnd.geo+json":alternate_media
+                    }});
+                } else if change == "responseMedia" {
+                    op["responses"]["200"]["content"]["application/vnd.geo+json"] = alternate_media;
+                }
+                let mut paths = json!({"/x":{(method):op}});
+                for (keep, name) in [(uses_plain, "Plain"), (uses_geo, "Geo")] {
+                    if keep {
+                        paths[format!("/{name}")] = json!({"get":operation(name, reference(name))});
+                    }
+                }
+                let obi = interface(json!({
+                    "openapi":"3.1.2", "info":{"title":"Records","version":"1"},
+                    "servers":[{"url":"https://api.example.test"}],
+                    "components":{"schemas":{"Plain":plain,"Geo":geo}},
+                    "paths":paths
+                }));
+                let initial =
+                    sdk::pull_document(&provider, sdk::conformant(&obi.to_string()), "api")
+                        .await
+                        .unwrap();
+                let mut held: Value = serde_json_compat::from_str(&initial.text()).unwrap();
+                if change == "publisher" {
+                    held["sources"]["api"]["data"]["document"]["paths"]["/x"]["get"]["responses"]
+                        ["200"]["content"]["application/json"]["schema"] = with("Geo");
+                } else {
+                    held["bindings"]["target.api"]["data"][change] =
+                        json!("application/vnd.geo+json");
+                }
+                let result =
+                    sdk::pull_document(&provider, sdk::conformant(&held.to_string()), "api")
+                        .await
+                        .unwrap();
+                let report = sdk::result_json(&result.result);
+                let entries = report["report"]["existing"].as_array().unwrap();
+                let row = entries
+                    .iter()
+                    .find(|row| row["binding"] == "target.api")
+                    .unwrap();
+                let (side, prefix) = if request {
+                    ("input", "/properties/payload")
+                } else {
+                    ("output", "")
+                };
+                let pointer = format!("{prefix}{shape_pointer}/$ref");
+                assert_eq!(row["status"], "stale", "{change}, {pointer}: {report}");
+                assert_eq!(
+                    row["proposal"][side].pointer(&pointer),
+                    Some(&json!("#/schemas/Geo")),
+                    "{report}"
+                );
+                assert!(
+                    row["message"].as_str().unwrap().contains(&pointer),
+                    "{report}"
+                );
+                assert!(
+                    entries
+                        .iter()
+                        .filter(|e| e["schema"].is_string())
+                        .all(|e| e["status"] == "current"),
+                    "{report}"
+                );
+                if !uses_geo {
+                    assert_eq!(report["additions"]["schemas"]["Geo"], geo);
+                }
+
+                let mut applied: Value = serde_json_compat::from_str(&result.text()).unwrap();
+                applied["operations"]["target"][side] = row["proposal"][side].clone();
+                if let Some(data) = row["proposal"].get("data") {
+                    applied["bindings"]["target.api"]["data"] = data.clone();
+                }
+                let document = sdk::conformant(&applied.to_string());
+                let checked = sdk::pull_document(&provider, document.clone(), "api")
+                    .await
+                    .unwrap();
+                let checked = sdk::result_json(&checked.result);
+                assert!(
+                    checked["report"]["existing"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|e| e["status"] == "current"),
+                    "{checked}"
+                );
+
+                let value = json!({"geometry":"map"});
+                let value = match shape_pointer {
+                    "/items" => json!([value]),
+                    "/properties/record" => json!({"record":value}),
+                    _ => value,
+                };
+                let body = value.to_string();
+                let media = if change == "responseMedia" {
+                    "application/vnd.geo+json"
+                } else {
+                    "application/json"
+                };
+                let answer: std::sync::Arc<[u8]> = if request {
+                    b"true".as_slice().into()
+                } else {
+                    body.as_bytes().into()
+                };
+                let invoker = sdk::operations(provider.share(
+                    |prepared: PreparedRequest, cancel: Cancellation| {
+                        let body = body.clone();
+                        let answer = answer.clone();
+                        async move {
+                            prepared
+                                .invoke(
+                                    cancel,
+                                    &HostCapabilities::programmable(),
+                                    |wire, _| async move {
+                                        if request {
+                                            assert_eq!(
+                                                wire.body().unwrap().as_ref(),
+                                                body.as_bytes()
+                                            );
+                                            assert!(wire.headers().iter().any(|h| {
+                                                h.name().eq_ignore_ascii_case("content-type")
+                                                    && h.value() == b"application/vnd.geo+json"
+                                            }));
+                                        }
+                                        let mut response = ResponseInput::new(
+                                            200,
+                                            vec![Header::new("Content-Type", media)],
+                                            answer,
+                                            BodyState::Complete,
+                                            Provenance::Wire,
+                                        );
+                                        response.header_delivery = HeaderDelivery::Complete;
+                                        TransportResult {
+                                            upload: UploadState::Complete,
+                                            response: Some(response),
+                                            error_detail: None,
+                                        }
+                                    },
+                                )
+                                .await
+                        }
+                    },
+                ));
+                let input = if request {
+                    json!({"payload":value}).to_string()
+                } else {
+                    "{}".to_owned()
+                };
+                let (outputs, terminal) = sdk::operate(
+                    &invoker,
+                    OperationRequest::operation(document, "target"),
+                    &[&input],
+                )
+                .await;
+                terminal.unwrap();
+                assert_eq!(
+                    serde_json_compat::from_str::<Value>(&outputs[0]).unwrap(),
+                    if request { json!(true) } else { value }
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn pull_keeps_an_authored_schema_beside_an_annotated_alias() {
+    let provider = OpenApi::default();
+    let mut obi = interface(json!({
+        "openapi":"3.1.2","info":{"title":"Places","version":"1"},
+        "paths":{"/x":{"get":operation("x",json!({"$ref":"#/components/schemas/Geo"}))}},
+        "components":{"schemas":{"Geo":{"type":"string"}}}
+    }));
+    let pull = async |doc: &Value| {
+        sdk::pull_document(&provider, sdk::conformant(&doc.to_string()), "api")
+            .await
+            .unwrap()
+    };
+    obi = serde_json_compat::from_str(&pull(&obi).await.text()).unwrap();
+    obi["operations"]["x"]["output"] = json!({"$ref":"#/schemas/GeoSrc"});
+    obi["schemas"]["GeoSrc"] = json!({"type":"string","description":"My annotation"});
+    obi["schemas"]["Geo"] = json!({"type":"integer","description":"My schema"});
+    for (source_type, expected) in [
+        ("string", "current"),
+        ("integer", "stale"),
+        ("boolean", "stale"),
+    ] {
+        obi["sources"]["api"]["data"]["document"]["components"]["schemas"]["Geo"]["type"] =
+            json!(source_type);
+        let checked = pull(&obi).await;
+        let report = sdk::result_json(&checked.result);
+        let rows = report["report"]["existing"].as_array().unwrap();
+        assert!(
+            rows.iter()
+                .any(|r| r["schema"] == "GeoSrc" && r["status"] == expected),
+            "{report}"
+        );
+        assert!(rows.iter().all(|r| r["schema"] != "Geo"), "{report}");
+    }
+}
+
+#[tokio::test]
+async fn a_path_added_before_two_inline_schemas_keeps_their_numbers_and_contracts() {
+    let provider = OpenApi::default();
+    let read = |id, owner| {
+        operation(
+            id,
+            json!({"$ref":format!("#/components/schemas/{owner}/$defs/Item")}),
+        )
+    };
+    let pull = async |doc: &Value| {
+        sdk::pull_document(&provider, sdk::conformant(&doc.to_string()), "api")
+            .await
+            .unwrap()
+    };
+    let id = json!({"$ref":"#/components/schemas/Id"});
+    for (first, second) in [
+        (json!({"type":"integer"}), json!({"type":"string"})),
+        (
+            id.clone(),
+            json!({"allOf":[id],"description":"A wrapped identifier"}),
+        ),
+    ] {
+        let mut doc = interface(json!({
+            "openapi":"3.1.2","info":{"title":"Items","version":"1"},
+            "components":{"schemas":{"Id":{"type":"integer"},"A":{"$defs":{"Item":first}},"B":{"$defs":{"Item":second}}}},
+            "paths":{"/x":{"get":read("x","A")},"/y":{"get":read("y","B")}}
+        }));
+        doc = serde_json_compat::from_str(&pull(&doc).await.text()).unwrap();
+        doc["sources"]["api"]["data"]["document"]["paths"]["/a"] = json!({"get":read("a","B")});
+        let checked = pull(&doc).await;
+        let report = sdk::result_json(&checked.result);
+        assert!(
+            report["report"]["existing"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["status"] == "current"),
+            "{report}"
+        );
+        assert_eq!(
+            report["additions"]["operations"]["a"]["output"], doc["operations"]["y"]["output"],
+            "{report}"
+        );
+        assert!(report["additions"].get("schemas").is_none(), "{report}");
+    }
+}
+
+#[tokio::test]
+async fn a_conflicting_addition_does_not_offer_to_replace_an_unrelated_authored_schema() {
+    let mut doc = interface(json!({
+        "openapi":"3.1.2","info":{"title":"Places","version":"1"},
+        "paths":{"/x":{"get":operation("x",json!({"$ref":"#/components/schemas/Geo"}))}},
+        "components":{"schemas":{"Geo":{"type":"string"}}}
+    }));
+    doc["schemas"] = json!({"Geo":{"type":"integer","description":"My schema"}});
+    let checked = sdk::pull_document(
+        &OpenApi::default(),
+        sdk::conformant(&doc.to_string()),
+        "api",
+    )
+    .await
+    .unwrap();
+    let result = sdk::result_json(&checked.result);
+    assert!(
+        result["report"]["existing"].as_array().unwrap().is_empty(),
+        "{result}"
+    );
+    assert_eq!(
+        result["report"]["omitted"][0]["reasonCode"],
+        "openbindings.openapi.schema-conflict"
+    );
+}
+
+#[tokio::test]
+async fn moving_the_last_reference_to_a_directional_component_changes_the_binding() {
+    let provider = OpenApi::default();
+    let mut doc = interface(json!({
+        "openapi":"3.1.2","info":{"title":"Items","version":"1"},
+        "components":{"schemas":{
+            "Old":{"type":"object","properties":{"secret":{"type":"string","writeOnly":true}}},
+            "New":{"type":"boolean"}
+        }},
+        "paths":{"/x":{"get":operation("x",json!({"$ref":"#/components/schemas/Old"}))}}
+    }));
+    let pull = async |doc: &Value| {
+        sdk::pull_document(&provider, sdk::conformant(&doc.to_string()), "api")
+            .await
+            .unwrap()
+    };
+    doc = serde_json_compat::from_str(&pull(&doc).await.text()).unwrap();
+    assert_eq!(
+        doc["operations"]["x"]["output"]["$ref"],
+        "#/schemas/Old-Output"
+    );
+    doc["sources"]["api"]["data"]["document"]["paths"]["/x"]["get"] =
+        operation("x", json!({"$ref":"#/components/schemas/New"}));
+    let checked = pull(&doc).await;
+    let result = sdk::result_json(&checked.result);
+    let row = &result["report"]["existing"][0];
+    assert_eq!(row["status"], "stale", "{result}");
+    assert_eq!(
+        row["proposal"]["output"]["$ref"], "#/schemas/New",
+        "{result}"
+    );
+}

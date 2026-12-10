@@ -1215,6 +1215,12 @@ context challenge appear in its schema.
 | `implementationLimit` | Path to a host-adjustable member of `Options`, such as `limits.body_bytes`. |
 | `implementation` | Feature or representation that requires support from the implementation, including fixed implementation bounds. |
 | `service` | Part of the destination, exchange, or response to check with the service. For an unmapped final status, the target names the response's status and any content sent. A redirect that dropped a credential can be the target instead. |
+| `retry` | Request that can be sent again after dispatch without a response. |
+
+When `OpenApiDiagnostic::redirect_not_sent()` is true, the earlier request was sent.
+Read the redirect status and origins from `response()`. A host that stopped the next
+hop can explain its decision. The optional `transport_detail()` contains the
+transport's own text and can contain sensitive values.
 
 An empty JSON Pointer identifies the root of the indicated value. A pointer may
 identify a member that must be supplied.
@@ -2042,12 +2048,25 @@ verdict in either applicable direction is `breaking`. Identity comparisons follo
 comparison profile's identical mode with the source
 puller's reference rule: a reference to a relocated key, spelled the same at the same
 place on both sides, is a leaf, so a change behind it is reported once, at the schema's
-own entry; every other reference is followed. When corresponding references show that a
-source schema is held under another name, a proposal keeps the document's reference and
-reports the schema change once under that name. If the references give competing names or
-shapes, the report leaves that change `unassessed` (`schema-reference-ambiguous`). An
-addition, or a proposal carrying an input
-or output, relies on every key the schemas it carries reach. A binding judged without
+own entry. Every other reference is followed. Pull assigns schema names for the whole
+report before judging bindings and offering additions. An unchanged contract can keep
+its held schema name even when the publisher trades names, reuses a name, or adds a
+path that changes generated numbers. When corresponding references establish a name
+the author chose, a proposal keeps that name and reports the schema change there.
+Competing names or shapes leave the change `unassessed` (`schema-reference-ambiguous`).
+When a schema reference change could change a contract that shares the operation slot and
+pull cannot establish that the edit works for both, the binding is `unassessed` (`operation-contract-shared`).
+Pull updates a held schema in place when every binding that reaches it still
+uses its source counterpart. A binding whose endpoint the source no longer
+declares has no counterpart and does not count. A reference may move within a contract and keep
+using the same name. If a name changes hands, pull keeps the held schema for
+its old readers and gives the replacement a free name. A binding whose schema
+change is unassessed keeps its held contract. Applying a single entry can
+leave a binding with only part of a publisher's update. The next check reports
+a remaining contract difference as stale.
+
+An addition or a proposal carrying an input or output relies on every key the
+schemas it carries reach. A binding judged without
 such a proposal, or one realizing an existing operation, relies only on the keys its
 comparison kept as leaves, and a listed entry's comparison may rely on further keys in
 turn. So a document holding the source's `Item` as `WarehouseItem`, beside an `Item` of

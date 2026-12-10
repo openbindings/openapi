@@ -9,11 +9,21 @@ use std::{error::Error, fmt};
 #[derive(Debug)]
 pub struct OpenApiDiagnostic {
     reason: Reason,
+    stopped_hop: Option<StoppedHop>,
     pub(crate) response_reason: Option<crate::ResponseReason>,
     pub(crate) json_parse_position: Option<crate::JsonParsePosition>,
     pub(crate) response: Option<ResponseDiagnostics>,
     pub(crate) cause: Option<Box<Diagnostic>>,
     pub(crate) limit: Option<&'static str>,
+}
+
+// Transport detail can contain private data. Display and Debug leave it to the host.
+struct StoppedHop(Option<Box<str>>);
+
+impl fmt::Debug for StoppedHop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("StoppedHop")
+    }
 }
 
 #[derive(Debug)]
@@ -27,6 +37,7 @@ impl OpenApiDiagnostic {
         Self {
             reason: Reason::Failure(remedy.render(sentence), remedy),
             cause: None,
+            stopped_hop: None,
             response: None,
             response_reason: None,
             json_parse_position: None,
@@ -34,7 +45,24 @@ impl OpenApiDiagnostic {
         }
     }
 
-    pub(crate) fn not_dispatched(outcome: &crate::Outcome, first_request: bool) -> Self {
+    pub(crate) fn not_dispatched(
+        outcome: &crate::Outcome,
+        first_request: bool,
+        previous_redirect: Option<ResponseDiagnostics>,
+    ) -> Self {
+        if !first_request {
+            let mut why = Self::failure(
+                Message::from(
+                    "The transport did not send the redirect request. The earlier request was already sent. See the transport refusal for details.",
+                ),
+                Remedy::implementation("the transport refusal").stated(),
+            );
+            why.stopped_hop = Some(StoppedHop(outcome.host_error_detail().map(Into::into)));
+            why.limit = outcome.error().and_then(client_limit);
+            why.cause = outcome.error().cloned().map(Box::new);
+            why.response = previous_redirect;
+            return why;
+        }
         let sentence = match outcome.error() {
             Some(cause) => {
                 let cause = client_message(cause);
@@ -48,27 +76,27 @@ impl OpenApiDiagnostic {
             || Remedy::implementation("dispatch diagnostics"),
             |cause| transport_remedy(cause, false),
         );
-        let mut why = if first_request {
-            let mut refusal = Refusal::new("transport-refused", sentence, remedy);
-            if outcome.error().is_some_and(|cause| {
-                matches!(
-                    cause.code(),
-                    crate::diagnostics::Code::CredentialOrigin
-                        | crate::diagnostics::Code::InvalidDestination
-                )
-            }) {
-                refusal.set_class(crate::RefusalClass::CannotBeSent);
-            }
-            refusal.into()
-        } else {
-            Self::failure(sentence, remedy)
-        };
+        let mut refusal = Refusal::new("transport-refused", sentence, remedy);
+        if outcome.error().is_some_and(|cause| {
+            matches!(
+                cause.code(),
+                crate::diagnostics::Code::CredentialOrigin
+                    | crate::diagnostics::Code::InvalidDestination
+            )
+        }) {
+            refusal.set_class(crate::RefusalClass::CannotBeSent);
+        }
+        let mut why = Self::from(refusal);
         why.limit = outcome.error().and_then(client_limit);
         why.cause = outcome.error().cloned().map(Box::new);
         why
     }
 
-    pub(crate) fn exchange(outcome: &crate::Outcome, redirect: Option<Diagnostic>) -> Option<Self> {
+    pub(crate) fn exchange(
+        outcome: &crate::Outcome,
+        redirect: Option<Diagnostic>,
+        safe_to_resend: bool,
+    ) -> Option<Self> {
         use crate::transport::BodyState;
         let cause = redirect.or_else(|| outcome.error().cloned()).or_else(|| {
             // This read returns the client's incomplete-body reason before any parsing.
@@ -83,7 +111,14 @@ impl OpenApiDiagnostic {
         })?;
         // Native transport details are untrusted text. Only its fixed categories
         // identify a cause we can describe to a person.
+        let retry = safe_to_resend
+            && outcome.status().is_none()
+            && outcome.dispatch() == crate::transport::DispatchEvidence::Dispatched
+            && cause.code() == crate::diagnostics::Code::TransportFailure;
         let sentence = match outcome.host_error_detail() {
+            Some("connection closed before a response was received") if retry => {
+                "The connection closed before a response was received.".into()
+            }
             Some("DNS resolution failed") => {
                 "DNS resolution failed before the transport sent the request.".into()
             }
@@ -132,6 +167,7 @@ impl OpenApiDiagnostic {
                 "the connection closed before the whole body arrived"
                 | "response body delivery failed",
             ) => Remedy::service("the response body delivery"),
+            _ if retry => Remedy::retry("the request"),
             _ => transport_remedy(&cause, true),
         };
         let mut why = Self::failure(sentence, remedy);
@@ -193,6 +229,18 @@ impl OpenApiDiagnostic {
         self.json_parse_position
     }
 
+    /// Whether the next redirect request stopped before dispatch. In that case
+    /// `response()` describes the redirect that was followed.
+    pub fn redirect_not_sent(&self) -> bool {
+        self.stopped_hop.is_some()
+    }
+
+    /// The transport's own detail for an undispatched redirect hop, if supplied.
+    /// It is untrusted and can contain sensitive data.
+    pub fn transport_detail(&self) -> Option<&str> {
+        self.stopped_hop.as_ref()?.0.as_deref()
+    }
+
     /// Facts about the response that ended the call (OA31-134).
     pub fn response(&self) -> Option<&ResponseDiagnostics> {
         self.response.as_ref()
@@ -208,6 +256,7 @@ impl From<Refusal> for OpenApiDiagnostic {
             response_reason: None,
             json_parse_position: None,
             cause: None,
+            stopped_hop: None,
         }
     }
 }

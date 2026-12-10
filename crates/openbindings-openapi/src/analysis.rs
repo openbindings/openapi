@@ -927,6 +927,52 @@ impl Prepared {
         let i = self.index[at];
         Some((i, &self.units[i]))
     }
+
+    /// The explanation for an absent method at a declared Paths key.
+    pub fn missing_method(
+        &self,
+        path: &str,
+        method: &str,
+    ) -> Option<(crate::Message, crate::Remedy)> {
+        let local = self.document.root().get("paths")?.get(path)?;
+        let pointer = format!("/paths/{}", crate::request::pointer_token(path));
+        let resolved = self
+            .document
+            .protocol_at(&pointer, ReferenceKind::PathItem)
+            .and_then(|site| self.document.resolve_protocol(&site))
+            .ok();
+        if resolved.is_none() && local.get("$ref").is_some() {
+            return Some((
+                crate::Message::from("The Path Item reference for ")
+                    .value(crate::stop::quoted(path))
+                    .fixed(" does not resolve to a Path Item."),
+                crate::Remedy::description(format!("{pointer}/$ref")),
+            ));
+        }
+        let chain = resolved
+            .as_ref()
+            .map_or(std::slice::from_ref(&local), |item| item.chain.as_slice());
+        let mut methods = crate::binding::METHODS
+            .into_iter()
+            .filter(|method| chain.iter().any(|item| item.get(method).is_some()))
+            .peekable();
+        let mut message = crate::Message::from("The source declares path ")
+            .value(crate::stop::quoted(path))
+            .fixed(", which has no operation for method ")
+            .value(method)
+            .fixed(".");
+        if methods.peek().is_some() {
+            message.push_str(" The path declares ");
+            message.push(&crate::Message::join(
+                methods.map(|m| crate::Message::default().value(m)),
+                ", ",
+            ));
+            message.push_str(".");
+        } else {
+            message.push_str(" The path declares no methods.");
+        }
+        Some((message, crate::Remedy::binding_data("/method")))
+    }
     /// Each target's pointer, key and declared parameters, for comparing two analyses.
     #[cfg(test)]
     pub fn summary(&self) -> Vec<(String, Option<String>, Result<String, &'static str>)> {

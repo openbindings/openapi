@@ -2,6 +2,29 @@
 
 ## Working draft
 
+- A safe request whose connection closed before a response gets a retry remedy.
+  An undispatched redirect hop reports the earlier response and retains the
+  transport detail for the host (AL-144, AL-188).
+
+- A member map whose `body: "*"` gathers an object for text or octet content
+  reports the required string representation and a usable map or media repair (AL-191).
+
+- When server variables form a dot segment or introduce a space in a path,
+  the refusal names the parser's change and the contributing variables (AL-192).
+
+- A missing method at a declared path points to the binding's `method` and
+  lists the path's declared methods. An unresolved Path Item reference points
+  to the description (AL-190).
+
+- Checks repeat the notice for an optional request body that pull left out,
+  including its reason and remedy (AL-218).
+
+- Pull updates schemas in place when their held readers still use them, even
+  when those readers reach several changed schemas. It allocates fresh names
+  for conflicting replacements and keeps the held contracts of unassessed
+  bindings. A check after applying a single entry reports any remaining
+  contract changes (AL-202, AL-177).
+
 - Pin openapi-client to `e2cf02d` so YAML indentation diagnostics name the tab’s line and column (AL-130, openapi-client#116).
 
 - Pull names an unread schema resource when it prevents judgment of a held
