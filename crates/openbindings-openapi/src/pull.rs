@@ -2286,7 +2286,10 @@ impl<'a> Pull<'a> {
                         if keep_media { data.media } else { chosen },
                     ),
                 )?;
-                Some(JsonValue::parse(fixed).map_err(limit)?)
+                Some(
+                    JsonValue::parse_with_limits(fixed, crate::admitted_json_limits())
+                        .map_err(limit)?,
+                )
             }
             targets::Identity::Template | targets::Identity::OperationId => {
                 let (path, method) = unit.target();
@@ -2711,7 +2714,8 @@ Remedy::binding_data("/responseMedia"),
             None
         } else {
             repair(&moves).filter(|fixed| {
-                let Ok(value) = JsonValue::parse(fixed) else {
+                let Ok(value) = JsonValue::parse_with_limits(fixed, crate::admitted_json_limits())
+                else {
                     return false;
                 };
                 BindingData::read(value.view()).is_ok_and(|data| {
@@ -2977,13 +2981,15 @@ Remedy::binding_data("/responseMedia"),
         };
         through::charge(&self.sides, offered.len() + held.len())?;
         let parse = |text: &str| {
-            JsonValue::parse(text.as_bytes()).map_err(|_| {
-                Error::new(
-                    ErrorKind::Limit,
-                    "pull-result-limit",
-                    crate::Remedy::implementation_limit("result_bytes"),
-                )
-            })
+            JsonValue::parse_with_limits(text.as_bytes(), crate::admitted_json_limits()).map_err(
+                |_| {
+                    Error::new(
+                        ErrorKind::Limit,
+                        "pull-result-limit",
+                        crate::Remedy::implementation_limit("result_bytes"),
+                    )
+                },
+            )
         };
         let mut offered = parse(&offered)?;
         let held = self.original.schema(parse(&held)?);
@@ -3105,7 +3111,7 @@ Remedy::binding_data("/responseMedia"),
             };
             through::charge(&self.sides, old.len().saturating_add(new.len()))?;
             let parse = |s: String| {
-                JsonValue::parse(s).map_err(|_| {
+                JsonValue::parse_with_limits(s, crate::admitted_json_limits()).map_err(|_| {
                     Error::new(
                         ErrorKind::Limit,
                         "pull-result-limit",
@@ -4680,7 +4686,8 @@ fn stale_said(
 ) -> String {
     let mut said = Vec::new();
     if let Some(data) = &proposal.data
-        && let Ok(new) = JsonValue::parse(data.as_bytes())
+        && let Ok(new) =
+            JsonValue::parse_with_limits(data.as_bytes(), crate::admitted_json_limits())
     {
         said.push(data_changes(raw, new.view(), identity));
         for (name, choice) in part_entries(raw.get("partMedia")) {
@@ -4715,7 +4722,8 @@ fn stale_said(
         ("output", &proposal.output, operation.output()),
     ] {
         if let Some(schema) = schema
-            && let Ok(new) = JsonValue::parse(schema.as_bytes())
+            && let Ok(new) =
+                JsonValue::parse_with_limits(schema.as_bytes(), crate::admitted_json_limits())
         {
             said.push(schema_changes(side, existing.as_ref(), new.view(), control));
         }
@@ -5196,7 +5204,7 @@ fn meaningful(data: JsonRef<'_>, media: bool, response_media: bool) -> Result<Js
         out.push_str(member.value.text());
     }
     out.push('}');
-    JsonValue::parse(out).map_err(|_| {
+    JsonValue::parse_with_limits(out, crate::admitted_json_limits()).map_err(|_| {
         Error::new(
             ErrorKind::Limit,
             "result-limit",
@@ -5315,7 +5323,9 @@ fn changes_part_projection(
     let Some(body) = &profile.body else {
         return false;
     };
-    let Ok(authored) = JsonValue::parse(part_media_data(parts).text()) else {
+    let Ok(authored) =
+        JsonValue::parse_with_limits(part_media_data(parts).text(), crate::admitted_json_limits())
+    else {
         return true;
     };
     let original = body.projected(media);
@@ -5472,9 +5482,9 @@ fn wire(
         (media, _) => media,
     };
     let formats = crate::formats::proposed(profile, media, data.array_format, &mut Vec::new());
-    let formatted = formats
-        .as_ref()
-        .and_then(|value| JsonValue::parse(value.text()).ok());
+    let formatted = formats.as_ref().and_then(|value| {
+        JsonValue::parse_with_limits(value.text(), crate::admitted_json_limits()).ok()
+    });
     changed |= match (raw.get("arrayFormat"), formatted.as_ref()) {
         (Some(old), Some(new)) => old.to_owned().semantic_eq(new) != Some(true),
         (None, None) => false,
@@ -5530,7 +5540,8 @@ fn wire(
 
 /// Check a proposed repair under the same binding and target rules as invocation.
 fn checked_repair(data: &str, profile: &analysis::Profile) -> Result<JsonValue, (Message, Remedy)> {
-    let value = JsonValue::parse(data).map_err(|error| {
+    let limits = crate::admitted_json_limits();
+    let value = JsonValue::parse_with_limits(data, limits).map_err(|error| {
         let setting = match error.code() {
             "byte-limit" => "JsonLimits.max_bytes",
             "depth-limit" => "JsonLimits.max_depth",
@@ -5542,7 +5553,6 @@ fn checked_repair(data: &str, profile: &analysis::Profile) -> Result<JsonValue, 
                 );
             }
         };
-        let limits = openbindings::JsonLimits::default();
         let (maximum, unit) = match setting {
             "JsonLimits.max_bytes" => (limits.max_bytes, " bytes of JSON"),
             "JsonLimits.max_depth" => (limits.max_depth, " nested JSON containers"),

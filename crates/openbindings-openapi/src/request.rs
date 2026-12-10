@@ -550,7 +550,8 @@ pub(crate) fn mapped<'a>(
         }
         text.push('}');
         native.body = Some(Body::Rest(
-            JsonValue::parse(text).map_err(|_| not_native())?,
+            JsonValue::parse_owned_with_limits(text.into_bytes(), crate::admitted_json_limits())
+                .map_err(|_| not_native())?,
         ));
     }
     Ok(native)
@@ -1881,6 +1882,16 @@ mod tests {
     }
     fn p(location: &str, name: &str, value: &str) -> (String, String, String) {
         (location.into(), name.into(), value.into())
+    }
+
+    #[test]
+    fn a_gathered_body_preserves_the_hosts_admitted_depth() {
+        let depth = openbindings::JsonLimits::default().max_depth;
+        let text = format!(r#"{{"field":{}0{}}}"#, "[".repeat(depth), "]".repeat(depth));
+        let input = JsonValue::parse_with_limits(&text, crate::admitted_json_limits()).unwrap();
+        let map = JsonValue::parse(r#"{"body":"*"}"#).unwrap();
+        let request = mapped(map.view(), Some(&input), &Limits::default()).unwrap();
+        assert_eq!(request.body.unwrap().text(), text);
     }
 
     #[test]
