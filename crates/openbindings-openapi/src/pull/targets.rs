@@ -17,6 +17,7 @@ pub(super) enum Bound {
     Target(usize, Identity),
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Identity {
     Exact,
     Template,

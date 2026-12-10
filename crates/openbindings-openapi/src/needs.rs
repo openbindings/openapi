@@ -108,7 +108,7 @@ impl Needs {
                 .split_once('#')
                 .map_or(uri.clone(), |(_, fragment)| format!("{uri}#{fragment}"));
             Message::from("The reference ")
-                .value(crate::stop::quoted(&full))
+                .value(crate::stop::quoted(&display_uri(&full)))
                 .fixed(" at ")
                 .value(pointer)
                 .fixed(" needs a resource the source did not supply (OA31-016, OA31-020).")
@@ -117,8 +117,7 @@ impl Needs {
             if !resource.is_empty() {
                 self.resources.insert(without_userinfo(resource));
             }
-            let spelling = without_userinfo(spelling);
-            let quoted = crate::stop::quoted(&spelling);
+            let quoted = crate::stop::quoted(&display_uri(spelling));
             Message::from("The relative reference ")
                 .value(quoted)
                 .fixed(" at ")
@@ -126,7 +125,7 @@ impl Needs {
                 .fixed(" has no base (OA31-020).")
         } else {
             Message::from("The reference ")
-                .value(crate::stop::quoted(&without_userinfo(spelling)))
+                .value(crate::stop::quoted(&display_uri(spelling)))
                 .fixed(" at ")
                 .value(pointer)
                 .fixed(" could not be resolved.")
@@ -173,7 +172,7 @@ impl Needs {
         {
             self.fact(
                 Message::from("The reference ")
-                    .value(crate::stop::quoted(spelling))
+                    .value(crate::stop::quoted(&display_uri(spelling)))
                     .fixed(" at ")
                     .value(pointer)
                     .fixed(concat!(
@@ -190,11 +189,11 @@ impl Needs {
         {
             self.fact(
                 Message::from("The enclosing $id sets the reference base to ")
-                    .value(crate::stop::quoted(&without_userinfo(base)))
+                    .value(crate::stop::quoted(&display_uri(base)))
                     .fixed(". The reference at ")
                     .value(pointer)
                     .fixed(" resolves to ")
-                    .value(crate::stop::quoted(&without_userinfo(&full)))
+                    .value(crate::stop::quoted(&display_uri(&full)))
                     .fixed(", where no schema was found (OA31-019)."),
             );
         } else {
@@ -293,6 +292,37 @@ pub(crate) fn without_userinfo(uri: &str) -> String {
         }
         None => uri.to_owned(),
     }
+}
+
+/// A URI for a diagnostic. Query names and delimiters stay visible, and the fragment
+/// keeps identifying the referenced declaration. Never use this spelling to load a resource.
+pub(crate) fn display_uri(uri: &str) -> String {
+    let uri = without_userinfo(uri);
+    let (address, fragment) = uri.split_once('#').unwrap_or((&uri, ""));
+    let Some((prefix, query)) = address.split_once('?') else {
+        return uri;
+    };
+    let mut masked = String::from(prefix);
+    masked.push('?');
+    for pair in query.split_inclusive(['&', ';']) {
+        let delimiter = pair.ends_with(['&', ';']);
+        let value = &pair[..pair.len() - usize::from(delimiter)];
+        if let Some((name, _)) = value.split_once('=') {
+            masked.push_str(name);
+            masked.push('=');
+        }
+        if !value.is_empty() {
+            masked.push_str("<masked>");
+        }
+        if delimiter {
+            masked.push(char::from(pair.as_bytes()[pair.len() - 1]));
+        }
+    }
+    if address.len() < uri.len() {
+        masked.push('#');
+        masked.push_str(fragment);
+    }
+    masked
 }
 
 /// What the declarations a target depends on (OA31-023) need: its parameters at both

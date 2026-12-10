@@ -3273,7 +3273,7 @@ async fn a_media_mismatch_uses_the_status_declaration_and_the_projected_outputs(
         let profile = format!(
             r#"Set responseMedia to "{declared}; profile=v2" and check the operation's output."#
         );
-        let undeclared = "The service sent a media type its description does not declare for this status. Changing the binding cannot supply that declaration (OA31-105). Declare this media type for the status so a binding can select it.";
+        let undeclared = "The service sent a media type its description does not declare for this status (OA31-105). Declare the type for this status in the description to select it with responseMedia. If you remove responseMedia to accept the reply, check the operation's output schema and the Accept header sent to the service.";
         for (path, status, selected, received, remedy) in [
             (
                 "same",

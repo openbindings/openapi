@@ -288,7 +288,12 @@ impl<T: Transport> InvocationFuture<'_, T> {
         let Some(selector) =
             response::declared_representation(received, &profile.responses, status)
         else {
-            return (response::ResponseReason::ResponseMediaUndeclared, "The service sent a media type its description does not declare for this status. Changing the binding cannot supply that declaration (OA31-105). Declare this media type for the status so a binding can select it".into(), Remedy::description(format!("{}/responses", unit.source_ref)).stated());
+            return (response::ResponseReason::ResponseMediaUndeclared, concat!(
+                "The service sent a media type its description does not declare for this status (OA31-105). ",
+                "Declare the type for this status in the description to select it with responseMedia. ",
+                "If you remove responseMedia to accept the reply, check the operation's output schema ",
+                "and the Accept header sent to the service"
+            ).into(), Remedy::description(format!("{}/responses", unit.source_ref)).stated());
         };
         let mut projector = crate::projection::Projector::new(
             &plan.prepared,
@@ -1130,6 +1135,7 @@ fn prepare_request<T>(
                 profile,
                 &data,
                 &options.limits,
+                Some(request),
             )
         })
         .transpose()?;
@@ -1257,6 +1263,7 @@ fn content<'p>(
     profile: &'p analysis::Profile,
     data: &BindingData<'p>,
     limits: &dynamic_openapi_client::Limits,
+    invocation: Option<&BindingRequest>,
 ) -> Result<(Cow<'p, str>, Sent, request::Totals), Stop> {
     if profile.trace {
         return Err(refused_because(
@@ -1280,6 +1287,14 @@ fn content<'p>(
         .as_ref()
         .ok_or_else(|| request::body_undeclared(what))?;
     let media = data.media;
+    if let Some((cause, remedy)) = declared.excluded_choice(media, profile.body_required) {
+        return Err(crate::stop::classified(
+            "body-unsendable",
+            cause,
+            crate::RefusalClass::Excluded,
+            remedy,
+        ));
+    }
     let (sent, mut form) = declared.elect(media).ok_or_else(|| {
         // An invalid declaration or a mismatched binding selector is unusable.
         // Without a selector, a supplied body can require a choice (OA31-033).
@@ -1401,6 +1416,16 @@ fn content<'p>(
                     .fixed(" to send this text."),
             );
         }
+        if parsed.row() == crate::media::Row::Text
+            && body.view().as_str().is_none()
+            && let Some(request) = invocation
+            && let Some(binding) = request.interface.binding(&request.binding)
+            && let Some((advice, action)) =
+                text_body_repair(&binding, data, declared, limits.reference_steps)
+        {
+            message.push(&advice);
+            remedy = action;
+        }
         let stop = crate::stop::classified("body-unsendable", message, why.reason.class, remedy);
         stop.with_limit(why.reason.limit)
     };
@@ -1443,6 +1468,105 @@ fn content<'p>(
         }
     };
     Ok((sent, content, totals))
+}
+
+/// Explain how to change representation when the held operation rules out string input.
+fn text_body_repair(
+    binding: &openbindings::Binding,
+    data: &BindingData<'_>,
+    declared: &crate::media::RequestMedia,
+    reference_steps: usize,
+) -> Option<(Message, Remedy)> {
+    let operation = binding.operation();
+    let input = operation.input()?;
+    let document = input.document().document().value();
+    let schema = input.json();
+    let input = local_body_schema(schema.view(), document, reference_steps);
+    let member = match data.input {
+        Some(map) => match crate::binding::Slot::read(map.get("body")?, true)? {
+            crate::binding::Slot::Member(name) => name,
+            _ => return None,
+        },
+        None => "body",
+    };
+    let body = local_body_schema(
+        input.get("properties")?.get(member)?,
+        document,
+        reference_steps,
+    );
+    let excludes_string = body.get("type").is_some_and(|types| {
+        types.as_str().is_some_and(|kind| kind != "string")
+            || types.elements().is_some_and(|mut types| {
+                types.all(|kind| kind.as_str().is_some_and(|kind| kind != "string"))
+            })
+    }) || body
+        .get("const")
+        .is_some_and(|value| value.kind() != openbindings::JsonKind::String)
+        || body
+            .get("enum")
+            .and_then(openbindings::JsonRef::elements)
+            .is_some_and(|mut values| {
+                values.all(|value| value.kind() != openbindings::JsonKind::String)
+            });
+    if !excludes_string {
+        return None;
+    }
+    let mut message =
+        Message::from(" The operation's input schema excludes a string for this body.");
+    let remedy = if let Some(media) = declared.usable_media(Some(crate::media::Row::Json)) {
+        message = message
+            .fixed(" Set the binding's media to ")
+            .value(quoted(media))
+            .fixed(" to send the value as JSON.");
+        Remedy::binding_data("/media")
+    } else {
+        Remedy::obi_document(format!(
+            "/operations/{}/input",
+            request::pointer_token(operation.key())
+        ))
+    };
+    message = if data.input.is_some() {
+        message
+            .fixed(" A pull of the source proposes string input for binding ")
+            .value(quoted(binding.key()))
+            .fixed(".")
+    } else {
+        message.fixed(" To use the text media, change the operation's input schema to admit a string in body and supply a string.")
+    };
+    Some((message, remedy.stated()))
+}
+
+/// Follow the document-local schema references used by pull to name a held body.
+fn local_body_schema<'a>(
+    mut schema: openbindings::JsonRef<'a>,
+    document: &'a JsonValue,
+    reference_steps: usize,
+) -> openbindings::JsonRef<'a> {
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..reference_steps {
+        if schema.get("$id").is_some()
+            || schema.get("$schema").is_some()
+            || !schema.members().is_some_and(|members| members.len() == 1)
+        {
+            break;
+        }
+        let Some(reference) = schema.get("$ref").and_then(openbindings::JsonRef::as_str) else {
+            break;
+        };
+        if !reference.starts_with('#') || !seen.insert(reference) {
+            break;
+        }
+        let Some(target) = fluent_uri::UriRef::parse(reference)
+            .ok()
+            .and_then(|uri| uri.fragment()?.decode().to_string().ok())
+            .filter(|pointer| pointer.starts_with("/schemas/"))
+            .and_then(|pointer| document.at(&pointer))
+        else {
+            break;
+        };
+        schema = target;
+    }
+    schema
 }
 
 fn request_media(sent: &str) -> Result<crate::media::Media, Stop> {
@@ -1591,7 +1715,7 @@ pub(crate) fn constant_defects<'d>(
                 ));
             }
             if let Some(body) = &constants.body {
-                totals.add(content(body, None, profile, data, &options.limits)?.2);
+                totals.add(content(body, None, profile, data, &options.limits, None)?.2);
             }
             (request::emitted(&constants, profile), totals)
         }

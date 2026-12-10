@@ -391,7 +391,8 @@ pub(crate) struct Projection {
     pub urlencoded: bool,
     pub legacy_binary: Vec<String>,
     pub body_reason: Option<String>,
-    pub notes: Vec<(&'static str, String)>,
+    pub notes: Vec<(&'static str, String, Option<crate::Remedy>)>,
+    pub request_media_note: Option<(String, crate::Remedy)>,
     pub input_notes: Vec<InputNote>,
     pub part_choices: Vec<crate::form::PartChoice>,
     /// The context guidance when a success response declares `Set-Cookie`.
@@ -404,9 +405,9 @@ pub(crate) struct Projection {
     /// required and the response view exposes, so that an output member map's member for
     /// one is always present.
     pub headers: BTreeSet<String>,
-    /// What the references the input, the output and the schemas they reach leave out
-    /// because they do not resolve here need.
-    pub needs: Needs,
+    /// What the unresolved references on each side need, including the schemas it reaches.
+    pub input_needs: Needs,
+    pub output_needs: Needs,
 }
 
 impl Projection {
@@ -651,6 +652,11 @@ impl<'a> Projector<'a> {
             projector.bases.insert(identity, key);
         }
         projector
+    }
+
+    /// Names claimed by the source, including components no operation reaches.
+    pub fn take_schema_names(&mut self) -> BTreeSet<String> {
+        std::mem::take(&mut self.names).into_keys().collect()
     }
 
     pub fn with_key_prefix(mut self, key_prefix: &'a str) -> Self {
@@ -1767,15 +1773,14 @@ impl<'a> Projector<'a> {
                 crate::stop::quoted(key)
             );
             self.charge(message.len())?;
-            notes.push(("response-key-ignored", message));
+            notes.push(("response-key-ignored", message, None));
         }
         for &index in &profile.distinct {
             let alternative = &profile.security[index];
-            if alternative
-                .defects
-                .iter()
-                .any(|defect| matches!(defect, analysis::Defect::Undefined30(_)))
-            {
+            if let Some(scheme) = alternative.defects.iter().find_map(|defect| match defect {
+                analysis::Defect::Undefined30(scheme) => Some(scheme),
+                _ => None,
+            }) {
                 let names = alternative
                     .schemes
                     .keys()
@@ -1791,17 +1796,26 @@ impl<'a> Projector<'a> {
                 let message =
                     format!("The security alternative {names} is unavailable because {defects}.");
                 self.charge(message.len())?;
-                notes.push(("security-alternative-unavailable", message));
+                let pointer = format!(
+                    "/components/securitySchemes/{}",
+                    crate::request::pointer_token(scheme)
+                );
+                notes.push((
+                    "security-alternative-unavailable",
+                    message,
+                    Some(crate::Remedy::description(pointer)),
+                ));
             }
         }
         for server in profile.servers.iter().filter(|s| s.relative_host()) {
             let message = format!(
                 "The server URL {} starts with a host name and resolves relative to the description location (OA31-090). It may be missing a scheme.",
-                crate::stop::quoted(&server.url)
+                server.quoted_url()
             );
             self.charge(message.len())?;
-            notes.push(("relative-server-url", message));
+            notes.push(("relative-server-url", message, None));
         }
+        let mut request_media_note = None;
         let mut body_octets = Vec::new();
         let mut urlencoded = false;
         let mut legacy_binary = Vec::new();
@@ -1942,8 +1956,8 @@ impl<'a> Projector<'a> {
                 && projected.is_some()
                 && let Some(note) = requested.election_note(written.as_deref(), index)
             {
-                self.charge(note.len())?;
-                notes.push(("request-media-chosen", note));
+                self.charge(note.0.len() + note.1.target().len())?;
+                request_media_note = Some(note);
             }
             urlencoded = row == Row::Form;
             if let Some(form) = &mut projected {
@@ -2107,7 +2121,7 @@ impl<'a> Projector<'a> {
                         if self.excludes_type(&schema.value, "string", ValueKind::String)? {
                             let message = "This media type sends the body as a string (OA31-073). The declared schema excludes strings.";
                             self.charge(message.len())?;
-                            notes.push(("text-body-type", message.into()));
+                            notes.push(("text-body-type", message.into(), None));
                         } else if let Some(keyword) = self.non_string_constraint(&schema.value)? {
                             own.omit(&keyword);
                         }
@@ -2187,7 +2201,7 @@ impl<'a> Projector<'a> {
                     crate::stop::quoted(&name)
                 );
                 self.charge(message.len())?;
-                notes.push(("parameter-bound-as-constant", message));
+                notes.push(("parameter-bound-as-constant", message, None));
             }
             locations[location].push((name, value));
         }
@@ -2263,7 +2277,7 @@ impl<'a> Projector<'a> {
                 );
                 self.charge(message.len())?;
                 losses.remove(DEFAULT_ONLY);
-                notes.push((DEFAULT_ONLY, message));
+                notes.push((DEFAULT_ONLY, message, None));
             }
         }
         if let ResponseChoice::Selected(media) = &response_choice {
@@ -2323,18 +2337,18 @@ impl<'a> Projector<'a> {
         };
         // What the references each side leaves out need, its own and those of the schemas
         // it reaches.
-        let mut needs = Needs::default();
-        for (input_side, emit) in [(true, &input_emit), (false, &output_emit)] {
-            needs.extend(&emit.needs);
+        let needs = |emit: &Emit| {
+            let mut needs = emit.needs.clone();
             for key in closure(emit.refs.iter().cloned(), &self.relocated) {
                 if let Some(relocated) = self.relocated.get(&key) {
                     needs.extend(&relocated.needs);
                 }
             }
-            if input_side {
-                needs.request_bundling();
-            }
-        }
+            needs
+        };
+        let mut input_needs = needs(&input_emit);
+        input_needs.request_bundling();
+        let output_needs = needs(&output_emit);
         let input = input.text();
         let output = output.map(|o| o.text());
         self.charge(
@@ -2362,11 +2376,13 @@ impl<'a> Projector<'a> {
             legacy_binary,
             body_reason,
             notes,
+            request_media_note,
             input_notes,
             part_choices,
             cookie_context,
             other_success_headers,
-            needs,
+            input_needs,
+            output_needs,
             content,
             headers,
         }))
@@ -3423,7 +3439,7 @@ impl<'a> Projector<'a> {
         d: &EffectiveOperationDescription,
         emit: &mut Emit,
         losses: &mut BTreeSet<&'static str>,
-        notes: &mut Vec<(&'static str, String)>,
+        notes: &mut Vec<(&'static str, String, Option<crate::Remedy>)>,
     ) -> Result<(ResponseChoice, Option<J>), Error> {
         let mut keys = BTreeMap::new();
         let mut typed_wildcard = true;
@@ -3469,7 +3485,7 @@ impl<'a> Projector<'a> {
                 crate::stop::quoted(range)
             );
             self.charge(message.len())?;
-            notes.push(("wildcard-response-json", message));
+            notes.push(("wildcard-response-json", message, None));
             let json = Media::parse("application/json").unwrap();
             let output = self.output(d, OutputMedia::Selected(&json), emit, losses)?;
             return Ok((ResponseChoice::Selected(json), output));
@@ -3518,7 +3534,7 @@ impl<'a> Projector<'a> {
                 crate::stop::quoted(&key)
             );
             self.charge(note.len())?;
-            notes.push(("response-media-chosen", note));
+            notes.push(("response-media-chosen", note, None));
         }
         let media = chosen.map_or(OutputMedia::All, OutputMedia::Selected);
         Ok((
@@ -3922,9 +3938,9 @@ mod tests {
             };
             let (without, _) = cost("string");
             let (with, notes) = cost("object");
-            let (_, message) = notes
+            let (_, message, _) = notes
                 .iter()
-                .find(|(code, _)| *code == "text-body-type")
+                .find(|(code, _, _)| *code == "text-body-type")
                 .unwrap();
             assert_eq!(with - without, message.len());
         }
