@@ -1358,12 +1358,19 @@ impl<'a> Pull<'a> {
                             let mut needs = projection.input_needs.clone();
                             needs.extend(&projection.output_needs);
                             if projection.losses.contains(&projection::BODY_LOSS) {
-                                needs.extend(&crate::needs::of_body(
+                                let body_needs = crate::needs::of_body(
                                     &self.prepared.document,
                                     &unit.operation,
                                     self.prepared.kind,
                                     self.control,
+                                )?;
+                                notices.push(body_loss_notice(
+                                    unit,
+                                    projection.body_reason.as_deref(),
+                                    &body_needs,
+                                    "code",
                                 )?);
+                                needs.extend(&body_needs);
                             }
                             needs
                         }
@@ -3358,6 +3365,22 @@ Remedy::binding_data("/responseMedia"),
                 }
                 // A schema left out, or an optional body none can be sent under, names
                 // what the references it depends on need.
+                if *code == projection::BODY_LOSS {
+                    let needs = crate::needs::of_body(
+                        &self.prepared.document,
+                        &unit.operation,
+                        self.prepared.kind,
+                        self.control,
+                    )?;
+                    entries.push(body_loss_notice(
+                        unit,
+                        body_reason.as_deref(),
+                        &needs,
+                        "reasonCode",
+                    )?);
+                    self.missing_files.extend(needs.resources);
+                    continue;
+                }
                 if matches!(
                     *code,
                     projection::DEFAULT_RESPONSE | projection::DEFAULT_ONLY
@@ -3370,23 +3393,11 @@ Remedy::binding_data("/responseMedia"),
                 }
                 let needs = match *code {
                     projection::SCHEMA_LOSS => Some(schema_needs.clone()),
-                    projection::BODY_LOSS => Some(crate::needs::of_body(
-                        &self.prepared.document,
-                        &unit.operation,
-                        self.prepared.kind,
-                        self.control,
-                    )?),
                     _ => None,
                 };
                 let mut message = projection::loss_message(code).to_owned();
                 if let Some(cause) = needs.as_ref().and_then(|n| n.sentence()) {
                     message = cause.into();
-                } else if *code == projection::BODY_LOSS
-                    && let Some(reason) = &body_reason
-                {
-                    message = format!(
-                        "{reason} Pull leaves the optional request content out of the operation's input."
-                    );
                 } else if *code == projection::HEADERS_LOSS
                     && let Some(context) = cookie_context
                 {
@@ -3429,28 +3440,6 @@ Remedy::binding_data("/responseMedia"),
                         }
                     })
                     .unwrap_or_else(|| match code {
-                        projection::BODY_LOSS
-                            if let Some(pointer) = needs.as_ref().and_then(|n| n.pointer()) =>
-                        {
-                            Remedy::description(pointer.to_owned())
-                        }
-                        projection::BODY_LOSS => unit
-                            .pull_profile()
-                            .ok()
-                            .and_then(|p| p.body.as_ref())
-                            .and_then(|body| {
-                                body.form_schema_issue(None)
-                                    .map(|issue| issue.remedy.clone())
-                                    .or_else(|| {
-                                        body.form_defect(None, None).map(|defect| defect.remedy)
-                                    })
-                            })
-                            .unwrap_or_else(|| {
-                                Remedy::description(format!(
-                                    "{}/requestBody/content",
-                                    unit.source_ref
-                                ))
-                            }),
                         projection::HEADERS_LOSS => {
                             if let Some(context) = cookie_context.filter(|_| !other_success_headers)
                             {
@@ -4723,6 +4712,55 @@ fn schema_changes(
         return format!("The operation gains an {side}.");
     };
     schema_differences(&format!("The operation's {side}"), old, new, control)
+}
+
+fn body_loss_notice(
+    unit: &analysis::Unit,
+    reason: Option<&str>,
+    needs: &crate::needs::Needs,
+    code_field: &'static str,
+) -> Result<Json, Error> {
+    let message = if let Some(cause) = needs.sentence() {
+        cause.into()
+    } else if let Some(reason) = reason {
+        format!("{reason} Pull leaves the optional request content out of the operation's input.")
+    } else {
+        projection::loss_message(projection::BODY_LOSS).to_owned()
+    };
+    let remedy = if let Some(uri) = needs.resources.first() {
+        let remedy = Remedy::resource(uri.clone());
+        if needs.bundling_requested() {
+            remedy.stated()
+        } else {
+            remedy
+        }
+    } else if let Some(pointer) = needs.pointer() {
+        Remedy::description(pointer.to_owned())
+    } else {
+        unit.pull_profile()
+            .ok()
+            .and_then(|p| p.body.as_ref())
+            .and_then(|body| {
+                body.form_schema_issue(None)
+                    .map(|issue| issue.remedy.clone())
+                    .or_else(|| body.form_defect(None, None).map(|defect| defect.remedy))
+            })
+            .unwrap_or_else(|| {
+                Remedy::description(format!("{}/requestBody/content", unit.source_ref))
+            })
+    };
+    let mut details = resource_details(needs);
+    if needs.omitted_constraint()
+        && let Some(pointer) = needs.pointer()
+    {
+        details.insert("declaration", text(pointer)?);
+    }
+    details.insert("remedy", Json::serde(&remedy.details()));
+    object(BTreeMap::from([
+        (code_field, text(&crate::qualified(projection::BODY_LOSS))?),
+        ("message", remedy_message(&message, &remedy)?),
+        ("details", object(details)?),
+    ]))
 }
 
 fn deprecation_notice(unit: &analysis::Unit, include_target: bool) -> Result<Json, Error> {

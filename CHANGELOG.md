@@ -2,6 +2,9 @@
 
 ## Working draft
 
+- Checks repeat the notice for an optional request body that pull left out,
+  including its reason and remedy (AL-218).
+
 - Pull keeps a name that both documents declare. When a request or response
   moves to another declared component, the binding proposes the reference and
   any newly needed schemas (AL-202, AL-177).

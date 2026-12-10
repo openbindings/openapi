@@ -749,3 +749,4 @@
 [782,"path-key-unusable \u00b7 a Paths key with a question mark is preserved in a pointer","path-key-unusable"]
 [783,"stale \u00b7 an unused component retains its own name when a combinator changes","stale"]
 [784,"stale \u00b7 a moved response reference uses the source component name","stale"]
+[785,"request-body-not-sendable \u00b7 a current binding repeats its optional body omission","request-body-not-sendable"]
