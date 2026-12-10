@@ -5831,7 +5831,9 @@ fn input_notice(
             crate::request::pointer_token(&note.name)
         ))
         .stated(),
-        "parameter-supplied-or-ignored" | "parameter-credential" => Remedy::binding_data("/input"),
+        "parameter-supplied-or-ignored" | "deep-object-reading" | "parameter-credential" => {
+            Remedy::binding_data("/input")
+        }
         "form-member-not-sendable" => {
             Remedy::implementation("the declared form member's serialization")
         }

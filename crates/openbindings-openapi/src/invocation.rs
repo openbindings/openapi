@@ -1890,12 +1890,7 @@ fn unbuildable(
             field,
             dynamic_openapi_client::ArrayFormat::Brackets,
         );
-        return crate::stop::classified(
-            "array-format-required",
-            message,
-            crate::RefusalClass::CannotBeSent,
-            remedy,
-        );
+        return crate::stop::refused_because("array-format-required", message, remedy);
     }
     let class = unbuildable_class(diagnostic.code(), diagnostic.reason());
     let remedy = match diagnostic.context() {

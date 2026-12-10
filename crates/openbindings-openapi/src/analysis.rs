@@ -2407,7 +2407,12 @@ fn profile(
                 },
             );
         }
-        if location == "path" && raw.get("content").is_none() {
+        if location == "path"
+            && raw.get("content").is_none()
+            && key_path.split('/').any(|segment| {
+                segment.strip_prefix('{').and_then(|s| s.strip_suffix('}')) == Some(name.as_str())
+            })
+        {
             let style = match style.as_deref() {
                 Some("label") => Style::Label,
                 Some("matrix") => Style::Matrix,
@@ -2872,6 +2877,33 @@ fn alternatives(
                             .and_then(|v| v.as_str().map(str::to_owned))
                             .unwrap_or_default(),
                     ));
+                    continue;
+                }
+                SecurityScheme::Unsupported { .. }
+                    if r.declaration
+                        .target
+                        .get("type")
+                        .is_some_and(|v| v.as_str() == Some("apiKey")) =>
+                {
+                    alternative.defective = true;
+                    alternative
+                        .schemes
+                        .insert(r.name.clone(), Family::Undefined);
+                    let target = &r.declaration.target;
+                    let name = target
+                        .get("name")
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_default();
+                    let header = target
+                        .get("in")
+                        .is_some_and(|v| v.as_str() == Some("header"));
+                    defects.push(if header && token(&name) {
+                        Defect::KeyHeader(r.name.clone(), name)
+                    } else if header {
+                        Defect::KeyHeaderName(r.name.clone(), name)
+                    } else {
+                        Defect::KeyName(r.name.clone())
+                    });
                     continue;
                 }
                 // OAS 3.0.4 defines no `mutualTLS` scheme, so under the 3.0 kind one is

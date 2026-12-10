@@ -1039,9 +1039,9 @@ pub async fn additional_admission(v30: bool) {
     base["components"]["securitySchemes"]["SecondToken"] = json!({"type":"http","scheme":"bearer"});
     base["paths"]["/items"]["get"]["security"] = json!([{"ServiceToken":[],"SecondToken":[]}]);
     let src = source(kind, &base.to_string());
-    let (result, pulled) = pull(&OpenApi::default(), src.alone("api"), "api").await;
-    assert!(offered(&pulled, "/items", "get").is_none());
-    assert!(omitted(&result).contains(&("/paths/~1items/get".to_owned(), "excluded".to_owned())));
+    let (_, pulled) = pull(&OpenApi::default(), src.alone("api"), "api").await;
+    // Both bearer names describe one Authorization field (OA31-098).
+    assert!(offered(&pulled, "/items", "get").is_some());
     let src = source(kind, text);
     for token in ["", " ", "bad\r\nheader"] {
         let mut c = context(&["PartnerKey"]);

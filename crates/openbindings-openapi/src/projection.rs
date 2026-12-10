@@ -2927,6 +2927,24 @@ impl<'a> Projector<'a> {
             let deep = declaration
                 .get("style")
                 .is_some_and(|s| s.as_str() == Some("deepObject"));
+            if deep && location == "query" {
+                let explode = declaration.get("explode").and_then(|v| v.as_bool());
+                let mut message = format!(
+                    "The query parameter {} uses deepObject. A primitive is sent under the parameter name (OA31-059).",
+                    crate::stop::quoted(param.name())
+                );
+                if explode != Some(true) {
+                    message.push_str(" Its object members use the exploded reading.");
+                }
+                self.charge(message.len())?;
+                notes.push(InputNote {
+                    code: "deep-object-reading",
+                    message,
+                    location,
+                    name: param.name().to_owned(),
+                    nested: None,
+                });
+            }
             let shape = if location == "cookie"
                 && let Some(schema) = &description
             {
