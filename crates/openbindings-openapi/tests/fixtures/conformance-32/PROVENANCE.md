@@ -1,7 +1,7 @@
 # Conformance corpus provenance
 
 These files come from `binding-specs/openapi-3.2/conformance/` at
-OpenBindings specification commit `15525c656611606f135eb6abdfea1977c62e9d14`.
+OpenBindings specification commit `b619eed276b6caf03900d30bd650bb383b8c040b`.
 
 | File | SHA-256 |
 | --- | --- |
