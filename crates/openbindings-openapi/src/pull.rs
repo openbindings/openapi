@@ -1463,10 +1463,21 @@ impl<'a> Pull<'a> {
                         notices.push(deprecation_notice(unit, true)?);
                     }
                     if let Some(Ok(projection)) = &self.projections[index] {
+                        let proposal = entry
+                            .get("proposal")
+                            .map(|json| {
+                                JsonValue::parse_with_limits(&json.0, crate::admitted_json_limits())
+                            })
+                            .transpose()
+                            .map_err(limit)?;
+                        let held = binding.data();
+                        let effective = proposal
+                            .as_ref()
+                            .and_then(|p| p.get("data"))
+                            .or_else(|| held.as_ref().map(JsonValue::view));
                         if let Ok(profile) = unit.pull_profile()
-                            && let Some(data) = binding.data()
-                            && let Ok(data) = BindingData::read(data.view())
-                            && let Some(map) = data.input
+                            && let Some(map) = effective.and_then(|data| data.get("input"))
+                            && map.kind() == JsonKind::Object
                             && !generated_map(map, projection, profile)
                             && let Some(notice) = self.unmapped_parameters(map, profile)?
                         {
@@ -1539,13 +1550,8 @@ impl<'a> Pull<'a> {
                             .iter()
                             .find(|(code, _, _)| *code == "response-media-chosen");
                         if (!projection.part_choices.is_empty() || response_note.is_some())
-                            && let Some(proposal) = entry.get("proposal")
+                            && let Some(proposal) = &proposal
                         {
-                            let proposal = JsonValue::parse_with_limits(
-                                &proposal.0,
-                                crate::admitted_json_limits(),
-                            )
-                            .map_err(limit)?;
                             let proposed = proposal.get("data");
                             let original = binding.data();
                             if let Some((code, message, remedy)) = response_note
