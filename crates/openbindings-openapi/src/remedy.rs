@@ -24,6 +24,8 @@ enum Kind {
     ImplementationLimit,
     Implementation,
     Service,
+    Retry,
+    Confirmation,
 }
 
 macro_rules! remedies {
@@ -46,6 +48,8 @@ impl Remedy {
         implementation_limit: ImplementationLimit,
         implementation: Implementation,
         service: Service,
+        retry: Retry,
+        confirmation: Confirmation,
     }
 
     pub(crate) fn resource(uri: impl AsRef<str>) -> Self {
@@ -70,6 +74,8 @@ impl Remedy {
             Kind::ImplementationLimit => "implementationLimit",
             Kind::Implementation => "implementation",
             Kind::Service => "service",
+            Kind::Retry => "retry",
+            Kind::Confirmation => "confirmation",
         }
     }
 
@@ -111,6 +117,8 @@ impl Remedy {
             Kind::ImplementationLimit => ("Reduce the work or raise ", "."),
             Kind::Implementation => ("Use an implementation that supports ", "."),
             Kind::Service => ("Check ", " with the service."),
+            Kind::Retry => ("You may send ", " again."),
+            Kind::Confirmation => ("Confirm ", "."),
         };
         if let Some(last) = cause.chars().last() {
             cause.push_str(if ".!?".contains(last) { " " } else { ". " });

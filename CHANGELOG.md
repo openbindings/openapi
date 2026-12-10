@@ -2,6 +2,10 @@
 
 ## Working draft
 
+- A safe request whose connection closed before a response gets a retry remedy.
+  A redirect that needs confirmation to resend a body reports that remedy with
+  the earlier response (AL-144, AL-188).
+
 - A member map whose `body: "*"` gathers an object for a text media type
   reports the unusable slot and names an available media or map repair (AL-191).
 

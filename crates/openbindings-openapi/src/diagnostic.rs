@@ -34,7 +34,25 @@ impl OpenApiDiagnostic {
         }
     }
 
-    pub(crate) fn not_dispatched(outcome: &crate::Outcome, first_request: bool) -> Self {
+    pub(crate) fn not_dispatched(
+        outcome: &crate::Outcome,
+        first_request: bool,
+        resend_redirect: Option<ResponseDiagnostics>,
+    ) -> Self {
+        // The transport can refuse the next hop before dispatch. Only treat its
+        // confirmation outcome as such when that hop would resend a body across origins.
+        if let Some(response) = resend_redirect
+            && let Some(detail) = outcome.host_error_detail()
+            && let Some(reason) = resend_confirmation(detail)
+        {
+            let mut why = Self::failure(
+                Message::from(reason).fixed(" The earlier request was already sent. Confirm resending the request body at a terminal, or correct the server address in the source or context server.baseUrl."),
+                Remedy::confirmation("resending the request body to the redirect origin").stated(),
+            );
+            why.cause = outcome.error().cloned().map(Box::new);
+            why.response = Some(response);
+            return why;
+        }
         let sentence = match outcome.error() {
             Some(cause) => {
                 let cause = client_message(cause);
@@ -68,7 +86,11 @@ impl OpenApiDiagnostic {
         why
     }
 
-    pub(crate) fn exchange(outcome: &crate::Outcome, redirect: Option<Diagnostic>) -> Option<Self> {
+    pub(crate) fn exchange(
+        outcome: &crate::Outcome,
+        redirect: Option<Diagnostic>,
+        safe_to_resend: bool,
+    ) -> Option<Self> {
         use crate::transport::BodyState;
         let cause = redirect.or_else(|| outcome.error().cloned()).or_else(|| {
             // This read returns the client's incomplete-body reason before any parsing.
@@ -83,7 +105,14 @@ impl OpenApiDiagnostic {
         })?;
         // Native transport details are untrusted text. Only its fixed categories
         // identify a cause we can describe to a person.
+        let retry = safe_to_resend
+            && outcome.status().is_none()
+            && outcome.dispatch() == crate::transport::DispatchEvidence::Dispatched
+            && cause.code() == crate::diagnostics::Code::TransportFailure;
         let sentence = match outcome.host_error_detail() {
+            Some("connection closed before a response was received") if retry => {
+                "The connection closed before a response was received.".into()
+            }
             Some("DNS resolution failed") => {
                 "DNS resolution failed before the transport sent the request.".into()
             }
@@ -132,6 +161,7 @@ impl OpenApiDiagnostic {
                 "the connection closed before the whole body arrived"
                 | "response body delivery failed",
             ) => Remedy::service("the response body delivery"),
+            _ if retry => Remedy::retry("the request"),
             _ => transport_remedy(&cause, true),
         };
         let mut why = Self::failure(sentence, remedy);
@@ -224,6 +254,25 @@ impl fmt::Display for OpenApiDiagnostic {
 impl Error for OpenApiDiagnostic {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         self.cause.as_deref().map(|cause| cause as _)
+    }
+}
+
+fn resend_confirmation(detail: &str) -> Option<&'static str> {
+    if detail.starts_with("redirect would resend the request body to ") {
+        Some("The redirect would resend the request body to another origin and needs confirmation.")
+    } else if detail.starts_with("redirect of the request body was declined; ") {
+        Some("Resending the request body to the redirect origin was declined.")
+    } else if detail.starts_with("terminal input ended; the earlier request to ") {
+        Some("Terminal input ended before confirming the resend to the redirect origin.")
+    } else if detail
+        .rsplit_once("; the earlier request to ")
+        .is_some_and(|(_, earlier)| earlier.ends_with(" was already sent"))
+    {
+        Some(
+            "Terminal confirmation to resend the request body to the redirect origin was unavailable.",
+        )
+    } else {
+        None
     }
 }
 

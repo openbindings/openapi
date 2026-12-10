@@ -226,6 +226,10 @@ pub struct InvocationFuture<'a, T: Transport> {
     hops: usize,
     /// Whether any followed redirect left the destination origin (OA31-115).
     left_origin: bool,
+    /// The response that asks the next hop to resend its body to another origin.
+    resend_redirect: Option<response::ResponseDiagnostics>,
+    /// Whether sending the invocation again could repeat an unsafe request.
+    unsafe_dispatched: bool,
     /// Number of credential schemes applied to the initial request.
     initial_credentials: usize,
     emitting: Option<Emit>,
@@ -493,13 +497,19 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                 // a redirect, the exchange fails.
                 if outcome.dispatch() == DispatchEvidence::NotDispatched {
                     let first = this.hops == 0;
-                    this.report(OpenApiDiagnostic::not_dispatched(&outcome, first));
+                    let resend_redirect = this.resend_redirect.take();
+                    this.report(OpenApiDiagnostic::not_dispatched(
+                        &outcome,
+                        first,
+                        resend_redirect,
+                    ));
                     break Poll::Ready(Err(if first {
                         InvocationError::refused()
                     } else {
                         InvocationError::execution_failed()
                     }));
                 }
+                this.unsafe_dispatched |= !this.safe;
                 let facts = || {
                     response::ResponseDiagnostics::of(
                         &sent,
@@ -516,6 +526,21 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                             break Poll::Ready(Err(InvocationError::cancelled()));
                         }
                         this.hops += 1;
+                        this.resend_redirect = if next.body().is_some()
+                            && let Ok(from) = url::Url::parse(sent.target())
+                            && let Ok(to) = url::Url::parse(next.target())
+                            && from.origin() != to.origin()
+                        {
+                            response::ResponseDiagnostics::of(&sent, &outcome, this.head, 0).map(
+                                |mut response| {
+                                    response.redirect_origin =
+                                        Some(to.origin().ascii_serialization());
+                                    response
+                                },
+                            )
+                        } else {
+                            None
+                        };
                         this.send(next);
                         continue;
                     }
@@ -548,7 +573,9 @@ impl<T: Transport> Future for InvocationFuture<'_, T> {
                         break Poll::Ready(Err(InvocationError::execution_failed()));
                     }
                     Err(redirect::End::Failed(cause)) => {
-                        if let Some(why) = OpenApiDiagnostic::exchange(&outcome, cause) {
+                        if let Some(why) =
+                            OpenApiDiagnostic::exchange(&outcome, cause, !this.unsafe_dispatched)
+                        {
                             this.report(why);
                         }
                         break Poll::Ready(Err(InvocationError::execution_failed()));
@@ -628,6 +655,8 @@ impl<T: Transport> BindingInvoker for OpenApi<T> {
             plan: None,
             hops: 0,
             left_origin: false,
+            resend_redirect: None,
+            unsafe_dispatched: false,
             initial_credentials: 0,
             emitting: None,
             control: work.cancelled(),
