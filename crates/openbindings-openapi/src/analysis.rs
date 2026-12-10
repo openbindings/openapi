@@ -929,7 +929,11 @@ impl Prepared {
     }
 
     /// The explanation for an absent method at a declared Paths key.
-    pub fn missing_method(&self, path: &str, method: &str) -> Option<crate::Message> {
+    pub fn missing_method(
+        &self,
+        path: &str,
+        method: &str,
+    ) -> Option<(crate::Message, crate::Remedy)> {
         let local = self.document.root().get("paths")?.get(path)?;
         let pointer = format!("/paths/{}", crate::request::pointer_token(path));
         let resolved = self
@@ -937,6 +941,14 @@ impl Prepared {
             .protocol_at(&pointer, ReferenceKind::PathItem)
             .and_then(|site| self.document.resolve_protocol(&site))
             .ok();
+        if resolved.is_none() && local.get("$ref").is_some() {
+            return Some((
+                crate::Message::from("The Path Item reference for ")
+                    .value(crate::stop::quoted(path))
+                    .fixed(" does not resolve to a Path Item."),
+                crate::Remedy::description(format!("{pointer}/$ref")),
+            ));
+        }
         let chain = resolved
             .as_ref()
             .map_or(std::slice::from_ref(&local), |item| item.chain.as_slice());
@@ -959,7 +971,7 @@ impl Prepared {
         } else {
             message.push_str(" The path declares no methods.");
         }
-        Some(message)
+        Some((message, crate::Remedy::binding_data("/method")))
     }
     /// Each target's pointer, key and declared parameters, for comparing two analyses.
     #[cfg(test)]

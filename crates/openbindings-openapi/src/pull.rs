@@ -1838,8 +1838,8 @@ impl<'a> Pull<'a> {
             .and_then(|m| m.as_str())
             .unwrap_or_default();
         let (mut message, remedy) =
-            if let Some(message) = self.prepared.missing_method(path, method) {
-                (message.into(), Remedy::binding_data("/method"))
+            if let Some((message, remedy)) = self.prepared.missing_method(path, method) {
+                (message.into(), remedy)
             } else {
                 (
                     format!(

@@ -1007,8 +1007,8 @@ fn bound<'d, T>(
         ));
     }
     let (unit_index, unit) = target.ok_or_else(|| {
-        if let Some(message) = p.missing_method(data.path, data.method) {
-            return refused_because("target-absent", message, Remedy::binding_data("/method"));
+        if let Some((message, remedy)) = p.missing_method(data.path, data.method) {
+            return refused_because("target-absent", message, remedy);
         }
         refused_because(
             "target-absent",

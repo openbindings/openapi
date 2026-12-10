@@ -764,3 +764,7 @@
 [797,"ERR_EXECUTION_FAILED \u00b7 a dispatched POST may have taken effect before the connection closed","ERR_EXECUTION_FAILED"]
 [798,"ERR_EXECUTION_FAILED \u00b7 consent to resend the body across origins was declined","ERR_EXECUTION_FAILED"]
 [799,"ERR_EXECUTION_FAILED \u00b7 terminal confirmation for resending could not be read","ERR_EXECUTION_FAILED"]
+[800,"target-absent \u00b7 the Path Item reference has no target","target-absent"]
+[801,"target-absent \u00b7 the Path Item reference cycles","target-absent"]
+[802,"target-absent \u00b7 the Path Item reference has no target","target-absent"]
+[803,"target-absent \u00b7 the Path Item reference cycles","target-absent"]
