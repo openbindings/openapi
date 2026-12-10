@@ -1980,6 +1980,14 @@ async fn styled_inputs_only_offer_sendable_nested_members() {
             data["arrayFormat"],
             json!({"query":{"filter":"brackets","properties":"brackets"},"body":{"controls":"brackets","open":"brackets"}})
         );
+        sdk::assert_refused(
+            kind,
+            &api,
+            data,
+            &json!({"filter":{"a[":1}}),
+            "parameter-value-unsendable",
+        )
+        .await;
     }
 }
 
@@ -2109,7 +2117,7 @@ async fn an_omission_explains_the_unusable_effective_servers() {
 }
 
 #[tokio::test]
-async fn pull_discloses_unsendable_object_members_for_each_query_style() {
+async fn pull_discloses_the_chosen_format_for_each_query_style() {
     for (kind, version) in [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")] {
         let mut parameters: Vec<_> = ["form", "spaceDelimited", "pipeDelimited", "deepObject"]
             .into_iter()
@@ -2161,6 +2169,15 @@ async fn pull_discloses_unsendable_object_members_for_each_query_style() {
                 json!({"type":"array","items":{"type":"string"}})
             );
         }
+        let binding = &result["additions"]["bindings"]["pages.api"]["data"];
+        sdk::assert_refused(
+            kind,
+            &document,
+            binding,
+            &json!({"deepObject":{"a[":1}}),
+            "parameter-value-unsendable",
+        )
+        .await;
     }
 }
 
@@ -2247,7 +2264,7 @@ async fn a_required_path_parameter_needs_one_concrete_content_type() {
 }
 
 #[tokio::test]
-async fn simple_header_and_form_styles_narrow_objects_and_exclude_required_nested_values() {
+async fn simple_headers_narrow_nested_values_and_forms_offer_an_array_choice() {
     for (kind, version) in [(KIND_31, "3.1.2"), (KIND_30, "3.0.4")] {
         let schema = json!({"type":"object","properties":{"sort":{"type":"array","items":{"type":"string"}},"page":{"type":"integer"}}});
         let mut required = schema.clone();

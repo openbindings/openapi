@@ -529,6 +529,18 @@ pub enum Call {
     Challenge(openbindings_invocation::ContextChallenge),
 }
 
+/// Exercise a value the offered binding still cannot send.
+pub async fn assert_refused(kind: &str, api: &Value, binding: &Value, input: &Value, code: &str) {
+    let request = request(kind, &source_data(api, None), binding, None);
+    match openbindings_openapi::OpenApi::default()
+        .call_result(&request, Some(&value(input)))
+        .await
+    {
+        Ok(Call::Refused(why)) => assert_eq!(why.code(), code, "{why}"),
+        result => panic!("expected {code}, received {result:?}"),
+    }
+}
+
 /// Observe a real invocation with a transport that answers every dispatched request with 204.
 pub trait TestCall {
     async fn call_result(

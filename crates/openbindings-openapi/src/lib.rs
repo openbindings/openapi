@@ -211,8 +211,8 @@ impl Default for Options {
     }
 }
 
-/// The kind of a description, picked from its JSON text's `openapi` field: [`KIND_31`] for
-/// `3.1.x`, [`KIND_30`] for `3.0.x`. `None` for any other version, a Swagger 2.0 document,
+/// The kind named by a JSON description's `openapi` field: [`KIND_32`] for
+/// `3.2.x`, [`KIND_31`] for `3.1.x`, [`KIND_30`] for `3.0.x`. `None` for any other version, a Swagger 2.0 document,
 /// a missing or malformed `openapi` field, and text that is not one JSON object.
 /// A version is three dot-separated
 /// decimal numbers without leading zeros, as the client reads it.

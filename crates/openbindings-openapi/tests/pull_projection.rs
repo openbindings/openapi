@@ -3124,6 +3124,14 @@ async fn a_deep_object_array_is_disclosed_and_an_object_keeps_its_slot() {
                 .chain(["openbindings.openapi.array-format-chosen"; 3])
                 .collect::<Vec<_>>()
         );
+        sdk::assert_refused(
+            kind,
+            &api,
+            offer.data("listCharges"),
+            &json!({"filter":{"a[":1}}),
+            "parameter-value-unsendable",
+        )
+        .await;
     }
 }
 
@@ -3620,7 +3628,7 @@ async fn a_success_response_losing_its_body_can_be_repaired() {
 }
 
 #[tokio::test]
-async fn optional_deep_object_form_members_must_admit_an_object() {
+async fn optional_deep_object_form_members_keep_their_declared_types() {
     for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
         let style = json!({"style":"deepObject","explode":true});
         let array = json!({"type":"array","items":{"type":"object"}});
@@ -3713,7 +3721,7 @@ async fn resolved_forms_keep_the_required_styled_members_of_each_schema() {
 }
 
 #[tokio::test]
-async fn resolved_forms_exclude_a_required_deep_object_string() {
+async fn resolved_forms_offer_a_required_deep_object_string() {
     for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
         let api = resolved_styled_form(kind, version, json!({"type":"string"}));
         let held = pulled(kind, &api.to_string()).await;
@@ -3735,7 +3743,7 @@ async fn resolved_forms_exclude_a_required_deep_object_string() {
 }
 
 #[tokio::test]
-async fn required_unsendable_style_values_exclude_only_the_affected_targets() {
+async fn required_styled_values_get_their_own_form_and_query_choices() {
     for (kind, version) in [(KIND_30, "3.0.4"), (KIND_31, "3.1.2")] {
         let schema = json!({"type":"object","required":["address"],"properties":{"address":{"type":"object"}}});
         let form = json!({"schema":{"type":"object","required":["billing"],"properties":{"billing":schema}},
@@ -3799,6 +3807,14 @@ async fn required_unsendable_style_values_exclude_only_the_affected_targets() {
             false,
             r#"{"payload":{"billing":{}}}"#
         ));
+        sdk::assert_refused(
+            kind,
+            &api,
+            offer.data("deep"),
+            &json!({"filter":{}}),
+            "parameter-required-absent",
+        )
+        .await;
     }
 }
 
