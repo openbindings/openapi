@@ -157,6 +157,7 @@ impl Pull<'_> {
         &mut self,
         schemas: &[SchemaEntry],
         matched: &[(openbindings::Binding, targets::Bound)],
+        unmatched: &[(openbindings::Binding, targets::Bound)],
         variants: &BTreeMap<String, usize>,
         affected_operations: &mut BTreeSet<String>,
     ) -> Result<BTreeMap<String, String>, Error> {
@@ -220,9 +221,19 @@ impl Pull<'_> {
                     .map(str::to_owned),
             );
         }
+        // The source has no operation left for these bindings, so it has no contract
+        // for them that a schema edit could contradict.
+        let absent: BTreeSet<_> = unmatched
+            .iter()
+            .filter(|(_, target)| matches!(target, targets::Bound::Absent))
+            .map(|(binding, _)| binding.key())
+            .collect();
         let mut conflicts = BTreeMap::new();
         let mut unresolved = BTreeMap::new();
         for binding in self.interface.bindings().into_iter().flatten() {
+            if absent.contains(binding.key()) {
+                continue;
+            }
             let slots = [false, true].map(|output| operation_slot(binding.operation_key(), output));
             let mut pending: Vec<_> = slots.iter().map(String::as_str).collect();
             let mut reached = BTreeSet::new();

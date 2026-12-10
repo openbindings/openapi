@@ -513,7 +513,7 @@ impl<T> OpenApi<T> {
             let matched_rows = std::mem::take(&mut pull.existing);
             pull.account_existing(unmatched.clone(), &binding_projections, &renamed_parts)?;
             let mut matched_rows = matched_rows.into_iter();
-            let mut unmatched = std::mem::take(&mut pull.existing).into_iter();
+            let mut unmatched_rows = std::mem::take(&mut pull.existing).into_iter();
             pull.existing = order
                 .iter()
                 .copied()
@@ -521,7 +521,7 @@ impl<T> OpenApi<T> {
                     if was_matched {
                         matched_rows.next().unwrap()
                     } else {
-                        unmatched.next().unwrap()
+                        unmatched_rows.next().unwrap()
                     }
                 })
                 .collect();
@@ -539,6 +539,7 @@ impl<T> OpenApi<T> {
             let conflicts = pull.schema_name_conflicts(
                 &schemas,
                 &matched,
+                &unmatched,
                 &binding_projections,
                 &mut affected_operations,
             )?;

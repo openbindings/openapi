@@ -2057,7 +2057,8 @@ Competing names or shapes leave the change `unassessed` (`schema-reference-ambig
 When a schema reference change could change a contract that shares the operation slot and
 pull cannot establish that the edit works for both, the binding is `unassessed` (`operation-contract-shared`).
 Pull updates a held schema in place when every binding that reaches it still
-uses its source counterpart. A reference may move within a contract and keep
+uses its source counterpart. A binding whose endpoint the source no longer
+declares has no counterpart and does not count. A reference may move within a contract and keep
 using the same name. If a name changes hands, pull keeps the held schema for
 its old readers and gives the replacement a free name. A binding whose schema
 change is unassessed keeps its held contract. Applying a single entry can

@@ -406,3 +406,39 @@ async fn a_schema_update_can_require_an_edit_to_a_previously_equal_slot() {
         "{report}"
     );
 }
+
+async fn check_removed_endpoint(shared: bool) {
+    let (_, mut held) = pull(&empty("before")).await;
+    let document = &mut held["sources"]["api"]["data"]["document"];
+    document["paths"].as_object_mut().unwrap().remove("/direct");
+    document["components"]["schemas"]["A"] = json!({"type":"boolean"});
+    if shared {
+        held["sources"]["other"] = json!({"kind":"example.other@1"});
+        held["bindings"]["direct.other"] = json!({"operation":"direct","source":"other"});
+    }
+
+    let (report, mut after) = pull(&held).await;
+    for row in report["report"]["existing"].as_array().unwrap() {
+        if row.get("proposal").is_some() {
+            apply(&mut after, row);
+        }
+    }
+    let held_contract = contract(&after, "direct") == contract(&held, "direct");
+    assert_eq!(held_contract, shared, "{report}");
+    assert_eq!(after["schemas"].get("A_2").is_some(), shared, "{report}");
+    assert_eq!(
+        contract(&after, "array")[1],
+        json!({"type":"array","items":{"type":"boolean"}}),
+        "{report}"
+    );
+}
+
+#[tokio::test]
+async fn a_binding_to_a_removed_endpoint_does_not_rename_a_schema_still_in_use() {
+    check_removed_endpoint(false).await;
+}
+
+#[tokio::test]
+async fn another_source_keeps_the_schema_of_an_operation_whose_endpoint_was_removed() {
+    check_removed_endpoint(true).await;
+}
