@@ -3933,9 +3933,9 @@ mod tests {
             };
             let (without, _) = cost("string");
             let (with, notes) = cost("object");
-            let (_, message) = notes
+            let (_, message, _) = notes
                 .iter()
-                .find(|(code, _)| *code == "text-body-type")
+                .find(|(code, _, _)| *code == "text-body-type")
                 .unwrap();
             assert_eq!(with - without, message.len());
         }
