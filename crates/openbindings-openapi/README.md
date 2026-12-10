@@ -300,7 +300,7 @@ SDK's binding invoker with a scripted transport, and the 3.0 kind's delta corpus
 it. A profile refusal is one before any request where the kinds send one or reach another
 outcome. The test keeps these totals current and checks each recorded difference.
 the 3.1 corpus's 544 vectors give 479 passes and 65 refusals,
-the 3.2 delta corpus's 170 vectors give 131 passes and 26 refusals, with 13 failures,
+the 3.2 delta corpus's 170 vectors give 139 passes and 24 refusals, with 7 failures,
 and the 3.0 delta corpus's 87 vectors give 85 passes and 2 refusals. Every vector that does not pass is listed with its reason in
 `tests/fixtures/conformance/COVERAGE.txt` for 3.1, `tests/fixtures/conformance-30/COVERAGE.txt` for 3.0, and
 `tests/fixtures/conformance-32/COVERAGE.txt` for 3.2.

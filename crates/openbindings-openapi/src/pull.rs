@@ -86,7 +86,7 @@ const MEDIA_EXCLUDED_MESSAGE: &str = "The request body is required and declares 
 /// kind incorporates each rule but OA30-009, its own. A reason several rules decide names
 /// the one that applies to the target ([`analysis::unusable_parameter`]); the rule here is
 /// the first of them. With what the report says.
-const EXCLUSIONS: [(&str, &str, &str); 36] = [
+const EXCLUSIONS: &[(&str, &str, &str)] = &[
     (
         "deep-object-shape-unusable",
         "OA31-059",
@@ -96,6 +96,11 @@ const EXCLUSIONS: [(&str, &str, &str); 36] = [
         "required-style-value-unsendable",
         "OA31-059",
         "A required value cannot be sent under its declared style (OA31-059).",
+    ),
+    (
+        "querystring-media-excluded",
+        "OA32-014",
+        "A whole query takes an application/x-www-form-urlencoded form (OA32-014).",
     ),
     (MEDIA_EXCLUDED, "OA31-073", MEDIA_EXCLUDED_MESSAGE),
     (FORM_NON_OBJECT, "OA31-073", NON_OBJECT_MESSAGE),

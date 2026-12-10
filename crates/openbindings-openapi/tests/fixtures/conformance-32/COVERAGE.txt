@@ -5,17 +5,13 @@
 # change:` names the change to the HTTP client a vector waits on. `known`
 # records the exact difference for an adapter gap.
 # Written by tests/conformance.rs under CONFORMANCE_BLESS=1.
-Q32-010 failed OA31-135 refusal class notValid differs from unusable
+Q32-010 failed OA31-135 refusal class notValid differs from unusable (document-admission)
 Q32-014 profile binding-data-unrecognized
 Q32-015 profile binding-data-unrecognized
-Q32-016 failed OA31-135 refusal class notValid differs from unusable
-Q32-017 failed OA31-135 refusal class notValid differs from unusable
-Q32-018 failed OA31-135 refusal class notValid differs from excluded
-Q32-019 failed OA31-135 refusal class notValid differs from unusable
-Q32-023 failed OA31-135 refusal class unusable differs from excluded
-Q32-025 profile parameter-declaration-unusable
-Q32-026 failed OA31-135 refusal class unusable differs from cannotBeSent
-Q32-027 failed missing OA31-135 class for operation-description-unavailable: This implementation could not read a declaration the operation depends on. Correct the description at /paths/~1items/get/parameters/0/explode.
+Q32-016 failed OA31-135 refusal class notValid differs from unusable (binding-data-invalid)
+Q32-017 failed OA31-135 refusal class notValid differs from unusable (binding-data-invalid)
+Q32-018 failed OA31-135 refusal class notValid differs from excluded (binding-data-invalid)
+Q32-019 failed OA31-135 refusal class notValid differs from unusable (binding-data-invalid)
 Q32-031 profile request-media-unchosen
 Q32-035 profile request-unbuildable
 Q32-037 profile operation-description-unavailable
@@ -30,11 +26,7 @@ Q32-087 profile operation-description-unavailable
 Q32-088 failed missing OA31-135 class for graph-admission: The description graph uses a resource identity already assigned to different bytes at "/components/schemas/Two" (bytes 1233 through 1347). Correct the description at /components/schemas/Two.
 Q32-089 failed missing OA31-135 class for graph-admission: The description graph uses a resource identity already assigned to different bytes at "/components/schemas/Two" (bytes 1233 through 1347). Correct the description at /components/schemas/Two.
 Q32-090 profile path-item-resource-missing
-Q32-095 failed OA31-135 refusal class unusable differs from cannotBeSent
 Q32-100 profile body-unsendable
-Q32-103 profile parameter-declaration-unusable
-Q32-104 failed missing OA31-135 class for operation-description-unavailable: This implementation could not read a declaration the operation depends on. Correct the description at /paths/~1items/get/parameters/0/explode.
-Q32-105 failed missing OA31-135 class for operation-description-unavailable: This implementation could not read a declaration the operation depends on. Correct the description at /paths/~1items/get/parameters/0/explode.
 Q32-114 profile document-admission
 Q32-115 profile document-admission
 Q32-116 profile operation-description-unavailable

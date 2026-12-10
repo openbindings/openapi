@@ -166,7 +166,7 @@ async fn kinds_are_advertised_and_crossed_editions_never_dispatch() {
     use openbindings_kind_description::KindDescriptorExt;
     let listed = provider.list_kinds(CancellationToken::new()).await.unwrap();
     let kinds: Vec<_> = listed.iter().map(|k| k.kind().as_str().unwrap()).collect();
-    assert_eq!(kinds, [KIND_31, KIND_30]);
+    assert_eq!(kinds, [KIND_31, KIND_30, openbindings_openapi::KIND_32]);
     for (kind, version, other) in [(KIND_30, "3.0.4", KIND_31), (KIND_31, "3.1.2", KIND_30)] {
         let src = source(kind, &SIMPLE.replace("3.0.4", version));
         invoke(&provider, &src, "/ping", "get", &["{}"], None)

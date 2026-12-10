@@ -660,8 +660,9 @@ async fn invoke_with(vector: JsonRef<'_>, answer: Option<&JsonValue>) -> Result<
                 profile_refusal = Some(refusal.code());
             } else {
                 return Err(format!(
-                    "OA31-135 refusal class {} differs from {expected}",
-                    class.as_str()
+                    "OA31-135 refusal class {} differs from {expected} ({})",
+                    class.as_str(),
+                    refusal.code()
                 ));
             }
         }

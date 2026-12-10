@@ -328,6 +328,7 @@ pub(crate) fn declaration_defect(
         }
     }
     let defect = |code, sentence| Ok(Some(DeclarationDefect { code, sentence }));
+    let (mut query, mut whole_queries) = (false, 0);
     for (list, of_operation) in [(lists.path_parameters, false), (lists.parameters, true)] {
         for entry in list.iter().flat_map(|l| l.elements().into_iter().flatten()) {
             check(control)?;
@@ -403,7 +404,20 @@ pub(crate) fn declaration_defect(
                         )),
                 );
             };
-            if !matches!(location.as_str(), "path" | "query" | "header" | "cookie") {
+            let whole_query = location == "querystring"
+                && document.edition() == Ok(dynamic_openapi_client::inspect::Edition::OpenApi32);
+            if whole_query
+                && let Some(content) = parameter.get("content")
+                && let Some(mut entries) = content.members()
+                && let (Some((key, _)), None) = (entries.next(), entries.next())
+                && crate::media::Media::parse(key)
+                    .is_some_and(|m| m.concrete() && !m.is("application", "x-www-form-urlencoded"))
+            {
+                return defect("querystring-media-excluded", Message::from("The whole-query parameter ").value(quoted(&name))
+                    .fixed(" declares ").value(quoted(key)).fixed(". A whole query takes an application/x-www-form-urlencoded form (OA32-014)."));
+            }
+            if !whole_query && !matches!(location.as_str(), "path" | "query" | "header" | "cookie")
+            {
                 return defect(
                     DECLARATION_UNUSABLE,
                     Message::from("The parameter at ")
@@ -423,6 +437,18 @@ pub(crate) fn declaration_defect(
             };
             if !of_operation && overridden.contains(&(location.clone(), compared)) {
                 continue;
+            }
+            if location == "cookie"
+                && document.edition() == Ok(dynamic_openapi_client::inspect::Edition::OpenApi32)
+                && parameter.get("explode").and_then(|v| v.as_bool()) == Some(false)
+            {
+                return defect(DECLARATION_UNUSABLE,Message::from("The cookie parameter ")
+                    .value(quoted(&name)).fixed(" declares explode: false, which is forbidden in OpenAPI 3.2 (OA32-015)."));
+            }
+            query |= location == "query";
+            whole_queries += usize::from(whole_query);
+            if whole_queries > 1 || whole_queries > 0 && query {
+                return defect(DECLARATION_UNUSABLE, "A whole-query parameter cannot share the query with another query or querystring parameter (OA32-014).".into());
             }
             if parameter.get("schema").is_none() && parameter.get("content").is_none() {
                 let required = parameter.get("required");
@@ -798,6 +824,7 @@ pub(crate) struct Profile {
     pub unavailable: BTreeMap<(&'static str, String), &'static str>,
     pub shared_keys: BTreeMap<(&'static str, String), Vec<String>>,
     pub fixed_keys: BTreeSet<String>,
+    pub raw_cookies: BTreeSet<String>,
     pub query_formats: crate::formats::Choices,
     pub whole_query_formats: crate::formats::Choices,
     /// The effective servers, one per distinct URL, shared
@@ -2134,6 +2161,7 @@ fn profile(
     let mut content = BTreeMap::new();
     let mut path_styles = BTreeMap::new();
     let mut query_styles = BTreeMap::new();
+    let mut raw_cookies = BTreeSet::new();
     let mut query_formats = crate::formats::Choices::new();
     let mut whole_query_formats = crate::formats::Choices::new();
     let mut unavailable = BTreeMap::new();
@@ -2185,13 +2213,18 @@ fn profile(
                     .into(),
                 )
             });
+        let raw_cookie =
+            kind == Kind::OpenApi32 && location == "cookie" && style.as_deref() == Some("cookie");
+        if raw_cookie {
+            raw_cookies.insert(param.name().to_owned());
+        }
         let styled = style.as_deref().is_some_and(|style| match location {
             "path" => matches!(style, "simple" | "label" | "matrix"),
             "query" => matches!(
                 style,
                 "form" | "spaceDelimited" | "pipeDelimited" | "deepObject"
             ),
-            "cookie" => style == "form",
+            "cookie" => style == "form" || raw_cookie,
             _ => style == "simple",
         });
         // Header names compare ignoring ASCII case. An optional header may be omitted.
@@ -2221,6 +2254,15 @@ fn profile(
         } else {
             // A cookie pair carries its declared name unchanged, which must be a token.
             if location == "cookie" && !token(param.name()) {
+                if kind == Kind::OpenApi32 {
+                    return Err(ProfileFailure::explained(
+                        DECLARATION_UNUSABLE,
+                        Message::from("The declared cookie name ")
+                            .value(crate::stop::quoted(param.name()))
+                            .fixed(" is not a token (OA32-015)."),
+                        Remedy::description(format!("{}/name", raw.location().pointer)),
+                    ));
+                }
                 if param.required() {
                     return Err("cookie-parameter-unusable".into());
                 }
@@ -2521,6 +2563,7 @@ fn profile(
         unavailable,
         shared_keys,
         fixed_keys,
+        raw_cookies,
         query_formats,
         whole_query_formats,
     })

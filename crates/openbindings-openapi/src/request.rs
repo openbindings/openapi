@@ -1053,6 +1053,7 @@ fn checked<'n>(
         if *location != "querystring"
             && content.is_none()
             && *location == "cookie"
+            && !profile.raw_cookies.contains(*name)
             && matches!(value.kind(), JsonKind::Array | JsonKind::Object)
         {
             let mut remedy = origin.remedy(location, name);
@@ -1140,6 +1141,7 @@ fn checked<'n>(
             ));
         }
         if *location == "querystring"
+            || *location == "cookie" && profile.raw_cookies.contains(*name)
             || *location == "query"
                 && profile.query_formats.contains_key(*name)
                 && profile.query_styles.get(*name).is_none_or(|style| {

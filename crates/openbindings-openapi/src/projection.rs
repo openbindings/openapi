@@ -2945,7 +2945,9 @@ impl<'a> Projector<'a> {
                     nested: None,
                 });
             }
-            let shape = if location == "cookie"
+            let shape = if location == "cookie" && profile.raw_cookies.contains(param.name()) {
+                StyleShape::default()
+            } else if location == "cookie"
                 && let Some(schema) = &description
             {
                 if !self.excludes_type(&schema.value, "array", ValueKind::Array)?

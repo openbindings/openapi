@@ -1892,7 +1892,18 @@ fn unbuildable(
         );
         return crate::stop::refused_because("array-format-required", message, remedy);
     }
-    let class = unbuildable_class(diagnostic.code(), diagnostic.reason());
+    let class = if diagnostic.code() == crate::diagnostics::Code::InvalidHeader
+        && matches!(
+            diagnostic.context(),
+            Some(DiagnosticContext::Parameter {
+                location: ParameterLocation::Cookie,
+                ..
+            })
+        ) {
+        Some(crate::RefusalClass::CannotBeSent)
+    } else {
+        unbuildable_class(diagnostic.code(), diagnostic.reason())
+    };
     let remedy = match diagnostic.context() {
         Some(DiagnosticContext::Parameter { location, name, .. })
             if matches!(class, Some(crate::RefusalClass::CannotBeSent))
