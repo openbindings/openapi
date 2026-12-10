@@ -199,6 +199,7 @@ impl Plan {
 }
 /// Enough to write a first-request 401's challenge, which is built only when one arrives.
 struct Reauthentication {
+    alternatives: Vec<usize>,
     fields: security::SuppliedFields,
     destination: Destination,
     /// The server fields the attempt applied, as JSON text.
@@ -389,6 +390,7 @@ impl<T: Transport> InvocationFuture<'_, T> {
                 .map_err(|_| InvocationError::execution_failed())?;
             let challenge = security::rejected(
                 profile,
+                &again.alternatives,
                 &again.fields,
                 &again.destination,
                 again.server.as_deref(),
@@ -1412,12 +1414,14 @@ fn prepare_request<T>(
         ));
         }
         check_serialized_target(prepared.target(), &native)?;
-        let reauthentication = security::reauthenticates(profile, &destination, options, &emitted)
-            .then_some(Reauthentication {
-                fields: emitted,
-                destination,
-                server: applied,
-            });
+        let alternatives =
+            security::reauthentication_options(profile, &destination, options, &emitted, &supplied);
+        let reauthentication = (!alternatives.is_empty()).then_some(Reauthentication {
+            alternatives,
+            fields: emitted,
+            destination,
+            server: applied,
+        });
         Ok((prepared, reauthentication))
     };
     let (prepared, reauthentication) =
