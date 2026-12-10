@@ -1371,7 +1371,7 @@ pub(crate) fn admit(
     };
     // The kinds follow at most 20 redirects; a lower host setting still applies. Every
     // request prepared from this document, and every hop it leads to, keeps this limit.
-    let mut limits = options.limits.clone();
+    let mut limits = options.description_limits();
     limits.redirects = limits.redirects.min(crate::redirect::MAX);
     // A retrieved description that fails a load gate makes a use of the source unusable.
     let entry_error = |mut error: Error| {

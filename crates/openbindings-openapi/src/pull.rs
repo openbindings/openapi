@@ -4278,16 +4278,19 @@ Remedy::binding_data("/responseMedia"),
             ("report", report),
         ]))?;
         // The only parse of the result; every part above was encoded once.
-        JsonValue::parse(result.0)
-            .ok()
-            .and_then(|result| PullResult::from_json(result).ok())
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::Limit,
-                    "result-limit",
-                    crate::Remedy::implementation_limit("result_bytes"),
-                )
-            })
+        JsonValue::parse_owned_with_limits(
+            result.0.into_bytes(),
+            self.options.document_json_limits.unwrap_or_default(),
+        )
+        .ok()
+        .and_then(|result| PullResult::from_json(result).ok())
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::Limit,
+                "result-limit",
+                crate::Remedy::implementation_limit("result_bytes"),
+            )
+        })
     }
 }
 

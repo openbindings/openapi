@@ -901,7 +901,9 @@ async fn diagnostics_say_why_a_response_could_not_become_a_value() {
 
 #[tokio::test]
 async fn the_value_limit_names_the_dimension_that_stopped_the_call() {
-    let data = json!({"document": document("3.1.2")}).to_string();
+    let mut description = document("3.1.2");
+    description["x-values"] = json!(vec![0; 1024]);
+    let data = json!({"document": description}).to_string();
     let binding = json!({"path":"/open", "method":"get"});
     for (body, limit) in [
         (
@@ -913,6 +915,7 @@ async fn the_value_limit_names_the_dimension_that_stopped_the_call() {
         let mut options = Options::default();
         options.limits.depth = 24;
         options.limits.nodes = 1024;
+        options.document_json_limits = Some(openbindings::JsonLimits::default());
         let provider = OpenApi::new(options)
             .unwrap()
             .with_transport(host(vec![reply(200, body)], Seen::default()));

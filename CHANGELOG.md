@@ -2,6 +2,9 @@
 
 ## Working draft
 
+- Hosts can set JSON limits for descriptions, checked source entries and pull
+  results apart from the limits on service requests and responses.
+
 - A safe request whose connection closed before a response gets a retry remedy.
   An undispatched redirect hop reports the earlier response and retains the
   transport detail for the host (AL-144, AL-188).

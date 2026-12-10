@@ -302,9 +302,13 @@ impl<T> SourceChecker for OpenApi<T> {
         let kind = kind_ref.as_str().unwrap_or_default();
         let data = request.data();
         ready(match self.prepare(kind, data.as_ref(), &control) {
-            Ok(_) => SourceEntry::new(kind, data)
-                .map(CheckResult::Checked)
-                .map_err(limit),
+            Ok(_) => SourceEntry::new_with_limits(
+                kind,
+                data,
+                self.options.document_json_limits.unwrap_or_default(),
+            )
+            .map(CheckResult::Checked)
+            .map_err(limit),
             Err(error) => failure(error),
         })
     }
