@@ -162,8 +162,11 @@ pub(crate) struct Conflict {
     pub unresolved: Option<crate::form::FormProblem>,
 }
 
-const DIALECTS: [&str; 3] = [
+const DIALECTS: [&str; 6] = [
     "https://spec.openapis.org/oas/3.1/dialect/base",
+    "https://spec.openapis.org/oas/3.2/dialect/base",
+    "https://spec.openapis.org/oas/3.2/dialect/2026-02-26",
+    "https://spec.openapis.org/oas/3.2/dialect/2025-09-17",
     "https://spec.openapis.org/oas/3.1/dialect/2024-11-10",
     "https://json-schema.org/draft/2020-12/schema",
 ];
@@ -205,6 +208,7 @@ impl Reader<'_> {
         &self,
         schema: Option<&SchemaDescription>,
         form: bool,
+        fields: &dynamic_openapi_client::inspect::BodyFields,
         budget: &mut usize,
     ) -> Result<Schema, Error> {
         let Some(schema) = schema else {
@@ -220,7 +224,7 @@ impl Reader<'_> {
                     adapter_framed: false,
                 });
             }
-            self.resolve(&schema.value, budget)
+            self.resolve(&schema.value, fields, budget)
         })();
         match read {
             Ok(schema) => Ok(schema),
@@ -263,7 +267,11 @@ impl Reader<'_> {
 
     /// Preserve the indexed wire schema without copying in the common inline case.
     fn needs_resolution(&self, root: &Value) -> Result<bool, Issue> {
-        if referenced(root, self.openapi30) {
+        if referenced(root, self.openapi30)
+            || ["allOf", "oneOf", "anyOf"]
+                .iter()
+                .any(|key| root.get(key).is_some())
+        {
             return Ok(true);
         }
         let mut resolve = false;
@@ -438,7 +446,12 @@ impl Reader<'_> {
         }
     }
 
-    fn resolve(&self, root: &Value, budget: &mut usize) -> Result<Schema, Issue> {
+    fn resolve(
+        &self,
+        root: &Value,
+        fields: &dynamic_openapi_client::inspect::BodyFields,
+        budget: &mut usize,
+    ) -> Result<Schema, Issue> {
         let mut work = self.limits.schema_fact_work;
         let roots = self.chain(root, Position::Body, &mut work)?;
         if let [only] = roots.as_slice()
@@ -459,9 +472,66 @@ impl Reader<'_> {
             conflicts: BTreeMap::new(),
             adapter_framed: false,
         };
-        let text = view
-            .object(&roots, Position::Body, &mut Conflict::default())?
-            .text();
+        let composed = roots.iter().any(|v| {
+            ["allOf", "oneOf", "anyOf"]
+                .iter()
+                .any(|k| v.get(k).is_some())
+        });
+        let all_of = composed
+            && roots
+                .iter()
+                .all(|v| v.get("oneOf").is_none() && v.get("anyOf").is_none());
+        let text = if all_of {
+            let mut pending = roots.clone();
+            let mut branches = Vec::new();
+            let mut seen = BTreeSet::new();
+            while let Some(part) = pending.pop() {
+                if !seen.insert((part.source_context().id, part.location().pointer)) {
+                    continue;
+                }
+                if let Some(group) = part.get("allOf") {
+                    for child in group.elements().ok_or(DEFECT)? {
+                        pending.extend(self.chain(&child, Position::Body, &mut view.work)?);
+                    }
+                }
+                if part.get("oneOf").is_some() || part.get("anyOf").is_some() {
+                    return Err(UNSUPPORTED);
+                }
+                view.charge(64)?;
+                branches.push(part);
+            }
+            view.object(&branches, Position::Body, &mut Conflict::default())?
+                .text()
+        } else if composed {
+            use dynamic_openapi_client::inspect::{BodyFields, FieldRequirement};
+            let BodyFields::Declared { fields, .. } = fields else {
+                return Err(UNSUPPORTED);
+            };
+            let mut properties = Vec::new();
+            let mut required = Vec::new();
+            for field in fields {
+                let sources: Vec<_> = field.schemas.iter().map(|s| s.value.clone()).collect();
+                let mut conflict = Conflict::default();
+                let child = view.child(&sources, Position::Property, &mut conflict)?;
+                if conflict.property || conflict.items || conflict.unresolved.is_some() {
+                    view.conflicts.insert(field.name.clone(), conflict);
+                }
+                view.charge(field.name.len().saturating_add(64))?;
+                properties.push((field.name.clone(), child));
+                if field.requirement == FieldRequirement::SchemaRequired {
+                    required.push(J::Str(field.name.clone()));
+                }
+            }
+            J::Obj(vec![
+                ("type".into(), J::Str("object".into())),
+                ("properties".into(), J::Obj(properties)),
+                ("required".into(), J::Arr(required)),
+            ])
+            .text()
+        } else {
+            view.object(&roots, Position::Body, &mut Conflict::default())?
+                .text()
+        };
         let wire = Value::parse_with_cancellation(text, self.limits.clone(), self.cancellation)?;
         let View {
             conflicts,
@@ -554,6 +624,7 @@ impl View<'_, '_> {
             for &key in KEYWORDS {
                 let Some(v) = part.get(key) else { continue };
                 match key {
+                    "allOf" if position == Position::Body => {}
                     "allOf" | "oneOf" | "anyOf" if compose => {}
                     "type" if compose => {
                         type_bit(&v, true)?;
@@ -733,14 +804,19 @@ impl View<'_, '_> {
                             };
                         }
                         if let Some(coding) = part.get("contentEncoding") {
+                            let coding_name = coding
+                                .as_str()
+                                .filter(|s| analysis::token(s))
+                                .ok_or(DEFECT)?;
+                            let value = J::Str(coding_name.to_owned());
+                            if let Some(J::Str(previous)) = members.get("contentEncoding")
+                                && !previous.eq_ignore_ascii_case(coding_name)
+                            {
+                                return Err(DEFECT);
+                            }
+                            members.insert("contentEncoding".into(), value);
                             if crate::form::identity_coding(&coding) {
                                 self.adapter_framed = true;
-                                members
-                                    .entry("contentEncoding".into())
-                                    .or_insert_with(|| J::Str("binary".into()));
-                            } else {
-                                // An excluded coding anywhere in the applicable schema wins.
-                                members.insert("contentEncoding".into(), J::Bool(true));
                             }
                         }
                         if part

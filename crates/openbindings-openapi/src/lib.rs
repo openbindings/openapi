@@ -16,6 +16,7 @@ mod description;
 mod diagnostic;
 mod form;
 mod form_schema;
+mod formats;
 mod invocation;
 mod media;
 mod message;
@@ -37,7 +38,7 @@ mod stop;
 mod test_reason;
 mod yaml;
 
-pub use binding::unexposed_output_headers;
+pub use binding::{InputMembers, input_members, unexposed_output_headers};
 pub use diagnostic::OpenApiDiagnostic;
 use dynamic_openapi_client::graph::DocumentBuilder;
 /// What a host names to implement [`Transport`] and to configure a provider, from the one
@@ -69,6 +70,8 @@ pub const KIND_31: &str = "local.openapi-3.1.r3";
 /// The private kind for OpenAPI 3.0 descriptions: sources whose document's `openapi`
 /// is 3.0.x. Defined by this project for its own use; not a published standard.
 pub const KIND_30: &str = "local.openapi-3.0.r3";
+/// The private kind for OpenAPI 3.2 descriptions.
+pub const KIND_32: &str = "local.openapi-3.2.r3";
 /// The code of a call that completes unsuccessfully because the final response is a
 /// non-2xx that the binding's `failure` does not map. It carries no data; the response's
 /// diagnostics go to the host alone, through [`OpenApiDiagnostic`].
@@ -81,14 +84,16 @@ pub const CODE_RESPONSE: &str = "openbindings.openapi.response";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
+    OpenApi32,
     OpenApi31,
     OpenApi30,
 }
 impl Kind {
-    const ALL: [Self; 2] = [Self::OpenApi31, Self::OpenApi30];
+    const ALL: [Self; 3] = [Self::OpenApi31, Self::OpenApi30, Self::OpenApi32];
     /// Only the exact current labels; a retired label is as unknown as any other.
     fn from_label(label: &str) -> Option<Self> {
         match label {
+            KIND_32 => Some(Self::OpenApi32),
             KIND_31 => Some(Self::OpenApi31),
             KIND_30 => Some(Self::OpenApi30),
             _ => None,
@@ -96,12 +101,14 @@ impl Kind {
     }
     fn label(self) -> &'static str {
         match self {
+            Self::OpenApi32 => KIND_32,
             Self::OpenApi31 => KIND_31,
             Self::OpenApi30 => KIND_30,
         }
     }
     fn edition(self) -> dynamic_openapi_client::inspect::Edition {
         match self {
+            Self::OpenApi32 => dynamic_openapi_client::inspect::Edition::OpenApi32,
             Self::OpenApi31 => dynamic_openapi_client::inspect::Edition::OpenApi31,
             Self::OpenApi30 => dynamic_openapi_client::inspect::Edition::OpenApi30,
         }
@@ -227,6 +234,7 @@ pub fn kind_for_value(document: openbindings::JsonRef<'_>) -> Option<&'static st
             && !(part.len() > 1 && part.starts_with('0'))
     };
     match parts.as_slice() {
+        ["3", "2", patch] if numeric(patch) => Some(KIND_32),
         ["3", "1", patch] if numeric(patch) => Some(KIND_31),
         ["3", "0", patch] if numeric(patch) => Some(KIND_30),
         _ => None,
@@ -817,7 +825,7 @@ mod cache_tests {
             (r#"{"openapi":"3.1.0","info":{}}"#, Some(KIND_31)),
             (r#"{"openapi":"3.0.4"}"#, Some(KIND_30)),
             (r#"{"openapi":"3.0.10"}"#, Some(KIND_30)),
-            (r#"{"openapi":"3.2.0"}"#, None),
+            (r#"{"openapi":"3.2.0"}"#, Some(KIND_32)),
             (r#"{"openapi":"3.1"}"#, None),
             (r#"{"openapi":"3.01.0"}"#, None),
             (r#"{"openapi":"3.1.02"}"#, None),

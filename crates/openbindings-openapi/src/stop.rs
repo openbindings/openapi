@@ -202,12 +202,15 @@ pub(crate) fn default_class(reason: &str) -> Option<RefusalClass> {
         | "parameter-representation-unimplemented"
         | "security-unimplemented"
         | "description-limit" => Some(NotSupported),
+        "array-format-unusable" | "request-media-unchosen" => Some(Unusable),
         "second-input"
         | "path-key-unusable"
         | "cookie-parameter-unusable"
         | "parameter-name-unusable"
         | "parameter-unsendable"
         | crate::analysis::TRACE_UNSENDABLE
+        | "array-format-required"
+        | "input-member-unplaced"
         | "input-not-native"
         | "input-duplicate-name"
         | "parameter-required-absent"

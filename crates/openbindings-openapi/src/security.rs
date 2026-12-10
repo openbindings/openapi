@@ -196,6 +196,8 @@ impl OAuth2 {
 #[derive(Default)]
 pub(crate) struct Alternative {
     pub schemes: BTreeMap<String, Family>,
+    pub deprecated: bool,
+    pub groups: Vec<Vec<String>>,
     /// Where its credentials go: each location and the name compared there (a header name
     /// in lowercase).
     pub fields: BTreeSet<(&'static str, String)>,
@@ -212,6 +214,12 @@ pub(crate) struct Alternative {
     pub certificate: bool,
 }
 
+/// Field names only. No input values are retained for a later challenge.
+#[derive(Default)]
+pub(crate) struct SuppliedFields {
+    pub keys: BTreeSet<String>,
+    pub query: BTreeSet<String>,
+}
 /// What security is selected for: the target, the checked context, where the request goes,
 /// the server fields this attempt applied, which a challenge asks for again, the query
 /// names only the input's values emit, empty when there is no input, and what the client
@@ -221,7 +229,7 @@ pub(crate) struct Selection<'a> {
     pub supplied: &'a Supplied<'a>,
     pub destination: &'a Destination,
     pub server: Option<&'a str>,
-    pub emitted: &'a BTreeSet<&'a str>,
+    pub emitted: &'a SuppliedFields,
     pub totals: Totals,
 }
 
@@ -265,14 +273,18 @@ pub(crate) fn distinct(security: &[Alternative]) -> Vec<usize> {
 /// the input's values emit, when one would: a query API key named like an exploded object's
 /// member. Such a request cannot be sent (OA31-099); the name comes from the document and
 /// the members from the input, so no credential is needed to know it.
-fn collision<'p>(profile: &'p Profile, index: usize, emitted: &BTreeSet<&str>) -> Option<&'p str> {
-    if emitted.is_empty() {
+fn collision<'p>(profile: &'p Profile, index: usize, emitted: &SuppliedFields) -> Option<&'p str> {
+    if emitted.query.is_empty() {
         return None;
     }
     profile.security[index]
         .fields
         .iter()
-        .find(|(location, name)| *location == "query" && emitted.contains(name.as_str()))
+        .find(|(location, name)| {
+            *location == "query"
+                && emitted.query.contains(name.as_str())
+                && !profile.shared_keys.contains_key(&(*location, name.clone()))
+        })
         .map(|(_, name)| name.as_str())
 }
 /// The refusal of a request whose elected alternative's credential goes in the query
@@ -304,12 +316,12 @@ pub(crate) fn credential_collision(name: &str) -> Stop {
 pub(crate) fn named_collides(
     profile: &Profile,
     supplied: &Supplied<'_>,
-    emitted: &BTreeSet<&str>,
+    emitted: &SuppliedFields,
 ) -> Result<(), Stop> {
     let Some(set) = &supplied.security else {
         return Ok(());
     };
-    if emitted.is_empty() {
+    if emitted.query.is_empty() {
         return Ok(());
     }
     for (names, index) in alternatives(profile) {
@@ -405,6 +417,19 @@ pub(crate) fn select<'p>(
     } = selection;
     let entry = supplied.credentials_for(&destination.canonical);
     let credential = |name: &str| entry.and_then(|e| e.get(name));
+    let required: BTreeSet<&str> = profile
+        .required()
+        .flat_map(|(loc, name)| {
+            profile
+                .shared_keys
+                .get(&(loc, name.to_owned()))
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+        })
+        .collect();
+    let groups = |i: usize| profile.security[i].groups.iter();
+    let supplied_group = |g: &[String]| g.iter().any(|n| emitted.keys.contains(n));
     let alternatives = alternatives(profile);
     // The client counts each credential's scheme name, its value and the origin it is
     // released to with the call's other values against `document_bytes`. The names and the
@@ -438,7 +463,9 @@ pub(crate) fn select<'p>(
                 if work.is_cancelled() {
                     return Err(InvocationError::cancelled().into());
                 }
-                if entry.get(name).is_some_and(|v| !family.in_form(v)) {
+                if !emitted.keys.contains(name)
+                    && entry.get(name).is_some_and(|v| !family.in_form(v))
+                {
                     return Err(refused_because(
                         "credential-form-invalid",
                         Message::from("The credential context gives for the security scheme ")
@@ -478,12 +505,16 @@ pub(crate) fn select<'p>(
         offered(challenge(
             message,
             &usable,
+            emitted,
             profile,
-            destination,
-            server,
+            (destination, server),
             options,
             work,
         ))
+    };
+    let implicit = |i: Option<usize>| {
+        usable(profile, i, destination, options)
+            && i.is_none_or(|i| !profile.security[i].deprecated)
     };
     let chosen = match &supplied.security {
         // A supplied set wins when it names a usable alternative.
@@ -515,11 +546,27 @@ pub(crate) fn select<'p>(
             }
             chosen
         }
+        None if let Some(one) = alternatives.iter().find(|(names, i)| {
+            !names.is_empty()
+                && usable(profile, *i, destination, options)
+                && i.is_some_and(|i| {
+                    groups(i).all(|g| {
+                        supplied_group(g) || g.iter().any(|n| required.contains(n.as_str()))
+                    })
+                })
+        }) =>
+        {
+            one
+        }
         None => {
             let mut satisfied = alternatives.iter().filter(|(names, index)| {
                 !names.is_empty()
-                    && usable(profile, *index, destination, options)
-                    && names.iter().all(|name| credential(name).is_some())
+                    && implicit(*index)
+                    && index.is_some_and(|i| {
+                        groups(i).all(|g| {
+                            supplied_group(g) || g.iter().any(|name| credential(name).is_some())
+                        })
+                    })
             });
             match (satisfied.next(), satisfied.next()) {
                 (Some(_), Some(_)) => return Err(offer(SELECT, None)),
@@ -536,6 +583,47 @@ pub(crate) fn select<'p>(
         index: *index,
         credentials: Vec::new(),
     };
+    // Required parameters keep their API-key source even under an anonymous or unrelated election.
+    let mut extra = Vec::new();
+    for (location, name) in profile.required() {
+        let Some(keys) = profile.shared_keys.get(&(location, name.to_owned())) else {
+            continue;
+        };
+        if keys.iter().any(|k| emitted.keys.contains(k)) {
+            continue;
+        }
+        if index.is_some_and(|i| {
+            keys.iter()
+                .any(|k| profile.security[i].schemes.contains_key(k) && credential(k).is_some())
+        }) {
+            continue;
+        }
+        let mut found = false;
+        for key in keys {
+            if let Some(v) = credential(key) {
+                found = true;
+                let val = selected_credential(Family::Key(location), key, Some(v), destination)?;
+                extra.push((key.as_str(), val));
+            }
+        }
+        if !found
+            && !index.is_some_and(|i| {
+                keys.iter()
+                    .any(|k| profile.security[i].schemes.contains_key(k))
+            })
+        {
+            return Err(offered(challenge(
+                CHOSEN,
+                &[chosen],
+                emitted,
+                profile,
+                (destination, server),
+                options,
+                work,
+            )));
+        }
+    }
+    selected.credentials.extend(extra);
     let Some(index) = index.filter(|_| !names.is_empty()) else {
         return Ok(selected);
     };
@@ -559,15 +647,27 @@ pub(crate) fn select<'p>(
     if let Some(name) = collision(profile, index, emitted) {
         return Err(credential_collision(name));
     }
-    if !names.iter().all(|name| credential(name).is_some()) {
+    if !groups(index).all(|g| {
+        supplied_group(g)
+            || g.iter().any(|name| credential(name).is_some())
+            || profile.required().any(|(loc, name)| {
+                profile
+                    .shared_keys
+                    .get(&(loc, name.into()))
+                    .is_some_and(|keys| {
+                        keys.iter().any(|k| g.contains(k))
+                            && keys.iter().any(|k| credential(k).is_some())
+                    })
+            })
+    }) {
         check_totals(adds(Some(index)))?;
         let one = [chosen];
         return Err(offered(challenge(
             CHOSEN,
             &one,
+            emitted,
             profile,
-            destination,
-            server,
+            (destination, server),
             options,
             work,
         )));
@@ -576,6 +676,9 @@ pub(crate) fn select<'p>(
     // and a preflight predicts the refusal every call meets.
     check_totals(adds(Some(index)))?;
     for (name, family) in alternative {
+        if emitted.keys.contains(name) || credential(name).is_none() {
+            continue;
+        }
         let value = selected_credential(*family, name, credential(name), destination)?;
         selected.credentials.push((name.as_str(), value));
     }
@@ -627,10 +730,19 @@ pub(crate) fn reauthenticates(
     profile: &Profile,
     destination: &Destination,
     options: &Options,
+    emitted: &SuppliedFields,
 ) -> bool {
-    alternatives(profile)
-        .iter()
-        .any(|(names, index)| !names.is_empty() && usable(profile, *index, destination, options))
+    alternatives(profile).iter().any(|(names, index)| {
+        !names.is_empty()
+            && usable(profile, *index, destination, options)
+            && index.is_some_and(|i| {
+                !profile.security[i].deprecated
+                    && profile.security[i]
+                        .groups
+                        .iter()
+                        .any(|g| g.iter().all(|k| !emitted.keys.contains(k)))
+            })
+    })
 }
 
 /// The challenge a first-request 401 completes with: the usable alternatives that need
@@ -638,6 +750,7 @@ pub(crate) fn reauthenticates(
 /// from the response.
 pub(crate) fn rejected(
     profile: &Profile,
+    emitted: &SuppliedFields,
     destination: &Destination,
     server: Option<&str>,
     options: &Options,
@@ -646,14 +759,23 @@ pub(crate) fn rejected(
     let alternatives = alternatives(profile);
     let offered: Vec<_> = alternatives
         .iter()
-        .filter(|(names, index)| !names.is_empty() && usable(profile, *index, destination, options))
+        .filter(|(names, index)| {
+            !names.is_empty()
+                && usable(profile, *index, destination, options)
+                && index.is_some_and(|i| {
+                    profile.security[i]
+                        .groups
+                        .iter()
+                        .any(|g| g.iter().all(|k| !emitted.keys.contains(k)))
+                })
+        })
         .collect();
     challenge(
         REJECTED,
         &offered,
+        emitted,
         profile,
-        destination,
-        server,
+        (destination, server),
         options,
         work,
     )
@@ -666,12 +788,13 @@ pub(crate) fn rejected(
 fn challenge(
     message: &str,
     alternatives: &[&(Vec<&str>, Option<usize>)],
+    emitted: &SuppliedFields,
     profile: &Profile,
-    destination: &Destination,
-    server: Option<&str>,
+    target: (&Destination, Option<&str>),
     options: &Options,
     work: &dyn WorkControl,
 ) -> Result<InvocationError, InvocationError> {
+    let (destination, server) = target;
     let message = format!("{message}{}.", destination.canonical);
     let mut challenge = Challenge::new(
         &message,
@@ -684,28 +807,56 @@ fn challenge(
         if work.is_cancelled() {
             return Err(InvocationError::cancelled());
         }
-        let schemes: Vec<_> = index
-            .map(|i| {
-                profile.security[i]
-                    .schemes
+        let mut groups: Vec<(&[String], &Alternative)> = Vec::new();
+        if let Some(index) = index {
+            let alt = &profile.security[*index];
+            groups.extend(alt.groups.iter().map(|g| (g.as_slice(), alt)));
+        }
+        for (location, name) in profile.required() {
+            let Some(keys) = profile.shared_keys.get(&(location, name.into())) else {
+                continue;
+            };
+            if !groups
+                .iter()
+                .any(|(group, _)| group.iter().any(|n| keys.contains(n)))
+                && let Some(alt) = profile
+                    .security
                     .iter()
-                    .map(|(name, family)| {
-                        let secret = Secret {
-                            description: profile.security[i]
-                                .descriptions
-                                .get(name)
-                                .map_or(family.description(), String::as_str),
-                            basic: *family == Family::Basic,
-                            oauth2: profile.security[i]
-                                .oauth2
-                                .get(name)
-                                .map(|facts| (facts, destination.base.as_str())),
-                        };
-                        (name.as_str(), secret)
+                    .find(|a| a.schemes.contains_key(&keys[0]))
+            {
+                groups.push((keys.as_slice(), alt));
+            }
+        }
+        let schemes: Vec<_> = groups
+            .iter()
+            .filter(|(g, _)| !g.iter().any(|n| emitted.keys.contains(n)))
+            .map(|(group, alt)| {
+                let name = group
+                    .iter()
+                    .find(|n| {
+                        alt.oauth2
+                            .get(*n)
+                            .is_some_and(|f| f.endpoints.iter().any(|(key, _)| *key == "tokenUrl"))
                     })
-                    .collect()
+                    .unwrap_or(&group[0]);
+                let family = &alt.schemes[name];
+                (
+                    name.as_str(),
+                    Secret {
+                        aliases: group,
+                        description: alt
+                            .descriptions
+                            .get(name)
+                            .map_or(family.description(), String::as_str),
+                        basic: *family == Family::Basic,
+                        oauth2: alt
+                            .oauth2
+                            .get(name)
+                            .map(|facts| (facts, destination.base.as_str())),
+                    },
+                )
             })
-            .unwrap_or_default();
+            .collect();
         let title = if names.is_empty() {
             "No credentials".to_owned()
         } else {

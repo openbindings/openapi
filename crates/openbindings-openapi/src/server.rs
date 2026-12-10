@@ -893,6 +893,27 @@ impl Lists {
                 self.openapi30,
                 control,
             )?;
+            if document.edition() == Ok(dynamic_openapi_client::inspect::Edition::OpenApi32)
+                && server.url.contains(['{', '}'])
+            {
+                let mut used = BTreeSet::new();
+                if pieces(&server.url).is_none_or(|parts| {
+                    parts.iter().any(|part| match part {
+                        Piece::Variable(name) => {
+                            name.is_empty()
+                                || name.contains(['{', '}', '/', '?', '#'])
+                                || !used.insert((*name).to_owned())
+                        }
+                        Piece::Literal(_) => false,
+                    })
+                }) {
+                    server.usable = false;
+                    server.needs_base = true;
+                    server.target = None;
+                    server.unusable = "its URL has a malformed or repeated variable (OA32-025)";
+                    server.defect_rule = Some("OA32-025");
+                }
+            }
             server.description = declaration.description;
             if server.defect_rule.is_some() && server.defect_pointer.is_none() {
                 server.defect_pointer = Some(declaration.url_pointer);

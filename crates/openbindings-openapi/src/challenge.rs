@@ -45,6 +45,7 @@ pub(crate) struct Credentials<'a> {
 /// What one credential is: a secret string, or a user name and password for HTTP Basic.
 #[derive(Clone, Copy)]
 pub(crate) struct Secret<'a> {
+    pub aliases: &'a [String],
     pub description: &'a str,
     /// Whether the credential is `{username, password}` rather than a string.
     pub basic: bool,
@@ -428,24 +429,62 @@ impl Bounded {
         self.raw("\"credentials\":{\"type\":\"object\",\"properties\":{")?;
         self.string(credentials.origin)?;
         self.raw(":{\"type\":\"object\",\"properties\":{")?;
-        for (i, (name, secret)) in credentials.schemes.iter().enumerate() {
-            if i > 0 {
-                self.raw(",")?;
+        let mut first = true;
+        for (preferred, secret) in credentials.schemes {
+            for name in std::iter::once(*preferred).chain(
+                secret
+                    .aliases
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|n| n != preferred),
+            ) {
+                if !first {
+                    self.raw(",")?;
+                }
+                first = false;
+                self.string(name)?;
+                if secret.basic {
+                    self.raw(":{\"type\":\"object\",\"properties\":{\"username\":{\"type\":\"string\"},\"password\":{\"type\":\"string\",\"writeOnly\":true}},\"required\":[\"username\",\"password\"],\"additionalProperties\":false,\"description\":")?;
+                } else {
+                    self.raw(":{\"type\":\"string\",\"writeOnly\":true,\"description\":")?;
+                }
+                self.string(secret.description)?;
+                if let Some((facts, base)) = secret.oauth2 {
+                    self.oauth2(facts, base)?;
+                }
+                self.raw("}")?;
             }
-            self.string(name)?;
-            if secret.basic {
-                self.raw(":{\"type\":\"object\",\"properties\":{\"username\":{\"type\":\"string\"},\"password\":{\"type\":\"string\",\"writeOnly\":true}},\"required\":[\"username\",\"password\"],\"additionalProperties\":false,\"description\":")?;
-            } else {
-                self.raw(":{\"type\":\"string\",\"writeOnly\":true,\"description\":")?;
-            }
-            self.string(secret.description)?;
-            if let Some((facts, base)) = secret.oauth2 {
-                self.oauth2(facts, base)?;
-            }
-            self.raw("}")?;
         }
         self.raw("},\"required\":")?;
-        self.list(credentials.schemes.iter().map(|(name, _)| *name))?;
+        self.list(
+            credentials
+                .schemes
+                .iter()
+                .filter(|(_, s)| s.aliases.len() < 2)
+                .map(|(name, _)| *name),
+        )?;
+        let mut first_group = true;
+        for (_, secret) in credentials
+            .schemes
+            .iter()
+            .filter(|(_, s)| s.aliases.len() > 1)
+        {
+            self.raw(if first_group { ",\"allOf\":[" } else { "," })?;
+            first_group = false;
+            self.raw("{\"anyOf\":[")?;
+            for (i, alias) in secret.aliases.iter().enumerate() {
+                if i > 0 {
+                    self.raw(",")?;
+                }
+                self.raw("{\"required\":")?;
+                self.list([alias.as_str()])?;
+                self.raw("}")?;
+            }
+            self.raw("]}")?;
+        }
+        if !first_group {
+            self.raw("]")?;
+        }
         self.raw("}},\"required\":")?;
         self.list([credentials.origin])?;
         self.raw("}")
@@ -462,6 +501,7 @@ mod tests {
     }
     fn secret(description: &str) -> Secret<'_> {
         Secret {
+            aliases: &[],
             description,
             basic: false,
             oauth2: None,

@@ -5466,6 +5466,18 @@ fn wire(
         }
         (media, _) => media,
     };
+    let formats = crate::formats::proposed(profile, media, data.array_format, &mut Vec::new());
+    let formatted = formats
+        .as_ref()
+        .and_then(|value| JsonValue::parse(value.text()).ok());
+    changed |= match (raw.get("arrayFormat"), formatted.as_ref()) {
+        (Some(old), Some(new)) => old.to_owned().semantic_eq(new) != Some(true),
+        (None, None) => false,
+        _ => true,
+    };
+    if let Some(formats) = formats {
+        members.push(("arrayFormat".into(), formats));
+    }
     if content {
         let parts = part_media_for_pull(data, projection, profile, media);
         changed |= part_entries(data.part_media).collect::<PartMedia<'_>>() != parts;
@@ -5489,6 +5501,7 @@ fn wire(
         };
         match name {
             "media" => {}
+            "arrayFormat" => {}
             "partMedia" if content => {}
             "responseMedia" if !keep_response => {}
             "input" => {
@@ -5797,6 +5810,8 @@ fn projection_notice_remedy(unit: &analysis::Unit, code: &str, caller_base_url: 
         "response-media-chosen" => Remedy::binding_data("/responseMedia").stated(),
         "relative-server-url" if caller_base_url => Remedy::context("/server/baseUrl"),
         "relative-server-url" => Remedy::description("/servers"),
+        "paths-key-components" | "path-template-shared" => Remedy::description("/paths"),
+        "content-key-ignored" => Remedy::description(unit.source_ref.clone()),
         "response-key-ignored" => Remedy::description(format!("{}/responses", unit.source_ref)),
         "text-body-type" => Remedy::description(format!("{}/requestBody/content", unit.source_ref)),
         "parameter-bound-as-constant" => Remedy::binding_data("/input"),
@@ -5816,6 +5831,7 @@ fn input_notice(
             crate::request::pointer_token(&note.name)
         ))
         .stated(),
+        "parameter-supplied-or-ignored" | "parameter-credential" => Remedy::binding_data("/input"),
         "form-member-not-sendable" => {
             Remedy::implementation("the declared form member's serialization")
         }

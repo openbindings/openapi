@@ -158,7 +158,7 @@ impl Needs {
                 spelling.split('#').next().unwrap_or_default(),
             ));
         }
-        if kind == Kind::OpenApi31
+        if kind != Kind::OpenApi30
             && spelling.starts_with('#')
             && let Some(fragment) = fluent_uri::UriRef::parse(spelling)
                 .ok()
@@ -181,7 +181,7 @@ impl Needs {
                         "(OA31-019).",
                     )),
             );
-        } else if kind == Kind::OpenApi31
+        } else if kind != Kind::OpenApi30
             && spelling.starts_with('#')
             && root.get("$id").is_some()
             && let Some(base) = schema.effective_base()
