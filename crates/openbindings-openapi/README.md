@@ -183,6 +183,7 @@ The table lists the refusal codes and the facts each message explains.
 | `path-concrete-collision` | The template, the concrete Paths key that wins and the parameter to change (OA31-092) |
 | `path-dot-segment` | The template whose expansion makes a dot segment and the parameter to change (OA31-068) |
 | `path-segment-empty` | The path parameter whose expansion is an empty segment (OA31-068) |
+| `query-request-body-excluded` | A 3.2 QUERY has no declared body representation it can send. Declare a request body with a usable media type (OA32-012). |
 | `request-body-dialect-unusable` | The form schema declaration and its unsupported dialect (OA31-079) |
 | `response-media-unmatched` | The selected `responseMedia` matches no applicable 2xx content key (OA31-105) |
 | `request-media-unchosen` | The binding's `media` or the declarations, and the declared keys (OA31-033, OA31-035) |

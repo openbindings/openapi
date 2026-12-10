@@ -185,7 +185,8 @@ pub(crate) fn default_class(reason: &str) -> Option<RefusalClass> {
         | "security-unusable"
         | crate::pull::BODY_DIALECT
         | crate::server::URL_UNUSABLE => Some(Unusable),
-        "additional-method-excluded"
+        crate::analysis::QUERY_BODY_EXCLUDED
+        | "additional-method-excluded"
         | "querystring-media-excluded"
         | "unqualified-description"
         | "parameter-style-unusable"

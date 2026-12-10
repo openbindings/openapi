@@ -4581,3 +4581,123 @@ async fn refresh_keeps_held_parameter_output_and_named_schema_when_constraints_a
         }
     }
 }
+
+#[tokio::test]
+async fn query_requires_a_declared_body_representation_before_any_binding_or_context_choice() {
+    use openbindings_openapi::{Preflight, RefusalClass};
+    use sdk::{Call, TestCall};
+    let provider = OpenApi::default();
+    let mut api = json!({"openapi":"3.2.1","info":{"title":"Lookup","version":"1"},
+        "paths":{"/q":{"query":{"operationId":"find","requestBody":{"content":{"text/plain":{}}},
+            "responses":{"204":{"description":"empty"}}}}}});
+    let held = adopted(KIND_32, &api.to_string()).await;
+    let key = "query-request-body-excluded";
+    let message = "QUERY requires content and its media type (OA32-012). Declare a request body with a media type this kind can send.";
+    let pointer = "/paths/~1q/query/requestBody";
+    let remedy = json!({"kind":"description","target":pointer});
+    for body in [
+        None,
+        Some(json!({"content":{"text/event-stream":{}}})),
+        Some(json!({"content":{"text/vendor+json-seq":{},"text/plain; charset=iso-8859-1":{}}})),
+        Some(
+            json!({"content":{"application/linkset":{},"multipart/form-data":{"schema":{"type":"array"}}}}),
+        ),
+        Some(json!({"required":true,"content":{"multipart/mixed":{}}})),
+        Some(json!({"required":true,"content":{"multipart/*+json":{}}})),
+        Some(json!({"content":{"multipart/related":{},"application/json":{"itemSchema":{}}}})),
+    ] {
+        let op = api["paths"]["/q"]["query"].as_object_mut().unwrap();
+        if let Some(body) = body {
+            op.insert("requestBody".into(), body);
+        } else {
+            op.remove("requestBody");
+        }
+        let fresh = pulled(KIND_32, &api.to_string()).await;
+        let offer = Offer::new(&fresh);
+        assert!(offer.data("find").is_null());
+        let omitted = offer.result["report"]["omitted"].as_array().unwrap();
+        assert_eq!(omitted.len(), 1);
+        let row = &omitted[0];
+        assert_eq!(row["status"], "excluded");
+        assert_eq!(row["rule"], "OA32-012");
+        assert_eq!(row["reasonCode"], format!("openbindings.openapi.{key}"));
+        assert_eq!(row["details"]["class"], "excluded");
+        assert_eq!(row["details"]["remedy"], remedy);
+        assert_eq!(row["message"], message);
+        let (result, _) = report(described(&held, &api)).await;
+        let existing = entry(&result, "find.api");
+        assert_eq!(existing["status"], "unassessed");
+        assert_eq!(existing["reasonCode"], row["reasonCode"]);
+        assert_eq!(existing["message"], message);
+        assert_eq!(existing["details"]["remedy"], remedy);
+        for map in [None, Some(json!({})), Some(json!({"body":"payload"}))] {
+            let mut binding = json!({"path":"/q","method":"query"});
+            if let Some(map) = map {
+                binding["input"] = map;
+            }
+            let request = sdk::request(KIND_32, &sdk::source_data(&api, None), &binding, None);
+            let Preflight::Refused(preflight) =
+                sdk::checked_preflight(&provider, &request).unwrap()
+            else {
+                panic!("QUERY without an admissible content declaration reached context");
+            };
+            let input = JsonValue::parse(r#"{"payload":"test"}"#).unwrap();
+            let Call::Refused(invocation) =
+                provider.call_result(&request, Some(&input)).await.unwrap()
+            else {
+                panic!("QUERY without an admissible content declaration reached dispatch");
+            };
+            for refusal in [preflight, invocation] {
+                assert_eq!(refusal.code(), key);
+                assert_eq!(refusal.class(), Some(RefusalClass::Excluded));
+                assert_eq!(refusal.message(), Some(message));
+                assert_eq!(refusal.remedy().kind(), "description");
+                assert_eq!(refusal.remedy().target(), pointer);
+            }
+        }
+    }
+    api["paths"]["/q"]["query"]["requestBody"] = json!({"required":false,
+        "content":{"text/event-stream":{},"text/plain":{}}});
+    api["servers"] = json!([{"url":"https://example.test"}]);
+    let fresh = pulled(KIND_32, &api.to_string()).await;
+    let offer = Offer::new(&fresh);
+    assert_eq!(
+        offer.operation("find")["input"]["required"],
+        json!(["payload"])
+    );
+    let (wire, _) = run(
+        &fresh.document,
+        "find",
+        r#"{"payload":""}"#,
+        None,
+        reply(204, None, ""),
+    )
+    .await;
+    assert_eq!(wire.method, "QUERY");
+    assert_eq!(wire.header("content-type"), Some("text/plain"));
+    assert_eq!(wire.body.as_deref(), Some(&[][..]));
+
+    // A range can still carry a representation the binding elects explicitly.
+    api["paths"]["/q"]["query"]["requestBody"] = json!({"content":{"multipart/*":{}}});
+    let authored = edit(
+        &described(&held, &api),
+        &[Edit::set(
+            &["bindings", "find.api", "data", "media"],
+            value(&json!("multipart/form-data")),
+        )],
+    );
+    let (wire, _) = run(
+        &authored,
+        "find",
+        r#"{"payload":{"field":"present"}}"#,
+        None,
+        reply(204, None, ""),
+    )
+    .await;
+    assert_eq!(wire.method, "QUERY");
+    assert!(
+        wire.header("content-type")
+            .unwrap()
+            .starts_with("multipart/form-data; boundary=")
+    );
+}

@@ -194,6 +194,7 @@ pub(crate) enum QueryKind {
 }
 pub(crate) const QUOTED_JSON_COOKIE: &str =
     "its JSON representation requires a quotation mark, which a cookie cannot carry (OA31-072)";
+pub(crate) const QUERY_BODY_EXCLUDED: &str = "query-request-body-excluded";
 pub(crate) const TRACE_UNSENDABLE: &str = "trace-unsendable";
 /// The reason a target is unusable when the Path Item's or the Operation's `parameters`
 /// hold one parameter twice, which makes that list unusable (OA31-029).
@@ -2621,10 +2622,15 @@ fn profile(
             ));
         }
     }
+    let query = operation.method() == Method::Query;
+    if query && request_body.is_none() {
+        return Err(QUERY_BODY_EXCLUDED.into());
+    }
     let body = request_body
         .map(|body| {
             crate::media::RequestMedia::declared(
                 body,
+                query,
                 &crate::form_schema::Reader {
                     document,
                     limits: stop.limits,
@@ -2646,8 +2652,7 @@ fn profile(
         trace,
         distinct: crate::security::distinct(&security),
         security,
-        body_required: operation.method() == Method::Query
-            || request_body.is_some_and(|b| b.required),
+        body_required: query || request_body.is_some_and(|b| b.required),
         body,
         responses,
         servers,

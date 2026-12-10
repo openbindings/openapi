@@ -554,6 +554,7 @@ impl RequestMedia {
     /// Read the request media and prepare the schema facts a form writer needs.
     pub fn declared(
         body: &RequestBodyDescription,
+        query: bool,
         reader: &crate::form_schema::Reader<'_>,
         budget: &mut usize,
     ) -> Result<Result<Self, &'static str>, Error> {
@@ -624,22 +625,9 @@ impl RequestMedia {
                 excluded: None,
             });
         }
-        if body.required && media.keys.is_empty() && media.unreadable_keys.is_empty() {
+        let required = query || body.required;
+        if required && media.keys.is_empty() && media.unreadable_keys.is_empty() {
             return Ok(Err("request-media-empty"));
-        }
-        // `multipart/*` types other than `multipart/form-data` are outside the kinds
-        // (OA31-132, applied by OA31-073). A required body whose every key is such a type
-        // cannot be sent, and its target is excluded under that rule. An optional one leaves
-        // the target a request without content (OA31-055), and a body with a key that is not
-        // a media type is unusable (OA31-035), which is no exclusion.
-        if body.required
-            && !media.unusable
-            && media
-                .keys
-                .iter()
-                .all(|key| key.media.kind == "multipart" && key.media.subtype != "form-data")
-        {
-            return Ok(Err(crate::pull::MEDIA_EXCLUDED));
         }
         let edition32 =
             reader.document.edition() == Ok(dynamic_openapi_client::inspect::Edition::OpenApi32);
@@ -688,6 +676,25 @@ impl RequestMedia {
             }
             key.encoding = declared.encoding.clone();
             key.schema = reader.read(declared.schema.as_ref(), form_read(&key.media), budget)?;
+        }
+        // A QUERY needs a representation even when the Request Body Object is optional.
+        // An open range or a sole malformed key can still admit an explicit media election.
+        if required
+            && !media.unusable
+            && !media.keys.is_empty()
+            && media.keys.iter().enumerate().all(|(index, key)| {
+                key.media.excluded_multipart()
+                    || (query
+                        && (key.excluded.is_some()
+                            || key.media.concrete() && key.media.charset_unsendable()
+                            || media.non_object_form_key(index, key)))
+            })
+        {
+            return Ok(Err(if query {
+                crate::analysis::QUERY_BODY_EXCLUDED
+            } else {
+                crate::pull::MEDIA_EXCLUDED
+            }));
         }
         Ok(Ok(media))
     }
@@ -807,10 +814,16 @@ impl RequestMedia {
     /// schema excludes objects. A range may still admit another representation.
     pub fn only_non_object_forms(&self) -> bool {
         !self.keys.is_empty()
-            && self.keys.iter().enumerate().all(|(index, key)| {
-                (key.media.row() == Row::Form || key.media.is("multipart", "form-data"))
-                    && crate::form::excludes_object(self.form(index))
-            })
+            && self
+                .keys
+                .iter()
+                .enumerate()
+                .all(|(index, key)| self.non_object_form_key(index, key))
+    }
+
+    fn non_object_form_key(&self, index: usize, key: &Key) -> bool {
+        (key.media.row() == Row::Form || key.media.is("multipart", "form-data"))
+            && crate::form::excludes_object(self.form(index))
     }
     /// The form declaration when the binding's explicit choice excludes objects.
     pub fn non_object_form(&self, (index, row): (usize, Row)) -> Option<Form<'_>> {
@@ -1542,13 +1555,13 @@ impl Media {
         self.is("application", "jsonl")
             || self.is("application", "x-ndjson")
             || self.is("application", "json-seq")
-            || (self.kind == "application" && self.subtype.ends_with("+json-seq"))
+            || self.subtype.ends_with("+json-seq")
             || self.is("text", "event-stream")
             || self.is("multipart", "mixed")
     }
 
     fn excluded_multipart(&self) -> bool {
-        self.concrete() && self.kind == "multipart" && self.subtype != "form-data"
+        self.kind == "multipart" && !matches!(self.subtype.as_str(), "form-data" | "*")
     }
 
     /// Whether this is text, by the content table's row, in a charset other than UTF-8 or

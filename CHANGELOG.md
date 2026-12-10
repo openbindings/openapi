@@ -2,6 +2,11 @@
 
 ## Working draft
 
+- OpenAPI 3.2 omits a QUERY with no declared request body or only excluded
+  request media. Check and invocation point to the request body in the
+  description. A QUERY with a usable representation requires its payload even
+  when the Request Body Object is optional (OA32-012).
+
 - OpenAPI 3.2 pull offers `additionalOperations` by their exact method tokens,
   reports excluded sequential responses, and uses the same form writer for
   part bytes and array-format examples. Refresh preserves elected media and array

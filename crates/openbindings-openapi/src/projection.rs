@@ -1909,7 +1909,7 @@ impl<'a> Projector<'a> {
             // When every key that could carry the body is one OA31-079 makes unusable, that
             // rule names the reason, as it does for a form chosen alone.
             let parts = binding.and_then(|b| b.part_media);
-            if declared.required
+            if profile.body_required
                 && let Some((message, remedy)) =
                     requested.excluded_choice(binding.and_then(|b| b.media), true)
             {
@@ -1936,13 +1936,13 @@ impl<'a> Projector<'a> {
                 requested.choose(self.control, &BTreeSet::new())?
             };
             let non_object_forms = !requested.unusable() && requested.only_non_object_forms();
-            if declared.required && non_object_forms {
+            if profile.body_required && non_object_forms {
                 return Ok(Err(Omission::new(
                     crate::pull::FORM_NON_OBJECT,
                     crate::Remedy::description(declared.declaration.target.location().pointer),
                 )));
             }
-            if chosen.is_none() && declared.required {
+            if chosen.is_none() && profile.body_required {
                 let pointer = declared.declaration.target.location().pointer;
                 let (code, remedy) = if requested.unusable() {
                     (
@@ -1980,7 +1980,7 @@ impl<'a> Projector<'a> {
             let mut projected = chosen.as_ref().and_then(|(written, ..)| {
                 requested.projected_with_parts(written.as_deref(), parts)
             });
-            if projected.is_none() && declared.required {
+            if projected.is_none() && profile.body_required {
                 let written = chosen.as_ref().and_then(|(written, ..)| written.as_deref());
                 let (code, remedy) = if let Some(issue) = requested.form_schema_issue(written) {
                     (issue.reason, issue.remedy.clone())
@@ -2151,7 +2151,7 @@ impl<'a> Projector<'a> {
             let own = input_emit.fold(own);
             if let Some(member) = member {
                 media = written;
-                body = Some((member, declared.required));
+                body = Some((member, profile.body_required));
                 member_emits.push((PAYLOAD_MEMBER.to_owned(), own));
             }
         }

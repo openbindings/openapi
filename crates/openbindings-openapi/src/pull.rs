@@ -102,6 +102,11 @@ const EXCLUSIONS: &[(&str, &str, &str)] = &[
         "OA32-014",
         "A whole query takes an application/x-www-form-urlencoded form (OA32-014).",
     ),
+    (
+        analysis::QUERY_BODY_EXCLUDED,
+        "OA32-012",
+        "QUERY requires content and its media type (OA32-012). Declare a request body with a media type this kind can send.",
+    ),
     (MEDIA_EXCLUDED, "OA31-073", MEDIA_EXCLUDED_MESSAGE),
     (
         "additional-method-excluded",
@@ -4728,6 +4733,13 @@ pub(crate) fn profile_remedy(unit: &analysis::Unit, reason: &str) -> Remedy {
         }
         analysis::PARAMETER_REPEATED => {
             format!("{}/parameters", unit.source_ref)
+        }
+        analysis::QUERY_BODY_EXCLUDED => {
+            return Remedy::description(format!(
+                "{}/requestBody",
+                unit.operation.value().location().pointer
+            ))
+            .stated();
         }
         "request-media-empty" => format!("{}/requestBody/content", unit.source_ref),
         "request-media-unchosen" => return Remedy::binding_data("/media").stated(),
